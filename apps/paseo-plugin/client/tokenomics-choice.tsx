@@ -47,7 +47,7 @@ function ChoicePopup({ anchor, close, ...props }: ChoiceProps & { anchor: RefObj
   const { fontScale } = useWindowDimensions();
   const cap = Math.min((compact ? 360 : 320) * Math.max(1, fontScale), Math.max(1, fontScale) * ( Math.min(options.length, 100) * (compact ? 44 : 34) + 12 + (choiceSearchable(options.length) ? 48 : 0) + (multiple ? 44 : 0)));
   return <AnchoredMenu initialFocus={selectedRef} trapFocus={multiple || choiceSearchable(options.length)} focusSearch={choiceSearchable(options.length)} selection={multiple ? "multiple" : "single"} anchor={anchor} root={context.root} rootSize={context.size} colors={colors} label={label} onClose={close} testID="tokenomics-choice-popup" placement={{ align: compact ? "stretch" : "start", width: options.reduce((max, o) => Math.max(max, Math.min(360, o.label.length * 7.9 + 46)), 160), maxHeight: cap }}>
-    <TokenomicsOptions selectedRef={selectedRef} {...props} value={value} onDone={() => { close(); requestAnimationFrame(() => focusControl(anchor.current)); }} />
+    <TokenomicsOptions selectedRef={selectedRef} {...props} value={value} onDone={() => { close(); queueMicrotask(() => focusControl(anchor.current)); }} />
   </AnchoredMenu>;
 }
 export function TokenomicsChoice(props: ChoiceProps) {

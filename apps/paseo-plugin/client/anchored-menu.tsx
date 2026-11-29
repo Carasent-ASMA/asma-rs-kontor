@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { BackHandler, Platform, Pressable, Text, View } from "react-native";
 import { focusControl } from "./mobile-filters";
 import { COARSE_POINTER, type Colors } from "./page-controls";
@@ -108,19 +108,20 @@ function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, lab
   const token = useRef(0);
   const panel = useRef<View | null>(null);
   const close = useRef(onClose); close.current = onClose;
-  const restoreFocus = () => { requestAnimationFrame(() => focusControl(anchor.current)); };
+  // Closing must restore focus even when a background client has paused paint frames.
+  const restoreFocus = () => { queueMicrotask(() => focusControl(anchor.current)); };
   useEffect(() => {
     const current = ++token.current;
     measureMenu(root.current, anchor.current, placement, () => token.current === current, setFrame);
     return () => { token.current++; };
   }, [rootSize.width, rootSize.height, placement.align, placement.width, placement.maxHeight]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!frame || header) return;
     if (selection && Platform.OS !== "web") { focusControl(initialFocus?.current ?? panel.current); return; }
-    if (selection && COARSE_POINTER) return;
     const items = (panel.current as unknown as FocusTarget | null)?.querySelectorAll?.(itemsSelector);
-    const search = focusSearch ? (panel.current as unknown as FocusTarget | null)?.querySelectorAll?.("input")?.[0] : null;
-    const first = search ?? (selection ? (panel.current as unknown as FocusTarget | null)?.querySelectorAll?.('[aria-checked="true"]')?.[0] : null) ?? items?.[0]; if (first) first.focus?.();
+    // A touch opening focuses a choice, without opening the software keyboard.
+    const search = focusSearch && !COARSE_POINTER ? (panel.current as unknown as FocusTarget | null)?.querySelectorAll?.("input")?.[0] : null;
+    const first = search ?? initialFocus?.current ?? (selection ? (panel.current as unknown as FocusTarget | null)?.querySelectorAll?.('[aria-checked="true"]')?.[0] : null) ?? items?.[0]; if (first) first.focus?.();
   }, [frame !== null]);
   useEffect(() => {
     const back = BackHandler.addEventListener("hardwareBackPress", () => { close.current(); if (selection || contentRole) restoreFocus(); return true; });
@@ -165,13 +166,13 @@ function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, lab
   return <View testID={testID ? `${testID}-layer` : undefined} pointerEvents="box-none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 50 }}>
     <Pressable testID={testID ? `${testID}-backdrop` : undefined} accessibilityLabel={`Close ${label}`} importantForAccessibility="no" accessibilityElementsHidden
       onPress={() => { close.current(); restoreFocus(); }} style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }} />
-    <View ref={panel} testID={testID} role={contentRole ?? (dialog ? "dialog" : selection ? selection === "multiple" ? "group" : "radiogroup" : "menu")} accessibilityLabel={label} accessibilityViewIsModal={Platform.OS !== "web" && Boolean(dialog || selection)} aria-modal={dialog || undefined} tabIndex={dialog ? -1 : undefined}
-      style={{ position: "absolute", opacity: frame ? 1 : 0, left: frame?.left ?? 0, width: frame?.width ?? placement.width, ...(frame?.bottom != null ? { bottom: frame.bottom } : { top: frame?.top ?? 0 }), maxHeight: frame?.maxHeight,
+    {frame ? <View ref={panel} testID={testID} role={contentRole ?? (dialog ? "dialog" : selection ? selection === "multiple" ? "group" : "radiogroup" : "menu")} accessibilityLabel={label} accessibilityViewIsModal={Platform.OS !== "web" && Boolean(dialog || selection)} aria-modal={dialog || undefined} tabIndex={dialog ? -1 : undefined}
+      style={{ position: "absolute", left: frame.left, width: frame.width, ...(frame.bottom != null ? { bottom: frame.bottom } : { top: frame.top }), maxHeight: frame.maxHeight,
         borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 5, backgroundColor: colors.surface1, overflow: "hidden",
         shadowColor: "#000", shadowOpacity: 0.25, shadowRadius: 14, shadowOffset: { width: 0, height: 8 }, elevation: 8 }}>
       {header}
       {children}
-    </View>
+    </View> : null}
   </View>;
 }
 
