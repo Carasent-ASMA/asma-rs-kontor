@@ -198,11 +198,33 @@ describe("useSessionOperations takeover start", () => {
       const draw = () => harness.current.render(() => (sheet.type as (props: object) => ReactElement)(sheet.props));
       draw(); await settle();
       const { props } = tree(draw()).find((node) => (node.type as { name?: string }).name === "ModelPicker")!;
-      expect(props.note).toBe(`Only this takeover · Defaults stay unchanged. ${TAKEOVER_EFFECTS} ${SIMULATED}`);
+      // ASMA-9127: the short line stays visible; the effects, then each host limit, are lines behind the info control.
+      expect(props.note).toBe("Only this takeover · Defaults stay unchanged.");
+      expect(props.noteDetails).toEqual([TAKEOVER_EFFECTS, SIMULATED]);
+      // No sentence is lost: the note and its lines joined are exactly the paragraph the picker used to show.
+      expect([props.note, ...(props.noteDetails as string[])].join(" ")).toBe(`Only this takeover · Defaults stay unchanged. ${TAKEOVER_EFFECTS} ${SIMULATED}`);
       return props.permissions;
     };
     expect(await permissions([one])).toEqual({ inherited: "bypassPermissions", provider: "claude-b" });
     expect(await permissions([A, B])).toEqual({ seats: 2 });
+  });
+
+  it("gives the picker each host limit as its own line after the effects, verbatim and in order", async () => {
+    host.rpc["sessions.create-options"] = vi.fn(async () => ({ providers: [], catalogProjectId: null }));
+    const LIMITS = [SIMULATED, "The supervisor is not told.", "A governed seat waits for its authority writer."];
+    const tree = (node: unknown): ReactElement<Record<string, unknown>>[] => !node || typeof node !== "object" || !("props" in node) ? [] : [node as ReactElement<Record<string, unknown>>, ...[(node as ReactElement<{ children?: unknown }>).props.children].flat().flatMap(tree)];
+    const mounted = await mount({}, { ...SUPPORTED, takeover: { supported: true, limits: LIMITS } });
+    // The row footer and the selection bar keep the one joined disclosure they always had.
+    expect(action(mounted.render(), A, "takeover").footer).toBe([TAKEOVER_EFFECTS, ...LIMITS].join(" "));
+    expect(mounted.render().takeover([A, B]).disclosure).toBe([TAKEOVER_EFFECTS, ...LIMITS].join(" "));
+    mounted.render().takeover([A, B]).choose();
+    const sheet = layer(mounted.render())!;
+    harness.fresh();
+    const draw = () => harness.current.render(() => (sheet.type as (props: object) => ReactElement)(sheet.props));
+    draw(); await settle();
+    const { props } = tree(draw()).find((node) => (node.type as { name?: string }).name === "ModelPicker")!;
+    expect(props.note).toBe("Only this takeover · Defaults stay unchanged.");
+    expect(props.noteDetails).toEqual([TAKEOVER_EFFECTS, ...LIMITS]);
   });
 
   it("hands the picker one seat's source mode and withholds the mode choice from several seats", async () => {

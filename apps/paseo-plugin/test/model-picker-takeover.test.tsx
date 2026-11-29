@@ -10,7 +10,7 @@ vi.mock("react-native", () => ({ Platform: { OS: "web" }, useWindowDimensions: (
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => rpc[contract.name] }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", TextInput: "TextInput" }));
 
-import { ModelPicker } from "../client/model-picker";
+import { Disclosure, ModelPicker } from "../client/model-picker";
 
 type Element = { type: unknown; props: Record<string, unknown> };
 /** The shared footer is hook-free and drawn in place, so its buttons and their order are visible. */
@@ -38,10 +38,10 @@ function picker(patch: Partial<Parameters<typeof ModelPicker>[0]> = {}) {
   const props: Parameters<typeof ModelPicker>[0] = { colors: COLORS, compact: true, providers: [CODEX], projectId: "prj-adam", value: null, codex: { provider: "codex", model: "gpt-6-astra", effort: "xhigh" },
     onUse: vi.fn(), onCancel: vi.fn(), onAuto: vi.fn(), permissions: { seats: 3 }, note: "Only this takeover · Defaults stay unchanged.", subtitle: "For 3 selected seats",
     action: (alias) => `Take over 3${alias ? ` with ${alias}` : ""}`, ...patch };
-  let tree: Element[] = [];
-  const render = () => (tree = walk(harness.current.render(() => ModelPicker(props))));
+  let tree: Element[] = [], root: unknown = null;
+  const render = () => (tree = walk(root = harness.current.render(() => ModelPicker(props))));
   render();
-  return { props, render, get tree() { return tree; } };
+  return { props, render, get tree() { return tree; }, get root() { return root; } };
 }
 const auto = (tree: Element[]) => pressable(tree, "kontor-model-auto");
 const use = (tree: Element[]) => pressable(tree, "kontor-model-use")!;
@@ -415,5 +415,76 @@ describe("ModelPicker with a required takeover mode", () => {
     expect(problemText(p.tree)).toBeNull();
     press(use(p.tree));
     expect(p.props.onUse).toHaveBeenCalledExactlyOnceWith({ provider: "claude", model: "claude-opus-5-5", effort: "max", modeId: null, featureValues: {} });
+  });
+});
+
+// ASMA-9127: the takeover's effects and host limits wait behind one labelled info control, collapsed until asked for.
+describe("ModelPicker note details", () => {
+  const SHORT = "Only this takeover · Defaults stay unchanged.";
+  const LINES = ["Saves a compact handoff, archives this session, then starts a new one that continues the task.", "SIMULATED: nothing leaves this page.",
+    "A governed seat is handed to its existing authority writer; until that writer accepts the handoff summary, the plugin retires nothing."];
+  const TOGGLE = "kontor-model-note-details-toggle", DETAILS = "kontor-model-note-details";
+  /** The picker as it renders: a closed Disclosure draws no children, unlike the shallow walk above. */
+  const draw = (node: unknown): Element[] => Array.isArray(node) ? node.flatMap(draw) : !isValidElement<Record<string, unknown>>(node) ? []
+    : node.type === Disclosure || (typeof node.type === "function" && DRAWN.has(node.type.name)) ? [node, ...draw((node.type as (props: object) => unknown)(node.props))] : [node, ...draw(node.props.children)];
+  const drawn = (p: ReturnType<typeof picker>) => draw(p.root);
+  const toggle = (p: ReturnType<typeof picker>) => drawn(p).find((node) => node.type === "Pressable" && node.props.testID === TOGGLE);
+  const details = (p: ReturnType<typeof picker>) => drawn(p).find((node) => node.props.testID === DETAILS);
+  /** Each shown line, in order: one Text per sentence. */
+  const lines = (p: ReturnType<typeof picker>) => draw(details(p)).filter((node) => node.type === "Text").map((node) => node.props.children);
+
+  it("shows the short line and no details until the info control is opened", () => {
+    const p = picker({ note: SHORT, noteDetails: LINES });
+    expect(drawn(p).find((node) => node.props.testID === "kontor-model-note")!.props.children).toBe(SHORT);
+    expect(toggle(p)!.props).toMatchObject({ accessibilityRole: "button", accessibilityLabel: "What a takeover does", accessibilityState: { expanded: false }, "aria-expanded": false });
+    expect(details(p)).toBeUndefined();
+    for (const line of LINES) expect(text(drawn(p))).not.toContain(line);
+  });
+
+  it("reveals every sentence verbatim, one per line, and hides them again", () => {
+    const p = picker({ note: SHORT, noteDetails: LINES });
+    press(toggle(p)); p.render();
+    expect(toggle(p)!.props).toMatchObject({ accessibilityState: { expanded: true }, "aria-expanded": true });
+    expect(lines(p)).toEqual(LINES);
+    expect(drawn(p).find((node) => node.props.testID === "kontor-model-note")!.props.children).toBe(SHORT);
+    press(toggle(p)); p.render();
+    expect(toggle(p)!.props).toMatchObject({ accessibilityState: { expanded: false }, "aria-expanded": false });
+    expect(details(p)).toBeUndefined();
+  });
+
+  it("leaves Auto, Use and Cancel as they were while the details are open", () => {
+    const p = picker({ note: SHORT, noteDetails: LINES });
+    press(toggle(p)); p.render();
+    expect(p.props.onAuto).not.toHaveBeenCalled();
+    expect(p.props.onUse).not.toHaveBeenCalled();
+    expect(p.props.onCancel).not.toHaveBeenCalled();
+    expect(auto(p.tree)!.props.accessibilityState).toEqual({ checked: true });
+    expect(use(p.tree).props).toMatchObject({ accessibilityLabel: "Take over 3", disabled: false });
+    press(use(p.tree));
+    expect(p.props.onAuto).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the mode row and its required choice independent of the details", async () => {
+    const p = picker({ providers: [CODEX, CLAUDE], note: SHORT, noteDetails: LINES, permissions: { inherited: null, provider: "claude" }, modeChoice: { source: "claude", mode: null },
+      subtitle: "For Claude seat", action: (alias) => `Take over${alias ? ` with ${alias}` : ""}` });
+    press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); p.render(); await settle(); p.render();
+    const mode = () => drawn(p).find((node) => node.type === "Pressable" && node.props.testID === "kontor-model-permissions")!;
+    expect(mode().props).toMatchObject({ accessibilityLabel: "Mode: Choose", accessibilityState: { expanded: false } });
+    press(toggle(p)); p.render();
+    expect(mode().props.accessibilityState).toEqual({ expanded: false });
+    expect(use(p.tree).props.disabled).toBe(true);
+    press(mode()); p.render();
+    expect(toggle(p)!.props.accessibilityState).toEqual({ expanded: true });
+    (drawn(p).find((node) => (node.type as { name?: string }).name === "Choices" && node.props.label === "Mode")!.props.onSelect as (id: string) => void)("full-access"); p.render();
+    expect(lines(p)).toEqual(LINES);
+    press(use(p.tree));
+    expect(p.props.onUse).toHaveBeenCalledExactlyOnceWith({ provider: "codex", model: "gpt-6-sol", effort: "high", modeId: "full-access", featureValues: {} });
+  });
+
+  it.each([["no details", undefined], ["empty details", []]] as const)("draws a note with %s as before, with no info control", (_, noteDetails) => {
+    const p = picker({ note: SHORT, noteDetails });
+    expect(drawn(p).find((node) => node.props.testID === "kontor-model-note")!.props.children).toBe(SHORT);
+    expect(drawn(p).find((node) => node.props.testID === TOGGLE)).toBeUndefined();
+    expect(details(p)).toBeUndefined();
   });
 });
