@@ -244,8 +244,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const startNew = (source: LeadSource | null = null) => { creation.current = { hostId, open: true }; setLead((current) => ({ key: current.key + 1, source })); setMode("new"); };
   const leaveNew = () => { creation.current.open = false; setMode("switch"); };
   const [query, setQuery] = useState("");
-  // A switcher asks "where was I", so it opens on Recent; the sidebar is a standing navigator and opens on the whole organization.
-  const [status, setStatus] = useState<StatusFilter>(sidebar ? "all" : "recent");
+  // A switcher asks "where was I", so it opens on Recent; the sidebar is a standing navigator and opens on Last activity.
+  const [status, setStatus] = useState<StatusFilter>(sidebar ? "activity" : "recent");
   const [more, setMore] = useState(false);
   const chosen = useRef<View | null>(null);
   const [searching, setSearching] = useState(false);

@@ -299,7 +299,8 @@ describe("Kontor shell native actions", () => {
     const screen = mount(false);
     expect(screen.action("Back").props.disabled).toBe(true);
     const route = { ...hostNavigation(screen.props.host.id).route };
-    screen.click("Overview");
+    expect(route.tab).toBe("Overview");
+    screen.click("Sessions");
     expect(screen.action("Back").props.disabled).toBe(false);
     screen.click("Back");
     expect(hostNavigation(screen.props.host.id).route).toEqual(route);
@@ -347,7 +348,7 @@ describe("Kontor shell native actions", () => {
   });
   it("resolves epic → Graph/Plan only for an exact unique catalog plan, and preserves Back", () => {
     model.sources = [{ id: "explicit", title: "Chosen source", kind: "plan", path: "/plans/explicit.md", projectId: null, epic: "ASMA-1", workstream: null, revisionKind: "working copy" }];
-    const screen = mount(true);
+    const screen = mount(true, { tab: "Sessions" });
     expect(screen.picker()!.props.label).toBe("All projects");
     const sessions = screen.elements().find((node) => node.type === SessionsScreen)!;
     expect(sessions.props.planSources).toEqual({ "ASMA-1": ["explicit"] });
@@ -543,7 +544,7 @@ describe("Kontor shell native actions", () => {
   it.each([true, false])("keeps native project and exact plan through every main view (compact=%s)", (compact) => {
     model.entries = [sessionEntry("one", { projectKey: "native-project", projectName: "Long native project name", labels: { epic: "ASMA-8539" } })];
     model.sources = [{ id: "plan", title: "Chosen plan", kind: "plan", path: "/configured/plan.md", projectId: "native-project", epic: "ASMA-8539", workstream: null, revisionKind: "working copy" }];
-    const screen = mount(compact);
+    const screen = mount(compact, { tab: "Sessions" });
     screen.openPicker("All projects"); screen.choose("Plan: Chosen plan");
     const chosen = { ...hostNavigation(screen.props.host.id).route };
     expect(pickerField(screen.picker()!).props.accessibilityLabel).toBe("Plan: Chosen plan. Epic sessions · ASMA-8539 · Project: Long native project name");
@@ -570,14 +571,14 @@ describe("Kontor shell native actions", () => {
     expect(hostNavigation(screen.props.host.id).route.tab).toBe("Board");
     expect(model.shortcut!.canGoBack()).toBe(true);
     model.shortcut!.back(); screen.flush();
-    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Sessions");
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Overview");
     expect(model.shortcut!.canGoBack()).toBe(false);
     // It closes an open menu like the Back button does.
     screen.click("Board"); screen.click("More");
     expect(screen.menu()).toBeDefined();
     model.shortcut!.back(); screen.flush();
     expect(screen.menu()).toBeUndefined();
-    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Sessions");
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Overview");
     model.keyboard = { status: "ready", values: { backShortcut: "off" } }; screen.render();
     expect(model.shortcut).toMatchObject({ shortcut: "off", web: true });
   });
@@ -784,7 +785,7 @@ describe("Kontor shell native actions", () => {
     model.sources = [history];
     model.reads = { history: { source: history, status: "ready", revision: capturedHistory.provenance.sha256, readAt: "2026-10-21T09:00:00Z", modifiedAt: null, content: null, graph: null, records: null, diagnostics: [], jiraHistory: capturedHistory } };
     model.entries = [sessionEntry("captured", { labels: { "asma.task": "ASMA-8541" } }), sessionEntry("uncaptured", { labels: { task: "ASMA-99999" } }), sessionEntry("conflict", { labels: { epic: "ASMA-1", task: "ASMA-8541" } })];
-    const screen = mount(false);
+    const screen = mount(false, { tab: "Sessions" });
     const directory = screen.elements().find(node => node.type === SessionsScreen)!.props.directory as { state: { entries: DirectoryEntry[] } };
     expect(directory.state.entries.map(confirmedEpic)).toEqual(["ASMA-8539", null, null]);
     screen.openPicker();

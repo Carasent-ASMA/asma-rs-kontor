@@ -47,6 +47,9 @@ describe("explicit epic context selection", () => {
     expect(hostNavigation(other).route).toEqual(INITIAL_ROUTE);
     expect(readSessionView(sessionScopeKey(other, route))).toMatchObject({ query: "", includeArchived: false });
   });
+  it("ASMA-9126: a fresh host opens on Overview with an empty scope and no history", () => {
+    expect(hostNavigation("fresh-overview-host")).toMatchObject({ route: { tab: "Overview", projectId: null, epicKey: null, sourceId: null, originAgentId: null, sourceRevision: null }, back: [] });
+  });
   it("shares Sessions state for same-epic plans, keeps exact page state separate and reports a removed source", () => {
     const host = "same-epic-header";
     const first = navigate(host, { tab: "Sessions", projectId: "project", epicKey: "ASMA-8539", sourceId: "one", sourceRevision: "one-a" });
