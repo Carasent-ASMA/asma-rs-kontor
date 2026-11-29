@@ -740,6 +740,28 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("3 of 3");
   });
 
+  describe("ASMA-9126 opening state", () => {
+    const at = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+    const entries = [prompted("prompted-3h", NOW - 180 * 60_000), sessionEntry("turn-1h", { status: "running", activeTurnStartedAt: at(60) }), prompted("prompted-2h", NOW - 120 * 60_000), sessionEntry("never-prompted")];
+    const selected = (s: ReturnType<typeof sheet>) => { measure(s, 600); return tiles(s).filter((node) => node.props.selected).map((node) => node.props.testID); };
+    it("the sidebar opens on Last activity, newest activity first", () => {
+      const s = sheet({ sidebar: true, directory: directory(entries) });
+      expect(selected(s)).toEqual(["kontor-switch-state-activity"]);
+      expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("Last activity sessions");
+      expect(rowIds(s.tree)).toEqual(["turn-1h", "prompted-2h", "prompted-3h"]);
+    });
+    it("the switcher still opens on Last visited", () => {
+      expect(selected(sheet({ directory: directory(entries) }))).toEqual(["kontor-switch-state-recent"]);
+    });
+    it("a state chosen in the sidebar holds through later draws and directory updates", () => {
+      const s = sheet({ sidebar: true, directory: directory(entries) });
+      choose(s, "kontor-switch-state-running");
+      s.props.directory = directory([...entries, sessionEntry("turn-now", { status: "running", activeTurnStartedAt: at(0) })]); s.render(); s.render();
+      expect(selected(s)).toEqual(["kontor-switch-state-running"]);
+      expect(rowIds(s.tree).sort()).toEqual(["turn-1h", "turn-now"]);
+    });
+  });
+
   it("opens every group of a grouped state until it is collapsed here, with no favorite stars", () => {
     const s = sheet({ directory: complete(RUNNING) });
     choose(s, "kontor-switch-state-running");
