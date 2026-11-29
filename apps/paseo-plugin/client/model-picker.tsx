@@ -63,7 +63,7 @@ export function featureLabels(features: readonly CreateFeature[], values: Featur
  * caller that passes `permissions` shows them read-only and never emits a mode, unless it also passes `modeChoice`: then
  * the operator chooses the successor's operating mode for this takeover and Use emits it.
  */
-export function ModelPicker({ colors, compact, providers, projectId, value, codex, onUse, onCancel, defaults, permissions, modeChoice, subtitle = "For new leads", onAuto, action, note, hostScrolls = false }: {
+export function ModelPicker({ colors, compact, providers, projectId, value, codex, onUse, onCancel, defaults, permissions, modeChoice, subtitle = "For new leads", onAuto, action, note, noteDetails, hostScrolls = false }: {
   colors: Colors; compact: boolean; providers: readonly CreateProvider[];
   /** The desk whose checkout scopes the settings read. */
   projectId: string | null;
@@ -89,6 +89,8 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   action?: (alias: string | null) => string;
   /** What the choice does and does not change, above the footer. */
   note?: string;
+  /** What a takeover does and the host's limits, one sentence per line, collapsed behind an info control beside the note. */
+  noteDetails?: readonly string[];
   /** The surface around the picker scrolls already (the composer's popover or sheet), so the picker adds no scroller. */
   hostScrolls?: boolean;
 }) {
@@ -104,6 +106,8 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   const [revealed, setRevealed] = useState(MODEL_BATCH);
   // Mode stays one line until opened, so Make default and Reset stay in reach.
   const [open, setOpen] = useState<"permissions" | null>(null);
+  // The note's details stay folded until asked for, apart from Mode, so neither one closes the other.
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const modeTrigger = useRef<View>(null), restoreModeFocus = useRef(false);
   useEffect(() => {
     if (open === null && restoreModeFocus.current) { restoreModeFocus.current = false; modeTrigger.current?.focus(); }
@@ -345,6 +349,9 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
       </View> : null}
     </View>
     {note ? <Text testID="kontor-model-note" style={muted}>{note}</Text> : null}
+    {noteDetails?.length ? <Disclosure testID="kontor-model-note-details-toggle" label="What a takeover does" icon="Info" open={detailsOpen} onToggle={() => setDetailsOpen(!detailsOpen)} colors={colors} tall={tall}>
+      <View testID="kontor-model-note-details" style={{ gap: 4 }}>{noteDetails.map((line, index) => <Text key={index} style={muted}>{line}</Text>)}</View>
+    </Disclosure> : null}
   </>;
   // One vertical scroll for the whole picker: the surface's own where it scrolls, else the picker's, above its footer.
   return <View testID="kontor-model-picker" style={{ flexShrink: 1, minHeight: 0, gap: 8, padding: 6 }}>
@@ -438,14 +445,15 @@ export function Choices({ label, options, selected, onSelect, colors, tall, empt
 
 /** One setting on one line, its name and current value; pressing it opens its choices below it (board B2). */
 export function Disclosure({ label, value, icon, open, onToggle, colors, tall, testID, children, ref }: {
-  label: string; value: string; icon?: string | null; open: boolean; onToggle: () => void; colors: Colors; tall: boolean; testID?: string; children: React.ReactNode; ref?: React.Ref<View>;
+  /** Without `value` the line is only its label, as for an explanation behind an info control. */
+  label: string; value?: string; icon?: string | null; open: boolean; onToggle: () => void; colors: Colors; tall: boolean; testID?: string; children: React.ReactNode; ref?: React.Ref<View>;
 }) {
   return <View style={{ gap: 4 }}>
-    <Pressable ref={ref} testID={testID} accessibilityRole="button" accessibilityLabel={`${label}: ${value}`} aria-expanded={open} accessibilityState={{ expanded: open }} onPress={onToggle}
+    <Pressable ref={ref} testID={testID} accessibilityRole="button" accessibilityLabel={value === undefined ? label : `${label}: ${value}`} aria-expanded={open} accessibilityState={{ expanded: open }} onPress={onToggle}
       style={({ pressed }: { pressed: boolean }) => ({ minHeight: tall ? 44 : 32, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 6, ...pressFeedback(colors, pressed) })}>
       {icon ? <Icon name={icon} size={16} color={colors.foreground} /> : null}
       <Text style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{label}</Text>
-      <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}>{value}</Text>
+      {value === undefined ? null : <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}>{value}</Text>}
       <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
     </Pressable>
     {open ? children : null}

@@ -30,7 +30,7 @@ type Sheet = { readonly kind: "summary"; readonly source: DirectoryEntry }
  * Board D2: the model picker for one takeover. Auto stays the default; a chosen model and its settings apply to these
  * seats only. One seat shows its own permission mode; several keep theirs each.
  */
-function TakeoverPicker({ seats, disclosure, colors, compact, onUse, onCancel }: { seats: readonly DirectoryEntry[]; disclosure: string; colors: Colors; compact: boolean; onUse: (route: TakeoverRoute) => void; onCancel: () => void }) {
+function TakeoverPicker({ seats, disclosures, colors, compact, onUse, onCancel }: { seats: readonly DirectoryEntry[]; disclosures: readonly string[]; colors: Colors; compact: boolean; onUse: (route: TakeoverRoute) => void; onCancel: () => void }) {
   const read = useRpc(readCreateOptions);
   const [options, setOptions] = useState<CreateOptions | string | null>(null);
   useEffect(() => {
@@ -46,7 +46,7 @@ function TakeoverPicker({ seats, disclosure, colors, compact, onUse, onCancel }:
     <Modal.Content scrollable={false} contentContainerStyle={{ padding: 8, gap: 8 }}>
       {options && typeof options === "object" ? <ModelPicker colors={colors} compact={compact} providers={options.providers} projectId={options.catalogProjectId} value={null} codex={codexDefault(options.providers)}
         subtitle={count === 1 ? `For ${seats[0]!.title}` : `For ${count} selected seats`} permissions={seat ? { inherited: seat.mode ?? null, provider: seat.provider } : { seats: count }} modeChoice={seat ? { source: seat.provider, mode: seat.mode ?? null } : undefined}
-        note={`Only this takeover · Defaults stay unchanged. ${disclosure}`}
+        note="Only this takeover · Defaults stay unchanged." noteDetails={disclosures}
         action={(alias) => `Take over${count === 1 ? "" : ` ${count}`}${alias ? ` with ${alias}` : ""}`} onAuto={() => onUse(null)}
         onUse={(choice) => onUse({ provider: choice.provider, model: choice.model, effort: choice.effort, modeId: choice.modeId, featureValues: choice.featureValues })} onCancel={onCancel} />
         : <Text role="status" style={{ color: options ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, padding: 8 }}>{options ?? "Reading this host's models…"}</Text>}
@@ -77,7 +77,9 @@ export function useSessionOperations({ hostId, online, colors, compact, entries,
   resultsOpen.current = sheet?.kind === "results";
   // What a takeover's host states up front; every surface that starts one shows it, and only these are confirmed at once.
   const disclosed = capabilities?.takeover.supported ? capabilities.takeover.limits ?? [] : [];
-  const disclosure = [TAKEOVER_EFFECTS, ...disclosed].join(" ");
+  // The picker lists them one per line behind its info control; the row footer and the selection bar print them joined.
+  const disclosures = [TAKEOVER_EFFECTS, ...disclosed];
+  const disclosure = disclosures.join(" ");
   // A run that finishes after its results closed still reports, once.
   const takeover = useTakeoverRun(hostId, disclosed, (run) => { if (!resultsOpen.current) toast.show(`Takeover finished: ${takeoverSummary(run.seats)}.`); }, onOpenTakeover);
   useEffect(() => { setSheet(null); }, [hostId]);
@@ -126,7 +128,7 @@ export function useSessionOperations({ hostId, online, colors, compact, entries,
   const layer = sheet?.kind === "summary" ? <SummarySheet source={sheet.source} colors={colors} attachUnavailable={attachUnavailable} onClose={close}
       onAttach={(revision) => setSheet({ kind: "attach", source: sheet.source, revision })} />
     : sheet?.kind === "attach" ? <AttachSheet source={sheet.source} revision={sheet.revision} colors={colors} onClose={close} />
-    : sheet?.kind === "picker" ? <TakeoverPicker seats={sheet.seats} disclosure={disclosure} colors={colors} compact={compact} onCancel={close} onUse={(route) => start(sheet.seats, route)} />
+    : sheet?.kind === "picker" ? <TakeoverPicker seats={sheet.seats} disclosures={disclosures} colors={colors} compact={compact} onCancel={close} onUse={(route) => start(sheet.seats, route)} />
     : sheet?.kind === "results" && takeover.run ? <TakeoverResults run={takeover.run} colors={colors} onRetry={takeover.retry} onSeat={takeover.act} onDecline={takeover.decline} onClose={() => { close(); takeover.clear(); }} />
     : null;
   // Unresolved seats outlive their sheet; this reopens them from any surface of the host, including archived predecessors.
