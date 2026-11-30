@@ -164,6 +164,15 @@ describe("anchored menu keys on web", () => {
     expect(items[2]!.focus).toHaveBeenCalledTimes(2);
   });
 
+  it.each([false, true])("leaves single-selection Tab to browser navigation from the trigger (back=%s)", (shiftKey) => {
+    const anchor = node(), choice = node(), onClose = vi.fn();
+    mount({ panel: panelOf([choice]), anchor, selection: "single", onClose });
+    page.activeElement = choice;
+    const event = press({ key: "Tab", shiftKey });
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(anchor.focus).toHaveBeenCalledOnce(); expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("lets only the top open dialog keep Tab, hands it back when that one closes, and lets go on unmount", () => {
     const [lower, upper] = [node(), node()];
     const below = mount({ panel: panelOf([lower]), dialog: true });

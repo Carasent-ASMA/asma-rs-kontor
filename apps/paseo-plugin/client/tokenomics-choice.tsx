@@ -1,4 +1,4 @@
-import { createContext, isValidElement, useContext, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createContext, isValidElement, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { Platform, Pressable, Text, View, useWindowDimensions } from "react-native";
 import { AnchoredMenu, type MenuSize } from "./anchored-menu";
@@ -13,6 +13,17 @@ const Choices = createContext<{ root: RefObject<View | null>; size: MenuSize; po
 export function TokenomicsChoices({ children, onReveal, footer }: { children: ReactNode; footer?: ReactNode; onReveal?: (target: View | null, label: string) => void }) {
   const root = useRef<View>(null), [size, setSize] = useState({ width: 0, height: 0 }), [popup, setPopup] = useState<ReactNode>(null);
   const context = useMemo(() => ({ root, size, popup: setPopup, reveal: onReveal }), [size, onReveal]);
+  const lastTrigger = useRef<RefObject<View | null> | null>(null), focusVersion = useRef(0);
+  useLayoutEffect(() => {
+    const version = ++focusVersion.current;
+    if (Platform.OS === "web") return;
+    if (popup) { lastTrigger.current = isValidElement<{ anchor: RefObject<View | null> }>(popup) && popup.type === ChoicePopup ? popup.props.anchor : null; return; }
+    const trigger = lastTrigger.current; lastTrigger.current = null;
+    if (!trigger) return;
+    // This host has now removed the modal and revealed its content to accessibility.
+    const frame = requestAnimationFrame(() => { if (focusVersion.current === version) focusControl(trigger.current); });
+    return () => { focusVersion.current++; cancelAnimationFrame(frame); };
+  }, [popup]);
   return <Choices.Provider value={context}><View style={{ flex: 1, minHeight: 0 }}><View ref={root} onLayout={(e) => setSize({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })} style={{ flex: 1, minHeight: 0 }}><View accessibilityElementsHidden={Platform.OS !== "web" && isValidElement(popup) && popup.type === ChoicePopup} importantForAccessibility={Platform.OS !== "web" && isValidElement(popup) && popup.type === ChoicePopup ? "no-hide-descendants" : "auto"} style={{ flex: 1, minHeight: 0 }}>{children}</View>{popup}</View>{footer ? <View pointerEvents={popup ? "none" : "auto"} accessibilityElementsHidden={Boolean(popup)} importantForAccessibility={popup ? "no-hide-descendants" : "auto"}>{footer}</View> : null}</View></Choices.Provider>;
 }
 export function useTokenomicsOverlay() { return useContext(Choices); }
@@ -46,8 +57,8 @@ function ChoicePopup({ anchor, close, ...props }: ChoiceProps & { anchor: RefObj
   const { label, options, value, colors, multiple = false, compact = false } = props;
   const { fontScale } = useWindowDimensions();
   const cap = Math.min((compact ? 360 : 320) * Math.max(1, fontScale), Math.max(1, fontScale) * ( Math.min(options.length, 100) * (compact ? 44 : 34) + 12 + (choiceSearchable(options.length) ? 48 : 0) + (multiple ? 44 : 0)));
-  return <AnchoredMenu initialFocus={selectedRef} trapFocus={multiple || choiceSearchable(options.length)} focusSearch={choiceSearchable(options.length)} selection={multiple ? "multiple" : "single"} anchor={anchor} root={context.root} rootSize={context.size} colors={colors} label={label} onClose={close} testID="tokenomics-choice-popup" placement={{ align: compact ? "stretch" : "start", width: options.reduce((max, o) => Math.max(max, Math.min(360, o.label.length * 7.9 + 46)), 160), maxHeight: cap }}>
-    <TokenomicsOptions selectedRef={selectedRef} {...props} value={value} onDone={() => { close(); queueMicrotask(() => focusControl(anchor.current)); }} />
+  return <AnchoredMenu initialFocus={selectedRef} returnFocus={Platform.OS === "web"} trapFocus={multiple || choiceSearchable(options.length)} focusSearch={choiceSearchable(options.length)} selection={multiple ? "multiple" : "single"} anchor={anchor} root={context.root} rootSize={context.size} colors={colors} label={label} onClose={close} testID="tokenomics-choice-popup" placement={{ align: compact ? "stretch" : "start", width: options.reduce((max, o) => Math.max(max, Math.min(360, o.label.length * 7.9 + 46)), 160), maxHeight: cap }}>
+    <TokenomicsOptions selectedRef={selectedRef} {...props} value={value} onDone={() => { close(); if (Platform.OS === "web") queueMicrotask(() => focusControl(anchor.current)); }} />
   </AnchoredMenu>;
 }
 export function TokenomicsChoice(props: ChoiceProps) {

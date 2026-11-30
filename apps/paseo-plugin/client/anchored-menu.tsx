@@ -86,7 +86,7 @@ export function measureMenu(root: Measurable | null, anchor: Measurable | null, 
 
 type AnchoredMenuProps = {
   anchor: RefObject<View | null>; root: RefObject<View | null>; rootSize: MenuSize; placement: MenuPlacement;
-  onClose: () => void; colors: Colors; label: string; dialog?: boolean; selection?: "single" | "multiple"; contentRole?: "note"; trapFocus?: boolean; focusSearch?: boolean; initialFocus?: RefObject<View | null>; testID?: string; header?: ReactNode; children: ReactNode;
+  onClose: () => void; colors: Colors; label: string; dialog?: boolean; selection?: "single" | "multiple"; contentRole?: "note"; trapFocus?: boolean; focusSearch?: boolean; initialFocus?: RefObject<View | null>; returnFocus?: boolean; testID?: string; header?: ReactNode; children: ReactNode;
 };
 
 /**
@@ -102,14 +102,14 @@ export function AnchoredMenu(props: AnchoredMenuProps) {
   return <AnchoredPanel key={`${props.dialog ? "dialog" : "menu"}:${triggerKey(props.anchor)}`} {...props} />;
 }
 
-function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, label, dialog = false, selection, contentRole, trapFocus = false, focusSearch = false, initialFocus, testID, header, children }: AnchoredMenuProps) {
+function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, label, dialog = false, selection, contentRole, trapFocus = false, focusSearch = false, initialFocus, returnFocus = true, testID, header, children }: AnchoredMenuProps) {
   const itemsSelector = selection ? '[role="radio"], [role="checkbox"]' : ITEMS;
   const [frame, setFrame] = useState<MenuFrame | null>(null);
   const token = useRef(0);
   const panel = useRef<View | null>(null);
   const close = useRef(onClose); close.current = onClose;
   // Closing must restore focus even when a background client has paused paint frames.
-  const restoreFocus = () => { queueMicrotask(() => focusControl(anchor.current)); };
+  const restoreFocus = () => { if (returnFocus) queueMicrotask(() => focusControl(anchor.current)); };
   useEffect(() => {
     const current = ++token.current;
     measureMenu(root.current, anchor.current, placement, () => token.current === current, setFrame);
@@ -138,6 +138,7 @@ function AnchoredPanel({ anchor, root, rootSize, placement, onClose, colors, lab
         event.preventDefault(); event.stopPropagation(); consumeEscapeRelease(document); close.current(); restoreFocus(); return;
       }
       if (event.key === "Tab") {
+        // Non-trapping choices let the browser advance from the trigger; Escape and selection keep it there.
         if (selection && !trapFocus) { close.current(); restoreFocus(); return; }
         // Only dialogs join the stack, so a menu is never on top of it.
         if (dialogs[dialogs.length - 1] !== self || event.altKey || event.ctrlKey || event.metaKey) return;
