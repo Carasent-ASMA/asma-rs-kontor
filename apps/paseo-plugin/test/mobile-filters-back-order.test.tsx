@@ -54,6 +54,17 @@ vi.mock("react", async (original) => ({
       slot.cleanup = typeof cleanup === "function" ? cleanup : undefined;
     });
   },
+  useLayoutEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
+    const slot = rig.slot();
+    const changed = !deps || !slot.deps || slot.deps.length !== deps.length || deps.some((value, index) => !Object.is(value, slot.deps![index]));
+    if (!changed) return;
+    slot.deps = deps;
+    rig.effects.push(() => {
+      slot.cleanup?.();
+      const cleanup = effect();
+      slot.cleanup = typeof cleanup === "function" ? cleanup : undefined;
+    });
+  },
 }));
 
 vi.mock("react-native", () => ({

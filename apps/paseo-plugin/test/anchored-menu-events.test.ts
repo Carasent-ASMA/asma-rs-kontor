@@ -2,13 +2,16 @@ import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 const effects: (() => void | (() => void))[] = [];
+const layouts: (() => void | (() => void))[] = [];
+let measuredFrame: { left: number; top: number; bottom: null; width: number; maxHeight: number } | null = { left: 6, top: 50, bottom: null, width: 200, maxHeight: 300 };
 vi.mock("react", async (original) => ({
   ...await original<typeof import("react")>(),
   useEffect: (effect: () => void | (() => void)) => { effects.push(effect); },
+  useLayoutEffect: (effect: () => void | (() => void)) => { layouts.push(effect); },
   useRef: (initial: unknown) => ({ current: initial }),
-  useState: (initial: unknown) => [initial, () => {}],
+  useState: (initial: unknown) => [initial === null ? measuredFrame : initial, () => {}],
 }));
-vi.mock("react-native", () => ({ BackHandler: { addEventListener: () => ({ remove: () => undefined }) }, Pressable: "Pressable", Text: "Text", View: "View" }));
+vi.mock("react-native", () => ({ Platform: { OS: "web" }, BackHandler: { addEventListener: () => ({ remove: () => undefined }) }, Pressable: "Pressable", Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", ScrollView: "ScrollView" }));
 
 import { AnchoredMenu, anchoredPanelOpen, panelNestedComboboxTarget, type FocusTarget } from "../client/anchored-menu";
@@ -20,11 +23,12 @@ type Event = Key & { preventDefault: ReturnType<typeof vi.fn>; stopPropagation: 
 type Node = FocusTarget & { focus: Mock<() => void> };
 
 const listeners = new Set<(event: Event) => void>();
+const releases = new Set<(event: Event) => void>();
 const page = {
   activeElement: null as unknown,
   body: {},
-  addEventListener: (_type: string, listener: (event: Event) => void) => { listeners.add(listener); },
-  removeEventListener: (_type: string, listener: (event: Event) => void) => { listeners.delete(listener); },
+  addEventListener: (type: string, listener: (event: Event) => void) => { (type === "keyup" ? releases : listeners).add(listener); },
+  removeEventListener: (type: string, listener: (event: Event) => void) => { (type === "keyup" ? releases : listeners).delete(listener); },
 };
 const node = (): Node => ({ focus: vi.fn<() => void>(), getClientRects: () => [{}] });
 /** A control in the host app, outside the plugin's screen; the page body is outside it too. */
@@ -36,26 +40,30 @@ function panelOf(stops: Node[]): Node {
 const press = (key: Key): Event => {
   const event = { ...key, preventDefault: vi.fn(), stopPropagation: vi.fn() };
   for (const listener of [...listeners]) listener(event);
+  for (const release of [...releases]) release({ ...key, preventDefault: vi.fn(), stopPropagation: vi.fn() });
   return event;
 };
 const mounted: (() => void)[] = [];
 
-type Options = { panel: Node; dialog?: boolean; anchor?: Node; onClose?: () => void };
+type Options = { panel: Node; dialog?: boolean; anchor?: Node; onClose?: () => void; selection?: "single" | "multiple"; initialFocus?: { current: Node }; focusSearch?: boolean; layout?: boolean };
 /** Each trigger keeps one ref across draws, as `useRef` does. */
 const refs = new WeakMap<Node, { current: Node }>();
 const refOf = (anchor: Node) => { let ref = refs.get(anchor); if (!ref) refs.set(anchor, ref = { current: anchor }); return ref; };
-const menuOf = ({ dialog, anchor = node(), onClose = vi.fn() }: Options) => AnchoredMenu({ anchor: refOf(anchor) as never,
+const menuOf = ({ dialog, anchor = node(), onClose = vi.fn(), selection, initialFocus, focusSearch }: Options) => AnchoredMenu({ anchor: refOf(anchor) as never,
   root: { current: { contains: (target: unknown) => target !== page.body && target !== host, measureInWindow: () => {} } } as never, rootSize: { width: 800, height: 600 },
-  placement: { align: "start", width: 200 }, onClose, colors: {} as never, label: "Choices", dialog, children: null }) as ReactElement<Record<string, unknown>>;
+  placement: { align: "start", width: 200 }, onClose, colors: {} as never, label: "Choices", dialog, selection, initialFocus: initialFocus as never, focusSearch, children: null }) as ReactElement<Record<string, unknown>>;
 
 /** Draws the menu once, attaches its panel and runs its mount effects; the returned function unmounts it. */
 function mount(options: Options) {
   effects.length = 0;
+  layouts.length = 0;
   const menu = menuOf(options);
   const tree = (menu.type as (props: Record<string, unknown>) => ReactElement<{ children: ReactElement<Record<string, unknown>>[] }>)(menu.props);
   const shown = tree.props.children[1]!;
   const { panel } = options;
   (shown.props.ref as { current: unknown }).current = panel;
+  // Event-only fixtures retain their old scope; focus-on-opening is exercised separately.
+  if (options.layout) layouts.forEach((effect) => effect());
   const cleanups = effects.map((effect) => effect()).filter((cleanup): cleanup is () => void => typeof cleanup === "function");
   let done = false;
   const unmount = () => { if (!done) { done = true; cleanups.forEach((cleanup) => cleanup()); } };
@@ -73,8 +81,25 @@ function slot() {
 }
 
 describe("anchored menu keys on web", () => {
-  beforeEach(() => { vi.stubGlobal("document", page); page.activeElement = null; });
+  beforeEach(() => { measuredFrame = { left: 6, top: 50, bottom: null, width: 200, maxHeight: 300 }; layouts.length = 0; vi.stubGlobal("document", page); vi.stubGlobal("queueMicrotask", (callback: () => void) => callback()); page.activeElement = null; });
   afterEach(() => { mounted.splice(0).forEach((unmount) => unmount()); vi.unstubAllGlobals(); });
+
+  it("keeps an unmeasured popup's options out of the UI instead of exposing unbounded content", () => {
+    measuredFrame = null;
+    const menu = menuOf({ panel: panelOf([node()]) });
+    const tree = (menu.type as (props: Record<string, unknown>) => ReactElement<{ children: ReactElement[] }>)(menu.props);
+    expect(tree.props.children[1]).toBeNull();
+  });
+
+  it("focuses the selected choice before paint on a touch-capable keyboard device without opening search", () => {
+    const selected = node(), search = node(), first = node();
+    const panel = panelOf([first, selected]);
+    panel.querySelectorAll = (selector) => selector === "input" ? [search] : [first, selected];
+    const menu = mount({ panel, selection: "single", initialFocus: { current: selected }, focusSearch: true, layout: true });
+    expect(selected.focus).toHaveBeenCalledOnce();
+    expect(search.focus).not.toHaveBeenCalled();
+    expect(menu.panel.style).toMatchObject({ maxHeight: 300, top: 50 });
+  });
 
   it.each(["Close", "Escape", "backdrop"])("dismisses the actual bulk confirmation through %s without executing archive", (dismiss) => {
     effects.length = 0;
@@ -137,6 +162,15 @@ describe("anchored menu keys on web", () => {
     press({ key: "ArrowUp" });
     press({ key: "End" });
     expect(items[2]!.focus).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("leaves single-selection Tab to browser navigation from the trigger (back=%s)", (shiftKey) => {
+    const anchor = node(), choice = node(), onClose = vi.fn();
+    mount({ panel: panelOf([choice]), anchor, selection: "single", onClose });
+    page.activeElement = choice;
+    const event = press({ key: "Tab", shiftKey });
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(anchor.focus).toHaveBeenCalledOnce(); expect(onClose).toHaveBeenCalledOnce();
   });
 
   it("lets only the top open dialog keep Tab, hands it back when that one closes, and lets go on unmount", () => {
