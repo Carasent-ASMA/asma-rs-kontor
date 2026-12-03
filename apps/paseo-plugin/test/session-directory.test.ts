@@ -439,6 +439,30 @@ describe("SessionDirectory", () => {
     await directory.dispose();
   });
 
+  it("tracks the host direct-known-through instant and freezes it when live updates stop", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { updatedAt: "2026-10-18T10:00:00.000Z" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => { latest = state; },
+    });
+    await directory.start();
+    await waitForState(() => latest, (state) => state.status === "ready" && state.live);
+    expect(latest.directKnownThrough).toBe(Date.parse("2026-10-18T10:00:00.000Z"));
+
+    fake.emitUpdate({
+      kind: "upsert",
+      agent: { ...entry("agent-a", { updatedAt: "2026-10-18T10:05:00.000Z" }).agent },
+    } as PaseoAgentUpdate);
+    expect(latest.directKnownThrough).toBe(Date.parse("2026-10-18T10:05:00.000Z"));
+
+    fake.emitError(new Error("subscription stopped"));
+    expect(latest.live).toBe(false);
+    expect(latest.directKnownThrough).toBe(Date.parse("2026-10-18T10:05:00.000Z"));
+    await directory.dispose();
+  });
+
   it("keeps a failed first walk retrying with a bounded delay until it succeeds", async () => {
     vi.useFakeTimers();
     const fake = fakeDirectory([[entry("agent-a")]]);
@@ -519,6 +543,35 @@ describe("SessionDirectory", () => {
     const renamed = toDirectoryEntry({ ...seed, agent: { ...seed.agent, title: "Renamed", updatedAt: "2026-10-18T12:00:00.000Z", lastUserMessageAt: prompt, activeTurn: undefined } }, first);
     expect(renamed).toMatchObject({ updatedAt: "2026-10-18T12:00:00.000Z", lastUserMessageAt: prompt, activeTurn: false, activeTurnStartedAt: null });
     expect(toDirectoryEntry(seed)).toMatchObject({ lastUserMessageAt: null, activeTurn: false });
+  });
+
+  it("reads the host's live background-work summary and never invents one", () => {
+    const seed = entry("background");
+    const withReport = (backgroundWork: unknown) => toDirectoryEntry({
+      ...seed,
+      agent: { ...seed.agent, backgroundWork } as unknown as AgentDirectoryPage["agent"],
+    });
+
+    expect(withReport({ count: 3, runningCount: 2 }).backgroundWork).toEqual({ count: 3, runningCount: 2 });
+    // A host that reports no running split keeps exactly that: no invented split.
+    expect(withReport({ count: 2 }).backgroundWork).toEqual({ count: 2 });
+    // A reported zero is a fact, not an absent field.
+    expect(withReport({ count: 0 }).backgroundWork).toEqual({ count: 0 });
+    expect(withReport({ count: 2, runningCount: 2 }).backgroundWork).toEqual({ count: 2, runningCount: 2 });
+    // Any untrustworthy part makes the whole summary "not reported": never a zero, never running, never clamped.
+    for (const malformed of [
+      { count: "2" }, { count: 0.5 }, { count: -1 }, { count: Number.NaN }, [], null, 3,
+      { count: 2, runningCount: "0" }, { count: 2, runningCount: null }, { count: 2, runningCount: -1 },
+      { count: 2, runningCount: 0.5 }, { count: 1, runningCount: 4 },
+    ]) {
+      expect(withReport(malformed).backgroundWork).toBeUndefined();
+    }
+
+    const absent = toDirectoryEntry(seed);
+    expect(absent.backgroundWork).toBeUndefined();
+    expect("backgroundWork" in absent).toBe(false);
+    // An update that stops reporting the summary clears it: the previous row never lends its count.
+    expect(toDirectoryEntry(seed, withReport({ count: 3, runningCount: 2 })).backgroundWork).toBeUndefined();
   });
 
   it("retains closed unarchived history across pages, subscriptions, stale cache and archive toggles", async () => {

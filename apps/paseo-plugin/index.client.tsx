@@ -1,19 +1,24 @@
-import { useEffect } from "react";
+import { createElement, useEffect } from "react";
 import type {
   PluginClientContext,
+  PluginScreenProps,
   PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
 import { useHosts } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { contributeReturnControl } from "./client/return-control";
+import { contributePromotionCommand } from "./client/promotion-command";
 import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
+import { KONTOR_SIDEBAR_VIEW_ID, KontorSidebarView, openKontor } from "./client/sidebar-view";
 import { SWITCH_SHEET } from "./client/start-switch-sheet";
 import {
   disposeRetainedDirectories,
   startHostDirectory,
 } from "./client/use-session-directory";
 import { forgetWorkspaceDirectories } from "./client/use-workspace-directory";
+
+import { registerSummaryAttachments, SummaryAttachmentAvailability } from "./client/summary-attachments";
 
 export const SESSIONS_SCREEN_ID = "sessions";
 export const SESSIONS_SIDEBAR_ID = "sessions";
@@ -54,11 +59,14 @@ function SessionsSidebarItem({
 }
 
 export default function contribute(client: PluginClientContext): () => void {
+  const summaryAttachments = registerSummaryAttachments(client);
+  const SummaryScreen = (props: PluginScreenProps) => createElement(SummaryAttachmentAvailability.Provider, { value: summaryAttachments.available }, createElement(KontorScreen, props));
+  contributePromotionCommand(client);
   const cleanups = [
     client.addScreen({
       id: SESSIONS_SCREEN_ID,
       title: "Kontor",
-      Component: KontorScreen,
+      Component: SummaryScreen,
     }),
     client.addSidebarHeaderItem({
       id: SESSIONS_SIDEBAR_ID,
@@ -97,11 +105,22 @@ export default function contribute(client: PluginClientContext): () => void {
       },
     }),
   ];
-  const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID);
+  const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
+  const stopSidebarView = client.addSidebarView({
+    id: KONTOR_SIDEBAR_VIEW_ID,
+    title: "Kontor",
+    description: "Start or switch: session states, search and your desks, epics and workspaces.",
+    Component: (props) => createElement(KontorSidebarView, {
+      ...props,
+      onOpenKontor: (key: string, handoffHost: string) => openKontor((input) => client.openScreen(input), SESSIONS_SCREEN_ID, key, handoffHost),
+    }),
+  });
   return () => {
+    runCleanup("summary attachments", summaryAttachments.remove);
     runCleanup("retained directories", () => disposeRetainedDirectories());
     runCleanup("workspace directories", forgetWorkspaceDirectories);
+    runCleanup("sidebar view", stopSidebarView);
     runCleanup("plan control", stopPlanControl);
     runCleanup("return control", stopReturnControl);
     for (const cleanup of cleanups) {

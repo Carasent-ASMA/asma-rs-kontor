@@ -10,7 +10,7 @@ vi.mock("react-native", () => ({ Platform: { OS: "web" }, useWindowDimensions: (
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => rpc[contract.name] }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", TextInput: "TextInput" }));
 
-import { ModelPicker } from "../client/model-picker";
+import { Disclosure, ModelPicker } from "../client/model-picker";
 
 type Element = { type: unknown; props: Record<string, unknown> };
 /** The shared footer is hook-free and drawn in place, so its buttons and their order are visible. */
@@ -38,10 +38,10 @@ function picker(patch: Partial<Parameters<typeof ModelPicker>[0]> = {}) {
   const props: Parameters<typeof ModelPicker>[0] = { colors: COLORS, compact: true, providers: [CODEX], projectId: "prj-adam", value: null, codex: { provider: "codex", model: "gpt-6-astra", effort: "xhigh" },
     onUse: vi.fn(), onCancel: vi.fn(), onAuto: vi.fn(), permissions: { seats: 3 }, note: "Only this takeover · Defaults stay unchanged.", subtitle: "For 3 selected seats",
     action: (alias) => `Take over 3${alias ? ` with ${alias}` : ""}`, ...patch };
-  let tree: Element[] = [];
-  const render = () => (tree = walk(harness.current.render(() => ModelPicker(props))));
+  let tree: Element[] = [], root: unknown = null;
+  const render = () => (tree = walk(root = harness.current.render(() => ModelPicker(props))));
   render();
-  return { props, render, get tree() { return tree; } };
+  return { props, render, get tree() { return tree; }, get root() { return root; } };
 }
 const auto = (tree: Element[]) => pressable(tree, "kontor-model-auto");
 const use = (tree: Element[]) => pressable(tree, "kontor-model-use")!;
@@ -96,8 +96,8 @@ describe("ModelPicker in takeover mode", () => {
   it("shows permissions inherited per seat, read-only, for a picked model", async () => {
     const p = picker();
     press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); p.render(); await settle(); p.render();
-    expect(text(p.tree)).toContain("Permissions inherited per seat");
-    expect(text(p.tree)).toContain("Inherited from the seat; takeover never changes permissions.");
+    expect(text(p.tree)).toContain("Mode inherited per session");
+    expect(text(p.tree)).toContain("Operating mode is inherited from the source. Permission settings are separate.");
     expect(p.tree.find((node) => node.props.testID === "kontor-model-permissions")).toBeUndefined();
   });
 
@@ -134,7 +134,7 @@ describe("ModelPicker inherited permissions for one seat", () => {
     const p = seat("bypassPermissions");
     press(pressable(p.tree, "kontor-model-vendor-anthropic")); p.render();
     press(pressable(p.tree, "kontor-model-row-claude/claude-opus-5-5")); p.render(); await settle(); p.render();
-    expect(p.tree.find((node) => node.props.testID === "kontor-model-permissions-mode")!.props.children).toBe("Bypass permissions ⚠ · Claude Code");
+    expect(p.tree.find((node) => node.props.testID === "kontor-model-permissions-mode")!.props.children).toBe("Bypass permissions · Claude Code");
     expect(p.tree.find((node) => node.props.testID === "kontor-model-permissions")).toBeUndefined();
     expect(use(p.tree).props.disabled).toBe(false);
     press(use(p.tree));
@@ -146,7 +146,7 @@ describe("ModelPicker inherited permissions for one seat", () => {
     const p = seat(null);
     press(pressable(p.tree, "kontor-model-vendor-anthropic")); p.render();
     press(pressable(p.tree, "kontor-model-row-claude/claude-opus-5-5")); p.render(); await settle(); p.render();
-    expect(problemText(p.tree)).toBe("Claude Code cannot keep this seat's permissions: its permission mode was not reported, so the new session's permissions cannot be confirmed.");
+    expect(problemText(p.tree)).toBe("Claude Code: the source operating mode was not reported, so its inherited mode cannot be confirmed.");
     expect(use(p.tree).props.disabled).toBe(true);
     press(use(p.tree));
     expect(p.props.onUse).not.toHaveBeenCalled();
@@ -155,7 +155,7 @@ describe("ModelPicker inherited permissions for one seat", () => {
   it.each(["bypassPermissions", "auto"])("refuses a Codex model for a Claude seat in %s, even where Codex lists the same mode id", async (mode) => {
     const p = seat(mode);
     press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); p.render(); await settle(); p.render();
-    expect(problemText(p.tree)).toBe(`Codex cannot keep this seat's permissions (${mode} on claude): no permission mapping between providers is qualified.`);
+    expect(problemText(p.tree)).toBe(`Codex cannot inherit operating mode ${mode} from claude. Cross-provider mode and permission equivalence must be verified by the host.`);
     expect(use(p.tree).props.disabled).toBe(true);
     press(use(p.tree));
     expect(p.props.onUse).not.toHaveBeenCalled();
@@ -286,5 +286,205 @@ describe("ModelPicker effort levels per route", () => {
     expect(problemText(p.tree)).toBe("Effort xhigh is not offered for DeepSeek V4.");
     press(use(p.tree));
     expect(p.props.onUse).not.toHaveBeenCalled();
+  });
+});
+
+describe("provider operating mode parity", () => {
+  it.each([true, false])("keeps OpenCode mode IDs/descriptions/icons separate from permission features (compact %s)", async compact => {
+    const { createProviders, createProviderSchema } = await import("../shared/session-create");
+    const { Choices } = await import("../client/model-picker");
+    const modes = [
+      { id: "build", label: "Build", icon: "Bot", description: "Tools follow configured permissions.", colorTier: "moderate" },
+      { id: "plan", label: "Plan", icon: "Bot", description: "Editing tools are disabled.", colorTier: "planning" },
+      { id: "kontor-epic", label: "Kontor-epic", icon: "Bot", description: "Project-specific specialist; not for ordinary code edits." },
+    ];
+    const [listed] = createProviders({ entries: [{ provider: "opencode", enabled: true, status: "ready", defaultModeId: "build", models: [{ id: "deepseek/fixture", label: "Fixture" }], modes }] });
+    const provider = createProviderSchema.parse(listed);
+    rpc["sessions.create-features"] = vi.fn(async () => ({ features: [{ type: "toggle", id: "auto_accept", label: "Auto Accept", value: false }], problem: null }));
+    const p = picker({ compact, providers: [provider], codex: null, permissions: undefined, onAuto: undefined, value: { provider: "opencode", model: "deepseek/fixture", effort: null, modeId: "build", featureValues: {} } });
+    await settle(); p.render();
+    const disclosure = () => p.tree.find(node => node.props.testID === "kontor-model-permissions")!;
+    expect(disclosure().props).toMatchObject({ label: "Mode", value: "Build", icon: "Bot" });
+    (disclosure().props.onToggle as () => void)(); p.render();
+    const choices = p.tree.find(node => (node.type as { name?: string }).name === "Choices" && node.props.label === "Mode")!;
+    expect(choices.props.options).toEqual(modes.map(mode => ({ id: mode.id, label: mode.label, icon: mode.icon, note: mode.description })));
+    const modeRows = walk(Choices(choices.props as Parameters<typeof Choices>[0]));
+    for (const mode of modes) { expect(text(modeRows)).toContain(mode.description); expect(modeRows.some(row => row.props.name === mode.icon)).toBe(true); }
+    for (const mode of modes) {
+      (choices.props.onSelect as (id: string) => void)(mode.id); p.render();
+      expect(disclosure().props.value).toBe(mode.label);
+      press(use(p.tree)); expect(p.props.onUse).toHaveBeenLastCalledWith(expect.objectContaining({ provider: "opencode", modeId: mode.id, featureValues: {} }));
+      expect(text(p.tree)).not.toContain("Permissions inherited");
+    }
+    expect(p.tree.some(node => (node.type as { name?: string }).name === "Toggle" && node.props.label === "Auto Accept" && node.props.checked === false)).toBe(true);
+    expect(text(p.tree)).toContain("permission settings are separate");
+  });
+});
+
+describe("ModelPicker with a required takeover mode", () => {
+  const REASON = "Claude Code: the source operating mode was not reported, so its inherited mode cannot be confirmed.";
+  const NO_MODES: CreateProvider = { id: "no-modes", label: "No Modes", status: "ready", available: true, note: null, persona: "unverified", defaultModel: null, defaultMode: null, modes: [],
+    models: [{ id: "plain", label: "Plain", efforts: [], defaultEffort: null }] };
+  /** One Claude seat, offering both vendors' models, with the source mode it reported (null when none). */
+  const seat = (mode: string | null = null, providers: readonly CreateProvider[] = [CODEX, CLAUDE]) =>
+    picker({ providers, permissions: { inherited: mode, provider: "claude" }, modeChoice: { source: "claude", mode }, subtitle: "For Claude seat",
+      action: (alias) => `Take over${alias ? ` with ${alias}` : ""}` });
+  const read = async (p: ReturnType<typeof picker>) => { p.render(); await settle(); p.render(); };
+  const disclosure = (p: ReturnType<typeof picker>) => p.tree.find((node) => node.props.testID === "kontor-model-permissions");
+  const inheritedMode = (p: ReturnType<typeof picker>) => p.tree.find((node) => node.props.testID === "kontor-model-permissions-inherited");
+
+  it("disables Auto with the reason when the source reported no mode", () => {
+    const p = seat(null); p.render();
+    expect(auto(p.tree)!.props).toMatchObject({ disabled: true, "aria-disabled": true, accessibilityState: { checked: false, disabled: true } });
+    expect(text(p.tree)).toContain(REASON);
+    expect(text(p.tree)).toContain("No model chosen");
+    expect(use(p.tree).props.disabled).toBe(true);
+  });
+
+  it("requires a mode for the picked provider, then hands the mode back", async () => {
+    const p = seat(null); p.render();
+    press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); await read(p);
+    expect(problemText(p.tree)).toBe("Choose an operating mode for the replacement.");
+    expect(use(p.tree).props.disabled).toBe(true);
+    expect(disclosure(p)!.props).toMatchObject({ label: "Mode", value: "Choose" });
+    (disclosure(p)!.props.onToggle as () => void)(); p.render();
+    const choices = p.tree.find((node) => (node.type as { name?: string }).name === "Choices" && node.props.label === "Mode")!;
+    expect(choices.props.selected).toBeNull();
+    expect((choices.props.options as { id: string }[]).map((option) => option.id)).toEqual(["auto", "full-access"]);
+    (choices.props.onSelect as (id: string) => void)("full-access"); p.render();
+    expect(problemText(p.tree)).toBeNull();
+    expect(use(p.tree).props.disabled).toBe(false);
+    press(use(p.tree));
+    expect(p.props.onUse).toHaveBeenCalledExactlyOnceWith({ provider: "codex", model: "gpt-6-sol", effort: "high", modeId: "full-access", featureValues: {} });
+  });
+
+  it("clears the chosen mode when another provider is picked", async () => {
+    const p = seat(null); p.render();
+    press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); await read(p);
+    (disclosure(p)!.props.onToggle as () => void)(); p.render();
+    (p.tree.find((node) => (node.type as { name?: string }).name === "Choices" && node.props.label === "Mode")!.props.onSelect as (id: string) => void)("full-access"); p.render();
+    press(pressable(p.tree, "kontor-model-row-codex/gpt-6-astra")); await read(p);
+    expect(problemText(p.tree)).toBeNull();
+    press(pressable(p.tree, "kontor-model-vendor-anthropic")); p.render();
+    press(pressable(p.tree, "kontor-model-row-claude/claude-opus-5-5")); await read(p);
+    expect(problemText(p.tree)).toBe("Choose an operating mode for the replacement.");
+    expect(use(p.tree).props.disabled).toBe(true);
+  });
+
+  it("inherits a readable source mode only on its own provider and requires a mode elsewhere", async () => {
+    const p = seat("default"); p.render();
+    // A readable source mode keeps Auto available; only the picked destination decides whether a mode is needed.
+    expect(auto(p.tree)!.props.disabled).toBe(false);
+    press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); await read(p);
+    expect(problemText(p.tree)).toBe("Choose an operating mode for the replacement.");
+    expect(use(p.tree).props.disabled).toBe(true);
+    expect(disclosure(p)!.props).toMatchObject({ label: "Mode", value: "Choose" });
+    (disclosure(p)!.props.onToggle as () => void)(); p.render();
+    const choices = p.tree.find((node) => (node.type as { name?: string }).name === "Choices" && node.props.label === "Mode")!;
+    expect(choices.props.selected).toBeNull();
+    (choices.props.onSelect as (id: string) => void)("full-access"); p.render();
+    expect(problemText(p.tree)).toBeNull();
+    press(use(p.tree));
+    expect(p.props.onUse).toHaveBeenCalledExactlyOnceWith({ provider: "codex", model: "gpt-6-sol", effort: "high", modeId: "full-access", featureValues: {} });
+  });
+
+  it("keeps a readable source mode on its own provider with no mode control", async () => {
+    const p = seat("default", [CLAUDE]); p.render();
+    press(pressable(p.tree, "kontor-model-row-claude/claude-opus-5-5")); await read(p);
+    expect(disclosure(p)).toBeUndefined();
+    expect(inheritedMode(p)).toBeDefined();
+    expect(problemText(p.tree)).toBeNull();
+    press(use(p.tree));
+    expect(p.props.onUse).toHaveBeenCalledExactlyOnceWith({ provider: "claude", model: "claude-opus-5-5", effort: "max", modeId: null, featureValues: {} });
+  });
+
+  it("says a provider with no operating modes cannot receive the takeover", async () => {
+    const p = seat("default", [NO_MODES, CLAUDE]); p.render();
+    press(pressable(p.tree, "kontor-model-row-no-modes/plain")); await read(p);
+    expect(problemText(p.tree)).toBe("No Modes reports no operating modes, so it cannot receive this takeover.");
+    expect(disclosure(p)).toBeUndefined();
+    expect(use(p.tree).props.disabled).toBe(true);
+  });
+
+  it("stays exactly as it was without the mode choice", async () => {
+    const p = picker({ providers: [CODEX, CLAUDE], permissions: { inherited: "bypassPermissions", provider: "claude" }, subtitle: "For Claude seat" });
+    press(pressable(p.tree, "kontor-model-vendor-anthropic")); p.render();
+    press(pressable(p.tree, "kontor-model-row-claude/claude-opus-5-5")); await read(p);
+    expect(auto(p.tree)!.props).toMatchObject({ accessibilityState: { checked: false } });
+    expect(disclosure(p)).toBeUndefined();
+    expect(problemText(p.tree)).toBeNull();
+    press(use(p.tree));
+    expect(p.props.onUse).toHaveBeenCalledExactlyOnceWith({ provider: "claude", model: "claude-opus-5-5", effort: "max", modeId: null, featureValues: {} });
+  });
+});
+
+// ASMA-9127: the takeover's effects and host limits wait behind one labelled info control, collapsed until asked for.
+describe("ModelPicker note details", () => {
+  const SHORT = "Only this takeover · Defaults stay unchanged.";
+  const LINES = ["Saves a compact handoff, archives this session, then starts a new one that continues the task.", "SIMULATED: nothing leaves this page.",
+    "A governed seat is handed to its existing authority writer; until that writer accepts the handoff summary, the plugin retires nothing."];
+  const TOGGLE = "kontor-model-note-details-toggle", DETAILS = "kontor-model-note-details";
+  /** The picker as it renders: a closed Disclosure draws no children, unlike the shallow walk above. */
+  const draw = (node: unknown): Element[] => Array.isArray(node) ? node.flatMap(draw) : !isValidElement<Record<string, unknown>>(node) ? []
+    : node.type === Disclosure || (typeof node.type === "function" && DRAWN.has(node.type.name)) ? [node, ...draw((node.type as (props: object) => unknown)(node.props))] : [node, ...draw(node.props.children)];
+  const drawn = (p: ReturnType<typeof picker>) => draw(p.root);
+  const toggle = (p: ReturnType<typeof picker>) => drawn(p).find((node) => node.type === "Pressable" && node.props.testID === TOGGLE);
+  const details = (p: ReturnType<typeof picker>) => drawn(p).find((node) => node.props.testID === DETAILS);
+  /** Each shown line, in order: one Text per sentence. */
+  const lines = (p: ReturnType<typeof picker>) => draw(details(p)).filter((node) => node.type === "Text").map((node) => node.props.children);
+
+  it("shows the short line and no details until the info control is opened", () => {
+    const p = picker({ note: SHORT, noteDetails: LINES });
+    expect(drawn(p).find((node) => node.props.testID === "kontor-model-note")!.props.children).toBe(SHORT);
+    expect(toggle(p)!.props).toMatchObject({ accessibilityRole: "button", accessibilityLabel: "What a takeover does", accessibilityState: { expanded: false }, "aria-expanded": false });
+    expect(details(p)).toBeUndefined();
+    for (const line of LINES) expect(text(drawn(p))).not.toContain(line);
+  });
+
+  it("reveals every sentence verbatim, one per line, and hides them again", () => {
+    const p = picker({ note: SHORT, noteDetails: LINES });
+    press(toggle(p)); p.render();
+    expect(toggle(p)!.props).toMatchObject({ accessibilityState: { expanded: true }, "aria-expanded": true });
+    expect(lines(p)).toEqual(LINES);
+    expect(drawn(p).find((node) => node.props.testID === "kontor-model-note")!.props.children).toBe(SHORT);
+    press(toggle(p)); p.render();
+    expect(toggle(p)!.props).toMatchObject({ accessibilityState: { expanded: false }, "aria-expanded": false });
+    expect(details(p)).toBeUndefined();
+  });
+
+  it("leaves Auto, Use and Cancel as they were while the details are open", () => {
+    const p = picker({ note: SHORT, noteDetails: LINES });
+    press(toggle(p)); p.render();
+    expect(p.props.onAuto).not.toHaveBeenCalled();
+    expect(p.props.onUse).not.toHaveBeenCalled();
+    expect(p.props.onCancel).not.toHaveBeenCalled();
+    expect(auto(p.tree)!.props.accessibilityState).toEqual({ checked: true });
+    expect(use(p.tree).props).toMatchObject({ accessibilityLabel: "Take over 3", disabled: false });
+    press(use(p.tree));
+    expect(p.props.onAuto).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the mode row and its required choice independent of the details", async () => {
+    const p = picker({ providers: [CODEX, CLAUDE], note: SHORT, noteDetails: LINES, permissions: { inherited: null, provider: "claude" }, modeChoice: { source: "claude", mode: null },
+      subtitle: "For Claude seat", action: (alias) => `Take over${alias ? ` with ${alias}` : ""}` });
+    press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); p.render(); await settle(); p.render();
+    const mode = () => drawn(p).find((node) => node.type === "Pressable" && node.props.testID === "kontor-model-permissions")!;
+    expect(mode().props).toMatchObject({ accessibilityLabel: "Mode: Choose", accessibilityState: { expanded: false } });
+    press(toggle(p)); p.render();
+    expect(mode().props.accessibilityState).toEqual({ expanded: false });
+    expect(use(p.tree).props.disabled).toBe(true);
+    press(mode()); p.render();
+    expect(toggle(p)!.props.accessibilityState).toEqual({ expanded: true });
+    (drawn(p).find((node) => (node.type as { name?: string }).name === "Choices" && node.props.label === "Mode")!.props.onSelect as (id: string) => void)("full-access"); p.render();
+    expect(lines(p)).toEqual(LINES);
+    press(use(p.tree));
+    expect(p.props.onUse).toHaveBeenCalledExactlyOnceWith({ provider: "codex", model: "gpt-6-sol", effort: "high", modeId: "full-access", featureValues: {} });
+  });
+
+  it.each([["no details", undefined], ["empty details", []]] as const)("draws a note with %s as before, with no info control", (_, noteDetails) => {
+    const p = picker({ note: SHORT, noteDetails });
+    expect(drawn(p).find((node) => node.props.testID === "kontor-model-note")!.props.children).toBe(SHORT);
+    expect(drawn(p).find((node) => node.props.testID === TOGGLE)).toBeUndefined();
+    expect(details(p)).toBeUndefined();
   });
 });

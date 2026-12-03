@@ -62,6 +62,14 @@ export function deskName(projectName: string | null | undefined): string | null 
   return name || null;
 }
 
+/** The epic a native project's name makes it an epic project of, `ESW • ASMA-1` → `ASMA-1`; null for any other project. */
+export function epicProjectKey(projectName: string | null | undefined): string | null {
+  const parts = (projectName ?? "").split("•");
+  if (parts.length !== 2 || parts[0]!.trim().toUpperCase() !== "ESW") return null;
+  const key = parts[1]!.trim();
+  return JIRA_KEY_PATTERN.test(key) ? key : null;
+}
+
 export type DeskKind = "adam" | "tickets" | "pr-review" | "other";
 /** How a desk's start list is constrained: epics on ADAM, non-epic issues on TICKETS, ad hoc elsewhere. */
 export function deskKind(desk: string): DeskKind {
@@ -95,7 +103,7 @@ export const createProviderSchema = z.object({
   status: z.enum(["ready", "loading", "error", "unavailable", "disabled", "unknown"]),
   models: z.array(z.object({ id, label: z.string(), efforts: z.array(z.object({ id, label: z.string() })), defaultEffort: z.string().nullable() })),
   defaultModel: z.string().nullable(),
-  modes: z.array(z.object({ id, label: z.string(), dangerous: z.boolean() })),
+  modes: z.array(z.object({ id, label: z.string(), dangerous: z.boolean(), description: z.string().nullable().optional(), icon: z.string().nullable().optional(), colorTier: z.string().nullable().optional() })),
   defaultMode: z.string().nullable(),
 }).strict();
 export type CreateProvider = z.infer<typeof createProviderSchema>;
@@ -105,7 +113,7 @@ export type ProviderSnapshotEntry = {
   provider: string; label?: string | null; enabled?: boolean | null; status?: string | null; error?: string | null; defaultModeId?: string | null;
   models?: readonly { id: string; label: string; isDefault?: boolean | null; isSelectable?: boolean | null; defaultThinkingOptionId?: string | null;
     thinkingOptions?: readonly { id: string; label: string; isDefault?: boolean | null }[] | null }[] | null;
-  modes?: readonly { id: string; label: string; colorTier?: string | null }[] | null;
+  modes?: readonly { id: string; label: string; description?: string | null; icon?: string | null; colorTier?: string | null }[] | null;
 };
 
 /** The host's providers as choices. Only a model the catalog flags is a provider's default; none flagged is null, never the first listed. */
@@ -124,7 +132,7 @@ export function createProviders(snapshot: { entries: readonly ProviderSnapshotEn
     return { id: entry.provider, label: entry.label ?? entry.provider, available: note === null, status, note,
       persona: PERSONA_PROVIDERS.includes(entry.provider) ? "supported" as const : "unverified" as const, models,
       defaultModel: selectable.find((model) => model.isDefault)?.id ?? null,
-      modes: (entry.modes ?? []).map((mode) => ({ id: mode.id, label: mode.label, dangerous: mode.colorTier === "dangerous" })),
+      modes: (entry.modes ?? []).map((mode) => ({ id: mode.id, label: mode.label, dangerous: mode.colorTier === "dangerous", description: mode.description, icon: mode.icon, colorTier: mode.colorTier })),
       defaultMode: entry.defaultModeId ?? null };
   });
 }
@@ -171,9 +179,9 @@ export function issueDesk<D extends Pick<CreateDesk, "project" | "kind">>(desks:
 }
 
 /**
- * - `verified`: the host's readback of the new session matches every requested field.
- * - `differences`: created; the readback differs in the listed fields.
- * - `unknown`: dispatched, but neither a reply nor a readback confirmed the effect. Do not retry; Check.
+ * - `verified`: the host's readback of the new session matches every requested field (and bootstrap delivery when required).
+ * - `differences`: created; the readback differs in the listed fields. Check returns the same outcome; it does not upgrade to verified.
+ * - `unknown`: dispatched, but neither a reply nor a readback confirmed the effect. Do not retry; Check may re-read the host.
  * - `refused`: nothing was dispatched.
  */
 export const createOutcomeSchema = z.object({
@@ -220,6 +228,8 @@ export const createScopeSchema = z.object({
   issueKey: z.string().max(200).optional(),
   /** The picker's selected Jira class, filtered before the 50-slot cap. */
   issueClass: z.enum(JIRA_ISSUE_CLASSES).optional(),
+  /** Whether a harness whose own list changes between sessions must be re-read; default true. A Jira search reuses the list. */
+  freshCatalog: z.boolean().optional(),
 }).strict();
 export type CreateScope = z.infer<typeof createScopeSchema>;
 
@@ -229,9 +239,40 @@ export const createFeatureSchema = z.union([
   z.object({ type: z.literal("select"), id, label: z.string(), value: z.string().nullable(), options: z.array(z.object({ id, label: z.string(), isDefault: z.boolean() }).strict()) }).strict(),
 ]);
 export type CreateFeature = z.infer<typeof createFeatureSchema>;
+/**
+ * Why a setting id cannot cross the host protocol, or null. The resolved SDK builds its `featureValues` record by
+ * assignment, which drops an own `__proto__` key; that id is refused at every boundary instead of being silently
+ * lost. Every other id is carried as an own data property. The contract test runs every admitted id through the
+ * resolved SDK schema, so a future dropped id fails a test here rather than disappearing.
+ */
+export function settingIdProblem(id: string): string | null {
+  return id === "__proto__" ? `Setting ${id} cannot cross the host protocol; its value would be dropped.` : null;
+}
+
 /** Only listed features with an offered value; the server checks them again and the readback confirms each one. */
-export const featureValuesSchema = z.record(id, z.union([z.string().min(1).max(200), z.boolean()]));
-export type FeatureValues = z.infer<typeof featureValuesSchema>;
+const featureValueSchema = z.union([z.string().min(1).max(200), z.boolean()]);
+/**
+ * A plain record of setting values, keyed by setting id. The shape check keeps the former record rejection: arrays,
+ * primitives, dates, maps, sets and boxed primitives are not records. It passes the raw object through, so the
+ * transform below still sees an own `__proto__` key and can refuse it.
+ */
+export type FeatureValues = Record<string, string | boolean>;
+const settingValuesRecord = z.custom<Record<string, unknown>>((value) =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+  && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null),
+  "Setting values must be a plain record.");
+export const featureValuesSchema: z.ZodType<FeatureValues, Record<string, unknown>> = settingValuesRecord.transform((input, ctx): FeatureValues => {
+  const entries: [string, string | boolean][] = [];
+  for (const key of Object.keys(input)) {
+    const idProblem = settingIdProblem(key);
+    if (idProblem) { ctx.addIssue({ code: "custom", message: idProblem }); continue; }
+    if (!id.safeParse(key).success) { ctx.addIssue({ code: "custom", message: `Setting id ${key} is not valid.` }); continue; }
+    const value = featureValueSchema.safeParse((input as Record<string, unknown>)[key]);
+    if (!value.success) { ctx.addIssue({ code: "custom", message: `Setting ${key} is not a string or boolean.` }); continue; }
+    entries.push([key, value.data]);
+  }
+  return Object.fromEntries(entries);
+});
 export const createFeaturesSchema = z.object({ features: z.array(createFeatureSchema), problem: z.string().nullable() }).strict();
 
 /** The value a feature takes when the request names none: its own current value. */
@@ -242,6 +283,8 @@ export function featureDefault(feature: CreateFeature): string | boolean | null 
 /** Why these values cannot be sent for these listed features, or null. */
 export function featureValuesProblem(features: readonly CreateFeature[], values: FeatureValues): string | null {
   for (const [key, value] of Object.entries(values)) {
+    const idProblem = settingIdProblem(key);
+    if (idProblem) return idProblem;
     const feature = features.find((entry) => entry.id === key);
     if (!feature) return `Setting ${key} is not offered for this model.`;
     if (feature.type === "toggle" ? typeof value !== "boolean" : typeof value !== "string" || !feature.options.some((option) => option.id === value)) return `${feature.label} ${String(value)} is not offered for this model.`;
@@ -258,26 +301,41 @@ export function settingLabel(known: readonly CreateFeature[], key: string, value
 
 /** The values these listed features offer, and the labels of those they do not, which a change of model drops. */
 export function keptFeatureValues(features: readonly CreateFeature[], values: FeatureValues, known: readonly CreateFeature[] = features): { kept: FeatureValues; dropped: string[] } {
-  const kept: FeatureValues = {}, dropped: string[] = [];
+  const kept: [string, string | boolean][] = [], dropped: string[] = [];
   for (const [key, value] of Object.entries(values)) {
-    if (!featureValuesProblem(features, { [key]: value })) kept[key] = value;
+    if (!featureValuesProblem(features, { [key]: value })) kept.push([key, value]);
     else dropped.push(settingLabel(known, key, value));
   }
-  return { kept, dropped };
+  // Ordinary owned setting ids are carried as own data properties; `__proto__` is refused by settingIdProblem
+  // with a named problem, so a refused value is named in `dropped` rather than silently swallowed.
+  return { kept: Object.fromEntries(kept), dropped };
 }
 
 /**
- * Why a successor on `destination` cannot keep a seat's permission mode, or null. Modes are provider-specific: a mode
- * id another provider also lists is not shown to grant the same rights, so only the seat's own provider, listing that
+ * Why a destination cannot inherit the source operating mode, or null. Modes are provider-specific: a mode
+ * id another provider also lists does not establish equivalent behavior or permissions, so only the seat's own provider, listing that
  * exact mode, keeps it. No mapping between providers is qualified. A mode the seat never reported is missing evidence,
  * not a match: nothing can be kept that was never read.
  */
 export function inheritedModeProblem(providers: readonly CreateProvider[], source: string, mode: string | null, destination: string): string | null {
   const target = providers.find((entry) => entry.id === destination), label = target?.label ?? destination;
-  if (destination !== source) return `${label} cannot keep this seat's permissions (${mode ?? "not reported"} on ${source}): no permission mapping between providers is qualified.`;
-  if (mode === null) return `${label} cannot keep this seat's permissions: its permission mode was not reported, so the new session's permissions cannot be confirmed.`;
-  if (!target?.modes.some((entry) => entry.id === mode)) return `${label} does not list this seat's permission mode ${mode}, so it cannot be kept.`;
+  if (destination !== source) return `${label} cannot inherit operating mode ${mode ?? "not reported"} from ${source}. Cross-provider mode and permission equivalence must be verified by the host.`;
+  if (mode === null) return `${label}: the source operating mode was not reported, so its inherited mode cannot be confirmed.`;
+  if (!target?.modes.some((entry) => entry.id === mode)) return `${label} does not list the source operating mode ${mode}, so it cannot be inherited.`;
   return null;
+}
+
+/**
+ * The successor's operating mode for one takeover: inherit the source's own provider's mode, or require the operator
+ * to choose one for this takeover. The reason is the inheritance rule's own reason, so the picker and the operation
+ * that opens it say the same thing. Nothing is defaulted or mapped across providers.
+ */
+export type TakeoverModeChoice = { readonly kind: "inherit"; readonly mode: string } | { readonly kind: "require"; readonly reason: string };
+
+export function takeoverModeChoice(providers: readonly CreateProvider[], source: string, mode: string | null, destination: string): TakeoverModeChoice {
+  const problem = inheritedModeProblem(providers, source, mode, destination);
+  if (!problem && mode !== null) return { kind: "inherit", mode };
+  return { kind: "require", reason: problem ?? `${source}: the source operating mode was not reported, so an operating mode must be chosen.` };
 }
 
 export const createRequestSchema = z.object({

@@ -40,7 +40,7 @@ const { harness, fake } = vi.hoisted(() => {
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), useContext: () => null, memo: (component: unknown) => component,
   useCallback: harness.useCallback, useEffect: harness.useEffect, useLayoutEffect: harness.useEffect, useMemo: harness.useMemo, useRef: harness.useRef, useState: harness.useState,
   useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read() }));
-vi.mock("react-native", () => ({
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
   AccessibilityInfo: { addEventListener: () => ({ remove: () => undefined }), isReduceMotionEnabled: async () => false, isScreenReaderEnabled: async () => false },
   ActivityIndicator: "ActivityIndicator", Animated: { Value: class { setValue() {} stopAnimation() {} }, View: "Animated.View", timing: () => ({ start: (done?: () => void) => done?.(), stop: () => undefined }) },
   PanResponder: { create: () => ({ panHandlers: {} }) }, Platform: { OS: "web" }, Pressable: "Pressable", Text: "Text", View: "View",
@@ -452,5 +452,9 @@ describe("row note density", () => {
     const missing = { ...sessionEntry("gone", { requiresAttention: true, title: "TPM • X • topic", labels: { role: "lsa" } }), availability: fresh("gone", "missing") };
     expect(sessionRowExtras(missing, "Desk").note).toBe("title says TPM · Native record absent · check availability to retry");
     expect(sessionRowExtras(sessionEntry("old", { archivedAt: "2026-10-20T00:00:00.000Z" }), "Desk").note).toBe("Archived");
+  });
+
+  it("leaves reported background work to the shared dense row instead of repeating it in the note", () => {
+    expect(sessionRowExtras(sessionEntry("bg", { backgroundWork: { count: 2, runningCount: 1 } }), "Desk").note).toBeNull();
   });
 });

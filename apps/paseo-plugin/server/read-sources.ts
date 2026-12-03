@@ -11,6 +11,7 @@ import { canonicalGraphSchema, EPIC_IDENTITY_SCHEMA, epicIdentitySchema, jiraHis
   sourceSummarySchema, workstreamRegistrySchema, type ReadSourceSummary, type SourceRead, type SourceSummaryRead, type WorkstreamRegistry } from "../shared/read-sources";
 import { GRAPH_FENCE, planMetadata } from "./plan-metadata";
 import type { organizationSettingsSchema } from "../shared/organization";
+import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -59,8 +60,8 @@ export function sourceCatalog(raw = process.env.KONTOR_PLUGIN_READ_SOURCES): Sou
     if (descriptor !== undefined) closeSync(descriptor);
   }
 }
-const sha256 = (data: string) => createHash("sha256").update(data).digest("hex");
-export async function boundedRead(path: string): Promise<string> {
+const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
+async function boundedReadBytes(path: string): Promise<Buffer> {
   const handle = await open(path, "r");
   try {
     const info = await handle.stat();
@@ -68,8 +69,11 @@ export async function boundedRead(path: string): Promise<string> {
     const buffer = Buffer.alloc(MAX_BYTES + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     if (bytesRead > MAX_BYTES) throw new Error("Source exceeds 2 MiB");
-    return buffer.subarray(0, bytesRead).toString("utf8");
+    return buffer.subarray(0, bytesRead);
   } finally { await handle.close(); }
+}
+export async function boundedRead(path: string): Promise<string> {
+  return (await boundedReadBytes(path)).toString("utf8");
 }
 export type ExportPlan = (path: string) => Promise<string>;
 /** One bounded authoritative file, refreshed with the catalog; no filesystem discovery in the UI. */
@@ -89,17 +93,18 @@ export async function readWorkstreamRegistry(workspace = process.env.KONTOR_PLUG
     }
     if (!workspace || !isAbsolute(workspace)) throw new Error("Configure an absolute workspace root in KONTOR_PLUGIN_ASMA_WORKSPACE or plugin-config/kontor/registry.json");
     result.path = join(workspace, "config/orchestration/workstreams.yml");
-    const content = await boundedRead(result.path);
+    const bytes = await boundedReadBytes(result.path);
+    const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const document = parseDocument(content);
     if (document.errors.length) throw new Error(`Workstream registry must be valid YAML and must not repeat keys: ${document.errors.map((error) => error.message).join("; ")}`);
     const raw = z.object({ schema_version: z.literal(1), workstreams: workstreamRegistrySchema.shape.workstreams, desks: workstreamRegistrySchema.shape.desks }).parse(document.toJS());
-    return { ...result, workstreams: raw.workstreams, desks: raw.desks, revision: sha256(content) };
+    return { ...result, workstreams: raw.workstreams, desks: raw.desks, revision: sha256(bytes) };
   } catch (error) { result.diagnostics.push(`Workstream registry unavailable: ${error instanceof Error ? error.message : String(error)}`); return result; }
 }
 const exportPlan: ExportPlan = async (path) => {
   const workspace = process.env.KONTOR_PLUGIN_ASMA_WORKSPACE?.trim();
   if (workspace && !isAbsolute(workspace)) throw new Error("KONTOR_PLUGIN_ASMA_WORKSPACE must be an absolute host-side path");
-  const result = await execute("asma", ["plan", "export", path], {
+  const result = await execute(await resolveAsmaCommand(), ["plan", "export", path], {
     // A documentation checkout need not contain the installed plan validator.
     // Use the host's configured ASMA workspace, never a client-selected cwd.
     cwd: workspace || undefined, timeout: 15_000, maxBuffer: MAX_BYTES, encoding: "utf8",

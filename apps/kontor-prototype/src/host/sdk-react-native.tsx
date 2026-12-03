@@ -6,13 +6,18 @@
  */
 import { forwardRef, useSyncExternalStore, type ReactNode } from "react";
 import * as Lucide from "lucide-react";
-import { FlatList as WebFlatList, Modal as WebModal, Pressable, ScrollView as WebScrollView, Text, TextInput as WebTextInput, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native-web";
+import { FlatList as WebFlatList, Modal as WebModal, Pressable, ScrollView as WebScrollView, Text, useWindowDimensions, View, type StyleProp, type ViewStyle } from "react-native-web";
+import { TextInput as ScaledTextInput } from "./react-native";
 import { shellColors } from "./theme";
 import { logHostEvent } from "./event-log";
 
-export function Icon({ name, size = 16, color }: { name: string; size?: number; color?: string }) {
+export function Icon({ name, icon, size = 16, color }: { name?: string; icon?: { svg: string }; size?: number; color?: string }) {
+  // Inline plugin SVG: the host renders it through SvgXml with width/height = size and the markup's own viewBox.
+  if (icon && typeof icon.svg === "string") {
+    return <div aria-hidden="true" style={{ width: size, height: size, display: "inline-flex", alignItems: "center", justifyContent: "center" }} dangerouslySetInnerHTML={{ __html: icon.svg }} />;
+  }
   // Canonical names first, then lucide's exported aliases (Building2 is an alias of Building in 1.50).
-  const Glyph = (Lucide.icons as Record<string, typeof Lucide.Building>)[name] ?? (Lucide as unknown as Record<string, typeof Lucide.Building | undefined>)[name];
+  const Glyph = name ? ((Lucide.icons as Record<string, typeof Lucide.Building>)[name] ?? (Lucide as unknown as Record<string, typeof Lucide.Building | undefined>)[name]) : undefined;
   if (!Glyph) return <View style={{ width: size, height: size }} />;
   return <Glyph size={size} color={color} strokeWidth={2} aria-hidden />;
 }
@@ -78,7 +83,7 @@ export function useRevealedText(text: string): string { return text; }
 export const ScrollView = WebScrollView;
 export const FlatList = WebFlatList;
 export const TextInput = forwardRef<unknown, Record<string, unknown>>(function TextInput(props, ref) {
-  return <WebTextInput ref={ref as never} {...props} />;
+  return <ScaledTextInput ref={ref as never} {...props} />;
 });
 
 /** Logs the write; with `clipboard=denied` in the page URL it is refused, as a host whose clipboard refuses writes would. */
@@ -87,5 +92,7 @@ export async function copyText(text: string): Promise<void> {
     logHostEvent("copyText", `SIMULATED: the clipboard refused a write of ${text.length} characters`);
     throw new Error("SIMULATED: the clipboard refused the write");
   }
-  logHostEvent("copyText", `${text.length} characters`);
+  if (typeof navigator.clipboard?.writeText !== "function") throw new Error("Browser clipboard is unavailable");
+  await navigator.clipboard.writeText(text);
+  logHostEvent("copyText", `${text.length} characters written by browser clipboard adapter`);
 }

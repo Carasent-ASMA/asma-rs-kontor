@@ -6,7 +6,7 @@ import type { PaseoAgentListResult } from "@getpaseo/client";
 import type { KontorPluginConfig } from "./config";
 import { PASEO_DIRECT_ORCHESTRATION, hasKontorLabels, parent, seatBinding } from "./labels";
 import { observeRefusal, type RefusalAgent, type RefusalObservation } from "../shared/provider-block";
-import { CREATE_REQUEST_LABEL } from "../shared/session-create";
+import { CREATE_REQUEST_LABEL, featureValuesSchema, settingIdProblem, type FeatureValues } from "../shared/session-create";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -115,11 +115,25 @@ function routeObservationState(entry: ProviderRouteSnapshot["entries"][number], 
 /** Configured native account aliases from operator fleet `domains.accounts`; not activation or availability proof. */
 export type ConfiguredAccountCatalog = { accounts: ReadonlySet<string>; revision: string };
 
-/** Builds the account-alias allowlist from trusted operator fleet domains; conflicting duplicates fail closed. */
-export function configuredAccountCatalogFromFleet(domains: readonly { accounts: readonly string[] }[], revision: string): ConfiguredAccountCatalog | null {
-  const list = domains.flatMap((domain) => domain.accounts);
-  if (!list.length || new Set(list).size !== list.length) return null;
-  return { accounts: new Set(list), revision };
+/**
+ * Builds the account-alias allowlist from trusted operator fleet domains. One credential may serve several
+ * model-prefix domains, so a repeated alias is accepted when every occurrence names the same provider; a
+ * repeated alias under different providers is ambiguous and fails closed. A missing provider is one group so
+ * callers that only know account aliases keep their previous behaviour.
+ */
+export function configuredAccountCatalogFromFleet(
+  domains: readonly { provider?: string | null; accounts: readonly string[] }[],
+  revision: string,
+): ConfiguredAccountCatalog | null {
+  const providers = new Map<string, string | null>();
+  for (const domain of domains) {
+    const provider = domain.provider ?? null;
+    for (const account of domain.accounts) {
+      if (providers.has(account) && providers.get(account) !== provider) return null;
+      providers.set(account, provider);
+    }
+  }
+  return providers.size ? { accounts: new Set(providers.keys()), revision } : null;
 }
 
 function qualifiedSnapshotTiming(snapshot: ProviderRouteSnapshot, asOfMs: number): { observedAt: string; revision: string } | null {
@@ -235,10 +249,10 @@ const takeoverSpecPin = (spec: { effectValidity?: unknown }) => {
 /** Continuity facts apply pins; observation time is freshness-only at assess/apply. */
 export type TakeoverContinuitySemantics = Pick<
   import("./session-lifecycle.js").TakeoverContinuity,
-  "agentId" | "requestId" | "revision" | "surface" | "wakes" | "owner"
+  "agentId" | "requestId" | "revision" | "surface" | "wakes" | "wakeHost" | "owner"
 >;
 export function takeoverContinuitySemantics(receipt: TakeoverContinuitySemantics): TakeoverContinuitySemantics {
-  return { agentId: receipt.agentId, requestId: receipt.requestId, revision: receipt.revision, surface: receipt.surface, wakes: receipt.wakes, owner: receipt.owner };
+  return { agentId: receipt.agentId, requestId: receipt.requestId, revision: receipt.revision, surface: receipt.surface, wakes: receipt.wakes, wakeHost: receipt.wakeHost ?? null, owner: receipt.owner };
 }
 export function takeoverContinuitySemanticsMatch(left: TakeoverContinuitySemantics, right: TakeoverContinuitySemantics): boolean {
   return isDeepStrictEqual(takeoverContinuitySemantics(left), takeoverContinuitySemantics(right));
@@ -248,14 +262,15 @@ export function takeoverContinuitySemanticsMatch(left: TakeoverContinuitySemanti
 export function takeoverPinnedMatches(reviewed: {
   predecessor: string; owner: TakeoverAdapter; ownerRevision: string | null; created: string | null; bindingKey: string;
   route: Pick<TakeoverRoute, "provenance" | "selected" | "considered" | "validity">; evidence: string; continuity: unknown;
-  spec: { effectValidity?: unknown };
+  spec: { effectValidity?: unknown }; sourceSettings?: string | null;
 }, current: {
   predecessor: string; owner: TakeoverAdapter; ownerRevision: string | null; created: string | null; bindingKey: string;
   route: Pick<TakeoverRoute, "provenance" | "selected" | "considered" | "validity">; evidence: string; continuity: unknown;
-  spec: { effectValidity?: unknown };
+  spec: { effectValidity?: unknown }; sourceSettings?: string | null;
 }): boolean {
   if (reviewed.predecessor !== current.predecessor || reviewed.bindingKey !== current.bindingKey) return false;
   if (reviewed.created !== current.created || reviewed.ownerRevision !== current.ownerRevision) return false;
+  if ((reviewed.sourceSettings ?? null) !== (current.sourceSettings ?? null)) return false;
   if (!isDeepStrictEqual(reviewed.owner, current.owner)) return false;
   if (!takeoverContinuitySemanticsMatch(reviewed.continuity as TakeoverContinuitySemantics, current.continuity as TakeoverContinuitySemantics)) return false;
   if (!isDeepStrictEqual(reviewed.route.provenance, current.route.provenance)) return false;
@@ -263,6 +278,28 @@ export function takeoverPinnedMatches(reviewed: {
   if (!isDeepStrictEqual(reviewed.route.considered, current.route.considered)) return false;
   if (reviewed.evidence !== current.evidence) return false;
   return isDeepStrictEqual(takeoverSpecPin(reviewed.spec), takeoverSpecPin(current.spec));
+}
+
+/**
+ * The source's listed model settings as create values. The snapshot exposes only these settings; it does not expose
+ * MCP servers or provider-native options, so those are never guessed. A select with no current value is omitted, and
+ * the result is validated against the create contract before it can be pinned.
+ */
+export function sourceFeatureValues(agent: Pick<Agent, "features">): { values: FeatureValues | null; problem: string | null } {
+  // Entries are collected first and built into own data properties, so a prototype-named setting survives the
+  // builder. An id the host protocol cannot carry is a named problem, never a silent omission.
+  const entries: [string, string | boolean][] = [];
+  for (const feature of agent.features ?? []) {
+    if (feature.type === "toggle") entries.push([feature.id, feature.value]);
+    else if (feature.value !== null) entries.push([feature.id, feature.value]);
+  }
+  for (const [id] of entries) {
+    const idProblem = settingIdProblem(id);
+    if (idProblem) return { values: null, problem: idProblem };
+  }
+  const parsed = featureValuesSchema.safeParse(Object.fromEntries(entries));
+  if (!parsed.success) return { values: null, problem: "This session's listed model settings do not match the host's create contract, so its configuration cannot be carried." };
+  return { values: Object.keys(parsed.data).length ? parsed.data : null, problem: null };
 }
 
 const TOOL = "kontor_fleet_policy_resolve";
@@ -296,6 +333,59 @@ export type TakeoverRoute = {
 const view = (route: z.infer<typeof routeSchema>): RouteView =>
   ({ account: route.rung.provider, model: route.rung.model, effort: route.rung.effort ?? null, vendor: route.vendor, step: route.step, subStep: route.sub_step });
 const without = (state: "refused" | "unknown", message: string): TakeoverRoute => ({ state, message, provenance: null, selected: null, validity: null, considered: [], digest: null });
+
+/** A model the operator picked for this one takeover; Auto uses the configured chain instead. */
+export const explicitTakeoverRouteSchema = z.object({
+  provider: z.string().min(1).max(200), model: z.string().min(1).max(200), effort: z.string().min(1).max(200).nullable(),
+  /** The successor's operating mode for this takeover when the source's own mode cannot be inherited. */
+  mode: z.string().min(1).max(200).optional(),
+  featureValues: featureValuesSchema.optional(),
+}).strict();
+export type ExplicitTakeoverRoute = z.infer<typeof explicitTakeoverRouteSchema>;
+export type ExplicitTakeoverSelection = { route: TakeoverRoute; featureValues?: ExplicitTakeoverRoute["featureValues"] };
+
+/**
+ * Validates an explicit model selection against the same host provider snapshot session creation reads. The successor's
+ * effective operating mode must be one the provider lists; no read-only or other invented mode is substituted. A missing
+ * or unlisted mode is a concrete host-capability answer, not a role or state prohibition. `inherited` says whether that
+ * mode came from the source's own provider; when the operator chose it for this takeover, the message says so.
+ */
+export function explicitTakeoverRoute(health: RouteHealth, choice: ExplicitTakeoverRoute, mode: string, nowMs = Date.now(), inherited = true): ExplicitTakeoverSelection | { problem: string } {
+  const routeName = `${choice.provider}/${choice.model}`;
+  const observations = health.observations.filter((observation) => observation.account === choice.provider && observation.model === choice.model
+    && (choice.effort === null || observation.effort === choice.effort));
+  if (!observations.length) return { problem: `The host does not offer ${routeName}${choice.effort ? ` at ${choice.effort}` : ""} on this checkout and permission mode. Nothing is chosen.` };
+  if (health.mode && health.mode !== mode) return { problem: `The host route evidence names permission mode ${health.mode}, not this session's ${mode}. Nothing is chosen.` };
+  const available = observations.find((observation) => observation.state === "available");
+  if (!available) return { problem: `The host lists ${routeName}${choice.effort ? ` at ${choice.effort}` : ""} but reports it unavailable or unobserved (${[...new Set(observations.map((entry) => entry.state))].join(", ")}). Nothing is chosen.` };
+  const observed = Date.parse(available.observed_at), end = observed + health.max_age_seconds * 1000;
+  // The observation's own clock, not the resolver's as_of, decides whether this picked route is fresh.
+  if (!Number.isFinite(observed) || observed > nowMs) return { problem: "The host route observation for the selected model is dated in the future or has no valid time. Nothing is chosen." };
+  if (nowMs - observed > health.max_age_seconds * 1000) return { problem: `The host route observation for ${routeName} is ${Math.round((nowMs - observed) / 1000)} s old, beyond its ${health.max_age_seconds} s window. Nothing is chosen.` };
+  if (!available.revision.trim()) return { problem: "The host route observation for the selected model has no revision. Nothing is chosen." };
+  const selected: RouteView = { account: choice.provider, model: choice.model, effort: choice.effort, vendor: choice.provider, step: 0, subStep: 0 };
+  // Semantic identity only: a transport requestId or a later observation clock does not change which route was picked.
+  const semantic = { kind: "explicit", account: selected.account, model: selected.model, effort: selected.effort, mode };
+  const digest = createHash("sha256").update(JSON.stringify(semantic)).digest("hex");
+  const provenance = { policyHash: digest, bindingKey: "explicit", chain: `selected ${routeName}` };
+  return {
+    route: {
+      state: "selected",
+      message: inherited
+        ? `Takes over on the selected ${routeName}${choice.effort ? ` at ${choice.effort}` : ""}, using this session's permission mode ${mode}.`
+        : `Takes over on the selected ${routeName}${choice.effort ? ` at ${choice.effort}` : ""}, starting in operating mode ${mode}, chosen for this takeover because this session's permission mode could not be inherited.`,
+      provenance, selected,
+      validity: { observedAt: resolverInstant(observed), validUntil: resolverInstant(end) },
+      considered: observations.filter((observation) => observation !== available).map((observation) => ({
+        account: observation.account, model: observation.model, effort: observation.effort ?? null, vendor: observation.account, step: 0, subStep: 0,
+        excluded: `route_${observation.state}`,
+      })),
+      digest,
+    },
+    ...(choice.featureValues && Object.keys(choice.featureValues).length ? { featureValues: choice.featureValues } : {}),
+  };
+}
+
 
 /** Runs the command and answers its one document, whatever exit code carries it; a signal, spawn or size failure rejects. */
 export type ResolverRun = (command: string, args: string[]) => Promise<string>;

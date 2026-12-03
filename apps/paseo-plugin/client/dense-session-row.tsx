@@ -5,11 +5,12 @@ import { useActionHelp } from "./control-help";
 import { spaceActivates, type Colors } from "./page-controls";
 import type { DirectoryEntry } from "./session-directory";
 import { sessionState, STATE_LABELS } from "./session-organization";
-import { compactAge, lastActivity, rowOrigin, tokenTotals, type SessionTotals } from "./session-row-format";
+import { compactAge, lastActivity, rowOrigin, recordedChildUsageCompact, tokenTotals, type SessionTotals } from "./session-row-format";
 import { SessionStateMarker } from "./session-state-marker";
 import { readableInk } from "./session-status-ink";
 import { exactTime, parseTime, type Clock } from "./session-time";
 import { rowModel } from "./session-usage";
+import { backgroundWorkLabel } from "./session-view";
 import { VendorMark, vendorName } from "./vendor-mark";
 
 /** Two taps on the state icon within this window enter selection; one tap waits it out, then opens. */
@@ -82,7 +83,10 @@ export function DenseSessionRow({ entry, colors, clock, opened, current = false,
   const { title, origin } = rowOrigin(entry, clock.now);
   const model = rowModel(entry);
   const tokens = tokenTotals(totals);
+  const recordedChild = recordedChildUsageCompact(totals);
   const times = rowTimes(entry, opened, clock);
+  const catalogCopy = entry.catalogCopyAt ? `catalog copy · as of ${entry.catalogCopyAt}` : null;
+  const visibleNote = [backgroundWorkLabel(entry), note, catalogCopy].filter(Boolean).join(" · ") || null;
   const openedAge = current ? "now" : compactAge(opened, clock.now);
   const stateHelp = useActionHelp(`${STATE_LABELS[state]}. ${times}.${onSelectStart ? " Double-tap to select sessions." : ""}`);
   // A single tap on the state icon opens only after the double-tap window. Any press on any row drops that open; a
@@ -100,7 +104,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, current = false,
   const choice = mode.kind === "open" ? null : mode.selected;
   const unavailable = mode.kind === "open" ? null : mode.unavailable ?? null;
   const spoken = [`${entry.title}. ${STATE_LABELS[state]}. ${origin.join(", ")}. ${vendorName(model.vendor)} ${model.full}${model.effort ? `, effort ${model.effort}` : ""}. ${tokens.spoken}. ${times}.`,
-    note, spokenDetail, unavailable].filter(Boolean).join(" ");
+    visibleNote, spokenDetail, unavailable].filter(Boolean).join(" ");
   const press = ({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => ({
     flex: 1, minWidth: 0, minHeight: TARGET, flexDirection: "row" as const, alignItems: "center" as const, gap: 8, paddingVertical: 3, paddingRight: 4, borderRadius: 6,
     borderWidth: 1, borderColor: focused ? colors.foreground : "transparent",
@@ -113,7 +117,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, current = false,
     <Pressable {...stateHelp.bindings} testID="session-row-state" accessibilityRole="button"
       accessibilityLabel={`${STATE_LABELS[state]}: ${entry.title}`} accessibilityHint={onSelectStart ? "Double-tap to select sessions" : undefined}
       onPress={tapState} style={{ width: TARGET, minHeight: TARGET, alignItems: "center", justifyContent: "center" }}>
-      <SessionStateMarker state={state} colors={colors} size={22} />
+      <SessionStateMarker state={state} colors={colors} size={22} session />
     </Pressable>
     <Pressable testID="session-row-body" role={mode.kind === "open" ? "button" : mode.kind === "select" ? "checkbox" : "radio"}
       accessibilityLabel={spoken} aria-checked={choice ?? undefined} aria-disabled={unavailable ? true : undefined}
@@ -129,11 +133,11 @@ export function DenseSessionRow({ entry, colors, clock, opened, current = false,
         {origin.length ? <Text testID="session-row-origin" numberOfLines={1} style={{ ...ORIGIN, color: colors.foregroundMuted }}>{origin.join(" · ")}</Text> : null}
         <View testID="session-row-model" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           <VendorMark vendor={model.vendor} size={9} colors={colors} />
-          <Text numberOfLines={1} style={{ ...MODEL, flexShrink: 1, color: colors.foreground, fontVariant: ["tabular-nums"] }}>{[model.alias, model.effort].filter(Boolean).join(" · ")}</Text>
+          <Text numberOfLines={1} style={{ ...MODEL, minWidth: 0, flexShrink: 1, color: colors.foreground, fontVariant: ["tabular-nums"] }}>{[model.alias, model.effort].filter(Boolean).join(" · ")}</Text>
           <View style={{ flex: 1 }} />
-          <Text testID="session-row-tokens" style={{ ...MODEL, color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{tokens.input}   {tokens.output}</Text>
+          <Text testID="session-row-tokens" numberOfLines={1} style={{ ...MODEL, flexShrink: 0, color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{recordedChild ?? `${tokens.input}   ${tokens.output}`}</Text>
         </View>
-        {note ? <Text testID="session-row-note" numberOfLines={1} style={{ ...MODEL, color: colors.foregroundMuted }}>{note}</Text> : null}
+        {visibleNote ? <Text testID="session-row-note" numberOfLines={1} style={{ ...MODEL, color: colors.foregroundMuted }}>{visibleNote}</Text> : null}
       </View>
       {/* Inside the body, so tapping the visible box or radio is the same single toggle or choice as the row. */}
       {mode.kind === "open" ? null : <View testID="session-row-choice" importantForAccessibility="no" accessibilityElementsHidden style={{ width: 36, alignSelf: "stretch", alignItems: "center", justifyContent: "center", opacity: unavailable ? 0.4 : 1 }}>

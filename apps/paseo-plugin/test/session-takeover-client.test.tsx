@@ -33,7 +33,7 @@ const review = (agentId: string, state: TakeoverReview["state"] = "ready", patch
   ...patch,
 });
 const outcome = (agentId: string, state: TakeoverOutcome["state"], phase: TakeoverOutcome["phase"] = "done", next: TakeoverOutcome["next"] = "review"): TakeoverOutcome => ({
-  reviewId: reviewId(agentId), revision: 2, agentId, state, phase, message: `Fixture outcome ${state}.`, successor: null, next, checkedAt: "2026-10-26T09:01:00Z" });
+  reviewId: reviewId(agentId), revision: 2, agentId, state, phase, message: `Fixture outcome ${state}.`, successor: state === "succeeded" ? { requestId: "00000000-0000-4000-8000-0000000000f1", agentId: `replacement-${agentId}`, title: `Seat ${agentId}` } : null, next, checkedAt: "2026-10-26T09:01:00Z" });
 const entries = (...ids: string[]) => ids.map((id) => ({ id, title: `Seat ${id}` }));
 
 beforeEach(() => {
@@ -58,7 +58,7 @@ describe("takeover results", () => {
     expect(reviewResult(seat("a"), review("a", "blocked"))).toMatchObject({ state: "kept", line: "No available model · Original kept", detail: `Fixture review blocked. ${same}`, model: "S6.1", reviewId: reviewId("a"), next: "none" });
     expect(reviewResult(seat("a"), review("a", "refused", { successor: null }))).toMatchObject({ state: "kept", line: "Not started · Original kept", detail: `Fixture review refused. ${same}`, model: null, next: "none" });
     expect(reviewResult(seat("a"), review("a", "choose", { successor: null }))).toMatchObject({ state: "kept", next: "none",
-      detail: `Fixture review choose. This seat has no recorded chain and Take over here cannot choose one. ${same}` });
+      detail: `Fixture review choose. Choose a replacement model from the Take over model menu.` });
     expect(reviewResult(seat("a"), review("a", "unknown", { successor: null }))).toMatchObject({ state: "kept", detail: "Fixture review unknown.", next: "review" });
     for (const state of ["blocked", "refused", "choose"] as const) expect(retryable(reviewResult(seat("a"), review("a", state)))).toBe(false);
     expect(retryable(reviewResult(seat("a"), review("a", "unknown")))).toBe(true);
@@ -115,11 +115,18 @@ describe("useTakeoverRun", () => {
 
   it("sends a chosen route with each review and leaves it out for Auto", async () => {
     const route = { provider: "codex", model: "gpt-6-sol", effort: "high", featureValues: { service_tier: "priority" } };
-    await mount().render().start(entries("a"), route);
+    await mount().render().start(entries("a"), { ...route, modeId: null });
     expect(rpc["sessions.takeover-review"]).toHaveBeenLastCalledWith({ agentId: "a", bindingKey: null, route });
     harness.fresh();
     await mount().render().start(entries("b"), null);
     expect(rpc["sessions.takeover-review"]).toHaveBeenLastCalledWith({ agentId: "b", bindingKey: null });
+  });
+
+  it("sends an operator-chosen operating mode inside the route, never as modeId", async () => {
+    const route = { provider: "codex", model: "gpt-6-sol", effort: "high", modeId: "full-access", featureValues: { service_tier: "priority" } };
+    await mount().render().start(entries("a"), route);
+    expect(rpc["sessions.takeover-review"]).toHaveBeenLastCalledWith({ agentId: "a", bindingKey: null,
+      route: { provider: "codex", model: "gpt-6-sol", effort: "high", mode: "full-access", featureValues: { service_tier: "priority" } } });
   });
 
   it("keeps the original and says nothing was sent when the review fails", async () => {
@@ -313,7 +320,7 @@ describe("useTakeoverRun unfinished seats", () => {
 
   // R2b: a new start never replaces unresolved seats; only their own Check, Finish, Confirm or Decline resolves them.
   const BUSY = "Finish or check the unfinished takeover first.", RUNNING = "A takeover is running; wait for its results.";
-  const CHOSEN = { provider: "codex", model: "gpt-6.1-sol", effort: "high", featureValues: {} };
+  const CHOSEN = { provider: "codex", model: "gpt-6.1-sol", effort: "high", modeId: null, featureValues: {} };
   const reviewed = () => vi.mocked(rpc["sessions.takeover-review"]!).mock.calls.map(([input]) => (input as { agentId: string }).agentId);
 
   it("refuses a new single or bulk start from any surface while seats are unfinished, and lets Check and Finish continue the same run", async () => {
@@ -439,8 +446,43 @@ describe("TakeoverResults", () => {
 
   it("says Auto used each seat's chain, or that a chosen model applied to this takeover only", () => {
     expect(text(sheet(finished).tree)).toContain("Auto used each seat's chain.");
-    const chosen = text(sheet({ ...finished, route: { provider: "codex", model: "gpt-6-sol", effort: "high", featureValues: {} } }).tree);
+    const chosen = text(sheet({ ...finished, route: { provider: "codex", model: "gpt-6-sol", effort: "high", modeId: null, featureValues: {} } }).tree);
     expect(chosen).toContain("S6 was chosen for this takeover only. Defaults stay unchanged.");
     expect(chosen).not.toContain("Auto used");
+  });
+});
+
+describe("automatic verified replacement opening", () => {
+  it("opens the exact successful outcome and retries only navigation when opening fails", async () => {
+    const open = vi.fn(() => ({ ok: false as const, reason: "navigation" as const, message: "Native open failed" }));
+    const hostId = "auto-open-failure";
+    const draw = () => harness.current.render(() => useTakeoverRun(hostId, [], undefined, open));
+    await draw().start(entries("a"), null);
+    let result = draw().run!.seats[0]!;
+    expect(result.state).toBe("done"); expect(result.detail).toContain("Takeover completed; opening failed: Native open failed");
+    expect(open).toHaveBeenCalledExactlyOnceWith(outcome("a", "succeeded", "done", "none"));
+    expect(seatAction(result)).toEqual({ kind: "open", label: "Open replacement" });
+    draw().act("a"); result = draw().run!.seats[0]!;
+    expect(open).toHaveBeenCalledTimes(2); expect(result.state).toBe("done");
+    expect(rpc["sessions.takeover-review"]).toHaveBeenCalledTimes(1); expect(rpc["sessions.takeover-apply"]).toHaveBeenCalledTimes(1); expect(rpc["sessions.takeover-check"]).not.toHaveBeenCalled();
+  });
+  it("does not open an uncertain or mismatched reply, and opens only after correlated Check", async () => {
+    const open = vi.fn(() => ({ ok: true as const }));
+    rpc["sessions.takeover-apply"] = vi.fn(async () => outcome("b", "succeeded", "done", "none"));
+    const draw = () => harness.current.render(() => useTakeoverRun("auto-open-wrong-source", [], undefined, open));
+    await draw().start(entries("a"), null); expect(open).not.toHaveBeenCalled(); expect(draw().run!.seats[0]!.state).toBe("unknown");
+    draw().act("a"); await settle(); await settle();
+    expect(open).toHaveBeenCalledExactlyOnceWith(outcome("a", "succeeded", "done", "none")); expect(rpc["sessions.takeover-apply"]).toHaveBeenCalledTimes(1);
+  });
+  it("holds automatic navigation after a host change while retaining the old host's successful operation", async () => {
+    let finish!: (reply: TakeoverOutcome) => void;
+    rpc["sessions.takeover-apply"] = vi.fn(() => new Promise<TakeoverOutcome>(yes => { finish = yes; }));
+    const open = vi.fn(() => ({ ok: true as const })); let hostId = "auto-open-original-host";
+    const draw = () => harness.current.render(() => useTakeoverRun(hostId, [], undefined, open));
+    const pending = draw().start(entries("a"), null); await settle();
+    hostId = "auto-open-other-host"; draw(); finish(outcome("a", "succeeded", "done", "none")); await pending;
+    expect(open).not.toHaveBeenCalled(); hostId = "auto-open-original-host";
+    expect(draw().run!.seats[0]!.state).toBe("done"); expect(draw().run!.seats[0]!.detail).toContain("original host view");
+    draw().act("a"); expect(open).toHaveBeenCalledTimes(1); expect(rpc["sessions.takeover-apply"]).toHaveBeenCalledTimes(1);
   });
 });

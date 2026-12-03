@@ -52,6 +52,21 @@ const AGENT_SORT: NonNullable<PaseoAgentListOptions["sort"]> = [
   { key: "updated_at", direction: "desc" },
 ];
 
+/**
+ * The background work one Paseo host reports for a session: background shells,
+ * monitors and other tasks that keep running behind a finished turn. It is live
+ * runtime state, not history: the host reports only what is still there.
+ * `runningCount` is the host's running split. Paseo omits it when every task counts
+ * as running, and Paseo 0.16 never sends it; either way Paseo's own rule
+ * counts the total as running. A heartbeat waiting for its next run is reported but
+ * not running. An absent summary means the host did not report background work at
+ * all, which is not the same as zero.
+ */
+export type BackgroundWork = {
+  readonly count: number;
+  readonly runningCount?: number;
+};
+
 export type DirectoryEntry = {
   /** Exact-ID read evidence; absent or probe failure is unknown, never dead by age. */
   readonly availability?: SessionAvailability;
@@ -76,6 +91,8 @@ export type DirectoryEntry = {
   readonly activeTurn?: boolean;
   /** When the running turn started; Paseo loses it on a restart. */
   readonly activeTurnStartedAt?: string | null;
+  /** Live background work the host reports; absent means it reported none at all. */
+  readonly backgroundWork?: BackgroundWork;
   readonly cwd: string;
   readonly workspaceId: string | null;
   readonly provider: string;
@@ -93,6 +110,8 @@ export type DirectoryEntry = {
   readonly searchText: string;
   /** The screen's Jira capture, for epic resolution; never native. Absent means none was read. */
   readonly jira?: JiraCapture;
+  /** When this row was kept only from the shared catalog, its completion instant; absent for direct or replaced rows. */
+  readonly catalogCopyAt?: string | null;
 };
 
 /** Epics as the ready historical Jira captures record them: evidence of an observation time, not live Jira. */
@@ -147,6 +166,13 @@ export function hasSessionAttention(entry: DirectoryEntry): boolean {
 
 export type DirectoryStatus = "idle" | "loading" | "ready" | "stale" | "error";
 
+/** A label-derived fact is either observed or unavailable; never a bare zero that pretends to be known. */
+export type Known<T> = { readonly known: true; readonly value: T } | { readonly known: false };
+
+export function knownWhen<T>(labelsComplete: boolean | undefined, value: T): Known<T> {
+  return labelsComplete === true ? { known: true, value } : { known: false };
+}
+
 export type DirectoryState = {
   readonly entries: readonly DirectoryEntry[];
   readonly status: DirectoryStatus;
@@ -158,6 +184,16 @@ export type DirectoryState = {
   /** Whether rows came from a walk with live updates attached; absent means unknown for older consumers. */
   readonly inventoryComplete?: boolean;
   readonly includeArchived: boolean;
+  /** Which inventory supplied the rows; absent means the older direct reader. */
+  readonly source?: "direct" | "catalog" | "catalog-snapshot" | "unavailable";
+  /** Whether every row carries the session labels task/desk joins need; absent means unknown. */
+  readonly labelsComplete?: boolean;
+  /** The source completion instant the rows are as of, when a catalog supplied them. */
+  readonly sourceAsOf?: string | null;
+  /** The host-stamped instant through which direct was complete; absent means direct cannot prove a row absent. */
+  readonly directKnownThrough?: number | null;
+  readonly catalogGeneration?: number | null;
+  readonly catalogRuntimeInstance?: string | null;
 };
 
 export type DirectoryClient = Pick<PaseoApi, "agents">;
@@ -193,6 +229,8 @@ export function emptyDirectoryState(includeArchived = false): DirectoryState {
     lastUpdatedAt: null,
     inventoryComplete: false,
     includeArchived,
+    labelsComplete: true,
+    directKnownThrough: null,
   };
 }
 
@@ -221,6 +259,72 @@ export function deriveNeedsInput(input: {
   );
 }
 
+/**
+ * Paseo's own rule (its `agent-state-bucket`): a host that reports no running
+ * split reports one total, so every task it reports counts as running. An absent
+ * summary means the host reported no background work to count.
+ */
+export function runningBackgroundWork(
+  entry: Pick<DirectoryEntry, "backgroundWork">,
+): number {
+  const work = entry.backgroundWork;
+  if (work === undefined) {
+    return 0;
+  }
+  return work.runningCount ?? work.count;
+}
+
+/** Reported background work of any kind: what the Background filter lists. */
+export function hasBackgroundWork(
+  entry: Pick<DirectoryEntry, "backgroundWork">,
+): boolean {
+  return (entry.backgroundWork?.count ?? 0) > 0;
+}
+
+/** Reported background work still running: Paseo counts such a session as Running. */
+export function hasRunningBackgroundWork(
+  entry: Pick<DirectoryEntry, "backgroundWork">,
+): boolean {
+  return runningBackgroundWork(entry) > 0;
+}
+
+/**
+ * Paseo's own running test (`agent-state-bucket`): a native turn, or reported
+ * background work that is still running. One helper keeps the badge, the sort
+ * rank and the Running filter from disagreeing about the same session.
+ */
+export function isSessionRunning(
+  entry: Pick<DirectoryEntry, "status" | "backgroundWork">,
+): boolean {
+  return entry.status === "running" || hasRunningBackgroundWork(entry);
+}
+
+/** A whole, non-negative task count, as Paseo's own wire schema requires. */
+function isTaskCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/**
+ * Reads the wire summary as strictly as Paseo's own client validates it. A host
+ * that does not send it, or sends any part this plugin cannot trust (a fraction,
+ * a non-number split, a split larger than the total), is "not reported": the row
+ * must not claim zero, or running, background work out of a field it never read.
+ */
+function readBackgroundWork(agent: unknown): BackgroundWork | undefined {
+  const reported = (agent as { backgroundWork?: unknown }).backgroundWork;
+  if (reported === null || typeof reported !== "object") {
+    return undefined;
+  }
+  const { count, runningCount } = reported as { count?: unknown; runningCount?: unknown };
+  if (!isTaskCount(count)) {
+    return undefined;
+  }
+  if (runningCount === undefined) {
+    return { count };
+  }
+  return isTaskCount(runningCount) && runningCount <= count ? { count, runningCount } : undefined;
+}
+
 function text(value: string | null | undefined): string | null {
   if (typeof value !== "string") {
     return null;
@@ -229,7 +333,7 @@ function text(value: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function searchTextOf(input: {
+export function searchTextOf(input: {
   readonly title: string;
   readonly workspaceName: string | null;
   readonly projectName: string | null;
@@ -286,6 +390,7 @@ export function toDirectoryEntry(
     },
   };
   const attentionReason = agent.attentionReason ?? null;
+  const backgroundWork = readBackgroundWork(agent);
   return {
     id: agent.id,
     title,
@@ -301,6 +406,7 @@ export function toDirectoryEntry(
     lastUserMessageAt: agent.lastUserMessageAt ?? null,
     activeTurn: agent.activeTurn !== null && agent.activeTurn !== undefined,
     activeTurnStartedAt: agent.activeTurn?.startedAt ?? null,
+    ...(backgroundWork === undefined ? {} : { backgroundWork }),
     cwd,
     workspaceId: agent.workspaceId ?? null,
     ...usage,
@@ -319,9 +425,22 @@ function timestampOf(value: string): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+/** The newest host-stamped instant on these rows, or null when none can be read. */
+function latestHostTime(rows: Iterable<{ readonly updatedAt: string; readonly createdAt: string }>): number | null {
+  let latest: number | null = null;
+  for (const row of rows) {
+    for (const value of [row.updatedAt, row.createdAt]) {
+      const parsed = Date.parse(value);
+      if (!Number.isNaN(parsed) && (latest === null || parsed > latest)) latest = parsed;
+    }
+  }
+  return latest;
+}
+
 /**
  * Current needs input, error, running, attention, then other sessions.
  * Retained error notices stay in history and never promote the current state.
+ * Running includes reported background work, as Paseo's own state bucket does.
  */
 function stateBucketRank(entry: DirectoryEntry): number {
   if (entry.needsInput) {
@@ -330,7 +449,7 @@ function stateBucketRank(entry: DirectoryEntry): number {
   if (entry.status === "error") {
     return 1;
   }
-  if (entry.status === "running") {
+  if (isSessionRunning(entry)) {
     return 2;
   }
   if (hasSessionAttention(entry)) {
@@ -493,6 +612,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
   let staleReason: string | null = null;
   let pages = 0;
   let lastUpdatedAt: number | null = null;
+  let directKnownThrough: number | null = null;
   let inventoryComplete = false;
   let includeArchived = options.includeArchived;
   let disposed = false;
@@ -541,6 +661,8 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       lastUpdatedAt,
       inventoryComplete,
       includeArchived,
+      labelsComplete: true,
+      directKnownThrough,
     };
   }
 
@@ -626,20 +748,24 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       return;
     }
     if (!includeArchived && (update.agent.archivedAt ?? null) !== null) {
+      // The archive event is still host-stamped evidence: the row leaves this
+      // scope, but direct is known complete through its instant.
+      const observed = latestHostTime([update.agent]);
+      if (observed !== null) directKnownThrough = Math.max(directKnownThrough ?? observed, observed);
       entries.delete(update.agent.id);
       return;
     }
     const previous = entries.get(update.agent.id);
-    entries.set(
-      update.agent.id,
-      toDirectoryEntry(
-        {
-          agent: update.agent,
-          project: update.project ?? null,
-        },
-        previous,
-      ),
+    const entry = toDirectoryEntry(
+      {
+        agent: update.agent,
+        project: update.project ?? null,
+      },
+      previous,
     );
+    entries.set(update.agent.id, entry);
+    const observed = latestHostTime([entry]);
+    if (observed !== null) directKnownThrough = Math.max(directKnownThrough ?? observed, observed);
   }
 
   function applyPendingUpdates(): void {
@@ -716,6 +842,11 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     }
     applyPendingUpdates();
     pages = collected.pages;
+    // The walk is complete through the newest host-stamped fact it observed.
+    // Paseo does not stamp the response itself; this is a conservative host
+    // lower bound, never the plugin client's Date.now().
+    const walkedThrough = latestHostTime(entries.values());
+    if (walkedThrough !== null) directKnownThrough = Math.max(directKnownThrough ?? walkedThrough, walkedThrough);
     lastUpdatedAt = Date.now();
     const observedLive = subscriptionActive && subscriptionEpoch === runSubscriptionEpoch;
     inventoryComplete = observedLive;
@@ -1099,6 +1230,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     entries.clear();
     pages = 0;
     lastUpdatedAt = null;
+    directKnownThrough = null;
     inventoryComplete = false;
     status = "error";
     staleReason = null;

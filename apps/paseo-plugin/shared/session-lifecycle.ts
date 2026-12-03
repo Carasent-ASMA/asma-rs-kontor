@@ -64,11 +64,17 @@ export const lifecycleReviewSchema = z.object({
   target: recoveryTargetSchema, rows: z.array(lifecycleRowSchema), limitation: z.string(),
   // Derived only by the latest read; never saved. A latest.json pointer alone would lose an earlier unresolved archive.
   unresolved: z.array(unresolvedRefSchema).max(100).optional(),
+  /** A branch preview's answer for Keep children alive. No Paseo host offers a parent-only archive, so it is never available. */
+  keepChildren: z.object({ available: z.literal(false), reason: z.string() }).strict().optional(),
 });
 export type LifecycleReview = z.infer<typeof lifecycleReviewSchema>;
 export const previewLifecycle = defineRpc({ name: "sessions.lifecycle-preview", input: z.object({
   action: z.literal("archive"), scope: z.enum(["filtered", "host"]), agentIds: z.array(id).max(10_000), target: recoveryTargetSchema,
+  /** One parent ID: the review adds its active descendants from the same complete inventory. */
+  descendants: z.literal(true).optional(),
 }).strict(), output: lifecycleReviewSchema });
+/** Native archive cascades to children it reads after the parent stops, so a child started after this review can be archived with it. */
+export const KEEP_CHILDREN_UNAVAILABLE = "Not available on this Paseo host: it cannot archive a parent alone. A child started after this review could still be archived with it, so its work cannot be promised to stay running.";
 export const executeLifecycleItem = defineRpc({ name: "sessions.lifecycle-execute-item", input: z.object({ reviewId: z.string().uuid(), agentId: id }).strict(), output: lifecycleRowSchema });
 export const reconcileLifecycleItem = defineRpc({ name: "sessions.lifecycle-reconcile-item", input: z.object({ reviewId: z.string().uuid(), agentId: id }).strict(), output: lifecycleRowSchema });
 export const readLifecycleReview = defineRpc({ name: "sessions.lifecycle-review", input: z.object({ reviewId: z.string().uuid().optional() }).strict(), output: lifecycleReviewSchema.nullable() });
@@ -76,18 +82,47 @@ export const probeSessionAvailability = defineRpc({ name: "sessions.availability
   output: z.record(z.string(), availabilitySchema) });
 export const readSessionDispositions = defineRpc({ name: "sessions.lifecycle-dispositions", input: z.object({ agentIds: z.array(id).max(100) }).strict(), output: z.record(z.string(), availabilitySchema) });
 
+/**
+ * Public surfaces this operation needs but does not own. The boundary is data so refusals stay exact and testable;
+ * it is never authority to invent a replacement writer.
+ */
+export const TAKEOVER_EXTERNAL_BOUNDARIES = {
+  schedule: {
+    publicRead: "a complete host schedule/ownership inventory",
+    missing: ["an atomic retarget bound to the reviewed schedule revision", "in-flight run settlement", "successor ownership readback"],
+  },
+  governed: {
+    writers: ["Core Team route apply", "delivery seat replacement"],
+    missing: ["a handoff summary", "a bootstrap acknowledgement"],
+  },
+} as const;
 /** Take over: one session is reviewed, then confirmed by its review ID, revision and the digest the server issued. */
 export const TAKEOVER_PROMPT = "The operator confirmed this takeover. Continue the task from the handoff summary in this session: read it, the conversation and the current workspace first, and keep the task scope, checkout, supervisor and permission boundaries. If context, authority or a dependency is missing, report it and wait. Do not create another session.";
+/** What every ordinary takeover states before its first effect; the host capability discloses the same list. */
+export const TAKEOVER_LIMITS = [
+  "Archive and creation are two host calls; no host primitive makes them one step.",
+  "A running session is stopped through the server-configured public Paseo CLI before its final summary is captured and it is archived. The stop is verified by reading the same host and source; if it remains active or its identity changes, nothing is archived or created.",
+  "Schedules and heartbeats are readable only through a qualified host schedules.forAgent or a complete, host-qualified public host-connector inventory. The installed public CLI schedule list filters new-agent rows and is never used as no-wake proof; without a complete read, retirement is blocked.",
+  "Managed children are detached through the public API and continue independently; the API exposes no re-parenting primitive.",
+  "The source's listed model settings are carried to the successor and revalidated against its model; a setting the target no longer offers refuses the takeover instead of being silently dropped.",
+  "The source snapshot exposes model settings but not MCP server or provider-option configuration; the successor receives the host's normal connector set and unread source connectors are not copied or invented.",
+  "The successor's first message is the saved handoff summary, not the whole conversation; continuation is observed on its timeline.",
+  "Check may perform the first continuation dispatch after a reconciled creation. Once a release intent is persisted, Check only reads: a missing delivery stays unknown and is never blindly resent.",
+];
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
+export const takeoverBriefRefSchema = z.object({ path: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export const takeoverReviewInputSchema = z.object({
   agentId: id,
+  /** Script-prepared context; hash and contents are pinned before any retirement. */
+  preparedBrief: takeoverBriefRefSchema.optional(),
   /** Revises this review at its current revision; both absent opens a new review. */
   reviewId: z.string().uuid().optional(),
   revision: z.number().int().positive().optional(),
   /** One of the review's offered profiles, for a session with no recorded chain; null keeps the earlier choice. */
   bindingKey: z.string().max(400).nullable(),
-  /** A model chosen for this takeover only, instead of the chain's first available route; null or absent keeps Auto. */
-  route: z.object({ provider: id, model: id, effort: id.nullable(), featureValues: featureValuesSchema.optional() }).strict().nullable().optional(),
+  /** A model chosen for this takeover only, instead of the chain's first available route; null or absent keeps Auto.
+   *  `mode` names the successor's operating mode for this takeover when the source's own mode cannot be inherited. */
+  route: z.object({ provider: id, model: id, effort: id.nullable(), mode: id.optional(), featureValues: featureValuesSchema.optional() }).strict().nullable().optional(),
 }).strict().refine((input) => (input.reviewId === undefined) === (input.revision === undefined), "A revision names its review.");
 export type TakeoverReviewInput = z.infer<typeof takeoverReviewInputSchema>;
 const routeViewSchema = z.object({ account: z.string(), model: z.string(), effort: z.string().nullable(), vendor: z.string(), step: z.number(), subStep: z.number() }).strict();
@@ -98,7 +133,7 @@ export const takeoverReviewSchema = z.object({
   state: z.enum(["ready", "choose", "blocked", "refused", "unknown"]),
   message: z.string(),
   predecessor: z.object({ title: z.string(), workspaceId: id.nullable(), cwd: z.string(), provider: z.string(), model: z.string().nullable(), effort: z.string().nullable(), mode: z.string().nullable(), status: z.string() }).strict().nullable(),
-  ownership: z.enum(["ordinary", "created", "orchestrated"]).nullable(),
+  ownership: z.enum(["ordinary", "created", "orchestrated", "governed"]).nullable(),
   /** The configured chain the session takes over with: recorded for it, or chosen here from the server's choices. */
   association: z.object({ bindingKey: z.string().nullable(), source: z.enum(["recorded", "chosen"]).nullable(), choices: z.array(z.object({ bindingKey: z.string(), chain: z.string() }).strict()) }).strict(),
   route: z.object({ policyHash: z.string(), bindingKey: z.string(), chain: z.string(), selected: routeViewSchema.nullable(), considered: z.array(routeViewSchema.extend({ excluded: z.string().nullable() })) }).strict().nullable(),
@@ -119,10 +154,12 @@ export type TakeoverReview = z.infer<typeof takeoverReviewSchema>;
 export const takeoverOutcomeSchema = z.object({
   reviewId: z.string().uuid(), revision: z.number().int().positive(), agentId: id,
   state: z.enum(["refused", "uncertain", "partial", "succeeded"]),
-  phase: z.enum(["preflight", "intent", "archive", "create", "verify", "release", "done"]),
+  phase: z.enum(["preflight", "stop", "preserve", "intent", "archive", "create", "verify", "release", "done"]),
+  /** The ordinary operation stage: preparing, retiring, creating, delivering or complete; failures keep their stage. */
+  stage: z.enum(["preparing", "retiring", "creating", "delivering", "complete", "failed", "uncertain"]).optional(),
   message: z.string(),
   successor: z.object({ requestId: z.string().uuid(), agentId: id.nullable(), title: z.string() }).strict().nullable(),
-  /** review: a fresh review may start. check: only Check, a read with no effect, may run. none: nothing here helps. */
+  /** review: a fresh review may start. check: only Check may run; it reads, and may deliver the one continuation with this operation's stable ID. none: nothing here helps. */
   next: z.enum(["review", "check", "none"]),
   checkedAt: z.string(),
 }).strict();
@@ -141,7 +178,7 @@ export function nativeArchiveMembership(entry: { readonly id: string; readonly u
   return (entry.archivedAt ?? null) !== null ? { archived: true, evidence: "native" } : evidence?.state === "readable" && !!evidence.archivedAt ? { archived: true, evidence: "availability" } : { archived: false, evidence: "none" };
 }
 
-export const PROJECTION_SOURCE_KINDS = ["native", "title", "label", "workspace", "project", "plan", "jira", "responsibility", "archive", "owner", "desk", "ticket", "source"] as const;
+export const PROJECTION_SOURCE_KINDS = ["native", "title", "label", "workspace", "project", "plan", "jira", "responsibility", "archive", "owner", "desk", "ticket", "source", "promotion"] as const;
 export type ProjectionSourceKind = (typeof PROJECTION_SOURCE_KINDS)[number];
 export type ProjectionFreshness = "current" | "stale" | "unknown";
 /** One observation with its own source identity, revision and time; source freshness never borrows the session's updatedAt. */
@@ -181,6 +218,13 @@ export type NativeSessionObservation = {
   readonly updatedAt: string; readonly observedAt: string;
 };
 export type ProjectionCoverage = { readonly archiveInventory: "complete" | "partial" | "unknown"; readonly observedAt: string | null; readonly detail: string };
+export type PromotionObservation = {
+  readonly agentId: string;
+  readonly epic: string;
+  readonly native: { readonly workspaceId: string; readonly workspace: string; readonly title: string; readonly observedAt: string; readonly revision: string };
+  readonly logical: { readonly workspace: "LSA"; readonly node: string; readonly bindingRevision: string };
+  readonly source: ProjectionSource;
+};
 export type SessionProjectionInput = {
   readonly hostId: string;
   readonly session: NativeSessionObservation;
@@ -201,6 +245,7 @@ export type SessionProjectionInput = {
   readonly evidence?: readonly ProjectionSource[];
   /** Conflicts the caller observed in exact evidence, such as a read for another native identity. */
   readonly evidenceConflicts?: readonly ProjectionConflict[];
+  readonly promotion?: PromotionObservation | null;
   readonly receiptObservedAt?: string | null;
   readonly now?: string;
 };
@@ -213,6 +258,7 @@ export type SessionProjection = {
   /** Native lifecycle and archive membership stay their own facts, apart from the retirement disposition. */
   readonly native: { readonly status: string; readonly archiveMembership: "archived" | "unarchived" };
   readonly scope: { readonly placement: ScopeClaim | null; readonly work: readonly ScopeClaim[]; readonly claims: readonly ScopeClaim[] };
+  readonly promotion: PromotionObservation | null;
   readonly responsibility: { readonly status: "verified" | "unknown"; readonly role: string | null; readonly owner: string | null; readonly duty: string | null; readonly claimedRole: string | null; readonly evidence: readonly ProjectionSource[]; readonly missing: readonly string[] };
   readonly retirement: { readonly disposition: RetirementDisposition; readonly reason: string; readonly evidence: readonly ProjectionSource[]; readonly missing: readonly string[]; readonly attention: boolean };
   readonly intent: ArchiveIntentObservation;
@@ -247,9 +293,13 @@ function claimConflicts(claims: readonly ScopeClaim[], role: boolean): Projectio
 export function deriveSessionProjection(input: SessionProjectionInput): SessionProjection {
   const session = input.session, now = input.now ?? session.observedAt;
   const work = [...(input.workClaims ?? [])], roles = [...(input.roleClaims ?? [])];
+  const promotion = input.promotion && input.promotion.agentId === session.id ? input.promotion : null;
+  if (promotion) work.push({ kind: "epic", value: promotion.epic, binding: promotion.source.fresh === "current" ? "verified" : "claimed", source: promotion.source });
   const intent = input.intent ?? { ...UNKNOWN_INTENT, sessionId: session.id }, coverage = input.coverage;
   const nativeSource: ProjectionSource = { id: `native:${session.id}`, kind: "native", detail: `native ${session.status}; ${session.archived ? "archived" : "not archived"}`, observedAt: session.observedAt, revision: session.updatedAt, fresh: "current" };
   const conflicts: ProjectionConflict[] = [...(input.evidenceConflicts ?? []), ...claimConflicts(work, false), ...claimConflicts(roles, true)];
+  if (promotion && promotion.source.fresh !== "current") conflicts.push({ kind: "stale-or-mismatched-evidence",
+    detail: "The logical promotion is not a current verified canonical binding; it remains historical evidence only.", sources: [promotion.source] });
   const blocking: Array<{ readonly reason: string; readonly source: ProjectionSource }> = [];
   const missing: string[] = [];
   const evidence: ProjectionSource[] = [nativeSource];
@@ -399,7 +449,7 @@ export function deriveSessionProjection(input: SessionProjectionInput): SessionP
     hostId: input.hostId, sessionId: session.id, nativeRevision: session.updatedAt, observedAt: session.observedAt,
     native: { status: session.status, archiveMembership: session.archived ? "archived" : "unarchived" },
     scope: { placement, work: work.filter((claim) => claim.kind !== "role"), claims: work },
-    responsibility, retirement, intent,
+    promotion, responsibility, retirement, intent,
     sources: uniqueSources([...evidence, ...work.map((claim) => claim.source), ...roles.map((claim) => claim.source), ...responsibility.evidence]),
     freshness: { nativeObservedAt: session.observedAt, inventoryObservedAt: coverage.observedAt, receiptObservedAt: input.receiptObservedAt ?? null },
     conflicts, coverage: coverage.archiveInventory,

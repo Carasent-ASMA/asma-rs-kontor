@@ -1,4 +1,4 @@
-import { freshAvailability, type LifecycleRow } from "../shared/session-lifecycle";
+import { freshAvailability, type LifecycleRow, type TakeoverOutcome } from "../shared/session-lifecycle";
 import type { CreateOutcome } from "../shared/session-create";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import type { DirectoryEntry } from "./session-directory";
@@ -20,6 +20,7 @@ export type OpenSessionResult =
 export type HandOffTarget =
   | { readonly kind: "session"; readonly agentId: string }
   | { readonly kind: "created"; readonly outcome: CreateOutcome }
+  | { readonly kind: "takeover"; readonly outcome: TakeoverOutcome; readonly onOpened?: (result: OpenSessionResult) => void }
   | ({ readonly kind: "view" } & SwitchView);
 
 /**
@@ -52,6 +53,11 @@ export function withdrawHandOff(key?: string): void {
   if (key === undefined || handOff?.key === key) handOff = null;
 }
 
+/** The host a still-pending request belongs to, without consuming it; a used or unknown key has none. */
+export function pendingHandOffHost(key: string | undefined): string | null {
+  return key && handOff?.key === key ? handOff.hostId : null;
+}
+
 /**
  * The Kontor screen's half of a hand-off: consumes the request before navigating, then opens through the shared
  * path below. Null when the screen was opened without a request; a used, replaced or foreign key opens nothing.
@@ -76,6 +82,11 @@ export function openHandOff(input: {
   }
   if (target.kind === "session") {
     return openSessionById({ entries: input.entries, id: target.agentId, serverId: input.hostId, navigation: input.navigation });
+  }
+  if (target.kind === "takeover") {
+    const result = openTakeoverSuccessor({ outcome: target.outcome, serverId: input.hostId, navigation: input.navigation });
+    target.onOpened?.(result);
+    return result;
   }
   const result = openCreatedSession({ outcome: target.outcome, serverId: input.hostId, navigation: input.navigation });
   // The creation itself succeeded; keep its exact identity in the refusal so it can still be found.
@@ -118,6 +129,16 @@ export function openCreatedSession(input: {
     return { ok: false, reason: "missing", message: "The host has not confirmed this creation's exact session ID. Check its outcome before opening it." };
   }
   return openNativeSession({ ...input, id: input.outcome.agentId });
+}
+
+/** Only a completed takeover's verified successor may use the creation-independent native open path. */
+export function openTakeoverSuccessor(input: { readonly outcome: TakeoverOutcome; readonly serverId: string; readonly navigation: SessionNavigation | undefined }): OpenSessionResult {
+  const { outcome } = input;
+  if (outcome.state !== "succeeded" || !outcome.successor?.agentId?.trim() || !outcome.successor.title.trim() || outcome.successor.agentId === outcome.agentId) {
+    return { ok: false, reason: "missing", message: "Takeover has not confirmed an exact replacement session. Check the existing operation before opening it." };
+  }
+  const result = openNativeSession({ id: outcome.successor.agentId, serverId: input.serverId, navigation: input.navigation });
+  return result.ok ? result : { ...result, message: `Takeover completed into “${outcome.successor.title}”. ${result.message}` };
 }
 
 /** An archive's own exact-ID read names the native ID after its row left the directory; nothing else does. */

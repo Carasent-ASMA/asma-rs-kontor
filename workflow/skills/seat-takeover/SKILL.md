@@ -66,6 +66,12 @@ candidates; **no mutation** until resolved.
 Reconcile the same occupant first. Automatic recovery requires an authorized
 request and the configured stale predicates; this skill adds no timer or loop.
 
+Both resume and replacement require
+[selected fleet enforcement](../epic-orchestration/references/fleet-selection.md).
+Declare the fleet location/revision and verify the effective route on resume.
+Resolve a replacement's eligible role chain before retiring its predecessor;
+an authentication or capacity failure never permits an off-fleet fallback.
+
 ## Takeover sequence
 
 For **Paseo-direct**, an existing receiving session (including "you take over")
@@ -110,8 +116,13 @@ the direct fallback does not bypass it or migrate an existing plan's pins.
 6. **One successor.** Create, adopt or (Paseo-direct) record the existing receiver
    with the same logical seat, scope and workflow position. The successor inherits the
    predecessor's **original active title**, without `STALE • `; preserve the
-   selected naming-policy qualification. **Recompute** credentials and permission
-   posture from the recorded policy; **never copy** predecessor generation grants.
+   selected naming-policy qualification. The successor applies that title itself
+   through the supported Paseo update operation (`update_agent` or the CLI) and sets
+   `title.auto` to the inherited title; the persona title rule permits this one
+   self-rename for a verified takeover successor. Do not wait for the operator to
+   perform it, and never rename the predecessor in place of verified retirement.
+   **Recompute** credentials and permission posture from the recorded policy; **never
+   copy** predecessor generation grants.
 7. **Read back before task effects (observed).** Provider/model/effort, posture,
    native ID, logical supervisor and observed native parent, project/workspace,
    **absolute cwd**, **absolute checkout**, branch, `HEAD`, applicable artifact

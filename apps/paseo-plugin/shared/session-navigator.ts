@@ -32,11 +32,26 @@ export type NavigatorCapability = keyof NavigatorCapabilities;
 
 export const readNavigatorCapabilities = defineRpc({ name: "sessions.navigator-capabilities", input: z.object({}).strict(), output: navigatorCapabilitiesSchema });
 
-/** One session's totals since it started and what reported them; a null side was not reported. */
-export const usageTotalsSchema = z.object({ input: z.number().int().nonnegative().nullable(), output: z.number().int().nonnegative().nullable(), source: z.string() }).strict();
+/** Qualified session totals or an explicitly labelled provider cumulative snapshot; null is unavailable, never zero. */
+export const RECORDED_CHILD_USAGE_LABEL = "Recorded child response usage";
+export const RECORDED_CHILD_USAGE_CAVEAT = "Excludes parent history; completeness and billing unverified.";
+const tokenCount = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+export const recordedChildUsageSchema = z.object({
+  scope: z.literal("recorded-child-responses"), label: z.literal(RECORDED_CHILD_USAGE_LABEL),
+  qualification: z.literal(RECORDED_CHILD_USAGE_CAVEAT), input: tokenCount, output: tokenCount,
+  total: tokenCount, responses: tokenCount,
+}).strict().refine((value) => value.input + value.output === value.total, "Inconsistent recorded child usage");
+export type RecordedChildUsage = z.infer<typeof recordedChildUsageSchema>;
+export const usageTotalsSchema = z.object({ input: z.number().int().nonnegative().nullable(), output: z.number().int().nonnegative().nullable(), source: z.string(), scope: z.enum(["session", "provider-cumulative"]).optional(), recordedChildUsage: recordedChildUsageSchema.optional() }).strict();
 export type UsageTotals = z.infer<typeof usageTotalsSchema>;
 export const readUsageTotals = defineRpc({ name: "sessions.usage-totals", input: z.object({ agentIds: z.array(id).max(200) }).strict(),
   output: z.record(z.string(), usageTotalsSchema.nullable()) });
+
+export const summaryHistoryBoundarySchema = z.object({
+  epoch: z.string().min(1), fromSeq: z.number().int().nonnegative(), toSeq: z.number().int().nonnegative(),
+  snapshotHash: z.string().regex(/^[a-f0-9]{64}$/), partial: z.boolean(), provider: z.string(), providerSessionId: z.string().nullable(),
+}).strict();
+export type SummaryHistoryBoundary = z.infer<typeof summaryHistoryBoundarySchema>;
 
 /** A saved compact summary. Saving again after the source changed makes a new revision; a revision never changes. */
 export const summaryRevisionSchema = z.object({
@@ -44,6 +59,8 @@ export const summaryRevisionSchema = z.object({
   sourceAgentId: id, sourceTitle: z.string(),
   /** The last source event this revision covers. */
   cutoff: z.string(), savedAt: z.string(),
+  /** Absent only on historical revisions saved before stock generation. */
+  historyBoundary: summaryHistoryBoundarySchema.optional(),
   sections: z.object({ task: z.string(), decisions: z.string(), currentState: z.string(), nextStep: z.string() }).strict(),
   /** The text Copy places on the clipboard. */
   text: z.string(),
@@ -67,7 +84,7 @@ export const UNSUPPORTED = {
   usageTotals: { supported: false, reason: "This host reports only each session's latest usage, not totals since it started." },
   summaries: { supported: false, reason: "This host has no saved summary store; Kontor cannot save or pin a summary revision here." },
   draftAttach: { supported: false, reason: "This Paseo app gives plugins no way to place a draft in another session for review." },
-  takeover: { supported: false, reason: "Take over is not qualified on this host: no owner here creates and verifies the new session, so nothing would continue the task." },
+  takeover: { supported: false, reason: "Take over is held until message admission and task continuation are qualified. Nothing is retired." },
   takeoverBulk: { supported: false, reason: "Take over of several sessions is not qualified on this host; take over one session at a time." },
   takeoverRoute: { supported: false, reason: "This host takes over only on the seat's configured chain; choosing a model for one takeover is not supported." },
 } as const satisfies NavigatorCapabilities;

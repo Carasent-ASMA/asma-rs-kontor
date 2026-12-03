@@ -7,7 +7,7 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   ...Object.fromEntries((["useState", "useRef", "useMemo", "useCallback", "useEffect"] as const).map((name) => [name, (...args: unknown[]) => (harness.current.react[name] as (...values: unknown[]) => unknown)(...args)])),
   useContext: () => undefined,
   useId: () => "help" }));
-vi.mock("react-native", () => ({ Platform: { OS: "web" }, View: "View", Text: "Text", Pressable: "Pressable", Image: "Image", ScrollView: "ScrollView",
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { OS: "web" }, View: "View", Text: "Text", Pressable: "Pressable", Image: "Image", ScrollView: "ScrollView",
   BackHandler: { addEventListener: () => ({ remove() {} }) } }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", copyText: async () => {},
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }) }));
@@ -29,11 +29,11 @@ const text = (node: Element) => elements(node).filter((child) => child.type === 
 const NOW = Date.parse("2026-10-22T12:00:00.000Z");
 const COLORS = { surface2: "#ddd", foreground: "#111", foregroundMuted: "#555", accent: "#00f", statusSuccess: "#080", statusWarning: "#850", statusDanger: "#b00" } as never;
 
-function row(mode?: DenseRowMode, totals?: SessionTotals | null, note?: string) {
+function row(mode?: DenseRowMode, totals?: SessionTotals | null, note?: string, overrides: Parameters<typeof sessionEntry>[1] = {}) {
   harness.fresh();
   const onPress = vi.fn(), onSelectStart = vi.fn();
   const draw = (next = mode) => {
-    const tree = elements(harness.current.render(() => DenseSessionRow({ entry: sessionEntry("agent-a", { title: "Route review" }), colors: COLORS, clock: { now: NOW, zone: "UTC" },
+    const tree = elements(harness.current.render(() => DenseSessionRow({ entry: sessionEntry("agent-a", { title: "Route review", ...overrides }), colors: COLORS, clock: { now: NOW, zone: "UTC" },
       opened: null, totals, note, spokenDetail: "Native ID agent-a", mode: next, onPress, onSelectStart })));
     return { tree, body: byTestId(tree, "session-row-body"), state: byTestId(tree, "session-row-state") };
   };
@@ -77,6 +77,20 @@ describe("DenseSessionRow", () => {
     vi.advanceTimersByTime(1_000);
     expect(onSelectStart).toHaveBeenCalledTimes(1);
     expect(onPress).not.toHaveBeenCalled();
+  });
+
+  it("shows reported background work on the row note and keeps it spoken", () => {
+    const running = row(undefined, undefined, undefined, { backgroundWork: { count: 2, runningCount: 1 } });
+    expect(text(byTestId(running.tree, "session-row-note"))).toBe("2 background tasks · 1 running");
+    expect(running.body.props.accessibilityLabel).toContain("2 background tasks · 1 running");
+
+    // Reported work with nothing running is "waiting", so a heartbeat cannot read as work in progress.
+    const waiting = row(undefined, undefined, undefined, { backgroundWork: { count: 1, runningCount: 0 } });
+    expect(text(byTestId(waiting.tree, "session-row-note"))).toBe("1 background task · waiting");
+
+    // A reported zero and a host that reports no field both show nothing.
+    expect(byTestId(row(undefined, undefined, undefined, { backgroundWork: { count: 0 } }).tree, "session-row-note")).toBeUndefined();
+    expect(byTestId(row().tree, "session-row-note")).toBeUndefined();
   });
 
   it("toggles a selectable row once on Space, ignoring a held key and other keys", () => {
@@ -215,9 +229,28 @@ describe("DenseSessionRow", () => {
     expect(onPress).not.toHaveBeenCalled();
   });
 
+  it("labels provider cumulative values in visible and spoken row content", () => {
+    const { tree, body } = row(undefined, { input: 1200, output: 8, scope: "provider-cumulative", source: "Fixture cumulative; history unverified" });
+    expect(text(byTestId(tree, "session-row-tokens"))).toBe("reported ↓ 1.2k   ↑ 8");
+    expect(body.props.accessibilityLabel).toContain("Provider-reported cumulative: 1.2k input, 8 output tokens");
+    expect(body.props.accessibilityLabel).not.toContain("Session totals:");
+  });
+
   it.each([["absent", undefined], ["null", null], ["both unknown", { input: null, output: null }]] as const)("reads unknown totals as dashes, never zero, when %s", (_, totals) => {
     const { tree, body } = row(undefined, totals);
     expect(text(byTestId(tree, "session-row-tokens"))).toBe("↓ —   ↑ —");
     expect(body.props.accessibilityLabel).toContain("Session token totals unknown");
   });
+});
+
+it("keeps recorded partial usage on one compact line with exact values left to Details", () => {
+ const { tree, body } = row(undefined, { input: null, output: null, scope: "provider-cumulative", source: "Fork cumulative unqualified",
+  recordedChildUsage: { scope: "recorded-child-responses", label: "Recorded child response usage", qualification: "Excludes parent history; completeness and billing unverified.", input: 451_900_000, output: 1_700_000, total: 453_600_000, responses: 2048 } });
+ const counts = byTestId(tree, "session-row-tokens");
+ expect(text(counts)).toBe("Recorded ↓451.9m · ↑1.7m");
+ expect(counts.props.numberOfLines).toBe(1);
+ expect(tree.some(node => node.props.testID === "session-row-recorded-child-usage")).toBe(false);
+ expect(text(body)).not.toContain("completeness"); expect(text(body)).not.toContain("451,900,000");
+ expect(body.props.accessibilityLabel).toContain("Partial child response usage");
+ expect(body.props.accessibilityLabel).toContain("Details");
 });

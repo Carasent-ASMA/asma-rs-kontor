@@ -2,6 +2,19 @@ import type { Colors } from "./page-controls";
 import type { OrganizationState } from "./session-organization";
 import type { StatusFilter } from "./session-view";
 
+export const KONTOR_BLUE_LIGHT = "#245bba";
+export const KONTOR_BLUE_DARK = "#9cbfff";
+
+/** Reuse Kontor's appearance blues: a host's CTA accent can be green. */
+export function composerRunningInk(colors: Colors): string {
+  return readableInk(surfaceIsDark(colors) ? KONTOR_BLUE_DARK : KONTOR_BLUE_LIGHT, colors);
+}
+
+/** The shared light/dark surface rule for paint that carries its own themed stops. */
+export function surfaceIsDark(colors: Pick<Colors, "surface0">): boolean {
+  return luminance(colors.surface0) < 0.5;
+}
+
 function statusColor(status: StatusFilter | null, colors: Colors): string {
   switch (status) {
     case "running": return colors.accent;

@@ -1,4 +1,8 @@
-import { hasSessionAttention, type DirectoryEntry } from "./session-directory";
+import {
+  hasSessionAttention,
+  isSessionRunning,
+  type DirectoryEntry,
+} from "./session-directory";
 
 export const OTHER_WORKSTREAM = "Other work";
 export const UNASSIGNED_EPIC = "Unassigned";
@@ -126,6 +130,8 @@ export type OrganizationInput = {
   readonly leafOrder?: ReadonlyMap<string, number>;
   /** A workstream filter is active: sessions group by their workstream and epic, not by native desk project or project. */
   readonly byWorkstream?: boolean;
+  /** Shared catalog rows carry labels only when this is true; false keeps label-derived grouping out of the tree. */
+  readonly labelsComplete?: boolean;
 };
 export type OrganizationWorkspace = { readonly id: string; readonly name: string; readonly projectKey?: string | null; readonly projectName?: string | null };
 export type OrganizationProject = { readonly id: string; readonly name: string };
@@ -451,8 +457,7 @@ function workspaceOf(entry: DirectoryEntry): {
       key: `id:${entry.workspaceId}`,
       label:
         clean(entry.workspaceName) ??
-        clean(entry.projectName) ??
-        "Workspace",
+        `Workspace ${entry.workspaceId}`,
     };
   }
   const name = clean(entry.workspaceName);
@@ -478,7 +483,8 @@ export function sessionState(entry: DirectoryEntry): OrganizationState {
   if (entry.status === "error") {
     return "failed";
   }
-  if (entry.status === "running") {
+  // Reported background work is running work: Paseo's own bucket ranks it with `running`.
+  if (isSessionRunning(entry)) {
     return "running";
   }
   if (hasSessionAttention(entry)) {
@@ -710,13 +716,23 @@ function buildWorkspaceGroups(input: {
   return sortGroups(
     [...byWorkspace.entries()].map(([key, value]) => {
       const workspaceKey = `${input.parentKey}/workspace:${segment(key)}`;
+      const promoted = value.label.trim().toUpperCase() === "ADHOC"
+        ? value.entries.filter((entry) => clean(entry.labels.epic) !== null) : [];
+      const ordinary = promoted.length ? value.entries.filter((entry) => !promoted.includes(entry)) : value.entries;
       const roles = buildRoleGroups({
-        entries: value.entries,
+        entries: ordinary,
         parentKey: workspaceKey,
         depth: input.depth + 1,
         siblingOrder: input.siblingOrder,
         nativeOrder: input.nativeOrder,
       });
+      const epics = new Map<string, DirectoryEntry[]>();
+      for (const entry of promoted) {
+        const epic = clean(entry.labels.epic)!.toUpperCase();
+        const groupEntries = epics.get(epic) ?? [];
+        groupEntries.push(entry);
+        epics.set(epic, groupEntries);
+      }
       return group({
         key: workspaceKey,
         kind: "workspace",
@@ -726,7 +742,15 @@ function buildWorkspaceGroups(input: {
         depth: input.depth,
         workspace: input.emptyWorkspaces?.find((workspace) => key === `id:${workspace.id}`),
         sessions: roles.sessions,
-        groups: roles.groups,
+        groups: [
+          ...[...epics.entries()].map(([epic, entries]) => {
+            const epicKey = `${workspaceKey}/epic:${segment(epic)}`;
+            const children = buildRoleGroups({ entries, parentKey: epicKey, depth: input.depth + 2, siblingOrder: input.siblingOrder, nativeOrder: input.nativeOrder });
+            return group({ key: epicKey, kind: "epic", label: epic, shortCode: null, parentKey: workspaceKey, depth: input.depth + 1,
+              sessions: children.sessions, groups: children.groups, epic, association: "epic" });
+          }),
+          ...roles.groups,
+        ],
       });
     }),
     input.parentKey,
@@ -1190,6 +1214,17 @@ export function buildOrganizationTree(organization: OrganizationInput): Organiza
       entries: input.entries,
       siblingOrder: input.siblingOrder,
       nativeOrder,
+    });
+  }
+  if (input.labelsComplete === false) {
+    // A label-derived role, workstream or epic group would turn missing labels
+    // into known membership. Keep only the independently known native placement.
+    return buildPlacement({
+      entries: input.entries,
+      siblingOrder: input.siblingOrder,
+      nativeOrder,
+      workspaces: input.workspaces,
+      projects: input.projects,
     });
   }
   if (input.grouping === "role") {

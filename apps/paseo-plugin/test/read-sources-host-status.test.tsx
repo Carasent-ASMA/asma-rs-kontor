@@ -14,12 +14,13 @@ const model = vi.hoisted(() => ({
   rpc: vi.fn(), refetch: vi.fn(async () => ({})),
 }));
 vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useId: () => "source-help", useState: (initial: unknown) => [typeof initial === "function" ? initial() : initial, vi.fn()], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory(), useCallback: (callback: unknown) => callback, useEffect: () => {} }));
-vi.mock("react-native", () => ({ SafeAreaView: "SafeAreaView", KeyboardAvoidingView: "KeyboardAvoidingView", ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", Linking: { openURL: vi.fn() } }));
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, SafeAreaView: "SafeAreaView", KeyboardAvoidingView: "KeyboardAvoidingView", ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", Linking: { openURL: vi.fn() } }));
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => [{ serverId: "source-host", label: "Host", status: model.status }], useRpc: () => model.rpc }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Modal: Object.assign(() => null, { Content: () => null }), TextInput: "TextInput", ScrollView: "ScrollView", FlatList: "FlatList", Icon: "Icon", useToast: () => ({ error: vi.fn() }) }));
 vi.mock("@tanstack/react-query", () => ({ useQuery: (options: typeof model.queryOptions) => { model.queryOptions = options; return { data: model.data, isError: model.error !== null, error: model.error, isFetching: false, refetch: model.refetch }; } }));
 vi.mock("../client/use-responsibility", () => ({ useResponsibility: () => null }));
 vi.mock("../client/use-kontor-status", () => ({ useKontorStatus: () => null }));
+vi.mock("../client/use-work-catalog", () => ({ useWorkCatalog: () => ({ read: null, refresh: () => {} }) }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: { entries: model.entries, status: "ready", live: true, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: false }, refresh: vi.fn() }) }));
 vi.mock("../client/use-workspace-directory", () => ({ useWorkspaceDirectory: () => ({ entries: [], error: null, readAt: null }) }));
 vi.mock("../client/use-organization-settings", () => ({ useOrganizationSettings: () => ({ state: { status: "ready", values: DEFAULT_ORGANIZATION_SETTINGS, saving: false, saveError: null } }) }));
@@ -117,6 +118,7 @@ describe("actual source hook and native indicator agree on SDK host status", () 
 
 describe("per-route exact source demand", () => {
   it("demands the selected plan and linked associations, context sources, or nothing on Sessions", () => {
+    expect(demandedSourceIdsFor({ tab: "Tokenomics", sourceId: "canonical" }, [planSource], ["linked"])).toEqual([]);
     expect(demandedSourceIdsFor({ tab: "Sessions", sourceId: "canonical" }, [planSource], ["linked"])).toEqual([]);
     expect(demandedSourceIdsFor({ tab: "Plan", sourceId: "canonical" }, [planSource], ["linked", "canonical"])).toEqual(["canonical", "linked"]);
     expect(demandedSourceIdsFor({ tab: "Graph", sourceId: null }, [planSource], ["linked"])).toEqual(["linked"]);

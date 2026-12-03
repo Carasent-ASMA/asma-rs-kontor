@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -5,8 +6,10 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
-import { SCOPE_LABEL_RULE, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, personaFor, PERSONA_VERSION, sourceSummary, type CreateClient, type JiraSearch } from "../server/session-create";
-import { deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, topicProblem, type CreateRequest, type JiraIssue } from "../shared/session-create";
+import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, personaFor, personaVersion, PERSONA_VERSION, sourceSummary, type CreateClient, type JiraSearch } from "../server/session-create";
+import type { SummaryRevision } from "../shared/session-navigator";
+import { deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
+import { promotionRecordSchema } from "../shared/session-promotion";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 type NativeCreate = ReturnType<CreateClient["workspaces"]["ref"]>["agents"]["create"];
@@ -65,9 +68,9 @@ const dirs: string[] = [];
 afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
 
 async function setup({ switchText = null as string | null, answerMs = 5_000, existing = [] as Agent[], offline = false, timelineText = "Handoff: the plan is approved." as string | null,
-  workspaceProblem = null as string | null, failWorkspaceCreate = false } = {}) {
+  workspaceProblem = null as string | null, failWorkspaceCreate = false, mirrorBootstrapOnTimeline = true } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kontor-create-test-")); dirs.push(root);
-  const switchFile = join(root, "create.json"), stateRoot = join(root, "state");
+  const switchFile = join(root, "create.json"), stateRoot = join(root, "state"), summaryRoot = join(root, "summaries");
   if (switchText !== null) await writeFile(switchFile, switchText);
   const agents = new Map(existing.map((value) => [value.id, value]));
   const live = [...WORKSPACES];
@@ -83,6 +86,7 @@ async function setup({ switchText = null as string | null, answerMs = 5_000, exi
     const value = agent("agent-new", { title: input.title, labels: input.labels, provider, model, cwd: placed.workspaceDirectory!, workspaceId: placed.id,
       currentModeId: input.config.modeId, effectiveThinkingOptionId: input.config.thinkingOptionId, features, ...readbackPatch });
     agents.set(value.id, value);
+    if (input.prompt && mirrorBootstrapOnTimeline) bootstrapByAgent.set(value.id, input.prompt);
     return { id: value.id } as Awaited<ReturnType<NativeCreate>>;
   });
   const workspacesCreate = vi.fn<NativeWorkspaceCreate>(async (input) => {
@@ -97,8 +101,11 @@ async function setup({ switchText = null as string | null, answerMs = 5_000, exi
   const list = vi.fn<CreateClient["agents"]["list"]>(async (options) => ({ requestId: "fixture", pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
     entries: [...agents.values()].filter((value) => Object.entries(options?.filter?.labels ?? {}).every(([key, label]) => value.labels?.[key] === label)).map((value) => ({ agent: value, project: PROJECT })) }));
   const snapshot = vi.fn<CreateClient["providers"]["snapshot"]>(async () => SNAPSHOT);
+  const refresh = vi.fn(async () => ({ requestId: "fixture", acknowledged: true }));
   const listFeatures = vi.fn<CreateClient["providers"]["listFeatures"]>(async () => FEATURES);
-  const timeline = vi.fn(async () => ({ entries: timelineText === null ? [] : [{ item: { type: "assistant_message", text: timelineText } }] }));
+  const bootstrapByAgent = new Map<string, string>();
+  type TimelineOpts = { limit?: number; direction?: "tail" | "head"; cursor?: string };
+  const timeline = vi.fn(async (_opts?: TimelineOpts) => ({ entries: timelineText === null ? [] : [{ item: { type: "assistant_message", text: timelineText } }] }));
   const jira = vi.fn<JiraSearch>(async ({ query, issueClass, openOnly }) => {
     if (offline) return { issues: [], hasMore: false, nextPageToken: null, failure: "Jira is unreachable" };
     const needle = query.trim().toLowerCase(), exactKey = /^asma-[1-9]\d*$/.test(needle);
@@ -115,15 +122,34 @@ async function setup({ switchText = null as string | null, answerMs = 5_000, exi
       ref: (id: string) => ({ refresh: async () => live.find((entry) => entry.id === id) ?? null, agents: { create: (input: Parameters<NativeCreate>[0]) => { dispatchWorkspace = id; return create(input); } } }),
       create: workspacesCreate,
     },
-    agents: { list, ref: (id: string) => ({ refresh: async () => { const value = agents.get(id); return value ? { agent: value, project: PROJECT } : null; }, timeline: { refetch: timeline } }) },
-    providers: { snapshot, listFeatures },
+    agents: { list, ref: (id: string) => ({ refresh: async () => { const value = agents.get(id); return value ? { agent: value, project: PROJECT } : null; },
+      timeline: { refetch: async (opts?: TimelineOpts) => {
+        const bootstrap = bootstrapByAgent.get(id);
+        if (bootstrap) return { entries: [{ item: { type: "user_message", text: bootstrap } }] };
+        return timeline(opts);
+      } } }) },
+    providers: { snapshot, listFeatures, refresh },
     config: { get: vi.fn(async () => ({ requestId: "fixture", config: MutableDaemonConfigSchema.parse({ mcp: { injectIntoAgents: false }, agentProfiles: [
       { id: "profile-lsa", name: "lsa", provider: "claude", model: "opus", modeId: "default", thinkingOptionId: "max" },
       { id: "profile-tpm", name: "tpm", provider: "opencode", model: "big" }] }) })) },
   } as unknown as CreateClient;
-  const service = createSessionCreateService(client, stateRoot, switchFile, answerMs, jira);
-  return { service, client, create, workspacesCreate, list, snapshot, listFeatures, agents, intents, stateRoot, switchFile, timeline, jira, live,
+  // The OpenCode configuration is never read from the machine running the test: a synthetic host with no documents.
+  const host = { env: {}, home: join(root, "home"), system: false, stopAt: root };
+  const service = createSessionCreateService(client, stateRoot, switchFile, answerMs, jira, summaryRoot, host);
+  return { service, client, create, workspacesCreate, list, snapshot, listFeatures, refresh, host, agents, intents, stateRoot, summaryRoot, switchFile, timeline, jira, live,
     setReadback: (patch: Partial<Agent>) => { readbackPatch = patch; }, setOffline: (value: boolean) => { offline = value; } };
+}
+
+async function writePinnedSummary(summaryRoot: string, revision: SummaryRevision) {
+  await mkdir(summaryRoot, { recursive: true });
+  const file = join(summaryRoot, `source-${createHash("sha256").update(revision.sourceAgentId).digest("hex")}.json`);
+  await writeFile(file, JSON.stringify({
+    summaryId: revision.summaryId,
+    sourceAgentId: revision.sourceAgentId,
+    sourceTitle: revision.sourceTitle,
+    latestRevision: revision.revision,
+    revisions: { [String(revision.revision)]: revision },
+  }));
 }
 const request = (patch: Partial<CreateRequest> = {}): CreateRequest => ({ requestId: randomUUID(), role: "LSA", start: "ad-hoc", projectId: "prj-adam", topic: " Route  review ", provider: "claude", model: "opus", effort: "max", modeId: "default", ...patch });
 
@@ -249,7 +275,7 @@ describe("create switch", () => {
     const s = await setup(), root = dirname(s.switchFile), link = join(root, component);
     await mkdir(dirname(link), { recursive: true });
     await symlink(join(root, "missing-directory"), link);
-    const service = createSessionCreateService(s.client, s.stateRoot, join(root, "plugin-config", "kontor", "create.json"));
+    const service = createSessionCreateService(s.client, s.stateRoot, join(root, "plugin-config", "kontor", "create.json"), undefined, undefined, undefined, s.host);
     const workspaceRead = vi.spyOn(s.client.workspaces, "ref"), agentRead = vi.spyOn(s.client.agents, "ref");
     const options = await service.options();
     vi.clearAllMocks();
@@ -263,7 +289,7 @@ describe("create switch", () => {
 
   it("is available when normal configuration directories are absent", async () => {
     const s = await setup();
-    const service = createSessionCreateService(s.client, s.stateRoot, join(dirname(s.switchFile), "plugin-config", "kontor", "create.json"));
+    const service = createSessionCreateService(s.client, s.stateRoot, join(dirname(s.switchFile), "plugin-config", "kontor", "create.json"), undefined, undefined, undefined, s.host);
     expect(await service.options()).toMatchObject({ enabled: true, disabledReason: null });
     expect(s.create).not.toHaveBeenCalled();
     expect(await service.create(request())).toMatchObject({ state: "verified" });
@@ -296,6 +322,24 @@ describe("create options", () => {
     expect(gemini).toMatchObject({ available: false, persona: "unverified", note: "Provider error: not signed in." });
     expect(codex).toMatchObject({ available: false, persona: "supported", note: "Disabled on this host." });
     expect((await s.service.options({ role: "TPM" })).profile).toMatchObject({ name: "tpm", provider: "opencode", model: "big" });
+  });
+
+  it("names a route whose own configuration cannot be read, offers none of its models, and refuses a choice from it", async () => {
+    const s = await setup();
+    // The OpenCode route's configuration is unreadable: no model of it may be offered, and the form says why.
+    const host = { ...s.host, readFile: async (path: string) => {
+      if (path.endsWith("/opencode.json")) return `{"enabled_providers": "not-a-list"}`;
+      throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+    } };
+    const service = createSessionCreateService(s.client, s.stateRoot, s.switchFile, undefined, undefined, undefined, host);
+    const options = await service.options();
+    expect(options.notes.join("\n")).toContain("enabled_providers");
+    const opencode = options.providers.find((provider) => provider.id === "opencode")!;
+    expect(opencode.models).toEqual([]);
+    expect(opencode).toMatchObject({ available: false, status: "error" });
+    // The catalogue itself refuses the route, before a model is looked up: the message names the route and its source.
+    expect(await service.create(request({ provider: "opencode", model: "big" }))).toMatchObject({ state: "refused", message: expect.stringMatching(/^opencode: .*withheld/) });
+    expect(s.create).not.toHaveBeenCalled();
   });
 
   it("lists only open epics on ADAM and only non-epic issues without an active parent on TICKETS", async () => {
@@ -334,7 +378,58 @@ describe("create options", () => {
   it("is available without the operator's switch, and notes an unreadable profile list", async () => {
     const s = await setup({ switchText: null });
     vi.mocked(s.client.config.get).mockRejectedValueOnce(new Error("config unavailable"));
-    expect(await s.service.options()).toMatchObject({ enabled: true, disabledReason: null, profile: null, notes: ["Agent profiles unavailable: config unavailable."] });
+    const options = await s.service.options();
+    expect(options).toMatchObject({ enabled: true, disabledReason: null, profile: null });
+    expect(options.notes[0]).toBe("Agent profiles unavailable: config unavailable.");
+    // Without the provider authority every configured route is withheld, even one whose model list is empty.
+    expect(options.notes).toEqual(["Agent profiles unavailable: config unavailable.", expect.stringContaining("gemini:")]);
+  });
+});
+
+describe("catalogue freshness at the create surfaces", () => {
+  const CODEX_READY = { ...SNAPSHOT, entries: [...SNAPSHOT.entries.filter((entry) => entry.provider !== "codex"), {
+    provider: "codex", label: "Codex", enabled: true, status: "ready" as const, defaultModeId: "auto",
+    models: [{ provider: "codex", id: "gpt", label: "GPT", isSelectable: true }],
+    modes: [{ id: "auto", label: "Auto" }],
+  }] } as Awaited<ReturnType<CreateClient["providers"]["snapshot"]>>;
+  const codexRequest = () => request({ provider: "codex", model: "gpt", effort: null, modeId: "auto" });
+
+  it("re-reads Codex for options() by default, and not when the caller reuses the list", async () => {
+    const s = await setup();
+    await s.service.options();
+    expect(s.refresh).toHaveBeenCalledWith({ cwd: "/fixtures/wks-adam-anchor", providers: ["codex"] });
+    s.refresh.mockClear();
+    await s.service.options({ freshCatalog: false });
+    expect(s.refresh).not.toHaveBeenCalled();
+  });
+
+  it("re-reads a derived Codex account wherever options() sees one", async () => {
+    const s = await setup();
+    const account = { ...CODEX_READY.entries.find((entry) => entry.provider === "codex")!, provider: "codex-b", label: "Codex B" };
+    s.snapshot.mockResolvedValue({ ...CODEX_READY, entries: [account] } as never);
+    vi.mocked(s.client.config.get).mockResolvedValueOnce({ requestId: "fixture", config: { providers: { "codex-b": { extends: "codex" } } } } as never);
+    await s.service.options();
+    expect(s.refresh).toHaveBeenCalledWith({ cwd: "/fixtures/wks-adam-anchor", providers: ["codex-b"] });
+  });
+
+  it("re-reads Codex before a create, and refuses it when the fresh read cannot be confirmed", async () => {
+    const s = await setup();
+    s.snapshot.mockResolvedValue(CODEX_READY as never);
+    s.refresh.mockRejectedValueOnce(new Error("app-server did not start"));
+    const outcome = await s.service.create(codexRequest());
+    expect(s.refresh).toHaveBeenCalledWith({ cwd: "/fixtures/wks-adam-anchor", providers: ["codex"] });
+    expect(outcome).toMatchObject({ state: "refused", message: expect.stringContaining("did not confirm a fresh read") });
+    expect(s.create).not.toHaveBeenCalled();
+    expect(s.intents).toEqual([]);
+  });
+
+  it("dispatches a valid Codex create only after the fresh read", async () => {
+    const s = await setup();
+    s.snapshot.mockResolvedValue(CODEX_READY as never);
+    const outcome = await s.service.create(codexRequest());
+    expect(s.refresh).toHaveBeenCalledWith({ cwd: "/fixtures/wks-adam-anchor", providers: ["codex"] });
+    expect(s.create).toHaveBeenCalledTimes(1);
+    expect(outcome.state).not.toBe("refused");
   });
 });
 
@@ -358,6 +453,19 @@ describe("host provider eligibility", () => {
     expect(provider!.defaultModel).toBe("opus");
   });
 
+  it("preserves native operating mode metadata and exact IDs without inventing permission tiers", () => {
+    const modes = [
+      { id: "build", label: "Build", description: "Tools follow configured permissions.", icon: "Bot", colorTier: "moderate" },
+      { id: "plan", label: "Plan", description: "Editing tools are disabled.", icon: "Bot", colorTier: "planning" },
+      { id: "kontor-epic", label: "Kontor-epic", description: "Project-specific control-plane specialist; not for ordinary code edits.", icon: "Bot" },
+    ];
+    const [provider] = createProviders({ entries: [{ provider: "opencode", enabled: true, status: "ready", models: [], modes, defaultModeId: "build" }] });
+    expect(provider!.modes).toEqual(modes.map(mode => ({ ...mode, dangerous: false })));
+    expect(provider!.defaultMode).toBe("build");
+    const [missing] = createProviders({ entries: [{ provider: "custom", modes: [{ id: "specialist", label: "Specialist", description: null, icon: null, colorTier: null }] }] });
+    expect(missing!.modes[0]).toEqual({ id: "specialist", label: "Specialist", dangerous: false, description: null, icon: null, colorTier: null });
+  });
+
   it("names a default model only when the catalog flags one, never the first listed", () => {
     const snapshot = { ...SNAPSHOT, entries: [{ ...SNAPSHOT.entries[1]!, models: [{ provider: "opencode", id: "big", label: "Big" }, { provider: "opencode", id: "small", label: "Small", isDefault: true }] }, SNAPSHOT.entries[1]!] } as Awaited<ReturnType<CreateClient["providers"]["snapshot"]>>;
     expect(createProviders(snapshot).map((provider) => provider.defaultModel)).toEqual(["small", null]);
@@ -374,16 +482,45 @@ describe("new session create", () => {
     const sent = s.create.mock.calls[0]![0];
     expect(sent).toEqual({ idempotencyKey: input.requestId, title,
       labels: { role: "LSA", "title.auto": title, persona: PERSONA_VERSION, "create.request": input.requestId },
-      config: { provider: "claude/opus", modeId: "default", thinkingOptionId: "max", systemPrompt: expect.stringContaining("stays ad hoc") } });
+      config: { provider: "claude/opus", modeId: "default", thinkingOptionId: "max", systemPrompt: expect.stringContaining("may be promoted in place") } });
     expect(Object.keys(sent.labels!).some((key) => key.startsWith("kontor.") || key.includes("orchestration"))).toBe(false);
     expect(sent.config.systemPrompt).toContain("desk DESK • ADAM, workspace ADHOC (id assigned at creation)");
     expect(sent.config.systemPrompt).toContain(SCOPE_LABEL_RULE);
+    expect(sent.config.systemPrompt).toContain("verified successor in a seat takeover");
     expect(sent).not.toHaveProperty("prompt");
     expect(s.intents).toEqual([expect.objectContaining({ outcome: null, request: expect.objectContaining({ requestId: input.requestId, title, workspaceId: "wks-created" }) })]);
     expect(outcome).toMatchObject({ state: "verified", agentId: "agent-new", title, persona: "supported", differences: [], workspaceId: "wks-created" });
     expect(JSON.parse(await readFile(join(s.stateRoot, `${input.requestId}.json`), "utf8")).outcome).toEqual(outcome);
   });
 
+
+  it("refuses a From Jira epic LSA when an existing canonical owner is present", async () => {
+    const canonical = agent("agent-canonical", { workspaceId: "wks-adam-lsa", title: "LSA • ASMA-100 • Existing topic",
+      labels: { role: "LSA", epic: "ASMA-100", "title.auto": "LSA • ASMA-100 • Existing topic", persona: personaVersion("lsa-bound", true) } });
+    const s = await setup({ existing: [canonical] });
+    expect(await s.service.create(request({ start: "from-jira", issueKey: "ASMA-100", topic: "New topic" })))
+      .toMatchObject({ state: "refused", message: expect.stringContaining("already has a canonical LSA") });
+    expect(s.create).not.toHaveBeenCalled();
+    expect(s.intents).toEqual([]);
+  });
+
+  it("refuses a From Jira epic LSA after the same native session was promoted", async () => {
+    const promoted = agent("agent-promoted", { workspaceId: "wks-adam-lsa", title: "LSA • ADHOC • Route review",
+      labels: { role: "LSA", "title.auto": "LSA • ADHOC • Route review", persona: PERSONA_VERSION } });
+    const s = await setup({ existing: [promoted] });
+    const native = { workspaceId: "wks-adam-lsa", workspace: "ADHOC", title: "LSA • ADHOC • Route review", titleAuto: "LSA • ADHOC • Route review", observedAt: "2026-10-28T00:00:00.000Z", revision: "r1" };
+    const logical = { workspace: "LSA", node: "epic:ASMA-100", bindingRevision: "a".repeat(64) };
+    await mkdir(join(s.stateRoot, "promotion-v1"), { recursive: true });
+    await writeFile(join(s.stateRoot, "promotion-v1", `${randomUUID()}.json`), JSON.stringify(promotionRecordSchema.parse({
+      schemaVersion: 1, requestId: randomUUID(), agentId: promoted.id, epic: "ASMA-100", branch: "promote", state: "promoted",
+      native, logical, persona: { issued: PERSONA_VERSION, effective: PERSONA_VERSION }, canonicalAgentId: promoted.id,
+      summarySha256: null, summaryRevision: null, acknowledgement: "not-required", message: "promoted",
+      createdAt: "2026-10-28T00:00:00.000Z", updatedAt: "2026-10-28T00:00:00.000Z",
+    })));
+    expect(await s.service.create(request({ start: "from-jira", issueKey: "ASMA-100", topic: "New topic" })))
+      .toMatchObject({ state: "refused", message: expect.stringContaining("already has a canonical LSA") });
+    expect(s.create).not.toHaveBeenCalled();
+  });
   it("places a bound LSA from an epic in LSA with the epic label and persona", async () => {
     const s = await setup();
     const outcome = await s.service.create(request({ start: "from-jira", issueKey: "ASMA-100", topic: undefined }));
@@ -496,10 +633,79 @@ describe("new session create", () => {
     const s = await setup({ timelineText: "Handoff: ASMA-100 is approved; begin with the core." });
     const input = request({ sourceAgentId: "agent-source" });
     const outcome = await s.service.create(input);
-    expect(outcome).toMatchObject({ state: "verified" });
+    expect(outcome).toMatchObject({ state: "verified", message: expect.stringMatching(/handoff summary is in the delivered bootstrap/i) });
     expect(s.timeline).toHaveBeenCalledWith({ limit: 100, direction: "tail" });
     expect(s.create.mock.calls[0]![0].prompt).toContain("Handoff: ASMA-100 is approved; begin with the core.");
     expect(s.create.mock.calls[0]![0].prompt).toContain("before your first task");
+  });
+
+  it("does not verify a sourceAgentId handoff when the bootstrap never reached the new session timeline", async () => {
+    const s = await setup({ mirrorBootstrapOnTimeline: false });
+    s.agents.set("agent-source", agent("agent-source", { labels: {} }));
+    const outcome = await s.service.create(request({ sourceAgentId: "agent-source" }));
+    expect(outcome).toMatchObject({ state: "unknown", message: expect.stringContaining(SUMMARY_DELIVERY_NOT_VERIFIED) });
+    expect(outcome.message).not.toMatch(/handoff summary is in the delivered bootstrap/i);
+  });
+
+  it("pins an exact saved summary revision into the bootstrap and refuses a missing pin", async () => {
+    const s = await setup();
+    const revision: SummaryRevision = { summaryId: "00000000-0000-4000-8000-0000000000aa", revision: 2, sourceAgentId: "agent-source", sourceTitle: "Route review",
+      cutoff: "2026-10-25T10:00:00Z", savedAt: "2026-10-25T10:05:00Z", sections: { task: "Saved task", decisions: "", currentState: "", nextStep: "" }, text: "Saved task\n\nfrom store" };
+    await writePinnedSummary(s.summaryRoot, revision);
+    const verified = await s.service.create(request({ sourceAgentId: null, sourceSummary: { summaryId: revision.summaryId, revision: 2 } }));
+    expect(verified).toMatchObject({
+      state: "verified",
+      message: "Created and verified: saved summary r2 of agent-source is in the delivered bootstrap before the first task.",
+    });
+    expect(s.create.mock.calls[0]![0].prompt).toContain("Saved task");
+    expect(s.timeline).not.toHaveBeenCalled();
+    const refused = await s.service.create(request({ sourceSummary: { summaryId: revision.summaryId, revision: 9 } }));
+    expect(refused).toMatchObject({ state: "refused", message: expect.stringMatching(/no saved summary/i), agentId: null });
+    expect(s.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a saved pin that names another source session than the revision owner", async () => {
+    const s = await setup();
+    const revision: SummaryRevision = { summaryId: "00000000-0000-4000-8000-0000000000bb", revision: 1, sourceAgentId: "agent-a", sourceTitle: "A",
+      cutoff: "2026-10-25T10:00:00Z", savedAt: "2026-10-25T10:05:00Z", sections: { task: "A", decisions: "", currentState: "", nextStep: "" }, text: "A" };
+    await writePinnedSummary(s.summaryRoot, revision);
+    expect(await s.service.create(request({ sourceAgentId: "agent-b", sourceSummary: { summaryId: revision.summaryId, revision: 1 } })))
+      .toMatchObject({ state: "refused", message: expect.stringMatching(/belongs to agent-a, not agent-b/) });
+    expect(s.create).not.toHaveBeenCalled();
+  });
+
+  it("keeps Check unknown when the session exists but the bootstrap never reached the timeline", async () => {
+    const s = await setup({ timelineText: null });
+    const revision: SummaryRevision = { summaryId: "00000000-0000-4000-8000-0000000000dd", revision: 1, sourceAgentId: "agent-src", sourceTitle: "Route",
+      cutoff: "2026-10-25T10:00:00Z", savedAt: "2026-10-25T10:05:00Z", sections: { task: "Pinned", decisions: "", currentState: "", nextStep: "" }, text: "Pinned body" };
+    await writePinnedSummary(s.summaryRoot, revision);
+    const requestId = randomUUID();
+    s.create.mockImplementationOnce(async (input) => {
+      const placed = s.live.find((entry) => entry.id === "wks-adam-lsa")!;
+      const [provider, model] = String(input.config.provider).split("/");
+      const value = agent("agent-new", { title: input.title, labels: input.labels, provider, model, cwd: placed.workspaceDirectory!, workspaceId: placed.id });
+      s.agents.set(value.id, value);
+      throw new Error("bootstrap delivery failed");
+    });
+    const unknown = await s.service.create(request({ requestId, sourceAgentId: null, sourceSummary: { summaryId: revision.summaryId, revision: 1 } }));
+    expect(unknown).toMatchObject({ state: "unknown", agentId: null });
+    const checked = await s.service.check(requestId);
+    expect(checked.agentId).toBe("agent-new");
+    expect(checked.state).not.toBe("verified");
+    expect(checked.message).toContain(SUMMARY_DELIVERY_NOT_VERIFIED);
+    expect(checked.message).not.toMatch(/is in the delivered bootstrap/i);
+    expect(s.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers a repeated create with the same sourceSummary pin without a second dispatch", async () => {
+    const s = await setup();
+    const revision: SummaryRevision = { summaryId: "00000000-0000-4000-8000-0000000000cc", revision: 1, sourceAgentId: "agent-src", sourceTitle: "Route",
+      cutoff: "2026-10-25T10:00:00Z", savedAt: "2026-10-25T10:05:00Z", sections: { task: "Pinned", decisions: "", currentState: "", nextStep: "" }, text: "Pinned" };
+    await writePinnedSummary(s.summaryRoot, revision);
+    const input = request({ sourceAgentId: null, sourceSummary: { summaryId: revision.summaryId, revision: 1 } });
+    const first = await s.service.create(input);
+    expect(await s.service.create(input)).toEqual(first);
+    expect(s.create).toHaveBeenCalledTimes(1);
   });
 
   it.each([null, ""])("refuses a source session with no handoff summary: %s", async (timelineText) => {
@@ -523,6 +729,36 @@ describe("new session create", () => {
     const outcome = await s.service.create(request());
     expect(outcome).toMatchObject({ state: "differences", agentId: "agent-new" });
     expect(outcome.differences).toEqual(["Placed outside the chosen workspace.", "Model reads sonnet."]);
+  });
+
+  it("keeps a differences outcome terminal on Check", async () => {
+    const s = await setup();
+    s.setReadback({ model: "sonnet" });
+    const input = request();
+    const created = await s.service.create(input);
+    expect(created.state).toBe("differences");
+    expect(await s.service.check(input.requestId)).toEqual(created);
+  });
+
+  it("returns unknown when bootstrap delivery falls outside the tail read bound", async () => {
+    const s = await setup({ timelineText: null, mirrorBootstrapOnTimeline: false });
+    const revision: SummaryRevision = { summaryId: "00000000-0000-4000-8000-0000000000ee", revision: 1, sourceAgentId: "agent-src", sourceTitle: "Route",
+      cutoff: "2026-10-25T10:00:00Z", savedAt: "2026-10-25T10:05:00Z", sections: { task: "Tail bound", decisions: "", currentState: "", nextStep: "" }, text: "Tail bound body" };
+    await writePinnedSummary(s.summaryRoot, revision);
+    const baseRef = s.client.agents.ref;
+    s.client.agents.ref = ((id: string) => {
+      const handle = baseRef(id);
+      if (id !== "agent-new") return handle;
+      return {
+        refresh: handle.refresh,
+        timeline: { refetch: async () => {
+          const filler = Array.from({ length: BOOTSTRAP_TIMELINE_TAIL_LIMIT }, (_, index) => ({ item: { type: "user_message" as const, text: `noise-${index}` } }));
+          return { entries: filler, pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
+        } },
+      };
+    }) as CreateClient["agents"]["ref"];
+    const outcome = await s.service.create(request({ sourceAgentId: null, sourceSummary: { summaryId: revision.summaryId, revision: 1 } }));
+    expect(outcome).toMatchObject({ state: "unknown", message: expect.stringMatching(new RegExp(`last ${BOOTSTRAP_TIMELINE_TAIL_LIMIT} timeline entries`)) });
   });
 
   it("reports a working directory mismatch even when the workspace ID matches", async () => {
@@ -649,5 +885,28 @@ describe("new session create", () => {
   it("reads the last assistant message of a source session as its summary", async () => {
     const s = await setup({ timelineText: "  Ship the desk layout.  " });
     expect(await sourceSummary(s.client, "agent-source")).toBe("Ship the desk layout.");
+  });
+});
+
+describe("takeover operating mode choice", () => {
+  const provider = (id: string, modes: string[], label = id): CreateProvider => ({ id, label, available: true, note: null, persona: "unverified", status: "ready",
+    models: [], defaultModel: null, modes: modes.map((mode) => ({ id: mode, label: mode, dangerous: false })), defaultMode: modes[0] ?? null });
+  const PROVIDERS = [provider("claude", ["default", "bypassPermissions"], "Claude Code"), provider("codex", ["auto"], "Codex")];
+
+  it("inherits the source's own listed mode on its own provider", () => {
+    expect(takeoverModeChoice(PROVIDERS, "claude", "default", "claude")).toEqual({ kind: "inherit", mode: "default" });
+  });
+
+  it("requires a chosen mode when the source's own provider does not list it", () => {
+    expect(takeoverModeChoice(PROVIDERS, "claude", "plan", "claude")).toEqual({ kind: "require", reason: "Claude Code does not list the source operating mode plan, so it cannot be inherited." });
+  });
+
+  it("requires a chosen mode when the destination is another provider, even for a listed id", () => {
+    expect(takeoverModeChoice(PROVIDERS, "claude", "default", "codex")).toEqual({ kind: "require",
+      reason: "Codex cannot inherit operating mode default from claude. Cross-provider mode and permission equivalence must be verified by the host." });
+  });
+
+  it("requires a chosen mode when the source reported none", () => {
+    expect(takeoverModeChoice(PROVIDERS, "claude", null, "claude")).toEqual({ kind: "require", reason: "Claude Code: the source operating mode was not reported, so its inherited mode cannot be confirmed." });
   });
 });

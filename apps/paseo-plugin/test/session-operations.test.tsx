@@ -4,13 +4,15 @@ import type { NavigatorCapabilities, SummaryRevision } from "../shared/session-n
 
 // Each test gets a fresh renderer, so one host's sheets and runs never carry into another test.
 const harness = await vi.hoisted(async () => { const { deferredReact } = await import("./hermes-scoping"); const box = { current: deferredReact(), fresh: () => { box.current = deferredReact(); } }; return box; });
-const host = vi.hoisted(() => ({ rpc: {} as Record<string, ReturnType<typeof vi.fn>>, toast: { show: () => {} } }));
+const host = vi.hoisted(() => ({ nativeAvailable: true, rpc: {} as Record<string, ReturnType<typeof vi.fn>>, toast: { show: () => {} } }));
 vi.mock("react", async (original) => ({ ...(await original<typeof import("react")>()), ...Object.fromEntries((["useState", "useRef", "useMemo", "useCallback", "useEffect"] as const).map((name) => [name, (...args: unknown[]) => (harness.current.react[name] as (...values: unknown[]) => unknown)(...args)])) }));
-vi.mock("react-native", () => ({ Platform: { OS: "web" }, useWindowDimensions: () => ({ width: 390, height: 844 }), Pressable: "Pressable", Text: "Text", View: "View", ScrollView: "ScrollView", Image: "Image",
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { OS: "web" }, useWindowDimensions: () => ({ width: 390, height: 844 }), Pressable: "Pressable", Text: "Text", View: "View", ScrollView: "ScrollView", Image: "Image",
   BackHandler: { addEventListener: () => ({ remove() {} }) } }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => host.rpc[contract.name] }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", TextInput: "TextInput", ScrollView: "ScrollView", copyText: async () => {}, useToast: () => host.toast,
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }) }));
+
+vi.mock("../client/summary-attachments", async (original) => ({ ...(await original<typeof import("../client/summary-attachments")>()), useSummaryAttachmentAvailability: () => host.nativeAvailable }));
 
 import { useSessionOperations } from "../client/session-operations";
 import { AttachSheet } from "../client/session-summary";
@@ -32,6 +34,7 @@ const SUMMARY: SummaryRevision = { summaryId: "00000000-0000-4000-8000-000000000
 
 beforeEach(() => {
   harness.fresh();
+  host.nativeAvailable = true;
   host.toast = { show: vi.fn() };
   host.rpc = {
     "sessions.navigator-capabilities": vi.fn(async () => SUPPORTED),
@@ -59,7 +62,7 @@ describe("useSessionOperations gating", () => {
   it("says it is still reading what the host supports for every capability-gated action", async () => {
     const ops = (await mount({}, "pending")).render();
     expect(action(ops, A, "summarize").unavailable).toBe(READING);
-    expect(action(ops, A, "attach").unavailable).toBe(READING);
+    expect(action(ops, A, "attach").unavailable).toBeNull();
     expect(action(ops, A, "takeover").option.unavailable).toBe(READING);
     expect(ops.takeover([A, B])).toMatchObject({ unavailable: READING, auto: READING });
   });
@@ -106,11 +109,13 @@ describe("useSessionOperations gating", () => {
     const ready = (limits: string[]) => vi.fn(async (input: { agentId: string }) => ({ reviewId: "00000000-0000-4000-8000-0000000000c1", revision: 1, agentId: input.agentId, checkedAt: "2026-10-26T09:00:00Z",
       state: "ready", message: "Ready.", predecessor: null, ownership: "ordinary", association: { bindingKey: null, source: null, choices: [] }, route: null,
       successor: { requestId: "00000000-0000-4000-8000-0000000000f1", title: "Route review", workspaceId: "wks", cwd: "/fixture", provider: "codex", model: "gpt-6-sol", effort: null, mode: null, persona: null }, limits, digest: "e".repeat(64) }));
-    host.rpc["sessions.takeover-apply"] = vi.fn(async () => ({ reviewId: "00000000-0000-4000-8000-0000000000c1", revision: 1, agentId: "agent-a", state: "succeeded", phase: "done", message: "Done.", successor: null, next: "none", checkedAt: "2026-10-26T09:01:00Z" }));
+    host.rpc["sessions.takeover-apply"] = vi.fn(async () => ({ reviewId: "00000000-0000-4000-8000-0000000000c1", revision: 1, agentId: "agent-a", state: "succeeded", phase: "done", message: "Done.", successor: { requestId: "00000000-0000-4000-8000-0000000000f1", agentId: "replacement", title: "Replacement" }, next: "none", checkedAt: "2026-10-26T09:01:00Z" }));
     host.rpc["sessions.takeover-review"] = ready([SIMULATED]);
-    const shown = await mount();
+    const onOpenTakeover = vi.fn(() => ({ ok: true as const }));
+    const shown = await mount({ onOpenTakeover });
     action(shown.render(), A, "takeover").perform(); await settle(); await settle();
     expect(host.rpc["sessions.takeover-apply"]).toHaveBeenCalledTimes(1);
+    expect(onOpenTakeover).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ state: "succeeded", agentId: A.id, successor: expect.objectContaining({ agentId: "replacement" }) }));
     harness.fresh();
     host.rpc["sessions.takeover-review"] = ready([SIMULATED, "The supervisor is not told."]);
     const extra = await mount();
@@ -119,14 +124,23 @@ describe("useSessionOperations gating", () => {
     expect((layer(extra.render())!.props.run as { seats: { state: string }[] }).seats[0]!.state).toBe("review");
   });
 
-  it("refuses a single archived seat", async () => {
+  it.each(["initializing", "running", "idle", "error", "closed"] as const)("offers the same capability-gated takeover for %s and archived sessions", async (status) => {
     const ops = (await mount()).render();
-    expect(ops.takeover([sessionEntry("agent-old", { archivedAt: "2026-10-20T09:00:00Z" })]).unavailable).toBe("Archived: there is no seat to take over.");
+    for (const archivedAt of [null, "2026-10-20T09:00:00Z"]) {
+      const entry = sessionEntry(`source-${status}`, { status, archivedAt });
+      expect(action(ops, entry, "takeover").unavailable).toBeNull();
+      expect(ops.takeover([entry]).unavailable).toBeNull();
+      expect(ops.actions(entry).filter(a => a.key.includes("takeover")).map(a => a.key)).toEqual(["takeover"]);
+    }
   });
 
-  it.each(["running", "initializing"] as const)("refuses a single %s seat until it is stopped", async (status) => {
+  it.each(["claude", "codex", "opencode", "copilot", "pi", "antigravity", "muse"])("does not add provider or role restrictions for %s", async (provider) => {
     const ops = (await mount()).render();
-    expect(action(ops, sessionEntry("agent-busy", { status }), "takeover").unavailable).toBe("Running. Stop it in the session, then take it over.");
+    for (const role of ["LSA", "TPM", "SWE", "QA", "JUDGE", "CUSTOM", ""]) {
+      const entry = { ...sessionEntry("source"), provider, labels: { role } };
+      expect(action(ops, entry, "takeover").unavailable).toBeNull();
+      expect(action(ops, entry, "takeover").option.unavailable).toBeNull();
+    }
   });
 
   it("gates the Auto model choice on the host's route capability", async () => {
@@ -136,13 +150,14 @@ describe("useSessionOperations gating", () => {
     expect(ops.takeover([A, B])).toMatchObject({ unavailable: null, auto: reason });
   });
 
-  it("gates Summarize on saved summaries and Attach on saved summaries and draft attach", async () => {
-    const noStore = "This host has no saved summary store.", noDraft = "This Paseo app gives plugins no way to place a draft.";
-    const stored = (await mount({}, { ...SUPPORTED, summaries: off(noStore) })).render();
-    expect([action(stored, A, "summarize").unavailable, action(stored, A, "attach").unavailable]).toEqual([noStore, noStore]);
-    harness.fresh();
-    const drafted = (await mount({}, { ...SUPPORTED, draftAttach: off(noDraft) })).render();
-    expect([action(drafted, A, "summarize").unavailable, action(drafted, A, "attach").unavailable]).toEqual([null, noDraft]);
+  it("gates Summarize separately from native user-selected attachment availability", async () => {
+    const noStore = "This host has no generation route.";
+    const ops = (await mount({}, { ...SUPPORTED, summaries: off(noStore), draftAttach: off("No remote draft insertion") })).render();
+    expect(action(ops, A, "summarize").unavailable).toBe(noStore);
+    expect(action(ops, A, "attach").unavailable).toBeNull();
+    host.nativeAvailable = false;
+    const unavailable = (await mount()).render();
+    expect(action(unavailable, A, "attach").unavailable).toContain("cannot register");
   });
 });
 
@@ -164,7 +179,7 @@ describe("useSessionOperations takeover start", () => {
     expect(h.props.onTakeoverStart).not.toHaveBeenCalled();
     action(h.render(), A, "takeover").option.perform();
     const route = { provider: "codex", model: "gpt-6-sol", effort: "high", featureValues: {} };
-    (layer(h.render())!.props.onUse as (picked: typeof route) => void)(route);
+    (layer(h.render())!.props.onUse as (picked: typeof route & { modeId: null }) => void)({ ...route, modeId: null });
     expect(h.props.onTakeoverStart).toHaveBeenCalledTimes(1);
     expect(host.rpc["sessions.takeover-review"]).toHaveBeenCalledWith({ agentId: "agent-a", bindingKey: null, route });
   });
@@ -183,11 +198,72 @@ describe("useSessionOperations takeover start", () => {
       const draw = () => harness.current.render(() => (sheet.type as (props: object) => ReactElement)(sheet.props));
       draw(); await settle();
       const { props } = tree(draw()).find((node) => (node.type as { name?: string }).name === "ModelPicker")!;
-      expect(props.note).toBe(`Only this takeover · Defaults stay unchanged. ${TAKEOVER_EFFECTS} ${SIMULATED}`);
+      // ASMA-9127: the short line stays visible; the effects, then each host limit, are lines behind the info control.
+      expect(props.note).toBe("Only this takeover · Defaults stay unchanged.");
+      expect(props.noteDetails).toEqual([TAKEOVER_EFFECTS, SIMULATED]);
+      // No sentence is lost: the note and its lines joined are exactly the paragraph the picker used to show.
+      expect([props.note, ...(props.noteDetails as string[])].join(" ")).toBe(`Only this takeover · Defaults stay unchanged. ${TAKEOVER_EFFECTS} ${SIMULATED}`);
       return props.permissions;
     };
     expect(await permissions([one])).toEqual({ inherited: "bypassPermissions", provider: "claude-b" });
     expect(await permissions([A, B])).toEqual({ seats: 2 });
+  });
+
+  it("gives the picker each host limit as its own line after the effects, verbatim and in order", async () => {
+    host.rpc["sessions.create-options"] = vi.fn(async () => ({ providers: [], catalogProjectId: null }));
+    const LIMITS = [SIMULATED, "The supervisor is not told.", "A governed seat waits for its authority writer."];
+    const tree = (node: unknown): ReactElement<Record<string, unknown>>[] => !node || typeof node !== "object" || !("props" in node) ? [] : [node as ReactElement<Record<string, unknown>>, ...[(node as ReactElement<{ children?: unknown }>).props.children].flat().flatMap(tree)];
+    const mounted = await mount({}, { ...SUPPORTED, takeover: { supported: true, limits: LIMITS } });
+    // The row footer and the selection bar keep the one joined disclosure they always had.
+    expect(action(mounted.render(), A, "takeover").footer).toBe([TAKEOVER_EFFECTS, ...LIMITS].join(" "));
+    expect(mounted.render().takeover([A, B]).disclosure).toBe([TAKEOVER_EFFECTS, ...LIMITS].join(" "));
+    mounted.render().takeover([A, B]).choose();
+    const sheet = layer(mounted.render())!;
+    harness.fresh();
+    const draw = () => harness.current.render(() => (sheet.type as (props: object) => ReactElement)(sheet.props));
+    draw(); await settle();
+    const { props } = tree(draw()).find((node) => (node.type as { name?: string }).name === "ModelPicker")!;
+    expect(props.note).toBe("Only this takeover · Defaults stay unchanged.");
+    expect(props.noteDetails).toEqual([TAKEOVER_EFFECTS, ...LIMITS]);
+  });
+
+  it("hands the picker one seat's source mode and withholds the mode choice from several seats", async () => {
+    host.rpc["sessions.create-options"] = vi.fn(async () => ({ providers: [], catalogProjectId: null }));
+    const tree = (node: unknown): ReactElement<Record<string, unknown>>[] => !node || typeof node !== "object" || !("props" in node) ? [] : [node as ReactElement<Record<string, unknown>>, ...[(node as ReactElement<{ children?: unknown }>).props.children].flat().flatMap(tree)];
+    const pickerProps = async (seats: DirectoryEntry[]) => {
+      const mounted = await mount();
+      mounted.render().takeover(seats).choose();
+      const sheet = layer(mounted.render())!;
+      harness.fresh();
+      const draw = () => harness.current.render(() => (sheet.type as (props: object) => ReactElement)(sheet.props));
+      draw(); await settle();
+      return tree(draw()).find((node) => (node.type as { name?: string }).name === "ModelPicker")!.props;
+    };
+    const readable: DirectoryEntry = { ...sessionEntry("agent-c", { title: "Claude seat" }), provider: "claude-b", mode: "bypassPermissions" };
+    expect((await pickerProps([readable])).modeChoice).toEqual({ source: "claude-b", mode: "bypassPermissions" });
+    expect((await pickerProps([{ ...readable, mode: null }])).modeChoice).toEqual({ source: "claude-b", mode: null });
+    expect((await pickerProps([readable, { ...readable, id: "agent-d", mode: null }])).modeChoice).toBeUndefined();
+  });
+
+  it("sends the picker's chosen mode as the review route's mode", async () => {
+    const h = await mount();
+    action(h.render(), A, "takeover").option.perform();
+    (layer(h.render())!.props.onUse as (route: object) => void)({ provider: "codex", model: "gpt-6-sol", effort: "high", modeId: "full-access", featureValues: {} });
+    await settle(); await settle();
+    expect(host.rpc["sessions.takeover-review"]).toHaveBeenLastCalledWith({ agentId: "agent-a", bindingKey: null,
+      route: { provider: "codex", model: "gpt-6-sol", effort: "high", mode: "full-access", featureValues: {} } });
+  });
+
+  it("opens the mode menu from the row's Take over when the seat's own mode cannot be read", async () => {
+    const modeLess: DirectoryEntry = { ...sessionEntry("agent-c", { title: "Mode-less seat" }), provider: "deepseek-harness", mode: null };
+    const h = await mount();
+    const takeover = action(h.render(), modeLess, "takeover");
+    expect(takeover).toMatchObject({ unavailable: null, detail: "Choose a model and an operating mode",
+      option: { unavailable: "This session's permission mode cannot be read, so Auto cannot confirm a successor's permission boundary." } });
+    takeover.perform();
+    expect(layerName(h.render())).toBe("TakeoverPicker");
+    expect(h.props.onTakeoverStart).not.toHaveBeenCalled();
+    expect(host.rpc["sessions.takeover-review"]).not.toHaveBeenCalled();
   });
 
   it("starts nothing and reports no start for a refused takeover", async () => {
@@ -208,8 +284,8 @@ describe("useSessionOperations unfinished takeover", () => {
     host.rpc["sessions.takeover-review"] = vi.fn(async (input: { agentId: string }) => ({ reviewId: REVIEW, revision: 1, agentId: input.agentId, checkedAt: "2026-10-26T09:00:00Z",
       state: "ready", message: "Ready.", predecessor: null, ownership: "ordinary", association: { bindingKey: null, source: null, choices: [] }, route: null,
       successor: { requestId: "00000000-0000-4000-8000-0000000000f1", title: "Route review", workspaceId: "wks", cwd: "/fixture", provider: "codex", model: "gpt-6-sol", effort: null, mode: null, persona: null }, limits: [SIMULATED], digest: "e".repeat(64) }));
-    host.rpc["sessions.takeover-apply"] = vi.fn(async () => ({ reviewId: REVIEW, revision: 1, agentId: "agent-a", message: "Fixture.", successor: null, checkedAt: "2026-10-26T09:01:00Z", ...outcome }));
-    host.rpc["sessions.takeover-check"] = vi.fn(async () => ({ reviewId: REVIEW, revision: 1, agentId: "agent-a", state: "succeeded", phase: "done", message: "Checked.", successor: null, next: "none", checkedAt: "2026-10-26T09:02:00Z" }));
+    host.rpc["sessions.takeover-apply"] = vi.fn(async () => ({ reviewId: REVIEW, revision: 1, agentId: "agent-a", message: "Fixture.", successor: { requestId: "00000000-0000-4000-8000-0000000000f1", agentId: "replacement", title: "Replacement" }, checkedAt: "2026-10-26T09:01:00Z", ...outcome }));
+    host.rpc["sessions.takeover-check"] = vi.fn(async () => ({ reviewId: REVIEW, revision: 1, agentId: "agent-a", state: "succeeded", phase: "done", message: "Checked.", successor: { requestId: "00000000-0000-4000-8000-0000000000f1", agentId: "replacement", title: "Replacement" }, next: "none", checkedAt: "2026-10-26T09:02:00Z" }));
   }
   const close = (ops: Ops) => (layer(ops)!.props.onClose as () => void)();
 
@@ -271,7 +347,7 @@ describe("useSessionOperations unfinished takeover", () => {
     action(h.render(), A, "takeover").perform(); await settle(); await settle();
     close(h.render());
     vi.mocked(h.props.onTakeoverStart).mockClear();
-    onUse({ provider: "codex", model: "gpt-6-sol", effort: "high", featureValues: {} }); await settle();
+    onUse({ provider: "codex", model: "gpt-6-sol", effort: "high", modeId: null, featureValues: {} }); await settle();
     expect(host.toast.show).toHaveBeenCalledWith(BUSY);
     expect(h.props.onTakeoverStart).not.toHaveBeenCalled();
     expect(host.rpc["sessions.takeover-review"]).toHaveBeenCalledTimes(1);
@@ -300,19 +376,15 @@ describe("useSessionOperations unfinished takeover", () => {
 });
 
 describe("useSessionOperations attach", () => {
-  it("passes the surface's reason for no New lead through to Attach", async () => {
-    const reason = "New lead opens only from Kontor's Sessions.";
-    const h = await mount({ newLead: reason });
-    action(h.render(), A, "attach").perform();
-    expect(layer(h.render())).toMatchObject({ type: AttachSheet, props: { newLead: reason, revision: null } });
-  });
-
-  it("closes Attach and opens New lead with its source and revision", async () => {
-    const h = await mount();
-    action(h.render(), A, "attach").perform();
-    (layer(h.render())!.props.newLead as (revision: SummaryRevision) => void)(SUMMARY);
-    expect(h.props.newLead).toHaveBeenCalledExactlyOnceWith(A, SUMMARY);
+  it("opens only a native-selection guide and cancellation sends nothing", async () => {
+    const h = await mount(); action(h.render(), A, "attach").perform();
+    const current = layer(h.render())!;
+    expect(current).toMatchObject({ type: AttachSheet, props: { source: A, revision: null } });
+    expect(current.props).not.toHaveProperty("newLead");
+    (current.props.onClose as () => void)();
     expect(layer(h.render())).toBeNull();
+    expect(h.props.newLead).not.toHaveBeenCalled();
+    expect(host.rpc["sessions.takeover-apply"]).not.toHaveBeenCalled();
   });
 });
 

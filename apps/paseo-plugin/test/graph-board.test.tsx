@@ -6,12 +6,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { jiraHistorySchema, type CanonicalGraph, type JiraHistory, type SourceRead } from "../shared/read-sources";
 const model = vi.hoisted(() => ({ evidence: false }));
 vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useMemo: (factory: () => unknown) => factory(), useRef: (current: unknown) => ({ current }), useState: () => [model.evidence, (value: boolean) => { model.evidence = value; }] }));
-vi.mock("react-native", () => ({ Text: "Text", View: "View", Pressable: "Pressable" }));
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Text: "Text", View: "View", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ FlatList: "FlatList", ScrollView: "ScrollView", Icon: "Icon" }));
 import { GraphPage, captureDay, capturedJiraChildren, type BoardItem } from "../client/graph-page";
 import { PlanGraph } from "../client/plan-graph/graph";
 import { SourceDetails } from "../client/source-details";
-import { Action, Disclosure } from "../client/page-controls";
+import { Action, ChoosePlanButton, Disclosure } from "../client/page-controls";
 import { TaskSessionsChooser, TaskSessionsControl, type BoardSessions } from "../client/board-sessions";
 import { MenuItem } from "../client/anchored-menu";
 import { emptyDirectoryState, type DirectoryEntry } from "../client/session-directory";
@@ -166,7 +166,10 @@ describe("Board without a valid canonical graph (BOARD-01)", () => {
     const { data, header, onChooseSource } = mount({ epicKey: null, compact });
     expect(data).toEqual([]);
     expect(text(header)).toContain("No plan or epic in this context.");
-    const choose = actions(header).find((button) => button.props.label === "Choose plan")!;
+    // ASMA-8851-D5: Board and the Plan tab draw the one shared Choose plan, bordered on a desktop page.
+    const choose = elements(header).find((element) => element.type === ChoosePlanButton)!;
+    expect(choose.props.compact).toBe(compact);
+    expect(ChoosePlanButton(choose.props as Parameters<typeof ChoosePlanButton>[0]).props).toMatchObject({ label: "Choose plan", small: !compact });
     (choose.props.onPress as () => void)(); expect(onChooseSource).toHaveBeenCalledTimes(1);
     expect(capturedJiraChildren(null, [jira]).records).toEqual([]);
   });
@@ -494,6 +497,27 @@ describe("Board linked sessions", () => {
     expect(elements(mount({ selectedId: "plan", reads: [plan, jira] }).header).some((element) => element.props.testID === "board-sessions-meta")).toBe(false);
   });
 
+  it.each([false, undefined])("says linked sessions are unknown when catalog labels are %s", (labelsComplete) => {
+    const base = sessionsOf(entries);
+    const sessions: BoardSessions = {
+      ...base,
+      state: {
+        ...base.state,
+        source: "catalog",
+        labelsComplete,
+        live: false,
+        status: "ready",
+        inventoryComplete: true,
+      },
+    };
+    const { data, row, header } = mount({ selectedId: "plan", reads: [plan, jira], sessions });
+    const meta = elements(header).find((element) => element.props.testID === "board-sessions-meta")!;
+    expect(text(meta)).toContain("Linked sessions unknown");
+    expect(text(meta)).not.toContain("No task has a linked session");
+    expect(text(header)).not.toContain("No task has a linked session");
+    expect(control(row(taskRows(data)[0]!))).toBeUndefined();
+  });
+
   it("adds one chain line to a linked compact row, a real 44pt target on touch, and nothing to an unlinked row", () => {
     const { data, row } = mount({ selectedId: "plan", reads: [plan, jira], sessions: sessionsOf(entries) });
     const linked = card(row(taskRows(data)[0]!));
@@ -587,6 +611,13 @@ describe("Board declared teams", () => {
     expect(String(first!.props.accessibilityLabel)).toBe("Choose a linked session. 3 linked sessions. High-stakes · Delivery. Team Task team. SA: No session, then SWE: Running, then QA and AUD in parallel: QA: Needs input; AUD: No session. Not in the declared team: REV A: Idle. Sessions sit under a role by their role label.");
     expect(chain(third!)).toBe("SA –  →  SWE –  →  QA – & AUD –");
     expect(text(third!)).toContain("0 sessions ›");
+  });
+
+  it.each([false, undefined])("draws no declared-team control when catalog labels are %s", (labelsComplete) => {
+    const base = sessionsOf(entries());
+    const sessions: BoardSessions = { ...base, state: { ...base.state, source: "catalog", labelsComplete, live: false } };
+    const { data, row } = mount({ selectedId: "plan", reads: [plan, jira], sessions, taskTeams: reader({ [key(0)]: team }) });
+    expect(control(row(rowOf(data, 0)))).toBeUndefined();
   });
 
   it("opens the chooser for a declared team even with one session, and opens one session directly where no team is declared", () => {

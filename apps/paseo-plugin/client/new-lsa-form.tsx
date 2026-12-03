@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { getPaseoClient, useRpc } from "@getpaseo/plugin/client";
+import { newRequestId } from "./request-id";
 import { checkCreate, executeCreate, featureValuesProblem, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, topicProblem, TOPIC_MAX,
   type CreateFeature, type CreateOptions, type CreateOutcome, type CreateProvider, type CreateRole, type CreateScope, type CreateStart, type FeatureValues, type JiraIssue } from "../shared/session-create";
 import type { NewLeadDefault } from "../shared/organization";
@@ -106,16 +107,6 @@ export function resolveDraft(options: CreateOptions, draft: CreateDraft, saved: 
     codex, lead, defaultNote: auto || !providerId ? lead.note : null };
 }
 
-/** A version-4 UUID for the request's idempotency; not a secret. */
-export function newRequestId(): string {
-  const bytes = new Uint8Array(16);
-  const crypto = (globalThis as { crypto?: { getRandomValues?: (array: Uint8Array) => Uint8Array } }).crypto;
-  if (crypto?.getRandomValues) crypto.getRandomValues(bytes);
-  else bytes.forEach((_, index) => { bytes[index] = Math.floor(Math.random() * 256); });
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40; bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
 
 const HEADINGS: Record<CreateOutcome["state"], string> = {
   verified: "Created and verified", differences: "Created with differences", unknown: "Outcome unknown", refused: "Not created",
@@ -184,8 +175,6 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
   const scopeOf = (next: CreateDraft, projectId = next.projectId): CreateScope => ({ projectId, role: next.role, start: next.start,
     ...(next.start === FROM_JIRA && next.issueQuery?.trim() ? { issueKey: next.issueQuery.trim() } : {}) });
   const submitted = useRef(false);
-  /** The hint shown when the form last settled; a read in flight keeps it on screen. */
-  const settledHint = useRef<string | null>(null);
   // Keep controls mounted during a scoped refresh so keyboard focus/selection survives. This snapshot is
   // presentation only: submit still requires current ready options and the server's fresh validation.
   const presentation = useRef<{ hostId: string; options: CreateOptions } | null>(null);
@@ -292,13 +281,10 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
     : features.problem ? `Model settings could not be read: ${features.problem}` : featureValuesProblem(features.features, choice.featureValues));
   const problem = (options.status === "ready" ? choice.problem ?? settingsProblem : options.status === "error"
     ? `Choices could not be refreshed (${options.message}). Refresh choices before creating a lead.`
-    : "Refreshing this desk's choices… Creation stays disabled until the host answers.")
+    : "Refreshing this desk's choices…")
     ?? (source && source.hostId !== hostId ? "Choose a source session on this host, or Clear the source." : sourceProblem);
-  // A read in flight blocks Create and names itself to assistive technology, but the visible hint keeps what the last
-  // settled read said, so switching a role or desk never flashes a passing status or an unconfirmed problem.
-  const reading = options.status === "loading" || !!settingsReading;
-  if (!reading) settledHint.current = problem;
-  const hint = reading ? settledHint.current : problem;
+  // While a choices or settings read is in flight Create is blocked, so the visible and assistive reasons both name it.
+  const hint = problem;
   // An unsettled earlier request (this device or another) is shown instead of the form until a Check settles it.
   if (ready.pending) return outcomeView(ready.pending, providerLabel);
 
@@ -421,7 +407,7 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
       <Text style={{ ...heading, flex: 1 }}>Desk</Text>
       <Text numberOfLines={1} style={value}>{deskName ?? "No desk on this host has lead workspaces."}</Text>
     </View>;
-  const binding = `${fromJira ? `The lead is bound to ${choice.issue?.key ?? "the chosen issue"}.` : "The lead stays ad hoc and writes a handoff summary when a key is confirmed."}${choice.workspaceMissing ? ` The ${choice.workspaceName} workspace is created on this desk.` : ""}`;
+  const binding = `${fromJira ? `The lead is bound to ${choice.issue?.key ?? "the chosen issue"}.` : "The lead starts ad hoc; when an epic key is confirmed it is promoted in place if no epic lead exists, otherwise it hands off to that exact existing lead."}${choice.workspaceMissing ? ` The ${choice.workspaceName} workspace is created on this desk.` : ""}`;
   return wrap(<>
     {settingsLine ? <Text testID="kontor-new-lead-settings" style={muted}>{settingsLine}</Text> : null}
     <Choices label="Role" layout="segmented" caption={ROLE_NAMES[choice.role]} colors={colors} tall={tall} selected={choice.role} onSelect={(role) => {
@@ -486,7 +472,7 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
       <Text selectable testID="kontor-new-lsa-title" style={{ color: choice.title ? colors.foreground : colors.foregroundMuted, fontSize: 13, paddingHorizontal: 9, paddingVertical: 8, borderRadius: 6, backgroundColor: colors.surface2 }}>
         {choice.title || (fromJira ? "Choose a Jira issue to see the title." : "Type a topic to see the title.")}</Text>
     </View>
-    {choice.mode?.dangerous ? <Text testID="kontor-new-lsa-danger" style={{ color: colors.statusWarning, fontSize: 12 }}>⚠ {choice.mode.label} is a dangerous permission mode on this host.</Text> : null}
+    {choice.mode?.dangerous ? <Text testID="kontor-new-lsa-danger" style={{ color: colors.statusWarning, fontSize: 12 }}>⚠ {choice.mode.label} is marked dangerous by this provider.</Text> : null}
     {/* How the lead is bound and how its persona arrives stay one tap away; the behavior is the same either way. */}
     <Disclosure testID="kontor-new-lead-details" label="Details" value="How this lead starts" open={open === "details"} onToggle={() => toggle("details")} colors={colors} tall={tall}>
       <View testID="kontor-new-lead-details-body" style={{ gap: 4 }}>

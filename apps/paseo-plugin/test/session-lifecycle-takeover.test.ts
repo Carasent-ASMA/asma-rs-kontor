@@ -1,3 +1,10 @@
+import { randomUUID } from "node:crypto";
+import { execFile as nativeExecFile } from "node:child_process";
+import { promisify as nativePromisify } from "node:util";
+import { mkdir as makeDirectory } from "node:fs/promises";
+import type { PaseoApi } from "@getpaseo/client";
+import { createProceduralTakeover, takeoverCheckout, takeoverHash } from "../server/procedural-takeover";
+import { takeoverModeSchema, type ProceduralAdmission } from "../shared/procedural-takeover";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -6,12 +13,18 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { readFile } from "node:fs/promises";
-import { TAKEOVER_PREDECESSOR_LABEL, createLifecycleService, createTakeoverService, lifecycleRevision, readOperatorFleetDiscovery, readTakeoverContinuity, type TakeoverDeps } from "../server/session-lifecycle";
+import { TAKEOVER_PREDECESSOR_LABEL, contributeSessionLifecycle, createLifecycleService, createTakeoverService, lifecycleRevision, readOperatorFleetDiscovery, readTakeoverContinuity, type TakeoverDeps } from "../server/session-lifecycle";
+import { discoverCanonical } from "../server/session-canonical";
+import { promotionRecordSchema } from "../shared/session-promotion";
 import * as readSources from "../server/read-sources";
 import * as teamsAdapter from "../server/teams-source-adapter";
-import { createSessionCreateService, personaVersion, reissuePersona } from "../server/session-create";
+import { createStateRoot, createSessionCreateService, personaVersion, reissuePersona } from "../server/session-create";
+import { createSessionSummaryService } from "../server/session-summaries";
+import { stockSummaryGenerator, summaryPlacementReady } from "../server/stock-summary-generator";
 import { configuredAccountCatalogFromFleet, resolverInstant, routeHealthFromProviderSnapshot, type ConfiguredAccountCatalog, type ResolverRun, type RouteHealth } from "../server/session-takeover";
 import { TAKEOVER_PROMPT, applyTakeover, reviewTakeover, type TakeoverReview } from "../shared/session-lifecycle";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createBackgroundReader } from "../server/background-reader";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 const KEY = "advisor/route-review";
@@ -32,31 +45,42 @@ const SNAPSHOT = { requestId: "fixture", generatedAt: "2026-10-25T08:59:00.000Z"
     models: [{ provider: "claude-a", id: "claude-opus-5", label: "Opus 5", thinkingOptions: [{ id: "xhigh", label: "X-High" }] }],
     modes: [{ id: "default", label: "Default", colorTier: "safe" }] },
 ] };
+const FEATURES: NonNullable<Agent["features"]> = [
+  { type: "toggle", id: "plan", label: "Plan", value: true },
+  { type: "select", id: "speed", label: "Speed", value: "fast", options: [
+    { id: "fast", label: "Fast", isDefault: true }, { id: "slow", label: "Slow", isDefault: false },
+  ] },
+];
+const withPlan = (value: boolean): NonNullable<Agent["features"]> =>
+  FEATURES.map((feature) => feature.id === "plan" ? { ...feature, value } : feature) as NonNullable<Agent["features"]>;
 const health = (mode: string | null): RouteHealth => ({ as_of: "2026-10-25T09:00:00Z", max_age_seconds: 60, ...(mode ? { mode } : {}),
   observations: [{ account: "claude-a", model: "claude-opus-5", effort: "xhigh", ...(mode ? { mode } : {}), state: "available", observed_at: "2026-10-25T08:59:30Z", revision: "r1" }] });
 const route = { rung: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh" }, step: 1, sub_step: 1, vendor: "anthropic" };
 
 const dirs: string[] = [];
-afterEach(async () => { vi.restoreAllMocks(); for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
+afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
 
-async function host({ predecessor = agent("agent-1"), others = [] as Agent[], archiveStatus = "closed", loseCreateReply = false, choices = [{ bindingKey: KEY, chain: "claude-first" }], workspace = { ...WORKSPACE }, targetProvider = "claude-a" } = {}) {
+async function host({ predecessor = agent("agent-1"), others = [] as Agent[], archiveStatus = "closed", loseCreateReply = false, hideRelease = false, failFirstSend = false, successorStatus = "idle", dropSuccessorBootstrapAfterCreate = false, successorPendingPermissions = [] as Agent["pendingPermissions"], choices = [{ bindingKey: KEY, chain: "claude-first" }], workspace = { ...WORKSPACE }, targetProvider = "claude-a", features = [] as NonNullable<Agent["features"]> } = {}) {
   const tmp = await mkdtemp(join(tmpdir(), "kontor-takeover-test-")); dirs.push(tmp);
   const root = join(tmp, "lifecycle"), createRoot = join(tmp, "create");
   const agents = new Map([predecessor, ...others].map((value) => [value.id, value]));
   const timelines = new Map<string, { item: Record<string, unknown> }[]>([[predecessor.id, [{ item: { type: "assistant_message", text: SUMMARY } }]]]);
-  const effects = { archive: [] as string[], create: [] as Record<string, unknown>[], send: [] as { id: string; text: string; messageId?: string }[], resolve: [] as string[][] };
-  let created = 0;
+  const timelineReads = new Map<string, number>();
+  const effects = { archive: [] as string[], create: [] as Record<string, unknown>[], send: [] as { id: string; text: string; messageId?: string }[], resolve: [] as string[][], detach: [] as string[] };
+  let created = 0, releaseVisible = !hideRelease, sendCalls = 0;
   const issuedAt = resolverInstant(Date.now());
   const client = {
     workspaces: {
       list: async () => ({ requestId: "fixture", entries: [workspace], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }),
       ref: (id: string) => ({
         refresh: async () => id === workspace.id ? workspace : null,
-        agents: { create: async (input: { idempotencyKey: string; title: string; labels: Record<string, string>; config: { provider: string; modeId?: string; thinkingOptionId?: string }; prompt?: string }) => {
+        agents: { create: async (input: { idempotencyKey: string; title: string; labels: Record<string, string>; config: { provider: string; modeId?: string; thinkingOptionId?: string; featureValues?: Record<string, string | boolean> }; prompt?: string }) => {
           effects.create.push(input);
           const [provider, model] = input.config.provider.split("/");
           const successor = agent(`successor-${++created}`, { title: input.title, labels: input.labels, provider, model, cwd: workspace.workspaceDirectory!, workspaceId: id,
-            currentModeId: input.config.modeId, effectiveThinkingOptionId: input.config.thinkingOptionId, status: "idle", lastError: undefined });
+            currentModeId: input.config.modeId, effectiveThinkingOptionId: input.config.thinkingOptionId, status: successorStatus as Agent["status"], lastError: undefined,
+            pendingPermissions: successorPendingPermissions,
+            features: features.map((feature) => ({ ...feature, value: input.config.featureValues?.[feature.id] ?? feature.value })) as NonNullable<Agent["features"]> });
           agents.set(successor.id, successor);
           timelines.set(successor.id, input.prompt ? [{ item: { type: "user_message", text: input.prompt } }] : []);
           if (loseCreateReply) throw new Error("connection reset");
@@ -72,12 +96,28 @@ async function host({ predecessor = agent("agent-1"), others = [] as Agent[], ar
       ref: (id: string) => ({
         refresh: async () => { const value = agents.get(id); return value ? { agent: value, project: null } : null; },
         archive: async () => { effects.archive.push(id); agents.set(id, { ...agents.get(id)!, archivedAt: "2026-10-25T09:01:00Z", status: archiveStatus as Agent["status"] }); return { archivedAt: "2026-10-25T09:01:00Z" }; },
-        send: async (text: string, options?: { messageId?: string }) => { effects.send.push({ id, text, messageId: options?.messageId }); timelines.get(id)!.push({ item: { type: "user_message", text, messageId: options?.messageId } }); },
-        timeline: { refetch: async () => ({ entries: timelines.get(id) ?? [] }) },
+        send: async (text: string, options?: { messageId?: string }) => { if (failFirstSend && ++sendCalls === 1) throw new Error("process died before dispatch"); effects.send.push({ id, text, messageId: options?.messageId }); if (releaseVisible) timelines.get(id)!.push({ item: { type: "user_message", text, messageId: options?.messageId } }); },
+        waitForFinish: async (): Promise<{ status: "idle" | "error" | "permission" | "timeout"; final: null; error: string | null; lastMessage: string | null }> => {
+          const value = agents.get(id);
+          if (value) agents.set(id, { ...value, status: "idle" });
+          return { status: "idle", final: null, error: null, lastMessage: null };
+        },
+        detach: async () => { effects.detach.push(id); const value = agents.get(id); if (value?.labels) { const { ["paseo.parent-agent-id"]: _parent, ...rest } = value.labels; value.labels = rest; } },
+        timeline: { refetch: async () => {
+          const read = (timelineReads.get(id) ?? 0) + 1;
+          timelineReads.set(id, read);
+          if (dropSuccessorBootstrapAfterCreate && id.startsWith("successor-") && read > 1) return { entries: [] };
+          return { entries: timelines.get(id) ?? [] };
+        } },
       }),
     },
-    providers: { snapshot: async () => ({ ...SNAPSHOT, entries: SNAPSHOT.entries.map((entry) => ({ ...entry, provider: targetProvider, models: entry.models.map((model) => ({ ...model, provider: targetProvider })) })) }) },
-    config: { get: async () => ({ requestId: "fixture", config: {} }) },
+    providers: {
+      snapshot: async () => ({ ...SNAPSHOT, entries: SNAPSHOT.entries.map((entry) => ({ ...entry, provider: targetProvider, models: entry.models.map((model) => ({ ...model, provider: targetProvider })) })) }),
+      listFeatures: async () => ({ features, error: null }),
+      refresh: async () => ({ requestId: "fixture", acknowledged: true }),
+    },
+    // The synthetic account route is a Claude harness account, as the daemon config declares a real one.
+    config: { get: async () => ({ requestId: "fixture", config: { providers: targetProvider === "claude" ? {} : { [targetProvider]: { extends: "claude" } } } }) },
   };
   const run: ResolverRun = async (_command, args) => {
     effects.resolve.push(args);
@@ -87,10 +127,22 @@ async function host({ predecessor = agent("agent-1"), others = [] as Agent[], ar
     return JSON.stringify({ tool: "kontor_fleet_policy_resolve", status: 200, body: { considered: [{ route: selected }], eligibility: { excluded_vendors: [], unavailable_accounts: [] }, excluded_by_policy: [],
       provenance: { binding_key: key, chain: "claude-first", policy_hash: "a".repeat(64), schema_version: 2 }, route_health: evidence, selected, selected_validity: { observed_at: evidence.observations[0]?.observed_at ?? issuedAt, valid_until: resolverInstant(Date.parse(evidence.observations[0]?.observed_at ?? issuedAt) + evidence.max_age_seconds * 1000) } } });
   };
-  const create = createSessionCreateService(client as never, createRoot, join(tmp, "create.json"));
+  const summaryRoot = join(tmp, "summaries");
+  const summaries = createSessionSummaryService(client as never, summaryRoot, {
+    generate: async (agentId: string) => {
+      const page = await client.agents.ref(agentId).timeline.refetch() as { entries?: { item: { type: string; text?: string } }[]; error?: string | null };
+      if (page.error) throw new Error("The source history could not be captured consistently.");
+      const text = [...(page.entries ?? [])].reverse().find((entry) => entry.item.type === "assistant_message" && entry.item.text?.trim())?.item.text?.trim() ?? SUMMARY;
+      return { sections: { task: text, decisions: "Keep the verified decisions.", currentState: "The task is at its captured checkpoint.", nextStep: "Continue the captured next action." }, cutoff: "2026-10-25T08:00:00Z" };
+    },
+  });
+  // No real OpenCode configuration is read: the fixture host has none.
+  const create = createSessionCreateService(client as never, createRoot, join(tmp, "create.json"), undefined, undefined, summaryRoot,
+    { env: {}, home: join(tmp, "home"), system: false, stopAt: tmp });
   const observedAt = new Date().toISOString();
   const fleetCatalog: ConfiguredAccountCatalog = configuredAccountCatalogFromFleet([{ accounts: [targetProvider] }], "test-catalog-rev")!;
-  const deps: TakeoverDeps = { config: { cliCommand: "/opt/kontor", stateRoot: "/srv/kontor-state", placementRoots: [] }, create,
+  const deps: TakeoverDeps = { config: { cliCommand: "/opt/kontor", stateRoot: "/srv/kontor-state", placementRoots: [] }, create, promotionRoot: createRoot,
+    summaries, summaryPlacement: async () => {}, snapshot: async () => ({ ...SNAPSHOT, requestId: "snapshot-1", generatedAt: new Date().toISOString(), entries: SNAPSHOT.entries.map((entry) => ({ ...entry, provider: targetProvider, models: entry.models.map((model) => ({ ...model, provider: targetProvider })) })) }),
     operatorFleetDiscovery: async () => ({ choices, catalog: fleetCatalog }),
     evidence: ({ mode }) => ({ ...health(mode), as_of: resolverInstant(Date.now()), max_age_seconds: 3600, observations: health(mode).observations.map((entry) => ({ ...entry, observed_at: issuedAt, account: targetProvider })) }), run, settleMs: 0,
     continuity: async (agentId, requestId) => ({ agentId, requestId, revision: "continuity-1", observedAt, surface: "direct", wakes: "clear", owner: null }),
@@ -102,14 +154,140 @@ async function host({ predecessor = agent("agent-1"), others = [] as Agent[], ar
     return first.state === "choose" ? service.review({ agentId, reviewId: first.reviewId, revision: first.revision, bindingKey: KEY }) : first;
   };
   const fence = () => readdir(root).then((names) => names.filter((name) => name.startsWith("intent-")));
-  return { service, deps, agents, timelines, effects, root, createRoot, client, workspace, ready, fence, apply: (review: TakeoverReview) => service.apply({ reviewId: review.reviewId, revision: review.revision, digest: review.digest! }) };
+  const showRelease = () => { releaseVisible = true; const last = effects.send.at(-1); if (last) timelines.get(last.id)!.push({ item: { type: "user_message", text: last.text, messageId: last.messageId } }); };
+  return { service, deps, agents, timelines, effects, root, createRoot, client, workspace, ready, fence, showRelease, apply: (review: TakeoverReview) => service.apply({ reviewId: review.reviewId, revision: review.revision, digest: review.digest! }) };
 }
+
+
+  it("moves a promoted canonical binding to the verified takeover successor", async () => {
+    const title = "LSA • ADHOC • Route review";
+    const predecessor = agent("agent-1", { title, status: "error", labels: { role: "LSA", "title.auto": title, persona: personaVersion("lsa-ad-hoc", true), note: "not carried" } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "ADHOC", title: null }, targetProvider: "claude" });
+    await (async () => {
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(join(h.createRoot, "promotion-v1"), { recursive: true });
+      const native = { workspaceId: "wks-1", workspace: "ADHOC", title, titleAuto: title, observedAt: "2026-10-25T08:00:00Z", revision: "r1" };
+      const record = promotionRecordSchema.parse({ schemaVersion: 1, requestId: "11111111-1111-4111-8111-111111111111", agentId: predecessor.id,
+        epic: "ASMA-1", branch: "promote", state: "promoted", native,
+        logical: { workspace: "LSA", node: "epic:ASMA-1", bindingRevision: "a".repeat(64) },
+        persona: { issued: personaVersion("lsa-ad-hoc", true), effective: personaVersion("lsa-ad-hoc", true) }, canonicalAgentId: predecessor.id,
+        summarySha256: null, summaryRevision: null, acknowledgement: "not-required", message: "promoted",
+        createdAt: "2026-10-25T08:00:00Z", updatedAt: "2026-10-25T08:00:00Z" });
+      await writeFile(join(h.createRoot, "promotion-v1", `${record.requestId}.json`), JSON.stringify(record));
+      for (const [index, source] of ["agent-b", "agent-c"].entries()) {
+        const handoff = promotionRecordSchema.parse({
+          schemaVersion: 1, requestId: `2222222${index}-2222-4222-8222-22222222222${index}`, agentId: source, epic: "ASMA-1", branch: "handoff", state: "handoff",
+          native, logical: { workspace: "LSA", node: "epic:ASMA-1", bindingRevision: "b".repeat(64) },
+          persona: { issued: personaVersion("lsa-ad-hoc", true), effective: personaVersion("lsa-ad-hoc", true) }, canonicalAgentId: predecessor.id,
+          summarySha256: "b".repeat(64), summaryRevision: "r1", acknowledgement: "verified", message: "handoff",
+          createdAt: "2026-10-25T08:01:00Z", updatedAt: `2026-10-25T08:0${index + 1}:00Z`,
+        });
+        await writeFile(join(h.createRoot, "promotion-v1", `${handoff.requestId}.json`), JSON.stringify(handoff));
+      }
+    })();
+    const review = await h.ready();
+    expect(review.state).toBe("ready");
+    const result = await h.apply(review);
+    expect(result.state).toBe("succeeded");
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    expect(await discoverCanonical(h.client as never, h.createRoot, "ASMA-1")).toMatchObject({ kind: "one", agent: { id: successor.id } });
+    expect(successor.labels?.role).toBe("LSA");
+    expect(successor.labels?.epic).toBe("ASMA-1");
+    expect(h.effects.create[0]?.prompt).toContain("Kontor recovered canonical epic binding: ASMA-1");
+  });
+
+
+
+  it("blocks takeover when a later handoff history names a different epic", async () => {
+    const title = "LSA • ASMA-1 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-1", "title.auto": title, persona: personaVersion("lsa-ad-hoc", true) } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "ADHOC", title: null }, targetProvider: "claude" });
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(join(h.createRoot, "promotion-v1"), { recursive: true });
+    const native = { workspaceId: "wks-1", workspace: "ADHOC", title, titleAuto: title, observedAt: "2026-10-25T08:00:00Z", revision: "r1" };
+    const promoted = promotionRecordSchema.parse({ schemaVersion: 1, requestId: "33333333-3333-4333-8333-333333333331", agentId: predecessor.id,
+      epic: "ASMA-1", branch: "promote", state: "promoted", native, logical: { workspace: "LSA", node: "epic:ASMA-1", bindingRevision: "a".repeat(64) },
+      persona: { issued: personaVersion("lsa-ad-hoc", true), effective: personaVersion("lsa-ad-hoc", true) }, canonicalAgentId: predecessor.id,
+      summarySha256: null, summaryRevision: null, acknowledgement: "not-required", message: "promoted", createdAt: "2026-10-25T08:00:00Z", updatedAt: "2026-10-25T08:00:00Z" });
+    const cross = promotionRecordSchema.parse({ schemaVersion: 1, requestId: "33333333-3333-4333-8333-333333333332", agentId: "agent-cross",
+      epic: "ASMA-2", branch: "handoff", state: "handoff", native, logical: { workspace: "LSA", node: "epic:ASMA-2", bindingRevision: "b".repeat(64) },
+      persona: { issued: personaVersion("lsa-ad-hoc", true), effective: personaVersion("lsa-ad-hoc", true) }, canonicalAgentId: predecessor.id,
+      summarySha256: "b".repeat(64), summaryRevision: "r2", acknowledgement: "verified", message: "handoff", createdAt: "2026-10-25T08:01:00Z", updatedAt: "2026-10-25T08:01:00Z" });
+    await writeFile(join(h.createRoot, "promotion-v1", `${promoted.requestId}.json`), JSON.stringify(promoted));
+    await writeFile(join(h.createRoot, "promotion-v1", `${cross.requestId}.json`), JSON.stringify(cross));
+    const review = await h.ready();
+    expect(review.state).toBe("unknown");
+    expect(review.message).toContain("different epic");
+    expect(h.effects.archive).toHaveLength(0);
+    expect(h.effects.create).toHaveLength(0);
+  });
+
+  it("does not infer a canonical scope from a missing native epic label", async () => {
+    const title = "LSA • ASMA-1 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", "title.auto": title, persona: personaVersion("lsa-ad-hoc", true) } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA", title: null }, targetProvider: "claude" });
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(join(h.createRoot, "promotion-v1"), { recursive: true });
+    const native = { workspaceId: "wks-1", workspace: "LSA", title, titleAuto: title, observedAt: "2026-10-25T08:00:00Z", revision: "r1" };
+    const handoff = promotionRecordSchema.parse({ schemaVersion: 1, requestId: "44444444-4444-4444-8444-444444444441", agentId: "agent-source",
+      epic: "ASMA-2", branch: "handoff", state: "handoff", native, logical: { workspace: "LSA", node: "epic:ASMA-2", bindingRevision: "b".repeat(64) },
+      persona: { issued: personaVersion("lsa-ad-hoc", true), effective: personaVersion("lsa-ad-hoc", true) }, canonicalAgentId: predecessor.id,
+      summarySha256: "b".repeat(64), summaryRevision: "r2", acknowledgement: "verified", message: "handoff", createdAt: "2026-10-25T08:01:00Z", updatedAt: "2026-10-25T08:01:00Z" });
+    await writeFile(join(h.createRoot, "promotion-v1", `${handoff.requestId}.json`), JSON.stringify(handoff));
+    const review = await h.ready();
+    expect(review.state).toBe("unknown");
+    expect(review.message).toContain("native owner");
+    expect(h.effects.archive).toHaveLength(0);
+    expect(h.effects.create).toHaveLength(0);
+  });
+
+  it("blocks takeover when the promoted native workspace or persona has drifted", async () => {
+    for (const drift of ["workspace", "persona"] as const) {
+      const title = "LSA • ASMA-1 • Route review";
+      const predecessor = agent("agent-1", { title, workspaceId: drift === "workspace" ? "wks-2" : "wks-1",
+        labels: { role: "LSA", epic: "ASMA-1", "title.auto": title, persona: drift === "persona" ? "other-persona" : personaVersion("lsa-ad-hoc", true) } });
+      const workspace = drift === "workspace" ? { ...WORKSPACE, id: "wks-2", workspaceDirectory: "/fixtures/wks-2", name: "ADHOC", title: null } : { ...WORKSPACE, name: "ADHOC", title: null };
+      const h = await host({ predecessor, workspace, targetProvider: "claude" });
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(join(h.createRoot, "promotion-v1"), { recursive: true });
+      const native = { workspaceId: "wks-1", workspace: "ADHOC", title, titleAuto: title, observedAt: "2026-10-25T08:00:00Z", revision: "r1" };
+      const promoted = promotionRecordSchema.parse({ schemaVersion: 1, requestId: `5555555${drift === "workspace" ? "0" : "1"}-5555-4555-8555-555555555555`, agentId: predecessor.id,
+        epic: "ASMA-1", branch: "promote", state: "promoted", native, logical: { workspace: "LSA", node: "epic:ASMA-1", bindingRevision: "a".repeat(64) },
+        persona: { issued: personaVersion("lsa-ad-hoc", true), effective: personaVersion("lsa-ad-hoc", true) }, canonicalAgentId: predecessor.id,
+        summarySha256: null, summaryRevision: null, acknowledgement: "not-required", message: "promoted", createdAt: "2026-10-25T08:00:00Z", updatedAt: "2026-10-25T08:00:00Z" });
+      await writeFile(join(h.createRoot, "promotion-v1", `${promoted.requestId}.json`), JSON.stringify(promoted));
+      const review = await h.ready();
+      expect(review.state).toBe("unknown");
+      expect(h.effects.archive).toHaveLength(0);
+      expect(h.effects.create).toHaveLength(0);
+    }
+  });
+  it("does not retire a session whose promotion store is unreadable or unsettled", async () => {
+    for (const corrupt of [true, false]) {
+      const h = await host();
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(join(h.createRoot, "promotion-v1"), { recursive: true });
+      if (corrupt) await writeFile(join(h.createRoot, "promotion-v1", "broken.json"), "{");
+      else await writeFile(join(h.createRoot, "promotion-v1", "11111111-1111-4111-8111-111111111111.json"), JSON.stringify({
+        schemaVersion: 1, requestId: "11111111-1111-4111-8111-111111111111", agentId: "agent-1", epic: "ASMA-1", branch: "promote", state: "promoting",
+        native: { workspaceId: "wks-1", workspace: "TSW", title: "Fix the parser", titleAuto: "Fix the parser", observedAt: "2026-10-25T08:00:00Z", revision: "r1" },
+        logical: { workspace: "LSA", node: "epic:ASMA-1", bindingRevision: "a".repeat(64) },
+        persona: { issued: "p", effective: "p" }, canonicalAgentId: null, summarySha256: null, summaryRevision: null,
+        acknowledgement: "unknown", message: "pending", createdAt: "2026-10-25T08:00:00Z", updatedAt: "2026-10-25T08:00:00Z",
+      }));
+      const review = await h.ready();
+      expect(review.state).toBe("unknown");
+      expect(h.effects.archive).toHaveLength(0);
+      expect(h.effects.create).toHaveLength(0);
+    }
+  });
 
 describe("direct takeover continuity", () => {
   type Host = Awaited<ReturnType<typeof host>>;
-  const productionContinuity = (h: Host, schedules?: { forAgent: (agentId: string) => Promise<{ entries: unknown[] }> }) => {
+  const productionContinuity = (h: Host, schedules?: { forAgent: (agentId: string) => Promise<{ entries: unknown[] }> }, completeSchedules?: NonNullable<TakeoverDeps["completeSchedules"]>) => {
     if (schedules) (h.client as { schedules?: typeof schedules }).schedules = schedules;
-    h.deps.continuity = (agentId, id) => readTakeoverContinuity(h.client as never, h.root, agentId, id);
+    h.deps.completeSchedules = completeSchedules;
+    h.deps.continuity = (agentId, id) => readTakeoverContinuity(h.client as never, h.root, agentId, id, { completeSchedules });
     return h;
   };
   const noRetirementEffects = (h: Host) => {
@@ -126,10 +304,15 @@ describe("direct takeover continuity", () => {
       expect(receipt?.wakes).toBe("clear");
     });
 
-    it("non-empty array entries yields wakes preserved on the production reader", async () => {
-      const h = productionContinuity(await host(), { forAgent: async () => ({ entries: [{ id: "hb-1" }] }) });
+    it("non-empty schedule entries yields wakes unknown and blocks review without retirement", async () => {
+      const h = productionContinuity(await host(), { forAgent: async () => ({ entries: [{ id: "hb-1", agentId: "agent-1" }] }) });
       const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", requestId);
-      expect(receipt?.wakes).toBe("preserved");
+      expect(receipt?.wakes).toBe("unknown");
+      const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+      expect(review.state).toBe("unknown");
+      expect(review.message).toMatch(/source-linked scheduled wakes/i);
+      expect(review.digest).toBeNull();
+      noRetirementEffects(h);
     });
 
     it.each([
@@ -178,7 +361,7 @@ describe("direct takeover continuity", () => {
       const h = productionContinuity(await host());
       const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
       expect(review.state).toBe("unknown");
-      expect(review.message).toMatch(/wake-continuity receipt/i);
+      expect(review.message).toMatch(/scheduled-wake reader/i);
       expect(review.digest).toBeNull();
       noRetirementEffects(h);
     });
@@ -243,15 +426,158 @@ describe("direct takeover continuity", () => {
     });
   });
 
-  it("refuses takeover when a visible managed child is present (wakes preserved on reader)", async () => {
+  it("settles an archived direct source without a schedules read", async () => {
+    const predecessor = agent("agent-1", { archivedAt: "2026-10-25T08:30:00Z", status: "closed" });
+    const h = await host({ predecessor });
+    h.deps.continuity = (agentId, requestId) => readTakeoverContinuity(h.client as never, h.root, agentId, requestId);
+    const requestId = "44444444-4444-4444-8444-444444444444";
+    const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", requestId);
+    expect(receipt).toMatchObject({ surface: "direct", wakes: "clear" });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 1, 1]);
+  });
+
+  const complete = (schedules: { target: { type: "agent" | "self"; agentId: string } | { type: "new-agent" }; status: string }[], hostId = "host-1") =>
+    async () => ({ complete: true as const, hostId, schedules });
+
+  it("settles a live source from an empty complete host inventory", async () => {
+    const h = productionContinuity(await host(), undefined, complete([]));
+    const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", "77777777-7777-4777-8777-777777777777", { completeSchedules: h.deps.completeSchedules });
+    expect(receipt).toMatchObject({ surface: "direct", wakes: "clear", wakeHost: "host-1" });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state, review.message).toBe("ready");
+  });
+
+  it("settles a live source when the complete inventory contains only unrelated rows", async () => {
+    const h = productionContinuity(await host(), undefined, complete([
+      { target: { type: "agent", agentId: "other-agent" }, status: "active" },
+      { target: { type: "new-agent" }, status: "paused" },
+    ]));
+    const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", "88888888-8888-4888-8888-888888888888", { completeSchedules: h.deps.completeSchedules });
+    expect(receipt).toMatchObject({ wakes: "clear", wakeHost: "host-1" });
+    expect((await h.service.review({ agentId: "agent-1", bindingKey: KEY })).state).toBe("ready");
+  });
+
+  it("does not turn a partial or unreadable complete inventory into clear", async () => {
+    for (const read of [
+      { complete: false as const, gap: "The complete inventory is partial." },
+      { complete: false as const, gap: "The complete inventory is unreadable." },
+    ]) {
+      const h = productionContinuity(await host(), undefined, async () => read);
+      const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", "99999999-9999-4999-8999-999999999999", { completeSchedules: h.deps.completeSchedules });
+      expect(receipt?.wakes).toBe("unknown");
+      expect(receipt?.wakeGap).toBe(read.gap);
+      expect((await h.service.review({ agentId: "agent-1", bindingKey: KEY })).state).toBe("unknown");
+    }
+  });
+
+  it("blocks an ongoing exact source-linked scheduled duty without dropping it", async () => {
+    const h = productionContinuity(await host(), undefined, complete([{ target: { type: "agent", agentId: "agent-1" }, status: "paused" }]));
+    const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", { completeSchedules: h.deps.completeSchedules });
+    expect(receipt?.wakes).toBe("unknown");
+    expect(receipt?.wakeGap).toContain("ongoing source-linked scheduled duty");
+    expect(receipt?.wakeGap).toContain("atomic retarget");
+    expect(receipt?.wakeGap).toContain("in-flight run settlement");
+    expect(receipt?.wakeGap).toContain("successor ownership readback");
+    expect(receipt?.wakeGap).toContain("retirement is blocked");
+    expect((await h.service.review({ agentId: "agent-1", bindingKey: KEY })).state).toBe("unknown");
+  });
+
+  it.each(["", " ", "\t"])("does not turn an empty or whitespace complete-inventory target into clear (%j)", async (agentId) => {
+    const h = productionContinuity(await host(), undefined, complete([{ target: { type: "agent", agentId }, status: "active" }]));
+    const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", "cccccccc-cccc-4ccc-8ccc-cccccccccccc", { completeSchedules: h.deps.completeSchedules });
+    expect(receipt?.wakes).toBe("unknown");
+    expect(receipt?.wakeGap).toContain("empty, whitespace or missing target identity");
+    expect((await h.service.review({ agentId: "agent-1", bindingKey: KEY })).state).toBe("unknown");
+  });
+
+  it("requires an exact daemon host identity for a complete inventory", async () => {
+    const h = productionContinuity(await host(), undefined, complete([], ""));
+    const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", { completeSchedules: h.deps.completeSchedules });
+    expect(receipt?.wakes).toBe("unknown");
+    expect(receipt?.wakeGap).toContain("exact daemon host identity");
+    expect((await h.service.review({ agentId: "agent-1", bindingKey: KEY })).state).toBe("unknown");
+  });
+
+  it("preserves a visible managed child by detaching it, never archiving it, with a qualified clear schedule read", async () => {
     const child = agent("child-1", { labels: { "paseo.parent-agent-id": "agent-1" }, status: "idle", title: "Child task" });
-    const h = productionContinuity(await host({ others: [child] }));
+    const h = productionContinuity(await host({ others: [child] }), { forAgent: async () => ({ entries: [] }) });
     const requestId = "22222222-2222-4222-8222-222222222222";
     const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", requestId);
-    expect(receipt?.wakes).toBe("preserved");
+    expect(receipt?.wakes).toBe("clear");
     const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
-    expect(review.state).toBe("refused");
-    expect(review.message).toMatch(/active child sessions/i);
+    expect(review.state).toBe("ready");
+    expect(review.limits.join(" ")).toMatch(/detach/i);
+    const applied = await h.apply(review);
+    expect(applied.state, applied.message).toBe("succeeded");
+    expect(h.agents.get("child-1")!.labels?.["paseo.parent-agent-id"]).toBeUndefined();
+    expect(h.agents.get("child-1")!.archivedAt).toBeNull();
+    expect(h.effects.archive).toEqual(["agent-1"]);
+    expect(h.effects.create).toHaveLength(1);
+  });
+
+  it("refuses before stop when the complete schedule host changes after review", async () => {
+    let reads = 0;
+    const reader = async () => ({ complete: true as const, hostId: reads++ === 0 ? "host-A" : "host-B", schedules: [] });
+    const h = productionContinuity(await host({ predecessor: agent("agent-1", { status: "running" }) }), undefined, reader);
+    const stop = vi.fn(async () => ({ ok: true as const }));
+    h.deps.publicCli = { stop };
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state, review.message).toBe("ready");
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "refused", next: "review" });
+    expect(stop).not.toHaveBeenCalled();
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("refuses after stop when the complete schedule host changes before final capture", async () => {
+    let reads = 0;
+    const reader = async () => ({ complete: true as const, hostId: reads++ < 2 ? "host-A" : "host-B", schedules: [] });
+    const h = productionContinuity(await host({ predecessor: agent("agent-1", { status: "running" }) }), undefined, reader);
+    const stop = vi.fn(async (id: string) => { h.agents.set(id, { ...h.agents.get(id)!, status: "idle" }); return { ok: true as const }; });
+    h.deps.publicCli = { stop };
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state, review.message).toBe("ready");
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "refused", phase: "stop", next: "review" });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("stops and completes a running source when the complete schedule host stays pinned", async () => {
+    const h = productionContinuity(await host({ predecessor: agent("agent-1", { status: "running" }) }), undefined, complete([], "host-A"));
+    const stop = vi.fn(async (id: string) => { h.agents.set(id, { ...h.agents.get(id)!, status: "idle" }); return { ok: true as const }; });
+    h.deps.publicCli = { stop };
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state, review.message).toBe("ready");
+    const applied = await h.apply(review);
+    expect(applied.state, applied.message).toBe("succeeded");
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it("childful live source with no schedule reader is unknown, never preserved", async () => {
+    const child = agent("child-1", { labels: { "paseo.parent-agent-id": "agent-1" }, status: "idle", title: "Child task" });
+    const h = productionContinuity(await host({ others: [child] }));
+    const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", "55555555-5555-4555-8555-555555555555");
+    expect(receipt?.wakes).toBe("unknown");
+    expect(receipt?.wakeGap).toContain("No qualified complete scheduled-wake reader");
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state).toBe("unknown");
+    expect(review.digest).toBeNull();
+    noRetirementEffects(h);
+  });
+
+  it("childful live source with active source-linked wakes is unknown, never preserved", async () => {
+    const child = agent("child-1", { labels: { "paseo.parent-agent-id": "agent-1" }, status: "idle", title: "Child task" });
+    const h = productionContinuity(await host({ others: [child] }), { forAgent: async () => ({ entries: [{ id: "hb-1", agentId: "agent-1" }] }) });
+    const receipt = await readTakeoverContinuity(h.client as never, h.root, "agent-1", "66666666-6666-4666-8666-666666666666");
+    expect(receipt?.wakes).toBe("unknown");
+    expect(receipt?.wakeGap).toContain("source-linked scheduled wakes");
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state).toBe("unknown");
     noRetirementEffects(h);
   });
 });
@@ -276,10 +602,49 @@ describe("takeover review", () => {
     expect(reads).toBe(1);
   });
 
+  it("offers a model choice when operator profiles cannot be read and no chain is recorded", async () => {
+    const h = await host();
+    h.deps.operatorFleetDiscovery = async () => { throw new Error("Source ID is not an authorized Teams adapter entry in the host catalog"); };
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null });
+    expect(review).toMatchObject({ state: "choose", successor: null, association: { bindingKey: null, source: null, choices: [] } });
+    expect(review.message).toContain("Source ID is not an authorized Teams adapter entry in the host catalog");
+    expect(review.message).toContain("Take over model menu");
+    expect([h.effects.archive, h.effects.create, h.effects.send, h.effects.resolve, h.effects.detach]).toEqual([[], [], [], [], []]);
+    expect([...h.agents.keys()]).toEqual(["agent-1"]);
+  });
+
+  it("keeps the recorded chain when operator profiles cannot be read", async () => {
+    const h = await host();
+    await makeDirectory(h.root, { recursive: true });
+    await writeFile(join(h.root, `association-${hash("agent-1")}.json`), JSON.stringify({ agentId: "agent-1", bindingKey: KEY, reviewId: randomUUID() }));
+    h.deps.operatorFleetDiscovery = async () => { throw new Error("catalog unavailable"); };
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null });
+    // Today's recorded path swallows the profile-read error and proceeds on the recorded binding; it stops only at
+    // the separate account-catalog guard, never at "The configured profiles could not be read".
+    expect(review).toMatchObject({ state: "unknown", association: { bindingKey: KEY, source: "recorded", choices: [] } });
+    expect(review.message).toContain("The configured account catalog could not be read");
+    expect(review.message).not.toContain("The configured profiles could not be read");
+  });
+
+  it("keeps unknown when an explicitly chosen profile cannot be read", async () => {
+    const h = await host();
+    h.deps.operatorFleetDiscovery = async () => { throw new Error("catalog unavailable"); };
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review).toMatchObject({ state: "unknown", successor: null, association: { bindingKey: null, source: null, choices: [] } });
+    expect(review.message).toBe("The configured profiles could not be read: catalog unavailable.");
+    expect([h.effects.archive, h.effects.create, h.effects.send, h.effects.resolve, h.effects.detach]).toEqual([[], [], [], [], []]);
+  });
+
   it("readOperatorFleetDiscovery uses one Teams adapter read for profiles and account catalog", async () => {
     const read = vi.fn(async () => ({
       status: "ready" as const, sha256: "fleet-sha", readAt: "2026-10-25T09:00:00.000Z",
-      data: { kind: "fleet" as const, bindings: [{ chainResolved: true, reference: KEY, chainName: "claude-first" }], domains: [{ accounts: ["claude-a"] }] },
+      data: { kind: "fleet" as const, bindings: [{ chainResolved: true, reference: KEY, chainName: "claude-first" }],
+        domains: [
+          { provider: "opencode", accounts: ["opencode"] },
+          { provider: "opencode", accounts: ["opencode"] },
+          { provider: "opencode", accounts: ["opencode"] },
+          { provider: "claude", accounts: ["claude-a"] },
+        ] },
       diagnostics: [] as const,
     }));
     const catalogSpy = vi.spyOn(readSources, "sourceCatalog").mockReturnValue({ sources: [{ id: "operator", title: "operator", kind: "teams", path: "/fixture/operator-fleet.yml", workstream: null, epic: null, projectId: null, revisionKind: "working copy" }], diagnostics: [] });
@@ -289,7 +654,36 @@ describe("takeover review", () => {
       expect(read).toHaveBeenCalledTimes(1);
       expect(read).toHaveBeenCalledWith({ sourceId: "operator" });
       expect(result.choices).toEqual([{ bindingKey: KEY, chain: "claude-first" }]);
+      expect(result.catalog.accounts).toEqual(new Set(["opencode", "claude-a"]));
       expect(result.catalog.revision).toBe("fleet-sha");
+    } finally {
+      catalogSpy.mockRestore();
+      adapterSpy.mockRestore();
+    }
+  });
+
+  it("returns choose with operator choices when a shared account repeats under one provider", async () => {
+    const h = await host();
+    const read = vi.fn(async () => ({
+      status: "ready" as const, sha256: "fleet-sha", readAt: "2026-10-25T09:00:00.000Z",
+      data: { kind: "fleet" as const, bindings: [{ chainResolved: true, reference: KEY, chainName: "claude-first" }],
+        domains: [
+          { provider: "opencode", accounts: ["opencode"] },
+          { provider: "opencode", accounts: ["opencode"] },
+          { provider: "opencode", accounts: ["opencode"] },
+          { provider: "claude", accounts: ["claude-a"] },
+        ] },
+      diagnostics: [] as const,
+    }));
+    const catalogSpy = vi.spyOn(readSources, "sourceCatalog").mockReturnValue({ sources: [{ id: "operator", title: "operator", kind: "teams", path: "/fixture/operator-fleet.yml", workstream: null, epic: null, projectId: null, revisionKind: "working copy" }], diagnostics: [] });
+    const adapterSpy = vi.spyOn(teamsAdapter, "createTeamsSourceAdapter").mockReturnValue({ read } as never);
+    try {
+      h.deps.operatorFleetDiscovery = readOperatorFleetDiscovery;
+      const review = await h.service.review({ agentId: "agent-1", bindingKey: null });
+      expect(review).toMatchObject({ state: "choose", successor: null,
+        association: { bindingKey: null, source: null, choices: [{ bindingKey: KEY, chain: "claude-first" }] } });
+      expect(review.message).toContain("Choose the configured profile");
+      expect([h.effects.archive, h.effects.create, h.effects.send, h.effects.resolve, h.effects.detach]).toEqual([[], [], [], [], []]);
     } finally {
       catalogSpy.mockRestore();
       adapterSpy.mockRestore();
@@ -322,9 +716,8 @@ describe("takeover review", () => {
     const cases: [Partial<Agent>, string][] = [
       [{ labels: { "kontor.seat_binding_id": "seat-1" } }, "Kontor-governed seat"],
       [{ labels: { orchestration: "paseo-direct" } }, "names no owning session"],
-      [{ archivedAt: "2026-10-25T08:30:00Z", status: "closed" }, "Already archived"],
       [{ pendingPermissions: [{ id: "p1" }] as Agent["pendingPermissions"], status: "idle" }, "Waiting for permission"],
-      [{ status: "running" }, "Running or starting"],
+      [{ status: "running" }, "public Paseo CLI stop adapter"],
       [{ cwd: "/fixtures/wks-1/sub" }, "outside its workspace directory"],
       [{ labels: { orchestration: "paseo-direct", "paseo.parent-agent-id": "gone" } }, "owning session is not active"],
       [{ labels: { "create.request": "0f1e2d3c-4b5a-4968-8776-655443322110" } }, "creation record"],
@@ -337,14 +730,120 @@ describe("takeover review", () => {
       expect(review.digest).toBeNull();
       expect(h.effects.resolve, reason).toHaveLength(0);
     }
-    const child = await host({ others: [agent("child-1", { status: "idle", labels: { "paseo.parent-agent-id": "agent-1" } })] });
-    expect((await child.service.review({ agentId: "agent-1", bindingKey: KEY })).message).toContain("active child sessions");
+    const child = await host({ others: [agent("child-1", { status: "idle", title: "Child task", labels: { "paseo.parent-agent-id": "agent-1" } })] });
+    const childReview = await child.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(childReview.state, childReview.message).toBe("ready");
+    expect(childReview.limits.join(" ")).toMatch(/detach/i);
     // A governed seat with its labels removed still sits in a Kontor placement.
     const stripped = await host();
     stripped.deps.config = { ...stripped.deps.config, placementRoots: ["/fixtures"] };
     expect((await stripped.service.review({ agentId: "agent-1", bindingKey: KEY })).message).toContain("Kontor placement");
+    // A `..<name>` directory under a placement root is inside it (AUD-R3-04): ready outside the roots, refused once a root contains it.
+    const dotted = "/fixtures/..governed/wks-1";
+    const outside = await host({ predecessor: agent("agent-1", { cwd: dotted }), workspace: { ...WORKSPACE, workspaceDirectory: dotted } });
+    expect((await outside.service.review({ agentId: "agent-1", bindingKey: KEY })).state).toBe("ready");
+    const inside = await host({ predecessor: agent("agent-1", { cwd: dotted }), workspace: { ...WORKSPACE, workspaceDirectory: dotted } });
+    inside.deps.config = { ...inside.deps.config, placementRoots: ["/fixtures"] };
+    expect(await inside.service.review({ agentId: "agent-1", bindingKey: KEY })).toMatchObject({ state: "refused", message: expect.stringContaining("Kontor placement"), digest: null });
+    expect(inside.effects.resolve).toHaveLength(0);
     const none = await host({ choices: [] });
     expect(await none.service.review({ agentId: "agent-1", bindingKey: null })).toMatchObject({ state: "refused", message: expect.stringContaining("No configured profile") });
+  });
+
+  it("carries the source's listed model settings to the one successor", async () => {
+    const predecessor = agent("agent-1", { features: FEATURES });
+    const h = await host({ predecessor, features: FEATURES });
+    const review = await h.ready();
+    expect(review.state, review.message).toBe("ready");
+    expect(review.limits.join(" ")).toContain("MCP server or provider-option configuration");
+    const result = await h.apply(review);
+    expect(result).toMatchObject({ state: "succeeded" });
+    expect(h.effects.create[0]?.config).toMatchObject({ featureValues: { plan: true, speed: "fast" } });
+    expect(await h.apply(review)).toEqual(result);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it("refuses source settings changed before apply preflight", async () => {
+    const h = await host({ predecessor: agent("agent-1", { features: FEATURES }), features: FEATURES });
+    const review = await h.ready();
+    expect(review.state, review.message).toBe("ready");
+    h.agents.set("agent-1", { ...h.agents.get("agent-1")!, features: withPlan(false) });
+    expect(await h.apply(review)).toMatchObject({ state: "refused", next: "review" });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("refuses source settings changed during apply preflight with zero effects", async () => {
+    const h = await host({ predecessor: agent("agent-1", { features: FEATURES }), features: FEATURES });
+    const review = await h.ready();
+    expect(review.state, review.message).toBe("ready");
+    const listFeatures = h.client.providers.listFeatures;
+    h.client.providers.listFeatures = async () => {
+      h.agents.set("agent-1", { ...h.agents.get("agent-1")!, features: withPlan(false) });
+      return listFeatures();
+    };
+    expect(await h.apply(review)).toMatchObject({ state: "refused", next: "review" });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("refuses source settings changed during the stopped source's final assessment", async () => {
+    const h = await host({ predecessor: agent("agent-1", { features: FEATURES, status: "running" }), features: FEATURES });
+    h.deps.publicCli = { stop: async (id) => { h.agents.set(id, { ...h.agents.get(id)!, status: "idle" }); return { ok: true }; } };
+    const review = await h.ready();
+    expect(review.state, review.message).toBe("ready");
+    const listFeatures = h.client.providers.listFeatures;
+    let calls = 0;
+    h.client.providers.listFeatures = async () => {
+      if (++calls === 2) h.agents.set("agent-1", { ...h.agents.get("agent-1")!, features: withPlan(false) });
+      return listFeatures();
+    };
+    expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "stop" });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("keeps the source settings when an explicit route names no replacement values", async () => {
+    const predecessor = agent("agent-1", { features: FEATURES });
+    const h = await host({ predecessor, features: FEATURES });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null,
+      route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+    expect(review.state, review.message).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect(h.effects.create[0]?.config).toMatchObject({ featureValues: { plan: true, speed: "fast" } });
+  });
+
+  it("keeps an explicit replacement value separate from source setting drift", async () => {
+    const predecessor = agent("agent-1", { features: FEATURES });
+    const h = await host({ predecessor, features: FEATURES });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null,
+      route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default", featureValues: { plan: false } } });
+    expect(review.state, review.message).toBe("ready");
+    const listFeatures = h.client.providers.listFeatures;
+    h.client.providers.listFeatures = async () => {
+      h.agents.set("agent-1", { ...h.agents.get("agent-1")!, features: withPlan(false) });
+      return listFeatures();
+    };
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect(h.effects.create[0]?.config).toMatchObject({ featureValues: { plan: false } });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it("refuses rather than dropping a source setting the target model does not offer", async () => {
+    const predecessor = agent("agent-1", { features: FEATURES });
+    const h = await host({ predecessor, features: [FEATURES[0]!] });
+    const review = await h.ready();
+    expect(review.state, review.message).toBe("refused");
+    expect(review.message).toContain("speed");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("names both external writers and the missing handoff fields for a governed seat", async () => {
+    const h = await host({ predecessor: agent("agent-1", { labels: { "kontor.seat_binding_id": "seat-1" } }) });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state).toBe("refused");
+    expect(review.message).toContain("Core Team route apply");
+    expect(review.message).toContain("delivery seat replacement");
+    expect(review.message).toContain("handoff summary");
+    expect(review.message).toContain("bootstrap acknowledgement");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
   });
 
   it("states a block, never a route, when no positive route evidence exists", async () => {
@@ -438,7 +937,7 @@ describe("takeover review", () => {
   it("refuses a label-stripped governed session even outside the known placement roots", async () => {
     const h = await host(), good = h.deps.continuity!;
     h.deps.continuity = async (...args) => ({ ...(await good(...args))!, surface: "governed" });
-    expect(await h.service.review({ agentId: "agent-1", bindingKey: KEY })).toMatchObject({ state: "refused", digest: null, message: expect.stringContaining("governed lifecycle writer") });
+    expect(await h.service.review({ agentId: "agent-1", bindingKey: KEY })).toMatchObject({ state: "refused", digest: null, message: expect.stringContaining("authority writer") });
     expect([h.effects.archive.length, h.effects.create.length]).toEqual([0, 0]);
   });
 
@@ -572,7 +1071,7 @@ describe("takeover apply", () => {
       h.agents.set("child", agent("child", { labels: { "paseo.parent-agent-id": "agent-1" } }));
       return answer;
     } };
-    expect(await h.service.review({ agentId: "agent-1", bindingKey: KEY })).toMatchObject({ state: "refused", message: expect.stringContaining("child appeared") });
+    expect(await h.service.review({ agentId: "agent-1", bindingKey: KEY })).toMatchObject({ state: "refused", message: expect.stringContaining("Managed children changed") });
     expect(h.effects.archive).toEqual([]);
   });
 
@@ -606,6 +1105,389 @@ describe("takeover apply", () => {
     }
   });
 
+  it("releases a successor that is active only on its reviewed bootstrap", async () => {
+    const h = await host({ successorStatus: "running" });
+    const result = await h.apply(await h.ready());
+    expect(result).toMatchObject({ state: "succeeded", phase: "done" });
+    expect(h.effects.send).toHaveLength(1);
+  });
+
+  it("still refuses an active successor whose timeline lacks the reviewed bootstrap", async () => {
+    const h = await host({ successorStatus: "running", dropSuccessorBootstrapAfterCreate: true });
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("executing or waiting for input"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("still refuses a successor with pending permissions even when its bootstrap is visible", async () => {
+    const h = await host({ successorStatus: "running", successorPendingPermissions: [{ id: "p1" }] as Agent["pendingPermissions"] }), ref = h.client.agents.ref;
+    let waits = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, waitForFinish: async () => {
+        waits++;
+        return { status: "idle" as const, final: null, error: null, lastMessage: null };
+      } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("waiting for input"),
+    });
+    expect(waits).toBe(0);
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("waits for the bootstrap before releasing without interrupting it", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    const steps: string[] = [];
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle,
+        waitForFinish: async (timeoutMs?: number) => {
+          steps.push(`wait:${timeoutMs}`);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          h.agents.set("successor-1", { ...h.agents.get("successor-1")!, status: "idle" });
+          steps.push("idle");
+          return { status: "idle" as const, final: null, error: null, lastMessage: null };
+        },
+        send: async (text: string, options?: { messageId?: string; activeTurnBehavior?: string }) => {
+          steps.push(`send:${options?.activeTurnBehavior ?? "none"}`);
+          await handle.send(text, options);
+        } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({ state: "succeeded", phase: "done" });
+    expect(steps).toEqual(["wait:300000", "idle", "send:none"]);
+    expect(h.effects.send).toHaveLength(1);
+  });
+
+  it("does not release when waiting for the bootstrap times out", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, waitForFinish: async () => ({ status: "timeout" as const, final: null, error: null, lastMessage: null }) };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("bootstrap turn did not finish (timeout)"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("stops when the successor is still active after an idle bootstrap wait", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, waitForFinish: async () => ({ status: "idle" as const, final: null, error: null, lastMessage: null }) };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("still executing or waiting for input after its bootstrap turn"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("stops when the successor cannot be read back after verification", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    let armed = false, fired = false;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle,
+        refresh: async () => {
+          if (id === "successor-1" && armed && !fired) { fired = true; throw new Error("transient read"); }
+          return handle.refresh();
+        },
+        timeline: { refetch: async (options?: { limit?: number }) => {
+          if (id === "successor-1" && options?.limit === 200 && !armed) armed = true;
+          return handle.timeline.refetch();
+        } } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("could not be read back"),
+    });
+    expect(fired).toBe(true);
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("stops when the bootstrap wait reports permission", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, waitForFinish: async () => ({ status: "permission" as const, final: null, error: null, lastMessage: null }) };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("did not finish (permission)"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("stops when the bootstrap wait reports an error", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, waitForFinish: async () => ({ status: "error" as const, final: null, error: "provider crashed", lastMessage: null }) };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("did not finish (error: provider crashed)"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("stops when the bootstrap wait rejects", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, waitForFinish: async () => { throw new Error("wait rejected"); } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("did not finish (error: wait rejected)"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("re-verifies the newest user message after the bootstrap wait", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, waitForFinish: async () => {
+        h.agents.set("successor-1", { ...h.agents.get("successor-1")!, status: "idle" });
+        h.timelines.get("successor-1")!.push({ item: { type: "user_message", text: "queued during bootstrap" } });
+        return { status: "idle" as const, final: null, error: null, lastMessage: null };
+      } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("after its bootstrap turn"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("stops when the successor cannot be read back after an idle bootstrap wait", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    let waited = false, reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle,
+        refresh: async () => {
+          if (id === "successor-1" && waited && ++reads === 2) throw new Error("transient read");
+          return handle.refresh();
+        },
+        waitForFinish: async () => {
+          waited = true;
+          h.agents.set("successor-1", { ...h.agents.get("successor-1")!, status: "idle" });
+          return { status: "idle" as const, final: null, error: null, lastMessage: null };
+        } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("could not be read back after its bootstrap turn"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("stops when a permission is pending after an idle bootstrap wait", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    let waited = false, reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle,
+        refresh: async () => {
+          if (id === "successor-1" && waited && ++reads === 2) h.agents.set("successor-1", { ...h.agents.get("successor-1")!, pendingPermissions: [{ id: "p1" }] as Agent["pendingPermissions"] });
+          return handle.refresh();
+        },
+        waitForFinish: async () => {
+          waited = true;
+          h.agents.set("successor-1", { ...h.agents.get("successor-1")!, status: "idle" });
+          return { status: "idle" as const, final: null, error: null, lastMessage: null };
+        } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("still executing or waiting for input after its bootstrap turn"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("stops when the successor turns active on a read after the idle bootstrap wait", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    let waited = false, reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle,
+        refresh: async () => {
+          if (id === "successor-1" && waited && ++reads === 2) h.agents.set("successor-1", { ...h.agents.get("successor-1")!, status: "running" });
+          return handle.refresh();
+        },
+        waitForFinish: async () => {
+          waited = true;
+          h.agents.set("successor-1", { ...h.agents.get("successor-1")!, status: "idle" });
+          return { status: "idle" as const, final: null, error: null, lastMessage: null };
+        } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("still executing or waiting for input after its bootstrap turn"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("refuses a user message after the bootstrap", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    let reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, timeline: { refetch: async () => {
+        if (id === "successor-1" && ++reads > 1) {
+          const bootstrap = h.timelines.get(id)?.find((entry) => entry.item.type === "user_message")?.item;
+          return { entries: [{ item: bootstrap }, { item: { type: "user_message", text: "later task" } }] } as never;
+        }
+        return handle.timeline.refetch();
+      } } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("handoff summary does not read back"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("accepts the bootstrap followed by more than 20 non-user entries", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    let reads = 0;
+    const limits: Array<number | undefined> = [];
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, timeline: { refetch: async (options?: { direction?: "tail"; limit?: number }) => {
+        if (id === "successor-1" && ++reads === 2) {
+          limits.push(options?.limit);
+          const bootstrap = h.timelines.get(id)?.find((entry) => entry.item.type === "user_message")?.item;
+          const entries = [
+            { item: bootstrap },
+            ...Array.from({ length: 30 }, (_, index) => ({ item: { type: "assistant_message", text: `note ${index}` } })),
+          ];
+          return { entries: entries.slice(-(options?.limit ?? entries.length)) } as never;
+        }
+        return handle.timeline.refetch();
+      } } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({ state: "succeeded", phase: "done" });
+    expect(limits).toEqual([200]);
+    expect(h.effects.send).toHaveLength(1);
+  });
+
+  it("refuses when no user message is within the timeline bound", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    let reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, timeline: { refetch: async (options?: { direction?: "tail"; limit?: number }) => {
+        if (id === "successor-1" && ++reads > 1) {
+          return { entries: Array.from({ length: options?.limit ?? 200 }, (_, index) => ({ item: { type: "assistant_message", text: `note ${index}` } })) };
+        }
+        return handle.timeline.refetch();
+      } } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("handoff summary does not read back"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("still refuses an archived successor whose bootstrap is visible", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    let reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, refresh: async () => {
+        const found = await handle.refresh();
+        if (id === "successor-1" && found && ++reads > 1) found.agent.archivedAt = "2026-10-25T09:01:00Z";
+        return found;
+      } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("archived, executing or waiting for input"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("still refuses an active successor whose bootstrap has extra text", async () => {
+    const h = await host({ successorStatus: "running" }), ref = h.client.agents.ref;
+    let reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, timeline: { refetch: async () => {
+        if (id === "successor-1" && ++reads > 1) {
+          const text = h.timelines.get(id)?.find((entry) => entry.item.type === "user_message")?.item.text;
+          return { entries: [{ item: { type: "user_message", text: `${String(text)} extra` } }] };
+        }
+        return handle.timeline.refetch();
+      } } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("executing or waiting for input"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("does not accept bootstrap text in an assistant message", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    let reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, timeline: { refetch: async () => {
+        if (id === "successor-1" && ++reads > 1) {
+          const text = h.timelines.get(id)?.find((entry) => entry.item.type === "user_message")?.item.text;
+          return { entries: [{ item: { type: "assistant_message", text } }] };
+        }
+        return handle.timeline.refetch();
+      } } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("handoff summary does not read back"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("reports a timeline error page as a handoff summary read failure", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    let reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, timeline: { refetch: async () => {
+        if (id === "successor-1" && ++reads > 1) return { entries: [], error: "timeline unavailable" };
+        return handle.timeline.refetch();
+      } } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("handoff summary read failed"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("reports a timeline read exception as a handoff summary read failure", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    let reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, timeline: { refetch: async () => {
+        if (id === "successor-1" && ++reads > 1) throw new Error("timeline unavailable");
+        return handle.timeline.refetch();
+      } } };
+    };
+    expect(await h.apply(await h.ready())).toMatchObject({
+      state: "partial", phase: "verify", next: "none", message: expect.stringContaining("handoff summary read failed"),
+    });
+    expect(h.effects.send).toEqual([]);
+  });
+
+  it("accepts a successor with pending permissions when Check verifies after a lost release reply", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, send: async (...args: Parameters<typeof handle.send>) => {
+        await handle.send(...args);
+        throw new Error("lost reply");
+      } };
+    };
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "release", next: "check" });
+    h.agents.set("successor-1", { ...h.agents.get("successor-1")!, pendingPermissions: [{ id: "p1" }] as Agent["pendingPermissions"] });
+    expect(await h.service.check(review.reviewId)).toMatchObject({ state: "succeeded", phase: "done" });
+    expect(h.effects.send).toHaveLength(1);
+  });
+
   it("shares the per-session fence with Archive and Resume", async () => {
     const h = await host();
     const review = await h.ready();
@@ -628,17 +1510,16 @@ describe("takeover apply", () => {
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 0, 0]);
   });
 
-  it("reconciles a lost creation reply on the same request and never creates or releases again", async () => {
+  it("reconciles a lost creation reply on the same request and Check delivers the one continuation", async () => {
     const h = await host({ loseCreateReply: true });
     const review = await h.ready();
     const result = await h.apply(review);
     expect(result).toMatchObject({ state: "uncertain", phase: "create", next: "check" });
     const checked = await h.service.check(review.reviewId);
-    expect(checked).toMatchObject({ state: "partial", phase: "verify", next: "none", successor: { requestId: review.successor!.requestId, agentId: "successor-1" } });
-    expect(checked.message).toContain("its task was not released");
+    expect(checked).toMatchObject({ state: "succeeded", phase: "done", next: "none", successor: { requestId: review.successor!.requestId, agentId: "successor-1" } });
     expect(await h.service.check(review.reviewId)).toEqual(checked);
     expect(await h.apply(review)).toEqual(checked);
-    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 0]);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
 
   it("reconciles a lost task-release reply by the same message ID and rechecks the successor", async () => {
@@ -649,9 +1530,537 @@ describe("takeover apply", () => {
       expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "release", next: "check" });
       h.agents.set("successor-1", { ...h.agents.get("successor-1")!, status: "running" });
       if (drift) h.agents.set("successor-1", { ...h.agents.get("successor-1")!, model: "another-model" });
-      expect(await h.service.check(review.reviewId)).toMatchObject({ state: drift ? "uncertain" : "succeeded" });
+      expect(await h.service.check(review.reviewId)).toMatchObject({ state: drift ? "partial" : "succeeded" });
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+      expect(await h.service.check(review.reviewId)).toEqual(await h.service.check(review.reviewId));
       expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
     }
+  });
+});
+
+describe("universal takeover operation", () => {
+  it("uses one operation and create request ID and records it on the successor", async () => {
+    const h = await host(), review = await h.ready();
+    expect(review.successor!.requestId).toBe(review.reviewId);
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded", reviewId: review.reviewId });
+    expect(h.effects.create[0]!.idempotencyKey).toBe(review.reviewId);
+    expect((h.effects.create[0]!.labels as Record<string, string>)["create.request"]).toBe(review.reviewId);
+  });
+
+  it("takes over an archived source from its history without reviving or prompting it", async () => {
+    const predecessor = agent("agent-1", { archivedAt: "2026-10-25T08:30:00Z", status: "closed" });
+    const h = await host({ predecessor });
+    const review = await h.ready();
+    expect(review).toMatchObject({ state: "ready", predecessor: { status: "closed" } });
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect(h.effects.archive).toEqual([]);
+    expect(h.effects.create).toHaveLength(1);
+    expect(h.effects.send).toHaveLength(1);
+    expect(h.effects.send[0]!.id).toBe("successor-1");
+    expect(h.agents.get("agent-1")!.archivedAt).toBe("2026-10-25T08:30:00Z");
+  });
+
+  it.each(["LSA", "TPM", "SWE", "QA", "JUDGE", null] as const)("takes over an ordinary session with role %s unchanged", async (role) => {
+    const predecessor = agent("agent-1", { labels: { ...(role ? { role } : {}), note: "not carried" } });
+    const h = await host({ predecessor });
+    const review = await h.ready();
+    expect(review.state).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect(h.effects.create[0]!.labels).toMatchObject(role ? { role } : {});
+    if (!role) expect(h.effects.create[0]!.labels).not.toHaveProperty("role");
+  });
+
+  it.each(["claude", "codex", "gemini", "opencode"])("captures a %s source independently of the replacement provider", async (provider) => {
+    const h = await host({ predecessor: agent("agent-1", { provider }) });
+    const review = await h.ready();
+    expect(review).toMatchObject({ state: "ready", predecessor: { provider } });
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect(h.effects.create[0]!.config).toMatchObject({ provider: "claude-a/claude-opus-5", modeId: "default" });
+  });
+
+  it.each(["claude-a", "codex-a"])("takes over on an explicitly picked %s route without the configured-chain resolver", async (targetProvider) => {
+    const h = await host({ targetProvider });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: targetProvider, model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+    expect(review).toMatchObject({ state: "ready", successor: { provider: targetProvider, model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+    expect(h.effects.resolve).toHaveLength(0);
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect(h.effects.create[0]!.config).toMatchObject({ provider: `${targetProvider}/claude-opus-5`, modeId: "default", thinkingOptionId: "xhigh" });
+  });
+
+  it("takes over with the operator's mode when the source reports none", async () => {
+    const predecessor = agent("agent-1", { provider: "claude-a", currentModeId: undefined });
+    const h = await host({ predecessor });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+    expect(review).toMatchObject({ state: "ready", successor: { provider: "claude-a", model: "claude-opus-5", mode: "default" } });
+    expect(review.limits).toContain("This session's permission mode could not be inherited, so the successor starts in operating mode default, chosen by the operator for this takeover.");
+    expect(review.message).toContain("starting in operating mode default, chosen for this takeover");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect(h.effects.create[0]!.config).toMatchObject({ modeId: "default" });
+  });
+
+  it("asks for an operating mode when the source reports none and the route names none", async () => {
+    const predecessor = agent("agent-1", { provider: "claude-a", currentModeId: undefined });
+    const h = await host({ predecessor });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh" } });
+    expect(review).toMatchObject({ state: "unknown", digest: null, successor: null });
+    expect(review.message).toBe("This session's permission mode cannot be read, so a successor's permission boundary cannot be confirmed. Choose a model and an operating mode for this takeover from the Take over model menu.");
+    expect(h.effects.archive).toEqual([]);
+  });
+
+  it("asks for an operating mode when a readable source mode cannot cross to another provider", async () => {
+    const h = await host({ predecessor: agent("agent-1", { provider: "claude", currentModeId: "default" }) });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh" } });
+    expect(review).toMatchObject({ state: "unknown", digest: null, successor: null });
+    expect(review.message).toBe("This session's permission mode default cannot be inherited by claude-a. Choose a model and an operating mode for this takeover from the Take over model menu.");
+    expect(h.effects.archive).toEqual([]);
+  });
+
+  it("says Auto cannot confirm a boundary without a reported mode and points at the mode choice", async () => {
+    const h = await host({ predecessor: agent("agent-1", { currentModeId: undefined }) });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review).toMatchObject({ state: "unknown", digest: null });
+    expect(review.message).toBe("This session's permission mode cannot be read, so Auto cannot confirm a successor's permission boundary. Choose a model and an operating mode for this takeover from the Take over model menu.");
+  });
+
+  it("refuses an operating mode the destination provider does not list", async () => {
+    const predecessor = agent("agent-1", { provider: "claude-a", currentModeId: undefined });
+    const h = await host({ predecessor });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "bypassPermissions" } });
+    expect(review).toMatchObject({ state: "refused", digest: null });
+    expect(review.message).toBe("claude-a does not list operating mode bypassPermissions, so this takeover cannot use it. Nothing is chosen.");
+    expect(h.effects.archive).toEqual([]);
+  });
+
+  it("keeps the source's own listed mode even when the route names another", async () => {
+    const predecessor = agent("agent-1", { provider: "claude-a", currentModeId: "default" });
+    const h = await host({ predecessor });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "bypassPermissions" } });
+    expect(review).toMatchObject({ state: "ready", successor: { provider: "claude-a", mode: "default" } });
+    expect(review.limits.join(" ")).not.toContain("chosen by the operator");
+  });
+
+  it("accepts a provider repeated across snapshot entries on an explicitly picked route", async () => {
+    const h = await host();
+    const entry = SNAPSHOT.entries[0]!;
+    h.deps.snapshot = async () => ({ ...SNAPSHOT, requestId: "duplicate-provider", generatedAt: new Date().toISOString(), entries: [entry, { ...entry }] });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+    expect(review).toMatchObject({ state: "ready", successor: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh" } });
+    expect(review.message).not.toContain("unqualified");
+    expect(h.effects.resolve).toHaveLength(0);
+  });
+
+  it("refuses an explicit route from an empty provider snapshot", async () => {
+    const h = await host();
+    h.deps.snapshot = async () => ({ ...SNAPSHOT, requestId: "empty", generatedAt: new Date().toISOString(), entries: [] });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+    expect(review).toMatchObject({ state: "unknown", successor: null });
+    expect(review.message).toBe("The host provider snapshot is unqualified: it names no providers. Nothing is chosen.");
+  });
+
+  it("rejects a stale provider observation for an explicitly picked route", async () => {
+    const h = await host(), now = Date.parse("2026-10-25T09:10:00.000Z");
+    vi.useFakeTimers({ now });
+    try {
+      h.deps.snapshot = async () => ({ ...SNAPSHOT, requestId: "stale", generatedAt: new Date(now - 301_000).toISOString(),
+        entries: SNAPSHOT.entries.map((entry) => ({ ...entry, provider: "claude-a" })) });
+      const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+      expect(review).toMatchObject({ state: "refused", digest: null });
+      expect(review.message).toMatch(/old|window/i);
+      expect(h.effects.resolve).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("rejects a future or unqualified provider snapshot for an explicitly picked route", async () => {
+    const h = await host(), now = Date.parse("2026-10-25T09:10:00.000Z");
+    vi.useFakeTimers({ now });
+    try {
+      h.deps.snapshot = async () => ({ ...SNAPSHOT, requestId: "future", generatedAt: new Date(now + 60_000).toISOString(),
+        entries: SNAPSHOT.entries.map((entry) => ({ ...entry, provider: "claude-a" })) });
+      const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+      expect(review).toMatchObject({ state: "refused", digest: null });
+      expect(review.message).toMatch(/unavailable or unobserved|future/i);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("keeps semantic identity across a fresh transport request and a clock-only change", async () => {
+    const h = await host();
+    let request = 0;
+    h.deps.snapshot = async () => ({ ...SNAPSHOT, requestId: `transport-${++request}`, generatedAt: new Date().toISOString(),
+      entries: SNAPSHOT.entries.map((entry) => ({ ...entry, provider: "claude-a" })) });
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+    expect(review).toMatchObject({ state: "ready" });
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    expect([h.effects.archive.length, h.effects.create.length]).toEqual([1, 1]);
+  });
+
+  it("accepts a clock-only refresh of the same explicitly picked observation", async () => {
+    const t0 = Date.parse("2026-10-25T09:00:00.000Z");
+    vi.useFakeTimers({ now: t0 });
+    try {
+      const h = await host();
+      const review = await h.service.review({ agentId: "agent-1", bindingKey: null, route: { provider: "claude-a", model: "claude-opus-5", effort: "xhigh", mode: "default" } });
+      expect(review).toMatchObject({ state: "ready" });
+      vi.advanceTimersByTime(1000);
+      expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("reports the exact missing host stop primitive instead of a running-state prohibition", async () => {
+    const h = await host({ predecessor: agent("agent-1", { status: "running" }) });
+    const review = await h.ready();
+    expect(review).toMatchObject({ state: "refused", digest: null });
+    expect(review.message).toContain("public Paseo CLI stop adapter");
+    expect(review.message).toContain("Nothing was retired");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("re-checks predecessor retirement at the shared delivery boundary after creation", async () => {
+    const h = await host();
+    const createSeat = h.deps.create.createSeat;
+    let created = false, readsAfterCreate = 0;
+    h.deps.create = { ...h.deps.create, createSeat: async (...args) => { const outcome = await createSeat(...args); created = true; return outcome; } };
+    const ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      if (id !== "agent-1") return handle;
+      return { ...handle, refresh: async () => {
+        if (created && ++readsAfterCreate === 2) h.agents.set("agent-1", { ...h.agents.get("agent-1")!, archivedAt: null, status: "running" });
+        return handle.refresh();
+      } };
+    };
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "partial", next: "none", successor: { agentId: "successor-1" } });
+    expect(applied.message).toContain("not archived any more");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 0]);
+    expect(await readFile(join(h.root, `takeover-successor-${hash("agent-1")}.json`), "utf8")).toContain("successor-1");
+  });
+
+  it("stops a running source before archive and takes the final summary after the stop", async () => {
+    const h = await host({ predecessor: agent("agent-1", { status: "running" }) }), order: string[] = [];
+    h.deps.publicCli = {
+      stop: async (id) => { order.push(`stop:${id}`); h.agents.set(id, { ...h.agents.get(id)!, status: "idle" }); h.timelines.get(id)!.push({ item: { type: "assistant_message", text: "Final summary after the stop." } }); return { ok: true }; }
+    };
+    const ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => { const handle = ref(id); return { ...handle, archive: async () => { order.push(`archive:${id}`); return handle.archive(); } }; };
+    const review = await h.ready();
+    expect(review.state).toBe("ready");
+    expect(review.limits.join(" ")).toMatch(/Apply stops the exact source/);
+    const applied = await h.apply(review);
+    expect(applied.state, applied.message).toBe("succeeded");
+    expect(order).toEqual(["stop:agent-1", "archive:agent-1"]);
+    expect(h.effects.create).toHaveLength(1);
+    expect(String(h.effects.create[0]!.prompt)).toContain("Final summary after the stop.");
+  });
+
+  it("refuses a running source when the public CLI is unavailable, with no archive or create", async () => {
+    const h = await host({ predecessor: agent("agent-1", { status: "running" }) });
+    h.deps.publicCli = { stop: async () => ({ ok: false, unavailable: true, message: "The configured public Paseo CLI paseo could not be found." }) };
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "refused", phase: "stop", next: "review" });
+    expect(applied.message).toContain("could not be found");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("reads the designated summary workspace back before the stop and leaves the source running when it fails (N2)", async () => {
+    const h = await host({ predecessor: agent("agent-1", { status: "running" }) });
+    const stop = vi.fn(async (id: string) => { h.agents.set(id, { ...h.agents.get(id)!, status: "idle" }); return { ok: true as const }; });
+    h.deps.publicCli = { stop };
+    // The production readback on this host's client, against a summary.json that is not there.
+    h.deps.summaryPlacement = () => summaryPlacementReady(h.client as never, join(h.root, "..", "absent-summary.json"));
+    const review = await h.ready();
+    expect(review.state, review.message).toBe("ready");
+    const applied = await h.apply(review);
+    // The unsafe effect first: the source is still running and nothing was archived or created.
+    expect(h.agents.get("agent-1")!.status).toBe("running");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+    expect(stop).not.toHaveBeenCalled();
+    expect(applied).toMatchObject({ state: "refused", phase: "stop", next: "review" });
+    expect(applied.message).toContain("The source was not stopped");
+  });
+
+  it("refuses a running source that remains active after the stop, with no archive or create", async () => {
+    const h = await host({ predecessor: agent("agent-1", { status: "running" }) });
+    h.deps.publicCli = { stop: async () => ({ ok: true }) };
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "refused", phase: "stop", next: "review" });
+    expect(applied.message).toContain("still running");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("refuses a stopped source whose title changed during the stop, with no archive or create", async () => {
+    const h = await host({ predecessor: agent("agent-1", { status: "running" }) });
+    h.deps.publicCli = { stop: async (id) => { h.agents.set(id, { ...h.agents.get(id)!, status: "idle", title: "Changed title" }); return { ok: true }; } };
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "refused", phase: "stop", next: "review" });
+    expect(applied.message).toContain("title");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("Check reconciles a lost stop reply without archive, create or send", async () => {
+    const h = await host({ predecessor: agent("agent-1", { status: "running" }) });
+    h.deps.publicCli = { stop: async (id) => { h.agents.set(id, { ...h.agents.get(id)!, status: "idle" }); throw new Error("stop reply lost"); } };
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "uncertain", phase: "stop", next: "check" });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "refused", phase: "stop", next: "review" });
+    expect(checked.message).toContain("stop is complete");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+
+  it("Check preserves an observed archive and fence when source settings drift", async () => {
+    const h = await host({ archiveStatus: "idle", predecessor: agent("agent-1", { features: FEATURES }), features: FEATURES });
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "partial", phase: "archive", next: "check" });
+    expect(h.agents.get("agent-1")!.archivedAt).not.toBeNull();
+    expect(await h.fence()).toHaveLength(1);
+    h.agents.set("agent-1", { ...h.agents.get("agent-1")!, features: withPlan(false) });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "partial", phase: "archive", next: "check" });
+    expect(checked.message).toContain("model settings changed");
+    expect(checked.message).not.toContain("Nothing was archived or created");
+    expect(await h.fence()).toHaveLength(1);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 0, 0]);
+  });
+
+  it("Check keeps an observed archive and fence without settings drift", async () => {
+    const h = await host({ archiveStatus: "idle", predecessor: agent("agent-1", { features: FEATURES }), features: FEATURES });
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "partial", phase: "archive", next: "check" });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "partial", phase: "archive", next: "check" });
+    expect(checked.message).not.toContain("model settings changed");
+    expect(await h.fence()).toHaveLength(1);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 0, 0]);
+  });
+
+  it("Check preserves an observed archive and fence when source settings become unreadable", async () => {
+    const h = await host({ archiveStatus: "idle", predecessor: agent("agent-1", { features: FEATURES }), features: FEATURES });
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "partial", phase: "archive", next: "check" });
+    h.agents.set("agent-1", { ...h.agents.get("agent-1")!, features: [{ type: "toggle", id: "", label: "Plan", value: true }] as NonNullable<Agent["features"]> });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "partial", phase: "archive", next: "check" });
+    expect(checked.message).toContain("model settings");
+    expect(checked.message).not.toContain("Nothing was archived or created");
+    expect(await h.fence()).toHaveLength(1);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 0, 0]);
+  });
+
+  it("Check reports a settled retirement without creating a successor", async () => {
+    const h = await host({ archiveStatus: "idle", predecessor: agent("agent-1", { features: FEATURES }), features: FEATURES });
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "partial", phase: "archive", next: "check" });
+    h.agents.set("agent-1", { ...h.agents.get("agent-1")!, status: "closed" });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "partial", phase: "archive", next: "none" });
+    expect(checked.message).toContain("retired");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 0, 0]);
+  });
+
+  it("reviews a running source without stopping or saving, then stops before the actual stock final summary", async () => {
+    const source = agent("agent-1", { status: "running", currentModeId: "default" }) as Agent & { persistence: { sessionId: string } };
+    source.persistence = { provider: "claude", sessionId: "source-session" };
+    const h = await host({ predecessor: source });
+    h.agents.set("agent-1", source);
+    h.timelines.set("agent-1", [
+      { item: { type: "user_message", text: "Do the work", clientMessageId: "source-user" }, seqStart: 1, seqEnd: 1, timestamp: "2026-10-25T08:00:00Z" },
+      { item: { type: "assistant_message", text: "The parser is fixed; the migration is next." }, seqStart: 2, seqEnd: 2, timestamp: "2026-10-25T08:01:00Z" },
+    ] as never);
+    const sourcePage = () => ({ agent: h.agents.get("agent-1"), agentId: "agent-1", entries: h.timelines.get("agent-1") ?? [],
+      epoch: "source-epoch", gap: null, staleCursor: null, hasOlder: false, hasNewer: false });
+    const helperSections = JSON.stringify({ task: "Keep the parser fix.", decisions: "Keep the migration.", currentState: "The source is stopped.", nextStep: "Continue the migration." });
+    const order: string[] = [];
+    const ref = h.client.agents.ref;
+    h.client.agents.ref = (id: string) => {
+      const handle = ref(id);
+      return { ...handle,
+        // The host reports the helper's project; the generator reads it back against the designated placement.
+        refresh: async () => { const read = await handle.refresh(); return read && read.agent.workspaceId === "wks-summary" ? { ...read, project: { projectKey: "prj-summary" } } : read; },
+        archive: async () => { if (id === "agent-1") order.push("archive"); return handle.archive(); },
+        timeline: { refetch: async (options?: { projection?: string }) => options?.projection === "canonical"
+          ? (id === "agent-1" ? sourcePage() : { agent: h.agents.get(id), agentId: id, entries: h.timelines.get(id) ?? [], epoch: "helper-epoch", gap: null, staleCursor: null, hasOlder: false, hasNewer: false }) as never
+          : handle.timeline.refetch() },
+        waitForFinish: async () => {
+          const entries = h.timelines.get(id) ?? [];
+          entries.push({ item: { type: "assistant_message", text: helperSections }, seqStart: 2, seqEnd: 2, timestamp: "2026-10-25T08:02:00Z" } as never);
+          h.timelines.set(id, entries);
+          return { status: "idle" as const, final: null, error: null, lastMessage: helperSections };
+        },
+      } as typeof handle;
+    };
+    // The summary helper is created only in its designated workspace, never with a bare cwd.
+    (h.client as unknown as { agents: { create: () => Promise<never> } }).agents.create = async () => { throw new Error("A summary helper is never created by bare cwd."); };
+    const summaryWorkspace = { ...WORKSPACE, id: "wks-summary", projectId: "prj-summary", workspaceDirectory: "/fixtures/summary-helpers", projectKind: "non_git", workspaceKind: "directory" };
+    const workspaceRef = h.client.workspaces.ref;
+    h.client.workspaces.ref = ((id: string) => id !== summaryWorkspace.id ? workspaceRef(id) : {
+      refresh: async () => summaryWorkspace,
+      agents: { create: async (input: { agentId: string; config: { provider: string }; prompt?: string; clientMessageId: string; title: string; labels: Record<string, string> }) => {
+        const [provider, model] = input.config.provider.split("/");
+        const helper = agent(input.agentId, { title: input.title, labels: input.labels, provider: provider!, model: model!, cwd: summaryWorkspace.workspaceDirectory, workspaceId: summaryWorkspace.id, status: "idle", currentModeId: "default", persistence: { sessionId: `helper-${input.agentId}` } } as Partial<Agent>);
+        h.agents.set(helper.id, helper);
+        h.timelines.set(helper.id, [{ item: { type: "user_message", text: input.prompt ?? "", clientMessageId: input.clientMessageId }, seqStart: 1, seqEnd: 1, timestamp: "2026-10-25T08:01:30Z" } as never]);
+        return { id: helper.id, ...h.client.agents.ref(helper.id) };
+      } },
+    }) as typeof h.client.workspaces.ref;
+    const summaryRoot = join(h.root, "..", "summaries"), placementFile = join(h.root, "..", "summary.json");
+    await writeFile(placementFile, JSON.stringify({ workspaceId: summaryWorkspace.id, projectId: summaryWorkspace.projectId, cwd: summaryWorkspace.workspaceDirectory }));
+    const summaries = createSessionSummaryService(h.client as never, summaryRoot, stockSummaryGenerator(h.client as never, summaryRoot, {}, placementFile));
+    h.deps.summaries = summaries;
+    const saveOriginal = summaries.save.bind(summaries);
+    const save = vi.spyOn(summaries, "save").mockImplementation(async (id) => { order.push("save"); return saveOriginal(id); });
+    const stop = vi.fn(async (id: string) => { order.push("stop"); h.agents.set(id, { ...h.agents.get(id)!, status: "idle" }); return { ok: true as const }; });
+    h.deps.publicCli = { stop };
+    const review = await h.ready();
+    expect(review.state, review.message).toBe("ready");
+    expect(stop).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    const applied = await h.apply(review);
+    expect(applied.state, applied.message).toBe("succeeded");
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(["stop", "save", "archive"]);
+    expect(h.effects.archive.filter((id) => id === "agent-1")).toEqual(["agent-1"]);
+    expect(h.effects.archive).toHaveLength(2);
+    expect(h.effects.create).toHaveLength(1);
+    expect(String(h.effects.create[0]!.prompt)).toContain("Keep the parser fix.");
+  });
+
+  it("keeps a crash after release intent unknown without blind resend or a second successor", async () => {
+    const h = await host({ failFirstSend: true });
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "release", next: "check" });
+    expect([h.effects.create.length, h.effects.send.length]).toEqual([1, 0]);
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "uncertain", phase: "release", successor: { agentId: "successor-1" } });
+    expect([h.effects.create.length, h.effects.send.length]).toEqual([1, 0]);
+    expect(await h.service.check(review.reviewId)).toMatchObject({ state: "uncertain", phase: "release" });
+    expect(h.effects.send).toHaveLength(0);
+  });
+
+  it.each(["absent", "foreign"] as const)("does not send or create from Check when this operation's fence is %s", async (kind) => {
+    const h = await host({ loseCreateReply: true });
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "create", next: "check" });
+    const fence = join(h.root, `intent-${hash("agent-1")}.json`), operation = join(h.root, `takeover-operation-${review.reviewId}.json`);
+    if (kind === "absent") await rm(fence, { force: true });
+    else await writeFile(fence, JSON.stringify({ reviewId: randomUUID(), agentId: "agent-1", action: "archive", phase: "intent", fingerprint: "x", token: randomUUID() }));
+    const before = await readFile(operation, "utf8");
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "uncertain", next: "check" });
+    expect(checked.message).toContain("fence");
+    expect([h.effects.create.length, h.effects.send.length]).toEqual([1, 0]);
+    expect(await readFile(operation, "utf8")).toBe(before);
+  });
+
+  it("returns the delivered operation on repeated Check without another send", async () => {
+    const h = await host();
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "succeeded", next: "none" });
+    expect(await h.service.check(review.reviewId)).toEqual(checked);
+    expect(h.effects.send).toHaveLength(1);
+  });
+
+  it("refuses a fresh takeover after success with the exact recorded successor and no new effect", async () => {
+    const h = await host();
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded", successor: { agentId: "successor-1" } });
+    const refused = await h.service.review({ agentId: "agent-1", bindingKey: null });
+    expect(refused).toMatchObject({ state: "refused" });
+    expect(refused.message).toContain("successor-1");
+    expect(refused.message).toContain("does not create another successor");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it("refuses a fresh takeover after a crash out of create before release without a second successor", async () => {
+    const h = await host({ failFirstSend: true });
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "release", next: "check" });
+    const refused = await h.service.review({ agentId: "agent-1", bindingKey: null });
+    expect(refused).toMatchObject({ state: "refused" });
+    expect(refused.message).toContain("successor-1");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 0]);
+  });
+
+  it("fails closed on a corrupt successor marker even when a lineage label exists", async () => {
+    const h = await host();
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded", successor: { agentId: "successor-1" } });
+    await writeFile(join(h.root, `takeover-successor-${hash("agent-1")}.json`), "{not-json");
+    const unknown = await h.service.review({ agentId: "agent-1", bindingKey: null });
+    expect(unknown).toMatchObject({ state: "unknown" });
+    expect(unknown.message).toContain("successor record could not be read");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it("uses the successor lineage label when no marker was written, before any summary or route", async () => {
+    const h = await host();
+    h.agents.set("successor-1", agent("successor-1", { labels: { [TAKEOVER_PREDECESSOR_LABEL]: "agent-1" } }));
+    const refused = await h.service.review({ agentId: "agent-1", bindingKey: null });
+    expect(refused).toMatchObject({ state: "refused" });
+    expect(refused.message).toContain("successor-1");
+    expect(refused.message).toContain(TAKEOVER_PREDECESSOR_LABEL);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length, h.effects.resolve.length]).toEqual([0, 0, 0, 0]);
+  });
+
+  it("does not release a verified successor when the source was revived before Check", async () => {
+    const h = await host({ loseCreateReply: true });
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "create", next: "check" });
+    h.agents.set("agent-1", { ...h.agents.get("agent-1")!, archivedAt: null, status: "idle" });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "partial", next: "none", successor: { agentId: "successor-1" } });
+    expect(checked.message).toContain("not archived any more");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 0]);
+  });
+
+  it("re-checks the predecessor inside the creation core and creates no successor after revival", async () => {
+    const h = await host(), original = h.deps.create.createSeat;
+    h.deps.create = { ...h.deps.create, createSeat: async (requestId, build) => {
+      h.agents.set("agent-1", { ...h.agents.get("agent-1")!, archivedAt: null, status: "idle" });
+      return original(requestId, build);
+    } };
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "partial", next: "none", successor: { agentId: null } });
+    expect(applied.message).toContain("not archived any more");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 0, 0]);
+  });
+
+  it("does not release the continuation when the source was revived before Check at release", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => { const handle = ref(id); return { ...handle, send: async (...args) => { await handle.send(...args); throw new Error("lost reply"); } }; };
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "release", next: "check" });
+    h.agents.set("agent-1", { ...h.agents.get("agent-1")!, archivedAt: null, status: "idle" });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked).toMatchObject({ state: "partial", next: "none" });
+    expect(checked.message).toContain("not archived any more");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it("does not equate queued delivery with observed continuation", async () => {
+    const h = await host({ hideRelease: true });
+    const review = await h.ready();
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "uncertain", phase: "release", next: "check" });
+    expect(applied.message).toContain("not continuation");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const restarted = createTakeoverService(h.client as never, h.root, h.deps);
+      expect(await restarted.check(review.reviewId)).toMatchObject({ state: "uncertain", phase: "release" });
+      expect(h.effects.send).toHaveLength(1);
+    }
+    h.showRelease();
+    expect(await h.service.check(review.reviewId)).toMatchObject({ state: "succeeded", phase: "done" });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
 });
 
@@ -757,9 +2166,9 @@ describe("PR506 review rework", () => {
     expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "create", next: "check" });
     now += 61_001;
     const result = await h.service.check(review.reviewId);
-    expect(result).toMatchObject({ state: "partial", phase: "verify", next: "none", successor: { requestId: review.successor!.requestId, agentId: "successor-1" } });
+    expect(result).toMatchObject({ state: "succeeded", phase: "done", next: "none", successor: { requestId: review.successor!.requestId, agentId: "successor-1" } });
     expect(await h.apply(review)).toEqual(result);
-    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 0]);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
 });
 
@@ -803,7 +2212,7 @@ describe("LSA-8641-CP2-01 sealed effect validity", () => {
     }; };
     h.client.workspaces.ref = (id) => ({ ...workspace(id), refresh: async () => {
       const found = await workspace(id).refresh();
-      if (stage === "archive workspace" && nativeReads === 3 && !h.effects.archive.length) now += wait;
+      if (stage === "archive workspace" && nativeReads >= 3 && !h.effects.archive.length) now += wait;
       if (h.effects.archive.length && ++createWorkspaceReads === 2 && stage === "native create workspace") now += wait;
       return found;
     } });
@@ -856,9 +2265,9 @@ describe("LSA-8641-CP2-01 sealed effect validity", () => {
     expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: stage, next: "check" });
     now += 2001;
     const result = await h.service.check(review.reviewId);
-    expect(result).toMatchObject({ state: stage === "create" ? "partial" : "succeeded", successor: { requestId: review.successor!.requestId, agentId: "successor-1" } });
+    expect(result).toMatchObject({ state: "succeeded", successor: { requestId: review.successor!.requestId, agentId: "successor-1" } });
     expect(await h.apply(review)).toEqual(result);
-    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, stage === "create" ? 0 : 1]);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
     expect(h.effects.resolve).toHaveLength(2);
   });
 });
@@ -874,4 +2283,499 @@ describe("persona issued again for a successor", () => {
     for (const [patch, where] of [[{ persona: "kontor-lsa-bound@000000000000" }, place], [{}, { ...place, workspace: "TPM" }], [{ "title.auto": "LSA • ADHOC • Route review" }, place]] as const)
       expect(reissuePersona({ ...labels, ...patch }, "claude", where)).toHaveProperty("refused");
   });
+});
+
+
+// Contract fixtures exercise real immutable files and checkout reads; no native-provider qualification is claimed.
+async function proceduralFixture(fault?: "archive" | "create" | "bootstrap" | "continuation" | "wrong-response" | "detach" | "session-replaced" | "source-revived" | "wrong-config" | "wrong-labels", workflow: "free" | "kontor" = "free", checkoutName = "checkout") {
+  const root = await mkdtemp(join(tmpdir(), "kontor-procedural-")); dirs.push(root);
+  vi.stubEnv("PASEO_HOME", root);
+  const cwd = join(root, checkoutName); await makeDirectory(cwd);
+  const git = nativePromisify(nativeExecFile);
+  await git("git", ["-C", cwd, "init", "-b", "fixture"]);
+  await git("git", ["-C", cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"]);
+  const sourceId = randomUUID(), operationId = randomUUID(), coordinatorId = workflow === "kontor" ? randomUUID() : null;
+  const source = agent(sourceId, { cwd, workspaceId: "wks-procedural", labels: { role: "SWE", ...(coordinatorId ? { "paseo.parent-agent-id": coordinatorId, orchestration: "paseo-direct" } : {}) }, persistence: { provider: "claude", sessionId: "source-thread" } });
+  const agents = new Map<string, Agent>([[sourceId, source]]), effects: string[] = [], timeline: unknown[] = [];
+  if (coordinatorId) agents.set(coordinatorId, agent(coordinatorId, { status: "idle", cwd, labels: { orchestration: "paseo-direct" } }));
+  const config = { provider: "codex", model: "fixture-model", effort: "low", mode: "full-access" };
+  const mode = { workflow, orchestration: "paseo" } as const;
+  const ref = async (name: string, value: unknown) => { const path = join(root, name), text = JSON.stringify(value); await writeFile(path, text); return { path, sha256: takeoverHash(text) }; };
+  const sourceProof = await ref("schedule-source.json", { sourceId, status: "paused" });
+  const admission: ProceduralAdmission = { version: 1, operationId, sourceId, hostId: "fixture-host", mode, coordinatorId,
+    sourceRevision: lifecycleRevision(source), workspaceId: "wks-procedural", cwd, projectKey: "FIXTURE", title: source.title!, expiresAt: new Date(Date.now() + 300_000).toISOString(), config,
+    checkout: await takeoverCheckout(cwd), children: [], consent: "procedural-no-host-fence",
+    handoff: await ref("handoff.json", { operationId, sourceId, scope: "fixture", criteria: ["preserve work"], completeAvailableContext: true, authorizedNextAction: "Inspect the fixture" }),
+    authority: await ref("authority.json", { operationId, sourceId, coordinatorId, mode, config }),
+    plan: await ref("plan.json", { operationId, sourceId, mode }), history: [await ref("history.json", { sourceId, history: "complete fixture context" })],
+    accounting: await ref("accounting.json", { operationId, sourceId, mode, reviewedBy: "fixture-operator", observedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 300_000).toISOString(), coverage: "owner-reviewed-not-host-certified", schedules: [{ id: "old-heartbeat", status: "paused", runningRunIds: [], source: sourceProof }], workers: [], reporting: { ownerId: coordinatorId ?? "fixture-operator", deadline: new Date(Date.now() + 300_000).toISOString() }, accountPrincipal: "unverified", changedCondition: "Operator reviewed a changed provider route" }) };
+  const client = {
+    agents: {
+      list: async () => ({ entries: [...agents.values()].filter(value => !value.archivedAt).map(agent => ({ agent })), pageInfo: { hasMore: false } }),
+      ref: (id: string) => ({
+        refresh: async () => agents.has(id) ? { agent: agents.get(id), project: { projectKey: "FIXTURE" } } : null,
+        archive: async () => { effects.push("archive"); Object.assign(source, { archivedAt: new Date().toISOString(), status: "closed" }); if (fault === "archive") throw new Error("lost archive reply"); },
+        detach: async () => { effects.push("detach"); delete agents.get(id)!.labels!["paseo.parent-agent-id"]; if (fault === "detach") throw new Error("lost detach reply"); },
+        timeline: { refetch: async () => ({ agent: agents.get(id), entries: timeline, error: null }) },
+        run: async (prompt: string, options: { messageId: string }) => {
+          expect(source.archivedAt).toBeTruthy(); expect(source.status).toBe("closed");
+          const stage = options.messageId.includes("bootstrap") ? "bootstrap" : "continuation";
+          effects.push(stage);
+          const ack = JSON.parse(prompt.split("reply ONLY this exact JSON: ")[1]!.split(". Otherwise")[0]!);
+          if (fault === "wrong-response") ack.operationId = randomUUID();
+          const text = JSON.stringify(ack), turnId = `turn-${stage}`;
+          timeline.push({ provider: "codex", turnId, seqStart: timeline.length + 1, seqEnd: timeline.length + 1, item: { type: "user_message", clientMessageId: options.messageId } });
+          timeline.push({ provider: "codex", turnId, seqStart: timeline.length + 1, seqEnd: timeline.length + 1, item: { type: "assistant_message", text } });
+          if (fault === "source-revived" && stage === "bootstrap") Object.assign(source, { archivedAt: null, status: "idle" });
+          if (fault === "session-replaced" && stage === "continuation") agents.get(id)!.persistence!.sessionId = "replacement-thread";
+          if (fault === stage) throw new Error("lost native reply");
+          return { status: "idle", final: agents.get(id), lastMessage: text, error: null };
+        },
+      }),
+    },
+    workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: cwd }), agents: { create: async (input: { agentId: string; title: string; parent?: string; labels: Record<string, string> }) => {
+      expect(source.archivedAt).toBeTruthy(); effects.push("create");
+      agents.set(input.agentId, agent(input.agentId, { cwd, workspaceId: admission.workspaceId, title: input.title, status: "idle", provider: config.provider, model: config.model,
+        labels: { ...input.labels, ...(input.parent ? { "paseo.parent-agent-id": input.parent } : {}) }, currentModeId: config.mode, effectiveThinkingOptionId: config.effort, runtimeInfo: { provider: "codex", sessionId: "successor-thread", model: config.model }, persistence: { provider: "codex", sessionId: "successor-thread" } }));
+      if (fault === "wrong-config") agents.get(input.agentId)!.currentModeId = "another-mode";
+      if (fault === "wrong-labels") agents.get(input.agentId)!.labels!.role = "ANOTHER-ROLE";
+      if (fault === "create") throw new Error("lost creation reply"); return { id: input.agentId };
+    } } }) },
+    providers: { snapshot: async () => ({ entries: [{ provider: config.provider, enabled: true, status: "ready", models: [{ id: config.model, thinkingOptions: [{ id: config.effort }] }], modes: [{ id: config.mode }] }] }) },
+  } as unknown as PaseoApi;
+  const store = join(root, "operations"), service = createProceduralTakeover(client, store, "fixture-host");
+  return { root, client, service, admission, ref, effects, agents, source, store };
+}
+
+describe("procedural stock takeover", () => {
+  it("keeps all three explicit workflow/orchestration modes and rejects free+kontor", () => {
+    for (const mode of [{ workflow: "kontor", orchestration: "kontor" }, { workflow: "kontor", orchestration: "paseo" }, { workflow: "free", orchestration: "paseo" }]) expect(takeoverModeSchema.safeParse(mode).success).toBe(true);
+    expect(takeoverModeSchema.safeParse({ workflow: "free", orchestration: "kontor" }).success).toBe(false);
+  });
+  it("retires before task effects, reserves exact IDs and deduplicates across reconstructed services", async () => {
+    const f = await proceduralFixture(); const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    expect(f.effects).toEqual([]);
+    const result = await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash);
+    expect(result.phase).toBe("active"); expect(result.successorId).toBe(prepared.receipt.successorId);
+    expect(result.evidence).toHaveLength(2);
+    expect((await f.service.prepare(await f.ref("admission.json", f.admission))).receipt).toEqual(result); expect(f.effects).toEqual(["archive", "create", "bootstrap", "continuation"]);
+    expect(await createProceduralTakeover(f.client, f.store, "fixture-host").execute(result.operationId, result.admissionHash)).toEqual(result);
+    expect(f.effects).toHaveLength(4); expect(f.agents.size).toBe(2);
+  });
+  it.each(["archive", "create", "bootstrap", "continuation"] as const)("holds a lost %s reply and never resends after reconstruction", async fault => {
+    const f = await proceduralFixture(fault); const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    const result = await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash); expect(result.phase).toBe("held");
+    const before = [...f.effects], restarted = createProceduralTakeover(f.client, f.store, "fixture-host");
+    await restarted.execute(result.operationId, result.admissionHash); const checked = await restarted.check(result.operationId);
+    expect(f.effects).toEqual(before); if (fault === "continuation") { expect(checked.message).toContain("correlated continuation response"); expect(checked.phase).toBe("active"); expect((await restarted.read(result.operationId)).phase).toBe("active"); }
+  });
+  it("refuses governed ownership, stale source and changed prepared evidence without runtime effects", async () => {
+    const f = await proceduralFixture(); f.source.labels = { "kontor.seat_binding_id": "governed-seat" };
+    await expect(f.service.prepare(await f.ref("admission.json", f.admission))).rejects.toThrow("Governed"); expect(f.effects).toEqual([]);
+    f.source.labels = { role: "SWE" }; const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    f.source.status = "idle"; expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("held"); expect(f.effects).toEqual([]);
+  });
+  it("does not promote an unrelated response to continuation evidence", async () => {
+    const f = await proceduralFixture("wrong-response"); const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    const result = await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash); expect(result.phase).toBe("held"); expect(f.effects).not.toContain("continuation");
+  });
+  it("runs Kontor/Paseo only with its exact existing coordinator and refuses governed mode", async () => {
+    const f = await proceduralFixture(undefined, "kontor"), prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("active");
+    expect(parentOfProcedural(f.agents.get(prepared.receipt.successorId)!)).toBe(f.admission.coordinatorId);
+    const governed = await proceduralFixture(); governed.admission.mode = { workflow: "kontor", orchestration: "kontor" };
+    await expect(governed.service.prepare(await governed.ref("admission.json", governed.admission))).rejects.toThrow("Governed transitions");
+    expect(governed.effects).toEqual([]);
+  });
+  it.each([undefined, "detach"] as const)("preserves exact children and never archives after an unknown detach (%s)", async fault => {
+    const f = await proceduralFixture(fault), childId = randomUUID();
+    f.agents.set(childId, agent(childId, { labels: { "paseo.parent-agent-id": f.admission.sourceId }, status: "running" }));
+    f.admission.children = [childId];
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    const result = await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash);
+    expect(parentOfProcedural(f.agents.get(childId)!)).toBeNull();
+    if (fault) { expect(result.phase).toBe("held"); expect(f.effects).toEqual(["detach"]); }
+    else { expect(result.phase).toBe("active"); expect(f.agents.get(childId)?.archivedAt).toBeNull(); expect(f.effects[0]).toBe("detach"); }
+  });
+  it("one immutable execution claim prevents concurrent duplicate runtime effects", async () => {
+    const f = await proceduralFixture(), prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    await Promise.all([f.service.execute(f.admission.operationId, prepared.receipt.admissionHash), createProceduralTakeover(f.client, f.store, "fixture-host").execute(f.admission.operationId, prepared.receipt.admissionHash)]);
+    expect(f.effects).toEqual(["archive", "create", "bootstrap", "continuation"]);
+  });
+  it.each(["session-replaced", "source-revived", "wrong-config", "wrong-labels"] as const)("holds observed runtime/configuration drift (%s)", async fault => {
+    const f = await proceduralFixture(fault), prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    const result = await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash);
+    expect(result.phase).toBe("held"); const before = [...f.effects];
+    expect((await f.service.check(result.operationId)).phase).toBe("held"); expect(f.effects).toEqual(before);
+    if (fault !== "session-replaced") expect(f.effects).not.toContain("continuation");
+  });
+  it.each(["checkout", "authority"] as const)("rejects changed prepared %s before retirement", async field => {
+    const f = await proceduralFixture(), prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    await writeFile(field === "checkout" ? join(f.admission.cwd, "new-work.txt") : f.admission.authority.path, "changed");
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("held"); expect(f.effects).toEqual([]);
+  });
+  it("preserves the existing operator-off switch and rejects another Kontor lifecycle claim", async () => {
+    const f = await proceduralFixture();
+    const switchPath = join(f.root, "plugin-config", "kontor", "create.json"); await makeDirectory(join(f.root, "plugin-config", "kontor"), { recursive: true });
+    await writeFile(switchPath, JSON.stringify({ create: "off" }));
+    await expect(f.service.prepare(await f.ref("admission.json", f.admission))).rejects.toThrow("switched off");
+    await rm(switchPath);
+    const claimRoot = join(f.root, "session-lifecycle-v1"); await makeDirectory(claimRoot);
+    await writeFile(join(claimRoot, `intent-${takeoverHash(f.admission.sourceId)}.json`), JSON.stringify({ action: "archive" }));
+    await expect(f.service.prepare(await f.ref("admission.json", f.admission))).rejects.toThrow("Another Kontor lifecycle action");
+    expect(f.effects).toEqual([]);
+  });
+  it.each(["kontor", "unknown-orchestrator"])("refuses conflicting orchestration claims without a direct fallback (%s)", async orchestration => {
+    const f = await proceduralFixture(); f.source.labels = { orchestration };
+    f.admission.sourceRevision = lifecycleRevision(f.source);
+    await expect(f.service.prepare(await f.ref("admission.json", f.admission))).rejects.toThrow("Governed or conflicting ownership");
+    expect(f.effects).toEqual([]);
+  });
+  it("admits only one operation per exact source and refuses changed operation contents", async () => {
+    const f = await proceduralFixture(); await f.service.prepare(await f.ref("admission.json", f.admission));
+    await expect(f.service.prepare(await f.ref("changed.json", { ...f.admission, title: "changed" }))).rejects.toThrow();
+    const operationId = randomUUID(), second = { ...f.admission, operationId };
+    for (const key of ["handoff", "authority", "plan", "accounting"] as const) second[key] = await f.ref(`second-${key}.json`, { ...JSON.parse(await readFile(f.admission[key].path, "utf8")), operationId });
+    await expect(f.service.prepare(await f.ref("second.json", second))).rejects.toThrow("Another operation already owns this source");
+    expect(f.effects).toEqual([]);
+  });
+});
+
+function parentOfProcedural(value: Agent) { return value.labels?.["paseo.parent-agent-id"] ?? null; }
+
+
+describe("R11 source review regressions", () => {
+  it.each([["stateRoot", "checkout"], ["placementRoots", "checkout"], ["stateRoot", "..checkout"], ["placementRoots", "..checkout"]] as const)("rejects configured %s governed placement of %s before timeline hydration", async (kind, checkoutName) => {
+    const f = await proceduralFixture(undefined, "free", checkoutName);
+    vi.stubEnv(kind === "stateRoot" ? "KONTOR_PLUGIN_STATE_ROOT" : "KONTOR_PLUGIN_PLACEMENT_ROOTS", f.root);
+    const previous = f.client.agents.ref, historyReads: string[] = [];
+    f.client.agents.ref = (id) => { const handle = previous(id); return { ...handle, timeline: { ...handle.timeline, refetch: async (...args) => { historyReads.push(handle.id); return handle.timeline.refetch(...args); } } }; };
+    await expect(f.service.prepare(await f.ref("admission.json", f.admission))).rejects.toThrow("governed ownership cannot be ruled out");
+    expect(f.effects).toEqual([]); expect(historyReads).toEqual([]);
+  });
+  it("keeps ordinary free checkout outside configured roots valid and rechecks placement before effects", async () => {
+    const f = await proceduralFixture();
+    vi.stubEnv("KONTOR_PLUGIN_STATE_ROOT", join(f.root, "other-state"));
+    vi.stubEnv("KONTOR_PLUGIN_PLACEMENT_ROOTS", join(f.root, "other-placement"));
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    expect(prepared.receipt.phase).toBe("prepared");
+    vi.stubEnv("KONTOR_PLUGIN_PLACEMENT_ROOTS", f.root);
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("held");
+    expect(f.effects).toEqual([]);
+  });
+  it("allows ordinary free takeover outside both configured governed root categories", async () => {
+    const f = await proceduralFixture();
+    vi.stubEnv("KONTOR_PLUGIN_STATE_ROOT", join(f.root, "other-state"));
+    vi.stubEnv("KONTOR_PLUGIN_PLACEMENT_ROOTS", join(f.root, "other-placement"));
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("active");
+  });
+  it("reconciles lost continuation reply and settles only preserved child claims without resend", async () => {
+    const f = await proceduralFixture("continuation"), childId = randomUUID();
+    f.agents.set(childId, agent(childId, { labels: { "paseo.parent-agent-id": f.admission.sourceId }, status: "running" })); f.admission.children = [childId];
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("held");
+    const childClaim = join(f.root, "session-lifecycle-v1", `intent-${takeoverHash(childId)}.json`), sourceClaim = join(f.root, "session-lifecycle-v1", `intent-${takeoverHash(f.admission.sourceId)}.json`);
+    expect(existsSync(childClaim)).toBe(true); const sourceBytes = await readFile(sourceClaim, "utf8"), before = [...f.effects];
+    const checked = await createProceduralTakeover(f.client, f.store, "fixture-host").check(f.admission.operationId);
+    expect(checked.phase).toBe("active"); expect(existsSync(childClaim)).toBe(false);
+    expect(await readFile(sourceClaim, "utf8")).toBe(sourceBytes); expect(f.effects).toEqual(before);
+  });
+  it("serializes concurrent correlated checks without deleting a later foreign claim", async () => {
+    const f = await proceduralFixture("continuation"), childId = randomUUID();
+    f.agents.set(childId, agent(childId, { labels: { "paseo.parent-agent-id": f.admission.sourceId }, status: "running" })); f.admission.children = [childId];
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash);
+    const childClaim = join(f.root, "session-lifecycle-v1", `intent-${takeoverHash(childId)}.json`), original = JSON.parse(await readFile(childClaim, "utf8")), before = [...f.effects];
+    const services = [f.service, createProceduralTakeover(f.client, f.store, "fixture-host")];
+    expect((await Promise.all(services.map(service => service.check(f.admission.operationId)))).map(result => result.phase)).toEqual(["active", "active"]);
+    expect(existsSync(childClaim)).toBe(false);
+    const foreign = JSON.stringify({ ...original, reviewId: randomUUID(), token: randomUUID() }); await writeFile(childClaim, foreign);
+    expect((await services[0]!.check(f.admission.operationId)).phase).toBe("active");
+    expect(await readFile(childClaim, "utf8")).toBe(foreign); expect(f.effects).toEqual(before);
+  });
+  it("settles an interrupted active cleanup idempotently after reconstruction", async () => {
+    const f = await proceduralFixture(), childId = randomUUID();
+    f.agents.set(childId, agent(childId, { labels: { "paseo.parent-agent-id": f.admission.sourceId }, status: "running" })); f.admission.children = [childId];
+    const childClaim = join(f.root, "session-lifecycle-v1", `intent-${takeoverHash(childId)}.json`); let ownedClaim = "";
+    const previous = f.client.agents.ref;
+    f.client.agents.ref = (id) => { const handle = previous(id); return { ...handle, run: async (...args) => { const result = await handle.run(...args); if (id !== f.admission.sourceId) ownedClaim = await readFile(childClaim, "utf8"); return result; } }; };
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("active");
+    // Model the durable checkpoint after active was saved but before child-claim unlink completed.
+    await writeFile(childClaim, ownedClaim); const before = [...f.effects];
+    const restarted = createProceduralTakeover(f.client, f.store, "fixture-host");
+    expect((await restarted.check(f.admission.operationId)).phase).toBe("active"); expect(existsSync(childClaim)).toBe(false);
+    expect((await restarted.check(f.admission.operationId)).phase).toBe("active"); expect(f.effects).toEqual(before);
+  });
+  it.each(["foreign", "foreign-token", "uncertain"] as const)("preserves a %s child claim during correlated reconciliation", async kind => {
+    const f = await proceduralFixture("continuation"), childId = randomUUID();
+    f.agents.set(childId, agent(childId, { labels: { "paseo.parent-agent-id": f.admission.sourceId }, status: "running" })); f.admission.children = [childId];
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("held");
+    const childClaim = join(f.root, "session-lifecycle-v1", `intent-${takeoverHash(childId)}.json`);
+    const original = JSON.parse(await readFile(childClaim, "utf8"));
+    const changed = kind === "foreign" ? JSON.stringify({ ...original, reviewId: randomUUID(), fingerprint: takeoverHash("foreign-operation"), token: randomUUID() }) : kind === "foreign-token" ? JSON.stringify({ ...original, token: randomUUID() }) : "{";
+    await writeFile(childClaim, changed); const before = [...f.effects];
+    const checked = await createProceduralTakeover(f.client, f.store, "fixture-host").check(f.admission.operationId);
+    expect(checked.phase).toBe(kind === "uncertain" ? "held" : "active");
+    expect(await readFile(childClaim, "utf8")).toBe(changed); expect(f.effects).toEqual(before);
+  });
+});
+
+async function reviewLeadFixture(promoted = false, state: "promoted" | "promoting" | "unknown" = "promoted") {
+  const f = await proceduralFixture(undefined, "kontor");
+  const title = promoted ? "LSA • ADHOC • Fixture" : "LSA • ASMA-1 • Fixture";
+  const persona = personaVersion(promoted ? "lsa-ad-hoc" : "lsa-bound", true);
+  f.source.title = title;
+  f.source.labels = { ...f.source.labels, role: "LSA", persona, "title.auto": title, ...(promoted ? {} : { epic: "ASMA-1" }) };
+  f.admission.title = title;
+  f.admission.sourceRevision = lifecycleRevision(f.source);
+  const ref = f.client.workspaces.ref.bind(f.client.workspaces);
+  f.client.workspaces.ref = ((id: string) => {
+    const handle = ref(id);
+    return { ...handle, refresh: async () => ({ ...await handle.refresh(), id, name: promoted ? "ADHOC" : "LSA", title: null, archivingAt: null }) };
+  }) as typeof f.client.workspaces.ref;
+  const root = createStateRoot();
+  if (promoted) {
+    const stamp = new Date().toISOString();
+    const record = promotionRecordSchema.parse({ schemaVersion: 1, requestId: randomUUID(), agentId: f.source.id, epic: "ASMA-1", branch: "promote", state,
+      native: { workspaceId: f.admission.workspaceId, workspace: "ADHOC", title, titleAuto: title, observedAt: stamp, revision: f.source.updatedAt },
+      logical: { workspace: "LSA", node: "epic:ASMA-1", bindingRevision: "a".repeat(64) }, persona: { issued: persona, effective: persona },
+      canonicalAgentId: f.source.id, summarySha256: null, summaryRevision: null, acknowledgement: "not-required", message: "Synthetic review fixture", createdAt: stamp, updatedAt: stamp });
+    await makeDirectory(join(root, "promotion-v1"), { recursive: true });
+    await writeFile(join(root, "promotion-v1", `${record.requestId}.json`), JSON.stringify(record));
+  }
+  return { ...f, canonicalRoot: root };
+}
+describe("R11 canonical refusal regressions", () => {
+  it("holds a promotion appearing after prepare across restart without effects", async () => {
+    const f = await reviewLeadFixture(true, "promoting"), root = join(f.canonicalRoot, "promotion-v1");
+    const name = (await readdir(root))[0]!, record = await readFile(join(root, name), "utf8");
+    await rm(root, { recursive: true }); delete f.source.labels!.role;
+    f.admission.sourceRevision = lifecycleRevision(f.source);
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    await makeDirectory(root, { recursive: true }); await writeFile(join(root, name), record);
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("held");
+    expect((await createProceduralTakeover(f.client, f.store, "fixture-host").check(f.admission.operationId)).phase).toBe("held");
+    expect(f.effects).toEqual([]);
+  });
+
+  it.each([false, true])("refuses canonical lead before effects (promoted=%s)", async (promoted) => {
+    const f = await reviewLeadFixture(promoted);
+    expect((await discoverCanonical(f.client, f.canonicalRoot, "ASMA-1")).kind).toBe("one");
+    await expect(f.service.prepare(await f.ref("admission.json", f.admission))).rejects.toThrow(/[Cc]anonical|[Pp]romotion/);
+    expect(f.effects).toEqual([]);
+  });
+  it.each(["promoting", "unknown", "promoted"] as const)("refuses promotion %s without LSA label", async (state) => {
+    const f = await reviewLeadFixture(true, state);
+    delete f.source.labels!.role; f.admission.sourceRevision = lifecycleRevision(f.source);
+    await expect(f.service.prepare(await f.ref("admission.json", f.admission))).rejects.toThrow(/[Pp]romotion/);
+    expect(f.effects).toEqual([]);
+  });
+  it.each(["unreadable", "malformed", "role"])("holds ownership drift after prepare: %s", async (drift) => {
+    const f = await proceduralFixture();
+    const prepared = await f.service.prepare(await f.ref("admission.json", f.admission));
+    const root = join(createStateRoot(), "promotion-v1");
+    if (drift === "role") f.source.labels!.role = "LSA";
+    else if (drift === "unreadable") { await makeDirectory(createStateRoot(), { recursive: true }); await writeFile(root, "unreadable store"); }
+    else { await makeDirectory(root, { recursive: true }); await writeFile(join(root, "bad.json"), "invalid promotion record"); }
+    expect((await f.service.execute(f.admission.operationId, prepared.receipt.admissionHash)).phase).toBe("held");
+    expect(f.effects).toEqual([]);
+    expect((await createProceduralTakeover(f.client, f.store, "fixture-host").check(f.admission.operationId)).phase).toBe("held");
+    expect(f.effects).toEqual([]);
+  });
+});
+
+describe("R11 selected prepared import", () => {
+  it("rejects a wrong selected row before history or operation claim", async () => {
+    const f = await proceduralFixture();
+    await expect(f.service.importSelected(await f.ref("admission.json", f.admission), randomUUID())).rejects.toThrow("selected session");
+    expect(f.effects).toEqual([]);
+    expect((await f.service.importSelected(await f.ref("admission.json", f.admission), f.source.id)).canExecute).toBe(true);
+  });
+  it("rejects unavailable and invalid SHA references", async () => {
+    const f = await proceduralFixture(), ref = await f.ref("admission.json", f.admission);
+    await expect(f.service.importSelected({ ...ref, sha256: "0".repeat(64) }, f.source.id)).rejects.toThrow("changed");
+    await expect(f.service.importSelected({ ...ref, path: join(f.store, "absent") }, f.source.id)).rejects.toThrow();
+    expect(f.effects).toEqual([]);
+  });
+  it("does not offer confirmation after an interrupted execution claim", async () => {
+    const f = await proceduralFixture(), ref = await f.ref("admission.json", f.admission);
+    const prepared = await f.service.importSelected(ref, f.source.id);
+    await writeFile(join(f.store, "operations", f.admission.operationId, "execution.claim"), "unknown");
+    expect((await createProceduralTakeover(f.client, f.store, "fixture-host").importSelected(ref, f.source.id)).canExecute).toBe(false);
+    expect(prepared.receipt.phase).toBe("prepared"); expect(f.effects).toEqual([]);
+  });
+  it("retains canonical refusal through selected import", async () => {
+    const f = await reviewLeadFixture(true, "promoting");
+    await expect(f.service.importSelected(await f.ref("admission.json", f.admission), f.source.id)).rejects.toThrow("Promotion");
+    expect(f.effects).toEqual([]);
+  });
+});
+
+
+// Synthetic public API diagnostics use real brief files/checkouts and the existing single owner.
+describe("R11 prepared procedural owner", () => {
+  async function preparedHost() {
+    const h = await host();
+    const cwd = join(h.root, "prepared-checkout"); await makeDirectory(cwd, { recursive: true });
+    const git = nativePromisify(nativeExecFile);
+    await git("git", ["-C", cwd, "init", "-b", "fixture"]);
+    await git("git", ["-C", cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"]);
+    h.workspace.workspaceDirectory = cwd;
+    const source = h.agents.get("agent-1")!; source.cwd = cwd;
+    const reference = async (name: string, value: unknown) => {
+      const path = join(h.root, name), text = JSON.stringify(value); await writeFile(path, text);
+      return { path, sha256: hash(text) };
+    };
+    const brief = { version: 1, sourceId: source.id, originalTitle: source.title!,
+      mode: { workflow: "free", orchestration: "paseo" }, supervisorId: null,
+      scope: "synthetic parser", criteria: ["preserve the fixture"], authorizedNextAction: "inspect the fixture",
+      findings: ["existing finding"], retryCounters: { review: 2 }, procedureRevision: "fixture-procedure-v1",
+      checkout: await takeoverCheckout(cwd), authority: await reference("authority.json", { allowed: "fixture" }),
+      history: [await reference("history.json", { checkpoint: "fixture" })] };
+    const ref = await reference("brief.json", brief);
+    h.deps.background = async input => ({ complete: true, accounting: { ...input, revision: "provider-workers-1", observedAt: new Date().toISOString(), workers: [] } });
+    const renames: string[] = [];
+    h.deps.publicCli = { stop: async () => ({ ok: true }), rename: async (id, title) => { renames.push(title); h.agents.get(id)!.title = title; return { ok: true }; } };
+    const workspaceRef = h.client.workspaces.ref;
+    h.client.workspaces.ref = id => {
+      const workspace = workspaceRef(id);
+      return { ...workspace, agents: { create: async input => {
+        const created = await workspace.agents.create(input);
+        const successor = h.agents.get(created.id)!;
+        successor.persistence = { provider: successor.provider, sessionId: "fixture-successor-thread" };
+        return created;
+      } } };
+    };
+    const review = () => h.service.review({ agentId: source.id, bindingKey: KEY, preparedBrief: ref });
+    return { ...h, cwd, source, brief, ref, reference, renames, review };
+  }
+  it.each(["settings", "unreadable", "unchanged"] as const)("revalidates the final callback-time source read (%s) before archive", async condition => {
+    const h = await preparedHost(), review = await h.review(); expect(review.state).toBe("ready");
+    const background = h.deps.background!; let reads = 0;
+    h.deps.background = async input => {
+      const result = await background(input);
+      // Apply assessment, preflight prepared read, then the final prepared read before archive.
+      if (++reads === 3) {
+        if (condition === "settings") h.source.features = withPlan(true);
+        if (condition === "unreadable") h.agents.delete(h.source.id);
+      }
+      return result;
+    };
+    const result = await h.apply(review);
+    expect(reads).toBeGreaterThanOrEqual(3);
+    if (condition === "unchanged") {
+      expect(result.state, result.message).toBe("uncertain");
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+    } else {
+      expect(result.state, result.message).toBe("refused");
+      expect([h.effects.archive, h.effects.create, h.effects.send]).toEqual([[], [], []]);
+    }
+  });
+  it("requires authoritative background accounting before retirement, with no empty fallback", async () => {
+    const h = await preparedHost(); delete h.deps.background;
+    const review = await h.review();
+    expect(review.state).toBe("refused"); expect(review.message).toContain("background accounting is unavailable");
+    expect([h.effects.archive, h.effects.create, h.effects.send, h.renames]).toEqual([[], [], [], []]);
+  });
+  it.each(["source", "mode", "authority"])("refuses an invalid prepared %s before native effects", async kind => {
+    const h = await preparedHost();
+    if (kind === "source") h.brief.sourceId = "other-source";
+    if (kind === "mode") h.brief.mode.orchestration = "kontor";
+    if (kind === "authority") await writeFile(h.brief.authority.path, "changed authority");
+    Object.assign(h.ref, await h.reference("brief.json", h.brief));
+    expect((await h.review()).state).toBe("refused");
+    expect([h.effects.archive, h.effects.create, h.effects.send]).toEqual([[], [], []]);
+  });
+  it("pins the complete brief in bootstrap and refuses checkout drift before retirement", async () => {
+    const h = await preparedHost(), review = await h.review(); expect(review.state).toBe("ready");
+    await writeFile(join(h.cwd, "unfinished.txt"), "new work");
+    expect((await h.apply(review)).state).toBe("refused");
+    expect([h.effects.archive, h.effects.create, h.effects.send]).toEqual([[], [], []]);
+  });
+  it("rejects changed background accounting between review and apply", async () => {
+    const h = await preparedHost(), review = await h.review(); expect(review.state).toBe("ready");
+    h.deps.background = async () => ({ complete: false, gap: "provider inventory became unavailable" });
+    expect((await h.apply(review)).state).toBe("refused");
+    expect([h.effects.archive, h.effects.create]).toEqual([[], []]);
+  });
+  async function claudeTranscript(h: Awaited<ReturnType<typeof preparedHost>>, projects: string, terminal: boolean) {
+    h.source.persistence = { provider: "claude", sessionId: "native-r11", nativeHandle: "native-r11" } as Agent["persistence"];
+    await makeDirectory(join(projects, "-fixture"), { recursive: true });
+    const rows = [{ type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_r11", name: "Bash", input: { command: "sleep 9", run_in_background: true } }] } },
+      ...(terminal ? [{ type: "user", origin: { kind: "task-notification" }, message: { role: "user", content: "<task-notification><tool-use-id>toolu_r11</tool-use-id><status>completed</status></task-notification>" } }] : [])];
+    await writeFile(join(projects, "-fixture", "native-r11.jsonl"), rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+  }
+  it.each([[true, "ready"], [false, "refused"]] as const)("W1 gates the prepared review on the real provider-native reader (terminal %s)", async (terminal, state) => {
+    const h = await preparedHost(), projects = join(h.root, "claude", "projects");
+    await claudeTranscript(h, projects, terminal);
+    h.deps.background = createBackgroundReader({ exact: async (id) => (await h.client.agents.ref(id).refresh())?.agent ?? null, revision: lifecycleRevision,
+      route: async (provider) => provider === "claude" ? { base: "claude", provider, source: projects } : null, stateRoot: join(h.root, "background-v1") });
+    const review = await h.review();
+    expect(review.state, review.message).toBe(state);
+    if (!terminal) expect(review.message).toContain("no terminal record (first 20 ids: toolu_r11)");
+  });
+  it("W1 wires the provider-native reader into the installed takeover handler", async () => {
+    const h = await preparedHost(), claudeHome = join(h.root, "claude");
+    await claudeTranscript(h, join(claudeHome, "projects"), false);
+    vi.stubEnv("PASEO_HOME", join(h.root, "paseo-home")); vi.stubEnv("CLAUDE_CONFIG_DIR", claudeHome);
+    const handlers = new Map<string, (...args: any[]) => any>();
+    contributeSessionLifecycle({ handle: (rpc: { name: string }, handler: (...args: any[]) => any) => handlers.set(rpc.name, handler) } as unknown as PluginServerContext);
+    const review = await handlers.get(reviewTakeover.name)!({ agentId: h.source.id, bindingKey: KEY, preparedBrief: h.ref }, { paseo: h.client });
+    expect(review.state).toBe("refused");
+    expect(review.message).toContain("no terminal record (first 20 ids: toolu_r11)");
+  });
+  it("marks only the retired predecessor, preserves the original successor title and holds without response proof", async () => {
+    const h = await preparedHost(), review = await h.review(); expect(review.state).toBe("ready");
+    const result = await h.apply(review);
+    expect(h.renames).toEqual([`STALE • ${h.brief.originalTitle}`]);
+    expect(h.source.archivedAt ?? h.agents.get(h.source.id)!.archivedAt).toBeTruthy();
+    expect(h.effects.create).toHaveLength(1);
+    expect(h.effects.create[0]?.title).toBe(h.brief.originalTitle);
+    expect(h.effects.create[0]?.labels).toMatchObject({ "title.auto": h.brief.originalTitle });
+    expect(h.effects.create[0]?.prompt).toContain('"retryCounters":{"review":2}');
+    expect(result).toMatchObject({ state: "uncertain", phase: "release" });
+    await createTakeoverService(h.client as never, h.root, h.deps).check(review.reviewId);
+    expect(h.effects.send).toHaveLength(1);
+  });
+  it("settles only an exact same-provider/turn continuation response, preserving children and replay", async () => {
+    const h = await preparedHost();
+    h.agents.set("child-1", agent("child-1", { cwd: h.cwd, title: "Child task", status: "running", labels: { "paseo.parent-agent-id": h.source.id } }));
+    const review = await h.review(); expect(review.state, review.message).toBe("ready");
+    const applied = await h.apply(review); expect(applied.state, applied.message).toBe("uncertain");
+    expect(h.effects.detach).toEqual(["child-1"]);
+    expect(h.agents.get("child-1")!.archivedAt).toBeNull();
+    expect(h.agents.get("child-1")!.status).toBe("running");
+    const id = applied.successor!.agentId!, successor = h.agents.get(id)!;
+    successor.persistence = { provider: successor.provider, sessionId: "fixture-successor-thread" };
+    const entries = h.timelines.get(id)!;
+    const prompt = entries.find(entry => entry.item.messageId === `kontor-takeover-${review.reviewId}`)!;
+    Object.assign(prompt, { provider: successor.provider, turnId: "fixture-turn" });
+    const response = Object.assign({ item: { type: "assistant_message", text: JSON.stringify({ reviewId: review.reviewId, sourceId: h.source.id, successorId: id, briefSha256: h.ref.sha256, providerSessionId: "fixture-successor-thread", continued: true }) } }, { provider: successor.provider, turnId: "wrong-turn" });
+    entries.push(response);
+    const ref = h.client.agents.ref;
+    h.client.agents.ref = agentId => { const handle = ref(agentId); return { ...handle, timeline: { refetch: async () => ({ entries: h.timelines.get(agentId) ?? [], agent: h.agents.get(agentId) }) } }; };
+    expect((await h.service.check(review.reviewId)).state).toBe("uncertain");
+    response.turnId = "fixture-turn"; response.provider = "other-provider";
+    expect((await h.service.check(review.reviewId)).state).toBe("uncertain");
+    response.provider = successor.provider;
+    successor.persistence = { provider: successor.provider, sessionId: "replacement-thread" };
+    expect((await h.service.check(review.reviewId)).state).toBe("uncertain");
+    successor.persistence = { provider: successor.provider, sessionId: "fixture-successor-thread" };
+    const result = await createTakeoverService(h.client as never, h.root, h.deps).check(review.reviewId);
+    expect(result.state).toBe("succeeded");
+    expect(await h.service.check(review.reviewId)).toEqual(result);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+  it("records rename_pending when archived retitle is unavailable without treating it as retirement proof", async () => {
+    const h = await preparedHost(); delete h.deps.publicCli;
+    const review = await h.review(); expect(review.state).toBe("ready");
+    const result = await h.apply(review); expect(result.state).toBe("uncertain");
+    const naming = JSON.parse(await readFile(join(h.root, `takeover-rename-${review.reviewId}.json`), "utf8"));
+    expect(naming.state).toBe("rename_pending"); expect(h.effects.archive).toEqual([h.source.id]);
+    expect(h.renames).toEqual([]);
+  });
+
 });

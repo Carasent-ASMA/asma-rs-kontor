@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { createChoiceProblem, featureDefault, inheritedModeProblem, keptFeatureValues, readCreateFeatures, type CreateFeature, type CreateProvider, type FeatureValues } from "../shared/session-create";
+import { createChoiceProblem, featureDefault, inheritedModeProblem, keptFeatureValues, readCreateFeatures, takeoverModeChoice, type CreateFeature, type CreateProvider, type FeatureValues } from "../shared/session-create";
 import { Action, COARSE_POINTER, NO_PRESS_DELAY, pressFeedback, spaceActivates, type Colors } from "./page-controls";
 import { readableInk } from "./session-status-ink";
 import { modelAlias, modelVendor, routeLabel, type Vendor } from "./session-usage";
@@ -10,12 +10,18 @@ import { VendorMark, vendorName, vendorShortName } from "./vendor-mark";
 import { SheetFooter } from "./operation-sheet";
 import type { LeadModel } from "./new-lead-defaults";
 
+/** The native mode control sentence-cases provider labels; IDs and metadata remain untouched. */
+export function modeLabel(mode: { label: string }): string {
+  const label = mode.label.replace(/_+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/\s+/g, " ").trim();
+  return label.charAt(0).toUpperCase() + label.slice(1).toLowerCase();
+}
+
 /** The gaps the list draws: between rows, between providers. */
 const ROW_GAP = 2, GROUP_GAP = 8;
 /** Whole model rows listed at first, and added by each press of more. */
 export const MODEL_BATCH = 6;
 
-/** One model with its settings, as Use hands it back. `featureValues` holds only the listed settings the operator set; `modeId` is null when permissions are inherited. */
+/** One model with its settings, as Use hands it back. `featureValues` holds only the listed settings the operator set; `modeId` is null when the source operating mode is inherited. */
 export type PickedModel = { readonly provider: string; readonly model: string; readonly effort: string | null; readonly modeId: string | null; readonly featureValues: FeatureValues };
 export type ModelSettings = { readonly features: readonly CreateFeature[]; readonly problem: string | null };
 
@@ -34,8 +40,9 @@ export function useCreateFeatures(projectId: string | null, provider: string | n
   return key && state?.key === key ? state : null;
 }
 
-/** A listed setting's value for a lead: the operator's, else the setting's own. */
-export const featureValue = (feature: CreateFeature, values: FeatureValues) => values[feature.id] ?? featureDefault(feature);
+/** A listed setting's value for a lead: the operator's own, else the setting's own. */
+export const featureValue = (feature: CreateFeature, values: FeatureValues) =>
+  Object.hasOwn(values, feature.id) ? values[feature.id]! : featureDefault(feature);
 
 /** "Normal" for each select and "Plan off" for each toggle, as the lead will run. */
 export function featureLabels(features: readonly CreateFeature[], values: FeatureValues): { selects: string[]; toggles: string[] } {
@@ -47,15 +54,16 @@ export function featureLabels(features: readonly CreateFeature[], values: Featur
 
 /**
  * Model & settings: the chosen model and its effort levels first, then the vendors whose models this host's available
- * routes offer, the browsed vendor's models under those routes, and the permissions and settings the host lists for
+ * routes offer, the browsed vendor's models under those routes, and the modes and settings the host lists for
  * the chosen model. The list starts with a short batch of whole rows and more adds the next batch below them; a search
  * matches every row, shown or not. The picker scrolls as one page: its own scroller only where the surface around it
  * does not scroll already. Choosing another model keeps the effort and settings it also offers and says which it drops. Only a
  * caller that may change the new-lead default passes `defaults`; without it the choice is this operation's only. Make
  * default saves on Use; Reset clears the saved default at once and starts from the Codex default's own settings. A
- * caller that passes `permissions` shows them read-only and never emits a mode.
+ * caller that passes `permissions` shows them read-only and never emits a mode, unless it also passes `modeChoice`: then
+ * the operator chooses the successor's operating mode for this takeover and Use emits it.
  */
-export function ModelPicker({ colors, compact, providers, projectId, value, codex, onUse, onCancel, defaults, permissions, subtitle = "For new leads", onAuto, action, note, hostScrolls = false }: {
+export function ModelPicker({ colors, compact, providers, projectId, value, codex, onUse, onCancel, defaults, permissions, modeChoice, subtitle = "For new leads", onAuto, action, note, noteDetails, hostScrolls = false }: {
   colors: Colors; compact: boolean; providers: readonly CreateProvider[];
   /** The desk whose checkout scopes the settings read. */
   projectId: string | null;
@@ -63,11 +71,17 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   onUse: (choice: PickedModel) => void; onCancel: () => void;
   defaults?: { readonly name: string; readonly make: (choice: PickedModel) => void; readonly reset: () => void };
   /**
-   * Permissions a takeover inherits: one seat's own mode id on its own provider (null when nobody reported it), or
-   * `seats` when each of several seats keeps its own. Either way they are shown read-only and no mode is emitted; a
-   * model on a provider that cannot keep one seat's mode is refused here, as its host would.
+   * The legacy `permissions` prop carries a source operating mode, not its complete permissions: a mode id on its provider (null when nobody reported it), or
+   * `seats` when each of several seats keeps its own. Without `modeChoice` they are shown read-only and no mode is
+   * emitted; a model on a provider that cannot keep one seat's mode is then refused here, as its host would.
    */
   permissions?: { readonly inherited: string | null; readonly provider: string } | { readonly seats: number };
+  /**
+   * The source session whose operating mode a takeover would inherit: its provider and the exact mode it reported
+   * (null when nobody reported one). The picker inherits it only on that provider; any other provider needs the
+   * operator's own mode for this takeover, and Auto needs a reported source mode to work at all.
+   */
+  modeChoice?: { readonly source: string; readonly mode: string | null };
   subtitle?: string;
   /** Offers Auto, each seat's own chain, above the models; it is checked while no model is picked, and Use then calls this. */
   onAuto?: () => void;
@@ -75,6 +89,8 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   action?: (alias: string | null) => string;
   /** What the choice does and does not change, above the footer. */
   note?: string;
+  /** What a takeover does and the host's limits, one sentence per line, collapsed behind an info control beside the note. */
+  noteDetails?: readonly string[];
   /** The surface around the picker scrolls already (the composer's popover or sheet), so the picker adds no scroller. */
   hostScrolls?: boolean;
 }) {
@@ -88,8 +104,14 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   const [browsing, setBrowsing] = useState<Vendor | null>(null);
   // How many rows the list shows, in list order; another vendor or search starts again from the first batch.
   const [revealed, setRevealed] = useState(MODEL_BATCH);
-  // Permissions stay one line until opened, so Make default and Reset stay in reach.
+  // Mode stays one line until opened, so Make default and Reset stay in reach.
   const [open, setOpen] = useState<"permissions" | null>(null);
+  // The note's details stay folded until asked for, apart from Mode, so neither one closes the other.
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const modeTrigger = useRef<View>(null), restoreModeFocus = useRef(false);
+  useEffect(() => {
+    if (open === null && restoreModeFocus.current) { restoreModeFocus.current = false; modeTrigger.current?.focus(); }
+  }, [open]);
   // What the last change of model could not keep, said until the next change.
   const [changed, setChanged] = useState<string | null>(null);
   // Every setting read so far, so a value the new model drops is still named as the operator set it.
@@ -97,6 +119,12 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   const toggle = (key: "permissions") => setOpen(open === key ? null : key);
   const provider = providers.find((entry) => entry.id === pick?.provider && entry.available) ?? null;
   const model = provider?.models.find((entry) => entry.id === pick?.model) ?? null;
+  // The requirement follows the provider the operator actually picks: the source's own listed mode is inherited,
+  // any other destination needs an explicit mode for this takeover. Auto needs a reported source mode to work at all.
+  const destinationMode = modeChoice && pick ? takeoverModeChoice(providers, modeChoice.source, modeChoice.mode, pick.provider) : null;
+  const explicitMode = destinationMode?.kind === "require";
+  const autoChoice = modeChoice && modeChoice.mode === null ? takeoverModeChoice(providers, modeChoice.source, null, modeChoice.source) : null;
+  const autoBlocked = autoChoice?.kind === "require", autoReason = autoChoice?.kind === "require" ? autoChoice.reason : null;
   const settings = useCreateFeatures(projectId, provider?.id ?? null, model?.id ?? null);
   const tall = compact || COARSE_POINTER;
   const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 } as const;
@@ -108,11 +136,19 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
     const kept = pick?.effort && option.efforts.some((entry) => entry.id === pick.effort) ? pick.effort : null;
     const effort = kept ?? option.defaultEffort ?? option.efforts[0]?.id ?? null, was = model?.efforts.find((entry) => entry.id === pick?.effort);
     setChanged(pick?.effort && !kept ? `${option.label} does not offer effort ${was?.label ?? pick.effort}; it uses ${option.efforts.find((entry) => entry.id === effort)?.label ?? "no effort setting"}.` : null);
-    setPick({ provider: next.id, model: option.id, effort, modeId: permissions ? null : pick?.provider === next.id ? pick.modeId : next.defaultMode ?? next.modes[0]?.id ?? null, featureValues: pick?.featureValues ?? {} });
+    // A takeover that must choose its mode keeps it across models on the same provider and clears it with the provider;
+    // a provider that can inherit the source's mode emits no mode at all.
+    const nextMode = modeChoice ? takeoverModeChoice(providers, modeChoice.source, modeChoice.mode, next.id) : null;
+    const modeId = modeChoice
+      ? nextMode?.kind === "require" && pick?.provider === next.id ? pick.modeId : null
+      : permissions ? null : pick?.provider === next.id ? pick.modeId : next.defaultMode ?? next.modes[0]?.id ?? null;
+    setPick({ provider: next.id, model: option.id, effort, modeId, featureValues: pick?.featureValues ?? {} });
   };
   const patch = (next: Partial<PickedModel>) => { if (pick) setPick({ ...pick, ...next }); };
   const tokens = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const available = providers.filter((entry) => entry.available).sort((a, b) => leads(a.id) - leads(b.id));
+  // A route whose own list could not be read lists nothing; it says so here rather than vanishing silently.
+  const withheld = providers.filter((entry) => !entry.available && entry.status === "error" && !entry.models.length && !!entry.note);
   const ordered = (entry: CreateProvider) => [...entry.models].sort((a, b) => leads(entry.id, a.id) - leads(entry.id, b.id));
   // Vendors in the list's order, so the opened choice's comes first, each with how many models the available routes offer.
   const vendors = new Map<Vendor, number>();
@@ -131,33 +167,54 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   // The settings this model lists keep their values; the rest are dropped, and said. Values wait for the list to be read.
   const listed = settings ? settings.problem ? [] : settings.features : null;
   const values = listed && pick ? keptFeatureValues(listed, pick.featureValues, [...seen.current.values()]) : null;
-  // Inherited permissions are the seat's own: one seat's mode is checked against the chosen provider; model and effort are checked here.
-  const problem = onAuto && !pick ? null : !pick ? "Choose a model."
-    : (permissions ? ("inherited" in permissions ? inheritedModeProblem(providers, permissions.provider, permissions.inherited, pick.provider) : null)
-      ?? createChoiceProblem(providers.map((entry) => ({ ...entry, modes: [] })), { ...pick, modeId: null }) : createChoiceProblem(providers, pick))
-      ?? (!values && Object.keys(pick.featureValues).length ? "Reading this model's settings…" : null);
+  const reading = !values && pick && Object.keys(pick.featureValues).length ? "Reading this model's settings…" : null;
+  // A mode the source cannot pass on is chosen here, for the picked provider, and validated as that provider's own mode.
+  // A provider that lists no modes cannot receive the takeover; saying that plainly beats an empty control.
+  const modeProblem = modeChoice && pick
+    ? explicitMode
+      ? (provider && !provider.modes.length ? `${provider.label} reports no operating modes, so it cannot receive this takeover.`
+        : !pick.modeId ? "Choose an operating mode for the replacement." : createChoiceProblem(providers, pick))
+      : createChoiceProblem(providers.map((entry) => ({ ...entry, modes: [] })), { ...pick, modeId: null })
+    : null;
+  const baseProblem = modeChoice
+    ? !pick ? (onAuto && !autoBlocked ? null : "Choose a model.") : modeProblem
+    : onAuto && !pick ? null : !pick ? "Choose a model."
+      : (permissions ? ("inherited" in permissions ? inheritedModeProblem(providers, permissions.provider, permissions.inherited, pick.provider) : null)
+        ?? createChoiceProblem(providers.map((entry) => ({ ...entry, modes: [] })), { ...pick, modeId: null }) : createChoiceProblem(providers, pick));
+  const problem = baseProblem ?? reading;
   const effort = model?.efforts.find((entry) => entry.id === pick?.effort) ?? null;
-  const modeId = permissions ? "inherited" in permissions ? permissions.inherited : null : pick?.modeId;
-  // An inherited mode is named by the seat's own provider, never by a provider that happens to list the same id.
-  const mode = (permissions && "inherited" in permissions ? providers.find((entry) => entry.id === permissions.provider) : provider)?.modes.find((entry) => entry.id === modeId) ?? null;
+  // An inherited mode is named by the seat's own provider, never by a provider that happens to list the same id; a
+  // chosen mode belongs to the provider actually picked.
+  const inherited = permissions && "inherited" in permissions ? permissions : null;
+  const modeId = explicitMode ? pick?.modeId ?? null : inherited ? inherited.inherited : pick?.modeId;
+  const modeOwner = explicitMode ? provider : inherited ? providers.find((entry) => entry.id === inherited.provider) : provider;
+  const mode = modeOwner?.modes.find((entry) => entry.id === modeId) ?? null;
+  // Auto can only refuse when no source mode was reported; a readable source mode keeps Auto available as today.
+  const autoChecked = !pick && !autoBlocked;
   const useLabel = action ? action(model ? modelAlias(model.id) : null) : model ? `Use ${modelAlias(model.id)}${effort ? ` · ${effort.label}` : ""}` : "Use model";
   const use = () => {
-    if (onAuto && !pick) { onAuto(); return; }
+    if (onAuto && !pick && !autoBlocked) { onAuto(); return; }
     if (!pick || problem) return;
-    const choice = { ...pick, modeId: permissions ? null : pick.modeId, featureValues: values?.kept ?? pick.featureValues };
+    const choice = { ...pick, modeId: explicitMode ? pick.modeId : permissions ? null : pick.modeId, featureValues: values?.kept ?? pick.featureValues };
     if (makeDefault) defaults?.make(choice);
     onUse(choice);
   };
   // Reset starts again from the Codex default as supplied, even on the model already checked: its effort and settings,
-  // and Codex's default permissions. While that default cannot be chosen here, Reset clears nothing and says why.
+  // and Codex's default operating mode. While that default cannot be chosen here, Reset clears nothing and says why.
   const codexRoute = codex && providers.find((entry) => entry.id === codex.provider && entry.available && entry.models.some((option) => option.id === codex.model));
   const resetUnavailable = codexRoute ? null : "The Codex default is not available on this host now, so Reset would leave a different model chosen.";
   const reset = () => {
     if (!codex || !codexRoute) return;
     defaults?.reset(); setMakeDefault(false);
     setChanged(null);
-    setPick({ provider: codex.provider, model: codex.model, effort: codex.effort, modeId: permissions ? null : codexRoute.defaultMode ?? codexRoute.modes[0]?.id ?? null, featureValues: codex.featureValues ?? {} });
+    setPick({ provider: codex.provider, model: codex.model, effort: codex.effort, modeId: modeChoice ? null : permissions ? null : codexRoute.defaultMode ?? codexRoute.modes[0]?.id ?? null, featureValues: codex.featureValues ?? {} });
   };
+  // The editable operating-mode control, shared by a new lead and a takeover whose mode cannot be inherited.
+  const modeControl = provider && provider.modes.length ? <Disclosure testID="kontor-model-permissions" label="Mode" ref={modeTrigger} value={mode ? modeLabel(mode) : "Choose"} icon={mode ? mode.icon ?? "ShieldCheck" : null}
+    open={open === "permissions"} onToggle={() => toggle("permissions")} colors={colors} tall={tall}>
+    <Choices bare layout="list" label="Mode" colors={colors} tall={tall} selected={pick?.modeId ?? null} onSelect={(next) => { patch({ modeId: next }); restoreModeFocus.current = true; setOpen(null); }}
+      options={provider.modes.map((entry) => ({ id: entry.id, label: modeLabel(entry), note: entry.description, icon: entry.icon ?? "ShieldCheck" }))} />
+  </Disclosure> : null;
   const body = <>
     <View>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>Model & settings</Text>
@@ -175,8 +232,8 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
             <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{model.label}</Text>
             <Text numberOfLines={1} style={muted}>{`${routeLabel(provider.id, provider.label)} · ${modelAlias(model.id)}`}</Text>
           </View>
-        </> : <Text style={{ ...muted, flex: 1 }}>{onAuto && !pick ? "Auto: each seat's chain" : "No model chosen"}</Text>}
-        {model || (onAuto && !pick) ? <Text testID="kontor-model-selected-tag" style={{ color: colors.foreground, fontSize: 11, fontWeight: "600", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: colors.surface2 }}>Selected</Text> : null}
+        </> : <Text style={{ ...muted, flex: 1 }}>{onAuto && !pick && !autoBlocked ? "Auto: each seat's chain" : "No model chosen"}</Text>}
+        {model || (onAuto && !pick && !autoBlocked) ? <Text testID="kontor-model-selected-tag" style={{ color: colors.foreground, fontSize: 11, fontWeight: "600", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: colors.surface2 }}>Selected</Text> : null}
       </View>
       {model ? <View testID="kontor-model-levels" style={{ minHeight: tall ? 44 : 30, justifyContent: "center" }}>
         {model.efforts.length ? <Choices bare dense label="Effort" colors={colors} tall={tall} selected={pick?.effort ?? null} onSelect={(next) => patch({ effort: next })} options={model.efforts} />
@@ -206,15 +263,18 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
     {/* The list has no scroller of its own: it shows whole rows, and more adds the next batch below them, so the
         settings after it stay in reach on the picker's one scroll. */}
     <View testID="kontor-model-list" style={{ gap: 4 }}>
+      {withheld.map((entry) => <Text key={entry.id} testID={`kontor-model-withheld-${entry.id}`} accessibilityLiveRegion="polite" style={muted}>{entry.note}</Text>)}
       <View accessibilityRole="radiogroup" accessibilityLabel="Model" style={{ gap: GROUP_GAP }}>
-        {onAuto ? <Pressable testID="kontor-model-auto" accessibilityRole="radio" aria-checked={!pick} accessibilityState={{ checked: !pick }} accessibilityLabel="Auto, use each seat's chain"
-          {...NO_PRESS_DELAY} {...(Platform.OS === "web" ? spaceActivates(() => setPick(null)) : {})} onPress={() => setPick(null)} style={({ pressed }: { pressed: boolean }) => ({ minHeight: rowHeight, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 8, borderRadius: 6, ...pressFeedback(colors, pressed, !pick) })}>
+        {onAuto ? <Pressable testID="kontor-model-auto" accessibilityRole="radio" aria-checked={autoChecked} aria-disabled={autoBlocked || undefined} accessibilityState={autoBlocked ? { checked: autoChecked, disabled: true } : { checked: autoChecked }}
+          accessibilityLabel={autoBlocked ? `Auto, unavailable. ${autoReason}` : "Auto, use each seat's chain"} disabled={autoBlocked}
+          {...NO_PRESS_DELAY} {...(Platform.OS === "web" ? spaceActivates(() => { if (!autoBlocked) setPick(null); }) : {})} onPress={() => { if (!autoBlocked) setPick(null); }}
+          style={({ pressed }: { pressed: boolean }) => ({ minHeight: rowHeight, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 8, borderRadius: 6, ...pressFeedback(colors, pressed, autoChecked), opacity: autoBlocked ? 0.5 : 1 })}>
           <Icon name="RefreshCw" size={18} color={readableInk(colors.accent, colors)} />
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>Auto</Text>
-            <Text numberOfLines={1} style={muted}>Use each seat's chain</Text>
+            <Text numberOfLines={2} style={muted}>{autoBlocked ? autoReason : "Use each seat's chain"}</Text>
           </View>
-          <Icon name={!pick ? "CircleCheck" : "Circle"} size={18} color={!pick ? readableInk(colors.accent, colors) : colors.foregroundMuted} />
+          <Icon name={autoChecked ? "CircleCheck" : "Circle"} size={18} color={autoChecked ? readableInk(colors.accent, colors) : colors.foregroundMuted} />
         </Pressable> : null}
         {shown.length ? shown.map((group) => <View key={group.provider.id} style={{ gap: ROW_GAP }}>
           <Text style={{ ...muted, fontWeight: "600" }}>{group.provider.label}</Text>
@@ -248,20 +308,18 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
           : settings.features.map((feature) => feature.type === "select"
             ? <Choices key={feature.id} layout="inline" label={feature.label} colors={colors} tall={tall} selected={featureValue(feature, pick?.featureValues ?? {}) as string | null}
               options={feature.options} onSelect={(next) => patch({ featureValues: { ...pick?.featureValues, [feature.id]: next } })} /> : null)}
-        {permissions ? <View testID="kontor-model-permissions-inherited" style={{ gap: 2 }}>
+        {modeChoice && explicitMode ? (provider.modes.length ? modeControl : null) : permissions ? <View testID="kontor-model-permissions-inherited" style={{ gap: 2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="Lock" size={14} color={colors.foregroundMuted} />
-            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{"seats" in permissions ? "Permissions inherited per seat" : "Permissions"}</Text>
+            <Icon name={mode ? mode.icon ?? "ShieldCheck" : "Lock"} size={14} color={colors.foregroundMuted} />
+            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{"seats" in permissions ? "Mode inherited per session" : "Mode"}</Text>
           </View>
-          {"seats" in permissions ? null : <Text testID="kontor-model-permissions-mode" style={{ color: colors.foreground, fontSize: 12 }}>{`${permissions.inherited === null ? "Inherited (unknown)" : `${mode?.label ?? permissions.inherited}${mode?.dangerous ? " ⚠" : ""}`} · ${providers.find((entry) => entry.id === permissions.provider)?.label ?? permissions.provider}`}</Text>}
-          <Text style={muted}>Inherited from the seat; takeover never changes permissions.</Text>
-        </View> : provider.modes.length ? <Disclosure testID="kontor-model-permissions" label="Permissions" value={mode ? `${mode.label}${mode.dangerous ? " ⚠" : ""}` : "Choose"}
-          open={open === "permissions"} onToggle={() => toggle("permissions")} colors={colors} tall={tall}>
-          <Choices bare label="Permissions" colors={colors} tall={tall} selected={pick?.modeId ?? null} onSelect={(next) => patch({ modeId: next })}
-            options={provider.modes.map((entry) => ({ id: entry.id, label: entry.dangerous ? `${entry.label} ⚠` : entry.label }))} />
-        </Disclosure> : null}
-        {mode?.dangerous ? <Text testID="kontor-model-danger" style={{ color: colors.statusWarning, fontSize: 12 }}>⚠ {mode.label} is a dangerous permission mode on this host.</Text> : null}
-        {/* Toggles follow permissions, as the board orders them; selects stand inline above. */}
+          {"seats" in permissions ? null : <Text testID="kontor-model-permissions-mode" style={{ color: colors.foreground, fontSize: 12 }}>{`${permissions.inherited === null ? "Inherited (unknown)" : `${mode ? modeLabel(mode) : permissions.inherited}`} · ${providers.find((entry) => entry.id === permissions.provider)?.label ?? permissions.provider}`}</Text>}
+          <Text style={muted}>Operating mode is inherited from the source. Permission settings are separate.</Text>
+        </View> : modeControl}
+        {mode?.dangerous ? <Text testID="kontor-model-danger" style={{ color: colors.statusWarning, fontSize: 12 }}>⚠ {modeLabel(mode)} is marked dangerous by this provider.</Text> : null}
+        {mode?.description ? <Text testID="kontor-model-mode-description" style={muted}>{mode.description}</Text> : null}
+        {provider.modes.length ? <Text testID="kontor-model-mode-meaning" style={muted}>Mode selects how this provider operates. Its permission settings are separate.</Text> : null}
+        {/* Toggles follow the operating mode, as the board orders them; selects stand inline above. */}
         {settings && !settings.problem ? settings.features.map((feature) => feature.type === "toggle"
           ? <Toggle key={feature.id} label={feature.label} colors={colors} tall={tall} checked={featureValue(feature, pick?.featureValues ?? {}) === true}
             onPress={() => patch({ featureValues: { ...pick?.featureValues, [feature.id]: featureValue(feature, pick?.featureValues ?? {}) !== true } })} /> : null) : null}
@@ -291,6 +349,9 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
       </View> : null}
     </View>
     {note ? <Text testID="kontor-model-note" style={muted}>{note}</Text> : null}
+    {noteDetails?.length ? <Disclosure testID="kontor-model-note-details-toggle" label="What a takeover does" icon="Info" open={detailsOpen} onToggle={() => setDetailsOpen(!detailsOpen)} colors={colors} tall={tall}>
+      <View testID="kontor-model-note-details" style={{ gap: 4 }}>{noteDetails.map((line, index) => <Text key={index} style={muted}>{line}</Text>)}</View>
+    </Disclosure> : null}
   </>;
   // One vertical scroll for the whole picker: the surface's own where it scrolls, else the picker's, above its footer.
   return <View testID="kontor-model-picker" style={{ flexShrink: 1, minHeight: 0, gap: 8, padding: 6 }}>
@@ -331,16 +392,16 @@ function Toggle({ label, checked, onPress, colors, tall }: { label: string; chec
  * `bare` leaves the label to the control that opened the choice.
  */
 export function Choices({ label, options, selected, onSelect, colors, tall, empty, layout = "wrap", bare = false, dense = false, caption = null, captionShown = true }: {
-  label: string; options: readonly { id: string; label: string; disabled?: boolean; note?: string | null }[]; selected: string | null;
+  label: string; options: readonly { id: string; label: string; disabled?: boolean; note?: string | null; icon?: string | null }[]; selected: string | null;
   onSelect: (id: string) => void; colors: Colors; tall: boolean; empty?: string;
-  layout?: "wrap" | "segmented" | "inline"; bare?: boolean; dense?: boolean; caption?: string | null; captionShown?: boolean;
+  layout?: "wrap" | "segmented" | "inline" | "list"; bare?: boolean; dense?: boolean; caption?: string | null; captionShown?: boolean;
 }) {
   const enabled = options.filter((option) => !option.disabled);
   const tabStop = enabled.find((option) => option.id === selected)?.id ?? enabled[0]?.id;
-  const inline = layout === "inline", parts = layout === "segmented";
+  const inline = layout === "inline", parts = layout === "segmented", list = layout === "list";
   return <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ gap: 4, ...(inline ? { flexDirection: "row", alignItems: "center" } : {}) }}>
     {bare ? null : <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600", ...(inline ? { flex: 1 } : {}) }}>{label}</Text>}
-    {options.length ? <View style={{ flexDirection: "row", flexWrap: inline ? "nowrap" : "wrap", gap: parts || dense ? 4 : 6 }}>
+    {options.length ? <View style={{ flexDirection: list ? "column" : "row", flexWrap: inline || list ? "nowrap" : "wrap", gap: parts || dense ? 4 : 6 }}>
       {options.map((option) => {
         const checked = option.id === selected, disabled = !!option.disabled;
         return <Pressable key={option.id} accessibilityRole="radio" accessibilityLabel={option.note ? `${option.label}, ${option.note}` : option.label} accessibilityState={{ checked, disabled }} aria-checked={checked} aria-disabled={disabled}
@@ -367,7 +428,12 @@ export function Choices({ label, options, selected, onSelect, colors, tall, empt
           disabled={disabled} onPress={() => onSelect(option.id)} style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: tall ? 44 : 30, maxWidth: "100%", paddingHorizontal: dense ? 6 : 10, paddingVertical: 4, borderRadius: 6, borderWidth: 1, justifyContent: "center",
             ...(parts ? { flexGrow: 1, flexShrink: 1, flexBasis: "auto", alignItems: "center" } : {}),
             borderColor: checked || focused ? colors.accent : colors.border, backgroundColor: checked ? colors.surface2 : undefined, opacity: disabled ? 0.5 : 1 })}>
-          <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>
+          {list ? <View style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
+            {option.icon ? <Icon name={option.icon} size={16} color={colors.foreground} /> : null}
+            <View style={{ flex: 1, gap: 2 }}><Text style={{ color: colors.foreground, fontSize: 12, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>
+              {option.note ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>{option.note}</Text> : null}
+            </View>
+          </View> : <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>}
         </Pressable>;
       })}
     </View> : <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{empty}</Text>}
@@ -378,14 +444,16 @@ export function Choices({ label, options, selected, onSelect, colors, tall, empt
 }
 
 /** One setting on one line, its name and current value; pressing it opens its choices below it (board B2). */
-export function Disclosure({ label, value, open, onToggle, colors, tall, testID, children, ref }: {
-  label: string; value: string; open: boolean; onToggle: () => void; colors: Colors; tall: boolean; testID?: string; children: React.ReactNode; ref?: React.Ref<View>;
+export function Disclosure({ label, value, icon, open, onToggle, colors, tall, testID, children, ref }: {
+  /** Without `value` the line is only its label, as for an explanation behind an info control. */
+  label: string; value?: string; icon?: string | null; open: boolean; onToggle: () => void; colors: Colors; tall: boolean; testID?: string; children: React.ReactNode; ref?: React.Ref<View>;
 }) {
   return <View style={{ gap: 4 }}>
-    <Pressable ref={ref} testID={testID} accessibilityRole="button" accessibilityLabel={`${label}: ${value}`} aria-expanded={open} accessibilityState={{ expanded: open }} onPress={onToggle}
+    <Pressable ref={ref} testID={testID} accessibilityRole="button" accessibilityLabel={value === undefined ? label : `${label}: ${value}`} aria-expanded={open} accessibilityState={{ expanded: open }} onPress={onToggle}
       style={({ pressed }: { pressed: boolean }) => ({ minHeight: tall ? 44 : 32, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 6, ...pressFeedback(colors, pressed) })}>
+      {icon ? <Icon name={icon} size={16} color={colors.foreground} /> : null}
       <Text style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{label}</Text>
-      <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}>{value}</Text>
+      {value === undefined ? null : <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}>{value}</Text>}
       <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
     </Pressable>
     {open ? children : null}

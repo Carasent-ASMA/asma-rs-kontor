@@ -14,11 +14,12 @@ export type Scenario = {
   readonly summary: string;
   readonly inventory: "base" | "large" | "long" | "roles" | "times" | "none" | "usage" | "desks" | "lifecycle" | "integration" | "recovery" | "captured";
   readonly sources: boolean;
+  readonly tokenomicsSource?: "local";
   readonly settings?: Partial<OrganizationSettings>;
   /** The saved keyboard document; without it the Back shortcut is off, as on a new host. */
   readonly keyboard?: Partial<KeyboardSettings>;
   readonly start?: {
-    readonly tab?: "Sessions" | "Board" | "Overview" | "Plan";
+    readonly tab?: "Sessions" | "Board" | "Overview" | "Plan" | "Tokenomics";
     readonly sourceId?: string;
     readonly query?: string;
     readonly status?: "error" | "needs_input" | "running" | "attention" | "earlier_error";
@@ -35,7 +36,7 @@ export type Scenario = {
   /** SIMULATED takeover outcomes for this scenario; a `takeoverSim` URL param overrides it. Absent: every takeover succeeds. */
   readonly takeoverSim?: TakeoverSimMode;
   /** SYNTHETIC whole-session token totals (`fixtures/integration.ts`) instead of unknown ones. */
-  readonly syntheticTotals?: boolean;
+  readonly syntheticTotals?: boolean | "recorded-child";
 };
 
 /** Role grouping saved, with only QA saved open; every other role header opens closed. */
@@ -49,6 +50,10 @@ const EXPANDED: Partial<OrganizationSettings> = {
 };
 
 export const SCENARIOS: readonly Scenario[] = [
+  { id: "tokenomics-local", title: "Native Tokenomics: local report", summary: "Report data comes from the explicitly configured read-only host adapter; the surrounding Paseo host is simulated. No collection, installation or activation.", inventory: "base", sources: false, tokenomicsSource: "local", start: { tab: "Tokenomics" } },
+  { id: "tokenomics", title: "Native Tokenomics", summary: "All 18 Tokenomics, Code Review and Delivery pages use the real native plugin client with synthetic report fixtures. No collector or private live data is read.", inventory: "base", sources: false, start: { tab: "Tokenomics" } },
+  { id: "tokenomics-scroll", title: "Tokenomics: continuous rows", summary: "Synthetic 73-row delivery snapshot exercises continuous bounded table reads and complete exports. No private source is read.", inventory: "base", sources: false, start: { tab: "Tokenomics" } },
+  { id: "tokenomics-offline", title: "Tokenomics: host goes offline", summary: "The report snapshot becomes stale after the synthetic host disconnects.", inventory: "base", sources: false, start: { tab: "Tokenomics" }, hostOfflineAfterMs: 4000 },
   { id: "unified-switcher", title: "Unified: start or switch (captured)", summary: "Operator-local captured cohort, frozen at capture time, with every effect simulated. Last visited order and times are SIMULATED; project names, session token totals and provider session IDs were not read and stay unknown. Without a local capture the host is empty.", inventory: "captured", sources: false, start: { sheet: "switch" } },
   { id: "unified-sessions", title: "Unified: Kontor Sessions (captured)", summary: "The same captured cohort in Kontor's Sessions. Last visited order is SIMULATED; unknowns stay unknown.", inventory: "captured", sources: false },
   { id: "unified-takeover-outcomes", title: "Unified: take over outcomes (captured, simulated)", summary: "The captured cohort with the switcher open and SIMULATED take over outcomes: each seat reviewed for the first time takes the next of success, no model (review blocked), launch fails (partial; a fresh review finishes it), unknown effect (Check settles it) and preflight refused. Every effect changes page memory only; captured sessions are never renamed.", inventory: "captured", sources: false, start: { sheet: "switch" }, takeoverSim: "sequence" },
@@ -63,6 +68,7 @@ export const SCENARIOS: readonly Scenario[] = [
   { id: "integrated-offline", title: "Combined review: stale", summary: "The combined fictional host goes offline after 3 seconds; timestamps and reports remain explicitly last-known.", inventory: "integration", sources: true, start: { grouping: "flat" }, hostOfflineAfterMs: 3000 },
   { id: "native-desks", title: "Native desk grouping", summary: "Fictional desks: unlabelled members, explicit other workstream, same-named projects, empty workspace and zero-workspace desk.", inventory: "desks", sources: false },
   { id: "status-lifecycle", title: "Status and retained history", summary: "13 fictional closed/unarchived earlier errors, including ten absent from the active workspace list; one current error, one explicitly archived and one finished notice.", inventory: "lifecycle", sources: true, start: { status: "earlier_error" } },
+  { id: "recorded-child-usage", title: "Recorded child usage", summary: "Synthetic partial child response usage with large compact counts, exact Details and unknown lifetime cumulative.", inventory: "usage", sources: true, syntheticTotals: "recorded-child", start: { query: "Model report" } },
   { id: "model-usage", title: "Models and token reports", summary: "Fictional reports: selected and observed models, opaque routes, missing and zero counts, cache, huge counts, context-only and long IDs. No consumed session total is available.", inventory: "usage", sources: true, start: { query: "Model report" } },
   { id: "model-usage-roles", title: "Models: Roles", summary: "The same fictional reports in Role groups; use each row's Details for source, exact model and exact token counts.", inventory: "usage", sources: true, settings: { grouping: "role", expandedGroups: { "roles/role:QA": true, "roles/role:SWE": true } } },
   { id: "model-usage-offline", title: "Models: host offline", summary: "Fictional reports; host goes offline at 4 seconds. Details distinguish last known inventory from unknown report age.", inventory: "usage", sources: true, start: { query: "Model report" }, hostOfflineAfterMs: 4000 },

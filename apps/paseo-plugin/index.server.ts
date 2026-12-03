@@ -1,5 +1,7 @@
+import { contributeProceduralTakeover } from "./server/procedural-takeover";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { contribute } from "./server/hooks";
+import { contributeVendorUsage } from "./server/vendor-usage";
+import { contribute, contributePlacement } from "./server/hooks";
 import { readFloor, reportFloor } from "./server/floor";
 import { organizationSettings } from "./shared/organization";
 import { keyboardSettings } from "./shared/keyboard";
@@ -8,17 +10,26 @@ import { createTeamsSourceAdapter } from "./server/teams-source-adapter";
 import { readTeamsSource } from "./shared/teams-source-snapshot";
 import { sourceCatalog, contributeReadSources } from "./server/read-sources";
 import { contributeSessionLifecycle } from "./server/session-lifecycle";
+import { contributeSessionQuestions } from "./server/session-questions";
 import { contributeSessionCreate } from "./server/session-create";
+import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
 import { contributeKontorStatus } from "./server/kontor-status";
-import { readNavigatorCapabilities, UNSUPPORTED } from "./shared/session-navigator";
+import { contributeTokenomics } from "./server/tokenomics";
+import { readInstalledNavigatorCapabilities } from "./server/session-navigator";
+import { contributeSessionSummaries } from "./server/session-summaries";
+import { contributeWorkCatalog } from "./server/work-catalog";
 
 export default function plugin(server: PluginServerContext): () => void {
+  contributeTokenomics(server);
   contributeSessionLifecycle(server);
+  contributeSessionQuestions(server);
+  contributeProceduralTakeover(server);
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
   contributeSessionCreate(server);
-  // Saved summaries, draft attachment, whole-session totals, bulk and manual-route takeover have no owner on this host yet.
-  server.handle(readNavigatorCapabilities, () => UNSUPPORTED);
+  contributeSessionPromotion(server);
+  contributeVendorUsage(server);
+  contributeSessionSummaries(server, { capabilities: readInstalledNavigatorCapabilities });
   const settings = server.registerSettings(organizationSettings);
   server.registerSettings(keyboardSettings);
   server.handle(readTeamsSource, (input) => {
@@ -28,11 +39,14 @@ export default function plugin(server: PluginServerContext): () => void {
   });
   const stopSources = contributeReadSources(server, settings, sourceCatalog);
   contributeResponsibility(server);
-  // The operator's floor.json is read once per worker start; off registers none of the three hooks.
+  // The operator's floor.json is read once per worker start; off registers neither seat hook.
   const floor = readFloor();
   reportFloor(floor);
   // Registered whatever the floor; the floor is only reported, as whether new agents get kontor-observer.
   const stopStatus = contributeKontorStatus(server, floor.enabled);
+  const stopCatalog = contributeWorkCatalog(server);
   const stopHooks = floor.enabled ? contribute(server) : () => {};
-  return () => { stopSources(); stopStatus(); stopHooks(); };
+  // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
+  const stopPlacement = contributePlacement(server, floor.enabled);
+  return () => { stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); };
 }

@@ -39,6 +39,70 @@ and establish any needed finite successor schedule through the existing
 Do not prompt the archived predecessor: an ordinary explicit prompt can
 unarchive it. Titles and parent labels do not fence writes.
 
+## Deterministic source tooling
+
+`apps/paseo-plugin/scripts/seat-takeover.mjs` calls the existing plugin owner’s
+`review`/`apply`/`check` RPCs through the public host connector. It does not create
+another archive/create/send executor or register the retired admission-import
+RPCs. Run it from the plugin directory with a qualified public Node connector:
+
+```sh
+node scripts/seat-takeover.mjs review /absolute/request.json /absolute/checkpoint.json
+node scripts/seat-takeover.mjs apply /absolute/checkpoint.json
+node scripts/seat-takeover.mjs check /absolute/checkpoint.json
+```
+
+The request names the selected host and daemon ID, plugin ID, exact predecessor,
+configured binding or explicit route, and optionally a prepared brief path/SHA256.
+Without a brief, the script uses the same owner route as the ordinary UI, keeping
+its schedule, child and ownership refusals. It makes no claim that unread
+provider-native background duties were transferred. With a brief, that
+brief carries the scope, criteria, authorized next action, findings, retry
+counters, supervisor, procedure revision, authority/history references and
+checkout snapshot. The review pins these before retirement; preserve the
+checkpoint and its apply-intent sidecar for recovery. An ambiguous apply uses
+Check on that same operation, never a new review to replace the uncertainty.
+
+The prepared-brief path also requires the plugin's provider-native background
+reader (`server/background-reader.ts`) and the qualified schedule inventory.
+The reader accounts only for work the source runtime owns without a Paseo ID:
+
+- **Claude:** the reader counts these main-chain launches:
+  - every `run_in_background` launch and every `Monitor`;
+  - every `Agent` or `Task` use whose result is async (`isAsync` or
+    `async_launched`), or that has no result yet;
+  - every result with a `backgroundTaskId`, which covers a Bash command Claude
+    moved to the background;
+  - every `SendMessage` whose result resumes an agent (`resumedAgentId` or
+    `revivedAgentId`), even after that agent's first run finished.
+
+  Each launch needs a `<task-notification>` whose status is completed, failed,
+  killed or stopped, on a user line with `origin.kind` `task-notification`.
+  The reader reads only `user` and `assistant` lines, so replays such as
+  `api-request-blob` and text that quotes a notice never close a launch. One
+  notice closes one launch: its `<tool-use-id>` launch, or else the latest
+  earlier open launch for its `<task-id>` (a `backgroundTaskId`, `taskId`,
+  `agentId` or resume id). A Monitor event or expiry without a status is not
+  terminal.
+- **OpenCode:** no source `task` tool part may be pending or running, and every
+  child session reached through `parent_id` (depth 8, 500 rows) needs no
+  pending or running tool and a completed latest assistant message.
+- **Codex** and unverified provider aliases are refused.
+
+A positive read writes one immutable content-addressed snapshot, and review and
+apply must read the same revision. A gap, a read error or a changed revision
+refuses retirement; an empty caller list is not evidence. Schedules, managed
+children and workspace terminals keep their existing owners. A gap is not
+permission to use a private host module or to edit an installed SDK.
+
+Known limits: Claude writes no terminal record after a UI stop, a Monitor
+timeout or teardown (368 of 535 main-chain launches on one measured host), so
+long-lived Claude seats are usually refused here; use ordinary Take over, which
+makes no background-transfer claim. Codex background work is not covered. No
+reader produces `checkpointed` workers. Synthetic source tests do not qualify
+installed use. A candidate needs exact-head review followed by MAIN proof with
+disposable sessions before this route can be reported as delivered.
+
 ## Preserve workers before archive
 
 Inspect actual managed children, workspace identities and provider-native

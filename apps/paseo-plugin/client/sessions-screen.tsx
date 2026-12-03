@@ -1,4 +1,4 @@
-import { sessionStateCounts, type SessionStateCount } from "./session-state-counts";
+import { backgroundUnavailable, sessionStateCounts, type SessionStateCount } from "./session-state-counts";
 import { providerBlockedView, type ProviderRefusalReads } from "./provider-blocked-filter";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { SessionLayoutControl } from "./session-layout-control";
@@ -39,7 +39,7 @@ import {
   type NativeSyntheticEvent,
   type ViewStyle,
 } from "react-native";
-import { openRecoveredSession, openSessionById } from "./session-actions";
+import { openTakeoverSuccessor, openRecoveredSession, openSessionById } from "./session-actions";
 import { type DirectoryEntry, type DirectoryState } from "./session-directory";
 import {
   attentionLabel,
@@ -110,13 +110,13 @@ import type { useOrganizationSettings } from "./use-organization-settings";
 import { allGroupKeys, buildOrganizationTree, declaredScope, defaultGroupExpanded, deriveDeskScopes, epicDetail, filterOrganizationTree, flattenOrganizationTree, inEpicScope, matchesScope, nativeDesk, NO_ROLE_KEY, organizationScope, organizationGroupRank, organizationWorkspaceCount, OTHER_WORKSTREAM, ROLE_ROOT_KEY, scopeKeepsGroup, sessionEpic, sessionRole, sessionState, STATE_LABELS, titleRoleCode, UNASSIGNED_EPIC, visibleSessions, workstreamRank, type OrganizationGroup, type OrganizationRow, type OrganizationWorkspace, type OrganizationProject, type RoleSource } from "./session-organization";
 import { rowKey, siblingKeys, reorderSavedSiblingOrder } from "./organization-order";
 import { OrganizationRowView, stateColor as sessionStateColor } from "./organization-row";
-import { SessionStatusIcon } from "./session-state-marker";
+import { SessionPulseContext, SessionStatusIcon } from "./session-state-marker";
 import { CompactRetirementNotice, compactRetirementNotice, sessionRowDetails } from "./session-compact-content";
 import { cancelDelayedOpen, DenseSessionRow, type DenseRowMode } from "./dense-session-row";
 import { sessionWork, totalsDetail } from "./session-row-format";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
-import { Action, COARSE_POINTER, Disclosure } from "./page-controls";
+import { Action, COARSE_POINTER, Disclosure, DisclosureChevron } from "./page-controls";
 import { SessionsLegend } from "./sessions-legend";
 import { nativeFreshnessLabel } from "./native-freshness";
 import { readTime } from "./page-data";
@@ -138,13 +138,14 @@ import { ArchiveRowFeedback, archiveFeedbackShown, BulkArchiveDialog, BulkArchiv
 import type { LeadSource } from "./new-lead-source";
 import { useSessionOperations } from "./session-operations";
 import { SelectionBar, SelectionHeader } from "./session-selection";
-import { useUsageTotals } from "./use-navigator";
+import { useUsageTotals, usageTotalsRevision } from "./use-navigator";
 import { ARCHIVE_BATCH_LIMIT, freshAvailability, unresolvedArchive } from "../shared/session-lifecycle";
 import { archiveAckKey, archiveNoticeKey, configureArchiveNoticeStorage, notifyArchive, recoveryLine as archiveSummary, useArchiveRecovery, type RecoveryItem } from "./archive-feedback";
 import { ArchiveRecoverySheet } from "./archive-recovery";
 import { hideNotices, NoticeAction, NoticesButton, noticesHidden, NoticeTray, presentHidden, showNotices, type Notice } from "./notice-tray";
 import { useSessionAvailability } from "./use-session-availability";
 import { readableInk } from "./session-status-ink";
+import { PendingQuestionsButton, SessionQuestionsSheet, pendingPermissionTotal, useSessionQuestions } from "./session-questions";
 
 type ThemeColors = PluginTheme["colors"];
 /** A tree row, or a flat match while a search, state or task filter is on. */
@@ -155,6 +156,18 @@ function listRowKey(row: ListRow): string {
 
 /** A row's height before any row has been measured at the list's width. */
 const ESTIMATED_ROW_HEIGHT = 96;
+/** While selecting on a compact screen the list keeps the larger of this share of the screen root and 3 full rows (R38 D2). */
+const SELECTING_LIST_MIN_SHARE = 0.4;
+const SELECTING_LIST_MIN_ROWS = 3;
+/** The room the selecting bar needs for its buttons row alone — single-line or stacked (96 pt) plus the
+ * bar's own chrome (R38 F3). The bar's text may scroll away on a short root; the buttons may not. */
+const SELECTING_BAR_BUTTONS_RESERVE = 112;
+const selectingListFloor = (rootHeight: number, listTop: number) => {
+  const floor = Math.max(rootHeight * SELECTING_LIST_MIN_SHARE, SELECTING_LIST_MIN_ROWS * ESTIMATED_ROW_HEIGHT);
+  // A short root cannot afford both the floor and the bar's buttons: the floor yields first (R38 F3) —
+  // 4 pt is the compact screen's own bottom breath above the nav.
+  return Math.min(floor, Math.max(0, rootHeight - listTop - 4 - SELECTING_BAR_BUTTONS_RESERVE));
+};
 /** A reader this close to an end of the list is at that end. */
 const LIST_EDGE = 1;
 /** Scroll events this close together are one gesture; the list holds no place for the reader during it. */
@@ -270,6 +283,14 @@ export function createRowLayout(resizedCallback: (by?: number, fromOffset?: numb
     return by;
   };
   const layout = {
+    // Native measure replies can outlive the screen that requested them.
+    cancelMeasurements() {
+      captureVersion += 1;
+      readCapture = null;
+      applyCapture = null;
+      capturePending = false;
+      following = null;
+    },
     // Stop reissuing an old capture against post-update cells before the parent's layout effect runs.
     renderRows(rows: readonly ListRow[]) { renderedRows = rows; },
     /** Cells measure themselves: with getItemLayout the list measures none. */
@@ -389,8 +410,9 @@ export function createRowLayout(resizedCallback: (by?: number, fromOffset?: numb
       const node = mounted.get(place.key);
       if (typeof node?.measure === "function") {
         const held = place;
+        const requestVersion = captureVersion;
         node.measure((_x, y) => {
-          if (place !== held || !Number.isFinite(y)) return;
+          if (captureVersion !== requestVersion || place !== held || !Number.isFinite(y)) return;
           const by = y - held.top;
           if (Math.abs(by) < 0.5) return;
           place = { ...held, top: y };
@@ -452,10 +474,6 @@ export const FILTERS_TOUCH_TARGET = 44;
 
 export function filtersAccessibilityLabel(activeCount: number): string {
   return activeCount > 0 ? `Filters and view, ${activeCount} active` : "Filters and view";
-}
-
-export function filtersDisclosureGlyph(expanded: boolean): string {
-  return expanded ? "⌃" : "⌄";
 }
 
 export const HIDE_FILTERS_TEST_ID = "sessions-hide-filters";
@@ -627,8 +645,10 @@ function updatedLabel(timestamp: number | null): string {
  * covers the membership in view; an archive-inclusive read covers ordinary membership, while an ordinary
  * read does not cover Archived. A read in progress never shows as an empty 0.
  */
-export function matchingCount({ count, state, includeArchived, freshness, blocked }: {
+export function matchingCount({ count, state, includeArchived, freshness, blocked, unavailable = null }: {
   count: number; state: DirectoryState; includeArchived: boolean; freshness: string; blocked: string | null;
+  /** Why the chosen state cannot assert its count (Background tasks on a read that cannot report it). */
+  unavailable?: string | null;
 }): { text: string; label: string } {
   if (blocked !== null) return { text: "Not evaluated", label: `Matching sessions not evaluated: ${blocked} is not evaluated` };
   if (!readCoversMembership(state, includeArchived) || state.lastUpdatedAt === null) {
@@ -636,6 +656,7 @@ export function matchingCount({ count, state, includeArchived, freshness, blocke
       ? { text: "—", label: "Matching sessions unavailable: the session list could not be read" }
       : { text: "…", label: "Reading matching sessions" };
   }
+  if (unavailable !== null) return { text: "—", label: `Matching sessions unavailable: ${unavailable}` };
   const sessions = `${count} matching session${count === 1 ? "" : "s"}`;
   if (freshness === "Live") {
     return state.inventoryComplete === true
@@ -662,12 +683,17 @@ function spokenProvenance(provenance: SessionProvenance): string {
   return provenance.association ? `${place}. ${provenance.association}` : place;
 }
 
+/** The only placement a label-unknown row can assert: its native project and workspace. */
+function nativePlace(entry: DirectoryEntry): string {
+  return `Native project ${entry.projectName?.trim() || "Project unknown"}, workspace ${entry.workspaceName?.trim() || "Workspace unknown"}`;
+}
+
 /**
  * What a Sessions row adds to the shared dense row, which already shows the title, state, origin with its task and
- * PR, model and times. The note line is kept for exceptions to act on: role declarations that disagree, archive
- * membership, and a native record found absent or already archived. Routine facts, such as the native runtime behind
- * a derived state or unverified provider history, are spoken with the exact native ID and the whole place, and
- * Details keeps every value.
+ * PR, model, times and reported background work. The note line is kept for exceptions to act on: role declarations
+ * that disagree, archive membership, and a native record found absent or already archived. Routine facts, such as the
+ * native runtime behind a derived state or unverified provider history, are spoken with the exact native ID and the
+ * whole place, and Details keeps every value.
  */
 export function sessionRowExtras(entry: DirectoryEntry, place: string): { note: string | null; spoken: string } {
   const evidence = entry.requiresAttention ? freshAvailability(entry) : null;
@@ -714,11 +740,37 @@ const NO_SCROLL_ANCHOR: ViewStyle & { readonly overflowAnchor: "none" } = { over
  * declaration, and the whole desk or workstream, epic and workspace chain, with absent values named.
  * A workstream may come from a native desk project when no display mapping or label names it. A session
  * nothing links also says why no plan links it and where an explicit link is made; no name is read.
+ * When labels were not read, role, workstream, epic and linking are unavailable; only native facts remain.
  */
-export function sessionDetailLines(entry: DirectoryEntry, mappings: Parameters<typeof organizationScope>[1], planNote: string | null = null, sourceNote: string | null = null): { label: string; value: string }[] {
+export function sessionDetailLines(entry: DirectoryEntry, mappings: Parameters<typeof organizationScope>[1], planNote: string | null = null, sourceNote: string | null = null, labelsComplete = true): { label: string; value: string }[] {
+  const provenance = sessionProvenance(entry, mappings);
+  const labelsUnavailable = "Unavailable: session labels were not read";
+  if (!labelsComplete) {
+    // A catalog row without labels cannot establish role, workstream, epic or linking absence.
+    const lines = [
+      { label: "Role", value: labelsUnavailable },
+      { label: "Other role declarations", value: labelsUnavailable },
+    ];
+    if (provenance.nativeDesk) {
+      return [...lines,
+        { label: "Native desk", value: provenance.nativeDesk.name },
+        { label: "Native project ID", value: provenance.nativeDesk.id },
+        { label: "Workspace", value: provenance.workspace },
+        { label: "Native workspace ID", value: provenance.nativeDesk.workspaceId ?? "Unavailable" },
+        { label: "Workstream association", value: labelsUnavailable },
+        { label: "Epic association", value: labelsUnavailable },
+        { label: "Association verification", value: "Workstream registry membership and epic/plan links are not checked here." },
+        { label: "Linking", value: "Unavailable: session labels were not read, so plan or Jira links cannot be determined." }];
+    }
+    const native = nativeDesk(entry.projectName);
+    return [...lines,
+      { label: "Workstream", value: native === null ? labelsUnavailable : `${native} (native desk project)` },
+      { label: "Epic", value: labelsUnavailable },
+      { label: "Linking", value: "Unavailable: session labels were not read, so plan or Jira links cannot be determined." },
+      { label: "Workspace", value: provenance.workspace }];
+  }
   const source = sourceNote ? [{ label: "Workstream source", value: sourceNote }] : [];
   const role = sessionRole(entry);
-  const provenance = sessionProvenance(entry, mappings);
   const lines = [
     { label: "Role", value: role.code === null ? "No role: no kontor.role or role label, and no role prefix in the title" : `${role.code}, from the ${ROLE_SOURCE_NAMES[role.source!]}` },
     { label: "Other role declarations", value: roleConflicts(entry).join("; ") || "None" },
@@ -861,17 +913,8 @@ export function FiltersButton({
           </Text>
         </View>
       ) : null}
-      <Text
-        accessibilityElementsHidden
-        importantForAccessibility="no"
-        style={{
-          color: colors.foregroundMuted,
-          fontSize: 14,
-          lineHeight: 16,
-        }}
-      >
-        {filtersDisclosureGlyph(expanded)}
-      </Text>
+      {/* ASMA-8851-D4: the shared chevron keeps the arrow centred on the label at any text size. */}
+      <DisclosureChevron open={expanded} colors={colors} />
     </Pressable>
   );
 }
@@ -1420,7 +1463,7 @@ function Banner({
   actionLabel?: string;
   colors: ThemeColors;
   disabled?: boolean;
-  tone: "warning" | "danger";
+  tone: "info" | "warning" | "danger";
   onAction?: () => void;
   onBlur?: () => void;
   onFocus?: () => void;
@@ -1431,7 +1474,7 @@ function Banner({
       testID={testID}
       style={{
         backgroundColor: colors.surface1,
-        borderColor: tone === "danger" ? colors.statusDanger : colors.statusWarning,
+        borderColor: tone === "danger" ? colors.statusDanger : tone === "info" ? colors.accent : colors.statusWarning,
         borderWidth: 1,
         borderRadius: 8,
         padding: 10,
@@ -1532,6 +1575,14 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     availability.reconcile(rows); if (!liveDirectory.current) refresh();
   };
   const lifecycle = useSessionLifecycle(host.id, lifecycleChanged);
+  // One confirmed action settles every pending permission request; its count reuses the directory's native per-row field.
+  const questions = useSessionQuestions(host.id, refresh);
+  const pendingQuestionCount = useMemo(
+    () => pendingPermissionTotal(rawState.entries),
+    [rawState.entries],
+  );
+  const pendingQuestionsButton = <PendingQuestionsButton count={pendingQuestionCount} colors={colors} compact={compact}
+    disabled={!hostOnline} onPress={() => { void questions.begin(); }} />;
   // Archives whose fence is still held stay checkable after their rows leave, a later review and a reload.
   const recovery = useArchiveRecovery(host.id, lifecycle, lifecycleChanged);
   const [archivingId, setArchivingId] = useState<string | null>(null);
@@ -1557,6 +1608,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const [orderSelection, setOrderSelection] = useState<string | null>(null);
   const [optionMenu, setOptionMenu] = useState<"grouping" | "sort" | "person" | "workingAs" | null>(null);
   const [rootSize, setRootSize] = useState({ width: 0, height: 0 });
+  // Where the list starts in the root column (R38 F3): the floor's short-root cap is measured, not assumed.
+  const [listTop, setListTop] = useState(0);
   const rootRef = useRef<View | null>(null);
   const groupingRef = useRef<View | null>(null);
   const sortRef = useRef<View | null>(null);
@@ -1570,6 +1623,12 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   };
   const toast = useToast();
   const listRef = useRef<NativeFlatList<ListRow> | null>(null);
+  const [pulseRows, setPulseRows] = useState<ReadonlySet<string>>(() => new Set());
+  const pulseViewabilityConfig = useRef({ itemVisiblePercentThreshold: 1 }).current;
+  const pulseViewability = useRef(({ viewableItems }: { viewableItems: { item: ListRow; isViewable: boolean }[] }) => {
+    const next = new Set(viewableItems.filter((token) => token.isViewable).map((token) => listRowKey(token.item)));
+    setPulseRows((previous) => next.size === previous.size && [...next].every((key) => previous.has(key)) ? previous : next);
+  }).current;
   const entriesRef = useRef(state.entries);
   entriesRef.current = state.entries;
   const restoredRef = useRef(false);
@@ -1612,6 +1671,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   /** How far the browser pulled a held row place back to the end of a list that got shorter; the next hold returns it. */
   const clampedByRef = useRef(0);
   const [rowLayout] = useState(() => createRowLayout((by, fromOffset) => resizedRef.current(by, fromOffset)));
+  useLayoutEffect(() => () => rowLayout.cancelMeasurements(), [rowLayout]);
   const resultsPlaceRef = useRef<{ readonly saved: ReturnType<typeof rowLayout.bookmark>; readonly returning: boolean } | null>(null);
   const scrollAccumulatorRef = useRef<ScrollAccumulator>(EMPTY_SCROLL_ACCUMULATOR);
   /** Lowest offset since the compact toolbar opened; see compactToolbarScroll. */
@@ -2118,9 +2178,18 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const rowClock = useClock();
   const opened = useMemo(() => new Map(recent.record.visits.map((visit) => [visit.id, visit.at])), [recent.record]);
   const recentIds = useMemo(() => recent.record.visits.map((visit) => visit.id), [recent.record]);
+  // A current verified promotion is a logical epic binding even though the native ADHOC labels stay untouched.
+  const projectedEntries = useMemo(() => {
+    if (!retirement) return state.entries;
+    return state.entries.map((entry) => {
+      const promotion = retirement.projections.get(entry.id)?.promotion;
+      if (!promotion || promotion.source.fresh !== "current" || entry.labels.epic) return entry;
+      return { ...entry, labels: { ...entry.labels, epic: promotion.epic } };
+    });
+  }, [state.entries, retirement]);
   const scoped = useMemo(
-    () => state.entries.filter((entry) => (projectId === null || entry.projectKey === projectId) && (epicKey === null || inEpicScope(entry, mappings, epicKey))),
-    [state.entries, projectId, epicKey, mappings],
+    () => projectedEntries.filter((entry) => (projectId === null || entry.projectKey === projectId) && (epicKey === null || inEpicScope(entry, mappings, epicKey))),
+    [projectedEntries, projectId, epicKey, mappings],
   );
   const scopedWorkspaces = useMemo(() => workspaces?.filter((workspace) => (projectId === null || workspace.projectKey === projectId)
     && (epicKey === null || mappings[`workspace:${workspace.id}`]?.epic?.trim().toLocaleLowerCase() === epicKey.trim().toLocaleLowerCase())), [workspaces, projectId, epicKey, mappings]);
@@ -2135,7 +2204,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const sortDirection: SortDirection = view.sortDirection ?? defaultSortDirection(sort);
   // An explicit sort orders sessions within each group and the flat results; it never moves a group.
   const leafOrder = useMemo(() => explicitLeafOrder(scoped, sort, sortDirection), [scoped, sort, sortDirection]);
-  const tree = useMemo(() => relateSplitProjects(buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping, workspaces: scopedWorkspaces, projects: scopedProjects, leafOrder, byWorkstream: streams !== null }), projectRoots), [scoped, preferences, mappings, grouping, scopedWorkspaces, scopedProjects, projectRoots, leafOrder, streams]);
+  const tree = useMemo(() => relateSplitProjects(buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping, workspaces: scopedWorkspaces, projects: scopedProjects, leafOrder, byWorkstream: streams !== null, labelsComplete: state.labelsComplete === true }), projectRoots), [scoped, preferences, mappings, grouping, scopedWorkspaces, scopedProjects, projectRoots, leafOrder, streams, state.labelsComplete]);
   const flatTree = useMemo(() => buildOrganizationTree({ entries: scoped, ...preferences, displayMappings: mappings, grouping: "flat" }), [scoped, preferences, mappings]);
   const tokens = useMemo(() => view.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean), [view.query]);
   const task = view.task ?? null;
@@ -2178,7 +2247,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // Matches before the state filter, so each state chip counts what choosing it would show.
   const candidates = useMemo(() => scoped.filter((entry) => eligible(entry) && (linked === null || linked.has(entry.id)) && matchesResultSearch(entry, tokens, mappings)),
     [scoped, eligible, linked, tokens, mappings]);
-  const countFreshness = nativeFreshnessLabel({ hostStatus: hostSummary?.status ?? "offline", status: state.status, live: state.live });
+  const countFreshness = nativeFreshnessLabel({ hostStatus: hostSummary?.status ?? "offline", status: state.status, live: state.live, source: state.source, inventoryComplete: state.inventoryComplete });
   const assignmentBlocked = assignment !== "any" && assignmentState !== "ready";
   const blockedView = useMemo(() => providerBlockedView({ candidates, reads: NO_REFUSAL_READS, state, includeArchived, freshness: countFreshness,
     blocked: assignmentBlocked ? assignmentPart : null, now: clock.now }), [candidates, state, includeArchived, countFreshness, assignmentBlocked, assignmentPart, clock.now]);
@@ -2216,14 +2285,26 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   }, [assignment, responsibilityById, scoped, inAssignment, mappings]);
   // Work/layout/sort/disclosure never refine session membership. State is intentionally absent here.
   const refined = tokens.length > 0 || !!task || shortcut !== null || streams !== null || view.epic != null || assignment !== "any";
+  const labelsUnavailable = state.labelsComplete !== true;
+  const labelTreeFallback = labelsUnavailable && !resultMode && grouping !== "placement";
+  const labelDerivedFilter = tokens.length > 0 || !!task || shortcut !== null || streams !== null || view.epic != null || epicKey !== null || assignment !== "any";
   const statusCounts = useMemo(() => sessionStateCounts({ universe: scoped, candidates, favorites, recent: recentIds, refined, state, includeArchived,
-    freshness: countFreshness, blocked: assignmentBlocked ? assignmentPart : null, providerBlocked: blockedView.count }),
-    [scoped, candidates, favorites, recentIds, refined, state, includeArchived, countFreshness, assignmentBlocked, assignmentPart, blockedView]);
-  const shortcutCounts = useMemo(() => SESSION_SHORTCUTS.map(({ id }) => scoped.filter((entry) => matchesShortcut(entry, id, mappings)).length), [scoped, mappings]);
-  const workstreamOptions = useMemo(() => planWorkstreamOptions(workstreamSources, workstreamReads, workstreamRegistry, scoped, mappings, scopedWorkspaces), [workstreamSources, workstreamReads, workstreamRegistry, scoped, mappings, scopedWorkspaces]);
+    freshness: countFreshness, blocked: assignmentBlocked ? assignmentPart : null, providerBlocked: blockedView.count,
+    restrictedUnknown: labelsUnavailable && labelDerivedFilter }),
+    [scoped, candidates, favorites, recentIds, refined, state, includeArchived, countFreshness, assignmentBlocked, assignmentPart, blockedView, labelsUnavailable, labelDerivedFilter]);
+  // Native catalog rows carry no labels. Desk and outside-desk facts depend on
+  // those labels, so their counts are unknown, never zero, while direct cannot
+  // supply the labels.
+  const allSessionsUnknown = state.lastUpdatedAt === null || state.source === "unavailable";
+  const shortcutCounts = useMemo(() => SESSION_SHORTCUTS.map(({ id }) => labelsUnavailable && id !== null
+    ? null
+    : id === null && allSessionsUnknown
+      ? null
+      : scoped.filter((entry) => matchesShortcut(entry, id, mappings)).length), [labelsUnavailable, allSessionsUnknown, scoped, mappings]);
+  const workstreamOptions = useMemo(() => planWorkstreamOptions(workstreamSources, workstreamReads, workstreamRegistry, scoped, mappings, scopedWorkspaces, !labelsUnavailable), [workstreamSources, workstreamReads, workstreamRegistry, scoped, mappings, scopedWorkspaces, labelsUnavailable]);
   // My work offers the associations this host's sessions carry, and any already chosen; All work adds plan-only and registry choices.
-  const workstreamChoices = useMemo(() => work === "all" ? workstreamOptions : workstreamOptions.filter((option) => option.sessions > 0 || !!streams?.includes(option.key)),
-    [work, workstreamOptions, streams]);
+  const workstreamChoices = useMemo(() => work === "all" || labelsUnavailable ? workstreamOptions : workstreamOptions.filter((option) => option.sessions > 0 || !!streams?.includes(option.key)),
+    [work, workstreamOptions, streams, labelsUnavailable]);
   // My work counts, never lists, the choices it leaves out.
   const hiddenChoices = useMemo(() => work === "all" ? [] : workstreamOptions.filter((option) => !workstreamChoices.includes(option)), [work, workstreamOptions, workstreamChoices]);
   // Responsibility facts over this context's inventory, before the other filters.
@@ -2342,8 +2423,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const bulkSelection = useArchiveSelection(host.id, bulkScopeIds);
   const ops = useSessionOperations({ hostId: host.id, online: hostOnline, colors, compact, entries: availability.entries, opened,
     newLead: onNewLead ? (source, revision) => onNewLead({ entry: source, summary: revision }) : "New lead is not offered on this screen; start it from the session switcher.",
+    onOpenTakeover: (outcome) => { const result = openTakeoverSuccessor({ outcome, serverId: host.id, navigation }); if (!result.ok) toast.error(result.message); return result; },
     onTakeoverStart: () => bulkSelection.clear() });
-  const rowTotals = useUsageTotals(ops.totals, shown.map((entry) => entry.id));
+  const rowTotals = useUsageTotals(ops.totals, shown.map((entry) => entry.id), usageTotalsRevision(host.id, shown));
   const selectedSeats = bulkSelection.selected.flatMap((id) => availability.entries.filter((entry) => entry.id === id));
   const allSelected = bulkScopeIds.length > 0 && bulkScopeIds.every((id) => bulkSelection.selected.includes(id));
   const workspaceCount = resultMode ? new Set(shown.map((entry) => entry.workspaceId ?? entry.workspaceName ?? entry.cwd)).size : organizationWorkspaceCount(filtered);
@@ -2356,11 +2438,15 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     : state.inventoryComplete
       ? `complete inventory read ${updatedLabel(state.lastUpdatedAt)}`
       : `partial inventory read ${updatedLabel(state.lastUpdatedAt)}`;
+  const filteredCountsUnknown = labelsUnavailable && labelDerivedFilter;
   const countSummary = !readCoversMembership(state, includeArchived) || state.lastUpdatedAt === null
     ? "Inventory for this membership has not been read yet."
+    : filteredCountsUnknown
+    ? `${sessionCount}. Filtered result counts unavailable: shared catalog rows carry no session labels for this filter. ${inventoryRead}.`
     : `${sessionCount}. ${assignmentBlocked ? "Results not evaluated" : `Results span ${workspaceCount} workspace / folder group${workspaceCount === 1 ? "" : "s"}${resultMode ? "" : ", including retained empty workspaces"}. Matching sessions: ${resultWorkspaces} native workspace${resultWorkspaces === 1 ? "" : "s"}, ${unplaced} session${unplaced === 1 ? "" : "s"} without a workspace`}. ${inventoryRead}.`;
   // The same final IDs both layouts draw; layout, grouping, sort and disclosure never change it.
-  const filterCount = matchingCount({ count: matchingIds.size, state, includeArchived, blocked: assignmentBlocked ? assignmentPart : null,
+  const backgroundGap = view.status === "background" ? backgroundUnavailable(state) : null;
+  const filterCount = matchingCount({ count: matchingIds.size, state, includeArchived, blocked: assignmentBlocked ? assignmentPart : null, unavailable: backgroundGap,
     freshness: countFreshness });
   const setExpansion = (patch: Readonly<Record<string, boolean>>) => {
     const local = patchLocalExpansion(host.id, patch);
@@ -2447,7 +2533,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     includeArchived ? "Archived history" : null,
   ].filter((part): part is string => !!part);
   // One explanation of the inventory counts, under About these counts in the association selector.
-  const aboutCounts = `${!workstreamRegistry?.revision && workstreamSources.length === 0 ? "Choices come from session metadata and display mappings, with desk and Other work fallbacks. Names may be unregistered. The full workstream registry and plan declarations are not loaded here; this list may be incomplete. " : ""}${workstreamRegistry?.revision ? `${Object.keys(workstreamRegistry.workstreams).length} registered workstreams · ${workstreamOptions.filter((option) => option.plans > 0).length} declared plan keys here · ${Object.keys(workstreamRegistry.desks).length} registered desk categories. Registered keys are global. ` : workstreamSources.length ? "The workstream registry is not loaded, so no choice says whether it is registered. " : ""}Counts follow each session's workstream association, which these choices filter by, in this project/epic context before search, state and workstream filters. The tree keeps every session of a native desk project under that desk, so a choice names the desk where it counts sessions shown there. Workspaces count where a counted session runs or a workspace mapping points; in All work the tree also lists empty native workspaces until workstream or assignment choices narrow it. Zero sessions means none linked in this inventory: a plan links a session only through the session's known epic or an explicit plan link. ${work === "all" ? "Plan-only choices are included." : "My work lists choices with sessions here; All work adds plan-only choices."}${workstreamNote ? ` ${workstreamNote}` : ""} An assignment filter adds its own count to each choice and never changes these.`;
+  const aboutCounts = `${!workstreamRegistry?.revision && workstreamSources.length === 0 ? "Choices come from session metadata and display mappings, with desk and Other work fallbacks. Names may be unregistered. The full workstream registry and plan declarations are not loaded here; this list may be incomplete. " : ""}${workstreamRegistry?.revision ? `${Object.keys(workstreamRegistry.workstreams).length} registered workstreams · ${workstreamOptions.filter((option) => option.plans > 0).length} declared plan keys here · ${Object.keys(workstreamRegistry.desks).length} registered desk categories. Registered keys are global. ` : workstreamSources.length ? "The workstream registry is not loaded, so no choice says whether it is registered. " : ""}Counts follow each session's workstream association, which these choices filter by, in this project/epic context before search, state and workstream filters. The tree keeps every session of a native desk project under that desk, so a choice names the desk where it counts sessions shown there. Workspaces count where a counted session runs or a workspace mapping points; in All work the tree also lists empty native workspaces until workstream or assignment choices narrow it. ${labelsUnavailable ? "Session counts are unavailable because shared catalog rows carry no session labels; a choice's count is not zero. " : "Zero sessions means none linked in this inventory: a plan links a session only through the session's known epic or an explicit plan link. "}${work === "all" ? "Plan-only choices are included." : labelsUnavailable ? "My work shows every choice because session counts cannot decide which have sessions here." : "My work lists choices with sessions here; All work adds plan-only choices."}${workstreamNote ? ` ${workstreamNote}` : ""} An assignment filter adds its own count to each choice and never changes these.`;
   const workingAsStore = remembered?.persistence === "device" ? "remembered on this device for this host and tracker"
     : remembered?.persistence === "failed" ? "not remembered: this device's store failed, so a choice lasts this app session"
       : "not remembered on this device, which offers Kontor no store, so a choice lasts this app session";
@@ -2594,11 +2680,15 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
 
   const staleMessage = state.error ?? state.staleReason;
   // Ages tick only on a live list; otherwise rows give the time itself, and Details says as of when.
-  const timesLive = nativeFreshnessLabel({ hostStatus: hostSummary?.status ?? "offline", status: state.status, live: state.live }) === "Live";
+  const timesLive = nativeFreshnessLabel({ hostStatus: hostSummary?.status ?? "offline", status: state.status, live: state.live, source: state.source, inventoryComplete: state.inventoryComplete }) === "Live";
   const showBanner =
     state.status === "stale" ||
     state.status === "error" ||
     (state.status === "ready" && !state.live && state.staleReason !== null);
+  // The catalog fallback: a shared catalog answered, so the screen explains its grey rows calmly
+  // (R3) and treats its own reading as the current one while it lasts (D2-N1).
+  const catalogFallback = state.source === "catalog" && state.status === "ready" && !state.live && state.staleReason === null;
+  const catalogRunning = catalogFallback && state.entries.some((entry) => entry.status === "running");
   const navigationMissing = navigation === undefined;
 
   const focusProps = { disabled: !compact && toolbarCollapsed, onBlur: handleToolbarControlBlur, onFocus: handleToolbarControlFocus };
@@ -2647,10 +2737,26 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           testID="sessions-source-banner"
           message={`${staleMessage} ${
             state.inventoryComplete ? "Last complete read" : "Inventory read attempt"
-          }: ${updatedLabel(state.lastUpdatedAt)}.`}
+          }: ${updatedLabel(state.lastUpdatedAt)}. Running sessions show grey until Kontor is live again.`}
           tone={state.status === "error" ? "danger" : "warning"}
           actionLabel="Retry"
           onAction={retry}
+          colors={colors}
+          {...noticeProps}
+        />
+      ) } : null,
+    // R3: this notice belongs ONLY to the catalog fallback — source "catalog", status "ready",
+    // staleReason null, not live, with at least one running entry. A cold direct read reaches the
+    // same not-live shape while its first page arrives (status "loading", source "direct" or
+    // undefined); there the pill says "Native · Reading" and this sentence would be false. D6 says
+    // the screen still explains the grey where it is true, calmly — the catalog IS answering, so
+    // this is not a warning. Same accent voice as the "Native · Catalog" pill.
+    catalogRunning ? { keys: ["catalog"], summary: "Sessions from the shared catalog", tone: "info", node: (
+        <Banner
+          key="catalog"
+          testID="sessions-source-banner"
+          message="Running sessions stay grey while this list comes from the shared catalog. They move again when the live list returns."
+          tone="info"
           colors={colors}
           {...noticeProps}
         />
@@ -2681,8 +2787,12 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     recovery.setHidden(keys.filter((key) => key.startsWith("archive:")));
   };
   // A notice missing while its source reads (first load, refresh, save, Refresh status) is unread, not absent; navigation is always read.
+  // While the screen sits on the catalog fallback that reading is the current one, so a hidden
+  // catalog notice stays hidden even when the running count drops and rises again; leaving the
+  // fallback completes the reading and forgets it, so a later fallback announces itself again (D2-N1).
   const noticeRead: Readonly<Record<string, boolean>> = {
     source: state.status !== "idle" && state.status !== "loading",
+    catalog: !catalogFallback,
     settings: organization?.state.status !== "loading",
     save: !organization?.state.saving,
     // The archive state still names the previous host for one render after a switch, so only this host's list counts,
@@ -2796,6 +2906,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             </Text>
           </Pressable>
         ) : null}
+        {compact ? null : pendingQuestionsButton}
         {compact ? null : <FiltersButton
           ref={filtersTriggerRef}
           activeCount={activeCount}
@@ -2977,12 +3088,14 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // (results only), Select sessions and Archive; while selecting, the row is its own checkbox.
   const sessionListRow = (entry: DirectoryEntry, result: boolean) => {
     const id = entry.id, active = entry.archivedAt === null, selected = bulkSelection.selected.includes(id), starred = favorites.includes(id);
-    const role = !result && grouping === "role" ? roleRowContext(entry, mappings) : null;
+    const role = !result && grouping === "role" && !labelsUnavailable ? roleRowContext(entry, mappings) : null;
     const projection = retirement?.projections.get(id) ?? null;
     const retirementLabel = projection ? compact ? compactRetirementNotice(projection) : `Retirement ${retirementDispositionLabel(projection.retirement.disposition)}${projection.retirement.attention ? ", attention required" : ""}${projection.conflicts.length ? ", evidence conflict" : ""}` : null;
     const outcome = lifecycle.batch && lifecycle.review?.action === "archive" ? lifecycle.review.rows.find((row) => row.id === id) : undefined;
     const highlighted = !result && peek?.sessionId === id;
-    const extras = sessionRowExtras(entry, role ? role.spoken : spokenProvenance(provenance.get(id) ?? sessionProvenance(entry, mappings)));
+    // Every presentation (tree, explicit placement and Flat results) must use the same
+    // native-only attribution when the shared catalog cannot prove any label-derived fact.
+    const extras = sessionRowExtras(entry, labelsUnavailable ? nativePlace(entry) : role ? role.spoken : spokenProvenance(provenance.get(id) ?? sessionProvenance(entry, mappings)));
     const note = [extras.note, archivingId === id ? "Archiving…" : null].filter(Boolean).join(" · ") || null;
     const blocked = !active ? "Archived sessions are not selected for archive." : !canStart ? "Selection waits for the host and any running archive." : bulkOpen ? "The archive review is open."
       : !bulkScopeIds.includes(id) ? "Not among the shown sessions." : !selected && bulkSelection.selected.length >= ARCHIVE_BATCH_LIMIT ? `At most ${ARCHIVE_BATCH_LIMIT} sessions per archive.` : null;
@@ -3019,6 +3132,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   };
   const detailsEntry = detailsId === null || detailsWhereRef.current !== detailsWhere ? null : availability.entries.find((entry) => entry.id === detailsId) ?? null;
   const detailsWork = detailsEntry ? sessionWork(detailsEntry) : { task: null, pr: null };
+  const detailsLabelsComplete = state.labelsComplete === true;
   const closeDetails = () => {
     const target = detailsReturn();
     setDetailsId(null);
@@ -3054,7 +3168,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         <SessionDetailSection title="Timing" colors={colors}>
           <SessionTimeLines entry={detailsEntry} freshness={{ live: timesLive, readAt: state.lastUpdatedAt }} colors={colors} />
         </SessionDetailSection>
-        <SessionDetailSection title="Role and placement" values={sessionDetailLines(detailsEntry, mappings, planFallbackNote(workstreamSources, workstreamReads, declaredScope(detailsEntry, mappings).epic, detailsEntry.projectKey, preferences.planAssociations[detailsEntry.id]), derivedSource(detailsEntry))} colors={colors} />
+        <SessionDetailSection title="Role and placement" values={sessionDetailLines(detailsEntry, mappings, detailsLabelsComplete ? planFallbackNote(workstreamSources, workstreamReads, declaredScope(detailsEntry, mappings).epic, detailsEntry.projectKey, preferences.planAssociations[detailsEntry.id]) : null, detailsLabelsComplete ? derivedSource(detailsEntry) : null, detailsLabelsComplete)} colors={colors} />
         <SessionDetailSection title="Native status and availability" values={sessionRowDetails(detailsEntry)} colors={colors} />
         {detailsWork.task || detailsWork.pr ? <SessionDetailSection title="Task and pull request" colors={colors} values={[
           ...(detailsWork.task ? [{ label: "Task", value: detailsWork.task }] : []), ...(detailsWork.pr ? [{ label: "Pull request", value: detailsWork.pr }] : [])]} /> : null}
@@ -3081,6 +3195,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     onStatus={(status) => updateFilter({ status })} onFilters={handleRevealFilters}
     onChooser={() => { cancelDelayedOpen(); searchInputRef.current?.blur(); setQuickChooserScope(viewScope); }} />
     </View>
+    {pendingQuestionsButton}
     {view.status === "attention" ? <View style={{ width: 80, alignItems: "flex-end" }}>
       <Action small colors={colors} label="Check IDs" accessibilityLabel="Check availability" disabled={!hostOnline || availability.checking} onPress={() => { availability.refresh(); refresh(); }} />
     </View> : null}
@@ -3117,6 +3232,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       }
     >
       <SlimToolbar
+        action={pendingQuestionsButton}
         notice={noticesTrigger(slimNotices, slimNoticesHide)}
         hostLabel={host.label}
         activeCount={slimActiveCount}
@@ -3236,21 +3352,32 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   // Only the work scope and assignment narrow this view: say which, and offer the one way back that widens it.
   const scopeParts = [work === "mine" ? "My work" : null, assignmentPart].filter((part): part is string => part !== null);
   const onlyScope = scopeParts.length > 0 && activeCount === scopeParts.length;
+  const labelsUnknownEmpty = labelsUnavailable && candidates.length === 0 && labelDerivedFilter;
   const emptyMessage = assignmentBlocked
     ? `No sessions shown: ${assignmentPart} is not evaluated.`
+    : labelsUnknownEmpty
+    ? task
+      ? `Session labels are unavailable, so a link to ${task.label} cannot be established.`
+      : "No sessions shown: session labels are unavailable, so this filter cannot say none match."
     : task && candidates.length === 0
     ? `No session in this view is linked to ${task.label}.`
     : view.status === "recent"
     ? recentEmptyMessage(recent.record)
     : onlyScope
-    ? `No sessions in ${scopeParts.join(", ")} in this view.`
+    ? labelsUnavailable
+      ? `No sessions shown in ${scopeParts.join(", ")}; session labels are unavailable for desk, workstream, epic and task filters.`
+      : `No sessions in ${scopeParts.join(", ")} in this view.`
     : view.status === "provider_blocked" && blockedView.empty
     ? blockedView.empty
+    : backgroundGap
+    ? `No Background tasks shown: ${backgroundGap}.`
     : clearable
       ? "No sessions match the current search and filters."
-      : state.status === "error"
+      : state.status === "error" || state.source === "unavailable"
         ? "No sessions could be read from this host."
-        : "No sessions in this host's scope.";
+        : state.inventoryComplete === false
+          ? "No sessions could be read from this host's partial inventory."
+          : "No sessions in this host's scope.";
   const peekTitle = peek ? state.entries.find((entry) => entry.id === peek.sessionId)?.title ?? "This session" : "";
   const shortScreen = compact && rootSize.height > 0 && rootSize.height < SHORT_PEEK_HEIGHT;
   const shortPeek = peek !== null && shortScreen;
@@ -3352,11 +3479,17 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     <TextAction testID="sessions-provider-show-error" label="Show Error" accessibilityLabel="Show all error sessions" colors={colors} compact={compact} onPress={() => updateFilter({ status: "error" })} />
   </View> : null;
   const recentFooter = view.status === "recent" && !peek ? <RecentFooter recent={recent} known={availability.entries} candidates={candidates} shown={results.length}
-    colors={colors} tall={compact || COARSE_POINTER} onOpen={handleOpen} /> : null;
+    colors={colors} tall={compact || COARSE_POINTER} onOpen={handleOpen} live={state.live} /> : null;
   // Only a workspace list failure stays below the list; the routine read note is in Filters.
   const workspaceFooter = state.entries.length === 0 || !workspaceNote?.startsWith(WORKSPACE_LIST_ERROR) ? null
     : <Text testID="sessions-footer" style={{ color: colors.foregroundMuted, fontSize: 11, paddingVertical: 12, paddingHorizontal: 4 }}>{workspaceNote}.</Text>;
-  const listHeader = peek && !shortScreen ? null : <>{peek ? null : retirementConflictIndex}{shortScreen ? <>{layoutBar}{peek ? null : workLine}{peek ? null : providerNotice}</> : <>{workLine}{providerNotice}</>}</>;
+  const promotionCoverageNotice = retirement?.promotionRead.state === "unknown" ? (
+    <View testID="sessions-promotion-coverage" style={{ paddingHorizontal: 4, paddingVertical: 2 }}>
+      <Text style={{ color: colors.statusWarning, fontSize: 12 }}>{`Promotion evidence unavailable: ${retirement.promotionRead.error ?? "the host did not report a readable promotion list"}.`}</Text>
+    </View>
+  ) : null;
+  const attributionNotice = labelTreeFallback ? <Text testID="sessions-attribution-unavailable" style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 17, paddingHorizontal: 4 }}>Workstream, epic and role attribution unavailable: shared catalog rows carry no labels, so the tree uses only native project and workspace facts.</Text> : null;
+  const listHeader = peek && !shortScreen ? null : <>{peek ? null : retirementConflictIndex}{peek ? null : promotionCoverageNotice}{attributionNotice}{shortScreen ? <>{layoutBar}{peek ? null : workLine}{peek ? null : providerNotice}</> : <>{workLine}{providerNotice}</>}</>;
   withHeaderRef.current = listHeader !== null;
 
   return (
@@ -3369,7 +3502,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         backgroundColor: colors.surface0,
         paddingTop: compact ? 12 : WIDE_SCREEN_PADDING,
         paddingHorizontal: compact ? 12 : 18,
-        paddingBottom: compact ? 20 : WIDE_SCREEN_PADDING,
+        // R38 D3, measured: the bar's last line sits this padding above the nav's top border, so compact
+        // keeps only a 4 pt breath instead of the old 20 pt of dead space. Wide is unchanged.
+        paddingBottom: compact ? 4 : WIDE_SCREEN_PADDING,
         gap: TOOLBAR_LAYOUT_GAP,
       }}
     >
@@ -3389,6 +3524,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       <FlatList
         ref={listRef}
         testID="sessions-list"
+        onViewableItemsChanged={pulseViewability}
+        viewabilityConfig={pulseViewabilityConfig}
         tabIndex={pageDocument() ? -1 : undefined}
         data={rows}
         keyExtractor={listRowKey}
@@ -3412,6 +3549,10 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         onLayout={(event) => {
           viewportHeightRef.current = event.nativeEvent.layout.height;
           resizedRef.current();
+          // R38 F3: the floor yields to the bar's buttons on a short root, and the yield is measured from
+          // where the list actually starts in the root column (chrome + header above it).
+          const { y } = event.nativeEvent.layout;
+          if (compact && y !== listTop) setListTop(y);
           if (compact) handleListLayout(event);
         }}
         onScroll={handleListScroll}
@@ -3430,13 +3571,18 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         keyboardShouldPersistTaps={compact ? "handled" : undefined}
         // No platform anchoring: it follows the first visible row, so a live re-sort of that row jumps the list.
         // The screen keeps the reader's place itself; see createRowLayout.
-        style={pageDocument() ? NO_SCROLL_ANCHOR : undefined}
+        // While selecting, the list takes its room as flex (basis 0) on EVERY layout (R38 V1): with the
+        // bar mounted, the list's content-sized basis overflows the column on paper and Yoga shrinks the
+        // bar below its own content, hiding the effects line and Limits inside the bar's scroll. On
+        // compact the list additionally keeps its floor (R38 D2); on wide/desktop the floor does not apply.
+        style={[bulkSelection.selecting ? (compact ? { minHeight: selectingListFloor(rootSize.height, listTop), flex: 1 } : { flex: 1 }) : null, pageDocument() ? NO_SCROLL_ANCHOR : null]}
         scrollEventThrottle={16}
         contentContainerStyle={rows.length === 0 ? { flexGrow: 1, ...scrollSlack } : { paddingBottom: 16, ...scrollSlack }}
         ListHeaderComponent={listHeader === null ? null : <View onLayout={rowLayout.onHeaderLayout}>{listHeader}</View>}
         renderItem={({ item }) => {
           const row = item.kind === "result" || item.kind === "session" ? sessionListRow(item.entry, item.kind === "result") : null;
-          if (item.kind === "result") return row;
+          const pulseRow = <SessionPulseContext.Provider value={{ live: state.live, visible: Platform.OS === "web" || pulseRows.has(listRowKey(item)) }}>{row}</SessionPulseContext.Provider>;
+          if (item.kind === "result") return pulseRow;
           const key = listRowKey(item);
           if (item.kind === "empty") return <OrganizationRowView row={item} colors={colors} compact={compact} disabled arranging={false} selected={false} favorite={false} onToggle={() => undefined} onMove={() => undefined} onSelect={() => undefined} />;
           const epic = item.kind === "group" && item.group.kind === "epic" ? item.group.epic : null;
@@ -3444,12 +3590,14 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           const actions = epic && onEpicTab && plans.length > 0 ? (["Plan", "Board", "Graph"] as const).map((tab) => <Action key={tab} small={!compact} colors={colors} label={tab}
             accessibilityLabel={`${tab} for ${epic}${plans.length > 1 ? `, choose among ${plans.length} configured plans` : ""}`} onPress={() => onEpicTab(tab, epic, plans.length === 1 ? plans[0]! : null)} />) : undefined;
           // The row menu owns favorites, Details and Archive, so the tree adds only its indent, guides and arrange handle.
+          // R1: the badge's not-live condition is the same state.live the session rows' provider
+          // below carries — NOT the banner (a catalog fallback has no banner and still mutes).
           return <OrganizationRowView row={item} colors={colors} compact={compact} contextual={peek !== null} disabled={editsDisabled} arranging={arrangeEnabled} selected={orderSelection === key}
-            favorite={item.kind === "session" && favorites.includes(item.entry.id)} stale={showBanner} actions={actions}
+            favorite={item.kind === "session" && favorites.includes(item.entry.id)} stale={!state.live} actions={actions}
             onToggle={() => toggleGroup(item)}
             onSelect={() => setOrderSelection(orderSelection === key ? null : key)}
             onMove={(distance) => moveRow(item, distance)}>
-            {row}
+            {pulseRow}
           </OrganizationRowView>;
         }}
         ListEmptyComponent={
@@ -3496,7 +3644,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       />
       {/* Board D1's sticky bar: the frozen selection's two actions; otherwise an unfinished takeover's way back to its results. */}
       {bulkSelection.selecting ? null : ops.notice}
-      {bulkSelection.selecting ? <SelectionBar count={bulkSelection.selected.length} colors={colors} archiveRef={bulkReviewRef} disclosure={ops.takeover(selectedSeats).disclosure}
+      {bulkSelection.selecting ? <SelectionBar count={bulkSelection.selected.length} colors={colors} archiveRef={bulkReviewRef} disclosure={ops.takeover(selectedSeats).disclosure} hasLimits={ops.takeover(selectedSeats).limits}
         takeover={{ unavailable: ops.takeover(selectedSeats).unavailable, onPress: ops.takeover(selectedSeats).start }}
         auto={{ unavailable: ops.takeover(selectedSeats).auto, onPress: ops.takeover(selectedSeats).choose }}
         archive={{ unavailable: !canStart ? "Archive waits for the host and any running archive." : bulkOpen ? "The archive review is open." : includeArchived ? "Leave Archived to archive sessions." : null,
@@ -3512,6 +3660,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           bulkReturnFocusRef.current = true; setBulkOpen(false);
         }}
         onFinished={(summary) => toast.show(summary)} /> : null}
+      {questions.open ? <SessionQuestionsSheet questions={questions} colors={colors} /> : null}
       {recoveryOpen ? <ArchiveRecoverySheet recovery={{ ...recovery, items: recovery.attention }} root={rootRef} rootSize={rootSize} colors={colors} compact={compact}
         canRefresh={hostOnline && lifecycleIdle} hostOnline={hostOnline} onOpen={openRecovered} onHide={hideRecovered} onClose={closeRecovery} /> : null}
     </View>

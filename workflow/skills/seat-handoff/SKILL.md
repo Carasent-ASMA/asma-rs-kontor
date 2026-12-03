@@ -74,7 +74,10 @@ transition even when the procedure was followed in chat.
 2. Verify target phase eligible under the **selected workflow revision** (not
    "latest" implicitly).
 3. Identify exact receiver seat and occupant (reuse idle persistent seat when
-   eligible).
+   eligible). Apply
+   [selected fleet enforcement](../epic-orchestration/references/fleet-selection.md)
+   to its role binding and effective runtime route before receiver task effects;
+   a previously idle occupant is not automatically eligible.
 4. Assemble the **common evidence envelope** plus: fulfilled and **unverified**
    criteria, findings, next action, instruction references by path (not full
    policy text).
@@ -130,6 +133,24 @@ When completion review rejects the epic candidate:
 5. Corrected evidence receives a **clean independent re-review**.
 6. Exhausted rounds follow the owning workflow escalation, not session replacement.
 
+## Conditional ADHOC promotion
+
+Promotion into an epic is not a brain change by default.
+
+- If authoritative discovery finds no canonical epic LSA, promote the same native
+  ADHOC LSA in place. Preserve its ID, history, model and operator title; bind the
+  epic context and project the logical LSA node while retaining and reporting the
+  native `ADHOC` origin. Do not claim a workspace move and do not create a seat.
+- If a distinct canonical epic LSA exists, use the normal handoff procedure with
+  the durable summary, decisions, artifacts and revisions, fulfilled and unverified
+  criteria, findings and next action. Require that exact receiver's exact-revision
+  acknowledgement before releasing the source; create no second lead.
+- Unknown, incomplete or ambiguous discovery is not evidence of absence. A legacy
+  fixed persona that forbids promotion needs supported same-ID refresh; otherwise
+  report the legacy gap and do not substitute a fresh session.
+- Promotion grants no tracker, runtime or scheduler authority beyond the receiving
+  role's existing boundaries, and does not inherit stale grants.
+
 <a id="brain-change-handoff"></a>
 
 ## Brain-change handoff (new work)
@@ -143,6 +164,11 @@ special recovery rules are added.
 
 A planned brain change follows this rule:
 
+First apply [selected fleet enforcement](../epic-orchestration/references/fleet-selection.md).
+Select the target route from the receiving role's fleet binding and verify its
+effective readback before task effects. A handoff or promotion cannot authorize
+an off-fleet model; preserve identity and work while resolving a mismatch.
+
 - **Same vendor:** change the model of the same session at a clear boundary.
   Keep the native identity; do not create a seat.
 - **Different vendors:** do a phase handoff at plan approval, before any child
@@ -151,8 +177,9 @@ A planned brain change follows this rule:
 - [seat-takeover](../seat-takeover/SKILL.md) handles same-work recovery or explicitly authorized
   replacement. The planned phase-boundary brain change above uses handoff.
 
-New brainstorm work uses this handoff: the premium brainstorm Adam hands the
-approved plan to the coordinator Adam and stops.
+A new epic's brainstorm is not a handoff when no canonical epic LSA exists: the
+same ADHOC LSA is promoted in place under the conditional promotion rule.
+For the ADHOC-to-epic promotion case only, use this handoff when a distinct canonical epic LSA already exists; the planned provider/brain-change procedure above remains governed by its own conditions.
 
 ## Refuse premature closure
 

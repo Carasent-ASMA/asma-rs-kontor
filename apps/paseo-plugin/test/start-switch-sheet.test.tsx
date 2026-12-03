@@ -1,3 +1,4 @@
+import { SUMMARY_ATTACHMENT_UNAVAILABLE } from "../client/summary-attachments";
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CreateOptions, CreateOutcome } from "../shared/session-create";
@@ -10,6 +11,7 @@ const model = vi.hoisted(() => ({
   /** Each drawn child's own hook slots, kept across renders as React keeps a mounted instance's state. */
   stores: {} as Record<string, HookStore>,
   rpc: {} as Record<string, ReturnType<typeof vi.fn>>,
+  operationCallbacks: [] as Array<{ onOpenTakeover?: (outcome: import("../shared/session-lifecycle").TakeoverOutcome) => import("../client/session-actions").OpenSessionResult }>,
   focusControl: vi.fn(),
   platform: "web",
   hosts: [] as { serverId: string; label: string; status: string }[],
@@ -48,20 +50,31 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   useMemo: <T,>(factory: () => T) => factory(),
   useContext: () => undefined,
   useSyncExternalStore: <T,>(_subscribe: unknown, read: () => T) => read() }));
-vi.mock("react-native", () => ({ Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", View: "View", Text: "Text",
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", View: "View", Text: "Text",
   Pressable: "Pressable", Image: "Image", PanResponder: { create: () => ({ panHandlers: {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => model.rpc[contract.name], useHosts: () => model.hosts, useSettings: () => model.settings, getPaseoClient: () => ({}) }));
-vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon", useToast: () => model.toast,
+vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon", ScrollView: "ScrollView", useToast: () => model.toast,
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }), copyText: (text: string) => model.copyText(text) }));
 vi.mock("../client/mobile-filters", () => ({ focusControl: model.focusControl }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: (args: object) => { model.directoryArgs.push(args); return { state: model.directory, refresh: () => {} }; } }));
 
-import { createAvailability, popoverBodyHeight, StartSwitchPopover, StartSwitchSheet, switchList, switchRows } from "../client/start-switch-sheet";
+import { SessionPulseContext } from "../client/session-state-marker";
+import { createAvailability, popoverBodyHeight, StartSwitchPopover, StartSwitchSheet, switchList, switchRows, useStartSwitch } from "../client/start-switch-sheet";
+import { SelectionBar } from "../client/session-selection";
+import { TAKEOVER_EFFECTS } from "../client/session-takeover";
 import { NewLsaForm } from "../client/new-lsa-form";
 import { DenseSessionRow } from "../client/dense-session-row";
 import { OrganizationRowView } from "../client/organization-row";
+vi.mock("../client/session-operations", async original => {
+  const actual = await original<typeof import("../client/session-operations")>();
+  return { ...actual, useSessionOperations: (props: Parameters<typeof actual.useSessionOperations>[0]) => { model.operationCallbacks.push(props); return actual.useSessionOperations(props); } };
+});
+
 import { openHandOff, takeHandOff, withdrawHandOff, type OpenSessionResult, type SessionNavigation } from "../client/session-actions";
 import { AnchoredMenu } from "../client/anchored-menu";
+import { ArchiveChildrenDialog } from "../client/archive-children";
+import { BulkArchiveDialog } from "../client/bulk-archive";
+import { SwipeToArchive } from "../client/swipe-archive";
 import { configureRecentStorage, recentRows, recordVisit, readRecent } from "../client/recent-sessions";
 import { startSwitchCounts, type SwitchView } from "../client/session-state-shortcuts";
 import { matchesMembership, matchesQuery, matchesStatus } from "../client/session-view";
@@ -127,7 +140,9 @@ function visitedRoutes(): DirectoryEntry[] {
   return entries;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  // A pick from the open grid returns focus on the next tick (ASMA-8851-D3); let a synchronous test's pending focus land before the count resets.
+  await settle();
   model.unmount();
   model.slots = []; model.cursor = 0; model.effect = 0; model.deps = []; model.stores = {};
   model.focusControl.mockClear();
@@ -186,6 +201,67 @@ describe("Start or switch sheet", () => {
     return { render, props: all, onOpen, onShowView, onClose, get tree() { return tree; } };
   }
   const choose = (s: ReturnType<typeof sheet>, testID: string) => { press(byTestId(s.tree, testID)); s.render(); };
+
+  /** Walk with the effective pulse context: every provider overrides the scope for its subtree. */
+  function scoped(value: ReactNode, scope: { live: boolean; visible: boolean }): Array<{ node: Element; scope: { live: boolean; visible: boolean } }> {
+    if (Array.isArray(value)) return value.flatMap((node) => scoped(node, scope));
+    if (!isValidElement<Record<string, unknown>>(value)) return [];
+    const node = value;
+    if (node.type === SessionPulseContext.Provider) {
+      const next = { ...scope, ...(node.props.value as { live: boolean; visible: boolean }) };
+      return [{ node, scope: next }, ...scoped(node.props.children as ReactNode, next)];
+    }
+    const type = node.type as string | ((props: object) => ReactNode);
+    if (typeof type === "function" && DRAWN.includes(type.name)) {
+      if (!drawn.has(node)) drawn.set(node, model.scoped(`${type.name}:${node.key ?? ""}`, () => type(node.props)));
+      return [{ node, scope }, ...scoped(drawn.get(node), scope)];
+    }
+    return [{ node, scope }, ...scoped(node.props.children as ReactNode, scope), ...scoped(node.props.header as ReactNode, scope)];
+  }
+
+  it("keeps native popover tree rows conservatively static: nested marks read visible false from the body fallback (S2/D3)", () => {
+    // iOS popover + grouped tree: the host-scrolls rule says those rows are NEVER known visible.
+    // The organization rows themselves must not change that — their badges read only live (N9).
+    // The scoped walk runs on the RAW hook output: the elements() flattener turns the tree into a
+    // flat sibling list, which would erase the provider chain this test exists to check.
+    model.platform = "ios";
+    const all = { compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
+      directory: complete(RUNNING), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onShowView: vi.fn(), onClose: vi.fn(), popover: true as const };
+    const render = () => { model.cursor = 0; model.effect = 0; return useStartSwitch(all); };
+    let out = render();
+    press(byTestId(scoped([out.header, out.body], { live: false, visible: false }).map((entry) => entry.node), "kontor-switch-state-running"));
+    out = render();
+    const nested = scoped([out.header, out.body], { live: false, visible: false }).filter((entry) => (entry.node.type as { name?: string }).name === "DenseSessionRow");
+    expect(nested.length).toBeGreaterThan(0);
+    for (const entry of nested) expect(entry.scope).toEqual({ live: true, visible: false });
+    // Web: the same grouped tree animates — the body fallback is known visible there.
+    model.platform = "web";
+    const webAll = { ...all, popover: undefined };
+    const renderWeb = () => { model.cursor = 0; model.effect = 0; return useStartSwitch(webAll); };
+    out = renderWeb();
+    press(byTestId(scoped([out.header, out.body], { live: false, visible: false }).map((entry) => entry.node), "kontor-switch-state-running"));
+    out = renderWeb();
+    const webRows = scoped([out.header, out.body], { live: false, visible: false }).filter((entry) => (entry.node.type as { name?: string }).name === "DenseSessionRow");
+    expect(webRows.length).toBeGreaterThan(0);
+    for (const entry of webRows) expect(entry.scope).toEqual({ live: true, visible: true });
+  });
+
+  it("projects the directory's live flag over its organization tree, so the badge gate has one root cause (LSA-R2-S1)", () => {
+    // Off the chronological default (Last visited): only the grouped states render the organization
+    // tree at all, so the test switches to Running to reach the tree's badge wrapper.
+    const entries = [
+      prompted("agent-a", Date.now() - 60_000, { status: "running", title: "LSA • ASMA-1 • Route" }),
+      prompted("agent-b", Date.now() - 120_000, { status: "running", title: "LSA • ASMA-2 • Route" }),
+    ];
+    for (const live of [false, true]) {
+      const s = sheet({ directory: directory(entries, live) });
+      choose(s, "kontor-switch-state-running");
+      const orgProviders = s.tree.filter((node) => node.type === SessionPulseContext.Provider
+        && elements(node.props.children as ReactNode).some((child) => child.type === OrganizationRowView));
+      expect(orgProviders.length).toBeGreaterThan(0);
+      for (const provider of orgProviders) expect((provider.props.value as { live: boolean }).live).toBe(live);
+    }
+  });
   const search = (s: ReturnType<typeof sheet>, value: string) => { (byTestId(s.tree, "kontor-switch-search")!.props.onChangeText as (value: string) => void)(value); s.render(); };
 
   it("is a labelled dialog with New lead, search and rows that open by exact ID beside their own actions", async () => {
@@ -204,6 +280,59 @@ describe("Start or switch sheet", () => {
     expect(s.onOpen).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "agent-a" }));
   });
 
+  it("gates native row motion on measured visibility, and leaves web rows to the mark's own observer", () => {
+    model.platform = "ios";
+    const native = sheet();
+    native.render();
+    // Every row draws behind a measuring gate: until a row measures into the viewport it stays static,
+    // so offscreen marks never animate (D3) and an always-visible mutant cannot survive here.
+    const gates = native.tree.filter((node) => typeof node.props.testID === "string" && node.props.testID.includes("-gate"));
+    expect(gates.length).toBeGreaterThan(0);
+    for (const gate of gates) {
+      expect(gate.props.ref).toBeTypeOf("function");
+      expect(gate.props.onLayout).toBeTypeOf("function");
+      const provider = elements(gate).find((node) => node.type === SessionPulseContext.Provider || node.type === SessionPulseContext)!;
+      expect(provider.props.value).toMatchObject({ live: true, visible: false });
+    }
+    // The sheet's own scroll body carries the measurement wiring the gate evaluates on.
+    const list = byTestId(native.tree, "kontor-switch-list")!;
+    expect(list.props.onScroll).toBeTypeOf("function");
+    expect(list.props.onLayout).toBeTypeOf("function");
+    // The outer fallback provider keeps unmeasured descendants (source-picker rows, mode bodies) static on
+    // native: nothing animates before it is known visible.
+    const nativeFallback = elements(native.tree).find((node) => node.type === SessionPulseContext.Provider || node.type === SessionPulseContext)!;
+    expect(nativeFallback.props.value).toMatchObject({ live: true, visible: false });
+    // Web keeps each mark's own viewport observer: no gate wrappers, and the body provider stays visible.
+    model.platform = "web";
+    const web = sheet();
+    web.render();
+    expect(web.tree.filter((node) => typeof node.props.testID === "string" && node.props.testID.includes("-gate"))).toHaveLength(0);
+    const webProvider = elements(web.tree).find((node) => node.type === SessionPulseContext.Provider || node.type === SessionPulseContext)!;
+    expect(webProvider.props.value).toMatchObject({ live: true, visible: true });
+  });
+
+  it("keeps native popover rows conservatively static: the host owns that scroll and gives no signal", () => {
+    // F3/S4: on native the popover body is host-scrolled, so no row can be measured; every row inherits the
+    // conservative fallback (visible:false) and never animates — before and after the host scrolls. The
+    // hook runs exactly as StartSwitchPopover runs it, with popover:true.
+    model.platform = "ios";
+    recordVisit("host-a", "agent-a", Date.now() - 60_000);
+    const onOpen = vi.fn(), onOpenCreated = vi.fn(() => ({ ok: true } as const)), onShowView = vi.fn(), onClose = vi.fn();
+    const all = { compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
+      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen, onOpenCreated, onShowView, onClose, popover: true as const };
+    let popoverTree: Element[] = [];
+    const render = () => { model.cursor = 0; model.effect = 0; popoverTree = elements(useStartSwitch(all).body); return popoverTree; };
+    render();
+    expect(popoverTree.filter((node) => typeof node.props.testID === "string" && node.props.testID.includes("-gate"))).toHaveLength(0);
+    const fallback = elements(popoverTree).find((node) => node.type === SessionPulseContext.Provider || node.type === SessionPulseContext)!;
+    expect(fallback.props.value).toMatchObject({ live: true, visible: false });
+    // The web popover keeps the mark's own observer (visible fallback), unchanged.
+    model.platform = "web";
+    render();
+    const webFallback = elements(popoverTree).find((node) => node.type === SessionPulseContext.Provider || node.type === SessionPulseContext)!;
+    expect(webFallback.props.value).toMatchObject({ live: true, visible: true });
+  });
+
   it("orders a row's menu as the board does, keeps unsupported operations listed with their reason, and runs none until one is chosen", async () => {
     const s = sheet();
     await settle(); s.render();
@@ -217,7 +346,7 @@ describe("Start or switch sheet", () => {
     // This host's server qualifies no takeover and has no summary store: each stays listed, refused with its reason.
     expect(items.filter((node) => node.props["aria-disabled"]).map((node) => node.props.accessibilityLabel)).toEqual([`Take over. ${UNSUPPORTED.takeover.reason}`,
       `Choose a model for taking over LSA • ASMA-1 • Route. ${UNSUPPORTED.takeover.reason}`,
-      `Summarize & copy. ${UNSUPPORTED.summaries.reason}`, `Attach summary to another seat…. ${UNSUPPORTED.summaries.reason}`]);
+      `Summarize & copy. ${UNSUPPORTED.summaries.reason}`, `Attach summary…. ${SUMMARY_ATTACHMENT_UNAVAILABLE}`]);
     press(byTestId(s.tree, "session-action-copy-id")); await settle(); s.render();
     expect(model.copyText).toHaveBeenCalledExactlyOnceWith("agent-a");
     expect(model.toast.show).toHaveBeenCalledExactlyOnceWith("Copied session ID agent-a");
@@ -273,6 +402,73 @@ describe("Start or switch sheet", () => {
     await settle(); s.render();
     expect(rowIds(s.tree)).not.toContain("agent-a");
     expect(text(s.tree)).toContain("Archived LSA • ASMA-1 • Route.");
+  });
+  const childRef = (id: string, status = "idle") => ({ id, title: `Child ${id}`, status, workspaceId: "wks-a" });
+  const parentPreview = (children = [childRef("child-a", "running")]) => archiveRow({ eligible: false, category: "excluded", reason: "Archive blocked: native archive can cascade to these children.", children });
+  const swipeOf = (tree: Element[], id: string) => tree.find((node) => node.type === SwipeToArchive && ((node.props.children as Element).props.entry as DirectoryEntry).id === id);
+  const familyDialog = (tree: Element[]) => tree.find((node) => node.type === ArchiveChildrenDialog);
+  it("Archive and a deliberate swipe on a parent open the children choice from one fresh host preview, sending no archive", async () => {
+    const rpc = archiveFixture(vi.fn(), parentPreview()), s = sheet({ compact: true });
+    press(archiveItem(s)); await settle(); s.render();
+    expect(rpc.preview).toHaveBeenCalledExactlyOnceWith({ action: "archive", scope: "filtered", agentIds: ["agent-a"], target: DEFAULT_RECOVERY_TARGET });
+    expect(rpc.execute).not.toHaveBeenCalled();
+    expect(familyDialog(s.tree)?.props).toMatchObject({ entry: { id: "agent-a" }, online: true });
+    expect(byTestId(s.tree, "kontor-switch-archive-result")).toBeUndefined();
+    (familyDialog(s.tree)!.props.onClose as () => void)(); s.render();
+    expect(familyDialog(s.tree)).toBeUndefined(); expect(rowIds(s.tree)).toContain("agent-a");
+    const swipe = swipeOf(s.tree, "agent-a")!;
+    expect(swipe.props.enabled).toBe(true);
+    (swipe.props.onArchive as () => void)(); await settle(); s.render();
+    expect(rpc.preview).toHaveBeenCalledTimes(2); expect(rpc.execute).not.toHaveBeenCalled();
+    expect(familyDialog(s.tree)?.props.entry).toMatchObject({ id: "agent-a" });
+  });
+  it("a deliberate swipe on a session without children takes the existing single archive unchanged", async () => {
+    const rpc = archiveFixture(), s = sheet({ compact: true });
+    (swipeOf(s.tree, "agent-a")!.props.onArchive as () => void)(); await settle(); s.render();
+    expect(rpc.preview).toHaveBeenCalledExactlyOnceWith({ action: "archive", scope: "filtered", agentIds: ["agent-a"], target: DEFAULT_RECOVERY_TARGET });
+    expect(rpc.execute).toHaveBeenCalledExactlyOnceWith({ reviewId: "00000000-0000-4000-8000-000000000002", agentId: "agent-a" });
+    expect(familyDialog(s.tree)).toBeUndefined(); expect(rowIds(s.tree)).not.toContain("agent-a");
+    expect(text(s.tree)).toContain("Archived LSA • ASMA-1 • Route.");
+  });
+  it.each([["a missing session", { category: "unknown", fingerprint: "missing", reason: "This session is no longer listed by the host." }],
+    ["an excluded session", { category: "excluded", reason: "Managed child is protected." }]] as const)("a swipe on %s without children keeps the single path's refusal and never opens the choice", async (_label, patch) => {
+    const rpc = archiveFixture(vi.fn(), archiveRow({ ...patch, eligible: false })), s = sheet({ compact: true });
+    (swipeOf(s.tree, "agent-a")!.props.onArchive as () => void)(); await settle(); s.render();
+    expect(rpc.preview).toHaveBeenCalledExactlyOnceWith({ action: "archive", scope: "filtered", agentIds: ["agent-a"], target: DEFAULT_RECOVERY_TARGET });
+    expect(rpc.execute).not.toHaveBeenCalled(); expect(familyDialog(s.tree)).toBeUndefined();
+    expect(rowIds(s.tree)).toContain("agent-a"); expect(text(s.tree)).toContain(patch.reason);
+  });
+  it("offers the swipe only on a phone layout, and holds it still while selecting", () => {
+    archiveFixture();
+    expect(swipeOf(sheet().tree, "agent-a")).toBeUndefined();
+    const s = sheet({ compact: true });
+    expect(rowIds(s.tree)).toEqual(["agent-a"]);
+    choose(s, "session-actions-agent-a"); press(byTestId(s.tree, "session-action-select")); s.render();
+    expect(swipeOf(s.tree, "agent-a")!.props.enabled).toBe(false);
+  });
+  it.each(["confirmed", "partial"] as const)("Archive children too archives the reviewed branch child-first and updates a list with no live updates (%s)", async (kind) => {
+    recordVisit("host-a", "child-a", Date.now() - 30_000);
+    const archived = (id: string) => archiveRow({ id, outcome: "archived", runtime: "closed", availability: { agentId: id, state: "readable", archivedAt: "2026-11-27", checkedAt: "2026-11-27", revision: "2026-10-18T10:00:00.000Z", reason: "Exact read." } });
+    const branchReview = { id: "00000000-0000-4000-8000-000000000003", action: "archive", scope: "filtered", createdAt: "2026-11-27", target: DEFAULT_RECOVERY_TARGET,
+      rows: [archiveRow({ id: "child-a", title: "Child A", nativeStatus: "running" }), archiveRow({ children: [childRef("child-a", "running")] })] };
+    const execute = vi.fn(async ({ agentId }: { agentId: string }) => agentId === "child-a" ? archived("child-a")
+      : kind === "confirmed" ? archived("agent-a") : archiveRow({ outcome: "blocked", message: "Selected children have not all archived with confirmed outcomes. No parent archive was sent." }));
+    const rpc = archiveFixture(execute as never, parentPreview());
+    rpc.preview.mockImplementationOnce(async () => ({ id: "00000000-0000-4000-8000-000000000002", action: "archive", scope: "filtered", createdAt: "2026-11-27", target: DEFAULT_RECOVERY_TARGET, rows: [parentPreview()] }))
+      .mockImplementation(async () => branchReview as never);
+    const s = sheet({ compact: true, directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" }), sessionEntry("child-a", { title: "Child A", status: "running" })], false) });
+    expect(rowIds(s.tree)).toEqual(expect.arrayContaining(["agent-a", "child-a"]));
+    press(archiveItem(s)); await settle(); s.render();
+    const dialog = familyDialog(s.tree)!.props as { lifecycle: { branch(id: string): Promise<unknown> }; onArchive(review: unknown): void };
+    const review = await dialog.lifecycle.branch("agent-a");
+    expect(rpc.preview).toHaveBeenLastCalledWith({ action: "archive", scope: "filtered", agentIds: ["agent-a"], target: DEFAULT_RECOVERY_TARGET, descendants: true });
+    dialog.onArchive(review); s.render();
+    expect(familyDialog(s.tree)).toBeUndefined(); expect(execute).not.toHaveBeenCalled();
+    // The confirmed batch runs by itself when it opens, once: drawing it again sends nothing more.
+    const bulk = () => s.tree.find((node) => node.type === BulkArchiveDialog)!.props as Parameters<typeof BulkArchiveDialog>[0];
+    for (let draw = 0; draw < 2; draw++) { model.scoped("bulk", () => BulkArchiveDialog(bulk())); for (let tick = 0; tick < 5; tick++) await settle(); s.render(); }
+    expect(execute.mock.calls.map(([input]) => input.agentId)).toEqual(["child-a", "agent-a"]);
+    expect(rowIds(s.tree)).toEqual(kind === "confirmed" ? [] : ["agent-a"]);
   });
   it("Archive retains a refused row and reports its existing reason without dispatch", async () => {
     const rpc = archiveFixture(undefined, archiveRow({ eligible: false, outcome: "blocked", reason: "A managed child is protected." })), s = sheet();
@@ -350,7 +546,8 @@ describe("Start or switch sheet", () => {
     expect(shown * 48 + 2 * 48 - 4).toBeLessThanOrEqual(width);
     expect(tiles(s).map((node) => node.props.target)).toEqual(Array(shown).fill(44));
     expect([more!.props.testID, kontor!.props.testID, more!.props.target, kontor!.props.target]).toEqual(["kontor-switch-more", "kontor-switch-kontor", 44, 44]);
-    expect(states!.props.style).toEqual({ flex: 1, minWidth: 0, flexDirection: "row", gap: 4 });
+    // ASMA-8851-D3: the tiles fill the row but ask a shrink-to-fit host for no more than the 296pt row's four.
+    expect(states!.props.style).toEqual({ flex: 1, width: 0, minWidth: 4 * 48 - 4, flexDirection: "row", gap: 4 });
     expect(within(s.tree, "kontor-switch-states").some((node) => node.type === "ScrollView")).toBe(false);
     expect(byTestId(s.tree, "kontor-switch-kontor")?.props).toMatchObject({ icon: "Building2", caption: "Kontor", label: "Open in Kontor" });
     expect(tiles(s).map((node) => [node.props.label, node.props.count])).toEqual(STATES.slice(0, shown).map((state) => [expect.stringMatching(/^[A-Z].*, .+/), expect.objectContaining({ label: expect.any(String) })]));
@@ -382,13 +579,42 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("Favorites sessions matching billing");
   });
 
-  it("shows a state chosen under More on More, never as a tile", () => {
+  /** The width a shrink-to-fit host such as the desktop popover gives the toolbar: the tiles' own width unless their row sets one, never under its minimum, then More and Kontor. */
+  const intrinsic = (s: ReturnType<typeof sheet>) => {
+    const style = (stateRow(s.tree).props.children as Element[])[0]!.props.style as { width?: number; minWidth: number };
+    return Math.max(style.width ?? tiles(s).length * 48 - 4, style.minWidth) + 2 * 48;
+  };
+  it.each(["recent", "activity", "running", "needs_input"])("ASMA-8851-D3: a %s pick from the grid closes it, takes focus off More and returns the popover to its compact width and tiles", async (state) => {
+    const s = sheet();
+    measure(s, intrinsic(s));
+    expect([intrinsic(s), ids(s)]).toEqual([284, STATES.slice(0, 4)]);
+    choose(s, "kontor-switch-more");
+    // The open grid widens the popover, and the toolbar uses the room (attachment 66842).
+    measure(s, 394);
+    expect(ids(s)).toEqual(STATES.slice(0, 6));
+    choose(s, `kontor-switch-more-${state}`);
+    expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
+    measure(s, intrinsic(s));
+    expect([intrinsic(s), ids(s)]).toEqual([284, STATES.slice(0, 4)]);
+    expect(byTestId(s.tree, "kontor-switch-more")!.props).toMatchObject({ label: "Filter", selected: false, expanded: false });
+    const node = {};
+    (byTestId(s.tree, `kontor-switch-state-${state}`)!.props.ref as { current: unknown }).current = node;
+    await settle();
+    expect(model.focusControl).toHaveBeenLastCalledWith(node);
+  });
+
+  it("shows a state chosen under More on More, never as a tile", async () => {
     const s = sheet();
     measure(s, 296);
     choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-current");
-    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ selected: true, label: "More: Current" });
+    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ selected: true, label: "Filter: Current" });
     expect(ids(s)).toEqual(["recent", "activity", "running", "needs_input"]);
     expect(tiles(s).some((node) => node.props.selected)).toBe(false);
+    // ASMA-8851-D3: a state shown on Filter takes focus back to Filter once the grid closes.
+    const node = {};
+    (byTestId(s.tree, "kontor-switch-more")!.props.ref as { current: unknown }).current = node;
+    await settle();
+    expect(model.focusControl).toHaveBeenLastCalledWith(node);
   });
 
   it("filters Running in place without a hand-off, showing at most 20 of every match", () => {
@@ -414,6 +640,23 @@ describe("Start or switch sheet", () => {
     expect(action(s.tree, "Show 3 more")).toBeUndefined();
     choose(s, "kontor-switch-state-recent"); choose(s, "kontor-switch-state-running");
     expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("20 of 23");
+  });
+
+  it("never shows Background tasks as an empty zero on a read that cannot report background work", () => {
+    const pick = (entries: DirectoryEntry[]) => {
+      const s = sheet({ directory: complete(entries) });
+      choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-background");
+      return s;
+    };
+    // No row carries a summary: the host may not report it, so the chip, the list and its count all stay unknown.
+    const silent = pick(RUNNING);
+    expect(byTestId(silent.tree, "kontor-switch-more")?.props.count).toMatchObject({ text: "—" });
+    expect(byTestId(silent.tree, "kontor-switch-empty")?.props.children).toBe("No Background tasks shown: no session in this read carries a background-work summary, so this host may not report it.");
+    expect(byTestId(silent.tree, "kontor-switch-count")?.props.children).toBe("0 shown · total unavailable");
+    // One reported zero shows the host reports summaries, so the empty list is a fact.
+    const reported = pick([...RUNNING, sessionEntry("bg-none", { backgroundWork: { count: 0 } })]);
+    expect(byTestId(reported.tree, "kontor-switch-empty")?.props.children).toBe("No Background tasks sessions on this host.");
+    expect(byTestId(reported.tree, "kontor-switch-count")?.props.children).toBe("0 of 0");
   });
 
   it("narrows the chosen state by the search and refines its count", () => {
@@ -459,10 +702,12 @@ describe("Start or switch sheet", () => {
   it("opens More with the other states and archived sessions; Archived hands Kontor the search in archived membership", () => {
     const s = sheet();
     expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
+    // ASMA-8851-D2: the tile that opens every state is Filter, by sight and by name; Kontor's top-bar More stays an overflow menu.
+    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter", caption: "Filter", icon: "ListFilter" });
     choose(s, "kontor-switch-more");
     expect(byTestId(s.tree, "kontor-switch-more")?.props.expanded).toBe(true);
     expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.onPress).map((node) => node.props.label)).toEqual(["Last visited", "Last activity", "Running", "Questions",
-      "Errors", "All", "Idle", "Attention", "Favorites", "Current", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Archived sessions"]);
+      "Errors", "All", "Idle", "Attention", "Favorites", "Current", "Background tasks", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Archived sessions"]);
     expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.role === "group").map((node) => node.props.accessibilityLabel)).toEqual(["All states", "More states"]);
     expect(byTestId(s.tree, "kontor-switch-more-recent")?.props).toMatchObject({ selected: true, icon: "Clock" });
     search(s, " route ");
@@ -474,11 +719,11 @@ describe("Start or switch sheet", () => {
     const s = sheet({ directory: complete([...RUNNING, sessionEntry("done", { status: "closed", title: "Route review done" })]) });
     choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-closed");
     expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
-    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "More: Closed", selected: true });
+    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter: Closed", selected: true });
     expect(rowIds(s.tree)).toEqual(["done"]);
     choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-provider_blocked");
     expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "provider_blocked", query: "", membership: "sessions" });
-    expect(byTestId(s.tree, "kontor-switch-more")?.props.label).toBe("More: Closed");
+    expect(byTestId(s.tree, "kontor-switch-more")?.props.label).toBe("Filter: Closed");
     expect(rowIds(s.tree)).toEqual(["done"]);
   });
 
@@ -493,6 +738,28 @@ describe("Start or switch sheet", () => {
     choose(s, "kontor-switch-state-activity");
     expect(rowIds(s.tree)).toEqual(["turn-1h", "prompted-2h", "prompted-3h"]);
     expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("3 of 3");
+  });
+
+  describe("ASMA-9126 opening state", () => {
+    const at = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
+    const entries = [prompted("prompted-3h", NOW - 180 * 60_000), sessionEntry("turn-1h", { status: "running", activeTurnStartedAt: at(60) }), prompted("prompted-2h", NOW - 120 * 60_000), sessionEntry("never-prompted")];
+    const selected = (s: ReturnType<typeof sheet>) => { measure(s, 600); return tiles(s).filter((node) => node.props.selected).map((node) => node.props.testID); };
+    it("the sidebar opens on Last activity, newest activity first", () => {
+      const s = sheet({ sidebar: true, directory: directory(entries) });
+      expect(selected(s)).toEqual(["kontor-switch-state-activity"]);
+      expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("Last activity sessions");
+      expect(rowIds(s.tree)).toEqual(["turn-1h", "prompted-2h", "prompted-3h"]);
+    });
+    it("the switcher still opens on Last visited", () => {
+      expect(selected(sheet({ directory: directory(entries) }))).toEqual(["kontor-switch-state-recent"]);
+    });
+    it("a state chosen in the sidebar holds through later draws and directory updates", () => {
+      const s = sheet({ sidebar: true, directory: directory(entries) });
+      choose(s, "kontor-switch-state-running");
+      s.props.directory = directory([...entries, sessionEntry("turn-now", { status: "running", activeTurnStartedAt: at(0) })]); s.render(); s.render();
+      expect(selected(s)).toEqual(["kontor-switch-state-running"]);
+      expect(rowIds(s.tree).sort()).toEqual(["turn-1h", "turn-now"]);
+    });
   });
 
   it("opens every group of a grouped state until it is collapsed here, with no favorite stars", () => {
@@ -558,7 +825,7 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-list")).toBeDefined();
   });
 
-  it("keeps the settled hint through a quick LSA→TPM→LSA switch, blocks Create until the latest read answers, and never applies a stale read", async () => {
+  it("names the choices refresh through a quick LSA→TPM→LSA switch, blocks Create until the latest read answers, and never applies a stale read", async () => {
     const reads: { scope: { role?: string }; answer: (options: CreateOptions) => void }[] = [];
     model.rpc["sessions.create-options"] = vi.fn((scope: { role?: string }) => new Promise<CreateOptions>((answer) => { reads.push({ scope, answer }); }));
     model.rpc["sessions.create-features"] = vi.fn(async () => ({ features: [], problem: null }));
@@ -582,16 +849,16 @@ describe("Start or switch sheet", () => {
     const before = frames.length;
     role("TPM"); role("LSA");
     expect(reads.map((read) => read.scope.role)).toEqual(["TPM", "LSA"]);
-    const waiting = "Refreshing this desk's choices… Creation stays disabled until the host answers.";
-    expect(frames.slice(before + 1).every((frame) => frame.blocked === true && frame.why === waiting)).toBe(true);
+    const waiting = "Refreshing this desk's choices…";
+    expect(frames.slice(before + 1).every((frame) => frame.blocked === true && frame.hint === waiting && frame.why === waiting)).toBe(true);
     // The latest read answers first; the earlier one arrives late and is never applied.
     const [stale, latest] = reads;
     latest!.answer(OPTIONS); await settle(); draw();
     stale!.answer({ ...OPTIONS, enabled: false, disabledReason: "Stale TPM read." }); await settle(); draw();
     expect(frames.at(-1)).toEqual({ hint: "Choose a Jira issue.", blocked: true, why: "Choose a Jira issue." });
-    // The hint changes once, to what the switch settles on: no passing status, no stale or intermediate problem.
+    // The visible and assistive reasons name the read, then settle on the actual blocker; a stale read never appears.
     const shown = frames.map((frame) => frame.hint).filter((hint, index, all) => index === 0 || hint !== all[index - 1]);
-    expect(shown).toEqual(["Type a topic of at least 3 characters.", null, "Choose a Jira issue."]);
+    expect(shown).toEqual(["Type a topic of at least 3 characters.", null, "Choose a Jira issue.", waiting, "Choose a Jira issue."]);
   });
 
   it.each(["dismissal", "Back", "Cancel"])("invalidates the creation continuation immediately on %s", async (leave) => {
@@ -618,6 +885,23 @@ describe("Start or switch sheet", () => {
     await settle(); s.render();
     expect(byTestId(s.tree, "kontor-switch-new-lead")).toBeUndefined();
     expect(byTestId(s.tree, "kontor-switch-create-status")?.props.children).toBe(message);
+  });
+
+  it("keeps catalog freshness in the switch sheet", async () => {
+    const s = sheet({
+      directory: {
+        ...directory([prompted("agent-a", Date.now() - 60_000)]),
+        source: "catalog",
+        status: "stale",
+        live: false,
+        inventoryComplete: true,
+      },
+    });
+    await settle();
+    s.render();
+    expect(byTestId(s.tree, "kontor-switch-freshness")).toBeDefined();
+    expect(text(s.tree)).toContain("Last known · Catalog");
+    expect(text(s.tree)).not.toContain("Last known · Stale");
   });
 
   it("asks nothing of an offline host and shows the last known list", () => {
@@ -703,6 +987,97 @@ describe("Start or switch sheet", () => {
     expect(byTestId(within(s.tree, "session-row-agent-a"), "session-row-body")?.props.role).toBe("button");
     expect((byTestId(s.tree, "session-actions-agent-a")!.props.style as (state: { pressed: boolean }) => object)({ pressed: false })).toMatchObject({ minHeight: 44 });
   });
+
+  it("draws the same bounded selection bar in the sheet: the disclosure clamped to two lines with Limits, never the inline wall (R38 D1)", async () => {
+    // A host whose takeover states production-length limits, as the installed server answers.
+    const hostLimit = `${TAKEOVER_EFFECTS} A wall of host limits long enough to wrap past two lines on a phone, `.repeat(4);
+    model.rpc["sessions.navigator-capabilities"] = vi.fn(async () => ({ usageTotals: { supported: false, reason: "not read here" }, summaries: { supported: true }, draftAttach: { supported: true },
+      takeover: { supported: true, limits: [hostLimit] }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true } }));
+    recordVisit("host-a", "agent-a", Date.now() - 60_000);
+    const all = { anchor: { current: null }, root: { current: null }, rootSize: { width: 1440, height: 900 }, frameHeight: 330, compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
+      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onShowView: vi.fn(), onClose: vi.fn() };
+    const render = () => { model.cursor = 0; model.effect = 0; return useStartSwitch(all); };
+    let out = render();
+    // Start selecting the way a row does.
+    const row = scoped([out.header, out.body], { live: true, visible: true }).map((entry) => entry.node)
+      .find((node) => (node.type as { name?: string }).name === "DenseSessionRow")!;
+    (row.props.onSelectStart as () => void)();
+    out = render();
+    expect(out.label).toBe("Select sessions");
+    // R38 F-SHEET: the sheet sets yields={false} — the bar does NOT shrink in the sheet (its list
+    // absorbs the squeeze), so the bar keeps its buttons at rest in both forms.
+    const listNode = scoped([out.body], { live: true, visible: true }).map((entry) => entry.node)
+      .find((node) => node.props.testID === "kontor-switch-list")!;
+    expect(listNode).toBeDefined();
+    expect((out.footer as { props: Parameters<typeof SelectionBar>[0] }).props.yields).toBe(false);
+    // The capabilities read is async: flush its microtasks, then draw with the disclosure in hand.
+    for (let flush = 0; flush < 6; flush++) { await Promise.resolve(); out = render(); }
+    expect(out.footer).toBeDefined();
+    // The sheet's own raw tree never carries the limits inline: the full text only rides the shared bar's props.
+    const rawTexts = scoped([out.header, out.body, out.footer], { live: true, visible: true }).map((entry) => entry.node)
+      .filter((node) => node.type === "Text").map((node) => String(node.props.children as string[] | string));
+    expect(rawTexts.join("\n")).not.toContain("A wall of host limits");
+    // The footer IS the shared bounded bar: capped at 60% with an inner scroller, the disclosure on two
+    // lines and a collapsed Limits control beside it.
+    expect((out.footer as { type: unknown }).type).toBe(SelectionBar);
+    const barTree = elements(SelectionBar((out.footer as { props: Parameters<typeof SelectionBar>[0] }).props));
+    const barRoot = byTestId(barTree, "selection-bar")!;
+    // In the sheet the bar does not yield (F-SHEET) and carries a DEFINITE pixel bound (F-SHEET-SHORT,
+    // R6-F1: the MEASURED root height − 12, × 0.45 — the cover frame's own formula; StartSwitchSheet
+    // passes rootSize.height as frameHeight, because the keyboard shrinks the root while the window
+    // height stays). This mock's frame is 330 pt (window 844) → round(318 × 0.45) = 143.
+    expect(barRoot.props.style).toMatchObject({ maxHeight: 143, flexShrink: 0 });
+    expect((barRoot.props.children as { type: unknown }).type).toBe("ScrollView");
+    const line = byTestId(barTree, "selection-takeover-disclosure")!;
+    const inline = line.props.children as string[] | string;
+    // R38 V2: the line is EXACTLY "Take over: " + the effects sentence — no host limit rides inline;
+    // the full disclosure (effects + limits) stays only in the Limits popover's hook text.
+    expect(String(Array.isArray(inline) ? inline.flat(Infinity).join("") : inline)).toBe(`Take over: ${TAKEOVER_EFFECTS}`);
+    expect(line.props.numberOfLines).toBe(2);
+    // The sheet passes the host's limits state through, so the Limits control renders here.
+    expect((out.footer as { props: Parameters<typeof SelectionBar>[0] }).props.hasLimits).toBe(true);
+    expect(byTestId(barTree, "selection-limits")!.props.accessibilityState).toMatchObject({ expanded: false });
+    expect(byTestId(barTree, "selection-limits")!.props.accessibilityRole).toBe("button");
+    // R8 (QA SHOULD-FIX): the fallback must keep the bound DEFINITE without a measured root —
+    // frameHeight omitted (the composer popover's path: StartSwitchPopover never passes it) and the
+    // unmeasured {0,0} root (0) both fall back to the window height. Mock window 390×844 →
+    // round(832 × 0.45) = 374.
+    for (const fallback of ["omitted", 0] as const) {
+      if (fallback === "omitted") delete (all as { frameHeight?: number }).frameHeight;
+      else all.frameHeight = fallback;
+      out = render();
+      const fallbackTree = elements(SelectionBar((out.footer as { props: Parameters<typeof SelectionBar>[0] }).props));
+      expect(byTestId(fallbackTree, "selection-bar")!.props.style).toMatchObject({ maxHeight: 374, flexShrink: 0 });
+    }
+  });
+
+  it("gives a host that states no takeover limits neither a Limits control nor a clamp, through the caller (R12 T2)", async () => {
+    // D1 / R38-D1-r1: "No limits: no control and no clamp". The operations factory derives hasLimits
+    // from the disclosure ("limits: disclosed.length > 0"), not from a constant.
+    model.rpc["sessions.navigator-capabilities"] = vi.fn(async () => ({ usageTotals: { supported: false, reason: "not read here" }, summaries: { supported: true }, draftAttach: { supported: true },
+      takeover: { supported: true }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true } }));
+    recordVisit("host-a", "agent-a", Date.now() - 60_000);
+    const all = { anchor: { current: null }, root: { current: null }, rootSize: { width: 1440, height: 900 }, frameHeight: 330, compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
+      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onShowView: vi.fn(), onClose: vi.fn() };
+    const render = () => { model.cursor = 0; model.effect = 0; return useStartSwitch(all); };
+    let out = render();
+    const row = scoped([out.header, out.body], { live: true, visible: true }).map((entry) => entry.node)
+      .find((node) => (node.type as { name?: string }).name === "DenseSessionRow")!;
+    (row.props.onSelectStart as () => void)();
+    out = render();
+    expect(out.label).toBe("Select sessions");
+    // Flush the async capabilities read, then assert the caller's no-limits pass-through.
+    for (let flush = 0; flush < 6; flush++) { await Promise.resolve(); out = render(); }
+    expect(out.footer).toBeDefined();
+    expect((out.footer as { type: unknown }).type).toBe(SelectionBar);
+    expect((out.footer as { props: Parameters<typeof SelectionBar>[0] }).props.hasLimits).toBe(false);
+    const barTree = elements(SelectionBar((out.footer as { props: Parameters<typeof SelectionBar>[0] }).props));
+    // No Limits control beside the disclosure, and the disclosure line keeps no clamp.
+    expect(byTestId(barTree, "selection-limits")).toBeUndefined();
+    const line = byTestId(barTree, "selection-takeover-disclosure")!;
+    expect(line.props.numberOfLines).toBeUndefined();
+    expect(String(Array.isArray(line.props.children) ? (line.props.children as unknown[]).flat(Infinity).join("") : line.props.children)).toBe(`Take over: ${TAKEOVER_EFFECTS}`);
+  });
 });
 
 describe("Start or switch popover from the composer pill", () => {
@@ -717,10 +1092,23 @@ describe("Start or switch popover from the composer pill", () => {
     const render = () => { model.cursor = 0; model.effect = 0; tree = elements(StartSwitchPopover(all)); return tree; };
     render();
     const search = (value: string) => { (byTestId(tree, "kontor-switch-search")!.props.onChangeText as (value: string) => void)(value); render(); };
-    return { render, search, openScreen, close, get tree() { return tree; } };
+    return { render, search, openScreen, close, props: all, get tree() { return tree; } };
   }
   const navigation = () => ({ openAgent: vi.fn(), openWorkspace: vi.fn() }) as unknown as SessionNavigation & { openAgent: ReturnType<typeof vi.fn> };
   const handedKey = (p: ReturnType<typeof pop>, call = 0) => (p.openScreen.mock.calls[call]![0] as { params: { target: string } }).params.target;
+
+  it("waits for verified native takeover opening before closing, and holds a failed or host-changed handoff", () => {
+    const p = pop(), outcome: import("../shared/session-lifecycle").TakeoverOutcome = { reviewId: "00000000-0000-4000-8000-000000000001", revision: 1, agentId: "source", state: "succeeded", phase: "done", message: "Continues", successor: { requestId: "00000000-0000-4000-8000-000000000002", agentId: "exact-successor", title: "Original title" }, next: "none", checkedAt: "2026-10-29" };
+    const opening = model.operationCallbacks.at(-1)!.onOpenTakeover!;
+    expect(opening(outcome)).toEqual({ ok: true, handoff: true }); expect(p.close).not.toHaveBeenCalled();
+    const nav = navigation(); nav.openAgent.mockImplementation(() => { throw new Error("Native open failed"); });
+    expect(openHandOff({ hostId: "host-a", key: handedKey(p), entries: [], navigation: nav })).toMatchObject({ ok: false }); expect(p.close).not.toHaveBeenCalled();
+    expect(opening(outcome)).toEqual({ ok: true, handoff: true }); nav.openAgent.mockImplementation(() => {});
+    expect(openHandOff({ hostId: "host-a", key: handedKey(p, 1), entries: [], navigation: nav })).toEqual({ ok: true }); expect(p.close).toHaveBeenCalledTimes(1);
+    expect(nav.openAgent).toHaveBeenLastCalledWith({ agentId: "exact-successor", serverId: "host-a" });
+    Object.assign(p.props, { host: { id: "host-b", label: "Other host" } }); p.render();
+    expect(opening(outcome)).toMatchObject({ ok: false, reason: "navigation" }); expect(p.openScreen).toHaveBeenCalledTimes(2);
+  });
 
   it("draws the shared body in the host's surface: no nested sheet, Close or second scroller", async () => {
     const p = pop();
@@ -728,7 +1116,7 @@ describe("Start or switch popover from the composer pill", () => {
     expect(model.rpc["sessions.create-options"]).toHaveBeenCalledWith({ workspaceId: "wks-adam" });
     expect(p.tree.some((node) => node.type === AnchoredMenu)).toBe(false);
     expect(action(p.tree, "Close")).toBeUndefined();
-    expect(text(p.tree)).toContain("Start or switch session\nThis host");
+    expect(text(p.tree)).toContain("Untitled session\nThis host");
     // The compact host sheet shows the title itself, so the body keeps only its scope there.
     const sheet = text(pop({ compact: true }).tree);
     expect(sheet).not.toContain("Start or switch session"); expect(sheet).toContain("This host");
@@ -739,6 +1127,39 @@ describe("Start or switch popover from the composer pill", () => {
     expect(p.tree.filter((node) => node.type === "ScrollView")).toEqual([]);
     expect(byTestId(p.tree, "kontor-switch-search")?.props.autoFocus).toBe(true);
     expect(byTestId(pop({ compact: true }).tree, "kontor-switch-search")?.props.autoFocus).toBe(false);
+  });
+
+  it("follows the actual composer session and rename without using searched or previewed rows", () => {
+    const p = pop({ entries: [sessionEntry("agent-a", { title: "Current A", workspaceId: "wks-adam" }), sessionEntry("agent-b", { title: "Current B", workspaceId: "wks-adam" })] });
+    const heading = () => byTestId(p.tree, "kontor-switch-heading")!.props;
+    Object.assign(p.props, { agentId: "agent-a" }); p.render();
+    expect(heading().children).toBe("Current A");
+    p.search("Current B");
+    expect(heading().children).toBe("Current A");
+    Object.assign(p.props, { agentId: "agent-b" }); p.render();
+    expect(heading().children).toBe("Current B");
+    model.directory = directory([sessionEntry("agent-a", { title: "Current A", workspaceId: "wks-adam" }), sessionEntry("agent-b", { title: "Renamed B", workspaceId: "wks-adam" })]); p.render();
+    expect(heading().children).toBe("Renamed B");
+    Object.assign(p.props, { agentId: "not-loaded" }); p.render();
+    expect(heading().children).toBe("Untitled session");
+    Object.assign(p.props, { context: "draft" }); p.render();
+    expect(heading().children).toBe("Start or switch session");
+    expect(p.openScreen).not.toHaveBeenCalled();
+  });
+
+  it("keeps the complete long title accessible while ellipsizing beside actions, and rejects another workspace", () => {
+    const title = "Long current session title ".repeat(30).trim();
+    const p = pop({ entries: [sessionEntry("agent-current", { title, workspaceId: "wks-adam" })] });
+    const heading = byTestId(p.tree, "kontor-switch-heading")!;
+    expect(heading.props).toMatchObject({ children: title, accessibilityLabel: title, accessibilityRole: "header", numberOfLines: 1, ellipsizeMode: "tail", style: expect.objectContaining({ flexShrink: 1 }) });
+    Object.assign(p.props, { workspaceId: "another-workspace" }); p.render();
+    expect(byTestId(p.tree, "kontor-switch-heading")!.props.children).toBe("Untitled session");
+    Object.assign(p.props, { host: { id: "host-b", label: "Host B" } });
+    model.directory = directory([sessionEntry("agent-current", { title: "Other host title", workspaceId: "another-workspace" })]); p.render();
+    expect(model.directoryArgs.at(-1)).toMatchObject({ hostId: "host-b" });
+    expect(byTestId(p.tree, "kontor-switch-heading")!.props.children).toBe("Other host title");
+    model.directory = directory([]); p.render();
+    expect(byTestId(p.tree, "kontor-switch-heading")!.props.children).toBe("Untitled session");
   });
 
   it("draws the same Last visited rows and coverage note as the Kontor screen's sheet", () => {
@@ -863,4 +1284,5 @@ describe("Start or switch popover from the composer pill", () => {
     expect(byTestId(p.tree, "kontor-switch-freshness")).toBeDefined();
     expect(rowIds(p.tree)).toEqual(["agent-a"]);
   });
+
 });

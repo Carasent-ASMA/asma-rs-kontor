@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { byLastActivity, compactAge, lastActivity, rowOrigin, tokenTotals, totalsDetail } from "../client/session-row-format";
+import { byLastActivity, compactAge, lastActivity, rowOrigin, recordedChildUsageCompact, tokenTotals, totalsDetail } from "../client/session-row-format";
 import { effortShort, modelAlias, modelVendor, routeLabel, rowModel } from "../client/session-usage";
 
 const NOW = Date.parse("2026-10-25T22:00:00Z");
@@ -84,11 +84,19 @@ describe("model alias and vendor", () => {
     ["openrouter/google/gemma-4-26b-a4b-it:free", "google", "G426"], ["openrouter/google/gemma-4-31b-it:free", "google", "G431"],
     ["claude-opus-4-8[1m]", "anthropic", "O48M"], ["claude-opus-4-8", "anthropic", "O4.8"], ["claude-sonnet-5[1m]", "anthropic", "S5M"], ["claude-sonnet-5", "anthropic", "S5"],
     ["openrouter/openrouter/free", "unknown", "FREE"], ["opencode/beam-free", "unknown", "BEAM"], ["opencode/big-pickle", "unknown", "BIG"],
+    // R2: Cursor and OpenCode write Anthropic's series without the vendor word; OpenAI's computer-use family has none either.
+    ["sonnet-4.5", "anthropic", "S4.5"], ["opus-4.5", "anthropic", "O4.5"], ["haiku-4.5", "anthropic", "H4.5"],
+    ["opus", "anthropic", "OPUS"], ["sonnet", "anthropic", "SONN"],
+    ["computer-use-preview", "openai", "COMP"],
   ] as const;
 
   it.each(ROUTED)("%s is made by %s as %s", (model, vendor, alias) => {
     expect([modelVendor(model), modelAlias(model)]).toEqual([vendor, alias]);
     expect(alias.length).toBeLessThanOrEqual(4);
+  });
+
+  it("reads the author from DeepSeek's own composite harness id, never from the route", () => {
+    expect(modelVendor('["deepseek-official","deepseek-flash"]')).toBe("deepseek");
   });
 
   it("gives distinct models of one author distinct aliases; only one model on two routes shares one", () => {
@@ -127,6 +135,12 @@ describe("model alias and vendor", () => {
 });
 
 describe("session token totals", () => {
+  it("labels provider cumulative counts without claiming complete session totals", () => {
+    const counts = { input: 200, output: 7, scope: "provider-cumulative" as const, source: "Fixture vendor snapshot; historical completeness unverified" };
+    expect(tokenTotals(counts)).toMatchObject({ input: "reported ↓ 200", output: "↑ 7", spoken: "Provider-reported cumulative: 200 input, 7 output tokens" });
+    expect(totalsDetail(counts)).toMatchObject({ label: "Provider-reported cumulative input ↓ and output ↑", value: expect.stringContaining("historical completeness unverified") });
+    expect(tokenTotals({ ...counts, input: null, output: null }).spoken).toBe("Session token totals unknown");
+  });
   it("uses only down input, up output and lowercase units", () => {
     expect(tokenTotals({ input: 124_800, output: 9_600 })).toMatchObject({ input: "↓ 124.8k", output: "↑ 9.6k" });
     expect(tokenTotals({ input: 1_200_000, output: 84_600 })).toMatchObject({ input: "↓ 1.2m", output: "↑ 84.6k" });
@@ -173,4 +187,25 @@ describe("row title and origin", () => {
     expect(rowOrigin({ ...(entry as object), workspaceName: "ADHOC • Composer popup" } as never, NOW).origin).toEqual(["LSA", "ADHOC", "ADAM", "Composer popup", "upd 2m"]);
     expect(rowOrigin({ ...(entry as object), workspaceName: "TSW • roles" } as never, NOW).origin).toEqual(["LSA", "ADHOC", "ADAM", "TSW • roles", "upd 2m"]);
   });
+});
+
+it("keeps child usage scope and qualification in Details without filling cumulative counts", () => {
+ const totals = { input: null, output: null, scope: "provider-cumulative" as const, source: "Fork cumulative unqualified",
+  recordedChildUsage: { scope: "recorded-child-responses" as const, label: "Recorded child response usage" as const, qualification: "Excludes parent history; completeness and billing unverified." as const, input: 1200, output: 20, total: 1220, responses: 2 } };
+ expect(tokenTotals(totals)).toMatchObject({ input: "reported ↓ —", output: "↑ —", spoken: expect.stringContaining("Session token totals unknown") });
+ expect(totalsDetail(totals)).toMatchObject({ label: "Provider-reported cumulative input ↓ and output ↑", value: expect.stringContaining("Recorded child response usage: ↓ 1,200 / ↑ 20") });
+ expect(totalsDetail(totals).value).toContain("Excludes parent history; completeness and billing unverified.");
+});
+
+it("uses shared compact units for recorded counts without changing unknown cumulative semantics", () => {
+ const recorded = { scope: "recorded-child-responses" as const, label: "Recorded child response usage" as const, qualification: "Excludes parent history; completeness and billing unverified." as const, input: 451_900_000, output: 1_700_000, total: 453_600_000, responses: 2048 };
+ const totals = { input: null, output: null, scope: "provider-cumulative" as const, source: "Lifetime cumulative unknown", recordedChildUsage: recorded };
+ expect(recordedChildUsageCompact(totals)).toBe("Recorded ↓451.9m · ↑1.7m");
+ expect(recordedChildUsageCompact({ ...totals, recordedChildUsage: { ...recorded, input: 999_950, output: 0 } })).toBe("Recorded ↓1m · ↑0");
+ expect(recordedChildUsageCompact(null)).toBeNull();
+ expect(recordedChildUsageCompact({ input: null, output: null })).toBeNull();
+ expect(tokenTotals(totals)).toMatchObject({ input: "reported ↓ —", output: "↑ —" });
+ expect(totalsDetail(totals).value).toContain("451,900,000");
+ expect(totalsDetail(totals).value).toContain("2,048 responses");
+ expect(totalsDetail(totals).value).toContain(recorded.qualification);
 });

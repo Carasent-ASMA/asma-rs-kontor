@@ -30,7 +30,7 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   useRef: <T,>(initial: T) => model.useState(() => ({ current: initial }))[0],
   useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => model.useEffect(effect, deps),
   useCallback: <T,>(callback: T) => callback }));
-vi.mock("react-native", () => ({ Platform: { OS: "web" }, useWindowDimensions: () => ({ width: 390, height: model.windowHeight }), ScrollView: "ScrollView", View: "View", Text: "Text", Pressable: "Pressable", Image: "Image" }));
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { OS: "web" }, useWindowDimensions: () => ({ width: 390, height: model.windowHeight }), ScrollView: "ScrollView", View: "View", Text: "Text", Pressable: "Pressable", Image: "Image" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => model.rpc[contract.name], useSettings: () => model.settings, getPaseoClient: () => ({}) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
 vi.mock("../client/mobile-filters", () => ({ focusControl: () => {} }));
@@ -195,7 +195,7 @@ describe("New lead form", () => {
     expect(text(f.tree)).not.toMatch(/Persona:|stays ad hoc/);
     press(opener(f.tree, "kontor-new-lead-details")); f.render();
     expect(text(f.tree)).toContain("Persona: sent as the system prompt");
-    expect(text(f.tree)).toContain("The lead stays ad hoc");
+    expect(text(f.tree)).toContain("The lead starts ad hoc");
     // The key-bound note under Start keeps its space for LSA, unseen and unspoken, so switching roles moves nothing below it.
     const startNote = () => byTestId(f.tree, "kontor-choice-caption-Start")!.props as { children: string; "aria-hidden": boolean; style: { opacity: number } };
     expect(startNote()).toMatchObject({ children: "TPM is key-bound: it starts from a Jira ticket.", "aria-hidden": true, style: { opacity: 0 } });
@@ -336,6 +336,61 @@ describe("New lead form", () => {
     expect(byTestId(f.tree, "kontor-new-lsa-problem")?.props.children).toBe("Codex default unknown: Codex flags no default model here. Choose a model for this lead.");
   });
 
+  it("names the choices refresh whenever Create waits for refreshed options", () => {
+    let options: Parameters<typeof NewLsaForm>[0]["options"] = { status: "ready", options: OPTIONS };
+    const f = mount(() => NewLsaForm(formProps({ options })), {});
+    (byTestId(f.tree, "kontor-new-lsa-topic")!.props.onChangeText as (value: string) => void)("Route review"); f.render();
+    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props.disabled).toBe(false);
+    options = { status: "loading" };
+    f.render();
+    const waiting = "Refreshing this desk's choices…";
+    expect(byTestId(f.tree, "kontor-new-lsa-problem")?.props.children).toBe(waiting);
+    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props).toMatchObject({ disabled: true, accessibilityHint: waiting, accessibilityState: { disabled: true }, "aria-disabled": true });
+    options = { status: "ready", options: { ...OPTIONS, enabled: false, disabledReason: "New lead is off on this host." } };
+    f.render();
+    expect(byTestId(f.tree, "kontor-new-lsa-problem")?.props.children).toBe("New lead is off on this host.");
+    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props).toMatchObject({ disabled: true, accessibilityHint: "New lead is off on this host.", accessibilityState: { disabled: true }, "aria-disabled": true });
+  });
+
+  it("names the settings read whenever Create waits for the new-lead default", async () => {
+    model.settings = { status: "loading", save: vi.fn() };
+    const f = mount(NewLsaForm, formProps());
+    (byTestId(f.tree, "kontor-new-lsa-topic")!.props.onChangeText as (value: string) => void)("Route review"); f.render();
+    const waiting = "Reading the new-lead default…";
+    expect(byTestId(f.tree, "kontor-new-lsa-problem")?.props.children).toBe(waiting);
+    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props).toMatchObject({ disabled: true, accessibilityHint: waiting, accessibilityState: { disabled: true }, "aria-disabled": true });
+    model.settings = ready();
+    await settle(); f.render();
+    (byTestId(f.tree, "kontor-new-lsa-topic")!.props.onChangeText as (value: string) => void)(""); f.render();
+    const actual = "Type a topic of at least 3 characters.";
+    expect(byTestId(f.tree, "kontor-new-lsa-problem")?.props.children).toBe(actual);
+    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props).toMatchObject({ disabled: true, accessibilityHint: actual, accessibilityState: { disabled: true }, "aria-disabled": true });
+  });
+
+  it("names the model-settings read through a desk change for a chosen Codex model with feature values", async () => {
+    model.settings = ready({ provider: "codex", model: "gpt-6-astra", effort: "xhigh", featureValues: { service_tier: "priority" } });
+    const reads: ((value: { features: CreateFeature[]; problem: string | null }) => void)[] = [];
+    model.rpc["sessions.create-features"] = vi.fn(() => new Promise((resolve) => { reads.push(resolve); }));
+    const second = { ...OPTIONS.desks[0]!, projectId: "prj-tickets", project: "DESK • TICKETS", desk: "TICKETS", kind: "tickets" as const };
+    const desks = [...OPTIONS.desks, second];
+    let options: Parameters<typeof NewLsaForm>[0]["options"] = { status: "ready", options: { ...OPTIONS, desks } };
+    const f = mount(() => NewLsaForm(formProps({ options })), {});
+    expect(reads).toHaveLength(1);
+    reads.shift()!({ features: FEATURES, problem: null }); await settle(); f.render();
+    (byTestId(f.tree, "kontor-new-lsa-topic")!.props.onChangeText as (value: string) => void)("Route review"); f.render();
+    // A desk change re-reads this model's settings; the chosen model and its values stay put while that read is pending.
+    press(byLabel(f.tree, "TICKETS")); f.render();
+    options = { status: "ready", options: { ...OPTIONS, desks, catalogProjectId: "prj-tickets" } }; f.render();
+    expect(reads).toHaveLength(1);
+    const waiting = "Reading this model's settings…";
+    expect(byTestId(f.tree, "kontor-new-lsa-problem")?.props.children).toBe(waiting);
+    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props).toMatchObject({ disabled: true, accessibilityHint: waiting, accessibilityState: { disabled: true }, "aria-disabled": true });
+    reads.shift()!({ features: [], problem: null }); await settle(); f.render();
+    const actual = "Setting service_tier is not offered for this model.";
+    expect(byTestId(f.tree, "kontor-new-lsa-problem")?.props.children).toBe(actual);
+    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props).toMatchObject({ disabled: true, accessibilityHint: actual, accessibilityState: { disabled: true }, "aria-disabled": true });
+  });
+
   it("sends the source session alone, never a pin, when this host has no saved summaries", async () => {
     const source = sessionEntry("agent-src", { title: "Route review" });
     const f = mount(NewLsaForm, formProps({ sources: [source] }));
@@ -456,14 +511,14 @@ describe("Model & settings", () => {
     expect(levels()).toEqual(["High", "XHigh ✓"]);
     expect(byTestId(p.tree, "kontor-model-effort")).toBeUndefined();
     expect(text(p.tree).split("\n")).not.toContain("Effort");
-    expect(opener(p.tree, "kontor-model-permissions")?.props).toMatchObject({ accessibilityLabel: "Permissions: Default permissions", "aria-expanded": false });
+    expect(opener(p.tree, "kontor-model-permissions")?.props).toMatchObject({ accessibilityLabel: "Mode: Default permissions", "aria-expanded": false });
     expect(byLabel(p.tree, "Speed")?.props.accessibilityRole).toBe("radiogroup");
     expect(byLabel(p.tree, "Fast")).toBeDefined();
     press(byLabel(p.tree, "High")); p.render();
     expect(levels()).toEqual(["High ✓", "XHigh"]);
     press(opener(p.tree, "kontor-model-permissions")); p.render();
     expect(levels()).toEqual(["High ✓", "XHigh"]);
-    expect(byLabel(p.tree, "Full access ⚠")).toBeDefined();
+    expect(byLabel(p.tree, "Full access")).toBeDefined();
     const order = p.tree.filter((node) => (node.props.accessibilityRole === "radiogroup" && ["Effort", "Speed"].includes(String(node.props.accessibilityLabel)))
       || (node.props.accessibilityRole === "button" && node.props.testID === "kontor-model-permissions") || node.props.accessibilityRole === "switch")
       .map((node) => String(node.props.testID ?? node.props.accessibilityLabel));
@@ -505,6 +560,36 @@ describe("Model & settings", () => {
     expect(onUse).toHaveBeenCalledExactlyOnceWith({ provider: "codex", model: "gpt-6-astra", effort: "xhigh", modeId: "auto", featureValues: {} });
   });
 
+  it("shows every route under a vendor chip, each keeping its own route and its own harness's rows", () => {
+    // The filtering itself is covered by provider-catalog.test.ts; this asserts the picker never merges two routes
+    // that legitimately offer one vendor: DeepSeek on its harness and on OpenCode, GLM on its agent and on OpenCode.
+    const deepseek = { ...OPENCODE, id: "deepseek-harness", label: "DeepSeek Harness", models: [{ id: "deepseek-flash", label: "DeepSeek Flash", efforts: [], defaultEffort: null }] };
+    const glm = { ...OPENCODE, id: "glm-acp-agent", label: "GLM Agent", models: [{ id: "glm-5.3", label: "GLM 5.3", efforts: [], defaultEffort: null }] };
+    const opencode = { ...OPENCODE, models: [
+      { id: "deepseek/deepseek-flash", label: "DeepSeek Flash", efforts: [], defaultEffort: null },
+      { id: "zai-coding-plan/glm-5.3", label: "GLM 5.3", efforts: [], defaultEffort: null }] };
+    const p = mount(ModelPicker, pickerProps({ providers: [deepseek, glm, opencode], value: null }));
+    const rows = () => p.tree.filter((node) => String(node.props.testID ?? "").startsWith("kontor-model-row-")).map((node) => node.props.testID);
+    expect(byTestId(p.tree, "kontor-model-vendor-deepseek")?.props.accessibilityLabel).toBe("DeepSeek, 2 models");
+    expect(byTestId(p.tree, "kontor-model-vendor-zai")?.props.accessibilityLabel).toBe("Z.AI, 2 models");
+    expect(rows()).toEqual(["kontor-model-row-deepseek-harness/deepseek-flash", "kontor-model-row-opencode/deepseek/deepseek-flash"]);
+    expect(text(p.tree)).toContain("DeepSeek Harness");
+    expect(text(p.tree)).toContain("OpenCode");
+    press(byTestId(p.tree, "kontor-model-vendor-zai")); p.render();
+    expect(rows()).toEqual(["kontor-model-row-glm-acp-agent/glm-5.3", "kontor-model-row-opencode/zai-coding-plan/glm-5.3"]);
+    expect(byTestId(p.tree, "kontor-model-row-opencode/zai-coding-plan/glm-5.3")?.props.accessibilityLabel).toBe("GLM 5.3, zai-coding-plan/glm-5.3, via OpenCode");
+    expect(byTestId(p.tree, "kontor-model-row-glm-acp-agent/glm-5.3")?.props.accessibilityLabel).toBe("GLM 5.3, glm-5.3, via GLM Agent");
+  });
+
+  it("states a route's problem where its models would be, and offers none of them", () => {
+    const broken = { ...OPENCODE, available: false, status: "error" as const, models: [],
+      note: "Provider error: opencode: OpenCode config /fixture/opencode.json is not valid JSONC. Its models are withheld rather than shown from an unstated list." };
+    const p = mount(ModelPicker, pickerProps({ providers: [CODEX, broken] }));
+    expect(byTestId(p.tree, "kontor-model-withheld-opencode")?.props.children).toContain("is not valid JSONC");
+    expect(p.tree.filter((node) => String(node.props.testID ?? "").startsWith("kontor-model-row-opencode/"))).toEqual([]);
+    expect(byTestId(p.tree, "kontor-model-vendor-deepseek")).toBeUndefined();
+  });
+
   it("labels the unknown-vendor tile Other under its mark and speaks the full name", () => {
     const p = mount(ModelPicker, pickerProps({ providers: [CLAUDE, CODEX, { ...OPENCODE, models: [...OPENCODE.models, { id: "nemo/mystery-1", label: "Mystery 1", efforts: [], defaultEffort: null }] }] }));
     const tile = byTestId(p.tree, "kontor-model-vendor-unknown")!;
@@ -518,9 +603,9 @@ describe("Model & settings", () => {
     await settle(); p.render();
     press(byLabel(p.tree, "Fast")); p.render();
     press(p.tree.find((node) => node.props.accessibilityRole === "switch" && node.props.accessibilityLabel === "Plan")); p.render();
-    expect(byLabel(p.tree, "Full access ⚠")).toBeUndefined();
+    expect(byLabel(p.tree, "Full access")).toBeUndefined();
     press(opener(p.tree, "kontor-model-permissions")); p.render();
-    press(byLabel(p.tree, "Full access ⚠")); p.render();
+    press(byLabel(p.tree, "Full access")); p.render();
     expect(byTestId(p.tree, "kontor-model-danger")).toBeDefined();
     expect(footer(p.tree, "kontor-model-use")).toEqual(["Cancel", "kontor-model-use"]);
     expect(byTestId(p.tree, "kontor-model-use")?.props.accessibilityLabel).toBe("Use A6 · XHigh");
@@ -596,7 +681,7 @@ describe("Model & settings", () => {
     press(byLabel(p.tree, "Fast")); p.render();
     press(p.tree.find((node) => node.props.accessibilityRole === "switch" && node.props.accessibilityLabel === "Plan")); p.render();
     press(opener(p.tree, "kontor-model-permissions")); p.render();
-    press(byLabel(p.tree, "Full access ⚠")); p.render();
+    press(byLabel(p.tree, "Full access")); p.render();
     press(byTestId(p.tree, "kontor-model-row-codex/gpt-6-astra")); p.render(); await settle(); p.render();
     press(byTestId(p.tree, "kontor-model-use"));
     expect(onUse).toHaveBeenLastCalledWith({ provider: "codex", model: "gpt-6-astra", effort: "high", modeId: "full-access", featureValues: { service_tier: "priority", plan_mode: true } });
@@ -643,8 +728,8 @@ describe("Model & settings", () => {
     const onUse = vi.fn();
     const p = mount(ModelPicker, pickerProps({ onUse, permissions: { inherited: "full-access", provider: "codex" }, value: { provider: "codex", model: "gpt-6-astra", effort: "xhigh", modeId: null, featureValues: {} } }));
     const block = elements(byTestId(p.tree, "kontor-model-permissions-inherited")!.props.children as ReactNode);
-    expect(text(block)).toBe("Permissions\nFull access ⚠ · Codex\nInherited from the seat; takeover never changes permissions.");
-    expect(byLabel(p.tree, "Permissions")).toBeUndefined();
+    expect(text(block)).toBe("Mode\nFull access · Codex\nOperating mode is inherited from the source. Permission settings are separate.");
+    expect(byLabel(p.tree, "Mode")).toBeUndefined();
     expect(p.tree.some((node) => node.props.accessibilityRole === "radio" && ["Default permissions", "Full access ⚠"].includes(String(node.props.accessibilityLabel)))).toBe(false);
     press(byTestId(p.tree, "kontor-model-row-codex/gpt-6.1-sol")); p.render();
     press(byTestId(p.tree, "kontor-model-use"));
@@ -655,8 +740,8 @@ describe("Model & settings", () => {
   it("refuses a seat whose permission mode was never reported", () => {
     const onUse = vi.fn();
     const p = mount(ModelPicker, pickerProps({ onUse, permissions: { inherited: null, provider: "codex" }, value: { provider: "codex", model: "gpt-6-astra", effort: "xhigh", modeId: null, featureValues: {} } }));
-    expect(text(elements(byTestId(p.tree, "kontor-model-permissions-inherited")!.props.children as ReactNode))).toBe("Permissions\nInherited (unknown) · Codex\nInherited from the seat; takeover never changes permissions.");
-    expect(byTestId(p.tree, "kontor-model-problem")?.props.children).toBe("Codex cannot keep this seat's permissions: its permission mode was not reported, so the new session's permissions cannot be confirmed.");
+    expect(text(elements(byTestId(p.tree, "kontor-model-permissions-inherited")!.props.children as ReactNode))).toBe("Mode\nInherited (unknown) · Codex\nOperating mode is inherited from the source. Permission settings are separate.");
+    expect(byTestId(p.tree, "kontor-model-problem")?.props.children).toBe("Codex: the source operating mode was not reported, so its inherited mode cannot be confirmed.");
     press(byTestId(p.tree, "kontor-model-use"));
     expect(onUse).not.toHaveBeenCalled();
   });
@@ -665,7 +750,7 @@ describe("Model & settings", () => {
     const p = mount(ModelPicker, pickerProps());
     expect(byTestId(p.tree, "kontor-model-permissions-inherited")).toBeUndefined();
     press(opener(p.tree, "kontor-model-permissions")); p.render();
-    expect(byLabel(p.tree, "Permissions")?.props.accessibilityRole).toBe("radiogroup");
+    expect(byLabel(p.tree, "Mode")?.props.accessibilityRole).toBe("radiogroup");
     expect(byLabel(p.tree, "Default permissions")?.props["aria-checked"]).toBe(true);
   });
 
@@ -685,7 +770,7 @@ describe("Model & settings", () => {
     expect(chosen.props).toMatchObject({ role: "group", accessibilityLabel: "Selected model" });
     expect(children.indexOf(chosen)).toBeLessThan(children.indexOf(list));
     expect(inChosen.findIndex((node) => node.props.label === "Effort")).toBeGreaterThan(inChosen.indexOf(byTestId(inChosen, "kontor-model-selected")!));
-    for (const label of ["Speed", "Permissions: Default permissions"]) {
+    for (const label of ["Speed", "Mode: Default permissions"]) {
       expect(inList.some((node) => node.props.accessibilityLabel === label)).toBe(false);
       expect(inSettings.some((node) => node.props.accessibilityLabel === label)).toBe(true);
     }

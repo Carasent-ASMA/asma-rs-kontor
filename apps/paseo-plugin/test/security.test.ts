@@ -66,6 +66,8 @@ const clientFiles = [
   "../client/kontord-copy.ts",
   "../client/kontord-banner.tsx",
   "../client/use-kontor-status.ts",
+  "../client/use-work-catalog.ts",
+  "../client/catalog-status.tsx",
   "../index.client.tsx",
   "../client/return-control.ts",
   "../client/session-actions.ts",
@@ -155,8 +157,34 @@ describe("kontord status probe", () => {
   it("is registered whatever the floor, reports it, and is stopped with the worker", () => {
     const entry = source("../index.server.ts");
     expect(entry).toContain("const stopStatus = contributeKontorStatus(server, floor.enabled);");
+    expect(entry).toContain("const stopCatalog = contributeWorkCatalog(server);");
     expect(entry).toContain("const stopHooks = floor.enabled ? contribute(server) : () => {};");
-    expect(entry).toContain("return () => { stopSources(); stopStatus(); stopHooks(); };");
+    expect(entry).toContain("const stopPlacement = contributePlacement(server, floor.enabled);");
+    expect(entry).toContain("return () => { stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); };");
+  });
+});
+
+describe("shared catalog consumption", () => {
+  const text = source("../server/work-catalog.ts");
+
+  it("starts only the configured observer and names the four catalog tools", () => {
+    expect(text.match(/spawn\(/g)).toHaveLength(1);
+    expect(text).toContain(`["--state-root", config.stateRoot, "--credential-tier", DEFAULT_CREDENTIAL_TIER, ...(config.serveProfile ? ["--serve-profile", config.serveProfile] : [])]`);
+    expect(text).toContain("spawn(config.mcpCommand, args, {");
+    expect(text).not.toMatch(/shell:/);
+    expect([...new Set(text.match(/kontor_[a-z_]+/g))].sort()).toEqual(["kontor_work_catalog_entries", "kontor_work_catalog_native_inventory", "kontor_work_catalog_native_status", "kontor_work_catalog_sources"]);
+  });
+
+  it("never opens the daemon database, credential or a network connection", () => {
+    expect(text).not.toMatch(/["'](?:admin|operator)["']|credentials\.json|KONTOR_AUTH|daemon-keypair/);
+    expect(text).not.toMatch(/catalog\.db|kontor\.db|node:http|node:net|fetch\(/);
+    expect(text).toContain(`env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" }`);
+    expect(text).toContain(`stdio: ["pipe", "pipe", "ignore"]`);
+    expect(text).toContain(`child.kill("SIGKILL")`);
+    // Its one write is the plugin-owned snapshot inside the plugin config directory.
+    expect(text).toContain("WORK_CATALOG_SNAPSHOT_FILE");
+    expect(text).toContain("await writeFile(temporary, bytes, { mode: 0o600 });");
+    expect(text).not.toMatch(/writeFile\([^,]*read-sources|writeFile\([^,]*settings/);
   });
 });
 
@@ -174,6 +202,29 @@ describe("bounded session create", () => {
   it("only reads the operator's create switch", () => {
     expect(text).toContain('readFloor(file, "create")');
     expect(text).not.toMatch(/(?:open|writeFile|rename|rm)\((?:file|switchFile)\b/);
+  });
+
+  it("resolves an absolute trusted asma executable instead of spawning a bare command", () => {
+    expect(text).not.toContain('execute("asma"');
+    expect(text).toContain("resolveAsmaCommand");
+  });
+});
+
+describe("trusted ASMA executable resolver", () => {
+  const text = source("../server/asma-cli.ts");
+
+  it("checks an absolute executable and opens no shell or child process", () => {
+    expect(text).toContain("constants.X_OK");
+    expect(text).toContain("isAbsolute(configured)");
+    expect(text).not.toMatch(/node:child_process|execFile|spawn\(|exec\(|shell:/);
+  });
+
+  it("keeps the plan-export caller on the trusted executable with its fixed limits", () => {
+    const read = source("../server/read-sources.ts");
+    expect(read).not.toContain('execute("asma"');
+    expect(read).toContain("await resolveAsmaCommand()");
+    expect(read).toContain("timeout: 15_000, maxBuffer: MAX_BYTES");
+    expect(read).toContain("const MAX_BYTES = 2 * 1024 * 1024;");
   });
 });
 
