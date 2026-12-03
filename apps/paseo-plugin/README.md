@@ -1247,7 +1247,7 @@ Markdown, a graph or records. Every exact `sources.read` parses the same exact
 file bytes. This repairs omitted catalog metadata in both projections without
 editing the catalog. A catalog/frontmatter workstream conflict disables automatic
 association and appears in Source details. The registry is read separately from
-`config/orchestration/workstreams.json` in `KONTOR_PLUGIN_ASMA_WORKSPACE` on each
+`config/orchestration/workstreams.yml` in `KONTOR_PLUGIN_ASMA_WORKSPACE` on each
 catalog refresh. Missing registry configuration is reported; no roster is hard-coded.
 
 The operator can configure registry resolution without changing the daemon environment:

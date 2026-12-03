@@ -2776,21 +2776,28 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
     const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
     const { join } = await import("node:path"); const { tmpdir } = await import("node:os");
     const { readWorkstreamRegistry } = await import("../server/read-sources");
+    const { stringify } = await import("yaml");
     const root = await mkdtemp(join(tmpdir(), "kontor-registry-options-"));
     try {
       await mkdir(join(root, "plugin-config/kontor"), { recursive: true });
       await mkdir(join(root, "config/orchestration"), { recursive: true });
       await writeFile(join(root, "plugin-config/kontor/registry.json"), JSON.stringify({ workspaceRoot: root }));
-      await writeFile(join(root, "config/orchestration/workstreams.json"), JSON.stringify({ schema_version: 1, workstreams: { access: { name: "Access" }, reporting: { name: "Reporting" } }, desks: { "pr-review-desk": { name: "Review" }, "adam-adhoc": { name: "Adam" } } }));
+      const keys = ["access", "reporting", ...Array.from({ length: 25 }, (_, i) => `workstream-${String(i + 3).padStart(2, "0")}`)];
+      await writeFile(join(root, "config/orchestration/workstreams.yml"), stringify({ schema_version: 1,
+        workstreams: Object.fromEntries(keys.map(key => [key, { name: key }])),
+        desks: { "pr-review-desk": { name: "Review" }, "adam-adhoc": { name: "Adam" }, support: { name: "Support" } } }));
       vi.stubEnv("PASEO_HOME", root); vi.stubEnv("KONTOR_PLUGIN_ASMA_WORKSPACE", "");
       const registry = await readWorkstreamRegistry();
+      expect(registry.diagnostics).toEqual([]);
+      expect(registry.revision).toMatch(/^[a-f0-9]{64}$/);
+      expect(Object.keys(registry.workstreams)).toHaveLength(27);
       directory.state = { ...emptyDirectoryState(), entries: [], status: "ready", live: true, inventoryComplete: true };
       patchSessionView("host-a", { query: "", advancedOpen: true, ...toolbarOpenPatch(true) });
       renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [], workstreamReads: {}, workstreamRegistry: registry });
       if (compact) openMobileFilters();
-      for (const key of ["access", "reporting"]) expect(choiceFacts(key)).toContain("0 sessions");
-      expect(selector().options.map((option) => option.key)).toEqual(["access", "reporting"]);
-      expect(Object.keys(registry.desks)).toHaveLength(2);
+      for (const key of keys) expect(choiceFacts(key)).toContain("0 sessions");
+      expect(selector().options.map((option) => option.key)).toEqual(keys);
+      expect(Object.keys(registry.desks)).toEqual(["pr-review-desk", "adam-adhoc", "support"]);
     } finally { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); }
   });
   it.each([true, false])("renders unknown session counts when catalog rows carry no labels (compact=%s)", async (compact) => {
