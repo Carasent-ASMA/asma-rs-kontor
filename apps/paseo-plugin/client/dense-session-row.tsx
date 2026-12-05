@@ -5,7 +5,7 @@ import { useActionHelp } from "./control-help";
 import { spaceActivates, type Colors } from "./page-controls";
 import type { DirectoryEntry } from "./session-directory";
 import { sessionState, STATE_LABELS } from "./session-organization";
-import { compactAge, lastActivity, rowOrigin, recordedChildUsageCompact, tokenTotals, type SessionTotals } from "./session-row-format";
+import { compactAge, lastActivity, rowOrigin, recordedChildUsageCompact, tokenTotals, type OriginTime, type SessionTotals } from "./session-row-format";
 import { SessionStateMarker } from "./session-state-marker";
 import { readableInk } from "./session-status-ink";
 import { exactTime, parseTime, type Clock } from "./session-time";
@@ -60,10 +60,12 @@ export const rowTimes = (entry: DirectoryEntry, opened: number | null, clock: Cl
  * Holding the row body enters selection, holding the state icon explains it, and double-tapping the state icon also
  * enters selection without opening the session.
  */
-export function DenseSessionRow({ entry, colors, clock, opened, current = false, highlighted = false, totals, note = null, spokenDetail = null, mode = { kind: "open" }, onPress, onSelectStart, testID }: {
+export function DenseSessionRow({ entry, colors, clock, opened, originTime, current = false, highlighted = false, totals, note = null, spokenDetail = null, mode = { kind: "open" }, onPress, onSelectStart, testID }: {
   entry: DirectoryEntry; colors: Colors; clock: Clock;
   /** When this device last opened the session from Kontor; null when it never did. */
   opened: number | null;
+  /** The time the origin line shows; a list sorted by the last prompt shows `asked`. Absent is `upd` from metadata. */
+  originTime?: OriginTime;
   /** The session this surface was opened from. */
   current?: boolean;
   /** The result a user asked to see in the tree. */
@@ -80,7 +82,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, current = false,
   testID?: string;
 }) {
   const state = sessionState(entry);
-  const { title, origin } = rowOrigin(entry, clock.now);
+  const { title, origin } = rowOrigin(entry, clock.now, originTime);
   const model = rowModel(entry);
   const tokens = tokenTotals(totals);
   const recordedChild = recordedChildUsageCompact(totals);

@@ -727,7 +727,7 @@ describe("Start or switch sheet", () => {
     expect(rowIds(s.tree)).toEqual(["done"]);
   });
 
-  it("orders Last activity by the last prompt or running turn, never by metadata updates", () => {
+  it("orders Last activity by the last prompt, never by a running turn or metadata updates, and keeps a turn-only session listed", () => {
     const at = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
     const s = sheet({ directory: directory([
       prompted("prompted-3h", NOW - 180 * 60_000, { updatedAt: at(0) }),
@@ -736,19 +736,108 @@ describe("Start or switch sheet", () => {
       sessionEntry("renamed-only", { updatedAt: at(0) }),
     ]) });
     choose(s, "kontor-switch-state-activity");
-    expect(rowIds(s.tree)).toEqual(["turn-1h", "prompted-2h", "prompted-3h"]);
+    expect(rowIds(s.tree)).toEqual(["prompted-2h", "prompted-3h", "turn-1h"]);
     expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("3 of 3");
+  });
+
+  describe("ASMA-9237 stable Last activity", () => {
+    const at = (ms: number) => new Date(ms).toISOString();
+    const origin = (s: ReturnType<typeof sheet>, id: string) => byTestId(within(s.tree, `session-row-${id}`), "session-row-origin")?.props.children;
+    // A minute-aligned start, so the shared clock's first tick lands just after a minute.
+    const start = () => { vi.useFakeTimers(); vi.setSystemTime(NOW); };
+    const seats = (patch: Record<string, Partial<DirectoryEntry>> = {}) => [
+      prompted("a", NOW - 60_000, patch.a), prompted("b", NOW - 120_000, patch.b), prompted("c", NOW - 180_000, { status: "running", ...patch.c }),
+    ].map((entry) => ({ ...entry, ...patch[entry.id] }));
+
+    it("a running turn starting now leaves the row where it is", () => {
+      start();
+      try {
+        const s = sheet({ sidebar: true, directory: directory(seats()) });
+        expect(rowIds(s.tree)).toEqual(["a", "b", "c"]);
+        s.props.directory = directory(seats({ c: { activeTurnStartedAt: at(NOW) } })); s.render();
+        expect(rowIds(s.tree)).toEqual(["a", "b", "c"]);
+        vi.advanceTimersByTime(5 * 60_000); s.render();
+        expect(rowIds(s.tree)).toEqual(["a", "b", "c"]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("a new prompt moves a shown row only after the hold, while the count and arrivals stay live", () => {
+      start();
+      try {
+        const s = sheet({ sidebar: true, directory: complete(seats()) });
+        s.props.directory = complete([...seats({ c: { lastUserMessageAt: at(NOW) } }), prompted("new", NOW - 1000)]); s.render();
+        // The asked row holds its place; the new session is listed at once, on top, and counted.
+        expect(rowIds(s.tree)).toEqual(["new", "a", "b", "c"]);
+        expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("4 of 4");
+        vi.advanceTimersByTime(30_000); s.render();
+        expect(rowIds(s.tree)).toEqual(["new", "a", "b", "c"]);
+        vi.advanceTimersByTime(31_000); s.render();
+        expect(rowIds(s.tree)).toEqual(["c", "new", "a", "b"]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("a state, search or Show more change re-sorts at once", () => {
+      start();
+      try {
+        const s = sheet({ sidebar: true, directory: directory(seats()) });
+        s.props.directory = directory(seats({ c: { lastUserMessageAt: at(NOW) } })); s.render();
+        expect(rowIds(s.tree)).toEqual(["a", "b", "c"]);
+        choose(s, "kontor-switch-state-running"); choose(s, "kontor-switch-state-activity");
+        expect(rowIds(s.tree)).toEqual(["c", "a", "b"]);
+        s.props.directory = directory(seats({ c: { lastUserMessageAt: at(NOW) }, b: { lastUserMessageAt: at(NOW + 1) } })); s.render();
+        expect(rowIds(s.tree)).toEqual(["c", "a", "b"]);
+        search(s, "session");
+        expect(rowIds(s.tree)).toEqual(["b", "c", "a"]);
+        // Show more: the 20th shown row is asked again, holds, and moves when the list is revealed.
+        const many = (asked?: string) => Array.from({ length: 22 }, (_, index) => prompted(`s${index}`, `s${index}` === asked ? NOW : NOW - (index + 1) * 60_000));
+        search(s, ""); s.props.directory = directory(many()); s.render();
+        s.props.directory = directory(many("s19")); s.render();
+        expect(rowIds(s.tree).indexOf("s19")).toBe(19);
+        press(action(s.tree, "Show 2 more")); s.render();
+        expect(rowIds(s.tree).slice(0, 2)).toEqual(["s19", "s0"]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("only Last activity holds: under Recent an opened session moves to the top at once, inside the hold window", () => {
+      start();
+      try {
+        const entries = seats();
+        recordVisit("host-a", "b", NOW - 3 * 60_000); recordVisit("host-a", "a", NOW - 2 * 60_000);
+        const s = sheet({ directory: directory(entries), onOpen: (entry: DirectoryEntry) => recordVisit("host-a", entry.id) });
+        expect(rowIds(s.tree)).toEqual(["a", "b"]);
+        press(byTestId(within(s.tree, "session-row-b"), "session-row-body")); s.render();
+        expect(rowIds(s.tree)).toEqual(["b", "a"]);
+        // The same draw window under Last activity: an existing row asked again holds its place.
+        choose(s, "kontor-switch-state-activity");
+        expect(rowIds(s.tree)).toEqual(["a", "b", "c"]);
+        s.props.directory = directory(seats({ c: { lastUserMessageAt: at(NOW) } })); s.render();
+        expect(rowIds(s.tree)).toEqual(["a", "b", "c"]);
+      } finally { vi.useRealTimers(); }
+    });
+
+    it("rows say when they were last asked only in Last activity", () => {
+      start();
+      try {
+        const s = sheet({ sidebar: true, directory: directory([prompted("a", NOW - 5 * 60_000, { title: "LSA • ADHOC • topic", updatedAt: at(NOW - 2 * 60_000) }), sessionEntry("turn", { status: "running", title: "LSA • ADHOC • turn", activeTurnStartedAt: at(NOW), updatedAt: at(NOW - 60_000) })]) });
+        expect(origin(s, "a")).toMatch(/· asked 5m$/);
+        expect(origin(s, "turn")).not.toMatch(/asked|upd/);
+        choose(s, "kontor-switch-state-running");
+        expect(origin(s, "turn")).toMatch(/· upd 1m$/);
+        choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-all");
+        expect(origin(s, "a")).toMatch(/· upd 2m$/);
+      } finally { vi.useRealTimers(); }
+    });
   });
 
   describe("ASMA-9126 opening state", () => {
     const at = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
     const entries = [prompted("prompted-3h", NOW - 180 * 60_000), sessionEntry("turn-1h", { status: "running", activeTurnStartedAt: at(60) }), prompted("prompted-2h", NOW - 120 * 60_000), sessionEntry("never-prompted")];
     const selected = (s: ReturnType<typeof sheet>) => { measure(s, 600); return tiles(s).filter((node) => node.props.selected).map((node) => node.props.testID); };
-    it("the sidebar opens on Last activity, newest activity first", () => {
+    it("the sidebar opens on Last activity, newest prompt first", () => {
       const s = sheet({ sidebar: true, directory: directory(entries) });
       expect(selected(s)).toEqual(["kontor-switch-state-activity"]);
       expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("Last activity sessions");
-      expect(rowIds(s.tree)).toEqual(["turn-1h", "prompted-2h", "prompted-3h"]);
+      expect(rowIds(s.tree)).toEqual(["prompted-2h", "prompted-3h", "turn-1h"]);
     });
     it("the switcher still opens on Last visited", () => {
       expect(selected(sheet({ directory: directory(entries) }))).toEqual(["kontor-switch-state-recent"]);
