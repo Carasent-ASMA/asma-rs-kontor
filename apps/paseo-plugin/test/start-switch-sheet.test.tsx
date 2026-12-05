@@ -798,6 +798,23 @@ describe("Start or switch sheet", () => {
       } finally { vi.useRealTimers(); }
     });
 
+    it("only Last activity holds: under Recent an opened session moves to the top at once, inside the hold window", () => {
+      start();
+      try {
+        const entries = seats();
+        recordVisit("host-a", "b", NOW - 3 * 60_000); recordVisit("host-a", "a", NOW - 2 * 60_000);
+        const s = sheet({ directory: directory(entries), onOpen: (entry: DirectoryEntry) => recordVisit("host-a", entry.id) });
+        expect(rowIds(s.tree)).toEqual(["a", "b"]);
+        press(byTestId(within(s.tree, "session-row-b"), "session-row-body")); s.render();
+        expect(rowIds(s.tree)).toEqual(["b", "a"]);
+        // The same draw window under Last activity: an existing row asked again holds its place.
+        choose(s, "kontor-switch-state-activity");
+        expect(rowIds(s.tree)).toEqual(["a", "b", "c"]);
+        s.props.directory = directory(seats({ c: { lastUserMessageAt: at(NOW) } })); s.render();
+        expect(rowIds(s.tree)).toEqual(["a", "b", "c"]);
+      } finally { vi.useRealTimers(); }
+    });
+
     it("rows say when they were last asked only in Last activity", () => {
       start();
       try {

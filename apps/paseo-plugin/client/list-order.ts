@@ -1,4 +1,7 @@
-/** How long a list keeps its rows where they are before it re-sorts them. */
+/**
+ * The least time a list keeps its rows where they are before it re-sorts them. A list judged on a clock that moves
+ * once a minute re-sorts at the first tick past it, so 30–90 s after the order was taken.
+ */
 export const ORDER_HOLD_MS = 30_000;
 
 /** The order a list last showed, the view it showed it for, and when that order was last taken fresh. */

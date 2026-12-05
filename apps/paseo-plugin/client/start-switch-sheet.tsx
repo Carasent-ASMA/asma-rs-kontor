@@ -283,13 +283,14 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const freshness = nativeFreshnessLabel({ hostStatus, status: directory.status, live: directory.live, source: directory.source, inventoryComplete: directory.inventoryComplete });
   const counts = startSwitchCounts(archive.directory, freshness, { query, recent: recentIds, favorites: preferences.favorites });
   const listed = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, revealed), total = listed.total;
-  // Shown rows hold their places for ORDER_HOLD_MS, so a refresh never moves one under the pointer; arrivals and
-  // departures show at once, and a state, search or Show more change re-sorts at once. The order is read from the
+  // Last activity's shown rows hold their places, so a refresh never moves one under the pointer; arrivals and
+  // departures show at once, and a state, search or Show more change re-sorts at once. Every other state keeps the
+  // live order: Recent must move a session the operator just opened to the top at once. The order is read from the
   // last committed draw and stored after commit, so a draw React discards leaves no trace.
-  // ponytail: the shared clock moves once a minute, so a held move lands at the first tick at least ORDER_HOLD_MS
-  // after the order was taken (30–90 s); add a hold-expiry timer if that ever reads as slow.
+  // ponytail: ORDER_HOLD_MS (30 s) is the floor. The hold is judged on the shared clock, which moves once a minute,
+  // so a held move lands 30–90 s after the order was taken; add a hold-expiry timer if that ever reads as slow.
   const order = useRef<HeldOrder | null>(null);
-  const held = heldOrder(order.current, listed.rows.map((entry) => entry.id), JSON.stringify([status, query, revealed]), clock.now);
+  const held = heldOrder(status === "activity" ? order.current : null, listed.rows.map((entry) => entry.id), JSON.stringify([status, query, revealed]), clock.now);
   useEffect(() => { order.current = held; });
   const listedById = new Map(listed.rows.map((entry) => [entry.id, entry]));
   const rows = held.ids.map((id) => listedById.get(id)!);
