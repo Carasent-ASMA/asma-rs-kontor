@@ -43,14 +43,36 @@ describe("last activity", () => {
     expect(byLastActivity([quiet, renamed, busy]).map((row) => row.id)).toEqual(["busy", "renamed", "marked-unread"]);
   });
 
-  it("orders newest first and keeps sessions without activity last, in their order", () => {
+  it("orders newest prompt first and keeps sessions without a prompt last, in their order", () => {
     const rows = [
       { id: "none-1", ...entry },
       { id: "old", ...entry, lastUserMessageAt: "2026-10-20T00:00:00Z" },
       { id: "none-2", ...entry },
-      { id: "new", ...entry, activeTurnStartedAt: "2026-10-25T21:00:00Z" },
+      { id: "new", ...entry, lastUserMessageAt: "2026-10-25T21:00:00Z" },
     ];
     expect(byLastActivity(rows).map((row) => row.id)).toEqual(["new", "old", "none-1", "none-2"]);
+  });
+
+  it("never lets a running turn lift a session above one asked more recently", () => {
+    const running = { id: "running", ...entry, activeTurnStartedAt: "2026-10-25T21:59:59Z", lastUserMessageAt: "2026-10-25T20:00:00Z" };
+    const asked = { id: "asked", ...entry, lastUserMessageAt: "2026-10-25T21:00:00Z" };
+    expect(byLastActivity([running, asked]).map((row) => row.id)).toEqual(["asked", "running"]);
+    // Membership still counts the running turn: both stay in Last activity.
+    expect(lastActivity(running)?.source).toBe("turn started");
+  });
+
+  it("puts sessions without a prompt after prompted ones in inventory order, even while running, and keeps ties in inventory order", () => {
+    const at = "2026-10-25T21:00:00Z";
+    const rows = [
+      { id: "turn-only-1", ...entry, activeTurnStartedAt: "2026-10-25T21:59:00Z" },
+      { id: "tie-1", ...entry, lastUserMessageAt: at },
+      { id: "none", ...entry },
+      { id: "tie-2", ...entry, lastUserMessageAt: at },
+      { id: "turn-only-2", ...entry, activeTurnStartedAt: "2026-10-25T21:58:00Z" },
+      { id: "older", ...entry, lastUserMessageAt: "2026-10-25T20:00:00Z" },
+    ];
+    expect(byLastActivity(rows).map((row) => row.id)).toEqual(["tie-1", "tie-2", "older", "turn-only-1", "none", "turn-only-2"]);
+    expect(byLastActivity([...rows].reverse()).map((row) => row.id)).toEqual(["tie-2", "tie-1", "older", "turn-only-2", "none", "turn-only-1"]);
   });
 });
 
@@ -162,6 +184,14 @@ describe("row title and origin", () => {
 
   it("moves a lead title's role and scope to the origin with desk, workspace and metadata age, naming a repeated value once", () => {
     expect(rowOrigin(entry, NOW)).toEqual({ title: "improve session switching", origin: ["LSA", "ADHOC", "ADAM", "upd 2m"] });
+  });
+
+  it("shows the last prompt's age as asked when asked to, and no time without a prompt", () => {
+    const asked = { ...(entry as object), lastUserMessageAt: "2026-10-25T21:55:00Z" } as never;
+    expect(rowOrigin(asked, NOW, "asked").origin).toEqual(["LSA", "ADHOC", "ADAM", "asked 5m"]);
+    expect(rowOrigin(asked, NOW, "updated").origin).toEqual(["LSA", "ADHOC", "ADAM", "upd 2m"]);
+    expect(rowOrigin(asked, NOW).origin).toEqual(["LSA", "ADHOC", "ADAM", "upd 2m"]);
+    expect(rowOrigin({ ...(entry as object), lastUserMessageAt: null } as never, NOW, "asked").origin).toEqual(["LSA", "ADHOC", "ADAM"]);
   });
 
   it("keeps any other title whole and leaves out what is not known", () => {

@@ -24,6 +24,7 @@ import { copySessionId, SessionActionsMenu, type SessionAction } from "./session
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { buildOrganizationTree, flattenOrganizationTree, sessionState } from "./session-organization";
 import { byLastActivity, totalsDetail, type SessionTotals } from "./session-row-format";
+import { heldOrder, type HeldOrder } from "./list-order";
 import { backgroundUnavailable, type SessionStateCount } from "./session-state-counts";
 import { SessionPulseContext, SessionStateMarker } from "./session-state-marker";
 import { startSwitchCounts, type SwitchView } from "./session-state-shortcuts";
@@ -114,8 +115,8 @@ export function switchRows(entries: readonly DirectoryEntry[], query: string, no
 
 /**
  * The switcher's list for one state: Last visited keeps its own order and search; every other state narrows the
- * non-archived sessions in place, Last activity newest first. `total` counts every match, `rows` the shown ones; the
- * rest are one Show more away, never silently dropped.
+ * non-archived sessions in place, Last activity by newest prompt. `total` counts every match, `rows` the shown ones;
+ * the rest are one Show more away, never silently dropped.
  */
 export function switchList(entries: readonly DirectoryEntry[], status: StatusFilter, query: string, now: number, record: RecentRecord, favorites: readonly string[], all = false): { rows: DirectoryEntry[]; total: number } {
   if (status === "recent") {
@@ -281,7 +282,17 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));
   const freshness = nativeFreshnessLabel({ hostStatus, status: directory.status, live: directory.live, source: directory.source, inventoryComplete: directory.inventoryComplete });
   const counts = startSwitchCounts(archive.directory, freshness, { query, recent: recentIds, favorites: preferences.favorites });
-  const { rows, total } = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, revealed);
+  const listed = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, revealed), total = listed.total;
+  // Shown rows hold their places for ORDER_HOLD_MS, so a refresh never moves one under the pointer; arrivals and
+  // departures show at once, and a state, search or Show more change re-sorts at once. The order is read from the
+  // last committed draw and stored after commit, so a draw React discards leaves no trace.
+  // ponytail: the shared clock moves once a minute, so a held move lands at the first tick at least ORDER_HOLD_MS
+  // after the order was taken (30–90 s); add a hold-expiry timer if that ever reads as slow.
+  const order = useRef<HeldOrder | null>(null);
+  const held = heldOrder(order.current, listed.rows.map((entry) => entry.id), JSON.stringify([status, query, revealed]), clock.now);
+  useEffect(() => { order.current = held; });
+  const listedById = new Map(listed.rows.map((entry) => [entry.id, entry]));
+  const rows = held.ids.map((id) => listedById.get(id)!);
   // Selection covers every known match, shown or not, and keeps its exact IDs when the state or search changes.
   const matches = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null).map((entry) => entry.id);
   const selection = useArchiveSelection(hostId, matches);
@@ -336,7 +347,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     ];
   };
   const row = (entry: DirectoryEntry, testID?: string) => {
-    const dense = <DenseSessionRow key={entry.id} testID={testID} entry={entry} colors={colors} clock={clock} opened={opened.get(entry.id) ?? null}
+    const dense = <DenseSessionRow key={entry.id} testID={testID} entry={entry} colors={colors} clock={clock} opened={opened.get(entry.id) ?? null} originTime={status === "activity" ? "asked" : undefined}
       current={entry.id === currentId} totals={totals.get(entry.id) ?? null} onSelectStart={entry.archivedAt === null ? () => select(entry) : undefined}
       mode={selection.selecting ? { kind: "select", selected: selection.selected.includes(entry.id), unavailable: entry.archivedAt !== null ? "Archived sessions are not selected." : null }
         : { kind: "open", actions: <SessionActionsMenu entry={entry} colors={colors} actions={actionsFor(entry)} /> }}
