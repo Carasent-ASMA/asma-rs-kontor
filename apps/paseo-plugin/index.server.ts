@@ -11,6 +11,7 @@ import { readTeamsSource } from "./shared/teams-source-snapshot";
 import { sourceCatalog, contributeReadSources } from "./server/read-sources";
 import { contributeSessionLifecycle } from "./server/session-lifecycle";
 import { contributeSessionQuestions } from "./server/session-questions";
+import { contributePinnedPermissionDisposition } from "./server/pinned-permission-disposition";
 import { contributeSessionCreate } from "./server/session-create";
 import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
@@ -24,6 +25,7 @@ export default function plugin(server: PluginServerContext): () => void {
   contributeTokenomics(server);
   contributeSessionLifecycle(server);
   contributeSessionQuestions(server);
+  const stopPinnedPermissions = contributePinnedPermissionDisposition(server);
   contributeProceduralTakeover(server);
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
   contributeSessionCreate(server);
@@ -48,5 +50,5 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopHooks = floor.enabled ? contribute(server) : () => {};
   // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
   const stopPlacement = contributePlacement(server, floor.enabled);
-  return () => { stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); };
+  return () => { stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); };
 }
