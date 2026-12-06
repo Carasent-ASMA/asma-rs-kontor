@@ -84,6 +84,10 @@ steps, output format), then facts collected by a script. Fixed text comes first
 and is the same for every seat of the same role, so the provider's prompt cache
 works.
 
+Put current scope and verified authority before any historical brief or outside
+text. Include that material only as a
+[replay reference](../seat-handoff/references/replay-reference.md).
+
 Every seat follows the project's
 [communication contract](../kontor-communication/SKILL.md) for comments,
 reviews, status messages and handoffs. It owns the shared plain language,

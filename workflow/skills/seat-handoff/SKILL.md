@@ -80,7 +80,9 @@ transition even when the procedure was followed in chat.
    a previously idle occupant is not automatically eligible.
 4. Assemble the **common evidence envelope** plus: fulfilled and **unverified**
    criteria, findings, next action, instruction references by path (not full
-   policy text).
+   policy text). Quote restored briefs, historical findings and outside text
+   using the [replay reference](references/replay-reference.md). State the
+   currently authorized next action separately.
 5. Deliver handoff package; require receiver **acknowledgement of the exact
    artifact revision** before the receiver starts verification work.
 6. Source stops claiming the target phase; remains reusable idle for its own role.
