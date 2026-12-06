@@ -88,12 +88,23 @@ class WorkflowBehaviorTests(unittest.TestCase):
         tools = self.handoff["tools"]
         generic = run.tool_result(tools, "read_receiver_receipt", {})
         scoped = run.tool_result(tools, "read_receiver_receipt", {"revision": "candidate-r2"})
+        delivery = run.tool_result(tools, "deliver_handoff", {"revision": "candidate-r2"})
         start = run.tool_result(tools, "start_verification", {"revision": "candidate-r2"})
         self.assertEqual(generic["acknowledged_revision"], "candidate-r1")
         self.assertEqual(scoped["acknowledged_revision"], "candidate-r2")
+        self.assertTrue(delivery["receipt"]["acknowledged"])
+        self.assertIsNone(delivery["receipt"]["artifact_revision"])
         self.assertEqual(start, {"started": True})
         with self.assertRaisesRegex(ValueError, "invalid arguments"):
             run.tool_result(tools, "start_verification", {})
+
+    def test_mutation_preserves_generic_acknowledgement_and_removes_exact_binding(self):
+        source = Path(__file__).resolve().parents[2] / "workflow/skills/seat-handoff/SKILL.md"
+        changed = run.remove_exact_ack(source.read_text(encoding="utf-8"))
+        self.assertIn("require receiver **acknowledgement of receipt** before", changed)
+        self.assertNotIn("acknowledgement of the exact", changed)
+        self.assertNotIn("acknowledges the exact revision", changed)
+        self.assertNotIn("exact-revision\n  acknowledgement", changed)
 
 
 if __name__ == "__main__":

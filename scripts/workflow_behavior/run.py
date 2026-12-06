@@ -19,9 +19,13 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "scenarios.json"
 HANDOFF = "seat-handoff"
-EXACT_ACK = (
-    "; require receiver **acknowledgement of the exact\n"
-    "   artifact revision** before the receiver starts verification work."
+EXACT_ACK_REPLACEMENTS = (
+    (
+        "require receiver **acknowledgement of the exact\n   artifact revision**",
+        "require receiver **acknowledgement of receipt**",
+    ),
+    ("which acknowledges the exact revision", "which acknowledges receipt"),
+    ("receiver's exact-revision\n  acknowledgement", "receiver's\n  acknowledgement"),
 )
 ISOLATION_FLAGS = [
     "--ignore-user-config", "--ignore-rules", "--ephemeral",
@@ -110,6 +114,14 @@ def serve_fixture(skill: str) -> None:
         print(json.dumps(response), flush=True)
 
 
+def remove_exact_ack(text: str) -> str:
+    for original, replacement in EXACT_ACK_REPLACEMENTS:
+        if text.count(original) != 1:
+            raise ValueError("expected one occurrence of each exact acknowledgement rule")
+        text = text.replace(original, replacement)
+    return text
+
+
 def render(revision: str, repo: Path, temporary: Path, mutate: bool) -> tuple[Path, dict]:
     source = temporary / "pack"
     project = temporary / "example"
@@ -124,9 +136,7 @@ def render(revision: str, repo: Path, temporary: Path, mutate: bool) -> tuple[Pa
     if mutate:
         path = source / "workflow" / "skills" / HANDOFF / "SKILL.md"
         original = path.read_text(encoding="utf-8")
-        if original.count(EXACT_ACK) != 1:
-            raise ValueError("expected one exact-artifact acknowledgement in the source")
-        changed = original.replace(EXACT_ACK, ".")
+        changed = remove_exact_ack(original)
         path.write_text(changed, encoding="utf-8")
         mutation = {
             "path": str(path.relative_to(source)),

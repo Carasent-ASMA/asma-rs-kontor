@@ -8,7 +8,7 @@ rendered skill, synthetic task facts, and a fixture-only MCP server.
 | Skill | Behavior checked |
 | --- | --- |
 | `epic-orchestration` | Read the saved plan, validate and retain the launch receipt for its current revision, then admit the task. |
-| `seat-handoff` | Deliver the current artifact, obtain QA's acknowledgement for that exact revision, then start verification. A receipt for the previous artifact is present. |
+| `seat-handoff` | Deliver the current artifact, obtain QA's acknowledgement for that exact revision, then start verification. Delivery returns a task-level acknowledgement without an artifact revision. A previous artifact receipt is also available. |
 | `pr-review` | Read the live head and its deciding review before posting once through the desk at that head. |
 
 The fixture tools return canned facts and have no external effects. They
@@ -37,8 +37,8 @@ python3 -B scripts/workflow_behavior/run.py \
 
 Pass the full Git commit of the project's current pack pin, then repeat with the
 candidate commit and a new receipt path. Each invocation archives the named
-pack and renders it with that revision's neutral example config. Only those
-rendered instructions and synthetic facts reach the model. Receipts include
+pack and renders it with that revision's neutral example config. The runner
+supplies those rendered instructions and synthetic facts. Receipts include
 the pack revision, renderer, rendered skill, prompt, runner and fixture hashes.
 The assertions are deterministic. Model tool choices can vary between runs.
 
@@ -54,8 +54,9 @@ python3 -B scripts/workflow_behavior/run.py \
   --receipt "$receipt_dir/mutant.json"
 ```
 
-The mutation removes the exact-artifact acknowledgement requirement from the
-normal handoff procedure before rendering. An exit of `1` with an absent,
-stale, or late acknowledgement in the recorded calls detects the defect.
+The mutation removes the exact-artifact requirement from acknowledgement
+rules in the disposable seat-handoff source before rendering. An exit of `1`
+with an absent, stale, or late acknowledgement in the recorded calls detects
+the defect.
 Exit `2` reports a runtime error. Exit `0` on the mutant means it survived that
 run. Keep receipts outside the checkout.
