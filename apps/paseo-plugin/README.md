@@ -5,8 +5,9 @@ the KR-11 foundation of the Kontor relaunch plan (ASMA-8507): the decided
 binding hooks plus the `before("workspace.create")` placement guard. The
 navigator reads Paseo directly and works without `kontord`.
 
-Kontor supports only the current Paseo release. The manifest requires Paseo
-`>=0.17.4`; older Paseo versions are not supported or tested.
+The manifest requires Paseo `>=0.19.1`, with no upper version bound. Older
+versions are unsupported. Features still require their runtime capabilities;
+meeting the version floor alone does not qualify every feature.
 
 ## Native Tokenomics reports
 
@@ -516,7 +517,7 @@ reopening it shows Kontor again.
   than zero, in Sessions and in the switcher. A summary is read as
   strictly as Paseo validates it: a malformed one, or one the host stops
   reporting, shows as not reported and is never carried forward. The manifest
-  requires Paseo `>=0.17.4`.
+  requires Paseo `>=0.19.1`.
 - **Reconnect reconciliation.** A dropped host marks the visible rows stale and
   stops claiming to be live. A new subscription snapshot triggers a fresh page
   walk before the directory is current again. Failed refreshes keep the last
@@ -1642,8 +1643,8 @@ Observed on this workstation:
 - **Compatibility range:** the manifest then declared `paseo >= 0.11.4`. Only
   0.11.4 was runtime-qualified on this workstation. The 0.11.2 SDK client
   contracts were inspected and are identical for the used surface, but 0.11.2
-  was not runtime-qualified. The current manifest requires Paseo `>=0.17.4`;
-  only the current release is supported.
+  was not runtime-qualified. The current manifest requires Paseo `>=0.19.1`,
+  with no upper version bound; runtime qualifications remain version-specific.
 - **Native client bundle:** Paseo evaluates the client bundle with
   `globalThis.eval` on Hermes. The React Native 0.81.5 Hermes compiler (HBC96)
   used by the native app rejects ES6 class syntax, so the client source is

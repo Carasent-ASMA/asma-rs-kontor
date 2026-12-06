@@ -266,36 +266,9 @@ impl SeatMcp {
     /// Merge one Kontor-owned `PreToolUse` guard into the cwd's Claude
     /// settings, preserving unrelated hook events and settings.
     fn compose_guard_hook(&self, cwd: &Path, guard_args: &str) -> io::Result<()> {
-        let command = format!(
-            "'{}' {guard_args} || exit 2",
-            self.command.replace('\'', "'\\''")
-        );
+        let command = format!("{} {guard_args} || exit 2", shell_argument(&self.command));
         merge_json(&cwd.join(".claude/settings.local.json"), |document| {
-            // This worktree is a CSW/ASW. Its consultation hook is owned by
-            // Kontor; preserve unrelated hook events and settings.
-            let hooks = document
-                .entry("hooks")
-                .or_insert_with(|| serde_json::json!({}));
-            let hooks = hooks.as_object_mut().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Claude hooks must be an object")
-            })?;
-            let entries = hooks
-                .entry("PreToolUse")
-                .or_insert_with(|| serde_json::json!([]));
-            let entries = entries.as_array_mut().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Claude PreToolUse hooks must be an array",
-                )
-            })?;
-            let guard = serde_json::json!({
-                "matcher": ".*",
-                "hooks": [{"type": "command", "command": command, "timeout": 10}]
-            });
-            if !entries.contains(&guard) {
-                entries.push(guard);
-            }
-            Ok(())
+            append_pre_tool_use(document, ".*", &command, None)
         })
     }
 
@@ -315,6 +288,168 @@ impl SeatMcp {
         write_mcp_json(cwd, &self.command, &self.state_root, serve_profile)?;
         write_claude_settings(cwd)?;
         exclude_from_git(&exclude_path, CLAUDE_EXCLUDED)
+    }
+}
+
+fn shell_argument(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn append_pre_tool_use(
+    document: &mut serde_json::Map<String, serde_json::Value>,
+    matcher: &str,
+    command: &str,
+    replace_flag: Option<&str>,
+) -> io::Result<()> {
+    let hooks = document
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}));
+    let hooks = hooks.as_object_mut().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "Claude hooks must be an object")
+    })?;
+    let entries = hooks
+        .entry("PreToolUse")
+        .or_insert_with(|| serde_json::json!([]));
+    let entries = entries.as_array_mut().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Claude PreToolUse hooks must be an array",
+        )
+    })?;
+    let guard = serde_json::json!({
+        "matcher": matcher,
+        "hooks": [{"type": "command", "command": command, "timeout": 10}]
+    });
+    if let Some(flag) = replace_flag {
+        entries.retain(|entry| {
+            let owned = entry["matcher"] == matcher
+                && entry["hooks"].as_array().is_some_and(|hooks| {
+                    hooks.len() == 1
+                        && hooks[0]["type"] == "command"
+                        && hooks[0]["timeout"] == 10
+                        && hooks[0]["command"].as_str().is_some_and(|command| {
+                            command.contains(flag) && command.ends_with(" || exit 2")
+                        })
+                });
+            !owned || entry == &guard
+        });
+    }
+    if !entries.contains(&guard) {
+        entries.push(guard);
+    }
+    Ok(())
+}
+
+/// Prepare the exact Git checkout selected for a Claude delivery launch.
+///
+/// This local operation also serves Paseo-direct placement. The caller owns
+/// the checkout and must use it only for the selected delivery seat. It
+/// composes neither a realm credential nor a project MCP surface.
+pub fn prepare_claude_delivery_guard(cwd: &Path, mcp_command: &str) -> io::Result<()> {
+    let cwd = std::fs::canonicalize(cwd)?;
+    let lock = directory_lock(&cwd);
+    let _guard = lock
+        .lock()
+        .map_err(|_| io::Error::other("delivery checkout lock poisoned"))?;
+    let git_path = |args: &[&str]| -> io::Result<PathBuf> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            return Err(io::Error::other("could not resolve the delivery checkout"));
+        }
+        let path = std::str::from_utf8(&output.stdout).map_err(io::Error::other)?;
+        Ok(PathBuf::from(path.trim_end_matches('\n')))
+    };
+    let top = git_path(&["rev-parse", "--show-toplevel"])?;
+    if top != cwd {
+        return Err(io::Error::other(
+            "use the root of the selected delivery checkout",
+        ));
+    }
+    let ignored = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&cwd)
+        .args([
+            "check-ignore",
+            "--quiet",
+            "--",
+            ".claude/settings.local.json",
+        ])
+        .status()?;
+    if !ignored.success() {
+        return Err(io::Error::other(
+            "Claude delivery settings must already be Git-ignored",
+        ));
+    }
+    let common = git_path(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let config = common.join("config");
+    let config = config
+        .to_str()
+        .ok_or_else(|| io::Error::other("shared Git config path is not UTF-8"))?;
+    let command = format!(
+        "{} --delivery-command-guard {} || exit 2",
+        shell_argument(mcp_command),
+        shell_argument(config),
+    );
+    let directory = cwd.join(".claude");
+    let settings = directory.join("settings.local.json");
+    let mut files = DirectoryIo::new(&cwd, &cwd)?;
+    let original = files.read(&settings)?;
+    let rendered = render_directory_json(original.as_deref(), |document| {
+        if document
+            .get("disableAllHooks")
+            .is_some_and(|value| value != false)
+        {
+            return Err(io::Error::other("Claude local settings disable hooks"));
+        }
+        append_pre_tool_use(
+            document,
+            "Bash",
+            &command,
+            Some(" --delivery-command-guard "),
+        )
+    })?;
+    if original.as_deref() == Some(rendered.as_slice()) {
+        return Ok(());
+    }
+    if !files.exists(&directory)? {
+        files.create(&directory)?;
+    }
+    let temporary = directory.join(format!(".delivery-settings-{}", uuid::Uuid::now_v7()));
+    files.stage(&temporary, &rendered)?;
+    let result = files.replace(&temporary, &settings, &mut |_| Ok(()));
+    if result.is_err() {
+        files.remove(&temporary, false)?;
+    }
+    result
+}
+
+/// Verify the companion binary before giving the placement owner a hook path.
+pub fn verify_claude_delivery_guard(mcp_command: &str) -> io::Result<()> {
+    if !Path::new(mcp_command).is_absolute() {
+        return Err(io::Error::other(
+            "select an absolute kontor-mcp binary path",
+        ));
+    }
+    let output = std::process::Command::new(mcp_command)
+        .args(["--delivery-command-guard", "/delivery-fixture/config"])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    let reply = serde_json::from_slice::<serde_json::Value>(&output.stdout).ok();
+    if output.status.success()
+        && reply.as_ref().is_some_and(|value| {
+            value["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+                && value["hookSpecificOutput"]["permissionDecision"] == "deny"
+        })
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "the MCP binary does not implement the delivery command guard",
+        ))
     }
 }
 
@@ -349,8 +484,8 @@ impl SeatMcp {
 /// Compose for one delivery seat: a no-op unless composition is configured
 /// **and** the provider has a worktree file to write.
 ///
-/// Claude gets the `worker` profile in its `.mcp.json`, which is the only
-/// delivery surface a worktree file carries. Codex, Cursor and OpenCode receive
+/// Claude gets the `worker` profile in its `.mcp.json` and the Bash guard in
+/// local settings. Codex, Cursor and OpenCode receive
 /// their `worker` profile in the creation frame instead, so this writes nothing
 /// for them. The surfaces are disjoint because no harness reads another's
 /// files, and every other provider writes nothing.
@@ -384,7 +519,10 @@ pub fn compose_for_delivery_seat(
     // human did.
     let _ = posture;
     match seat {
-        Some(seat) if harness == "claude" => seat.compose(cwd, SeatKind::Delivery.serve_profile()),
+        Some(seat) if harness == "claude" => {
+            seat.compose(cwd, SeatKind::Delivery.serve_profile())?;
+            prepare_claude_delivery_guard(cwd, &seat.command)
+        }
         _ => Ok(()),
     }
 }
@@ -1480,6 +1618,14 @@ mod tests {
         )
         .expect("settings are JSON");
         assert_eq!(settings["enableAllProjectMcpServers"], true);
+        let hook = &settings["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"], "Bash");
+        assert!(
+            hook["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .starts_with("'kontor-mcp' --delivery-command-guard ")
+        );
 
         let status = porcelain(cwd);
         assert!(
@@ -1786,5 +1932,88 @@ mod tests {
         );
         assert!(settings["hooks"]["Stop"].is_array());
         assert!(porcelain(repo.path()).is_empty());
+    }
+
+    #[test]
+    fn direct_delivery_preparation_updates_only_its_ignored_bash_hook() {
+        let repo = repo();
+        let cwd = repo.path();
+        let exclude = cwd.join(".git/info/exclude");
+        let original_exclude = b".claude/settings.local.json\n";
+        std::fs::write(&exclude, original_exclude).unwrap();
+        std::fs::create_dir(cwd.join(".claude")).unwrap();
+        let settings = cwd.join(".claude/settings.local.json");
+        let existing = serde_json::json!({
+            "permissions": {"allow": ["Read"]},
+            "hooks": {
+                "Stop": [{"hooks":[]}],
+                "PreToolUse": [
+                    {"matcher":"Read","hooks":[{"type":"command","command":"true"}]},
+                    {"matcher":"Bash","hooks":[{"type":"command","command":"true"}]}
+                ]
+            }
+        });
+        std::fs::write(&settings, existing.to_string()).unwrap();
+        prepare_claude_delivery_guard(cwd, "/earlier/kontor-mcp").unwrap();
+        prepare_claude_delivery_guard(cwd, "/candidate's dir/kontor-mcp").unwrap();
+        let first = std::fs::read(&settings).unwrap();
+        prepare_claude_delivery_guard(cwd, "/candidate's dir/kontor-mcp").unwrap();
+        assert_eq!(std::fs::read(&settings).unwrap(), first);
+
+        let composed: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(composed["permissions"], existing["permissions"]);
+        assert_eq!(composed["hooks"]["Stop"], existing["hooks"]["Stop"]);
+        let hooks = composed["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(
+            &hooks[..2],
+            existing["hooks"]["PreToolUse"].as_array().unwrap()
+        );
+        assert_eq!(hooks.len(), 3);
+        assert_eq!(hooks[2]["matcher"], "Bash");
+        let common = cwd.canonicalize().unwrap().join(".git/config");
+        assert_eq!(
+            hooks[2]["hooks"][0]["command"],
+            format!(
+                "'/candidate'\\''s dir/kontor-mcp' --delivery-command-guard '{}' || exit 2",
+                common.display()
+            )
+        );
+        assert_eq!(std::fs::read(exclude).unwrap(), original_exclude);
+        assert!(!cwd.join(".mcp.json").exists());
+        assert!(porcelain(cwd).is_empty());
+    }
+
+    #[test]
+    fn direct_delivery_preparation_refuses_unignored_disabled_and_symlinked_settings() {
+        let repo = repo();
+        let cwd = repo.path();
+        let directory = cwd.join(".claude");
+        assert!(prepare_claude_delivery_guard(cwd, "/fixture/kontor-mcp").is_err());
+        assert!(!directory.exists());
+        std::fs::write(
+            cwd.join(".git/info/exclude"),
+            ".claude/settings.local.json\n",
+        )
+        .unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        let settings = directory.join("settings.local.json");
+        for original in [
+            "[]",
+            r#"{"disableAllHooks":true}"#,
+            r#"{"hooks":{"PreToolUse":{}}}"#,
+        ] {
+            std::fs::write(&settings, original).unwrap();
+            assert!(prepare_claude_delivery_guard(cwd, "/fixture/kontor-mcp").is_err());
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+        }
+        #[cfg(unix)]
+        {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(outside.path(), "{}").unwrap();
+            std::fs::remove_file(&settings).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &settings).unwrap();
+            assert!(prepare_claude_delivery_guard(cwd, "/fixture/kontor-mcp").is_err());
+            assert_eq!(std::fs::read_to_string(outside.path()).unwrap(), "{}");
+        }
     }
 }

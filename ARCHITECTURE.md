@@ -612,9 +612,45 @@ disposition; `leadership` is completion read/remediation, open-question
 read/record and exact Committee-seat permission inspection and response. An
 unknown profile name refuses to start. See [`crates/kontor-mcp/seats/README.md`](crates/kontor-mcp/seats/README.md).
 
-This is also the context-tax control: a seat is given the surface its role needs,
-not the whole registry, so it spends its context on the work rather than on tool
-schemas.
+A seat receives only the registry tools its role needs, leaving more of its
+context for the work.
+
+### Claude delivery command guard
+
+Paseo-direct native placement bypasses the Rust delivery composer. The host
+fallback in `scripts/claude-delivery-hook.py` stages one Bash `PreToolUse`
+entry beside Paseo's existing Claude user hooks, preserving the bytes around
+the insertion. It uses a launch opt-in and a private record matching the
+native agent, workspace, checkout, and Claude session. The operator checks
+the live route with a harmless control and refusal probe before relying on it.
+
+The same staging command can add one `Stop` registration with
+`--stop-handler` and `--stop-state-root`. It validates the companion's one-block,
+repeat and clean controls before staging either change. The shared dispatch
+checks the exact admitted native placement and Claude session before invoking
+the handoff validator; another session in the same checkout writes no state.
+Stop cap markers and digest-only receipts live in a private per-agent directory.
+An unusable placement, handler or state allows Stop, including a failed shell
+dispatch: it never turns an infrastructure error into a repeated block.
+Both registrations preserve existing settings bytes and use the same guarded
+replacement and rollback. Installed direct-seat qualification remains required.
+
+Governed Claude delivery composition adds the same guard when seat MCP
+composition is enabled. The separate local command
+`kontor-daemon prepare-claude-delivery --cwd <checkout-root>` can prepare a
+dedicated Git-ignored checkout when placement explicitly invokes that
+command. A seat uses one B-4 registration.
+
+The guard recognizes fixed literal rules in Bash statements, including
+grouped statements and command payloads of recognized launchers. It defers
+benign commands to Claude's normal permissions. The Git hooks-path rule covers
+literal indexed configuration key/value pairs within the declared count.
+The guard recognizes Git's leading whitespace and signed count spellings,
+including negative magnitudes that wrap at the native C unsigned-long width,
+and short commit option clusters before the argument terminator. Unrecognized
+launchers, unsupported option arity, inline Git shell aliases, generated
+arguments, version-sensitive option abbreviations, and other tool surfaces
+require separate controls.
 
 ## Security model
 

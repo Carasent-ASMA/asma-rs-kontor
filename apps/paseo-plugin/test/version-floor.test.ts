@@ -7,11 +7,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const read = (path: string) => JSON.parse(readFileSync(resolve(here, path), "utf8"));
 
 describe("Paseo version floor", () => {
-  it("supports only the current Paseo release in the manifest and the SDK ranges", () => {
-    expect(read("../paseo-plugin.json").requirements.paseo).toBe(">=0.17.4");
+  it("requires Paseo 0.19.1 or newer without an upper version bound", () => {
+    expect(read("../paseo-plugin.json").requirements.paseo).toBe(">=0.19.1");
     const packageJson = read("../package.json");
     for (const name of ["@getpaseo/client", "@getpaseo/plugin", "@getpaseo/protocol"]) {
-      expect(packageJson.devDependencies[name]).toBe(">=0.17.4");
+      expect(packageJson.devDependencies[name]).toBe(">=0.19.1");
     }
   });
 });

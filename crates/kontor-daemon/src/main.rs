@@ -53,6 +53,12 @@ struct Arguments {
 /// The operator commands that act on a state root.
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Prepare the local Bash hook before starting a Claude delivery seat.
+    PrepareClaudeDelivery {
+        /// Root of the selected, dedicated delivery checkout.
+        #[arg(long)]
+        cwd: PathBuf,
+    },
     /// Copy the database into a verified snapshot and prune stale ones.
     ///
     /// Safe while the daemon serves.
@@ -106,6 +112,10 @@ enum Command {
 
 #[derive(Debug, thiserror::Error)]
 enum OperatorError {
+    #[error("--state-root is required")]
+    StateRootRequired,
+    #[error("Claude delivery guard preparation failed: {0}")]
+    DeliveryGuard(std::io::Error),
     #[error(transparent)]
     Recovery(#[from] recovery::RecoveryError),
     #[error(transparent)]
@@ -125,6 +135,8 @@ enum OperatorError {
 impl OperatorError {
     fn category(&self) -> &'static str {
         match self {
+            Self::StateRootRequired => "usage",
+            Self::DeliveryGuard(_) => "delivery_guard",
             Self::Recovery(error) => error.category(),
             Self::Config(_) => "configuration",
             Self::CredentialLock => "state_root_locked",
@@ -137,15 +149,10 @@ impl OperatorError {
 async fn main() -> std::process::ExitCode {
     logging::install();
     let arguments = Arguments::parse();
-    let Some(state_root) = arguments.state_root.clone() else {
-        error!(category = "usage", "--state-root is required");
-        return std::process::ExitCode::FAILURE;
-    };
-
     let environment = std::env::var_os("KONTOR_CONFIG_DIR").map(PathBuf::from);
     if let Some(command) = arguments.command {
         return match run(
-            &state_root,
+            arguments.state_root.as_deref(),
             command,
             arguments.config_dir.as_deref().or(environment.as_deref()),
         ) {
@@ -156,6 +163,10 @@ async fn main() -> std::process::ExitCode {
             }
         };
     }
+    let Some(state_root) = arguments.state_root else {
+        error!(category = "usage", "--state-root is required");
+        return std::process::ExitCode::FAILURE;
+    };
 
     let folder = match kontor_daemon::config_folder::ConfigFolder::select(
         arguments.config_dir.as_deref(),
@@ -179,19 +190,28 @@ async fn main() -> std::process::ExitCode {
 
 /// Run one operator command against a state root.
 fn run(
-    state_root: &Path,
+    state_root: Option<&Path>,
     command: Command,
     config_dir: Option<&Path>,
 ) -> Result<(), OperatorError> {
     let now = Timestamp::now();
+    let state_root = state_root.ok_or(OperatorError::StateRootRequired);
     match command {
+        Command::PrepareClaudeDelivery { cwd } => {
+            use kontor_runtime_paseo::seat_mcp;
+            let command = seat_mcp::kontor_mcp_command();
+            seat_mcp::verify_claude_delivery_guard(&command)
+                .and_then(|()| seat_mcp::prepare_claude_delivery_guard(&cwd, &command))
+                .map_err(OperatorError::DeliveryGuard)
+        }
         Command::Snapshot { into } => {
-            let (outcome, pruned) = recovery::snapshot(state_root, into.as_deref(), now)?;
+            let (outcome, pruned) = recovery::snapshot(state_root?, into.as_deref(), now)?;
             println!("{}", outcome.snapshot.display());
             info!(kept = 1, pruned = pruned.len(), "snapshot complete");
             Ok(())
         }
         Command::Snapshots { into } => {
+            let state_root = state_root?;
             let directory = into.unwrap_or_else(|| recovery::backups_in(state_root));
             // The realm is read from the database rather than guessed from the
             // directory, so a shared backup directory lists only this realm's.
@@ -210,11 +230,13 @@ fn run(
             Ok(())
         }
         Command::Restore { snapshot } => {
+            let state_root = state_root?;
             let plan = recovery::restore(state_root, &snapshot, now)?;
             println!("{}", plan.restored.display());
             Ok(())
         }
         Command::Export { out } => {
+            let state_root = state_root?;
             let export = recovery::export(state_root, now)?;
             let bytes = export
                 .canonical_bytes()
@@ -240,6 +262,7 @@ fn run(
             Ok(())
         }
         Command::Import { from, project } => {
+            let state_root = state_root?;
             let project = ProjectId::parse(&project).map_err(|source| {
                 recovery::RecoveryError::Backup(kontor_store::backup::BackupError::Domain(source))
             })?;
@@ -248,10 +271,11 @@ fn run(
             Ok(())
         }
         Command::RotateCredentials => {
-            recovery::rotate_credentials(state_root)?;
+            recovery::rotate_credentials(state_root?)?;
             Ok(())
         }
         Command::InstallJiraCredential { alias } => {
+            let state_root = state_root?;
             let folder = kontor_daemon::config_folder::ConfigFolder::select(config_dir, None)?;
             folder.refuse_legacy(state_root)?;
             install_jira_credential(
