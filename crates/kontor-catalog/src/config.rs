@@ -33,6 +33,10 @@ pub const CATALOG_CONFIG_FILE: &str = "catalog.json";
 pub const CATALOG_DATABASE_FILE: &str = "catalog.db";
 /// The atomic fallback snapshot the catalog owns inside its state root.
 pub const CATALOG_SNAPSHOT_FILE: &str = "catalog-snapshot.json";
+/// The retired migrated registry default, relative to its workspace root.
+pub const RETIRED_REGISTRY_RELATIVE_PATH: &str = "config/orchestration/workstreams.json";
+/// The YAML registry that replaced it, relative to the same workspace root.
+pub const YAML_REGISTRY_RELATIVE_PATH: &str = "config/orchestration/workstreams.yml";
 
 /// The default collection cadence. The acceptance target is discovery within
 /// 90 seconds at a 60-second cadence, so the cadence is the configured floor.
@@ -862,4 +866,472 @@ pub enum ConfigError {
         #[from]
         source: std::io::Error,
     },
+    /// An explicit migration could not complete.
+    #[error("catalog settings migration failed: {reason}")]
+    Migration {
+        /// A structural, content-free reason.
+        reason: String,
+    },
+}
+
+/// The exact outcome of the one retired-default registry migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryPathMigration {
+    /// No catalog document exists; fresh resolution owns the answer.
+    Absent,
+    /// The document is not valid settings JSON.
+    Invalid {
+        /// SHA-256 of the exact preimage.
+        revision: String,
+        /// A structural, content-free reason.
+        reason: String,
+    },
+    /// The document already names the YAML registry.
+    AlreadyMigrated {
+        /// The current registry path.
+        path: PathBuf,
+        /// SHA-256 of the exact document.
+        revision: String,
+    },
+    /// The document names a path this migration does not own.
+    CustomPath {
+        /// The current registry path, when one is set.
+        path: Option<PathBuf>,
+        /// SHA-256 of the exact document.
+        revision: String,
+    },
+    /// The document names the retired shape, but not under the exact
+    /// configured workspace this migration was asked to own.
+    WorkspaceMismatch {
+        /// The exact retired path validated for the requested workspace.
+        expected: PathBuf,
+        /// The path the document actually names.
+        actual: Option<PathBuf>,
+    },
+    /// The exact whole-file preimage did not match.
+    PreimageMismatch {
+        /// The expected SHA-256.
+        expected: String,
+        /// The actual SHA-256.
+        actual: String,
+    },
+    /// A rollback was asked to restore over bytes it did not write.
+    PostimageMismatch {
+        /// The expected SHA-256.
+        expected: String,
+        /// The actual SHA-256.
+        actual: String,
+    },
+    /// The YAML target does not exist as a regular file.
+    TargetAbsent {
+        /// The expected target.
+        target: PathBuf,
+    },
+    /// The preimage backup does not exist.
+    BackupAbsent {
+        /// The expected backup.
+        backup: PathBuf,
+    },
+    /// A dry run; nothing was written.
+    WouldApply {
+        /// The exact retired path.
+        retired: PathBuf,
+        /// The exact target path.
+        target: PathBuf,
+        /// The exact preimage SHA-256.
+        before: String,
+        /// The exact postimage SHA-256.
+        after: String,
+    },
+    /// The single-field migration was applied.
+    Applied {
+        /// The exact retired path.
+        retired: PathBuf,
+        /// The exact target path.
+        target: PathBuf,
+        /// The exact preimage SHA-256.
+        before: String,
+        /// The exact postimage SHA-256.
+        after: String,
+        /// The content-addressed preimage backup.
+        backup: PathBuf,
+    },
+    /// The exact preimage was restored over the postimage.
+    RolledBack {
+        /// The restored preimage SHA-256.
+        restored: String,
+        /// The postimage SHA-256 the rollback replaced.
+        current: String,
+        /// The backup used for the restore.
+        backup: PathBuf,
+    },
+}
+
+/// Migrate the one proven retired registry default to the YAML registry.
+///
+/// This is an explicit operator transformation, never a read-time rewrite.
+/// Ownership is bound to the exact validated workspace root and the exact
+/// whole-file preimage:
+///
+/// * the document must be a migrated plugin document;
+/// * `workspace_root` must be absolute and one of the document's exact
+///   repository roots;
+/// * the registry path must be exactly
+///   `<workspace_root>/config/orchestration/workstreams.json`;
+/// * the current bytes must equal `expected_preimage_sha256`;
+/// * exactly one JSON-quoted occurrence of that path may exist;
+/// * `<workspace_root>/config/orchestration/workstreams.yml` must be a regular
+///   file.
+///
+/// A custom or already-migrated path is returned unchanged. On apply, only the
+/// quoted path token changes; every other byte, including every source, stays
+/// identical. The preimage is backed up content-addressed and the postimage is
+/// written atomically and read back.
+///
+/// # Errors
+///
+/// A filesystem failure while reading, backing up or writing the document.
+pub fn migrate_retired_registry_path(
+    state_root: &Path,
+    workspace_root: &Path,
+    expected_preimage_sha256: &str,
+    apply: bool,
+) -> Result<RegistryPathMigration, ConfigError> {
+    let document = state_root.join(CATALOG_CONFIG_FILE);
+    let bytes = match std::fs::read(&document) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryPathMigration::Absent);
+        }
+        Err(error) => {
+            return Err(ConfigError::Migration {
+                reason: format!("the catalog document could not be read ({})", error.kind()),
+            });
+        }
+    };
+    let before = sha256(&bytes);
+    let settings: CatalogSettings = match serde_json::from_slice(&bytes) {
+        Ok(settings) => settings,
+        Err(error) => {
+            return Ok(RegistryPathMigration::Invalid {
+                revision: before,
+                reason: format!(
+                    "the document is invalid at line {} column {}",
+                    error.line(),
+                    error.column()
+                ),
+            });
+        }
+    };
+    if settings.migrated_from != Some(ConfigOrigin::MigratedPluginFile) {
+        return Ok(RegistryPathMigration::CustomPath {
+            path: settings.registry_path,
+            revision: before,
+        });
+    }
+    if !workspace_root.is_absolute() {
+        return Ok(RegistryPathMigration::WorkspaceMismatch {
+            expected: workspace_root.to_path_buf(),
+            actual: settings.registry_path,
+        });
+    }
+    let retired = workspace_root.join(RETIRED_REGISTRY_RELATIVE_PATH);
+    let target = workspace_root.join(YAML_REGISTRY_RELATIVE_PATH);
+    if !settings
+        .repositories
+        .iter()
+        .any(|repository| repository.root == workspace_root)
+    {
+        return Ok(RegistryPathMigration::WorkspaceMismatch {
+            expected: retired,
+            actual: settings.registry_path,
+        });
+    }
+    match settings.registry_path.as_deref() {
+        Some(path) if path == retired => {}
+        Some(path) if path == target => {
+            return Ok(RegistryPathMigration::AlreadyMigrated {
+                path: path.to_path_buf(),
+                revision: before,
+            });
+        }
+        Some(path) => {
+            let default_shaped = path
+                .file_name()
+                .is_some_and(|name| name == "workstreams.json")
+                && path
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with("config/orchestration"));
+            if default_shaped {
+                return Ok(RegistryPathMigration::WorkspaceMismatch {
+                    expected: retired,
+                    actual: Some(path.to_path_buf()),
+                });
+            }
+            return Ok(RegistryPathMigration::CustomPath {
+                path: Some(path.to_path_buf()),
+                revision: before,
+            });
+        }
+        None => {
+            return Ok(RegistryPathMigration::CustomPath {
+                path: None,
+                revision: before,
+            });
+        }
+    }
+    if before != expected_preimage_sha256 {
+        return Ok(RegistryPathMigration::PreimageMismatch {
+            expected: expected_preimage_sha256.to_owned(),
+            actual: before,
+        });
+    }
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Ok(RegistryPathMigration::TargetAbsent { target });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryPathMigration::TargetAbsent { target });
+        }
+        Err(error) => {
+            return Err(ConfigError::Migration {
+                reason: format!(
+                    "the target registry could not be inspected ({})",
+                    error.kind()
+                ),
+            });
+        }
+    }
+    let retired_text = retired.to_string_lossy().into_owned();
+    let target_text = target.to_string_lossy().into_owned();
+    let old_token =
+        serde_json::to_string(&retired_text).map_err(|error| ConfigError::Migration {
+            reason: format!("the retired path could not be encoded ({error})"),
+        })?;
+    let new_token =
+        serde_json::to_string(&target_text).map_err(|error| ConfigError::Migration {
+            reason: format!("the target path could not be encoded ({error})"),
+        })?;
+    let occurrences = count_occurrences(&bytes, old_token.as_bytes());
+    if occurrences != 1 {
+        return Ok(RegistryPathMigration::Invalid {
+            revision: before,
+            reason: format!(
+                "the retired path token occurs {occurrences} times; the exact single-field change is ambiguous"
+            ),
+        });
+    }
+    let index = find_bytes(&bytes, old_token.as_bytes()).unwrap_or(0);
+    let mut after_bytes = Vec::with_capacity(bytes.len() + new_token.len());
+    after_bytes.extend_from_slice(&bytes[..index]);
+    after_bytes.extend_from_slice(new_token.as_bytes());
+    after_bytes.extend_from_slice(&bytes[index + old_token.len()..]);
+    let after_settings: CatalogSettings = match serde_json::from_slice(&after_bytes) {
+        Ok(settings) => settings,
+        Err(error) => {
+            return Ok(RegistryPathMigration::Invalid {
+                revision: before,
+                reason: format!("the migrated document would be invalid: {error}"),
+            });
+        }
+    };
+    let mut expected = settings.clone();
+    expected.registry_path = Some(target.clone());
+    if after_settings != expected {
+        return Ok(RegistryPathMigration::Invalid {
+            revision: before,
+            reason: "the byte replacement changed more than the registry path".to_owned(),
+        });
+    }
+    let after = sha256(&after_bytes);
+    if !apply {
+        return Ok(RegistryPathMigration::WouldApply {
+            retired,
+            target,
+            before,
+            after,
+        });
+    }
+    let backup = state_root.join(format!("{CATALOG_CONFIG_FILE}.{before}.bak"));
+    if backup.exists() {
+        let existing = std::fs::read(&backup).map_err(|error| ConfigError::Migration {
+            reason: format!("the preimage backup could not be read ({})", error.kind()),
+        })?;
+        if sha256(&existing) != before {
+            return Err(ConfigError::Migration {
+                reason: "the preimage backup exists with different bytes".to_owned(),
+            });
+        }
+    } else {
+        write_atomic(&backup, &bytes)?;
+    }
+    write_atomic(&document, &after_bytes)?;
+    let readback = std::fs::read(&document).map_err(|error| ConfigError::Migration {
+        reason: format!(
+            "the migrated document could not be read back ({})",
+            error.kind()
+        ),
+    })?;
+    if sha256(&readback) != after {
+        return Err(ConfigError::Migration {
+            reason: "the migrated document readback did not match the postimage".to_owned(),
+        });
+    }
+    Ok(RegistryPathMigration::Applied {
+        retired,
+        target,
+        before,
+        after,
+        backup,
+    })
+}
+
+/// Restore the exact preimage over a document this migration wrote.
+///
+/// Both exact SHAs are required: the current document must be the postimage
+/// and the backup must be the preimage. No other state is overwritten.
+///
+/// # Errors
+///
+/// A filesystem failure while reading, validating or restoring the bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn rollback_registry_path_migration(
+    state_root: &Path,
+    workspace_root: &Path,
+    expected_preimage_sha256: &str,
+    expected_postimage_sha256: &str,
+    backup: &Path,
+) -> Result<RegistryPathMigration, ConfigError> {
+    let document = state_root.join(CATALOG_CONFIG_FILE);
+    let current_bytes = match std::fs::read(&document) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryPathMigration::Absent);
+        }
+        Err(error) => {
+            return Err(ConfigError::Migration {
+                reason: format!("the catalog document could not be read ({})", error.kind()),
+            });
+        }
+    };
+    let current = sha256(&current_bytes);
+    if current != expected_postimage_sha256 {
+        return Ok(RegistryPathMigration::PostimageMismatch {
+            expected: expected_postimage_sha256.to_owned(),
+            actual: current,
+        });
+    }
+    let backup_bytes = match std::fs::read(backup) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryPathMigration::BackupAbsent {
+                backup: backup.to_path_buf(),
+            });
+        }
+        Err(error) => {
+            return Err(ConfigError::Migration {
+                reason: format!("the preimage backup could not be read ({})", error.kind()),
+            });
+        }
+    };
+    let restored = sha256(&backup_bytes);
+    if restored != expected_preimage_sha256 {
+        return Ok(RegistryPathMigration::PreimageMismatch {
+            expected: expected_preimage_sha256.to_owned(),
+            actual: restored,
+        });
+    }
+    let restored_settings: CatalogSettings =
+        serde_json::from_slice(&backup_bytes).map_err(|error| ConfigError::Migration {
+            reason: format!("the preimage backup is invalid: {error}"),
+        })?;
+    if restored_settings.registry_path != Some(workspace_root.join(RETIRED_REGISTRY_RELATIVE_PATH))
+    {
+        return Ok(RegistryPathMigration::WorkspaceMismatch {
+            expected: workspace_root.join(RETIRED_REGISTRY_RELATIVE_PATH),
+            actual: restored_settings.registry_path,
+        });
+    }
+    write_atomic(&document, &backup_bytes)?;
+    let readback = std::fs::read(&document).map_err(|error| ConfigError::Migration {
+        reason: format!(
+            "the restored document could not be read back ({})",
+            error.kind()
+        ),
+    })?;
+    if sha256(&readback) != expected_preimage_sha256 {
+        return Err(ConfigError::Migration {
+            reason: "the restored document readback did not match the preimage".to_owned(),
+        });
+    }
+    Ok(RegistryPathMigration::RolledBack {
+        restored,
+        current,
+        backup: backup.to_path_buf(),
+    })
+}
+
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| ConfigError::Migration {
+        reason: format!(
+            "the configuration directory could not be created ({})",
+            error.kind()
+        ),
+    })?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("catalog");
+    let temporary = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::now_v7()));
+    {
+        use std::io::Write as _;
+        let mut file =
+            std::fs::File::create(&temporary).map_err(|error| ConfigError::Migration {
+                reason: format!(
+                    "the temporary document could not be created ({})",
+                    error.kind()
+                ),
+            })?;
+        file.write_all(bytes)
+            .map_err(|error| ConfigError::Migration {
+                reason: format!(
+                    "the temporary document could not be written ({})",
+                    error.kind()
+                ),
+            })?;
+        file.sync_all().map_err(|error| ConfigError::Migration {
+            reason: format!(
+                "the temporary document could not be synced ({})",
+                error.kind()
+            ),
+        })?;
+    }
+    std::fs::rename(&temporary, destination).map_err(|error| ConfigError::Migration {
+        reason: format!("the document could not be replaced ({})", error.kind()),
+    })?;
+    if let Ok(directory) = std::fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
 }
