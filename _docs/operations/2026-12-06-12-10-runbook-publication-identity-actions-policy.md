@@ -128,6 +128,12 @@ Use a pull request that is eligible under the publication grammar (branch
 A re-run of a failed pre-policy run, or a check run created by hand, is not
 verification. Record the run, head SHA, workflow revision and check conclusion.
 
+Verified 2026-12-06 on run 2037 (PR #607) at head
+`1fb5c5d81cea30c5bb8d02b07cdff251b0771aeb`: the job and both check runs
+succeeded, and the run printed `checker_source_sha=e03f4507a86dcc6809ce3380d358e81811ab97f0`,
+the default-branch commit that owns the workflow file, not the pull request
+head.
+
 ## 5. Roll back
 
 Capture the intent and read-back first, then delete the policy:
