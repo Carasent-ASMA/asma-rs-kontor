@@ -60,7 +60,9 @@ def member_position(text: str, start: int, key: str) -> tuple[int, bool]:
             position += 1
 
 
-def render_settings(original: bytes, command: str, event: str = "PreToolUse") -> bytes:
+def render_settings(
+    original: bytes, command: str, event: str = "PreToolUse"
+) -> bytes:
     """Insert exactly one Kontor entry while retaining all original bytes."""
     if event not in ("PreToolUse", "Stop"):
         raise ValueError("unsupported delivery hook event")
@@ -85,7 +87,8 @@ def render_settings(original: bytes, command: str, event: str = "PreToolUse") ->
         and any(
             isinstance(hook, dict)
             and isinstance(hook.get("command"), str)
-            and (MARKER if event == "PreToolUse" else STOP_MARKER) in hook["command"]
+            and (MARKER if event == "PreToolUse" else STOP_MARKER)
+            in hook["command"]
             for hook in item["hooks"]
         )
     ]
@@ -105,12 +108,18 @@ def render_settings(original: bytes, command: str, event: str = "PreToolUse") ->
             position += 1
         else:
             insertion = (
-                ("," if hooks else "") + json.dumps(event) + ":[" + encoded + "]"
+                ("," if hooks else "")
+                + json.dumps(event)
+                + ":["
+                + encoded
+                + "]"
             )
     else:
         insertion = (
             ("," if document else "")
-            + '"hooks":{' + json.dumps(event) + ":["
+            + '"hooks":{'
+            + json.dumps(event)
+            + ":["
             + encoded
             + "]}"
         )
@@ -302,22 +311,40 @@ def run_hook(directory: Path, guard: Path) -> dict[str, Any]:
 def private_state_root(path: Path) -> None:
     """Require an operator-private directory without following a symlink."""
     metadata = path.lstat()
-    if (not stat.S_ISDIR(metadata.st_mode)
-            or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077):
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or metadata.st_mode & 0o077
+    ):
         raise ValueError("Stop state root must be a private owned directory")
 
 
-def stop_decision(handler: Path, checkout: str, state: Path, raw: bytes) -> dict[str, Any]:
+def stop_decision(
+    handler: Path, checkout: str, state: Path, raw: bytes
+) -> dict[str, Any]:
     """Call the Stop validator; only its valid JSON decision can block."""
     result = subprocess.run(
-        [sys.executable, str(handler), "stop", "--checkout", checkout,
-         "--state", str(state)],
-        input=raw, capture_output=True, check=True, timeout=5,
+        [
+            sys.executable,
+            str(handler),
+            "stop",
+            "--checkout",
+            checkout,
+            "--state",
+            str(state),
+        ],
+        input=raw,
+        capture_output=True,
+        check=True,
+        timeout=5,
     )
     reply = object_json(result.stdout)
-    if reply and (set(reply) != {"decision", "reason"}
-                  or reply.get("decision") != "block"
-                  or not isinstance(reply.get("reason"), str) or not reply["reason"]):
+    if reply and (
+        set(reply) != {"decision", "reason"}
+        or reply.get("decision") != "block"
+        or not isinstance(reply.get("reason"), str)
+        or not reply["reason"]
+    ):
         raise ValueError("unexpected Stop reply")
     return reply
 
@@ -327,31 +354,52 @@ def verify_stop_handler(handler: Path) -> None:
     regular_file(handler)
     with tempfile.TemporaryDirectory(prefix="delivery-stop-check-") as name:
         root = Path(name).resolve()
-        checkout, state, evidence = (root / n for n in ("checkout", "state", "evidence"))
+        checkout, state, evidence = (
+            root / n for n in ("checkout", "state", "evidence")
+        )
         for path in (checkout, state, evidence):
             path.mkdir(mode=0o700)
         event = {
-            "hook_event_name": "Stop", "cwd": str(checkout),
+            "hook_event_name": "Stop",
+            "cwd": str(checkout),
             "session_id": "00000000-0000-4000-8000-000000000201",
             "prompt_id": "00000000-0000-4000-8000-000000000301",
             "stop_hook_active": False,
             "last_assistant_message": f"Evidence: `{evidence}`",
         }
         raw = json.dumps(event).encode()
-        if stop_decision(handler, str(checkout), state, raw).get("decision") != "block":
+        if (
+            stop_decision(handler, str(checkout), state, raw).get("decision")
+            != "block"
+        ):
             raise ValueError("Stop handler did not block an unsealed fixture")
         if stop_decision(handler, str(checkout), state, raw) != {}:
             raise ValueError("Stop handler did not cap the repeated prompt")
         event.update(stop_hook_active=True)
-        if stop_decision(handler, str(checkout), state, json.dumps(event).encode()) != {}:
+        if (
+            stop_decision(
+                handler, str(checkout), state, json.dumps(event).encode()
+            )
+            != {}
+        ):
             raise ValueError("Stop handler blocked the second Stop")
-        event.update(prompt_id="00000000-0000-4000-8000-000000000302",
-                     stop_hook_active=False, last_assistant_message="Completed focused checks.")
-        if stop_decision(handler, str(checkout), state, json.dumps(event).encode()) != {}:
+        event.update(
+            prompt_id="00000000-0000-4000-8000-000000000302",
+            stop_hook_active=False,
+            last_assistant_message="Completed focused checks.",
+        )
+        if (
+            stop_decision(
+                handler, str(checkout), state, json.dumps(event).encode()
+            )
+            != {}
+        ):
             raise ValueError("Stop handler blocked the clean control")
 
 
-def run_stop_hook(directory: Path, handler: Path, state_root: Path) -> dict[str, Any]:
+def run_stop_hook(
+    directory: Path, handler: Path, state_root: Path
+) -> dict[str, Any]:
     """Scope Stop to the same native placement; any dispatch failure allows Stop."""
     try:
         placement = admitted_placement(directory, dict(os.environ))
@@ -361,17 +409,26 @@ def run_stop_hook(directory: Path, handler: Path, state_root: Path) -> dict[str,
         if len(raw) > MAX_INPUT:
             return {}
         event = object_json(raw)
-        if (event.get("hook_event_name") != "Stop"
-                or event.get("cwd") != placement["cwd"]
-                or event.get("session_id") != placement["provider_session_id"]):
+        if (
+            event.get("hook_event_name") != "Stop"
+            or event.get("cwd") != placement["cwd"]
+            or event.get("session_id") != placement["provider_session_id"]
+        ):
             return {}
         private_state_root(state_root)
         state = state_root / placement["agent_id"]
         state.mkdir(mode=0o700, exist_ok=True)
         private_state_root(state)
         return stop_decision(handler, placement["cwd"], state, raw)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError,
-            argparse.ArgumentTypeError, subprocess.SubprocessError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        argparse.ArgumentTypeError,
+        subprocess.SubprocessError,
+    ):
         return {}
 
 
@@ -403,12 +460,18 @@ def main() -> None:
         print(json.dumps(run_hook(args.placements, args.guard)))
         return
     if args.command == "stop-handoff":
-        print(json.dumps(run_stop_hook(args.placements, args.handler, args.state_root)))
+        print(
+            json.dumps(
+                run_stop_hook(args.placements, args.handler, args.state_root)
+            )
+        )
         return
     try:
         if args.command == "stage":
             if bool(args.stop_handler) != bool(args.stop_state_root):
-                raise ValueError("Stop handler and state root must be supplied together")
+                raise ValueError(
+                    "Stop handler and state root must be supplied together"
+                )
             verify_guard(args.guard)
             runner = shlex.join(
                 [
@@ -429,12 +492,19 @@ def main() -> None:
             if args.stop_handler:
                 private_state_root(args.stop_state_root)
                 verify_stop_handler(args.stop_handler)
-                stop_runner = shlex.join([
-                    sys.executable, str(Path(__file__).resolve()),
-                    "stop-handoff", "--placements", str(args.placements),
-                    "--handler", str(args.stop_handler),
-                    "--state-root", str(args.stop_state_root),
-                ])
+                stop_runner = shlex.join(
+                    [
+                        sys.executable,
+                        str(Path(__file__).resolve()),
+                        "stop-handoff",
+                        "--placements",
+                        str(args.placements),
+                        "--handler",
+                        str(args.stop_handler),
+                        "--state-root",
+                        str(args.stop_state_root),
+                    ]
+                )
                 # A Stop hook failure must never become Claude's exit-2 block.
                 stop_command = (
                     f'if [ "${{{OPT_IN}:-}}" = "1" ]; then '
