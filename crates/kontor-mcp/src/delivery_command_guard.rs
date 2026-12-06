@@ -1,5 +1,6 @@
 //! A literal command floor for Claude delivery Bash calls.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{self, Read};
 #[cfg(unix)]
@@ -10,6 +11,7 @@ use std::process::ExitCode;
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 const MAX_COMMAND_NESTING: usize = 32;
 const MALFORMED: &str = "Malformed Claude delivery command guard input.";
+const HOOKS_PATH_REASON: &str = "Changing Git core.hooksPath is blocked.";
 
 #[derive(serde::Deserialize)]
 struct Event {
@@ -252,7 +254,7 @@ fn git_refusal(args: &[&str], is_shared: &impl Fn(&str) -> bool) -> Option<&'sta
             "-c" | "--config-env" => {
                 args.next();
                 if args.next().is_some_and(hooks_path_setting) {
-                    return Some("Changing Git core.hooksPath is blocked.");
+                    return Some(HOOKS_PATH_REASON);
                 }
             }
             "-C" | "--git-dir" | "--work-tree" | "--namespace" => {
@@ -266,7 +268,7 @@ fn git_refusal(args: &[&str], is_shared: &impl Fn(&str) -> bool) -> Option<&'sta
                     .or_else(|| arg.strip_prefix("--config-env="))
                     .is_some_and(hooks_path_setting)
                 {
-                    return Some("Changing Git core.hooksPath is blocked.");
+                    return Some(HOOKS_PATH_REASON);
                 }
             }
             _ => break,
@@ -296,7 +298,7 @@ fn git_refusal(args: &[&str], is_shared: &impl Fn(&str) -> bool) -> Option<&'sta
                 .first()
                 .is_some_and(|key| hooks_path_setting(key))
             {
-                Some("Changing Git core.hooksPath is blocked.")
+                Some(HOOKS_PATH_REASON)
             } else if shared {
                 Some("Writing shared Git configuration is blocked.")
             } else {
@@ -316,15 +318,84 @@ fn assignment(word: &str) -> bool {
     })
 }
 
+// Git reads indexed keys and values up to the literal count. Retain only the
+// slots visible in this request, including explicitly empty values.
+#[derive(Clone, Default)]
+struct GitConfigEnv {
+    count: Option<usize>,
+    hooks_keys: BTreeSet<usize>,
+    values: BTreeSet<usize>,
+}
+
+fn decimal(text: &str) -> Option<usize> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn config_slot(name: &str, prefix: &str) -> Option<usize> {
+    let slot = name.strip_prefix(prefix)?;
+    if slot.len() > 1 && slot.starts_with('0') {
+        return None;
+    }
+    decimal(slot)
+}
+
+impl GitConfigEnv {
+    fn observe(&mut self, word: &str) {
+        if let Some((name, value)) = word.split_once('=') {
+            self.set(name, Some(value));
+        }
+    }
+
+    fn set(&mut self, name: &str, value: Option<&str>) {
+        if name == "GIT_CONFIG_COUNT" {
+            self.count = value.and_then(decimal);
+        } else if let Some(slot) = config_slot(name, "GIT_CONFIG_KEY_") {
+            if value.is_some_and(|key| key.eq_ignore_ascii_case("core.hooksPath")) {
+                self.hooks_keys.insert(slot);
+            } else {
+                self.hooks_keys.remove(&slot);
+            }
+        } else if let Some(slot) = config_slot(name, "GIT_CONFIG_VALUE_") {
+            if value.is_some() {
+                self.values.insert(slot);
+            } else {
+                self.values.remove(&slot);
+            }
+        }
+    }
+
+    fn sets_hooks_path(&self) -> bool {
+        self.hooks_keys
+            .range(..self.count.unwrap_or(0))
+            .any(|slot| self.values.contains(slot))
+    }
+}
+
 // These launchers take a literal executable after their own options.
 // Do not search arguments of ordinary commands as though they were programs.
-fn launcher_payload<'a>(program: &str, mut args: &'a [&'a str]) -> &'a [&'a str] {
+fn launcher_payload<'a>(
+    program: &str,
+    mut args: &'a [&'a str],
+    git_env: &mut GitConfigEnv,
+) -> &'a [&'a str] {
     while let Some((option, rest)) = args.split_first() {
         if *option == "--" {
             args = rest;
             break;
         }
         if program == "env" && assignment(option) {
+            git_env.observe(option);
+            args = rest;
+            continue;
+        }
+        if matches!(
+            (program, *option),
+            ("env", "-i" | "--ignore-environment") | ("exec", "-c")
+        ) {
+            *git_env = GitConfigEnv::default();
             args = rest;
             continue;
         }
@@ -338,8 +409,19 @@ fn launcher_payload<'a>(program: &str, mut args: &'a [&'a str]) -> &'a [&'a str]
             return &[];
         }
         args = match (program, *option) {
+            ("env", "-u" | "--unset") => {
+                if let Some(name) = rest.first() {
+                    git_env.set(name, None);
+                }
+                rest.get(1..).unwrap_or_default()
+            }
+            ("env", option) if option.starts_with("--unset=") || option.starts_with("-u") => {
+                let name = option.strip_prefix("--unset=").unwrap_or(&option[2..]);
+                git_env.set(name, None);
+                rest
+            }
             ("exec", "-a")
-            | ("env", "-u" | "--unset" | "-C" | "--chdir")
+            | ("env", "-C" | "--chdir")
             | ("nice", "-n" | "--adjustment")
             | ("timeout" | "gtimeout", "-s" | "--signal" | "-k" | "--kill-after")
             | ("sudo", "-u" | "--user" | "-g" | "--group" | "-C" | "-p" | "-R" | "-D")
@@ -357,7 +439,8 @@ fn launcher_payload<'a>(program: &str, mut args: &'a [&'a str]) -> &'a [&'a str]
         args = args.get(1..).unwrap_or_default();
     }
     if matches!(program, "env" | "sudo") {
-        while let Some((_, rest)) = args.split_first().filter(|(word, _)| assignment(word)) {
+        while let Some((word, rest)) = args.split_first().filter(|(word, _)| assignment(word)) {
+            git_env.observe(word);
             args = rest;
         }
     }
@@ -389,6 +472,7 @@ fn command_refusal(
     cwd: &Path,
     shared_config: &Path,
     depth: usize,
+    mut git_env: GitConfigEnv,
 ) -> Option<&'static str> {
     if depth >= MAX_COMMAND_NESTING {
         return Some(MALFORMED);
@@ -406,6 +490,7 @@ fn command_refusal(
         {
             break;
         }
+        git_env.observe(word);
         words = rest;
     }
     let (&program, args) = words.split_first()?;
@@ -426,14 +511,21 @@ fn command_refusal(
             | "xargs"
     ) {
         return command_refusal(
-            launcher_payload(program, args),
+            launcher_payload(program, args, &mut git_env),
             cwd,
             shared_config,
             depth + 1,
+            git_env,
         );
     }
     if matches!(program, "sh" | "bash" | "dash" | "zsh" | "ksh") {
-        return text_refusal(shell_payload(args)?, cwd, shared_config, depth + 1);
+        return text_refusal(
+            shell_payload(args)?,
+            cwd,
+            shared_config,
+            depth + 1,
+            &git_env,
+        );
     }
     if program == "find" {
         for (index, arg) in args.iter().enumerate() {
@@ -441,9 +533,13 @@ fn command_refusal(
                 let payload = &args[index + 1..];
                 let end = payload.iter().position(|arg| matches!(*arg, ";" | "+"));
                 if let Some(end) = end {
-                    if let Some(reason) =
-                        command_refusal(&payload[..end], cwd, shared_config, depth + 1)
-                    {
+                    if let Some(reason) = command_refusal(
+                        &payload[..end],
+                        cwd,
+                        shared_config,
+                        depth + 1,
+                        git_env.clone(),
+                    ) {
                         return Some(reason);
                     }
                 }
@@ -451,6 +547,9 @@ fn command_refusal(
         }
     }
     if program == "git" {
+        if git_env.sets_hooks_path() {
+            return Some(HOOKS_PATH_REASON);
+        }
         return git_refusal(args, &is_shared);
     }
     if program == "rm" {
@@ -491,6 +590,7 @@ fn text_refusal(
     cwd: &Path,
     shared_config: &Path,
     depth: usize,
+    git_env: &GitConfigEnv,
 ) -> Option<&'static str> {
     let Some(statements) = statements(command) else {
         return Some(MALFORMED);
@@ -504,7 +604,7 @@ fn text_refusal(
             return Some("Writing shared Git configuration is blocked.");
         }
         let words: Vec<_> = statement.words.iter().map(String::as_str).collect();
-        command_refusal(&words, cwd, shared_config, depth)
+        command_refusal(&words, cwd, shared_config, depth, git_env.clone())
     })
 }
 
@@ -525,7 +625,13 @@ fn decide(rest: &[OsString], request: &[u8]) -> Option<&'static str> {
     {
         return Some(MALFORMED);
     }
-    text_refusal(&event.tool_input.command, &event.cwd, config, 0)
+    text_refusal(
+        &event.tool_input.command,
+        &event.cwd,
+        config,
+        0,
+        &GitConfigEnv::default(),
+    )
 }
 
 pub(crate) fn run(rest: &[OsString]) -> ExitCode {

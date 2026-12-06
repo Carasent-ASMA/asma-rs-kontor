@@ -149,6 +149,78 @@ fn recognizes_the_literal_short_commit_option() {
     );
 }
 
+#[test]
+fn refuses_paired_literal_git_hooks_path_environment() {
+    // These strings go to the guard's JSON stdin only.
+    for (case, command) in [
+        (
+            "leading assignments",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture git status",
+        ),
+        (
+            "env launcher and empty value",
+            "env -i GIT_CONFIG_VALUE_1='' GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=CORE.HOOKSPATH \
+             GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=fixture command -- git status",
+        ),
+        (
+            "split across literal nested launcher",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath \
+             env GIT_CONFIG_VALUE_0=fixture sh -c 'git status'",
+        ),
+    ] {
+        let reply = decide(command);
+        denied(&reply);
+        assert_eq!(
+            reply["hookSpecificOutput"]["permissionDecisionReason"],
+            "Changing Git core.hooksPath is blocked.",
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn defers_benign_git_environment_and_unpaired_literals() {
+    for (case, command) in [
+        (
+            "unrelated Git setting",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=fixture git status",
+        ),
+        (
+            "unpaired indices",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_1=fixture git status",
+        ),
+        (
+            "missing literal count",
+            "GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture git status",
+        ),
+        (
+            "index outside count",
+            "GIT_CONFIG_COUNT=0 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture git status",
+        ),
+        (
+            "reassigned key",
+            "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath \
+             GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=fixture git status",
+        ),
+        (
+            "cleared environment",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture \
+             env -i git status",
+        ),
+        (
+            "unset value",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture \
+             env --unset=GIT_CONFIG_VALUE_0 git status",
+        ),
+        (
+            "unrelated statement",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture pwd; git status",
+        ),
+    ] {
+        assert_eq!(decide(command), json!({}), "{case}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn protects_an_existing_config_by_filesystem_identity() {
