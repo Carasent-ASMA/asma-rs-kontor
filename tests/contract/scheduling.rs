@@ -29,9 +29,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use kontor_core::calendar::{ExecutionAuthorization, TimeRange, WorkScope};
 use kontor_core::id::{
     AccountProfileId, AgentRunId, AggregateRevision, BoundedText, CanonicalDocument,
-    CommandReceiptId, CredentialAlias, CurrencyCode, ExecutionAuthorizationId, ExternalId,
-    ExternalName, IdempotencyKey, MiniProjectId, ModuleKey, Money, ProjectId, ResourceLeaseId,
-    RuntimeBindingId, RuntimeKindKey, SCHEMA_VERSION, TaskId, TaskWorkflowId, TeamRunId, Timestamp,
+    CommandReceiptId, CredentialAlias, ExecutionAuthorizationId, ExternalId, ExternalName,
+    IdempotencyKey, MiniProjectId, ModuleKey, ProjectId, ResourceLeaseId, RuntimeBindingId,
+    RuntimeKindKey, SCHEMA_VERSION, TaskId, TaskWorkflowId, TeamRunId, Timestamp,
     parse_utc_timestamp,
 };
 use kontor_core::receipt::{AggregateRef, CommandKind};
@@ -239,7 +239,13 @@ impl World {
                     project_id: project,
                 },
                 target_revision: AggregateRevision::INITIAL,
-                intent: document("authorize-intent"),
+                intent: CanonicalDocument::from_value(&serde_json::json!({
+                    "schema_version": 1,
+                    "operation": "execution_arm",
+                    "budget": null,
+                    "budget_omission_version": 1,
+                }))
+                .expect("the fixture proves omitted budget"),
                 payload: document("authorize-payload"),
                 desired: None,
                 not_before: now(),
@@ -258,15 +264,7 @@ impl World {
                     end: at("2026-08-13T00:00:00Z"),
                 },
                 max_concurrency: 8,
-                budget: BudgetBounds {
-                    max_tokens: 1_000,
-                    max_commands: 10,
-                    max_duration_seconds: 600,
-                    max_cost: Money {
-                        minor_units: 100,
-                        currency: CurrencyCode::parse("NOK").expect("a valid currency"),
-                    },
-                },
+                budget: BudgetBounds::unconstrained(),
                 created_by: account,
                 capability_receipt,
                 created_at: now(),
@@ -339,6 +337,7 @@ impl World {
                 allowed_start: at("2026-08-12T00:00:00Z"),
                 allowed_end: at("2026-08-13T00:00:00Z"),
                 max_concurrency: 8,
+                budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
             }),
             calendar: CalendarAdmission::unrestricted(),
             runtime: RuntimeAdmissionEvidence {

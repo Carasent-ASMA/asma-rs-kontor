@@ -316,10 +316,10 @@ use kontor_runtime::{
 use kontor_scheduler::headroom::HeadroomConfig;
 use kontor_scheduler::model::{
     AccountAdmissionEvidence, AdaptiveWindow, AdmissionEventId, AdmittedCandidate,
-    AuthorizationEvidence, CalendarAdmission, Candidate, CandidateDecision, CapacityConfig,
-    CapacityUsage, ExternalWorkEvidence, PlacementAdmission, ReconciliationEvidence,
-    ReconciliationScope, RosterGovernance, RuntimeAdmissionEvidence, RuntimeHealth,
-    SchedulingSnapshot, TaskOrigin, WorktreeClaim, WorktreeVerification, covering_authority,
+    CalendarAdmission, Candidate, CandidateDecision, CapacityConfig, CapacityUsage,
+    ExternalWorkEvidence, PlacementAdmission, ReconciliationEvidence, ReconciliationScope,
+    RosterGovernance, RuntimeAdmissionEvidence, RuntimeHealth, SchedulingSnapshot, TaskOrigin,
+    WorktreeClaim, WorktreeVerification, covering_authority,
 };
 use kontor_scheduler::{
     CommitteeVerdict, CompiledCompletion, CompletionBlocker, CompletionCommand,
@@ -6270,6 +6270,15 @@ impl Services {
         let Some(binding) = run.binding.as_ref() else {
             return Ok(false);
         };
+        if run.team_run_id != settled.team_run_id {
+            return Ok(false);
+        }
+        if let Err(hold) = state.with_store(|store| {
+            store.ensure_team_run_budget_effect(project_id, run.team_run_id, now)
+        }) {
+            tracing::debug!(team_run_id = %run.team_run_id, %hold, "follow-up held by the original admission budget");
+            return Ok(false);
+        }
         let Some(snapshot) = state.sessions().get(binding.id) else {
             return Ok(false);
         };
@@ -7122,7 +7131,7 @@ impl Services {
             },
         };
         budget
-            .validate()
+            .validate_explicit_arming()
             .map_err(|error| self.refuse_domain(&error))?;
         Ok(budget)
     }
@@ -7643,8 +7652,8 @@ impl Services {
         let edges = state
             .with_store(|store| store.task_dependency_graph(project_id))
             .map_err(|error| self.refuse(&error))?;
-        let authorizations = state
-            .with_store(|store| store.list_authorizations(project_id))
+        let (active, revoked) = state
+            .with_store(|store| store.list_execution_authorizations(project_id))
             .map_err(|error| self.refuse(&error))?;
         let in_flight = state
             .with_store(SqliteStore::tasks_with_open_runs)
@@ -7677,10 +7686,14 @@ impl Services {
         // If nothing in this batch can be placed, the runtime is not consulted
         // at all. The sentinel is never read: `StaticPlacement` refuses every
         // candidate before `Runtime` is evaluated.
-        let runtime = if tasks
-            .iter()
-            .any(|task| task.state == TaskState::Ready && registered.get(&task.id) == Some(&true))
-        {
+        let runtime = if tasks.iter().any(|task| {
+            let (grant, blocked_by) =
+                covering_authority(&active, &revoked, Some(epic_id), task.id, now);
+            task.state == TaskState::Ready
+                && registered.get(&task.id) == Some(&true)
+                && blocked_by.is_none()
+                && grant.is_none_or(|grant| grant.budget.allows_effects())
+        }) {
             self.runtime_evidence(project_id, now).await?
         } else {
             unreachable_runtime(
@@ -7694,16 +7707,6 @@ impl Services {
         // and asking it per candidate would resolve the same control plane for
         // every task in the batch to get the same answer.
         let governance = self.roster_governance(project_id, epic_id)?;
-        let mut active = Vec::new();
-        let mut revoked = Vec::new();
-        for stored in &authorizations {
-            let evidence = evidence_of(&stored.authorization);
-            if stored.revocation.is_none() {
-                active.push(evidence);
-            } else {
-                revoked.push(evidence);
-            }
-        }
         let mut candidates = Vec::new();
         for task in &tasks {
             let Some(workflow) = state
@@ -7731,8 +7734,14 @@ impl Services {
                     },
                     worktree,
                 });
-            let placement = self
-                .placement_admission(
+            let placement = if blocked_by.is_some()
+                || authorization
+                    .as_ref()
+                    .is_some_and(|grant| !grant.budget.allows_effects())
+            {
+                PlacementAdmission::NativeTopologyUnconfirmed
+            } else {
+                self.placement_admission(
                     project_id,
                     epic_id,
                     task.id,
@@ -7740,7 +7749,8 @@ impl Services {
                     worktree.as_ref(),
                     &runtime,
                 )
-                .await?;
+                .await?
+            };
             let changed_modules = state
                 .with_store(|store| store.task_changed_modules(project_id, task.id))
                 .map_err(|error| self.refuse(&error))?;
@@ -17592,10 +17602,21 @@ fn seat_block(task_id: TaskId, refusal: &ApiError) -> BlockedTaskDto {
         evidence["native_runtime_refusal"] =
             serde_json::to_value(native).unwrap_or(serde_json::Value::Null);
     }
+    let (code, action) = if refusal
+        .diagnostic
+        .as_ref()
+        .and_then(|diagnostic| diagnostic.subject)
+        == Some("ExecutionBudget")
+    {
+        let reason = kontor_scheduler::RejectionCode::BudgetEvidenceMissing;
+        (reason.public_code(), reason.next_action())
+    } else {
+        (refusal.code.as_str(), refusal.action)
+    };
     BlockedTaskDto {
         task_id,
-        code: refusal.code.as_str().to_owned(),
-        action: refusal.action.to_owned(),
+        code: code.to_owned(),
+        action: action.to_owned(),
         evidence: vec![evidence],
     }
 }
@@ -17644,19 +17665,6 @@ fn unconfirmed_admission_block(admission: &UnconfirmedAdmission) -> BlockedTaskD
             "binding": null,
             "admitted_at": admission.admitted_at,
         })],
-    }
-}
-
-/// Flatten a stored authorization into the shape the planner reads.
-fn evidence_of(authorization: &ExecutionAuthorization) -> AuthorizationEvidence {
-    AuthorizationEvidence {
-        id: authorization.id,
-        project_id: authorization.project_id,
-        scope: authorization.scope,
-        selected_tasks: authorization.selected_tasks.iter().copied().collect(),
-        allowed_start: authorization.allowed_start.start,
-        allowed_end: authorization.allowed_start.end,
-        max_concurrency: authorization.max_concurrency,
     }
 }
 
@@ -36113,8 +36121,6 @@ impl ApplicationOperations for Services {
         let max_concurrency = request
             .max_concurrency
             .unwrap_or(self.capacity.mission_max_in_flight);
-        // Omitted budget hashes as `null`, not as the unconstrained sentinel
-        // numbers. Restating explicit bounds is a different command.
         let mut intent_body = serde_json::json!({
             "schema_version": 1,
             "operation": "execution_arm",
@@ -36125,8 +36131,20 @@ impl ApplicationOperations for Services {
             "granted_by": request.granted_by.to_string(),
             "reason": request.reason.as_str(),
         });
-        if budget.is_unconstrained() {
+        let target = AggregateRef::MiniProject {
+            mini_project_id: epic_id,
+        };
+        if request.budget.is_none() {
             intent_body["budget"] = serde_json::Value::Null;
+            let legacy_intent = self.intent(&intent_body)?;
+            let same_legacy_receipt = state
+                .with_store(|store| store.get_receipt_by_key(key))
+                .map_err(|error| self.refuse(&error))?
+                .is_some_and(|receipt| receipt.is_replay_of(&target, &legacy_intent));
+            // Replay the historical bytes without minting new omission proof.
+            if !same_legacy_receipt {
+                intent_body["budget_omission_version"] = 1.into();
+            }
         } else {
             intent_body["max_tokens"] = budget.max_tokens.into();
             intent_body["max_commands"] = budget.max_commands.into();
@@ -36135,9 +36153,6 @@ impl ApplicationOperations for Services {
             intent_body["cost_currency"] = budget.max_cost.currency.as_str().into();
         }
         let intent = self.intent(&intent_body)?;
-        let target = AggregateRef::MiniProject {
-            mini_project_id: epic_id,
-        };
         // A replay answers with the authorization the original call granted rather
         // than granting a second one over the same scope.
         if let Some(receipt) = self.replayed(key, &intent, Some(&target))? {
@@ -36428,7 +36443,11 @@ impl ApplicationOperations for Services {
                         Err(refusal) => blocked.push(seat_block(candidate.task_id, &refusal)),
                     }
                 }
-                self.mark_started_tasks_in_progress(project_id, &started, &blocked)?;
+                let changed: Vec<_> = started
+                    .iter()
+                    .filter(|seat| seat.applied == AppliedDto::Created)
+                    .cloned()
+                    .collect();
                 // A previous partial admission may have let an already-bound
                 // predecessor settle while a downstream seat was still
                 // unbound. Its handoff is durable and deliberately
@@ -36436,8 +36455,11 @@ impl ApplicationOperations for Services {
                 // missing seat, complete that existing dispatch now; waiting
                 // for a daemon restart would leave a successfully recovered
                 // team idle indefinitely.
-                self.retry_undelivered_dispatches().await?;
-                state.signals().appended();
+                if !changed.is_empty() {
+                    self.mark_started_tasks_in_progress(project_id, &changed, &blocked)?;
+                    self.retry_undelivered_dispatches().await?;
+                    state.signals().appended();
+                }
                 return Ok(SchedulerStartDto {
                     realm_id: state.realm_id(),
                     plan_hash: request.plan_hash.clone(),
@@ -36693,9 +36715,14 @@ impl ApplicationOperations for Services {
                 Err(refusal) => blocked.push(seat_block(recovered.admitted.task_id, &refusal)),
             }
         }
-        self.mark_started_tasks_in_progress(project_id, &started, &blocked)?;
-        self.retry_undelivered_dispatches().await?;
-        state.signals().appended();
+        if started
+            .iter()
+            .any(|seat| seat.applied == AppliedDto::Created)
+        {
+            self.mark_started_tasks_in_progress(project_id, &started, &blocked)?;
+            self.retry_undelivered_dispatches().await?;
+            state.signals().appended();
+        }
         Ok(SchedulerResumeDto {
             realm_id: state.realm_id(),
             started,
@@ -37173,6 +37200,11 @@ impl ApplicationOperations for Services {
                     "the TeamRun has no immutable root admission",
                 )
             })?;
+            state
+                .with_store(|store| {
+                    store.ensure_team_run_budget_effect(project_id, team_run_id, kontor_api::now())
+                })
+                .map_err(|error| self.refuse(&error))?;
             if container.identity.runtime_kind != admitted.runtime_kind {
                 return Err(self.deny(
                     ApiErrorCode::PlacementBlocked,
@@ -45150,23 +45182,11 @@ impl Services {
             .filter(|(_, lifecycle)| !lifecycle.is_terminal())
             .map(|(id, _)| id)
             .collect();
-        let team_run_id = if let Some(expected) = expected_team_run_id {
-            if existing.as_slice() != [expected] {
-                return Err(self.deny(
-                    ApiErrorCode::RevisionConflict,
-                    "the task's live TeamRun set no longer equals the exact recovery address",
-                ));
-            }
-            expected
-        } else {
-            existing
-                .first()
-                .copied()
-                .unwrap_or_else(TeamRunId::generate)
-        };
-        let agent_run_id = state
+        let launch_receipt = state
             .with_store(|store| store.get_receipt_by_key(launch_key))
-            .map_err(|error| self.refuse(&error))?
+            .map_err(|error| self.refuse(&error))?;
+        let agent_run_id = launch_receipt
+            .as_ref()
             .map(|receipt| match receipt.target {
                 AggregateRef::AgentRun { agent_run_id } => Ok(agent_run_id),
                 _ => Err(self.deny(
@@ -45180,6 +45200,119 @@ impl Services {
             return Err(self.deny(
                 ApiErrorCode::RevisionConflict,
                 "the launch receipt no longer names the exact recovery AgentRun",
+            ));
+        }
+        let recorded_run = if launch_receipt.is_some() {
+            Some(
+                state
+                    .with_store(|store| store.get_agent_run(project_id, agent_run_id))
+                    .map_err(|error| self.refuse(&error))?
+                    .ok_or_else(|| {
+                        self.deny(
+                            ApiErrorCode::NotFound,
+                            "the launch receipt's run is missing",
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        let team_run_id = recorded_run
+            .as_ref()
+            .map(|run| run.team_run_id)
+            .or(expected_team_run_id)
+            .or_else(|| existing.first().copied())
+            .unwrap_or_else(TeamRunId::generate);
+        if expected_team_run_id.is_some_and(|expected| expected != team_run_id) {
+            return Err(self.deny(
+                ApiErrorCode::RevisionConflict,
+                "the launch receipt no longer names the exact recovery TeamRun",
+            ));
+        }
+        let mut launch_intent = serde_json::json!({
+            "schema_version": 1,
+            "operation": "scheduler_start",
+            "task_id": admitted.task_id.to_string(),
+        });
+        let versioned = if let Some(receipt) = &launch_receipt {
+            let original: serde_json::Value = receipt
+                .intent
+                .deserialize()
+                .map_err(|error| self.refuse_domain(&error))?;
+            original.get("budget_scope_version").is_some()
+        } else {
+            true
+        };
+        if versioned {
+            launch_intent["budget_scope_version"] = 1.into();
+            launch_intent["execution_authorization_id"] =
+                serde_json::json!(admitted.authorization_id);
+        }
+        let budget = if launch_receipt.is_some() {
+            state.with_store(|store| {
+                store.ensure_team_run_budget_effect(project_id, team_run_id, now)
+            })
+        } else {
+            state.with_store(|store| store.ensure_admission_budget_effect(admitted, now))
+        };
+        let intent = self.intent(&launch_intent)?;
+        if let Some(receipt) = launch_receipt {
+            receipt
+                .ensure_replay(&AggregateRef::AgentRun { agent_run_id }, &intent)
+                .map_err(|error| self.refuse_domain(&error))?;
+            let original = state
+                .with_store(|store| {
+                    store.recoverable_admission(project_id, team_run_id, agent_run_id)
+                })
+                .map_err(|error| self.refuse(&error))?
+                .filter(|original| {
+                    &original.launch_key == launch_key
+                        && original.admitted.task_id == admitted.task_id
+                        && original.admitted.authorization_id == admitted.authorization_id
+                })
+                .ok_or_else(|| {
+                    self.deny(
+                        ApiErrorCode::RevisionConflict,
+                        "the receipt no longer names this exact admission",
+                    )
+                })?;
+            let mut confirmed = Vec::new();
+            let root_confirmed = recorded_run
+                .as_ref()
+                .is_some_and(|run| run.binding.is_some());
+            for role in &ordered {
+                let run = if *role == slot {
+                    recorded_run.clone()
+                } else {
+                    self.current_delivery_role_leaf(project_id, team_run_id, role.as_role_key())?
+                };
+                if let Some((run_id, binding)) =
+                    run.and_then(|run| run.binding.map(|binding| (run.id, binding)))
+                {
+                    confirmed.push(StartedSeatDto {
+                        task_id: original.admitted.task_id,
+                        team_run_id: team_run_id.to_string(),
+                        agent_run_id: run_id.to_string(),
+                        role_slot: role.as_role_key().as_str().to_owned(),
+                        runtime_kind: binding.identity.runtime_kind,
+                        native_id: binding.identity.native_id.as_str().to_owned(),
+                        applied: AppliedDto::Unchanged,
+                    });
+                }
+            }
+            if confirmed.len() == ordered.len()
+                || (root_confirmed && (budget.is_err() || existing.as_slice() != [team_run_id]))
+            {
+                return Ok(confirmed);
+            }
+        }
+        budget.map_err(|error| self.refuse(&error))?;
+        if (recorded_run.is_some() || expected_team_run_id.is_some())
+            && existing.as_slice() != [team_run_id]
+        {
+            return Err(self.deny(
+                ApiErrorCode::RevisionConflict,
+                "the task's live TeamRun set no longer equals the exact recovery address",
             ));
         }
         let binding_id = kontor_core::id::RuntimeBindingId::generate();
@@ -45230,12 +45363,6 @@ impl Services {
             .bound_container_snapshot(project_id, &placement, adapter.as_ref())
             .await?;
 
-        let intent = CanonicalDocument::from_value(&serde_json::json!({
-            "schema_version": 1,
-            "operation": "scheduler_start",
-            "task_id": admitted.task_id.to_string(),
-        }))
-        .map_err(|error| self.refuse_domain(&error))?;
         // Wrapped rather than serialized bare: a canonical document declares its
         // own generation, and the scheduler's decision type does not carry one.
         let evidence = CanonicalDocument::from_value(&serde_json::json!({
@@ -45277,6 +45404,7 @@ impl Services {
             )
             .map_err(|error| self.refuse_domain(&error))?;
 
+        let decided_at = kontor_api::now();
         let commit = state.with_store(|store| {
             store.admit_candidate(&AdmissionCommit {
                 admitted,
@@ -45327,7 +45455,7 @@ impl Services {
                 holder_instance: holder,
                 lease_expires_at: lease_expires,
                 evidence,
-                decided_at: now,
+                decided_at,
             })
         });
         commit.map_err(|error| self.refuse(&error))?;
