@@ -327,7 +327,7 @@ pub struct ResolvedConfiguration {
 ///    `<paseo>/plugin-config/kontor/read-sources.json`.
 /// 2. `KONTOR_PLUGIN_ASMA_WORKSPACE`, otherwise
 ///    `<paseo>/plugin-config/kontor/registry.json`'s `workspaceRoot`.
-/// 3. The registry is `<workspace>/config/orchestration/workstreams.json`.
+/// 3. The registry is `<workspace>/config/orchestration/workstreams.yml`.
 ///
 /// A catalog-owned `catalog.json` wins over all of it, because it is the
 /// migrated, launchd-safe answer.
@@ -511,7 +511,7 @@ fn resolve_registry(
             return (None, ConfigOrigin::None, diagnostics);
         }
         return (
-            Some(root.join("config/orchestration/workstreams.json")),
+            Some(root.join("config/orchestration/workstreams.yml")),
             ConfigOrigin::MigratedPluginEnv,
             diagnostics,
         );
@@ -543,7 +543,7 @@ fn resolve_registry(
             Some(
                 config
                     .workspace_root
-                    .join("config/orchestration/workstreams.json"),
+                    .join("config/orchestration/workstreams.yml"),
             ),
             ConfigOrigin::MigratedPluginFile,
             diagnostics,
