@@ -52,6 +52,8 @@ status documents and READMEs use the project's authoring skills.
 
 ## Post only useful changes
 
+- When a decision applies to a specific artifact, record the artifact identity and the scope of the reviewer verdict. Reuse a prior result only for the evidence that remains unchanged.
+- When a required evidence source is unavailable, carry unknown and its reason through summaries and reconciliation. Record zero only when the available qualifying evidence supports that value.
 - Post when there is a new decision, relevant state change, actionable finding,
   question or resolution. An unchanged poll, retry or repeated finding needs
   no new comment. Follow an explicitly requested reporting cadence.
