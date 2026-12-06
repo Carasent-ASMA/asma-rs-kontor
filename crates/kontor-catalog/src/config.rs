@@ -33,6 +33,17 @@ pub const CATALOG_CONFIG_FILE: &str = "catalog.json";
 pub const CATALOG_DATABASE_FILE: &str = "catalog.db";
 /// The atomic fallback snapshot the catalog owns inside its state root.
 pub const CATALOG_SNAPSHOT_FILE: &str = "catalog-snapshot.json";
+/// The sidecar custody every writer of the catalog document must hold.
+///
+/// The document itself cannot be the lock: an atomic replace swaps its inode,
+/// so a lock on the old inode would not stop a later writer. The sidecar keeps
+/// the custody stable across the rename in [`materialize`], migration apply and
+/// rollback.
+pub const CATALOG_WRITE_LOCK_FILE: &str = "catalog.json.lock";
+/// The retired migrated registry default, relative to its workspace root.
+pub const RETIRED_REGISTRY_RELATIVE_PATH: &str = "config/orchestration/workstreams.json";
+/// The YAML registry that replaced it, relative to the same workspace root.
+pub const YAML_REGISTRY_RELATIVE_PATH: &str = "config/orchestration/workstreams.yml";
 
 /// The default collection cadence. The acceptance target is discovery within
 /// 90 seconds at a 60-second cadence, so the cadence is the configured floor.
@@ -815,17 +826,86 @@ fn valid_hash(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Exclusive custody over the catalog document for one process.
+///
+/// The lock is an advisory whole-file lock on [`CATALOG_WRITE_LOCK_FILE`]. It
+/// is acquired with a non-blocking attempt, so a second writer is refused with
+/// a visible "busy" answer instead of queueing behind an unknown holder. The
+/// handle is kept for the guard's lifetime; dropping it releases the lock.
+///
+/// The documented residual is an uncoordinated editor that rewrites
+/// `catalog.json` without this custody. The mutation paths therefore re-read
+/// the document immediately before the atomic replace and refuse when the
+/// bytes moved; that narrows, but cannot eliminate, a writer that bypasses the
+/// shared lock.
+struct ConfigWriteCustody {
+    _handle: std::fs::File,
+}
+
+impl ConfigWriteCustody {
+    fn acquire(state_root: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(state_root)?;
+        let path = state_root.join(CATALOG_WRITE_LOCK_FILE);
+        let handle = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match handle.try_lock() {
+            Ok(()) => Ok(Self { _handle: handle }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(std::io::ErrorKind::WouldBlock.into()),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+fn custody_refusal(error: std::io::Error) -> ConfigError {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        ConfigError::WriteBusy
+    } else {
+        ConfigError::Write { source: error }
+    }
+}
+
+/// Compare two documents by their configuration scope, not provenance time.
+///
+/// A concurrent first materialization can legitimately carry a different
+/// `imported_at`; that is not a different operator answer.
+fn same_settings_scope(left: &CatalogSettings, right: &CatalogSettings) -> bool {
+    let mut left = left.clone();
+    let mut right = right.clone();
+    left.imported_at = None;
+    right.imported_at = None;
+    left == right
+}
+
 /// Materialize settings into the catalog-owned file, atomically.
 ///
 /// The temporary file is created in the same directory and renamed over the
 /// destination, so a crash leaves either the old complete document or the new
 /// one — never a half-written configuration a restart would trust.
+///
+/// The write holds [`ConfigWriteCustody`], the same custody used by migration
+/// apply and rollback. If a document already exists with different settings,
+/// this call refuses instead of overwriting a concurrent writer's document;
+/// the existing file is authoritative and the caller keeps its resolved
+/// settings for this sweep only.
 pub fn materialize(
     state_root: &Path,
     settings: &CatalogSettings,
 ) -> Result<PathBuf, std::io::Error> {
-    std::fs::create_dir_all(state_root)?;
+    let _custody = ConfigWriteCustody::acquire(state_root)?;
     let destination = state_root.join(CATALOG_CONFIG_FILE);
+    if destination.exists() {
+        let existing = std::fs::read(&destination)?;
+        let same = serde_json::from_slice::<CatalogSettings>(&existing)
+            .is_ok_and(|existing| same_settings_scope(&existing, settings));
+        if same {
+            return Ok(destination);
+        }
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
     let temporary = state_root.join(format!(
         "{CATALOG_CONFIG_FILE}.{}.tmp",
         uuid::Uuid::now_v7()
@@ -862,4 +942,771 @@ pub enum ConfigError {
         #[from]
         source: std::io::Error,
     },
+    /// An explicit migration could not complete.
+    #[error("catalog settings migration failed: {reason}")]
+    Migration {
+        /// A structural, content-free reason.
+        reason: String,
+    },
+    /// Another writer holds the catalog document custody.
+    #[error("another writer holds the catalog configuration lock")]
+    WriteBusy,
+}
+
+/// The exact outcome of the one retired-default registry migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryPathMigration {
+    /// No catalog document exists; fresh resolution owns the answer.
+    Absent,
+    /// The document is not valid settings JSON.
+    Invalid {
+        /// SHA-256 of the exact preimage.
+        revision: String,
+        /// A structural, content-free reason.
+        reason: String,
+    },
+    /// The document already names the YAML registry.
+    AlreadyMigrated {
+        /// The current registry path.
+        path: PathBuf,
+        /// SHA-256 of the exact document.
+        revision: String,
+    },
+    /// The document names a path this migration does not own.
+    CustomPath {
+        /// The current registry path, when one is set.
+        path: Option<PathBuf>,
+        /// SHA-256 of the exact document.
+        revision: String,
+    },
+    /// The document names the retired shape, but not under the exact
+    /// configured workspace this migration was asked to own.
+    WorkspaceMismatch {
+        /// The exact retired path validated for the requested workspace.
+        expected: PathBuf,
+        /// The path the document actually names.
+        actual: Option<PathBuf>,
+    },
+    /// The exact whole-file preimage did not match.
+    PreimageMismatch {
+        /// The expected SHA-256.
+        expected: String,
+        /// The actual SHA-256.
+        actual: String,
+    },
+    /// A rollback was asked to restore over bytes it did not write.
+    PostimageMismatch {
+        /// The expected SHA-256.
+        expected: String,
+        /// The actual SHA-256.
+        actual: String,
+    },
+    /// The YAML target does not exist as a regular file.
+    TargetAbsent {
+        /// The expected target.
+        target: PathBuf,
+    },
+    /// The preimage backup does not exist.
+    BackupAbsent {
+        /// The expected backup.
+        backup: PathBuf,
+    },
+    /// A dry run; nothing was written.
+    WouldApply {
+        /// The exact retired path.
+        retired: PathBuf,
+        /// The exact target path.
+        target: PathBuf,
+        /// The exact preimage SHA-256.
+        before: String,
+        /// The exact postimage SHA-256.
+        after: String,
+    },
+    /// The single-field migration was applied.
+    Applied {
+        /// The exact retired path.
+        retired: PathBuf,
+        /// The exact target path.
+        target: PathBuf,
+        /// The exact preimage SHA-256.
+        before: String,
+        /// The exact postimage SHA-256.
+        after: String,
+        /// The content-addressed preimage backup.
+        backup: PathBuf,
+    },
+    /// The exact preimage was restored over the postimage.
+    RolledBack {
+        /// The restored preimage SHA-256.
+        restored: String,
+        /// The postimage SHA-256 the rollback replaced.
+        current: String,
+        /// The backup used for the restore.
+        backup: PathBuf,
+    },
+}
+
+/// Migrate the one proven retired registry default to the YAML registry.
+///
+/// This is an explicit operator transformation, never a read-time rewrite.
+/// Ownership is bound to the exact validated workspace root and the exact
+/// whole-file preimage:
+///
+/// * the document must be a migrated plugin document;
+/// * `workspace_root` must be absolute and one of the document's exact
+///   repository roots;
+/// * the registry path must be exactly
+///   `<workspace_root>/config/orchestration/workstreams.json`;
+/// * the current bytes must equal `expected_preimage_sha256`;
+/// * exactly one JSON-quoted occurrence of that path may exist;
+/// * `<workspace_root>/config/orchestration/workstreams.yml` must be a regular
+///   file.
+///
+/// A custom or already-migrated path is returned unchanged. On apply, only the
+/// quoted path token changes; every other byte, including every source, stays
+/// identical. The preimage is backed up content-addressed and the postimage is
+/// written atomically and read back.
+///
+/// # Errors
+///
+/// A filesystem failure while reading, backing up or writing the document.
+pub fn migrate_retired_registry_path(
+    state_root: &Path,
+    workspace_root: &Path,
+    expected_preimage_sha256: &str,
+    apply: bool,
+) -> Result<RegistryPathMigration, ConfigError> {
+    let document = state_root.join(CATALOG_CONFIG_FILE);
+    // A dry run writes nothing and stays advisory. Every mutating call holds
+    // the shared custody from before it reads the document until after the
+    // readback, so validation, backup and replace are one serialized critical
+    // section for every participating writer.
+    let _custody = if apply {
+        if !state_root.is_dir() {
+            return Ok(RegistryPathMigration::Absent);
+        }
+        Some(ConfigWriteCustody::acquire(state_root).map_err(custody_refusal)?)
+    } else {
+        None
+    };
+    let bytes = match std::fs::read(&document) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryPathMigration::Absent);
+        }
+        Err(error) => {
+            return Err(ConfigError::Migration {
+                reason: format!("the catalog document could not be read ({})", error.kind()),
+            });
+        }
+    };
+    let before = sha256(&bytes);
+    let settings: CatalogSettings = match serde_json::from_slice(&bytes) {
+        Ok(settings) => settings,
+        Err(error) => {
+            return Ok(RegistryPathMigration::Invalid {
+                revision: before,
+                reason: format!(
+                    "the document is invalid at line {} column {}",
+                    error.line(),
+                    error.column()
+                ),
+            });
+        }
+    };
+    if settings.migrated_from != Some(ConfigOrigin::MigratedPluginFile) {
+        return Ok(RegistryPathMigration::CustomPath {
+            path: settings.registry_path,
+            revision: before,
+        });
+    }
+    if !workspace_root.is_absolute() {
+        return Ok(RegistryPathMigration::WorkspaceMismatch {
+            expected: workspace_root.to_path_buf(),
+            actual: settings.registry_path,
+        });
+    }
+    let retired = workspace_root.join(RETIRED_REGISTRY_RELATIVE_PATH);
+    let target = workspace_root.join(YAML_REGISTRY_RELATIVE_PATH);
+    if !settings
+        .repositories
+        .iter()
+        .any(|repository| repository.root == workspace_root)
+    {
+        return Ok(RegistryPathMigration::WorkspaceMismatch {
+            expected: retired,
+            actual: settings.registry_path,
+        });
+    }
+    match settings.registry_path.as_deref() {
+        Some(path) if path == retired => {}
+        Some(path) if path == target => {
+            return Ok(RegistryPathMigration::AlreadyMigrated {
+                path: path.to_path_buf(),
+                revision: before,
+            });
+        }
+        Some(path) => {
+            let default_shaped = path
+                .file_name()
+                .is_some_and(|name| name == "workstreams.json")
+                && path
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with("config/orchestration"));
+            if default_shaped {
+                return Ok(RegistryPathMigration::WorkspaceMismatch {
+                    expected: retired,
+                    actual: Some(path.to_path_buf()),
+                });
+            }
+            return Ok(RegistryPathMigration::CustomPath {
+                path: Some(path.to_path_buf()),
+                revision: before,
+            });
+        }
+        None => {
+            return Ok(RegistryPathMigration::CustomPath {
+                path: None,
+                revision: before,
+            });
+        }
+    }
+    if before != expected_preimage_sha256 {
+        return Ok(RegistryPathMigration::PreimageMismatch {
+            expected: expected_preimage_sha256.to_owned(),
+            actual: before,
+        });
+    }
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            return Ok(RegistryPathMigration::TargetAbsent { target });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryPathMigration::TargetAbsent { target });
+        }
+        Err(error) => {
+            return Err(ConfigError::Migration {
+                reason: format!(
+                    "the target registry could not be inspected ({})",
+                    error.kind()
+                ),
+            });
+        }
+    }
+    let retired_text = retired.to_string_lossy().into_owned();
+    let target_text = target.to_string_lossy().into_owned();
+    let old_token =
+        serde_json::to_string(&retired_text).map_err(|error| ConfigError::Migration {
+            reason: format!("the retired path could not be encoded ({error})"),
+        })?;
+    let new_token =
+        serde_json::to_string(&target_text).map_err(|error| ConfigError::Migration {
+            reason: format!("the target path could not be encoded ({error})"),
+        })?;
+    let occurrences = count_occurrences(&bytes, old_token.as_bytes());
+    if occurrences != 1 {
+        return Ok(RegistryPathMigration::Invalid {
+            revision: before,
+            reason: format!(
+                "the retired path token occurs {occurrences} times; the exact single-field change is ambiguous"
+            ),
+        });
+    }
+    let index = find_bytes(&bytes, old_token.as_bytes()).unwrap_or(0);
+    let mut after_bytes = Vec::with_capacity(bytes.len() + new_token.len());
+    after_bytes.extend_from_slice(&bytes[..index]);
+    after_bytes.extend_from_slice(new_token.as_bytes());
+    after_bytes.extend_from_slice(&bytes[index + old_token.len()..]);
+    let after_settings: CatalogSettings = match serde_json::from_slice(&after_bytes) {
+        Ok(settings) => settings,
+        Err(error) => {
+            return Ok(RegistryPathMigration::Invalid {
+                revision: before,
+                reason: format!("the migrated document would be invalid: {error}"),
+            });
+        }
+    };
+    let mut expected = settings.clone();
+    expected.registry_path = Some(target.clone());
+    if after_settings != expected {
+        return Ok(RegistryPathMigration::Invalid {
+            revision: before,
+            reason: "the byte replacement changed more than the registry path".to_owned(),
+        });
+    }
+    let after = sha256(&after_bytes);
+    if !apply {
+        return Ok(RegistryPathMigration::WouldApply {
+            retired,
+            target,
+            before,
+            after,
+        });
+    }
+    let backup = state_root.join(format!("{CATALOG_CONFIG_FILE}.{before}.bak"));
+    if backup.exists() {
+        let existing = std::fs::read(&backup).map_err(|error| ConfigError::Migration {
+            reason: format!("the preimage backup could not be read ({})", error.kind()),
+        })?;
+        if sha256(&existing) != before {
+            return Err(ConfigError::Migration {
+                reason: "the preimage backup exists with different bytes".to_owned(),
+            });
+        }
+    } else {
+        write_atomic(&backup, &bytes)?;
+    }
+    // The custody excludes every participating writer. A writer that bypasses
+    // it can still change the document after validation; re-read the exact
+    // bytes at the last moment, after the backup and immediately before the
+    // replace, and refuse rather than replace them.
+    maybe_interleave_for_test(&document);
+    let current = std::fs::read(&document).map_err(|error| ConfigError::Migration {
+        reason: format!(
+            "the catalog document could not be re-read before replace ({})",
+            error.kind()
+        ),
+    })?;
+    let current = sha256(&current);
+    if current != before {
+        return Ok(RegistryPathMigration::PreimageMismatch {
+            expected: before,
+            actual: current,
+        });
+    }
+    write_atomic(&document, &after_bytes)?;
+    let readback = std::fs::read(&document).map_err(|error| ConfigError::Migration {
+        reason: format!(
+            "the migrated document could not be read back ({})",
+            error.kind()
+        ),
+    })?;
+    if sha256(&readback) != after {
+        return Err(ConfigError::Migration {
+            reason: "the migrated document readback did not match the postimage".to_owned(),
+        });
+    }
+    Ok(RegistryPathMigration::Applied {
+        retired,
+        target,
+        before,
+        after,
+        backup,
+    })
+}
+
+/// Restore the exact preimage over a document this migration wrote.
+///
+/// Both exact SHAs are required: the current document must be the postimage
+/// and the backup must be the preimage. No other state is overwritten.
+///
+/// # Errors
+///
+/// A filesystem failure while reading, validating or restoring the bytes.
+pub fn rollback_registry_path_migration(
+    state_root: &Path,
+    workspace_root: &Path,
+    expected_preimage_sha256: &str,
+    expected_postimage_sha256: &str,
+    backup: &Path,
+) -> Result<RegistryPathMigration, ConfigError> {
+    let document = state_root.join(CATALOG_CONFIG_FILE);
+    if !state_root.is_dir() {
+        return Ok(RegistryPathMigration::Absent);
+    }
+    // Rollback always mutates, so it always holds the shared custody from
+    // before it reads the current document until after the readback.
+    let _custody = ConfigWriteCustody::acquire(state_root).map_err(custody_refusal)?;
+    let current_bytes = match std::fs::read(&document) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryPathMigration::Absent);
+        }
+        Err(error) => {
+            return Err(ConfigError::Migration {
+                reason: format!("the catalog document could not be read ({})", error.kind()),
+            });
+        }
+    };
+    let current = sha256(&current_bytes);
+    if current != expected_postimage_sha256 {
+        return Ok(RegistryPathMigration::PostimageMismatch {
+            expected: expected_postimage_sha256.to_owned(),
+            actual: current,
+        });
+    }
+    let backup_bytes = match std::fs::read(backup) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryPathMigration::BackupAbsent {
+                backup: backup.to_path_buf(),
+            });
+        }
+        Err(error) => {
+            return Err(ConfigError::Migration {
+                reason: format!("the preimage backup could not be read ({})", error.kind()),
+            });
+        }
+    };
+    let restored = sha256(&backup_bytes);
+    if restored != expected_preimage_sha256 {
+        return Ok(RegistryPathMigration::PreimageMismatch {
+            expected: expected_preimage_sha256.to_owned(),
+            actual: restored,
+        });
+    }
+    let restored_settings: CatalogSettings =
+        serde_json::from_slice(&backup_bytes).map_err(|error| ConfigError::Migration {
+            reason: format!("the preimage backup is invalid: {error}"),
+        })?;
+    if restored_settings.registry_path != Some(workspace_root.join(RETIRED_REGISTRY_RELATIVE_PATH))
+    {
+        return Ok(RegistryPathMigration::WorkspaceMismatch {
+            expected: workspace_root.join(RETIRED_REGISTRY_RELATIVE_PATH),
+            actual: restored_settings.registry_path,
+        });
+    }
+    // Re-read immediately before the restore. A writer that bypasses the
+    // custody is refused rather than overwritten by this rollback.
+    maybe_interleave_for_test(&document);
+    let latest = std::fs::read(&document).map_err(|error| ConfigError::Migration {
+        reason: format!(
+            "the catalog document could not be re-read before restore ({})",
+            error.kind()
+        ),
+    })?;
+    let latest = sha256(&latest);
+    if latest != expected_postimage_sha256 {
+        return Ok(RegistryPathMigration::PostimageMismatch {
+            expected: expected_postimage_sha256.to_owned(),
+            actual: latest,
+        });
+    }
+    write_atomic(&document, &backup_bytes)?;
+    let readback = std::fs::read(&document).map_err(|error| ConfigError::Migration {
+        reason: format!(
+            "the restored document could not be read back ({})",
+            error.kind()
+        ),
+    })?;
+    if sha256(&readback) != expected_preimage_sha256 {
+        return Err(ConfigError::Migration {
+            reason: "the restored document readback did not match the preimage".to_owned(),
+        });
+    }
+    Ok(RegistryPathMigration::RolledBack {
+        restored,
+        current,
+        backup: backup.to_path_buf(),
+    })
+}
+
+/// A deterministic interleaving seam for the stale-current controls.
+///
+/// A test schedules exact bytes to be written directly to the document after
+/// validation and before the final check. This models a writer that bypasses
+/// the custody; the final check must refuse rather than replace those bytes.
+#[cfg(test)]
+static INTERLEAVE_BYTES: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn maybe_interleave_for_test(path: &Path) {
+    let bytes = INTERLEAVE_BYTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(bytes) = bytes {
+        std::fs::write(path, bytes).expect("the controlled interleaving write");
+    }
+}
+
+#[cfg(not(test))]
+fn maybe_interleave_for_test(_: &Path) {}
+
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack
+        .windows(needle.len())
+        .filter(|window| *window == needle)
+        .count()
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn write_atomic(destination: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| ConfigError::Migration {
+        reason: format!(
+            "the configuration directory could not be created ({})",
+            error.kind()
+        ),
+    })?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("catalog");
+    let temporary = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::now_v7()));
+    {
+        use std::io::Write as _;
+        let mut file =
+            std::fs::File::create(&temporary).map_err(|error| ConfigError::Migration {
+                reason: format!(
+                    "the temporary document could not be created ({})",
+                    error.kind()
+                ),
+            })?;
+        file.write_all(bytes)
+            .map_err(|error| ConfigError::Migration {
+                reason: format!(
+                    "the temporary document could not be written ({})",
+                    error.kind()
+                ),
+            })?;
+        file.sync_all().map_err(|error| ConfigError::Migration {
+            reason: format!(
+                "the temporary document could not be synced ({})",
+                error.kind()
+            ),
+        })?;
+    }
+    std::fs::rename(&temporary, destination).map_err(|error| ConfigError::Migration {
+        reason: format!("the document could not be replaced ({})", error.kind()),
+    })?;
+    if let Ok(directory) = std::fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod write_custody_tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        let guard = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *INTERLEAVE_BYTES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        guard
+    }
+
+    fn workspace() -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let target = workspace.path().join(YAML_REGISTRY_RELATIVE_PATH);
+        std::fs::create_dir_all(target.parent().expect("target parent"))
+            .expect("registry directory");
+        std::fs::write(&target, "schema_version: 1\nworkstreams: {}\n").expect("registry target");
+        workspace
+    }
+
+    fn retired_settings(workspace: &Path) -> CatalogSettings {
+        CatalogSettings {
+            repositories: vec![RepositoryConfig {
+                root: workspace.to_path_buf(),
+                include_github_plans: false,
+            }],
+            registry_path: Some(workspace.join(RETIRED_REGISTRY_RELATIVE_PATH)),
+            migrated_from: Some(ConfigOrigin::MigratedPluginFile),
+            imported_at: Some("2026-12-06T00:00:00Z".to_owned()),
+            ..CatalogSettings::default()
+        }
+    }
+
+    fn state_with(settings: &CatalogSettings) -> (tempfile::TempDir, Vec<u8>, String) {
+        let state = tempfile::tempdir().expect("state root");
+        let bytes = serde_json::to_vec_pretty(settings).expect("settings bytes");
+        std::fs::write(state.path().join(CATALOG_CONFIG_FILE), &bytes).expect("document");
+        let revision = sha256(&bytes);
+        (state, bytes, revision)
+    }
+
+    fn schedule_interleave(bytes: Vec<u8>) {
+        *INTERLEAVE_BYTES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes);
+    }
+
+    #[test]
+    fn apply_refuses_a_stale_current_without_replacing_it() {
+        let _serial = serial();
+        let workspace = workspace();
+        let settings = retired_settings(workspace.path());
+        let (state, before, before_sha) = state_with(&settings);
+        let mut stale = before.clone();
+        stale.extend_from_slice(b"\n");
+        schedule_interleave(stale.clone());
+
+        let outcome =
+            migrate_retired_registry_path(state.path(), workspace.path(), &before_sha, true)
+                .expect("a structural refusal");
+        match outcome {
+            RegistryPathMigration::PreimageMismatch { expected, actual } => {
+                assert_eq!(expected, before_sha);
+                assert_eq!(actual, sha256(&stale));
+            }
+            other => panic!("expected PreimageMismatch, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(state.path().join(CATALOG_CONFIG_FILE)).expect("document"),
+            stale,
+            "a stale apply replaced the current document"
+        );
+        assert_eq!(
+            std::fs::read(
+                state
+                    .path()
+                    .join(format!("{CATALOG_CONFIG_FILE}.{before_sha}.bak"))
+            )
+            .expect("the content-addressed preimage backup"),
+            before,
+            "the backup is not the exact preimage"
+        );
+    }
+
+    #[test]
+    fn apply_succeeds_when_the_current_still_matches_at_the_interleave_point() {
+        let _serial = serial();
+        let workspace = workspace();
+        let settings = retired_settings(workspace.path());
+        let (state, before, before_sha) = state_with(&settings);
+        schedule_interleave(before.clone());
+
+        let outcome =
+            migrate_retired_registry_path(state.path(), workspace.path(), &before_sha, true)
+                .expect("the migration");
+        let after = match outcome {
+            RegistryPathMigration::Applied { after, .. } => after,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        let bytes = std::fs::read(state.path().join(CATALOG_CONFIG_FILE)).expect("document");
+        assert_eq!(sha256(&bytes), after);
+    }
+
+    #[test]
+    fn rollback_refuses_a_stale_current_without_restoring() {
+        let _serial = serial();
+        let workspace = workspace();
+        let settings = retired_settings(workspace.path());
+        let (state, before, before_sha) = state_with(&settings);
+        let applied =
+            migrate_retired_registry_path(state.path(), workspace.path(), &before_sha, true)
+                .expect("the migration");
+        let (after_sha, backup) = match applied {
+            RegistryPathMigration::Applied { after, backup, .. } => (after, backup),
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        let after_bytes = std::fs::read(state.path().join(CATALOG_CONFIG_FILE)).expect("document");
+        let mut stale = after_bytes.clone();
+        stale.extend_from_slice(b"\n");
+        schedule_interleave(stale.clone());
+
+        let outcome = rollback_registry_path_migration(
+            state.path(),
+            workspace.path(),
+            &before_sha,
+            &after_sha,
+            &backup,
+        )
+        .expect("a structural refusal");
+        match outcome {
+            RegistryPathMigration::PostimageMismatch { expected, actual } => {
+                assert_eq!(expected, after_sha);
+                assert_eq!(actual, sha256(&stale));
+            }
+            other => panic!("expected PostimageMismatch, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(state.path().join(CATALOG_CONFIG_FILE)).expect("document"),
+            stale
+        );
+        assert_eq!(std::fs::read(&backup).expect("backup"), before);
+    }
+
+    #[test]
+    fn rollback_succeeds_when_the_current_still_matches_at_the_interleave_point() {
+        let _serial = serial();
+        let workspace = workspace();
+        let settings = retired_settings(workspace.path());
+        let (state, before, before_sha) = state_with(&settings);
+        let applied =
+            migrate_retired_registry_path(state.path(), workspace.path(), &before_sha, true)
+                .expect("the migration");
+        let (after_sha, backup) = match applied {
+            RegistryPathMigration::Applied { after, backup, .. } => (after, backup),
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        let after_bytes = std::fs::read(state.path().join(CATALOG_CONFIG_FILE)).expect("document");
+        schedule_interleave(after_bytes);
+
+        let outcome = rollback_registry_path_migration(
+            state.path(),
+            workspace.path(),
+            &before_sha,
+            &after_sha,
+            &backup,
+        )
+        .expect("the rollback");
+        assert!(matches!(outcome, RegistryPathMigration::RolledBack { .. }));
+        assert_eq!(
+            std::fs::read(state.path().join(CATALOG_CONFIG_FILE)).expect("document"),
+            before
+        );
+    }
+
+    #[test]
+    fn custody_is_shared_by_materialize_migration_and_rollback() {
+        let _serial = serial();
+        let workspace = workspace();
+        let settings = retired_settings(workspace.path());
+        let (state, before, before_sha) = state_with(&settings);
+
+        let held = ConfigWriteCustody::acquire(state.path()).expect("the test holds custody");
+        assert!(matches!(
+            migrate_retired_registry_path(state.path(), workspace.path(), &before_sha, true),
+            Err(ConfigError::WriteBusy)
+        ));
+        assert_eq!(
+            std::fs::read(state.path().join(CATALOG_CONFIG_FILE)).expect("document"),
+            before
+        );
+        assert!(matches!(
+            rollback_registry_path_migration(
+                state.path(),
+                workspace.path(),
+                &before_sha,
+                &before_sha,
+                &state.path().join("missing.bak"),
+            ),
+            Err(ConfigError::WriteBusy)
+        ));
+
+        let empty = tempfile::tempdir().expect("empty state");
+        let held_empty = ConfigWriteCustody::acquire(empty.path()).expect("the test holds custody");
+        let error = materialize(empty.path(), &settings).expect_err("the busy refusal");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!empty.path().join(CATALOG_CONFIG_FILE).exists());
+        drop(held_empty);
+        materialize(empty.path(), &settings).expect("materialize after release");
+
+        drop(held);
+        let applied =
+            migrate_retired_registry_path(state.path(), workspace.path(), &before_sha, true)
+                .expect("the migration after release");
+        assert!(matches!(applied, RegistryPathMigration::Applied { .. }));
+    }
 }
