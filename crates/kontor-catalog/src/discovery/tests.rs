@@ -231,3 +231,87 @@ async fn poller_shutdown_releases_lease_and_ignores_late_read_completion() {
     assert_eq!(gate.calls.load(Ordering::Relaxed), 1);
     assert_eq!(catalog.status().unwrap(), evidence);
 }
+
+#[tokio::test]
+async fn process_cap_refuses_ninth_scan_while_eight_timed_out_reads_are_still_held() {
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let mut fixture = Fixture::new();
+        let gate = gate_read(&mut fixture);
+        let catalog = Arc::new(fixture.catalog);
+        let sweep = {
+            let catalog = Arc::clone(&catalog);
+            tokio::spawn(async move { catalog.collect_once().await.unwrap() })
+        };
+        held.push((fixture._directory, catalog, gate, sweep));
+    }
+
+    let mut held_reads = Vec::new();
+    for (directory, catalog, gate, sweep) in held {
+        tokio::time::timeout(PROBE_LIMIT, gate.started)
+            .await
+            .unwrap()
+            .unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(2), sweep)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.state, CollectionState::Incomplete);
+        assert_eq!(gate.calls.load(Ordering::Relaxed), 1);
+        assert!(!gate.returned.load(Ordering::Acquire));
+        held_reads.push((directory, catalog, gate.release, gate.returned));
+    }
+
+    let mut contender = Fixture::new();
+    let gate = gate_read(&mut contender);
+    let report = tokio::time::timeout(Duration::from_secs(2), contender.catalog.collect_once())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        gate.calls.load(Ordering::Relaxed),
+        0,
+        "a ninth process worker entered I/O"
+    );
+    assert_eq!(report.state, CollectionState::Incomplete);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|entry| entry.contains("process discovery worker limit"))
+    );
+    assert!(
+        held_reads
+            .iter()
+            .all(|(_, _, _, returned)| !returned.load(Ordering::Acquire))
+    );
+
+    let (_directory, catalog, release, _returned) = held_reads.pop().unwrap();
+    release.send(()).unwrap();
+    wait_for_worker(&catalog).await;
+    contender.catalog.discovery.read = None;
+    assert!(contender.catalog.collect_once().await.unwrap().finished);
+    for (_directory, catalog, release, _returned) in held_reads {
+        release.send(()).unwrap();
+        wait_for_worker(&catalog).await;
+    }
+}
+
+#[test]
+fn read_file_discards_successful_bytes_when_cancelled_inside_the_read() {
+    let (cancel, stopping) = watch::channel(());
+    let sender = Mutex::new(Some(cancel));
+    let read = move |_: &Path| {
+        drop(sender.lock().unwrap().take().unwrap());
+        Ok(b"late successful data".to_vec())
+    };
+    let scan = Scan {
+        deadline: Instant::now() + Duration::from_secs(1),
+        stopping: &stopping,
+        read: &read,
+    };
+    let error = scan
+        .read_file(Path::new("inert"))
+        .expect_err("late successful bytes escaped the read guard");
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+}
