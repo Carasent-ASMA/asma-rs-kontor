@@ -74,6 +74,7 @@ Reports are dated, point-in-time records; their bodies are not rewritten. The St
 
 | Document | Summary | Status | When to Load |
 | --- | --- | --- | --- |
+| [Claude Stop handoff check runbook](operations/2026-12-06-02-41-runbook-claude-stop-handoff-hook.md) | Where the one Kontor Claude `Stop` entry goes, what a caller must provide the entry point, how to preserve and roll back the Claude settings file by content hash, and how to verify one block, the second Stop, a settled completion and a non-Kontor control on a disposable direct seat | Candidate (ASMA-9249), not installed; candidate behavior tested in isolation only | Installing, qualifying or rolling back the Stop handoff check for a Claude seat |
 | [Leaked-secret runbook](operations/2026-10-17-18-57-runbook-leaked-secret.md) | Contain, revoke and rotate, prove the revocation, assess, remove from the tree, record. A history rewrite comes last and is the product owner's decision | Added by PR #328 (ASMA-8511) | Responding to a secret found in this repository, its history or its Actions logs, or rerunning the full-history scan |
 | [Durable desk qualification runbook](operations/2026-10-11-15-28-runbook-durable-desk-qualification.md) | Disposable integrated restore/replay, declaration comparison, mutations, CLI refusal exit codes and coordinator release/readback steps. | Merged (PR #299, `813135fd`); release steps 3–8 not recorded here | Reproducing ASMA-8454 or preparing its evidence-gated release |
 
