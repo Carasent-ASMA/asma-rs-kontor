@@ -612,9 +612,24 @@ disposition; `leadership` is completion read/remediation, open-question
 read/record and exact Committee-seat permission inspection and response. An
 unknown profile name refuses to start. See [`crates/kontor-mcp/seats/README.md`](crates/kontor-mcp/seats/README.md).
 
-This is also the context-tax control: a seat is given the surface its role needs,
-not the whole registry, so it spends its context on the work rather than on tool
-schemas.
+A seat receives only the registry tools its role needs, leaving more of its
+context for the work.
+
+### Claude delivery command guard
+
+Before creating a Claude delivery seat on Paseo-direct, the placement owner
+runs `kontor-daemon prepare-claude-delivery --cwd <checkout-root>` using the
+binary pair from the same release. The command checks its sibling
+`kontor-mcp` and merges a Bash `PreToolUse` hook into the dedicated
+checkout's Git-ignored `.claude/settings.local.json`. The placement owner
+uses that same checkout for native creation and confirms the route with a
+harmless control and refusal probe before relying on the guard. Governed Claude
+delivery composition reuses the hook merge when seat MCP composition is enabled.
+
+The guard rejects a fixed set of literal command patterns and defers benign
+commands to Claude's normal permissions. Its coverage ends at the Bash tool
+request. Shell expansion, invoked program behavior and other tool surfaces
+require separate controls.
 
 ## Security model
 
