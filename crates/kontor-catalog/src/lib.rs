@@ -157,6 +157,8 @@ pub struct Catalog {
     database: store::Database,
     state_root: PathBuf,
     owner_id: String,
+    discovery: discovery::Discovery,
+    local_sweep: tokio::sync::Mutex<()>,
     /// The owner id is written by one process; the release method requires it,
     /// so it is held outside the connection rather than re-read from the file.
     released: Mutex<bool>,
@@ -202,6 +204,8 @@ impl Catalog {
             database,
             state_root,
             owner_id: owner_id.into(),
+            discovery: discovery::Discovery::default(),
+            local_sweep: tokio::sync::Mutex::new(()),
             released: Mutex::new(false),
         })
     }
@@ -376,6 +380,19 @@ impl Catalog {
     /// [`CatalogError::OwnerConflict`] for a live competing owner, or a store
     /// refusal.
     pub async fn collect_once(&self) -> Result<SweepReport, CatalogError> {
+        self.collect_local_once(std::future::pending()).await
+    }
+
+    async fn collect_local_once(
+        &self,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<SweepReport, CatalogError> {
+        let _sweep_slot = self
+            .local_sweep
+            .try_lock()
+            .map_err(|_| CatalogError::Unavailable {
+                detail: "a local catalog sweep is already active".into(),
+            })?;
         let effective = self.effective_settings();
         let started = Instant::now();
         let now = Timestamp::now();
@@ -420,7 +437,15 @@ impl Catalog {
                 snapshot_written: false,
             });
         }
-        let discovered = discovery::discover(&effective.settings, now).await;
+        let budget = Duration::from_secs(effective.settings.scan_budget_seconds.clamp(1, 3600));
+        let discovered = tokio::select! {
+            biased;
+            () = stop => discovery::Discovered::interrupted(
+                &effective.settings,
+                "Shutdown interrupted local discovery.",
+            ),
+            discovered = self.discovery.scan(&effective.settings, now, budget) => discovered,
+        };
 
         let mut diagnostics = effective.diagnostics;
         diagnostics.extend(discovered.diagnostics.clone());
@@ -474,10 +499,7 @@ impl Catalog {
                 )
             })
         } else {
-            Some(
-                "The scan budget expired before every configured root was read; no prior fact was removed."
-                    .to_owned(),
-            )
+            Some("Discovery did not finish; no prior fact was removed.".to_owned())
         };
         let outcome = store::SweepOutcome {
             complete: discovered.finished,
@@ -1955,10 +1977,14 @@ pub async fn poll_until_stopped(
     catalog: Arc<Catalog>,
     mut stops: tokio::sync::watch::Receiver<bool>,
 ) {
-    loop {
+    while stops.has_changed().is_ok() && !*stops.borrow_and_update() {
         let effective = catalog.effective_settings();
         let cadence = Duration::from_secs(effective.settings.cadence_seconds.clamp(1, 3600));
-        match catalog.collect_once().await {
+        let mut stopping = stops.clone();
+        let stop = async move {
+            let _ = stopping.wait_for(|stopping| *stopping).await;
+        };
+        match catalog.collect_local_once(stop).await {
             Ok(report) => {
                 if !report.finished {
                     warn!(
@@ -1979,13 +2005,13 @@ pub async fn poll_until_stopped(
             () = tokio::time::sleep(cadence) => {}
             changed = stops.changed() => {
                 if changed.is_err() || *stops.borrow() {
-                    if let Err(error) = catalog.release_owner() {
-                        warn!(detail = %error, "the catalog lease could not be released");
-                    }
-                    return;
+                    break;
                 }
             }
         }
+    }
+    if let Err(error) = catalog.release_owner() {
+        warn!(detail = %error, "the catalog lease could not be released");
     }
 }
 
