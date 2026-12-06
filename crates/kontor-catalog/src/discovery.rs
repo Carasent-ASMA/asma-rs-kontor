@@ -22,9 +22,10 @@
 //! being delivered, so this module installs none.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant as StdInstant};
 
 use kontor_core::id::Timestamp;
 use serde::Deserialize;
@@ -50,6 +51,505 @@ pub const MAX_ENTRIES: usize = 4096;
 pub const MAX_PATHS: usize = 8192;
 /// The per-git-command deadline.
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Readers one catalog instance may have in flight at once.
+const READER_SLOTS: usize = 4;
+/// Native readers the whole process may have in flight at once.
+///
+/// A per-instance pool alone cannot bound readers retained by a replaced
+/// `Discovery`: a stuck native call outlives the attempt that started it. This
+/// ceiling is charged by the reader itself and released only when that reader
+/// exits, so a replacement instance cannot multiply stuck readers.
+const PROCESS_READER_SLOTS: usize = 16;
+/// How long one file may take before the sweep treats it as unknown.
+const DEFAULT_READ_BUDGET: Duration = Duration::from_secs(5);
+/// How often a waiting caller re-checks cancellation and its deadline.
+const READER_POLL: Duration = Duration::from_millis(20);
+/// The reader thread only holds a small stack; bytes live on the heap.
+const READER_STACK_BYTES: usize = 256 * 1024;
+
+/// A control seam for the reader-spawn refusal path. The real failure is an
+/// OS refusal to create the thread; the test needs the same typed answer
+/// without depending on a host-specific resource limit.
+#[cfg(test)]
+static FAIL_READER_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static PROCESS_READERS: LazyLock<Mutex<ProcessReaderState>> =
+    LazyLock::new(|| Mutex::new(ProcessReaderState::new(PROCESS_READER_SLOTS)));
+
+struct ProcessReaderState {
+    limit: usize,
+    in_flight: usize,
+}
+
+impl ProcessReaderState {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            in_flight: 0,
+        }
+    }
+}
+
+struct ProcessReaderGuard;
+
+impl ProcessReaderGuard {
+    fn acquire() -> Option<Self> {
+        let mut state = PROCESS_READERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.in_flight >= state.limit {
+            return None;
+        }
+        state.in_flight += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for ProcessReaderGuard {
+    fn drop(&mut self) {
+        let mut state = PROCESS_READERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+}
+
+/// The process-wide reader count, for diagnostics and controls.
+fn process_readers_in_flight() -> usize {
+    PROCESS_READERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .in_flight
+}
+
+#[cfg(test)]
+fn set_process_reader_limit(limit: usize) {
+    PROCESS_READERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .limit = limit.max(1);
+}
+
+#[cfg(test)]
+fn reset_process_reader_state() {
+    let mut state = PROCESS_READERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    state.limit = PROCESS_READER_SLOTS;
+    state.in_flight = 0;
+}
+
+/// One reserved native read. The guard is moved into the reader thread and is
+/// the only release path, so accounting persists exactly until the reader
+/// exits, even when the waiting sweep has already given up.
+struct ReaderGuard {
+    inner: Arc<Mutex<ReaderState>>,
+    path: PathBuf,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight.remove(&self.path);
+        state.free = state.free.saturating_add(1);
+    }
+}
+
+struct ReaderState {
+    free: usize,
+    in_flight: BTreeMap<PathBuf, InFlightRead>,
+}
+
+/// Per-instance reader accounting and in-flight/quarantine records.
+#[derive(Clone)]
+struct ReaderPool {
+    inner: Arc<Mutex<ReaderState>>,
+}
+
+impl Default for ReaderPool {
+    fn default() -> Self {
+        Self::new(READER_SLOTS)
+    }
+}
+
+impl ReaderPool {
+    fn new(slots: usize) -> Self {
+        let slots = slots.max(1);
+        Self {
+            inner: Arc::new(Mutex::new(ReaderState {
+                free: slots,
+                in_flight: BTreeMap::new(),
+            })),
+        }
+    }
+
+    /// Reserve one reader for `path`.
+    ///
+    /// The path check and the slot reservation happen under one lock: a path
+    /// already being read is refused as in-flight, so a retry cannot add a
+    /// duplicate reader for the same stuck file.
+    fn begin(
+        &self,
+        stage: &'static str,
+        subject: Option<String>,
+        path: &Path,
+    ) -> Result<ReaderGuard, ReadRefusal> {
+        let mut state = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = state.in_flight.get(path) {
+            return Err(ReadRefusal::InFlight(entry.clone()));
+        }
+        if state.free == 0 {
+            return Err(ReadRefusal::Capacity {
+                in_flight: state.in_flight.values().cloned().collect(),
+            });
+        }
+        state.free -= 1;
+        state.in_flight.insert(
+            path.to_path_buf(),
+            InFlightRead {
+                stage,
+                subject,
+                path: path.to_path_buf(),
+                since: StdInstant::now(),
+            },
+        );
+        Ok(ReaderGuard {
+            inner: Arc::clone(&self.inner),
+            path: path.to_path_buf(),
+        })
+    }
+
+    fn snapshot(&self) -> Vec<InFlightRead> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight
+            .len()
+    }
+}
+
+/// A read the caller may still wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadPolicy {
+    Registry,
+    RepositoryPlan,
+    ExplicitSource,
+    #[allow(dead_code)]
+    BytesOnly,
+}
+
+#[derive(Clone, Debug)]
+struct InFlightRead {
+    stage: &'static str,
+    subject: Option<String>,
+    path: PathBuf,
+    since: StdInstant,
+}
+
+#[derive(Debug)]
+enum ReadRefusal {
+    InFlight(InFlightRead),
+    Capacity { in_flight: Vec<InFlightRead> },
+}
+
+impl ReadRefusal {
+    fn describe(&self) -> String {
+        match self {
+            Self::InFlight(entry) => format!(
+                "is already being read ({}, {} ms)",
+                describe_read(entry),
+                entry.since.elapsed().as_millis()
+            ),
+            Self::Capacity { in_flight } => format!(
+                "could not start because this instance's reader capacity is exhausted ({} in flight)",
+                in_flight.len()
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ReadFailure {
+    Interrupted,
+    Timeout {
+        path: PathBuf,
+        in_flight: Vec<InFlightRead>,
+    },
+    Refused {
+        path: PathBuf,
+        refusal: ReadRefusal,
+    },
+    ProcessCapacity {
+        path: PathBuf,
+        in_flight: usize,
+    },
+    Missing {
+        path: PathBuf,
+    },
+    NotFile {
+        path: PathBuf,
+    },
+    Unreadable {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    /// A reader could not be started or ended without an answer. This is
+    /// unknown work, never evidence that the target is absent or invalid.
+    Unavailable {
+        path: PathBuf,
+        kind: std::io::ErrorKind,
+    },
+    Unbounded {
+        path: PathBuf,
+        len: u64,
+    },
+    Symlink {
+        path: PathBuf,
+    },
+}
+
+impl ReadFailure {
+    /// Whether this failure leaves the input unknown rather than definitively
+    /// absent or invalid. Unknown work must never be promoted as complete.
+    fn unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::Interrupted
+                | Self::Timeout { .. }
+                | Self::Refused { .. }
+                | Self::ProcessCapacity { .. }
+                | Self::Unavailable { .. }
+        )
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Interrupted => "was interrupted before it returned".to_owned(),
+            Self::Timeout { path, in_flight } => format!(
+                "did not return within the read budget at `{}` (readers still in flight: {})",
+                path.display(),
+                describe_in_flight(in_flight)
+            ),
+            Self::Refused { path, refusal } => {
+                format!("{} at `{}`", refusal.describe(), path.display())
+            }
+            Self::ProcessCapacity { path, in_flight } => format!(
+                "could not start a reader at `{}` because the process reader ceiling is exhausted ({in_flight} process readers in flight)",
+                path.display()
+            ),
+            Self::Missing { path } => format!("does not exist at `{}`", path.display()),
+            Self::NotFile { path } => format!("is not a regular file at `{}`", path.display()),
+            Self::Unreadable { path, kind } => {
+                format!("could not be read at `{}` ({kind})", path.display())
+            }
+            Self::Unavailable { path, kind } => format!(
+                "could not start or finish a reader at `{}` ({kind})",
+                path.display()
+            ),
+            Self::Unbounded { path, len } => {
+                format!("is larger than 2 MiB at `{}` ({len} bytes)", path.display())
+            }
+            Self::Symlink { path } => {
+                format!("is a symlink at `{}` and was not followed", path.display())
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn into_io(self) -> std::io::Error {
+        match self {
+            Self::Interrupted => std::io::ErrorKind::Interrupted.into(),
+            Self::Timeout { .. } => std::io::ErrorKind::TimedOut.into(),
+            Self::Refused { .. } | Self::ProcessCapacity { .. } => {
+                std::io::ErrorKind::WouldBlock.into()
+            }
+            Self::Missing { .. } => std::io::ErrorKind::NotFound.into(),
+            Self::NotFile { .. } | Self::Symlink { .. } => std::io::ErrorKind::InvalidInput.into(),
+            Self::Unreadable { kind, .. } | Self::Unavailable { kind, .. } => kind.into(),
+            Self::Unbounded { .. } => std::io::ErrorKind::InvalidData.into(),
+        }
+    }
+}
+
+fn describe_read(entry: &InFlightRead) -> String {
+    match &entry.subject {
+        Some(subject) => format!("{} `{subject}`", entry.stage),
+        None => entry.stage.to_owned(),
+    }
+}
+
+fn describe_in_flight(entries: &[InFlightRead]) -> String {
+    if entries.is_empty() {
+        return "none".to_owned();
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} at {} ({} ms)",
+                describe_read(entry),
+                entry.path.display(),
+                entry.since.elapsed().as_millis()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One completed bounded read, including the metadata the sweep needs.
+struct ReadReceipt {
+    canonical: PathBuf,
+    bytes: Vec<u8>,
+    modified_at: String,
+    byte_length: u64,
+}
+
+/// Read at most the configured ceiling even if a file grows after its metadata
+/// check. The hook path is bounded the same way after it returns.
+fn bounded_file_read(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn check_bound(bytes: Vec<u8>, path: &Path) -> Result<Vec<u8>, ReadFailure> {
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        Err(ReadFailure::Unbounded {
+            path: path.to_path_buf(),
+            len: bytes.len() as u64,
+        })
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn file_modified_at(metadata: &std::fs::Metadata) -> String {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+        .and_then(|seconds| Timestamp::from_second(seconds).ok())
+        .map_or_else(|| Timestamp::now().to_string(), |time| time.to_string())
+}
+
+fn perform_read(
+    policy: ReadPolicy,
+    path: &Path,
+    read: &ReadFile,
+) -> Result<ReadReceipt, ReadFailure> {
+    let map_io = |error: std::io::Error, path: &Path| match error.kind() {
+        std::io::ErrorKind::NotFound => ReadFailure::Missing {
+            path: path.to_path_buf(),
+        },
+        kind => ReadFailure::Unreadable {
+            path: path.to_path_buf(),
+            kind,
+        },
+    };
+    match policy {
+        ReadPolicy::BytesOnly => {
+            let bytes = read(path).map_err(|error| map_io(error, path))?;
+            let bytes = check_bound(bytes, path)?;
+            Ok(ReadReceipt {
+                canonical: path.to_path_buf(),
+                byte_length: bytes.len() as u64,
+                bytes,
+                modified_at: Timestamp::now().to_string(),
+            })
+        }
+        ReadPolicy::Registry => {
+            let metadata = std::fs::metadata(path).map_err(|error| map_io(error, path))?;
+            if !metadata.is_file() {
+                return Err(ReadFailure::NotFile {
+                    path: path.to_path_buf(),
+                });
+            }
+            if metadata.len() > MAX_SOURCE_BYTES {
+                return Err(ReadFailure::Unbounded {
+                    path: path.to_path_buf(),
+                    len: metadata.len(),
+                });
+            }
+            let bytes = read(path).map_err(|error| map_io(error, path))?;
+            let bytes = check_bound(bytes, path)?;
+            let byte_length = bytes.len() as u64;
+            let modified_at = file_modified_at(&metadata);
+            Ok(ReadReceipt {
+                canonical: path.to_path_buf(),
+                bytes,
+                modified_at,
+                byte_length,
+            })
+        }
+        ReadPolicy::ExplicitSource => {
+            let canonical = std::fs::canonicalize(path).map_err(|error| map_io(error, path))?;
+            let metadata =
+                std::fs::symlink_metadata(&canonical).map_err(|error| map_io(error, &canonical))?;
+            if !metadata.is_file() {
+                return Err(ReadFailure::NotFile { path: canonical });
+            }
+            if metadata.len() > MAX_SOURCE_BYTES {
+                return Err(ReadFailure::Unbounded {
+                    path: canonical.clone(),
+                    len: metadata.len(),
+                });
+            }
+            let bytes = read(&canonical).map_err(|error| map_io(error, &canonical))?;
+            let bytes = check_bound(bytes, &canonical)?;
+            let byte_length = bytes.len() as u64;
+            let modified_at = file_modified_at(&metadata);
+            Ok(ReadReceipt {
+                canonical,
+                bytes,
+                modified_at,
+                byte_length,
+            })
+        }
+        ReadPolicy::RepositoryPlan => {
+            let metadata = std::fs::symlink_metadata(path).map_err(|error| map_io(error, path))?;
+            if metadata.file_type().is_symlink() {
+                return Err(ReadFailure::Symlink {
+                    path: path.to_path_buf(),
+                });
+            }
+            if !metadata.is_file() {
+                return Err(ReadFailure::NotFile {
+                    path: path.to_path_buf(),
+                });
+            }
+            if metadata.len() > MAX_SOURCE_BYTES {
+                return Err(ReadFailure::Unbounded {
+                    path: path.to_path_buf(),
+                    len: metadata.len(),
+                });
+            }
+            let canonical = std::fs::canonicalize(path).map_err(|error| map_io(error, path))?;
+            let bytes = read(&canonical).map_err(|error| map_io(error, &canonical))?;
+            let bytes = check_bound(bytes, &canonical)?;
+            let byte_length = bytes.len() as u64;
+            let modified_at = file_modified_at(&metadata);
+            Ok(ReadReceipt {
+                canonical,
+                bytes,
+                modified_at,
+                byte_length,
+            })
+        }
+    }
+}
 
 /// The result of one discovery pass.
 #[derive(Debug, Clone)]
@@ -100,24 +600,34 @@ type ReadFile = dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync;
 
 pub(crate) struct Discovery {
     slot: Arc<Semaphore>,
+    readers: ReaderPool,
     #[cfg(test)]
     read: Option<Arc<ReadFile>>,
+    #[cfg(test)]
+    read_budget: Option<Duration>,
 }
 
 impl Default for Discovery {
     fn default() -> Self {
         Self {
             slot: Arc::new(Semaphore::new(1)),
+            readers: ReaderPool::default(),
             #[cfg(test)]
             read: None,
+            #[cfg(test)]
+            read_budget: None,
         }
     }
 }
 
 impl Discovery {
-    /// Run the read-only sweep off the daemon's executor. A syscall may remain
-    /// blocked after the caller stops waiting. The worker keeps its slot until
-    /// it exits, so a retry cannot queue another worker behind a stuck read.
+    /// Run the read-only sweep off the daemon's executor.
+    ///
+    /// The discovery worker owns its slot until it exits; a native read owns a
+    /// reader slot and a process-wide reader charge until *that* call exits.
+    /// The two accountings are independent, so a replacement attempt can make
+    /// progress while an older reader is still blocked, without ever queueing
+    /// an unbounded number of readers behind it.
     pub(crate) async fn scan(
         &self,
         settings: &CatalogSettings,
@@ -140,9 +650,14 @@ impl Discovery {
         let inputs = settings.clone();
         let (reply, result) = oneshot::channel();
         let (cancel, stopping) = watch::channel(());
-        let read: Arc<ReadFile> = Arc::new(|path: &Path| std::fs::read(path));
+        let read: Arc<ReadFile> = Arc::new(bounded_file_read);
         #[cfg(test)]
         let read = self.read.clone().unwrap_or(read);
+        let readers = self.readers.clone();
+        #[cfg(test)]
+        let read_budget = self.read_budget.unwrap_or(DEFAULT_READ_BUDGET);
+        #[cfg(not(test))]
+        let read_budget = DEFAULT_READ_BUDGET;
         // An in-flight spawn_blocking task would keep the daemon runtime alive
         // on shutdown. This detached worker has its own executor for the
         // existing Git child deadlines and holds no catalog or Realm state.
@@ -160,7 +675,15 @@ impl Discovery {
                     tokio::select! {
                         biased;
                         _ = cancelled.changed() => None,
-                        discovered = discover_until(&inputs, now, deadline, &stopping, read.as_ref()) => Some(discovered),
+                        discovered = discover_until(
+                            &inputs,
+                            now,
+                            deadline,
+                            &stopping,
+                            read,
+                            readers,
+                            read_budget,
+                        ) => Some(discovered),
                     }
                 });
                 drop(runtime);
@@ -176,7 +699,16 @@ impl Discovery {
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline) => {
-                    Discovered::interrupted(settings, "The discovery deadline elapsed before the worker returned.")
+                    let blocked = self.readers.snapshot();
+                    let reason = if blocked.is_empty() {
+                        "The discovery deadline elapsed before the worker returned.".to_owned()
+                    } else {
+                        format!(
+                            "The discovery deadline elapsed before the worker returned. Readers still in flight: {}.",
+                            describe_in_flight(&blocked)
+                        )
+                    };
+                    Discovered::interrupted(settings, &reason)
                 }
                 result = result => result.unwrap_or_else(|_| {
                     Discovered::interrupted(settings, "The discovery worker stopped before returning coverage.")
@@ -232,7 +764,9 @@ fn not_reached(repository: &RepositoryConfig) -> RepositoryCoverage {
 struct Scan<'a> {
     deadline: Instant,
     stopping: &'a watch::Receiver<()>,
-    read: &'a ReadFile,
+    read: Arc<ReadFile>,
+    readers: &'a ReaderPool,
+    read_budget: Duration,
 }
 
 impl Scan<'_> {
@@ -240,15 +774,102 @@ impl Scan<'_> {
         self.stopping.has_changed().is_err() || Instant::now() >= self.deadline
     }
 
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Perform one bounded native read, attributed to its stage and subject.
+    ///
+    /// The reservation is taken before the thread starts. The thread owns the
+    /// reservation until it exits, so a timed-out read stays accounted in the
+    /// per-instance pool and the process-wide ceiling; its reply channel is
+    /// dropped, so late bytes can never be published.
+    fn read_source(
+        &self,
+        policy: ReadPolicy,
+        stage: &'static str,
+        subject: Option<&str>,
+        path: &Path,
+    ) -> Result<ReadReceipt, ReadFailure> {
+        if self.interrupted() {
+            return Err(ReadFailure::Interrupted);
+        }
+        let guard = self
+            .readers
+            .begin(stage, subject.map(ToOwned::to_owned), path)
+            .map_err(|refusal| ReadFailure::Refused {
+                path: path.to_path_buf(),
+                refusal,
+            })?;
+        let Some(process_guard) = ProcessReaderGuard::acquire() else {
+            return Err(ReadFailure::ProcessCapacity {
+                path: path.to_path_buf(),
+                in_flight: process_readers_in_flight(),
+            });
+        };
+        #[cfg(test)]
+        if FAIL_READER_SPAWN.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ReadFailure::Unavailable {
+                path: path.to_path_buf(),
+                kind: std::io::ErrorKind::Other,
+            });
+        }
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let read = Arc::clone(&self.read);
+        let owned_path = path.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("kontor-plan-reader".into())
+            .stack_size(READER_STACK_BYTES)
+            .spawn(move || {
+                let result = perform_read(policy, &owned_path, read.as_ref());
+                let _ = sender.send(result);
+                drop(process_guard);
+                drop(guard);
+            });
+        if let Err(error) = spawned {
+            return Err(ReadFailure::Unavailable {
+                path: path.to_path_buf(),
+                kind: error.kind(),
+            });
+        }
+        let read_deadline = StdInstant::now() + self.read_budget.min(self.remaining());
+        loop {
+            if self.interrupted() {
+                return Err(ReadFailure::Interrupted);
+            }
+            let remaining = read_deadline.saturating_duration_since(StdInstant::now());
+            if remaining.is_zero() {
+                return Err(ReadFailure::Timeout {
+                    path: path.to_path_buf(),
+                    in_flight: self.readers.snapshot(),
+                });
+            }
+            match receiver.recv_timeout(remaining.min(READER_POLL)) {
+                Ok(Ok(receipt)) => {
+                    if self.interrupted() {
+                        return Err(ReadFailure::Interrupted);
+                    }
+                    return Ok(receipt);
+                }
+                Ok(Err(failure)) => return Err(failure),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(ReadFailure::Unavailable {
+                        path: path.to_path_buf(),
+                        kind: std::io::ErrorKind::Other,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The bytes-only seam retained for the cancellation contract and future
+    /// callers that do not need the policy-specific receipt.
+    #[allow(dead_code)]
     fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        if self.interrupted() {
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        let result = (self.read)(path);
-        if self.interrupted() {
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        result
+        self.read_source(ReadPolicy::BytesOnly, "read", None, path)
+            .map(|receipt| receipt.bytes)
+            .map_err(ReadFailure::into_io)
     }
 }
 
@@ -257,12 +878,16 @@ async fn discover_until(
     now: Timestamp,
     deadline: Instant,
     stopping: &watch::Receiver<()>,
-    read: &ReadFile,
+    read: Arc<ReadFile>,
+    readers: ReaderPool,
+    read_budget: Duration,
 ) -> Discovered {
     let scan = Scan {
         deadline,
         stopping,
         read,
+        readers: &readers,
+        read_budget,
     };
     if scan.interrupted() {
         return Discovered::interrupted(settings, "Discovery stopped before reading the catalog.");
@@ -272,7 +897,7 @@ async fn discover_until(
     let mut coverage = Vec::new();
     let mut staged: BTreeMap<String, ObservedEntry> = BTreeMap::new();
     let mut files_seen = 0usize;
-    let mut finished = true;
+    let mut finished = !registry.unknown;
     let mut scanned_roots = Vec::new();
 
     for repository in &settings.repositories {
@@ -329,27 +954,32 @@ async fn discover_until(
                 diagnostics.extend(extra);
                 merge_entry(&mut staged, entry);
             }
-            Err(diagnostic) => {
-                let absent = diagnostic.code == "explicit_source_absent";
-                diagnostics.push(diagnostic.message);
+            Err(failure) => {
+                let absent = failure.diagnostic.code == "explicit_source_absent";
+                diagnostics.push(failure.diagnostic.message);
+                if failure.unknown {
+                    // An unread input is not evidence that the whole scope was
+                    // read. The sweep stays incomplete so no prior fact is
+                    // promoted or tombstoned on its behalf.
+                    finished = false;
+                }
                 if !absent {
                     // A source that is not a readable plan document is one bad
                     // source, not evidence that the whole root was read. Drop
                     // the containing root's absence evidence so its occurrence
-                    // cannot be tombstoned, then keep the sweep complete.
-                    let canonical = std::fs::canonicalize(&source.path).ok().or_else(|| {
-                        source
-                            .path
-                            .parent()
-                            .and_then(|parent| std::fs::canonicalize(parent).ok())
-                    });
-                    scanned_roots.retain(|root| {
-                        let root_path = Path::new(&root.repository_root);
-                        !source.path.starts_with(root_path)
-                            && !canonical
-                                .as_deref()
-                                .is_some_and(|path| path.starts_with(root_path))
-                    });
+                    // cannot be tombstoned. When the reader never established
+                    // a canonical target, withhold every root's evidence rather
+                    // than touch the failed path a second time.
+                    match failure.canonical {
+                        Some(canonical) => {
+                            scanned_roots.retain(|root| {
+                                let root_path = Path::new(&root.repository_root);
+                                !source.path.starts_with(root_path)
+                                    && !canonical.starts_with(root_path)
+                            });
+                        }
+                        None => scanned_roots.clear(),
+                    }
                 }
             }
         }
@@ -397,6 +1027,10 @@ struct RepositoryScan {
 struct RegistryProjection {
     status: RegistryStatus,
     keys: BTreeSet<String>,
+    /// The registry bytes were not obtained because the read is unknown, not
+    /// because the registry is absent or invalid. The sweep must not replace
+    /// the prior projection in that case.
+    unknown: bool,
 }
 
 async fn scan_repository(
@@ -540,8 +1174,8 @@ async fn scan_repository(
         }
         files_seen += 1;
         let path = configured.join(&relative);
-        let bytes = match bounded_read_inside(&configured, &path, scan) {
-            Ok(bytes) => bytes,
+        let receipt = match bounded_read_inside(&configured, &path, scan) {
+            Ok(receipt) => receipt,
             Err(Skip::Diagnostic(diagnostic)) => {
                 diagnostics.push(diagnostic);
                 partial = true;
@@ -549,14 +1183,9 @@ async fn scan_repository(
             }
             Err(Skip::Silent) => continue,
         };
-        let (modified_at, byte_length) = match file_instant(&path) {
-            Ok((modified_at, byte_length)) => (modified_at, byte_length),
-            Err(diagnostic) => {
-                diagnostics.push(diagnostic.message);
-                partial = true;
-                continue;
-            }
-        };
+        let bytes = receipt.bytes;
+        let modified_at = receipt.modified_at;
+        let byte_length = receipt.byte_length;
         let document = parse_document(&bytes, &relative);
         if !document.plan_shaped {
             continue;
@@ -647,79 +1276,146 @@ fn failed_repository(repository: &RepositoryConfig, error: String) -> Repository
     }
 }
 
+/// A failed explicit-source read plus the facts the caller may still use.
+struct SourceFailure {
+    diagnostic: Diagnostic,
+    /// The canonical target when the reader established it before blocking.
+    /// `None` means the sweep must withhold every root's absence evidence
+    /// rather than touch the failed path again.
+    canonical: Option<PathBuf>,
+    /// The input is unknown rather than definitively absent or invalid.
+    unknown: bool,
+}
+
+fn source_failure(source: &OperatorSource, failure: ReadFailure, now: Timestamp) -> SourceFailure {
+    let unknown = failure.unknown();
+    let (code, message, canonical) = match failure {
+        ReadFailure::Missing { path } => (
+            "explicit_source_absent",
+            format!(
+                "Operator source `{}` could not be resolved (entity not found) at `{}`.",
+                source.id,
+                path.display()
+            ),
+            None,
+        ),
+        ReadFailure::NotFile { path } => (
+            "explicit_source_unbounded",
+            format!(
+                "Operator source `{}` is not a regular file at `{}`.",
+                source.id,
+                path.display()
+            ),
+            Some(path),
+        ),
+        ReadFailure::Unbounded { path, len } => (
+            "explicit_source_unbounded",
+            format!(
+                "Operator source `{}` is larger than 2 MiB at `{}` ({len} bytes).",
+                source.id,
+                path.display()
+            ),
+            Some(path),
+        ),
+        ReadFailure::Symlink { path } => (
+            "explicit_source_unreadable",
+            format!(
+                "Operator source `{}` is a symlink at `{}` and was not followed.",
+                source.id,
+                path.display()
+            ),
+            Some(path),
+        ),
+        ReadFailure::Unreadable { path, kind } => (
+            "explicit_source_unreadable",
+            format!(
+                "Operator source `{}` could not be read at `{}` ({kind}).",
+                source.id,
+                path.display()
+            ),
+            (path != source.path).then_some(path),
+        ),
+        ReadFailure::Unavailable { path, kind } => (
+            "explicit_source_unreadable",
+            format!(
+                "Operator source `{}` could not start or finish a reader at `{}` ({kind}).",
+                source.id,
+                path.display()
+            ),
+            None,
+        ),
+        ReadFailure::Timeout { path, in_flight } => (
+            "explicit_source_unreadable",
+            format!(
+                "Operator source `{}` did not return within the read budget at `{}`; readers still in flight: {}.",
+                source.id,
+                path.display(),
+                describe_in_flight(&in_flight)
+            ),
+            None,
+        ),
+        ReadFailure::Refused { path, refusal } => (
+            "explicit_source_unreadable",
+            format!(
+                "Operator source `{}` {} at `{}`.",
+                source.id,
+                refusal.describe(),
+                path.display()
+            ),
+            None,
+        ),
+        ReadFailure::ProcessCapacity { path, in_flight } => (
+            "explicit_source_unreadable",
+            format!(
+                "Operator source `{}` could not start a reader at `{}` because the process reader ceiling is exhausted ({in_flight} process readers in flight).",
+                source.id,
+                path.display()
+            ),
+            None,
+        ),
+        ReadFailure::Interrupted => (
+            "explicit_source_unreadable",
+            format!(
+                "The scan budget expired before explicit source `{}` was read.",
+                source.id
+            ),
+            None,
+        ),
+    };
+    SourceFailure {
+        diagnostic: Diagnostic {
+            code: code.to_owned(),
+            severity: DiagnosticSeverity::Warning,
+            message,
+            subject: Some(source.id.clone()),
+            logical_plan_id: None,
+            observed_at: now.to_string(),
+        },
+        canonical,
+        unknown,
+    }
+}
+
 fn read_explicit_source(
     source: &OperatorSource,
     repositories: &[(PathBuf, String)],
     now: Timestamp,
     scan: &Scan<'_>,
-) -> Result<(ObservedEntry, Vec<String>), Diagnostic> {
+) -> Result<(ObservedEntry, Vec<String>), Box<SourceFailure>> {
     let mut diagnostics = Vec::new();
-    let path = std::fs::canonicalize(&source.path).map_err(|error| Diagnostic {
-        code: if error.kind() == std::io::ErrorKind::NotFound {
-            "explicit_source_absent"
-        } else {
-            "explicit_source_unreadable"
-        }
-        .to_owned(),
-        severity: DiagnosticSeverity::Warning,
-        message: format!(
-            "Operator source `{}` could not be resolved ({}).",
-            source.id,
-            error.kind()
-        ),
-        subject: Some(source.id.clone()),
-        logical_plan_id: None,
-        observed_at: now.to_string(),
-    })?;
-    let metadata = std::fs::symlink_metadata(&path).map_err(|error| Diagnostic {
-        code: if error.kind() == std::io::ErrorKind::NotFound {
-            "explicit_source_absent"
-        } else {
-            "explicit_source_unreadable"
-        }
-        .to_owned(),
-        severity: DiagnosticSeverity::Warning,
-        message: format!(
-            "Operator source `{}` could not be inspected ({}).",
-            source.id,
-            error.kind()
-        ),
-        subject: Some(source.id.clone()),
-        logical_plan_id: None,
-        observed_at: now.to_string(),
-    })?;
-    if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
-        return Err(Diagnostic {
-            code: "explicit_source_unbounded".to_owned(),
-            severity: DiagnosticSeverity::Warning,
-            message: format!(
-                "Operator source `{}` is not a regular file of at most 2 MiB.",
-                source.id
-            ),
-            subject: Some(source.id.clone()),
-            logical_plan_id: None,
-            observed_at: now.to_string(),
-        });
-    }
-    let bytes = scan.read_file(&path).map_err(|error| Diagnostic {
-        code: if error.kind() == std::io::ErrorKind::NotFound {
-            "explicit_source_absent"
-        } else {
-            "explicit_source_unreadable"
-        }
-        .to_owned(),
-        severity: DiagnosticSeverity::Warning,
-        message: format!(
-            "Operator source `{}` could not be read ({}).",
-            source.id,
-            error.kind()
-        ),
-        subject: Some(source.id.clone()),
-        logical_plan_id: None,
-        observed_at: now.to_string(),
-    })?;
+    let receipt = scan
+        .read_source(
+            ReadPolicy::ExplicitSource,
+            "explicit source",
+            Some(&source.id),
+            &source.path,
+        )
+        .map_err(|failure| Box::new(source_failure(source, failure, now)))?;
+    let path = receipt.canonical;
+    let bytes = receipt.bytes;
+    let modified_at = receipt.modified_at;
+    let byte_length = receipt.byte_length;
     let revision_id = crate::config::sha256(&bytes);
-    let (modified_at, byte_length) = file_instant(&path).map_err(|diagnostic| *diagnostic)?;
     let document = parse_document(&bytes, &source.id.clone());
     let workstream = match (&source.workstream, &document.workstream) {
         (Some(explicit), Some(declared)) if explicit != declared => {
@@ -1486,69 +2182,47 @@ enum Skip {
     Diagnostic(String),
 }
 
-fn bounded_read_inside(root: &Path, path: &Path, scan: &Scan<'_>) -> Result<Vec<u8>, Skip> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
+fn bounded_read_inside(root: &Path, path: &Path, scan: &Scan<'_>) -> Result<ReadReceipt, Skip> {
+    let relative = path.strip_prefix(root).map_or_else(
+        |_| path.display().to_string(),
+        |relative| relative.display().to_string(),
+    );
+    let receipt = scan
+        .read_source(
+            ReadPolicy::RepositoryPlan,
+            "repository plan",
+            Some(&relative),
+            path,
+        )
+        .map_err(|failure| match failure {
             // A path listed by git and then removed is an observed removal,
             // not an unreadable root. The complete scan can prove its absence.
-            Skip::Silent
-        } else {
-            Skip::Diagnostic("A listed plan could not be inspected.".to_owned())
-        }
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(Skip::Diagnostic(
-            "A plan path is a symlink and was not followed.".to_owned(),
-        ));
+            ReadFailure::Missing { .. } | ReadFailure::NotFile { .. } => Skip::Silent,
+            ReadFailure::Symlink { path } => Skip::Diagnostic(format!(
+                "A plan path is a symlink and was not followed (`{}`).",
+                path.display()
+            )),
+            ReadFailure::Unbounded { path, len } => Skip::Diagnostic(format!(
+                "A plan is larger than 2 MiB and was not read (`{}`; {len} bytes).",
+                path.display()
+            )),
+            ReadFailure::Interrupted => Skip::Diagnostic(
+                "The scan budget expired while reading a plan; its absence evidence is withheld."
+                    .to_owned(),
+            ),
+            failure => Skip::Diagnostic(format!(
+                "A plan `{}` could not be read: {}.",
+                path.display(),
+                failure.describe()
+            )),
+        })?;
+    if !receipt.canonical.starts_with(root) {
+        return Err(Skip::Diagnostic(format!(
+            "A plan resolved outside its configured root and was not read (`{}`).",
+            path.display()
+        )));
     }
-    if !metadata.is_file() {
-        return Err(Skip::Silent);
-    }
-    if metadata.len() > MAX_SOURCE_BYTES {
-        return Err(Skip::Diagnostic(
-            "A plan is larger than 2 MiB and was not read.".to_owned(),
-        ));
-    }
-    let canonical = std::fs::canonicalize(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Skip::Silent
-        } else {
-            Skip::Diagnostic("A plan path could not be resolved inside its root.".to_owned())
-        }
-    })?;
-    if !canonical.starts_with(root) {
-        return Err(Skip::Diagnostic(
-            "A plan resolved outside its configured root and was not read.".to_owned(),
-        ));
-    }
-    scan.read_file(&canonical).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Skip::Silent
-        } else {
-            Skip::Diagnostic("A plan could not be read.".to_owned())
-        }
-    })
-}
-
-fn file_instant(path: &Path) -> Result<(String, u64), Box<Diagnostic>> {
-    let metadata = std::fs::metadata(path).map_err(|_| {
-        Box::new(Diagnostic {
-            code: "source_unreadable".to_owned(),
-            severity: DiagnosticSeverity::Warning,
-            message: "A plan's metadata could not be read.".to_owned(),
-            subject: None,
-            logical_plan_id: None,
-            observed_at: Timestamp::now().to_string(),
-        })
-    })?;
-    let modified_at = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
-        .and_then(|seconds| Timestamp::from_second(seconds).ok())
-        .map_or_else(|| Timestamp::now().to_string(), |time| time.to_string());
-    Ok((modified_at, metadata.len()))
+    Ok(receipt)
 }
 
 fn split_paths(output: &str) -> Vec<String> {
@@ -1678,16 +2352,25 @@ fn read_registry(
                 diagnostics: Vec::new(),
             },
             keys: BTreeSet::new(),
+            unknown: false,
         };
     };
     let display = path.display().to_string();
-    let bytes = match scan.read_file(path) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            diagnostics.push(format!(
-                "The workstream registry could not be read ({}); the registry is absent.",
-                error.kind()
-            ));
+    let bytes = match scan.read_source(ReadPolicy::Registry, "workstream registry", None, path) {
+        Ok(receipt) => receipt.bytes,
+        Err(failure) => {
+            let unknown = failure.unknown();
+            diagnostics.push(if unknown {
+                format!(
+                    "The workstream registry {}; the registry is unknown until a later sweep.",
+                    failure.describe()
+                )
+            } else {
+                format!(
+                    "The workstream registry could not be read ({}); the registry is absent.",
+                    failure.describe()
+                )
+            });
             return RegistryProjection {
                 status: RegistryStatus {
                     path: Some(display),
@@ -1697,6 +2380,7 @@ fn read_registry(
                     diagnostics: Vec::new(),
                 },
                 keys: BTreeSet::new(),
+                unknown,
             };
         }
     };
@@ -1713,6 +2397,7 @@ fn read_registry(
                 diagnostics: Vec::new(),
             },
             keys: BTreeSet::new(),
+            unknown: false,
         };
     }
     let revision = crate::config::sha256(&bytes);
@@ -1729,6 +2414,7 @@ fn read_registry(
                     diagnostics: Vec::new(),
                 },
                 keys: BTreeSet::new(),
+                unknown: false,
             };
         }
     };
@@ -1746,6 +2432,7 @@ fn read_registry(
                 diagnostics: Vec::new(),
             },
             keys: BTreeSet::new(),
+            unknown: false,
         };
     }
     let registry_diagnostics: Vec<String> = document
@@ -1763,6 +2450,7 @@ fn read_registry(
             diagnostics: registry_diagnostics,
         },
         keys: document.workstreams.keys().cloned().collect(),
+        unknown: false,
     }
 }
 
