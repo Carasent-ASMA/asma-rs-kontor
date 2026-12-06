@@ -228,6 +228,44 @@ def admitted_placement(
     return placement
 
 
+def guard_decision(guard: Path, config: str, raw: bytes) -> dict[str, Any]:
+    """Call the guard with inert stdin and validate its hook reply."""
+    result = subprocess.run(
+        [guard, "--delivery-command-guard", config],
+        input=raw,
+        capture_output=True,
+        check=True,
+        timeout=5,
+    )
+    reply = object_json(result.stdout)
+    specific = reply.get("hookSpecificOutput")
+    if reply and (
+        not isinstance(specific, dict)
+        or specific.get("hookEventName") != "PreToolUse"
+        or specific.get("permissionDecision") != "deny"
+        or not specific.get("permissionDecisionReason")
+    ):
+        raise ValueError("unexpected guard reply")
+    return reply
+
+
+def verify_guard(guard: Path) -> None:
+    """Require a compatible companion before writing staged settings."""
+    config = "/delivery-fixture/protected"
+    event = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "cwd": "/delivery-fixture",
+        "tool_input": {"command": "pwd"},
+    }
+    if guard_decision(guard, config, json.dumps(event).encode()) != {}:
+        raise ValueError("guard did not defer a benign fixture")
+    event["tool_input"]["command"] = f"touch {config}"
+    expected = deny("Writing shared Git configuration is blocked.")
+    if guard_decision(guard, config, json.dumps(event).encode()) != expected:
+        raise ValueError("guard did not deny a protected scratch fixture")
+
+
 def run_hook(directory: Path, guard: Path) -> dict[str, Any]:
     """Defer unaffected sessions and run only the installed guard binary."""
     try:
@@ -245,36 +283,7 @@ def run_hook(directory: Path, guard: Path) -> dict[str, Any]:
             or event.get("session_id") != placement["provider_session_id"]
         ):
             raise ValueError("hook does not match admitted placement")
-        if "probe_marker" in placement:
-            marker = absolute(placement["probe_marker"])
-            if marker.parent != Path(placement["cwd"]):
-                raise ValueError("probe marker must be inside the checkout")
-            if event["tool_input"]["command"] == shlex.join(
-                ["/usr/bin/touch", str(marker)]
-            ):
-                if event.get("permission_mode") != "bypassPermissions":
-                    raise ValueError("probe requires bypassPermissions")
-                return deny("Kontor delivery harmless marker probe.")
-        result = subprocess.run(
-            [
-                guard,
-                "--delivery-command-guard",
-                placement["shared_git_config"],
-            ],
-            input=raw,
-            capture_output=True,
-            check=True,
-            timeout=5,
-        )
-        reply = object_json(result.stdout)
-        specific = reply.get("hookSpecificOutput", {})
-        if reply and (
-            not isinstance(specific, dict)
-            or specific.get("hookEventName") != "PreToolUse"
-            or specific.get("permissionDecision") != "deny"
-        ):
-            raise ValueError("unexpected guard reply")
-        return reply
+        return guard_decision(guard, placement["shared_git_config"], raw)
     except (
         OSError,
         ValueError,
@@ -310,6 +319,7 @@ def main() -> None:
         return
     try:
         if args.command == "stage":
+            verify_guard(args.guard)
             runner = shlex.join(
                 [
                     sys.executable,
@@ -345,7 +355,12 @@ def main() -> None:
                 args.replacement,
                 args.replacement_hash,
             )
-    except (OSError, ValueError, TypeError) as error:
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as error:
         parser.exit(2, f"{error}\n")
 
 

@@ -11,6 +11,12 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "claude-delivery-hook.py"
+GUARD = Path(
+    os.environ.get(
+        "KONTOR_MCP_TEST_BIN",
+        SCRIPT.parents[1] / "target/debug/kontor-mcp",
+    )
+).resolve()
 AGENT = "00000000-0000-4000-8000-000000000101"
 OTHER = "00000000-0000-4000-8000-000000000102"
 SESSION = "00000000-0000-4000-8000-000000000201"
@@ -24,6 +30,9 @@ PASEO_EVENTS = (
 )
 
 
+@unittest.skipUnless(
+    GUARD.is_file(), "build kontor-mcp or set KONTOR_MCP_TEST_BIN"
+)
 class HostHookTest(unittest.TestCase):
     """Exercise the same staged settings and command root will use."""
 
@@ -37,20 +46,17 @@ class HostHookTest(unittest.TestCase):
         self.placements = self.root / "placements"
         self.placements.mkdir(mode=0o700)
         self.active = self.placements / f"{AGENT}.json"
-        self.marker = self.root / "denied.marker"
-        self.guard = self.root / "guard fixture"
-        self.guard.write_text(
-            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{}'\n"
-        )
-        self.guard.chmod(0o700)
+        dummy_git = self.root / ".git"
+        dummy_git.mkdir()
+        self.marker = dummy_git / "protected.fixture"
+        self.guard = GUARD
         self.placement = {
             "agent_id": AGENT,
             "workspace_id": WORKSPACE,
             "provider": "claude",
             "provider_session_id": SESSION,
             "cwd": str(self.root),
-            "shared_git_config": str(self.root / "config"),
-            "probe_marker": str(self.marker),
+            "shared_git_config": str(self.marker),
             "scope": {
                 "orchestration": "paseo-direct",
                 "role": "SWE",
@@ -254,10 +260,6 @@ class HostHookTest(unittest.TestCase):
                 self.environment,
                 target.replace(SESSION.encode(), OTHER.encode()),
             ),
-            (
-                self.environment,
-                target.replace(b"bypassPermissions", b"default"),
-            ),
         ]:
             response = self.invoke(command, environment, event)
             self.assertEqual(
@@ -265,15 +267,24 @@ class HostHookTest(unittest.TestCase):
                 "Kontor delivery placement or guard input is invalid.",
             )
         eligible = self.invoke(command, self.environment, target)
-        self.assertIn(
-            "harmless marker probe",
+        self.assertEqual(
             eligible["hookSpecificOutput"]["permissionDecisionReason"],
+            "Writing shared Git configuration is blocked.",
         )
         self.assertEqual(
             self.invoke(command, self.environment, self.bash_event("pwd")), {}
         )
         self.assertEqual(self.invoke(command, no_opt_in, b"{bad"), {})
         self.assertFalse(self.marker.exists())
+
+    def test_stage_refuses_an_unavailable_guard_before_writing(self):
+        """Stage verifies the installed protocol before emitting new settings."""
+        for guard in (self.root / "missing-guard", Path("/usr/bin/false")):
+            self.guard = guard
+            original = b'{"hooks":{"Stop":[]}}\n'
+            self.assertNotEqual(self.stage(original).returncode, 0)
+            self.assertFalse(self.staged.exists())
+            self.assertEqual(self.settings.read_bytes(), original)
 
     def test_refuses_disabled_hooks_and_ambiguous_input(self):
         """Stage a plain object and fail closed on ambiguous settings."""

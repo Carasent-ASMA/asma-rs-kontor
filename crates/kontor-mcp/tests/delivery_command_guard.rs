@@ -93,8 +93,86 @@ fn refuses_literal_variants_at_command_and_config_boundaries() {
         "printf '%s' fixture | tee /fixture/shared.git/config",
         "cp fixture /fixture/shared.git/config",
         "sed -i '' s/old/new/ /fixture/shared.git/config",
+        "sed -Ei s/old/new/ /fixture/shared.git/config",
+        "perl -pi -e s/old/new/ /fixture/shared.git/config",
     ] {
         denied(&decide(command));
+    }
+}
+
+#[test]
+fn recognizes_literal_statements_in_groups_and_launchers() {
+    // Every wrapper uses a harmless, synthetic scratch write as parser data.
+    let fixture = format!("touch {CONFIG}");
+    for (kind, command) in [
+        ("brace", format!("{{ {fixture}; }}")),
+        ("loop condition", format!("while {fixture}; do :; done")),
+        ("function body", format!("function sample {{ {fixture}; }}")),
+        (
+            "branch",
+            format!("if false; then :; elif {fixture}; then :; fi"),
+        ),
+        ("time", format!("time -p {fixture}")),
+        ("command", format!("command -- {fixture}")),
+        ("exec", format!("exec -a fixture {fixture}")),
+        ("env", format!("/usr/bin/env -i SAMPLE=fixture {fixture}")),
+        ("nice", format!("nice -n 1 {fixture}")),
+        ("nohup", format!("nohup {fixture}")),
+        ("timeout", format!("timeout -s TERM 1 {fixture}")),
+        ("sudo", format!("sudo -u fixture {fixture}")),
+        ("xargs", format!("xargs -n 1 {fixture}")),
+        ("find", format!("find /fixture -exec {fixture} \\;")),
+        ("shell", format!("/bin/sh -c '{fixture}'")),
+        (
+            "nested shell",
+            format!("env -i bash -lc 'sh -c \"{fixture}\"'"),
+        ),
+    ] {
+        let reply = decide(&command);
+        assert_eq!(
+            reply["hookSpecificOutput"]["permissionDecisionReason"],
+            "Writing shared Git configuration is blocked.",
+            "{kind}"
+        );
+    }
+    assert_eq!(
+        decide("command -- git stash list")["hookSpecificOutput"]["permissionDecisionReason"],
+        "Git stash is blocked."
+    );
+}
+
+#[test]
+fn recognizes_the_literal_short_commit_option() {
+    assert_eq!(
+        decide("git commit -n")["hookSpecificOutput"]["permissionDecisionReason"],
+        "Git --no-verify is blocked."
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn protects_an_existing_config_by_filesystem_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let case_dir = root.path().join("original");
+    std::fs::create_dir(&case_dir).unwrap();
+    let config = case_dir.join("config");
+    std::fs::write(&config, b"fixture").unwrap();
+    let distinct = root.path().join("distinct");
+    std::fs::create_dir(&distinct).unwrap();
+    std::fs::hard_link(&config, distinct.join("CONFIG")).unwrap();
+    for (path, expected) in [
+        (distinct.join("CONFIG"), true),
+        (root.path().join("unrelated/CONFIG"), false),
+    ] {
+        let input = event(&format!("touch '{}'", path.display()));
+        let reply = run(
+            &[config.to_str().unwrap()],
+            &serde_json::to_vec(&input).unwrap(),
+        );
+        assert_eq!(
+            reply["hookSpecificOutput"]["permissionDecision"] == "deny",
+            expected
+        );
     }
 }
 
@@ -119,6 +197,12 @@ fn leaves_benign_commands_to_normal_permission_handling() {
         "cat <<'FIXTURE'\ngit stash\nFIXTURE",
         "cat <<< 'git stash'",
         "some-command --no-verify",
+        "git diff -- --no-verify",
+        "git grep -n fixture",
+        "command -v git",
+        "env -u SAMPLE sh -c 'printf %s fixture'",
+        "printf '%s' touch /fixture/shared.git/config",
+        "find /fixture -name 'touch /fixture/shared.git/config'",
     ] {
         assert_eq!(decide(command), json!({}), "{command}");
     }

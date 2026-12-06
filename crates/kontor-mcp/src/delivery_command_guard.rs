@@ -2,10 +2,13 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+const MAX_COMMAND_NESTING: usize = 32;
 const MALFORMED: &str = "Malformed Claude delivery command guard input.";
 
 #[derive(serde::Deserialize)]
@@ -176,7 +179,25 @@ fn shared_config_target(cwd: &Path, shared_config: &Path, word: &str) -> bool {
             _ => normalized.push(part),
         }
     }
-    normalized == shared_config || normalized.ends_with(".git/config")
+    if normalized == shared_config || normalized.ends_with(".git/config") {
+        return true;
+    }
+    // On a case-insensitive filesystem, a differently spelled name can be
+    // the same protected file. Use identity instead of folding unrelated paths.
+    #[cfg(unix)]
+    if normalized
+        .file_name()
+        .zip(shared_config.file_name())
+        .is_some_and(|(name, protected)| name.eq_ignore_ascii_case(protected))
+    {
+        return std::fs::metadata(normalized)
+            .ok()
+            .zip(std::fs::metadata(shared_config).ok())
+            .is_some_and(|(file, protected)| {
+                (file.dev(), file.ino()) == (protected.dev(), protected.ino())
+            });
+    }
+    false
 }
 
 fn hooks_path_setting(value: &str) -> bool {
@@ -254,7 +275,11 @@ fn git_refusal(args: &[&str], is_shared: &impl Fn(&str) -> bool) -> Option<&'sta
 
     let args: Vec<_> = args.collect();
     let (subcommand, rest) = args.split_first()?;
-    if rest.contains(&"--no-verify") {
+    if rest
+        .iter()
+        .take_while(|arg| **arg != "--")
+        .any(|arg| *arg == "--no-verify" || (*subcommand == "commit" && *arg == "-n"))
+    {
         return Some("Git --no-verify is blocked.");
     }
     match (*subcommand, rest) {
@@ -282,30 +307,151 @@ fn git_refusal(args: &[&str], is_shared: &impl Fn(&str) -> bool) -> Option<&'sta
     }
 }
 
-fn refusal(statement: &Statement, cwd: &Path, shared_config: &Path) -> Option<&'static str> {
-    let is_shared = |word: &str| shared_config_target(cwd, shared_config, word);
-    if statement.outputs.iter().any(|word| is_shared(word)) {
-        return Some("Writing shared Git configuration is blocked.");
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
+    })
+}
+
+// These launchers take a literal executable after their own options.
+// Do not search arguments of ordinary commands as though they were programs.
+fn launcher_payload<'a>(program: &str, mut args: &'a [&'a str]) -> &'a [&'a str] {
+    while let Some((option, rest)) = args.split_first() {
+        if *option == "--" {
+            args = rest;
+            break;
+        }
+        if program == "env" && assignment(option) {
+            args = rest;
+            continue;
+        }
+        if !option.starts_with('-') || *option == "-" {
+            break;
+        }
+        if matches!(
+            (program, *option),
+            ("command", "-v" | "-V") | ("sudo", "-l" | "-v" | "-k" | "-K")
+        ) {
+            return &[];
+        }
+        args = match (program, *option) {
+            ("exec", "-a")
+            | ("env", "-u" | "--unset" | "-C" | "--chdir")
+            | ("nice", "-n" | "--adjustment")
+            | ("timeout" | "gtimeout", "-s" | "--signal" | "-k" | "--kill-after")
+            | ("sudo", "-u" | "--user" | "-g" | "--group" | "-C" | "-p" | "-R" | "-D")
+            | (
+                "xargs",
+                "-a" | "-d" | "-E" | "-I" | "-L" | "-n" | "-P" | "-s" | "--arg-file"
+                | "--delimiter" | "--eof" | "--replace" | "--max-lines" | "--max-args"
+                | "--max-procs" | "--max-chars",
+            ) => rest.get(1..).unwrap_or_default(),
+            _ => rest,
+        };
     }
-    let mut words = statement
-        .words
-        .iter()
-        .map(String::as_str)
-        .skip_while(|word| {
-            matches!(
-                *word,
-                "!" | "if" | "then" | "else" | "do" | "command" | "exec" | "env"
-            ) || word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
-            })
-        });
-    let program = basename(words.next()?);
-    let args: Vec<_> = words.collect();
+    if matches!(program, "timeout" | "gtimeout") {
+        // The first positional argument is the duration.
+        args = args.get(1..).unwrap_or_default();
+    }
+    if matches!(program, "env" | "sudo") {
+        while let Some((_, rest)) = args.split_first().filter(|(word, _)| assignment(word)) {
+            args = rest;
+        }
+    }
+    args
+}
+
+fn shell_payload<'a>(mut args: &'a [&'a str]) -> Option<&'a str> {
+    while let Some((option, rest)) = args.split_first() {
+        match *option {
+            "--" | "-" => return None,
+            "--rcfile" | "--init-file" | "-O" | "+O" | "-o" | "+o" => {
+                args = rest.get(1..)?;
+            }
+            option if option.starts_with("--") => args = rest,
+            option if option.starts_with('-') => {
+                if option[1..].contains('c') {
+                    return rest.first().copied();
+                }
+                args = rest;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn command_refusal(
+    words: &[&str],
+    cwd: &Path,
+    shared_config: &Path,
+    depth: usize,
+) -> Option<&'static str> {
+    if depth >= MAX_COMMAND_NESTING {
+        return Some(MALFORMED);
+    }
+    let mut words = words;
+    while let Some((word, rest)) = words.split_first() {
+        if let ["function", _, "{", remaining @ ..] = words {
+            words = remaining;
+            continue;
+        }
+        if !matches!(
+            *word,
+            "!" | "{" | "}" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
+        ) && !assignment(word)
+        {
+            break;
+        }
+        words = rest;
+    }
+    let (&program, args) = words.split_first()?;
+    let program = basename(program);
+    let is_shared = |word: &str| shared_config_target(cwd, shared_config, word);
+    if matches!(
+        program,
+        "builtin"
+            | "command"
+            | "exec"
+            | "env"
+            | "time"
+            | "timeout"
+            | "gtimeout"
+            | "nice"
+            | "nohup"
+            | "sudo"
+            | "xargs"
+    ) {
+        return command_refusal(
+            launcher_payload(program, args),
+            cwd,
+            shared_config,
+            depth + 1,
+        );
+    }
+    if matches!(program, "sh" | "bash" | "dash" | "zsh" | "ksh") {
+        return text_refusal(shell_payload(args)?, cwd, shared_config, depth + 1);
+    }
+    if program == "find" {
+        for (index, arg) in args.iter().enumerate() {
+            if matches!(*arg, "-exec" | "-execdir" | "-ok" | "-okdir") {
+                let payload = &args[index + 1..];
+                let end = payload.iter().position(|arg| matches!(*arg, ";" | "+"));
+                if let Some(end) = end {
+                    if let Some(reason) =
+                        command_refusal(&payload[..end], cwd, shared_config, depth + 1)
+                    {
+                        return Some(reason);
+                    }
+                }
+            }
+        }
+    }
     if program == "git" {
-        return git_refusal(&args, &is_shared);
+        return git_refusal(args, &is_shared);
     }
     if program == "rm" {
         let flags = args.iter().take_while(|arg| **arg != "--");
@@ -327,13 +473,39 @@ fn refusal(statement: &Statement, cwd: &Path, shared_config: &Path) -> Option<&'
         "cp" | "install" => args.last().is_some_and(|word| is_shared(word)),
         "mv" | "rm" | "tee" | "touch" | "truncate" => args.iter().any(|word| is_shared(word)),
         "sed" | "perl" => {
-            args.iter()
-                .any(|arg| arg.starts_with("-i") || arg.starts_with("--in-place"))
-                && args.iter().any(|word| is_shared(word))
+            args.iter().take_while(|arg| **arg != "--").any(|arg| {
+                *arg == "--in-place"
+                    || arg.starts_with("--in-place=")
+                    || arg
+                        .strip_prefix('-')
+                        .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
+            }) && args.iter().any(|word| is_shared(word))
         }
         _ => false,
     };
     writes_shared_config.then_some("Writing shared Git configuration is blocked.")
+}
+
+fn text_refusal(
+    command: &str,
+    cwd: &Path,
+    shared_config: &Path,
+    depth: usize,
+) -> Option<&'static str> {
+    let Some(statements) = statements(command) else {
+        return Some(MALFORMED);
+    };
+    statements.iter().find_map(|statement| {
+        if statement
+            .outputs
+            .iter()
+            .any(|word| shared_config_target(cwd, shared_config, word))
+        {
+            return Some("Writing shared Git configuration is blocked.");
+        }
+        let words: Vec<_> = statement.words.iter().map(String::as_str).collect();
+        command_refusal(&words, cwd, shared_config, depth)
+    })
 }
 
 fn decide(rest: &[OsString], request: &[u8]) -> Option<&'static str> {
@@ -353,12 +525,7 @@ fn decide(rest: &[OsString], request: &[u8]) -> Option<&'static str> {
     {
         return Some(MALFORMED);
     }
-    let Some(statements) = statements(&event.tool_input.command) else {
-        return Some(MALFORMED);
-    };
-    statements
-        .iter()
-        .find_map(|statement| refusal(statement, &event.cwd, config))
+    text_refusal(&event.tool_input.command, &event.cwd, config, 0)
 }
 
 pub(crate) fn run(rest: &[OsString]) -> ExitCode {
