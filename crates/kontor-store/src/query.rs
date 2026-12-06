@@ -36,25 +36,26 @@ use kontor_core::calendar::{
     WorkCalendarAssignment, WorkScope,
 };
 use kontor_core::id::{
-    AccountProfileId, AgentRunId, AggregateRevision, BoundedText, CommandReceiptId, ContentHash,
-    ExecutionAuthorizationId, ExternalId, ExternalName, ExternalProjectKey, MiniProjectId,
-    PhaseKey, ProjectId, RoleKey, ScheduleOverrideId, SpecVersion, StatusConflictId,
-    StatusTransitionReceiptId, TaskId, TaskWorkflowId, TeamRunId, TeamTemplateId, TicketLinkId,
-    TicketProjectionId, Timestamp, WorkProfileKey, format_utc_timestamp,
+    AccountProfileId, AgentRunId, AggregateRevision, BoundedText, CanonicalDocument,
+    CommandReceiptId, ContentHash, ExecutionAuthorizationId, ExternalId, ExternalName,
+    ExternalProjectKey, MiniProjectId, PhaseKey, ProjectId, RoleKey, ScheduleOverrideId,
+    SpecVersion, StatusConflictId, StatusTransitionReceiptId, TaskId, TaskWorkflowId, TeamRunId,
+    TeamTemplateId, TicketLinkId, TicketProjectionId, Timestamp, WorkProfileKey,
+    format_utc_timestamp,
 };
 use kontor_core::repository::{RepositoryError, RepositoryResult, Task, TaskWorkflow};
 use kontor_core::spec::IntakeResult;
 use kontor_core::state::{DesiredRunState, ObservedRunState, RunLifecycle};
 use kontor_core::ticket::ObservedBody;
 use kontor_scheduler::model::{
-    AccountAdmissionEvidence, AuthorizationEvidence, CalendarAdmission, Candidate,
-    ExternalWorkEvidence, IntakeLineage, PlacementAdmission, RosterGovernance,
+    AccountAdmissionEvidence, AuthorizationBudget, AuthorizationEvidence, CalendarAdmission,
+    Candidate, ExternalWorkEvidence, IntakeLineage, PlacementAdmission, RosterGovernance,
     RuntimeAdmissionEvidence, TaskOrigin, covering_authority,
 };
-use rusqlite::{Row, params};
+use rusqlite::{Connection, Row, params};
 
 use crate::SqliteStore;
-use crate::repository::{backend, read_timestamp, revision_of, team_run_snapshot};
+use crate::repository::{backend, read_budget, read_timestamp, revision_of, team_run_snapshot};
 
 /// A project's calendar, read once and resolved per candidate.
 ///
@@ -619,14 +620,26 @@ impl SqliteStore {
         &self,
         project_id: ProjectId,
     ) -> RepositoryResult<(Vec<AuthorizationEvidence>, Vec<AuthorizationEvidence>)> {
-        let mut statement = self
-            .connection
+        Self::execution_authorizations(&self.connection, project_id)
+    }
+
+    pub(crate) fn execution_authorizations(
+        connection: &Connection,
+        project_id: ProjectId,
+    ) -> RepositoryResult<(Vec<AuthorizationEvidence>, Vec<AuthorizationEvidence>)> {
+        let mut statement = connection
             .prepare(
                 "SELECT a.id, a.scope_kind, a.scope_mini_project_id, a.scope_task_id,
-                        a.allowed_start, a.allowed_end, a.max_concurrency, r.revoked_at
+                        a.allowed_start, a.allowed_end, a.max_concurrency, r.revoked_at,
+                        a.max_tokens, a.max_commands, a.max_duration_seconds,
+                        a.max_cost_minor_units, a.cost_currency, receipt.intent, receipt.target,
+                        receipt.intent_hash
                  FROM execution_authorizations a
                  LEFT JOIN execution_authorization_revocations r
                    ON r.project_id = a.project_id AND r.authorization_id = a.id
+                 LEFT JOIN command_receipts receipt
+                   ON receipt.project_id = a.project_id AND receipt.id = a.capability_receipt_id
+                  AND receipt.kind = 'authorize_execution'
                  WHERE a.project_id = ?1
                  ORDER BY a.allowed_start, a.id",
             )
@@ -657,15 +670,43 @@ impl SqliteStore {
                     .into());
                 }
             };
+            let bounds = read_budget(
+                row.get(8).map_err(backend)?,
+                row.get(9).map_err(backend)?,
+                row.get(10).map_err(backend)?,
+                row.get(11).map_err(backend)?,
+                &column_text(row, 12)?,
+            )?;
+            let intent = if bounds.is_unconstrained()
+                && row
+                    .get::<_, Option<String>>(14)
+                    .map_err(backend)?
+                    .as_deref()
+                    .and_then(|target| serde_json::from_str(target).ok())
+                    == Some(scope.aggregate(project_id))
+            {
+                let json: Option<String> = row.get(13).map_err(backend)?;
+                let digest: Option<String> = row.get(15).map_err(backend)?;
+                json.zip(digest).and_then(|(json, digest)| {
+                    let digest = ContentHash::parse(&digest).ok()?;
+                    CanonicalDocument::from_stored(&json, &digest)
+                        .ok()?
+                        .deserialize()
+                        .ok()
+                })
+            } else {
+                None
+            };
             let evidence = AuthorizationEvidence {
                 id,
                 project_id,
                 scope,
-                selected_tasks: self.authorization_tasks(project_id, id)?,
+                selected_tasks: Self::authorization_tasks(connection, project_id, id)?,
                 allowed_start: read_timestamp(&column_text(row, 4)?)?,
                 allowed_end: read_timestamp(&column_text(row, 5)?)?,
                 max_concurrency: u32::try_from(row.get::<_, i64>(6).map_err(backend)?)
                     .unwrap_or(u32::MAX),
+                budget: AuthorizationBudget::from_arming_intent(bounds, intent.as_ref()),
             };
             if row.get::<_, Option<String>>(7).map_err(backend)?.is_some() {
                 revoked.push(evidence);
@@ -678,12 +719,11 @@ impl SqliteStore {
 
     /// The tasks one authorization was narrowed to. Empty means the whole scope.
     fn authorization_tasks(
-        &self,
+        connection: &Connection,
         project_id: ProjectId,
         authorization_id: ExecutionAuthorizationId,
     ) -> RepositoryResult<BTreeSet<TaskId>> {
-        let mut statement = self
-            .connection
+        let mut statement = connection
             .prepare(
                 "SELECT task_id FROM execution_authorization_tasks
                  WHERE project_id = ?1 AND authorization_id = ?2 ORDER BY task_id",

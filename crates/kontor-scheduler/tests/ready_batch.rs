@@ -151,6 +151,7 @@ fn candidate(project: ProjectId, task: TaskId) -> Candidate {
             allowed_start: at("2026-08-12T00:00:00Z"),
             allowed_end: at("2026-08-13T00:00:00Z"),
             max_concurrency: 100,
+            budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
         }),
         calendar: CalendarAdmission::unrestricted(),
         runtime: RuntimeAdmissionEvidence {
@@ -721,6 +722,7 @@ fn a_revoked_covering_grant_blocks_until_a_new_arm() {
         allowed_start: at("2026-08-12T00:00:00Z"),
         allowed_end: at("2026-08-13T00:00:00Z"),
         max_concurrency: 8,
+        budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
     };
     let (attached, blocked_by) = covering_authority(
         &[],
@@ -757,6 +759,7 @@ fn a_whitelist_grant_attaches_so_the_excluded_sibling_is_a_scope_mismatch() {
         allowed_start: at("2026-08-12T00:00:00Z"),
         allowed_end: at("2026-08-13T00:00:00Z"),
         max_concurrency: 8,
+        budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
     };
     let (attached, blocked_by) = covering_authority(
         std::slice::from_ref(&grant),
@@ -789,6 +792,7 @@ fn the_newest_covering_grant_wins_over_an_older_sibling() {
         allowed_start: at("2026-08-12T00:00:00Z"),
         allowed_end: at("2026-08-14T00:00:00Z"),
         max_concurrency: 8,
+        budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
     };
     let newer = AuthorizationEvidence {
         id: ExecutionAuthorizationId::generate(),
@@ -798,6 +802,7 @@ fn the_newest_covering_grant_wins_over_an_older_sibling() {
         allowed_start: at("2026-08-13T00:00:00Z"),
         allowed_end: at("2026-08-14T00:00:00Z"),
         max_concurrency: 8,
+        budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
     };
     let both_live = at("2026-08-13T00:00:00Z");
     let (attached, blocked_by) =
@@ -834,6 +839,7 @@ fn a_stale_narrow_grant_does_not_shadow_a_live_broader_one() {
         allowed_start: at("2026-08-12T00:00:00Z"),
         allowed_end: at("2026-08-13T00:00:00Z"),
         max_concurrency: 4,
+        budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
     };
     let live_project_grant = AuthorizationEvidence {
         id: ExecutionAuthorizationId::generate(),
@@ -843,6 +849,7 @@ fn a_stale_narrow_grant_does_not_shadow_a_live_broader_one() {
         allowed_start: at("2026-08-20T00:00:00Z"),
         allowed_end: at("2026-08-21T00:00:00Z"),
         max_concurrency: 8,
+        budget: kontor_scheduler::model::AuthorizationBudget::Omitted,
     };
 
     for order in [
