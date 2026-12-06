@@ -150,7 +150,7 @@ gh api --method DELETE "repos/Carasent-ASMA/asma-rs-kontor/actions/policies/2471
 
 The public default policy takes over again, and the workflow returns to
 `startup_failure` with zero jobs until admission is restored. To change the
-scope or event list, update the policy in place (`PATCH
+scope or event list, update the policy in place (`PUT
 .../actions/policies/24719`) rather than deleting and recreating it, so
 admission never lapses.
 
