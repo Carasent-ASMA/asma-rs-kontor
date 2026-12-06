@@ -128,6 +128,12 @@ Use a pull request that is eligible under the publication grammar (branch
 A re-run of a failed pre-policy run, or a check run created by hand, is not
 verification. Record the run, head SHA, workflow revision and check conclusion.
 
+Consecutive events on one pull request share the workflow's concurrency group,
+so a newer event cancels the run still in progress. The superseded run can
+leave a visible `cancelled` check run for the static job check on the same
+head; read the newest completed run and its check runs, and judge the head by
+those.
+
 Verified 2026-12-06 on run 2037 (PR #607) at head
 `1fb5c5d81cea30c5bb8d02b07cdff251b0771aeb`: the job and both check runs
 succeeded, and the run printed `checker_source_sha=e03f4507a86dcc6809ce3380d358e81811ab97f0`,
