@@ -16,8 +16,8 @@ check for a Claude seat; when verifying the one block, the second Stop and a
 settled completion on an installed disposable direct seat; or when checking
 that a session which is not a Kontor seat is left alone.
 
-Do NOT load it for the Bash `PreToolUse` command guard, which has its own
-composer, for the governed per-seat composition in
+The shared direct-seat composer also stages the Bash `PreToolUse` command
+guard; preserve and qualify both entries together. Do NOT load this for governed per-seat composition in
 [`seat_mcp.rs`](../../crates/kontor-runtime-paseo/src/seat_mcp.rs), or as a
 gate or verdict on any handoff. An allowed Stop proves nothing about the work.
 
@@ -49,23 +49,29 @@ blocked.
 | Seam | Reached by Paseo-direct creation? | Owner |
 | --- | --- | --- |
 | Per-seat Rust composition, `SeatMcp` in `seat_mcp.rs` | No. As of 2026-12-06 every caller is the daemon's runtime adapter in `adapter.rs`, the governed path. | Governed composition |
-| One entry in Claude **user** settings, beside Paseo's own hooks | Yes. As of 2026-12-06, Paseo 0.19.1 passes `settingSources` `user`, `project` and `local` to native Claude. | The shared host-fallback composer from the command-guard work, delivered separately |
+| One entry in Claude **user** settings, beside Paseo's own hooks | Yes. Paseo >=0.19.1 supports the user settings route qualified here. | The shared host-fallback composer, `scripts/claude-delivery-hook.py` |
 | `<cwd>/.claude/settings.local.json` | Yes, and scratch-probed, but it writes a file into the seat's checkout. | Not used |
 
 The production shape is the second row: exactly one Kontor entry under
 `hooks.Stop` in `$HOME/.claude/settings.json`, inserted so that every other
-byte of the file survives. At this revision this repository ships the entry
-point but not the composer, so the command below is the direct form, which is
-the tested path:
+byte of the file survives. Stage both hooks through the shared composer:
 
-```json
-{"matcher": "", "hooks": [{"type": "command", "command": "<python3> <checkout>/scripts/claude-stop-handoff-hook.py stop --checkout <checkout> --state <state>", "timeout": 10}]}
+```sh
+python3 '<release>/scripts/claude-delivery-hook.py' stage \
+  --settings '<settings>' --out '<staged-settings>' \
+  --placements '<private-placements>' --guard '<release>/kontor-mcp' \
+  --stop-handler '<release>/scripts/claude-stop-handoff-hook.py' \
+  --stop-state-root '<private-stop-state>'
 ```
 
-Quote each placeholder with single quotes in the real command. The direct form
-is scoped by checkout: it acts only on a `Stop` whose `cwd` is `<checkout>`.
-It does not tell a second Claude session in that checkout from the seat; the
-composer's placement record does that.
+Use absolute paths and a private, operator-owned mode-0700 Stop state root.
+Staging verifies the actual companions with isolated controls and does not
+change live settings. It is idempotent for already identical registrations.
+The generated Stop command requires the launch opt-in and the same private
+placement record as the Bash guard. Native agent, workspace, checkout and
+Claude session must match. A second session in the same checkout is ignored.
+The validator's standalone `stop --checkout ... --state ...` form only scopes
+by checkout; it is not the installed native identity check.
 
 ### What a caller must provide
 
@@ -98,7 +104,8 @@ Only inside `--state`, never in the checkout:
   `stop_hook_active` flag, a SHA-256 and byte count of the handoff message, the
   defect codes and the decision. It never holds the message text.
 
-A `Stop` for another checkout writes nothing.
+A `Stop` for another checkout writes nothing. The shared composer also excludes
+an unmatched native agent, workspace or Claude session before creating any state.
 
 ## 3. Preserve and roll back, by content hash
 
@@ -113,31 +120,40 @@ outside any repository.
    install -m 600 "$HOME/.claude/settings.json" <backup>/settings.original.json
    ```
 
-2. **Stage.** Produce `<backup>/settings.staged.json` from the original by
-   inserting the one `Stop` entry and nothing else. A text insertion, not a
-   re-serialization: Paseo rewrites this file for its own hooks, and unrelated
-   hooks and configuration must keep their bytes. Record its hash as `<staged>`.
+2. **Stage.** Use the command in section 2 to produce
+   `<backup>/settings.staged.json`. It inserts the Stop entry and, if not already
+   present, the matching Bash guard entry. Both use text insertion rather than
+   re-serialization; unrelated hooks and configuration keep their bytes.
+   Record its hash as `<staged>`. Review both entries together.
 
 3. **Replace atomically**, and only while the live file still hashes to
    `<original>`. If it does not, Paseo or the operator changed it: snapshot
    again and restage. Never overwrite a file you did not snapshot.
 
-4. **Read back.** The live file hashes to `<staged>`, and this prints `1` for
-   the Kontor entry count and `True` for everything else:
+4. **Read back.** The live file hashes to `<staged>`, and this prints `True`
+   for exactly one of each Kontor entry and `True` for preserved settings:
 
    ```sh
    python3 - "$HOME/.claude/settings.json" <backup>/settings.original.json <<'PY'
    import json, sys
    live, original = (json.load(open(name)) for name in sys.argv[1:3])
-   entries = [entry for entry in live.get("hooks", {}).get("Stop", [])
-              if any("claude-stop-handoff-hook.py" in hook.get("command", "")
-                     for hook in entry.get("hooks", []))]
    rest = json.loads(json.dumps(live))
-   for entry in entries:
-       rest["hooks"]["Stop"].remove(entry)
-   if not rest["hooks"]["Stop"]:
-       del rest["hooks"]["Stop"]
-   print(len(entries), rest == original)
+   counts = {}
+   for event, marker in (("Stop", "stop-handoff --placements"),
+                         ("PreToolUse", "pre-tool-use --placements")):
+       entries = [entry for entry in live.get("hooks", {}).get(event, [])
+                  if any(marker in hook.get("command", "")
+                         for hook in entry.get("hooks", []))]
+       counts[event] = len(entries)
+       before = original.get("hooks", {}).get(event, [])
+       for entry in entries:
+           if entry not in before:
+               rest["hooks"][event].remove(entry)
+       if event not in original.get("hooks", {}) and not rest["hooks"][event]:
+           del rest["hooks"][event]
+   if "hooks" not in original and not rest.get("hooks"):
+       rest.pop("hooks", None)
+   print(counts == {"Stop": 1, "PreToolUse": 1}, rest == original)
    PY
    ```
 
@@ -157,10 +173,11 @@ block can appear there as a warning.
 
 **A. Negative control, a session that is not a Kontor seat. Do this first.**
 Start a Claude Code session outside the admitted seat, without the launch
-opt-in or in another directory, and make it stop on a handoff that cites an
+opt-in, with a different provider session in the same checkout, or in another
+directory, and make it stop on a handoff that cites an
 evidence folder with no hash. Expect no block, no change in the receipt line
-count and no marker. With the direct form, the same control is a `Stop` whose
-`cwd` is not `<checkout>`.
+count and no marker. Qualify the shared dispatch; a checkout-only standalone
+control does not establish session isolation.
 
 **B. One block.** In the admitted seat, end a prompt with a handoff that cites
 an evidence folder under the home or temporary directory with no hash. Expect:

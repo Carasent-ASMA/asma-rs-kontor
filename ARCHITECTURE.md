@@ -624,6 +624,17 @@ the insertion. It uses a launch opt-in and a private record matching the
 native agent, workspace, checkout, and Claude session. The operator checks
 the live route with a harmless control and refusal probe before relying on it.
 
+The same staging command can add one `Stop` registration with
+`--stop-handler` and `--stop-state-root`. It validates the companion's one-block,
+repeat and clean controls before staging either change. The shared dispatch
+checks the exact admitted native placement and Claude session before invoking
+the handoff validator; another session in the same checkout writes no state.
+Stop cap markers and digest-only receipts live in a private per-agent directory.
+An unusable placement, handler or state allows Stop, including a failed shell
+dispatch: it never turns an infrastructure error into a repeated block.
+Both registrations preserve existing settings bytes and use the same guarded
+replacement and rollback. Installed direct-seat qualification remains required.
+
 Governed Claude delivery composition adds the same guard when seat MCP
 composition is enabled. The separate local command
 `kontor-daemon prepare-claude-delivery --cwd <checkout-root>` can prepare a
