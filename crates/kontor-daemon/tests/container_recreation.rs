@@ -1,6 +1,6 @@
 //! Frozen ASMA-8239 evidence for the `recreate_absent` container disposition.
 //!
-//! Every test here drives the *existing* Admin container-recovery routes. There
+//! The recreation tests drive the *existing* Admin container-recovery routes. There
 //! is no separate recreation endpoint to exercise, which is the point: the
 //! authority to build a native belongs to one operation, and recreation is the
 //! second answer that operation can reach.
@@ -14,9 +14,23 @@
 #[allow(dead_code)]
 mod harness;
 
-use harness::{Call, NATIVE_CHILD_TITLE, World};
-use kontor_core::repository::TopologyRepository;
+use std::sync::Arc;
+
+use harness::{Call, NATIVE_CHILD_TITLE, World, fake_family, name, secret};
+use kontor_api::state::RuntimeRegistry;
+use kontor_core::id::{
+    ExternalId, IdempotencyKey, ProjectId, RuntimeKindKey, TopologyKindKey, TopologyNodeId,
+};
+use kontor_core::repository::{
+    CommandRepository, NewNativeContainerBinding, NewSessionTopologyNode, ProjectRepository,
+    ProjectTeamDefinitionDefault, RealmRepository, TeamDefinitionRepository, TopologyRepository,
+};
+use kontor_core::spec::{Shareability, ShareabilityTier, TeamDefinitionSnapshot};
 use kontor_core::state::ObservedContainerKind;
+use kontor_daemon::{Daemon, DaemonConfig};
+use kontor_runtime::container::ContainerBindingId;
+use kontor_runtime::fake::{AdapterCall, ScriptedFakeRuntime};
+use serde_json::{Value, json};
 
 /// The project revision a caller must present, read the way a caller would.
 async fn project_revision(world: &World) -> u64 {
@@ -706,4 +720,359 @@ async fn a_same_key_apply_replays_across_a_restart_without_a_second_create() {
     // The restarted daemon has no runtime registered at all, so reaching one
     // would have failed outright. That is the strongest available statement
     // that this replay never touched a runtime.
+}
+
+fn drift_call(project: ProjectId, revision: u64, target: Value, key: &str) -> Call {
+    Call::post(
+        format!("/v1/projects/{project}/topology:drift"),
+        &json!({"expected_revision": revision, "target": target}),
+    )
+    .with_key(key)
+}
+
+fn topology_state(daemon: &Daemon, project: ProjectId) -> Value {
+    daemon.state().with_store(|store| {
+        let nodes = store.list_project_topology_nodes(project).unwrap();
+        let bindings: Vec<_> = nodes
+            .iter()
+            .map(|node| store.get_topology_node_container(project, node.id).unwrap())
+            .collect();
+        json!({
+            "revision": store.get_project(project).unwrap().unwrap().revision,
+            "cursor": store.realm_event_page(None, 1).unwrap().newest.cursor,
+            "nodes": nodes,
+            "bindings": bindings,
+        })
+    })
+}
+
+fn assert_no_drift_receipt(daemon: &Daemon, key: &str) {
+    assert!(daemon.state().with_store(|store| {
+        store
+            .get_receipt_by_key(&IdempotencyKey::parse(key).unwrap())
+            .unwrap()
+            .is_none()
+    }));
+}
+
+async fn assert_drift_refused_without_owning_adapter(registry: RuntimeRegistry) {
+    let world = World::open().await;
+    world.seed_native_child_container();
+    let revision = project_revision(&world).await;
+    let project = world.project;
+    let observer = secret(&world, "observer");
+    let operator = secret(&world, "operator");
+    let World {
+        directory, daemon, ..
+    } = world;
+    drop(daemon);
+    let reopened =
+        Daemon::start(DaemonConfig::at(directory.path()).with_port(0), registry).unwrap();
+    reopened.state().signals().stop();
+    let router = reopened.router();
+    let before = topology_state(&reopened, project);
+    let key = "fixture-drift-unconfigured-owner";
+    let drift = || drift_call(project, revision, json!({"scope": "project_root"}), key);
+    let denied = drift().with_token(&observer).send_to(&router).await;
+    assert_eq!(denied.status, 403, "{}", denied.body);
+    assert_no_drift_receipt(&reopened, key);
+    for _ in 0..2 {
+        let refused = drift().with_token(&operator).send_to(&router).await;
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        assert_eq!(refused.code(), "placement_blocked");
+        assert_no_drift_receipt(&reopened, key);
+        assert!(
+            refused.json()["rule"]
+                .as_str()
+                .unwrap()
+                .contains("owning runtime family")
+        );
+        assert_eq!(topology_state(&reopened, project), before);
+    }
+}
+
+#[tokio::test]
+async fn drift_refuses_when_only_an_unrelated_adapter_is_registered() {
+    let unrelated = Arc::new(ScriptedFakeRuntime::new(harness::every_capability()));
+    let registry = RuntimeRegistry::new().with(
+        RuntimeKindKey::parse("fixture.unrelated").unwrap(),
+        unrelated.clone(),
+    );
+    assert_drift_refused_without_owning_adapter(registry).await;
+    assert!(unrelated.take_calls().is_empty());
+}
+
+#[tokio::test]
+async fn drift_refuses_without_consuming_the_key_when_no_adapter_is_registered() {
+    assert_drift_refused_without_owning_adapter(RuntimeRegistry::new()).await;
+}
+
+fn seed_drift_node(world: &World, kind: &str, parent: Option<TopologyNodeId>) -> TopologyNodeId {
+    let id = TopologyNodeId::generate();
+    world.daemon.state().with_store(|store| {
+        let topology = store
+            .get_project_topology_default(world.project)
+            .unwrap()
+            .unwrap()
+            .topology;
+        store
+            .create_topology_node(&NewSessionTopologyNode {
+                id,
+                project_id: world.project,
+                mini_project_id: None,
+                topology,
+                kind: TopologyKindKey::parse(kind).unwrap(),
+                parent_id: parent,
+                task_id: None,
+                created_at: kontor_api::now() + jiff::SignedDuration::from_secs(60),
+            })
+            .unwrap();
+    });
+    id
+}
+
+#[tokio::test]
+async fn drift_projection_refusal_does_not_consume_the_key_for_an_unplaced_node() {
+    let world = World::open_unconfigured().await;
+    let empty = Call::get(format!("/v1/projects/{}/topology:inspect", world.project))
+        .signed_as(&world, "observer")
+        .send(&world)
+        .await;
+    assert_eq!(empty.status, 200, "{}", empty.body);
+    assert_eq!(empty.json()["nodes"], json!([]));
+    seed_drift_node(&world, "PSW", None);
+    let revision = project_revision(&world).await;
+    let before = topology_state(&world.daemon, world.project);
+    let key = "fixture-drift-unplaced";
+    let drift = drift_call(
+        world.project,
+        revision,
+        json!({"scope": "project_root"}),
+        key,
+    )
+    .signed_as(&world, "operator")
+    .send(&world)
+    .await;
+    assert_eq!(drift.status, 409, "{}", drift.body);
+    assert_eq!(drift.code(), "placement_blocked");
+    assert_no_drift_receipt(&world.daemon, key);
+    assert_eq!(topology_state(&world.daemon, world.project), before);
+    assert!(world.fake.take_calls().is_empty());
+}
+
+async fn materialize_drift_desk(world: &World) -> Value {
+    let domain = kontor_profiles::bundled_operational_domain().unwrap();
+    let definition = domain
+        .team_definitions
+        .iter()
+        .find(|definition| !definition.desks.is_empty())
+        .unwrap();
+    let spec = domain
+        .topology_specs
+        .iter()
+        .find(|spec| {
+            spec.spec_id == definition.topology.spec_id
+                && spec.version == definition.topology.version
+        })
+        .unwrap();
+    let now = kontor_api::now();
+    world.daemon.state().with_store(|store| {
+        let selected = store
+            .get_project_team_definition_default(world.project)
+            .unwrap()
+            .unwrap();
+        store
+            .publish_topology_spec(
+                world.project,
+                spec,
+                &Shareability::default_for(ShareabilityTier::ProjectKnowledge).unwrap(),
+                now,
+            )
+            .unwrap();
+        store
+            .publish_team_definition(world.project, definition, now)
+            .unwrap();
+        store
+            .set_project_team_definition_default(
+                &ProjectTeamDefinitionDefault {
+                    project_id: world.project,
+                    expected: Some(selected.definition),
+                    definition: TeamDefinitionSnapshot::from_revision(definition).unwrap(),
+                    operational_domain_bundle_hash: None,
+                    selected_at: now,
+                },
+                None,
+            )
+            .unwrap();
+    });
+    let placed = Call::post(
+        format!("/v1/projects/{}/topology:materialize", world.project),
+        &json!({"expected_revision": project_revision(world).await, "target": {"scope": "desk", "desk_key": "adam"}}),
+    ).with_key("fixture-drift-materialize").signed_as(world, "operator").send(world).await;
+    assert_eq!(placed.status, 200, "{}", placed.body);
+    world.fake.take_calls();
+    placed.json()["projection"].clone()
+}
+
+#[tokio::test]
+async fn drift_preflights_the_whole_scope_before_inspecting_the_first_binding() {
+    let world = World::open().await;
+    let projection = materialize_drift_desk(&world).await;
+    let root = projection["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["kind_key"] == "PSW")
+        .unwrap();
+    let root = TopologyNodeId::parse(root["topology_node_id"].as_str().unwrap()).unwrap();
+    let node = seed_drift_node(&world, "QSW", Some(root));
+    let old = harness::at("2026-08-10T09:00:00Z");
+    world.daemon.state().with_store(|store| {
+        store
+            .bind_topology_node_container(&NewNativeContainerBinding {
+                topology_node_id: node,
+                project_id: world.project,
+                container_binding_id: ExternalId::parse(
+                    &ContainerBindingId::generate().to_string(),
+                )
+                .unwrap(),
+                identity: kontor_core::state::NativeRuntimeIdentity {
+                    runtime_kind: RuntimeKindKey::parse("fixture.offline").unwrap(),
+                    host: name("fixture-host"),
+                    generation: 1,
+                    native_id: ExternalId::parse("fixture-offline-qsw").unwrap(),
+                },
+                observed_kind: ObservedContainerKind::Workspace,
+                canonical_cwd: None,
+                readback: None,
+                bound_at: old,
+                observed_at: old,
+            })
+            .unwrap();
+    });
+    let revision = project_revision(&world).await;
+    let before = topology_state(&world.daemon, world.project);
+    let key = "fixture-drift-mixed-families";
+    let refused = drift_call(
+        world.project,
+        revision,
+        json!({"scope": "project_root"}),
+        key,
+    )
+    .signed_as(&world, "operator")
+    .send(&world)
+    .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(
+        refused.json()["rule"]
+            .as_str()
+            .unwrap()
+            .contains("owning runtime family")
+    );
+    assert!(
+        world.fake.take_calls().is_empty(),
+        "even the healthy desk must remain uninspected"
+    );
+    assert_no_drift_receipt(&world.daemon, key);
+    assert_eq!(topology_state(&world.daemon, world.project), before);
+}
+
+#[tokio::test]
+async fn drift_refreshes_exact_bindings_after_recovery_and_replays_the_receipt() {
+    let world = World::open().await;
+    let projection = materialize_drift_desk(&world).await;
+    let revision = project_revision(&world).await;
+    let project = world.project;
+    let operator = secret(&world, "operator");
+    let World {
+        directory,
+        daemon,
+        fake,
+        ..
+    } = world;
+    drop(daemon);
+    let start = |registry| {
+        Daemon::start(DaemonConfig::at(directory.path()).with_port(0), registry).unwrap()
+    };
+    let key = "fixture-drift-recover-original-key";
+    let drift = || {
+        drift_call(
+            project,
+            revision,
+            json!({"scope": "desk", "desk_key": "adam"}),
+            key,
+        )
+        .with_token(&operator)
+    };
+    {
+        let offline = start(RuntimeRegistry::new());
+        offline.state().signals().stop();
+        let refused = drift().send_to(&offline.router()).await;
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        assert_no_drift_receipt(&offline, key);
+    }
+    let online = start(RuntimeRegistry::new().with(fake_family(), fake.clone()));
+    online.state().signals().stop();
+    let router = online.router();
+    let stale = drift_call(
+        project,
+        revision + 1,
+        json!({"scope": "desk", "desk_key": "adam"}),
+        key,
+    )
+    .with_token(&operator)
+    .send_to(&router)
+    .await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert_eq!(stale.code(), "revision_conflict");
+    assert_no_drift_receipt(&online, key);
+    assert!(fake.take_calls().is_empty());
+
+    let refreshed = drift().send_to(&router).await;
+    assert_eq!(refreshed.status, 200, "{}", refreshed.body);
+    let first = refreshed.json();
+    assert_eq!(first["receipt"]["applied"], "created");
+    assert_eq!(first["receipt"]["revision"], revision);
+    let expected: Vec<_> = projection["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|node| node["desk_key"] == "adam")
+        .map(|node| {
+            let refreshed_node = first["projection"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|refreshed| refreshed["topology_node_id"] == node["topology_node_id"])
+                .unwrap();
+            let previous = &node["observed_binding"];
+            let refreshed = &refreshed_node["observed_binding"];
+            assert_eq!(refreshed["native_id"], previous["native_id"]);
+            assert!(
+                harness::at(refreshed["observed_at"].as_str().unwrap())
+                    > harness::at(previous["observed_at"].as_str().unwrap())
+            );
+            AdapterCall::InspectContainer(
+                TopologyNodeId::parse(node["topology_node_id"].as_str().unwrap()).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(fake.take_calls(), expected);
+    let refreshed_state = topology_state(&online, project);
+    assert_eq!(refreshed_state["revision"], revision);
+    let replayed = drift().send_to(&router).await;
+    assert_eq!(replayed.status, 200, "{}", replayed.body);
+    let replayed = replayed.json();
+    assert_eq!(
+        replayed["receipt"]["receipt_id"],
+        first["receipt"]["receipt_id"]
+    );
+    assert_eq!(replayed["receipt"]["applied"], "unchanged");
+    assert_eq!(
+        replayed["projection"]["nodes"],
+        first["projection"]["nodes"]
+    );
+    assert!(fake.take_calls().is_empty());
+    assert_eq!(topology_state(&online, project), refreshed_state);
 }
