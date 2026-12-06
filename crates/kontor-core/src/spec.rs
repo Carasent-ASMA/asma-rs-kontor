@@ -2178,8 +2178,6 @@ pub struct BudgetBounds {
 
 impl BudgetBounds {
     /// The largest integer the authorization table can store.
-    ///
-    /// ponytail: SQLite INTEGER is signed; `u64::MAX` would clamp on write.
     const STORABLE_MAX: u64 = i64::MAX as u64;
 
     /// No per-run ceiling. Quota headroom and capacity, not this row, govern.
@@ -2196,7 +2194,7 @@ impl BudgetBounds {
         }
     }
 
-    /// Whether this is the omitted-arm sentinel, not a caller-stated ceiling.
+    /// Whether this matches the reserved storage tuple. A receipt must separately prove omission.
     #[must_use]
     pub fn is_unconstrained(self) -> bool {
         self == Self::unconstrained()
@@ -2217,6 +2215,44 @@ impl BudgetBounds {
             return Err(DomainError::invalid(
                 "BudgetBounds",
                 "every bound must be positive",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate that the bounds fit SQLite's signed integer columns without loss.
+    ///
+    /// # Errors
+    /// Rejects zero bounds and values outside the storage range.
+    pub fn validate_storable(&self) -> DomainResult<()> {
+        self.validate()?;
+        if [
+            self.max_tokens,
+            self.max_commands,
+            self.max_duration_seconds,
+            self.max_cost.minor_units,
+        ]
+        .into_iter()
+        .any(|bound| bound > Self::STORABLE_MAX)
+        {
+            return Err(DomainError::invalid(
+                "BudgetBounds",
+                "every bound must fit a signed 64-bit integer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a caller-stated arming budget.
+    ///
+    /// # Errors
+    /// Rejects bounds that cannot be stored and the tuple reserved for omission.
+    pub fn validate_explicit_arming(&self) -> DomainResult<()> {
+        self.validate_storable()?;
+        if self.is_unconstrained() {
+            return Err(DomainError::invalid(
+                "BudgetBounds",
+                "the omitted-budget values are reserved for omission",
             ));
         }
         Ok(())

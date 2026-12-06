@@ -51,6 +51,7 @@ use kontor_core::state::{
     DesiredRunState, RunLifecycle, TaskState, TeamEvidenceSource, TeamTerminalEvidence,
     TerminalEvidence, TerminalEvidenceSource, TerminalOutcome,
 };
+use kontor_scheduler::model::{AuthorizationBudget, AuthorizationEvidence};
 use kontor_scheduler::{
     AdmissionEventId, AdmittedCandidate, CalendarAdmission, CapacityConfig, CapacityLimitKind,
     CapacitySnapshot, OrderingInputs, RejectionCode, RejectionEvidence,
@@ -241,7 +242,13 @@ impl Harness {
                     project_id: project,
                 },
                 target_revision: AggregateRevision::INITIAL,
-                intent: document("authorize-intent"),
+                intent: CanonicalDocument::from_value(&serde_json::json!({
+                    "schema_version": 1,
+                    "operation": "execution_arm",
+                    "budget": null,
+                    "budget_omission_version": 1,
+                }))
+                .expect("the fixture proves omitted budget"),
                 payload: document("authorize-payload"),
                 desired: None,
                 not_before: now(),
@@ -261,15 +268,7 @@ impl Harness {
                     end: at("2026-08-13T00:00:00Z"),
                 },
                 max_concurrency: 50,
-                budget: BudgetBounds {
-                    max_tokens: 1_000,
-                    max_commands: 10,
-                    max_duration_seconds: 600,
-                    max_cost: Money {
-                        minor_units: 100,
-                        currency: CurrencyCode::parse("NOK").expect("a valid currency"),
-                    },
-                },
+                budget: BudgetBounds::unconstrained(),
                 created_by: account,
                 capability_receipt,
                 created_at: now(),
@@ -423,6 +422,105 @@ fn count(connection: &Connection, sql: &str) -> i64 {
     connection
         .query_row(sql, [], |row| row.get(0))
         .expect("the count is readable")
+}
+
+#[test]
+fn only_versioned_original_omission_permits_an_unmetered_budget() {
+    use serde_json::json;
+
+    let sentinel = BudgetBounds::unconstrained();
+    let legacy = json!({"schema_version": 1, "operation": "execution_arm", "budget": null});
+    let mut omission = legacy.clone();
+    omission["budget_omission_version"] = 1.into();
+    let mut contradictory = omission.clone();
+    contradictory["max_commands"] = 1.into();
+    let mut missing = omission.clone();
+    missing.as_object_mut().unwrap().remove("budget");
+    let mut future = omission.clone();
+    future["budget_omission_version"] = 2.into();
+    for intent in [
+        None,
+        Some(&legacy),
+        Some(&contradictory),
+        Some(&missing),
+        Some(&future),
+    ] {
+        let budget = AuthorizationBudget::from_arming_intent(sentinel, intent);
+        assert_eq!(budget, AuthorizationBudget::Unknown);
+        assert!(!budget.allows_effects());
+    }
+    let budget = AuthorizationBudget::from_arming_intent(sentinel, Some(&omission));
+    assert_eq!(budget, AuthorizationBudget::Omitted);
+    assert!(budget.allows_effects());
+    let explicit = BudgetBounds {
+        max_commands: 1,
+        ..sentinel
+    };
+    let budget = AuthorizationBudget::from_arming_intent(explicit, Some(&omission));
+    assert_eq!(budget, AuthorizationBudget::Bounded(explicit));
+    assert!(!budget.allows_effects());
+}
+
+#[test]
+fn missing_serialized_budget_evidence_defaults_to_unknown() {
+    let evidence = AuthorizationEvidence {
+        id: ExecutionAuthorizationId::generate(),
+        project_id: ProjectId::generate(),
+        scope: WorkScope::Project,
+        selected_tasks: BTreeSet::new(),
+        allowed_start: now(),
+        allowed_end: later(60),
+        max_concurrency: 1,
+        budget: AuthorizationBudget::Omitted,
+    };
+    let mut wire = serde_json::to_value(&evidence).expect("evidence serializes");
+    assert_eq!(
+        serde_json::from_value::<AuthorizationEvidence>(wire.clone()).unwrap(),
+        evidence
+    );
+    wire.as_object_mut().unwrap().remove("budget");
+    let legacy = serde_json::from_value::<AuthorizationEvidence>(wire).unwrap();
+    assert_eq!(legacy.budget, AuthorizationBudget::Unknown);
+    assert!(!legacy.budget.allows_effects());
+}
+
+#[test]
+fn explicit_budget_bounds_refuse_the_reserved_tuple_and_overflow() {
+    let sentinel = BudgetBounds::unconstrained();
+    let explicit = BudgetBounds {
+        max_cost: Money {
+            currency: CurrencyCode::parse("NOK").unwrap(),
+            ..sentinel.max_cost
+        },
+        ..sentinel
+    };
+    assert!(sentinel.validate_storable().is_ok());
+    assert!(sentinel.validate_explicit_arming().is_err());
+    assert!(explicit.validate_explicit_arming().is_ok());
+    let overflow = (i64::MAX as u64) + 1;
+    for budget in [
+        BudgetBounds {
+            max_tokens: overflow,
+            ..explicit
+        },
+        BudgetBounds {
+            max_commands: overflow,
+            ..explicit
+        },
+        BudgetBounds {
+            max_duration_seconds: overflow,
+            ..explicit
+        },
+        BudgetBounds {
+            max_cost: Money {
+                minor_units: overflow,
+                ..explicit.max_cost
+            },
+            ..explicit
+        },
+    ] {
+        assert!(budget.validate_explicit_arming().is_err());
+    }
 }
 
 // ---------------------------------------------------------------------------

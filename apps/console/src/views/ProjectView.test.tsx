@@ -103,9 +103,27 @@ describe('<ProjectView>', () => {
     expect(screen.getByText('5')).toBeInTheDocument()
     expect(screen.getByText('7')).toBeInTheDocument()
     expect(screen.getByText(/separate native project/)).toBeInTheDocument()
+    expect(screen.getByText('desired: native.project')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'PSW' })).toHaveAttribute('aria-describedby')
     expect(screen.getAllByRole('tooltip').some((tooltip) => tooltip.textContent?.includes('Project Session Workspace'))).toBe(true)
     expect(screen.getAllByText(/Member count and protocol are not exposed/)).toHaveLength(2)
+  })
+
+  it('shows stored placement when the desired runtime is unconfigured', async () => {
+    const topology = await operationalClient().topology()
+    const client = operationalClient({
+      topology: vi.fn(async () => ({
+        ...topology,
+        nodes: topology.nodes.map((node) => ({
+          ...node,
+          desired_binding: { ...node.desired_binding, runtime_kind: null },
+        })),
+      })),
+    })
+    await open(client)
+    expect(screen.getByText('desired: runtime unconfigured')).toBeInTheDocument()
+    expect(screen.getByText('prj-1')).toBeInTheDocument()
+    expect(screen.queryByText('desired: native.project')).not.toBeInTheDocument()
   })
 
   it('keeps the server quota strip readable on a phone-width console', async () => {

@@ -21,11 +21,11 @@ async fn local_discovery_tracks_added_changed_renamed_and_removed_plans() {
         &plan("Alpha plan", Some("ASMA-9001"), Some("kontor"), ""),
     );
     repo.write(
-        "config/orchestration/workstreams.json",
+        "config/orchestration/workstreams.yml",
         &registry(&["kontor"]),
     );
     repo.commit("initial");
-    let registry_path = repo.root().join("config/orchestration/workstreams.json");
+    let registry_path = repo.root().join("config/orchestration/workstreams.yml");
     let fixture = Fixture::open(
         &[(repo.root().to_path_buf(), true)],
         Some(registry_path),

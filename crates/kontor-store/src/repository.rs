@@ -21457,10 +21457,18 @@ fn budget_columns(
     budget: kontor_core::spec::BudgetBounds,
 ) -> RepositoryResult<(i64, i64, i64, i64, String)> {
     let (cost, currency) = money_columns(budget.max_cost)?;
+    let integer = |value| {
+        i64::try_from(value).map_err(|_| {
+            DomainError::invalid(
+                "BudgetBounds",
+                "every bound must fit a signed 64-bit integer",
+            )
+        })
+    };
     Ok((
-        i64::try_from(budget.max_tokens).unwrap_or(i64::MAX),
-        i64::try_from(budget.max_commands).unwrap_or(i64::MAX),
-        i64::try_from(budget.max_duration_seconds).unwrap_or(i64::MAX),
+        integer(budget.max_tokens)?,
+        integer(budget.max_commands)?,
+        integer(budget.max_duration_seconds)?,
         cost,
         currency,
     ))

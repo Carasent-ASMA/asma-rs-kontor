@@ -238,13 +238,13 @@ async fn malformed_yaml_unknown_and_non_epic_declarations_stay_visible() {
         ),
     );
     repo.write(
-        "config/orchestration/workstreams.json",
+        "config/orchestration/workstreams.yml",
         &registry(&["kontor"]),
     );
     repo.commit("edge documents");
     let fixture = Fixture::open(
         &[(repo.root().to_path_buf(), false)],
-        Some(repo.root().join("config/orchestration/workstreams.json")),
+        Some(repo.root().join("config/orchestration/workstreams.yml")),
         30,
     );
     sweep(&fixture.catalog).await;
@@ -342,6 +342,114 @@ async fn absent_registry_keeps_declarations_and_creates_nothing() {
         kontor_catalog::contract::RegistryState::Absent
     );
     assert_eq!(status.registry.workstreams, 0);
+}
+
+#[tokio::test]
+async fn yaml_registry_hashes_exact_raw_bytes() {
+    let repo = Repo::new();
+    let raw = "# operator note\nschema_version: 1\ndecided_by: \"Igor\"\nworkstreams:\n  kontor:\n    name: \"Kontor\"\n  roles-chain-models:\n    name: \"Roles & Chain Models\"\n";
+    let path = repo.write("config/orchestration/workstreams.yml", raw);
+    repo.commit("yaml registry");
+    let fixture = Fixture::open(&[(repo.root().to_path_buf(), false)], Some(path), 30);
+    sweep(&fixture.catalog).await;
+    let status = fixture.catalog.status().unwrap();
+    let expected = kontor_catalog::config::sha256(raw.as_bytes());
+    assert_eq!(
+        status.registry.state,
+        kontor_catalog::contract::RegistryState::Ready
+    );
+    assert_eq!(status.registry.workstreams, 2);
+    assert_eq!(
+        status.registry.revision.as_deref(),
+        Some(expected.as_str()),
+        "the revision is the SHA-256 of the exact registry bytes, not a reserialization"
+    );
+}
+
+#[tokio::test]
+async fn yaml_registry_refuses_oversize_schema_duplicate_invalid_and_missing_input() {
+    let repo = Repo::new();
+    let path = repo.write(
+        "config/orchestration/workstreams.yml",
+        &registry(&["kontor"]),
+    );
+    repo.commit("registry");
+    let fixture = Fixture::open(&[(repo.root().to_path_buf(), false)], Some(path), 30);
+    sweep(&fixture.catalog).await;
+    assert_eq!(
+        fixture.catalog.status().unwrap().registry.state,
+        kontor_catalog::contract::RegistryState::Ready
+    );
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "schema_version: 2\nworkstreams:\n  kontor:\n    name: Kontor\n",
+            "schema_version 2 is unsupported",
+        ),
+        (
+            "schema_version: 1\nworkstreams:\n  kontor:\n    name: One\n  kontor:\n    name: Two\n",
+            "duplicate entry",
+        ),
+        ("schema_version: 1\nworkstreams:\n  - kontor\n", "invalid"),
+        ("schema_version: [1\n", "invalid at line"),
+    ];
+    for (document, expected) in cases {
+        repo.write("config/orchestration/workstreams.yml", document);
+        sweep(&fixture.catalog).await;
+        let status = fixture.catalog.status().unwrap();
+        assert_eq!(
+            status.registry.state,
+            kontor_catalog::contract::RegistryState::Invalid,
+            "the registry must be refused for {document:?}"
+        );
+        assert_eq!(status.registry.workstreams, 0);
+        assert!(
+            status
+                .collection
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains(expected)),
+            "expected `{expected}` in {:?}",
+            status.collection.diagnostics
+        );
+    }
+
+    let mut oversize =
+        String::from("schema_version: 1\nworkstreams:\n  kontor:\n    name: Kontor\n");
+    while oversize.len() as u64 <= kontor_catalog::discovery::MAX_SOURCE_BYTES {
+        oversize.push_str("# padding\n");
+    }
+    repo.write("config/orchestration/workstreams.yml", &oversize);
+    sweep(&fixture.catalog).await;
+    let status = fixture.catalog.status().unwrap();
+    assert_eq!(
+        status.registry.state,
+        kontor_catalog::contract::RegistryState::Invalid
+    );
+    assert_eq!(status.registry.workstreams, 0);
+    assert!(
+        status
+            .collection
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.contains("larger than 2 MiB"))
+    );
+
+    repo.remove("config/orchestration/workstreams.yml");
+    sweep(&fixture.catalog).await;
+    let status = fixture.catalog.status().unwrap();
+    assert_eq!(
+        status.registry.state,
+        kontor_catalog::contract::RegistryState::Invalid
+    );
+    assert_eq!(status.registry.workstreams, 0);
+    assert!(
+        status
+            .collection
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.contains("could not be read"))
+    );
 }
 
 #[tokio::test]

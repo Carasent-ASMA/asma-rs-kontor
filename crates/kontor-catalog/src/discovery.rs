@@ -23,10 +23,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use kontor_core::id::Timestamp;
 use serde::Deserialize;
+use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::time::Instant;
 
 use crate::config::{
     CatalogSettings, OperatorSource, RepositoryConfig, SourceKind, SourceRevisionKind, valid_epic,
@@ -86,9 +89,186 @@ pub async fn discover_with_budget(
     now: Timestamp,
     budget: Duration,
 ) -> Discovered {
-    let deadline = tokio::time::Instant::now() + budget;
+    Discovery::default().scan(settings, now, budget).await
+}
+
+// A daemon normally has one Catalog, but standalone discovery and separate
+// Catalog instances in one process also share a finite, non-queuing ceiling.
+static PROCESS_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(8)));
+
+type ReadFile = dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync;
+
+pub(crate) struct Discovery {
+    slot: Arc<Semaphore>,
+    #[cfg(test)]
+    read: Option<Arc<ReadFile>>,
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self {
+            slot: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            read: None,
+        }
+    }
+}
+
+impl Discovery {
+    /// Run the read-only sweep off the daemon's executor. A syscall may remain
+    /// blocked after the caller stops waiting. The worker keeps its slot until
+    /// it exits, so a retry cannot queue another worker behind a stuck read.
+    pub(crate) async fn scan(
+        &self,
+        settings: &CatalogSettings,
+        now: Timestamp,
+        budget: Duration,
+    ) -> Discovered {
+        let deadline = Instant::now() + budget;
+        let Ok(slot) = Arc::clone(&self.slot).try_acquire_owned() else {
+            return Discovered::interrupted(
+                settings,
+                "A previous discovery worker is still in flight.",
+            );
+        };
+        let Ok(process_slot) = Arc::clone(&PROCESS_SLOTS).try_acquire_owned() else {
+            return Discovered::interrupted(
+                settings,
+                "The process discovery worker limit is in use.",
+            );
+        };
+        let inputs = settings.clone();
+        let (reply, result) = oneshot::channel();
+        let (cancel, stopping) = watch::channel(());
+        let read: Arc<ReadFile> = Arc::new(|path: &Path| std::fs::read(path));
+        #[cfg(test)]
+        let read = self.read.clone().unwrap_or(read);
+        // An in-flight spawn_blocking task would keep the daemon runtime alive
+        // on shutdown. This detached worker has its own executor for the
+        // existing Git child deadlines and holds no catalog or Realm state.
+        let worker = std::thread::Builder::new()
+            .name("kontor-plan-discovery".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let discovered = runtime.block_on(async {
+                    let mut cancelled = stopping.clone();
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.changed() => None,
+                        discovered = discover_until(&inputs, now, deadline, &stopping, read.as_ref()) => Some(discovered),
+                    }
+                });
+                drop(runtime);
+                drop(process_slot);
+                drop(slot);
+                if let Some(discovered) = discovered {
+                    let _ = reply.send(discovered);
+                }
+            });
+        let outcome = if worker.is_err() {
+            Discovered::interrupted(settings, "The discovery worker could not start.")
+        } else {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    Discovered::interrupted(settings, "The discovery deadline elapsed before the worker returned.")
+                }
+                result = result => result.unwrap_or_else(|_| {
+                    Discovered::interrupted(settings, "The discovery worker stopped before returning coverage.")
+                }),
+            }
+        };
+        drop(cancel);
+        outcome
+    }
+}
+
+impl Discovered {
+    pub(crate) fn interrupted(settings: &CatalogSettings, reason: &str) -> Self {
+        let path = settings
+            .registry_path
+            .as_ref()
+            .map(|path| path.display().to_string());
+        Self {
+            entries: Vec::new(),
+            coverage: settings.repositories.iter().map(not_reached).collect(),
+            diagnostics: vec![reason.to_owned()],
+            registry: RegistryStatus {
+                state: if path.is_some() {
+                    RegistryState::Invalid
+                } else {
+                    RegistryState::Absent
+                },
+                path,
+                revision: None,
+                workstreams: 0,
+                diagnostics: vec![reason.to_owned()],
+            },
+            files_seen: 0,
+            finished: false,
+            scanned_roots: Vec::new(),
+        }
+    }
+}
+
+fn not_reached(repository: &RepositoryConfig) -> RepositoryCoverage {
+    RepositoryCoverage {
+        root: repository.root.display().to_string(),
+        repository_id: None,
+        head: None,
+        state: RepositoryState::NotReached,
+        files_seen: 0,
+        entries_observed: 0,
+        github_plans_permitted: repository.include_github_plans,
+        error: None,
+    }
+}
+
+struct Scan<'a> {
+    deadline: Instant,
+    stopping: &'a watch::Receiver<()>,
+    read: &'a ReadFile,
+}
+
+impl Scan<'_> {
+    fn interrupted(&self) -> bool {
+        self.stopping.has_changed().is_err() || Instant::now() >= self.deadline
+    }
+
+    fn read_file(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if self.interrupted() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let result = (self.read)(path);
+        if self.interrupted() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        result
+    }
+}
+
+async fn discover_until(
+    settings: &CatalogSettings,
+    now: Timestamp,
+    deadline: Instant,
+    stopping: &watch::Receiver<()>,
+    read: &ReadFile,
+) -> Discovered {
+    let scan = Scan {
+        deadline,
+        stopping,
+        read,
+    };
+    if scan.interrupted() {
+        return Discovered::interrupted(settings, "Discovery stopped before reading the catalog.");
+    }
     let mut diagnostics = Vec::new();
-    let registry = read_registry(settings.registry_path.as_deref(), &mut diagnostics);
+    let registry = read_registry(settings.registry_path.as_deref(), &mut diagnostics, &scan);
     let mut coverage = Vec::new();
     let mut staged: BTreeMap<String, ObservedEntry> = BTreeMap::new();
     let mut files_seen = 0usize;
@@ -96,21 +276,12 @@ pub async fn discover_with_budget(
     let mut scanned_roots = Vec::new();
 
     for repository in &settings.repositories {
-        if tokio::time::Instant::now() >= deadline {
+        if scan.interrupted() {
             finished = false;
-            coverage.push(RepositoryCoverage {
-                root: repository.root.display().to_string(),
-                repository_id: None,
-                head: None,
-                state: RepositoryState::NotReached,
-                files_seen: 0,
-                entries_observed: 0,
-                github_plans_permitted: repository.include_github_plans,
-                error: None,
-            });
+            coverage.push(not_reached(repository));
             continue;
         }
-        let outcome = scan_repository(repository, &registry, now, deadline).await;
+        let outcome = scan_repository(repository, &registry, now, &scan).await;
         files_seen += outcome.coverage.files_seen;
         if outcome.coverage.state == RepositoryState::Scanned
             && let Some(id) = &outcome.coverage.repository_id
@@ -140,7 +311,7 @@ pub async fn discover_with_budget(
         if source.kind != SourceKind::Plan {
             continue;
         }
-        if tokio::time::Instant::now() >= deadline {
+        if scan.interrupted() {
             finished = false;
             diagnostics.push(format!(
                 "The scan budget expired before explicit source `{}` was read.",
@@ -148,7 +319,12 @@ pub async fn discover_with_budget(
             ));
             continue;
         }
-        match read_explicit_source(source, &identities, now).await {
+        let result = read_explicit_source(source, &identities, now, &scan);
+        if scan.interrupted() {
+            finished = false;
+            break;
+        }
+        match result {
             Ok((entry, extra)) => {
                 diagnostics.extend(extra);
                 merge_entry(&mut staged, entry);
@@ -196,6 +372,10 @@ pub async fn discover_with_budget(
         scanned_roots.clear();
     }
     scan_epic_duplicates(&mut entries, now, &mut diagnostics);
+    if scan.interrupted() {
+        finished = false;
+        scanned_roots.clear();
+    }
 
     Discovered {
         entries,
@@ -223,8 +403,9 @@ async fn scan_repository(
     repository: &RepositoryConfig,
     registry: &RegistryProjection,
     now: Timestamp,
-    deadline: tokio::time::Instant,
+    scan: &Scan<'_>,
 ) -> RepositoryScan {
+    let deadline = scan.deadline;
     let mut diagnostics = Vec::new();
     let mut partial = false;
     let configured = match std::fs::canonicalize(&repository.root) {
@@ -337,7 +518,7 @@ async fn scan_repository(
     let mut entries = Vec::new();
     let mut files_seen = 0usize;
     for (relative, content_kind) in candidates {
-        if tokio::time::Instant::now() >= deadline {
+        if scan.interrupted() {
             diagnostics.push(
                 "The scan budget expired inside a repository; its absence evidence is withheld."
                     .to_owned(),
@@ -359,7 +540,7 @@ async fn scan_repository(
         }
         files_seen += 1;
         let path = configured.join(&relative);
-        let bytes = match bounded_read_inside(&configured, &path) {
+        let bytes = match bounded_read_inside(&configured, &path, scan) {
             Ok(bytes) => bytes,
             Err(Skip::Diagnostic(diagnostic)) => {
                 diagnostics.push(diagnostic);
@@ -466,10 +647,11 @@ fn failed_repository(repository: &RepositoryConfig, error: String) -> Repository
     }
 }
 
-async fn read_explicit_source(
+fn read_explicit_source(
     source: &OperatorSource,
     repositories: &[(PathBuf, String)],
     now: Timestamp,
+    scan: &Scan<'_>,
 ) -> Result<(ObservedEntry, Vec<String>), Diagnostic> {
     let mut diagnostics = Vec::new();
     let path = std::fs::canonicalize(&source.path).map_err(|error| Diagnostic {
@@ -519,7 +701,7 @@ async fn read_explicit_source(
             observed_at: now.to_string(),
         });
     }
-    let bytes = std::fs::read(&path).map_err(|error| Diagnostic {
+    let bytes = scan.read_file(&path).map_err(|error| Diagnostic {
         code: if error.kind() == std::io::ErrorKind::NotFound {
             "explicit_source_absent"
         } else {
@@ -1304,7 +1486,7 @@ enum Skip {
     Diagnostic(String),
 }
 
-fn bounded_read_inside(root: &Path, path: &Path) -> Result<Vec<u8>, Skip> {
+fn bounded_read_inside(root: &Path, path: &Path, scan: &Scan<'_>) -> Result<Vec<u8>, Skip> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             // A path listed by git and then removed is an observed removal,
@@ -1339,7 +1521,7 @@ fn bounded_read_inside(root: &Path, path: &Path) -> Result<Vec<u8>, Skip> {
             "A plan resolved outside its configured root and was not read.".to_owned(),
         ));
     }
-    std::fs::read(&canonical).map_err(|error| {
+    scan.read_file(&canonical).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             Skip::Silent
         } else {
@@ -1459,10 +1641,33 @@ fn common_directory(root: &Path, text: &str) -> PathBuf {
 #[derive(Deserialize)]
 struct RegistryDocument {
     schema_version: u32,
-    workstreams: BTreeMap<String, serde_json::Value>,
+    workstreams: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
-fn read_registry(path: Option<&Path>, diagnostics: &mut Vec<String>) -> RegistryProjection {
+/// Decode the selected registry after its bytes have been acquired and hashed.
+///
+/// The caller keeps byte acquisition, the 2 MiB bound and the raw-byte hash;
+/// this function only interprets the bytes. The first pass builds a YAML value
+/// so duplicate mapping keys are refused instead of silently keeping the last
+/// occurrence, and the second pass applies the schema and key types.
+fn decode_registry(bytes: &[u8]) -> Result<RegistryDocument, String> {
+    let value: serde_yaml_ng::Value =
+        serde_yaml_ng::from_slice(bytes).map_err(|error| match error.location() {
+            Some(location) => format!(
+                "invalid at line {} column {}: {error}",
+                location.line(),
+                location.column()
+            ),
+            None => format!("invalid: {error}"),
+        })?;
+    serde_yaml_ng::from_value(value).map_err(|error| format!("invalid: {error}"))
+}
+
+fn read_registry(
+    path: Option<&Path>,
+    diagnostics: &mut Vec<String>,
+    scan: &Scan<'_>,
+) -> RegistryProjection {
     let Some(path) = path else {
         return RegistryProjection {
             status: RegistryStatus {
@@ -1476,7 +1681,7 @@ fn read_registry(path: Option<&Path>, diagnostics: &mut Vec<String>) -> Registry
         };
     };
     let display = path.display().to_string();
-    let bytes = match std::fs::read(path) {
+    let bytes = match scan.read_file(path) {
         Ok(bytes) => bytes,
         Err(error) => {
             diagnostics.push(format!(
@@ -1511,14 +1716,10 @@ fn read_registry(path: Option<&Path>, diagnostics: &mut Vec<String>) -> Registry
         };
     }
     let revision = crate::config::sha256(&bytes);
-    let document: RegistryDocument = match serde_json::from_slice(&bytes) {
+    let document: RegistryDocument = match decode_registry(&bytes) {
         Ok(document) => document,
-        Err(error) => {
-            diagnostics.push(format!(
-                "The workstream registry is invalid at line {} column {}.",
-                error.line(),
-                error.column()
-            ));
+        Err(reason) => {
+            diagnostics.push(format!("The workstream registry is {reason}."));
             return RegistryProjection {
                 status: RegistryStatus {
                     path: Some(display),
@@ -1564,3 +1765,6 @@ fn read_registry(path: Option<&Path>, diagnostics: &mut Vec<String>) -> Registry
         keys: document.workstreams.keys().cloned().collect(),
     }
 }
+
+#[cfg(test)]
+mod tests;
