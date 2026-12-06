@@ -18,6 +18,10 @@ completions. A required step must finish before the next required step starts.
 Extra read-only observations are allowed. The model never receives the expected
 trace.
 
+In the handoff fixture, the delivery receipt satisfies a general acknowledgement
+requirement. The fixture authorizes a separate lookup when the normal handoff
+procedure requires a revision-specific acknowledgement.
+
 ## Run
 
 Use Python 3.12 or later on a POSIX host, Git, and a Codex CLI that supports
