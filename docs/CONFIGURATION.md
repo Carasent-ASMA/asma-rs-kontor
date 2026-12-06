@@ -947,9 +947,12 @@ Context `memory_selection.selector_version` is now 2, with `ceiling_bytes: 32768
 and `narrowed: true`. `omitted` stays empty because it cannot enumerate an
 unbounded corpus; frozen recall metadata supplies exclusion counts instead.
 
-Normal delivery root prompts append the exact frozen canonical array inside
-`<experience_memory>` and identify its project, original run, result hash and
-block hash. Downstream roles cite that same binding. Replays load historical
+Normal delivery root prompts identify the project, original run, result hash
+and block hash, then display the frozen canonical array in the workflow pack's
+[replay reference](../workflow/skills/seat-handoff/references/replay-reference.md).
+Each payload line is quoted; display controls are replaced visibly. The stored
+canonical bytes and their hashes remain unchanged. Downstream roles cite that
+same binding without repeating the payload. Replays load historical
 canonical bytes with hash verification before retrieving again; approval,
 tombstone, task edits and projection changes do not replace the selection.
 An explicit purge returns the accepted typed refusal and preserves the binding.
