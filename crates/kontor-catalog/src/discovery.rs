@@ -1459,7 +1459,26 @@ fn common_directory(root: &Path, text: &str) -> PathBuf {
 #[derive(Deserialize)]
 struct RegistryDocument {
     schema_version: u32,
-    workstreams: BTreeMap<String, serde_json::Value>,
+    workstreams: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+/// Decode the selected registry after its bytes have been acquired and hashed.
+///
+/// The caller keeps byte acquisition, the 2 MiB bound and the raw-byte hash;
+/// this function only interprets the bytes. The first pass builds a YAML value
+/// so duplicate mapping keys are refused instead of silently keeping the last
+/// occurrence, and the second pass applies the schema and key types.
+fn decode_registry(bytes: &[u8]) -> Result<RegistryDocument, String> {
+    let value: serde_yaml_ng::Value =
+        serde_yaml_ng::from_slice(bytes).map_err(|error| match error.location() {
+            Some(location) => format!(
+                "invalid at line {} column {}: {error}",
+                location.line(),
+                location.column()
+            ),
+            None => format!("invalid: {error}"),
+        })?;
+    serde_yaml_ng::from_value(value).map_err(|error| format!("invalid: {error}"))
 }
 
 fn read_registry(path: Option<&Path>, diagnostics: &mut Vec<String>) -> RegistryProjection {
@@ -1511,14 +1530,10 @@ fn read_registry(path: Option<&Path>, diagnostics: &mut Vec<String>) -> Registry
         };
     }
     let revision = crate::config::sha256(&bytes);
-    let document: RegistryDocument = match serde_json::from_slice(&bytes) {
+    let document: RegistryDocument = match decode_registry(&bytes) {
         Ok(document) => document,
-        Err(error) => {
-            diagnostics.push(format!(
-                "The workstream registry is invalid at line {} column {}.",
-                error.line(),
-                error.column()
-            ));
+        Err(reason) => {
+            diagnostics.push(format!("The workstream registry is {reason}."));
             return RegistryProjection {
                 status: RegistryStatus {
                     path: Some(display),

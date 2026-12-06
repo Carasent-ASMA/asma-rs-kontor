@@ -189,7 +189,7 @@ fn effective_configuration_prefers_the_plugin_environment_then_the_plugin_file()
     assert_eq!(resolved.settings.sources[0].id, "env-source");
     assert_eq!(
         resolved.settings.registry_path,
-        Some(paseo.path().join("config/orchestration/workstreams.json"))
+        Some(paseo.path().join("config/orchestration/workstreams.yml"))
     );
     assert!(resolved.materialize);
 
@@ -204,6 +204,10 @@ fn effective_configuration_prefers_the_plugin_environment_then_the_plugin_file()
         kontor_catalog::ConfigOrigin::MigratedPluginFile
     );
     assert_eq!(resolved.settings.sources[0].id, "file-source");
+    assert_eq!(
+        resolved.settings.registry_path,
+        Some(paseo.path().join("config/orchestration/workstreams.yml"))
+    );
 
     // Once the catalog-owned document exists, it wins over both.
     std::fs::write(
@@ -233,6 +237,33 @@ fn effective_configuration_prefers_the_plugin_environment_then_the_plugin_file()
         "the durable migrated document is the one operator answer"
     );
     assert!(!resolved.materialize);
+}
+
+#[test]
+fn the_workspace_environment_selects_the_yaml_registry() {
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let state = tempfile::TempDir::new().expect("state root");
+    let environment = FakeEnvironment {
+        values: vec![(
+            "KONTOR_PLUGIN_ASMA_WORKSPACE".to_owned(),
+            workspace.path().display().to_string(),
+        )],
+        home: None,
+    };
+    let resolved = resolve(state.path(), &environment, "2026-10-25T00:00:00Z");
+    assert_eq!(
+        resolved.origin,
+        kontor_catalog::ConfigOrigin::MigratedPluginEnv
+    );
+    assert_eq!(
+        resolved.settings.registry_path,
+        Some(
+            workspace
+                .path()
+                .join("config/orchestration/workstreams.yml")
+        )
+    );
+    assert!(resolved.materialize);
 }
 
 #[test]

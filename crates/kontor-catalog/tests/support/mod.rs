@@ -128,12 +128,12 @@ pub(crate) fn plan(
 
 /// A registry document with exactly the named workstreams.
 pub(crate) fn registry(keys: &[&str]) -> String {
-    let workstreams = keys
-        .iter()
-        .map(|key| format!("\"{key}\":{{\"name\":\"{key}\"}}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{{\"schema_version\":1,\"workstreams\":{{{workstreams}}},\"desks\":{{}}}}\n")
+    let mut document = String::from("schema_version: 1\nworkstreams:\n");
+    for key in keys {
+        document.push_str(&format!("  {key}:\n    name: \"{key}\"\n"));
+    }
+    document.push_str("desks: {}\n");
+    document
 }
 
 /// A catalog with an explicit settings document and its own state root.
