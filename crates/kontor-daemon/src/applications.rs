@@ -13881,6 +13881,7 @@ impl Services {
             .with_store(|store| store.list_desks(project_id))
             .map_err(|error| self.refuse(&error))?;
 
+        let desired_runtime_kind = state.runtimes().families().next().cloned();
         let mut projected = Vec::new();
         for node in nodes {
             if epic_id.is_some() && node.mini_project_id != epic_id {
@@ -13940,7 +13941,7 @@ impl Services {
                 lifecycle: node.lifecycle,
                 placement: node.placement,
                 desired_binding: DesiredBindingDto {
-                    runtime_kind: self.node_runtime_kind()?,
+                    runtime_kind: desired_runtime_kind.clone(),
                     projection_capabilities: declared
                         .projection_capabilities
                         .iter()
@@ -25446,49 +25447,70 @@ impl ApplicationOperations for Services {
             "project": project_id.to_string(),
             "scope": scope.intent_key(),
         }))?;
-        let replayed = self
-            .replayed(key, &intent, Some(&AggregateRef::Project { project_id }))?
-            .is_some();
-
-        if !replayed {
-            // Drift is a *readback*, so it only ever revisits nodes that were
-            // already placed. A node with no stored container has nothing to
-            // read back, and inventing an observation for it would make an
-            // unplaced node indistinguishable from a placed one that answered.
-            for node in self.scope_nodes(project_id, &scope)? {
-                let Some(binding) = state
-                    .with_store(|store| store.get_topology_node_container(project_id, node.id))
-                    .map_err(|error| self.refuse(&error))?
-                else {
-                    continue;
-                };
-                let Some(adapter) = state.runtimes().get(&binding.identity.runtime_kind) else {
-                    // An unconfigured family cannot confirm anything. Preserve
-                    // the old observation instead of refreshing it locally.
-                    continue;
-                };
-                let inspection = self
-                    .inspect_bound_container(project_id, &node, &binding, adapter.as_ref())
-                    .await?;
-                self.bind_container(project_id, node.id, &inspection)?;
-            }
+        let target = AggregateRef::Project { project_id };
+        if let Some(receipt) = self.replayed(key, &intent, Some(&target))? {
+            return self.topology_mutation(
+                project_id,
+                scope.epic_id(),
+                receipt.id,
+                true,
+                project.revision,
+            );
         }
 
-        let receipt_id = self.record(
+        // Unplaced nodes have no readback to refresh. Resolve the owning adapter
+        // for every persisted binding before refreshing any of them.
+        let mut bound = Vec::new();
+        for node in self.scope_nodes(project_id, &scope)? {
+            let Some(binding) = state
+                .with_store(|store| store.get_topology_node_container(project_id, node.id))
+                .map_err(|error| self.refuse(&error))?
+            else {
+                continue;
+            };
+            let adapter = state
+                .runtimes()
+                .get(&binding.identity.runtime_kind)
+                .ok_or_else(|| {
+                    self.deny(
+                        ApiErrorCode::PlacementBlocked,
+                        "the topology container's owning runtime family is not configured",
+                    )
+                    .advising("restore the runtime that owns the stored binding, then retry")
+                })?;
+            bound.push((node, binding, adapter));
+        }
+        for (node, binding, adapter) in bound {
+            let inspection = self
+                .inspect_bound_container(project_id, &node, &binding, adapter.as_ref())
+                .await?;
+            self.bind_container(project_id, node.id, &inspection)?;
+        }
+
+        // An unavailable projection must leave the command key available too.
+        let projection = self.topology_projection(project_id, scope.epic_id())?;
+        let (receipt_id, created) = self.record_classified(
             key,
             project_id,
             CommandKind::ObserveSeat,
-            AggregateRef::Project { project_id },
+            target,
             project.revision,
             &intent,
         )?;
-        self.topology_mutation(
-            project_id,
-            scope.epic_id(),
-            receipt_id,
-            replayed,
-            project.revision,
-        )
+        Ok(TopologyMutationDto {
+            projection,
+            receipt: MutationReceiptDto {
+                realm_id: state.realm_id(),
+                receipt_id: receipt_id.to_string(),
+                applied: if created {
+                    AppliedDto::Created
+                } else {
+                    AppliedDto::Unchanged
+                },
+                revision: project.revision,
+                snapshot_cursor: self.cursor()?,
+            },
+        })
     }
 
     async fn ensure_topology(

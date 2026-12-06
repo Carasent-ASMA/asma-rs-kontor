@@ -7415,8 +7415,8 @@ export interface components {
         DesiredBindingDto: {
             /** @description The projection capabilities the adapter must support, in declared order. */
             projection_capabilities: string[];
-            /** @description The runtime family this node's container must come from. */
-            runtime_kind: string;
+            /** @description The runtime family this node's container must come from, or null when no family is configured. */
+            runtime_kind: string | null;
         };
         /** @description What a desk Adam handoff produced. */
         DeskAdamHandoffDto: {

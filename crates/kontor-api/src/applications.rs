@@ -197,9 +197,9 @@ pub struct PinnedSpecDto {
 /// read it and cannot write it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct DesiredBindingDto {
-    /// The runtime family this node's container must come from.
-    #[schema(value_type = String)]
-    pub runtime_kind: RuntimeKindKey,
+    /// The runtime family this node's container must come from, or null when no family is configured.
+    #[schema(value_type = Option<String>, required = true)]
+    pub runtime_kind: Option<RuntimeKindKey>,
     /// The projection capabilities the adapter must support, in declared order.
     pub projection_capabilities: Vec<String>,
 }
