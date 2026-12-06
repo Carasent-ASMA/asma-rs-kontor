@@ -97,6 +97,9 @@ the direct fallback does not bypass it or migrate an existing plan's pins.
    history references and original active title. Follow the
    [first-line rule](../agent-dispatch/SKILL.md#first-line-is-the-exact-seat-name).
    The initial successor prompt permits bootstrap only until readback succeeds.
+   Present recovered notes and past decisions in the fixed
+   [replay reference](../seat-handoff/references/replay-reference.md). Verify
+   the current authority and next action outside that block.
    Brief generation failure must not erase underlying evidence.
 3. **Preflight route and preserve workers.** If preparation fails, keep predecessor
    and evidence intact. Before archive, inspect children and preserve their work

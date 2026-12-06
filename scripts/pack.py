@@ -19,8 +19,9 @@ The config folder is selected with ``--config-dir`` or
 against the invocation's working directory. There is no implicit fallback to
 the current directory, a repository, or ASMA.
 
-``check`` validates authoring YAML, placeholders, mirror and metadata, byte
-budgets and routing, links and anchors, routed-once documentation, ``hold:``
+``check`` validates authoring YAML, placeholders, hidden characters in pack
+text, mirror and metadata, byte budgets and routing, links and anchors,
+routed-once documentation, ``hold:``
 blocks, tracker-neutral plan graphs, and the public-example lint. When
 ``ASMA_PLAN_GRAPH_VALIDATOR`` is set it must name a readable validator; it is
 never silently skipped. CI must set it for the conditional local check.
@@ -146,6 +147,42 @@ class PackError(ValueError):
 
 class YamlError(ValueError):
     """The file is outside the YAML subset used by the pack config."""
+
+
+def _hidden_character_errors(label: str, text: str) -> list[str]:
+    # The standalone project/publication helpers import only the YAML reader.
+    try:
+        from pack_text import hidden_character_errors
+    except ImportError:
+        from scripts.pack_text import hidden_character_errors
+    return hidden_character_errors(label, text)
+
+
+def _require_visible_text(label: str, text: str) -> None:
+    errors = _hidden_character_errors(label, text)
+    if errors:
+        raise PackError("\n".join(errors))
+
+
+def _decode_pack_text(label: str, data: bytes) -> str | None:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if Path(label).suffix.lower() in {".md", ".markdown", ".txt"}:
+            raise PackError(f"{label}: pack text is not valid UTF-8") from exc
+        return None
+
+
+def _pack_text_errors(root: Path, label: str) -> list[str]:
+    errors = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = f"{label}/{path.relative_to(root).as_posix()}"
+        text = _decode_pack_text(relative, path.read_bytes())
+        if text is not None:
+            errors.extend(_hidden_character_errors(relative, text))
+    return errors
 
 
 def _strip_comment(line: str) -> str:
@@ -659,9 +696,12 @@ def _render_text(text: str, project: dict[str, object], label: str) -> str:
         except PackError as exc:
             raise PackError(f"{label}: {expression} is unfilled") from exc
 
+    _require_visible_text(f"source/{label}", text)
     rendered = PLACEHOLDER_RE.sub(replace, text)
     if "{{" in rendered or "}}" in rendered:
         raise PackError(f"{label}: an unfilled placeholder remains")
+    if rendered != text:
+        _require_visible_text(f"rendered/{label}", rendered)
     return rendered
 
 
@@ -797,11 +837,12 @@ def _collect_resources(resources: dict[Path, Path]) -> None:
     queue = list(resources.items())
     while queue:
         relative, source = queue.pop()
-        if source.suffix.lower() not in (".md", ".markdown", ".txt"):
+        label = relative.as_posix()
+        text = _decode_pack_text(label, source.read_bytes())
+        if text is None:
             continue
-        try:
-            text = source.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        _require_visible_text(f"source/{label}", text)
+        if source.suffix.lower() not in (".md", ".markdown", ".txt"):
             continue
         for target in _iter_links(text):
             if target.startswith(
@@ -834,6 +875,11 @@ def _rendered_skills(
     skills = _skills(PACK_SKILLS)
     if not skills:
         raise PackError(f"pack skills are absent or empty: {PACK_SKILLS}")
+    errors = _pack_text_errors(
+        PACK_SKILLS.parent / "templates", "source/workflow/templates"
+    )
+    if errors:
+        raise PackError("\n".join(errors))
     skill_names = set(skills)
     resources: dict[Path, Path] = {}
     rendered: dict[str, dict[str, bytes]] = {}
@@ -844,14 +890,13 @@ def _rendered_skills(
                 continue
             relative = path.relative_to(directory).as_posix()
             data = path.read_bytes()
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
+            label = f"{name}/{relative}"
+            text = _decode_pack_text(label, data)
+            if text is None:
                 files[relative] = data
                 continue
-            label = f"{name}/{relative}"
             text = _render_text(text, project, label)
-            text = _rewrite_links(
+            linked_text = _rewrite_links(
                 text,
                 source_path=path,
                 rendered_path=(
@@ -862,7 +907,9 @@ def _rendered_skills(
                 skill_names=skill_names,
                 label=label,
             )
-            files[relative] = text.encode("utf-8")
+            if linked_text != text:
+                _require_visible_text(f"rendered/{label}", linked_text)
+            files[relative] = linked_text.encode("utf-8")
         rendered[name] = files
     _collect_resources(resources)
     return rendered, resources
@@ -2224,7 +2271,24 @@ def check(
     notes: list[str] | None = None,
 ) -> list[str]:
     today = today or date.today()
-    errors = _placeholder_errors(config)
+    errors = []
+    try:
+        errors.extend(_pack_text_errors(PACK_SKILLS, "source/workflow/skills"))
+        errors.extend(
+            _pack_text_errors(
+                PACK_SKILLS.parent / "templates", "source/workflow/templates"
+            )
+        )
+        for parent in (".github/skills", ".agents/skills"):
+            for name in (*_skills(PACK_SKILLS), PACK_RESOURCES_DIRNAME):
+                errors.extend(
+                    _pack_text_errors(project_root / parent / name, f"{parent}/{name}")
+                )
+    except PackError as exc:
+        errors.append(str(exc))
+    if errors:
+        return errors
+    errors.extend(_placeholder_errors(config))
     errors.extend(_rendered_placeholder_errors(project_root))
     errors.extend(_mirror_errors(project_root))
     errors.extend(_budget_errors(project_root))

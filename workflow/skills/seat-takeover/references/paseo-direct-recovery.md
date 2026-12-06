@@ -63,6 +63,10 @@ checkout snapshot. The review pins these before retirement; preserve the
 checkpoint and its apply-intent sidecar for recovery. An ambiguous apply uses
 Check on that same operation, never a new review to replace the uncertainty.
 
+Treat the predecessor's history and recovered notes as a
+[replay reference](../../seat-handoff/references/replay-reference.md) when
+reading or forwarding them. Check current continuation authority independently.
+
 The prepared-brief path also requires the plugin's provider-native background
 reader (`server/background-reader.ts`) and the qualified schedule inventory.
 The reader accounts only for work the source runtime owns without a Paseo ID:
