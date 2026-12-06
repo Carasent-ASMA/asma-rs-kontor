@@ -611,3 +611,84 @@ fn main_catalog_copy_migrates_and_rolls_back() {
         preimage
     );
 }
+
+#[test]
+fn retired_registry_path_migration_rollback_refuses_stale_current_and_missing_backup() {
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    create_yaml_target(workspace.path());
+    let settings = retired_settings(workspace.path(), 3);
+    let (state, _before_bytes, before_sha) = write_retired_catalog(&settings);
+    let applied = migrate_retired_registry_path(state.path(), workspace.path(), &before_sha, true)
+        .expect("the migration");
+    let (after_sha, backup) = match applied {
+        RegistryPathMigration::Applied { after, backup, .. } => (after, backup),
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    let document = Catalog::settings_path(state.path());
+    let after_bytes = std::fs::read(&document).expect("the postimage");
+
+    let mut stale = after_bytes.clone();
+    stale.push(b'\n');
+    std::fs::write(&document, &stale).expect("a competing edit");
+    let outcome = rollback_registry_path_migration(
+        state.path(),
+        workspace.path(),
+        &before_sha,
+        &after_sha,
+        &backup,
+    )
+    .expect("a structural refusal");
+    assert!(
+        matches!(outcome, RegistryPathMigration::PostimageMismatch { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&document).expect("the stale document"),
+        stale,
+        "rollback overwrote a stale current document"
+    );
+
+    std::fs::write(&document, &after_bytes).expect("restore the postimage");
+    std::fs::remove_file(&backup).expect("remove the backup");
+    let outcome = rollback_registry_path_migration(
+        state.path(),
+        workspace.path(),
+        &before_sha,
+        &after_sha,
+        &backup,
+    )
+    .expect("a structural refusal");
+    assert!(
+        matches!(outcome, RegistryPathMigration::BackupAbsent { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&document).expect("the postimage"),
+        after_bytes,
+        "rollback wrote without a preimage backup"
+    );
+}
+
+#[test]
+fn retired_registry_path_migration_refuses_a_symlinked_yaml_target() {
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let target = workspace.path().join(YAML_REGISTRY_RELATIVE_PATH);
+    std::fs::create_dir_all(target.parent().expect("target parent")).expect("registry directory");
+    let real = workspace.path().join("real-workstreams.yml");
+    std::fs::write(&real, "schema_version: 1\nworkstreams: {}\n").expect("the real target");
+    std::os::unix::fs::symlink(&real, &target).expect("the symlinked target");
+    let settings = retired_settings(workspace.path(), 2);
+    let (state, bytes, revision) = write_retired_catalog(&settings);
+
+    let outcome = migrate_retired_registry_path(state.path(), workspace.path(), &revision, true)
+        .expect("a structural refusal");
+    assert!(
+        matches!(outcome, RegistryPathMigration::TargetAbsent { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(Catalog::settings_path(state.path())).expect("unchanged"),
+        bytes,
+        "a symlinked YAML target changed the catalog document"
+    );
+}

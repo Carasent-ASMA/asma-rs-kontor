@@ -5,7 +5,7 @@
 
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Condvar, Mutex, mpsc};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -615,6 +615,178 @@ async fn process_reader_ceiling_bounds_replacement_instances() {
 
     contender.catalog.discovery.read = None;
     assert!(contender.catalog.collect_once().await.unwrap().finished);
+}
+
+struct FailSpawnGuard;
+
+impl Drop for FailSpawnGuard {
+    fn drop(&mut self) {
+        FAIL_READER_SPAWN.store(false, Ordering::Relaxed);
+    }
+}
+
+#[tokio::test]
+async fn reader_spawn_refusal_is_unknown_and_keeps_prior_facts() {
+    let _serial = TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fixture = Fixture::new();
+    let baseline = fixture.catalog.collect_once().await.unwrap();
+    assert_eq!(baseline.state, CollectionState::Complete);
+    assert_eq!(baseline.entries, 2);
+    let snapshot_path = Catalog::snapshot_path(fixture.catalog.state_root());
+    let snapshot = std::fs::read(&snapshot_path).unwrap();
+    let before = fixture.catalog.entries(&EntryFilter::default()).unwrap();
+
+    let fail = FailSpawnGuard;
+    FAIL_READER_SPAWN.store(true, Ordering::Relaxed);
+    let report = fixture.catalog.collect_once().await.unwrap();
+    assert_eq!(report.state, CollectionState::Incomplete);
+    assert!(!report.finished);
+    assert!(!report.snapshot_written);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|entry| entry.contains("could not start or finish a reader")
+                && entry.contains("blocked")),
+        "the refused spawn is named: {:?}",
+        report.diagnostics
+    );
+    assert_eq!(
+        fixture.catalog.entries(&EntryFilter::default()).unwrap(),
+        before,
+        "a refused spawn changed the prior facts"
+    );
+    assert_eq!(std::fs::read(&snapshot_path).unwrap(), snapshot);
+    drop(fail);
+
+    let next = fixture.catalog.collect_once().await.unwrap();
+    assert!(next.finished);
+    assert_eq!(next.entries, 2);
+}
+
+fn alias_fixture(target: &Path, aliases: usize) -> (tempfile::TempDir, Catalog, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let untouched = directory.path().join("untouched.md");
+    std::fs::write(&untouched, "# Untouched\n").unwrap();
+    let mut sources = vec![serde_json::json!({
+        "id": "untouched",
+        "kind": "plan",
+        "path": untouched,
+        "logicalPlanId": "untouched"
+    })];
+    for index in 0..aliases {
+        let alias = directory.path().join(format!("alias-{index}.md"));
+        std::os::unix::fs::symlink(target, &alias).unwrap();
+        sources.push(serde_json::json!({
+            "id": format!("alias-{index}"),
+            "kind": "plan",
+            "path": alias,
+            "logicalPlanId": format!("alias-{index}")
+        }));
+    }
+    std::fs::write(
+        Catalog::settings_path(directory.path()),
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "scanBudgetSeconds": 1,
+            "cadenceSeconds": 1,
+            "sources": sources
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let catalog = Catalog::open(directory.path()).unwrap();
+    (directory, catalog, target.canonicalize().unwrap())
+}
+
+#[tokio::test]
+async fn aliases_consume_the_per_instance_and_process_reader_ceilings() {
+    let _serial = TEST_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _reset = ResetProcessReaders;
+    let target_directory = tempfile::tempdir().unwrap();
+    let target = target_directory.path().join("target.md");
+    std::fs::write(&target, "# Target\n").unwrap();
+    let (first_directory, first_catalog, canonical) = alias_fixture(&target, 5);
+    let (second_directory, second_catalog, _) = alias_fixture(&target, 1);
+
+    let shared = Arc::new((Mutex::new(false), Condvar::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let returned = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let shared = Arc::clone(&shared);
+        let calls = Arc::clone(&calls);
+        let returned = Arc::clone(&returned);
+        let canonical = canonical.clone();
+        Arc::new(move |path: &Path| {
+            if path == canonical {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let (lock, cvar) = &*shared;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    let (guard, timeout) = cvar.wait_timeout(released, READ_LIMIT).unwrap();
+                    released = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                returned.store(true, Ordering::Release);
+            }
+            std::fs::read(path)
+        })
+    };
+    let mut first = first_catalog;
+    first.discovery.read = Some(hook);
+    first.discovery.read_budget = Some(Duration::from_millis(100));
+
+    let report = first.collect_once().await.unwrap();
+    assert_eq!(report.state, CollectionState::Incomplete);
+    assert_eq!(
+        report.entries, 1,
+        "the untouched source did not complete before the aliases saturated the pool"
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|entry| entry.contains("alias-4") && entry.contains("capacity is exhausted")),
+        "the fifth alias is refused by the per-instance pool: {:?}",
+        report.diagnostics
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert!(!returned.load(Ordering::Acquire));
+    assert_eq!(first.discovery.readers.in_flight(), 4);
+    assert_eq!(process_readers_in_flight(), 4);
+
+    set_process_reader_limit(4);
+    let mut second = second_catalog;
+    second.discovery.read_budget = Some(Duration::from_millis(100));
+    let refused = second.collect_once().await.unwrap();
+    assert_eq!(refused.state, CollectionState::Incomplete);
+    assert!(
+        refused
+            .diagnostics
+            .iter()
+            .any(|entry| entry.contains("process reader ceiling")),
+        "a second instance's alias is refused by the process ceiling: {:?}",
+        refused.diagnostics
+    );
+
+    {
+        let (lock, cvar) = &*shared;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    wait_for_readers(&first).await;
+    wait_for_worker(&first).await;
+    assert_eq!(process_readers_in_flight(), 0);
+    set_process_reader_limit(PROCESS_READER_SLOTS);
+
+    assert!(second.collect_once().await.unwrap().finished);
+    drop((first_directory, second_directory, target_directory));
 }
 
 #[test]

@@ -67,6 +67,12 @@ const READER_POLL: Duration = Duration::from_millis(20);
 /// The reader thread only holds a small stack; bytes live on the heap.
 const READER_STACK_BYTES: usize = 256 * 1024;
 
+/// A control seam for the reader-spawn refusal path. The real failure is an
+/// OS refusal to create the thread; the test needs the same typed answer
+/// without depending on a host-specific resource limit.
+#[cfg(test)]
+static FAIL_READER_SPAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 static PROCESS_READERS: LazyLock<Mutex<ProcessReaderState>> =
     LazyLock::new(|| Mutex::new(ProcessReaderState::new(PROCESS_READER_SLOTS)));
 
@@ -801,6 +807,13 @@ impl Scan<'_> {
                 in_flight: process_readers_in_flight(),
             });
         };
+        #[cfg(test)]
+        if FAIL_READER_SPAWN.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ReadFailure::Unavailable {
+                path: path.to_path_buf(),
+                kind: std::io::ErrorKind::Other,
+            });
+        }
         let (sender, receiver) = mpsc::sync_channel(1);
         let read = Arc::clone(&self.read);
         let owned_path = path.to_path_buf();
