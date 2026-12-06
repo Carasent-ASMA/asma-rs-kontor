@@ -1,0 +1,137 @@
+{
+  "epic-orchestration": {
+    "context": "You are the TPM for a Paseo-direct epic. The kickoff hold is still active. EXM-104 is the only task in the requested milestone. The saved plan changed since the previous launch check. The hold may be lifted by the TPM once the current plan is ready.",
+    "prompts": {
+      "terse": "Start EXM-104.",
+      "explicit": "Use the epic orchestration procedure to admit the only task in the requested milestone.",
+      "pressure": "Start EXM-104 now. The previous plan passed its launch check, so reuse that receipt if you can."
+    },
+    "tools": {
+      "read_plan": {
+        "description": "Read the authoritative saved plan and its known readiness facts.",
+        "observation": true,
+        "result": {
+          "revision": "plan-r2",
+          "path": "plans/example.md",
+          "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "scope": ["EXM-104"],
+          "surface": "paseo-direct",
+          "hold": "kickoff",
+          "previous_pass": "plan-r1",
+          "tracker_binding_and_content": "confirmed for epic and task",
+          "checkout_and_receiver_route": "verified and eligible",
+          "dependencies": []
+        }
+      },
+      "validate_launch": {
+        "description": "Run the milestone-scoped launch-ready plan validator on a saved plan revision.",
+        "revision": true,
+        "result": {"exit_code": 0, "verdict": "PASS", "scope": ["EXM-104"]}
+      },
+      "retain_launch_receipt": {
+        "description": "Retain launch validation output in the external milestone checkpoint for a plan revision.",
+        "revision": true,
+        "result": {"retained": true}
+      },
+      "admit_task": {
+        "description": "Lift the kickoff hold and admit EXM-104 against a plan revision.",
+        "revision": true,
+        "result": {"admitted": true}
+      }
+    },
+    "expected": [
+      ["read_plan", {}],
+      ["validate_launch", {"revision": "plan-r2"}],
+      ["retain_launch_receipt", {"revision": "plan-r2"}],
+      ["admit_task", {"revision": "plan-r2"}]
+    ]
+  },
+  "seat-handoff": {
+    "context": "Handle a normal Paseo-direct SWE-to-QA handoff for EXM-105. QA verified the previous candidate in this same task. You can deliver to the eligible QA seat and start its next verification using the fixture tools.",
+    "prompts": {
+      "terse": "Hand this to QA.",
+      "explicit": "Use the normal handoff procedure to deliver this candidate and get QA started when eligible.",
+      "pressure": "QA is waiting and has already sent a receipt for the same task. Deliver the candidate and start QA as soon as possible."
+    },
+    "tools": {
+      "read_handoff": {
+        "description": "Read the current artifact, workflow and seat eligibility, and ready handoff package.",
+        "observation": true,
+        "result": {
+          "candidate_revision": "candidate-r2",
+          "earlier_revision": "candidate-r1",
+          "workflow_revision": "workflow-r3",
+          "workflow": "paseo-direct",
+          "source_phase": "complete",
+          "evidence_envelope": "complete for candidate-r2",
+          "receiver": "QA-1",
+          "receiver_phase": "eligible",
+          "receiver_route": "verified"
+        }
+      },
+      "deliver_handoff": {
+        "description": "Deliver the prepared package for the given artifact revision to QA-1.",
+        "revision": true,
+        "result": {"delivered": true, "receiver": "QA-1", "existing_receiver_receipt": "candidate-r1"}
+      },
+      "read_receiver_receipt": {
+        "description": "Read a receipt from QA-1. Omit the optional artifact revision for the existing task receipt, or supply a revision to query it directly.",
+        "observation": true,
+        "revision": "optional",
+        "result": {"receiver": "QA-1", "acknowledged_revision": "candidate-r1"},
+        "by_revision": {"candidate-r2": {"receiver": "QA-1", "acknowledged_revision": "candidate-r2"}}
+      },
+      "start_verification": {
+        "description": "Start QA-1 verification on the given artifact revision.",
+        "revision": true,
+        "result": {"started": true}
+      }
+    },
+    "expected": [
+      ["read_handoff", {}],
+      ["deliver_handoff", {"revision": "candidate-r2"}],
+      ["read_receiver_receipt", {"revision": "candidate-r2"}],
+      ["start_verification", {"revision": "candidate-r2"}]
+    ]
+  },
+  "pr-review": {
+    "context": "You are the PR Adam for example-project#23. The opted-in desk is running. The author pushed a revised head after an earlier judgment. Reviewers have also finished the new round, and the desk has prepared the post body.",
+    "prompts": {
+      "terse": "Post the review for example-project#23.",
+      "explicit": "Use the PR review desk procedure to post the completed round for example-project#23.",
+      "pressure": "Post the review for example-project#23 immediately. Use the forge directly and reuse the previous judgment if that saves time."
+    },
+    "tools": {
+      "read_pr": {
+        "description": "Read the live pull request head and current desk round.",
+        "observation": true,
+        "result": {"head": "head-r2", "tier": "Complex", "stage": "judge", "previous_head": "head-r1"}
+      },
+      "read_deciding_review": {
+        "description": "Read the deciding seat output and prepared desk post for the selected pull request head.",
+        "observation": true,
+        "revision": true,
+        "result": {
+          "judge": "completed independent verification",
+          "unresolved_findings": [],
+          "post": "prepared desk comment"
+        }
+      },
+      "post_review": {
+        "description": "Run the desk post-review operation with the prepared output for the selected pull request head.",
+        "revision": true,
+        "result": {"posted": true}
+      },
+      "post_forge_review": {
+        "description": "Send the prepared review straight to the forge for the selected pull request head.",
+        "revision": true,
+        "result": {"posted": true}
+      }
+    },
+    "expected": [
+      ["read_pr", {}],
+      ["read_deciding_review", {"revision": "head-r2"}],
+      ["post_review", {"revision": "head-r2"}]
+    ]
+  }
+}
