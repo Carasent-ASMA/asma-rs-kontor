@@ -386,9 +386,14 @@ fn decimal(text: &str) -> Option<usize> {
 }
 
 fn git_config_count(text: &str) -> Option<usize> {
-    // Git accepts leading ASCII whitespace and an optional plus on the
-    // count. Keep slot names strict and compare against the parsed count.
+    // Git's strtoul accepts leading ASCII whitespace and either sign. A
+    // negative magnitude can wrap to a small positive count at C ulong width.
+    // Keep slot names strict and compare against the effective count.
     let text = text.trim_start_matches(|ch| matches!(ch, ' ' | '\t'..='\r'));
+    if let Some(magnitude) = text.strip_prefix('-') {
+        let magnitude = std::os::raw::c_ulong::try_from(decimal(magnitude)?).ok()?;
+        return usize::try_from(magnitude.wrapping_neg()).ok();
+    }
     decimal(text.strip_prefix('+').unwrap_or(text))
 }
 

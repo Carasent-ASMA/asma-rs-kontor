@@ -273,6 +273,38 @@ fn recognizes_paired_hooks_path_with_noncanonical_literal_counts() {
 }
 
 #[test]
+fn recognizes_signed_counts_that_wrap_to_relevant_slots() {
+    // Git parses its count with strtoul. These inert requests use that width;
+    // no shell command or Git configuration write is executed by this test.
+    for (count, slot) in [
+        (format!("-{}", std::os::raw::c_ulong::MAX), 0),
+        (format!(" \t-{}", std::os::raw::c_ulong::MAX - 1), 1),
+    ] {
+        let command = format!(
+            "GIT_CONFIG_COUNT='{count}' GIT_CONFIG_KEY_{slot}=core.hooksPath \
+             GIT_CONFIG_VALUE_{slot}=fixture git status"
+        );
+        denied(&decide(&command));
+    }
+}
+
+#[test]
+fn defers_signed_counts_without_an_effective_hooks_pair() {
+    let count = format!("-{}", std::os::raw::c_ulong::MAX);
+    for (case, command) in [
+        ("unrelated key", format!("GIT_CONFIG_COUNT={count} GIT_CONFIG_KEY_0=fixture.value GIT_CONFIG_VALUE_0=fixture git status")),
+        ("missing value", format!("GIT_CONFIG_COUNT={count} GIT_CONFIG_KEY_0=core.hooksPath git status")),
+        ("outside wrapped count", format!("GIT_CONFIG_COUNT={count} GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=fixture git status")),
+        ("overridden count", format!("GIT_CONFIG_COUNT={count} GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture env GIT_CONFIG_COUNT=0 git status")),
+        ("unset count", format!("GIT_CONFIG_COUNT={count} GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture env -u GIT_CONFIG_COUNT git status")),
+        ("negative zero", "GIT_CONFIG_COUNT=-0 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture git status".to_owned()),
+        ("invalid trailing space", format!("GIT_CONFIG_COUNT='{count} ' GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture git status")),
+    ] {
+        assert_eq!(decide(&command), json!({}), "{case}");
+    }
+}
+
+#[test]
 fn defers_noncanonical_counts_without_a_relevant_pair() {
     for (case, command) in [
         (

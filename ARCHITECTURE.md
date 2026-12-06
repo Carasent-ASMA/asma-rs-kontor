@@ -634,8 +634,9 @@ The guard recognizes fixed literal rules in Bash statements, including
 grouped statements and command payloads of recognized launchers. It defers
 benign commands to Claude's normal permissions. The Git hooks-path rule covers
 literal indexed configuration key/value pairs within the declared count.
-The guard recognizes Git's leading whitespace and plus count spellings and
-short commit option clusters before the argument terminator. Unrecognized
+The guard recognizes Git's leading whitespace and signed count spellings,
+including negative magnitudes that wrap at the native C unsigned-long width,
+and short commit option clusters before the argument terminator. Unrecognized
 launchers, unsupported option arity, inline Git shell aliases, generated
 arguments, version-sensitive option abbreviations, and other tool surfaces
 require separate controls.
