@@ -840,7 +840,29 @@ async fn drift_projection_refusal_does_not_consume_the_key_for_an_unplaced_node(
         .await;
     assert_eq!(empty.status, 200, "{}", empty.body);
     assert_eq!(empty.json()["nodes"], json!([]));
-    seed_drift_node(&world, "PSW", None);
+    let root = seed_drift_node(&world, "PSW", None);
+    let domain = kontor_profiles::bundled_operational_domain().unwrap();
+    let desk_definition = domain
+        .team_definitions
+        .iter()
+        .find(|definition| !definition.desks.is_empty())
+        .unwrap();
+    // This unbound node exists under its own newer pin, without a desk row.
+    // Project projection still has to refuse the kind absent from its default.
+    world.daemon.state().with_store(|store| {
+        store
+            .create_topology_node(&NewSessionTopologyNode {
+                id: TopologyNodeId::generate(),
+                project_id: world.project,
+                mini_project_id: None,
+                topology: desk_definition.topology.clone(),
+                kind: TopologyKindKey::parse("DESK").unwrap(),
+                parent_id: Some(root),
+                task_id: None,
+                created_at: kontor_api::now() + jiff::SignedDuration::from_secs(60),
+            })
+            .unwrap();
+    });
     let revision = project_revision(&world).await;
     let before = topology_state(&world.daemon, world.project);
     let key = "fixture-drift-unplaced";
@@ -853,8 +875,12 @@ async fn drift_projection_refusal_does_not_consume_the_key_for_an_unplaced_node(
     .signed_as(&world, "operator")
     .send(&world)
     .await;
-    assert_eq!(drift.status, 409, "{}", drift.body);
-    assert_eq!(drift.code(), "placement_blocked");
+    assert_eq!(drift.status, 503, "{}", drift.body);
+    assert_eq!(drift.code(), "unavailable");
+    assert_eq!(
+        drift.json()["rule"],
+        "a stored node names a kind the pinned specification no longer declares"
+    );
     assert_no_drift_receipt(&world.daemon, key);
     assert_eq!(topology_state(&world.daemon, world.project), before);
     assert!(world.fake.take_calls().is_empty());
@@ -912,6 +938,79 @@ async fn materialize_drift_desk(world: &World) -> Value {
     assert_eq!(placed.status, 200, "{}", placed.body);
     world.fake.take_calls();
     placed.json()["projection"].clone()
+}
+
+#[tokio::test]
+async fn observer_reads_stored_topology_without_a_configured_runtime() {
+    let world = World::open().await;
+    let placed = materialize_drift_desk(&world).await;
+    let project = world.project;
+    let revision = project_revision(&world).await;
+    let observer = secret(&world, "observer");
+    let operator = secret(&world, "operator");
+    let inspect =
+        || Call::get(format!("/v1/projects/{project}/topology:inspect")).with_token(&observer);
+    let online = inspect().send(&world).await;
+    assert_eq!(online.status, 200, "{}", online.body);
+    let mut expected = online.json();
+    assert_eq!(expected["nodes"], placed["nodes"]);
+    let nodes = expected["nodes"].as_array_mut().unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .filter(|node| node["observed_binding"].is_object())
+            .count(),
+        2
+    );
+    assert!(nodes.iter().any(|node| node["observed_binding"].is_null()));
+    for node in nodes {
+        assert_eq!(
+            node["desired_binding"]["runtime_kind"],
+            fake_family().as_str()
+        );
+        node["desired_binding"]["runtime_kind"] = Value::Null;
+    }
+    assert!(world.fake.take_calls().is_empty());
+    let before = topology_state(&world.daemon, project);
+    let World {
+        directory,
+        daemon,
+        fake,
+        ..
+    } = world;
+    drop(daemon);
+
+    let offline = Daemon::start(
+        DaemonConfig::at(directory.path()).with_port(0),
+        RuntimeRegistry::new(),
+    )
+    .unwrap();
+    offline.state().signals().stop();
+    let router = offline.router();
+    let observed = inspect().send_to(&router).await;
+    assert_eq!(observed.status, 200, "{}", observed.body);
+    assert_eq!(observed.json(), expected);
+    assert_eq!(topology_state(&offline, project), before);
+    assert!(fake.take_calls().is_empty());
+
+    let key = "fixture-unconfigured-desk-materialize";
+    let refused = Call::post(
+        format!("/v1/projects/{project}/topology:materialize"),
+        &json!({"expected_revision": revision, "target": {"scope": "desk", "desk_key": "adam"}}),
+    )
+    .with_token(&operator)
+    .with_key(key)
+    .send_to(&router)
+    .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.code(), "placement_blocked");
+    assert_eq!(
+        refused.json()["rule"],
+        "this realm is configured with no runtime family to place a node in"
+    );
+    assert_no_drift_receipt(&offline, key);
+    assert_eq!(topology_state(&offline, project), before);
+    assert!(fake.take_calls().is_empty());
 }
 
 #[tokio::test]

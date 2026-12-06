@@ -13871,6 +13871,7 @@ impl Services {
             .with_store(|store| store.list_desks(project_id))
             .map_err(|error| self.refuse(&error))?;
 
+        let desired_runtime_kind = state.runtimes().families().next().cloned();
         let mut projected = Vec::new();
         for node in nodes {
             if epic_id.is_some() && node.mini_project_id != epic_id {
@@ -13930,7 +13931,7 @@ impl Services {
                 lifecycle: node.lifecycle,
                 placement: node.placement,
                 desired_binding: DesiredBindingDto {
-                    runtime_kind: self.node_runtime_kind()?,
+                    runtime_kind: desired_runtime_kind.clone(),
                     projection_capabilities: declared
                         .projection_capabilities
                         .iter()
