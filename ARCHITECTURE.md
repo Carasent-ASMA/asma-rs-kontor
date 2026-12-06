@@ -617,14 +617,18 @@ context for the work.
 
 ### Claude delivery command guard
 
-Before creating a Claude delivery seat on Paseo-direct, the placement owner
-runs `kontor-daemon prepare-claude-delivery --cwd <checkout-root>` using the
-binary pair from the same release. The command checks its sibling
-`kontor-mcp` and merges a Bash `PreToolUse` hook into the dedicated
-checkout's Git-ignored `.claude/settings.local.json`. The placement owner
-uses that same checkout for native creation and confirms the route with a
-harmless control and refusal probe before relying on the guard. Governed Claude
-delivery composition reuses the hook merge when seat MCP composition is enabled.
+Paseo-direct native placement bypasses the Rust delivery composer. The host
+fallback in `scripts/claude-delivery-hook.py` stages one Bash `PreToolUse`
+entry beside Paseo's existing Claude user hooks, preserving the bytes around
+the insertion. It uses a launch opt-in and a private record matching the
+native agent, workspace, checkout, and Claude session. The operator checks
+the live route with a harmless control and refusal probe before relying on it.
+
+Governed Claude delivery composition adds the same guard when seat MCP
+composition is enabled. The separate local command
+`kontor-daemon prepare-claude-delivery --cwd <checkout-root>` can prepare a
+dedicated Git-ignored checkout when placement explicitly invokes that
+command. A seat uses one B-4 registration.
 
 The guard rejects a fixed set of literal command patterns and defers benign
 commands to Claude's normal permissions. Its coverage ends at the Bash tool
