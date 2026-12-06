@@ -8,9 +8,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
 
 use kontor_catalog::{Catalog, CatalogSettings, RepositoryConfig};
 use tempfile::TempDir;
+use tokio::sync::Mutex;
 
 /// A disposable git repository.
 pub(crate) struct Repo {
@@ -190,7 +192,20 @@ impl Fixture {
     }
 }
 
+/// The process-wide catalog permits eight discovery workers. These test
+/// binaries run more tests than that in parallel, so overlapping sweeps can be
+/// refused as unfinished attempts. Serialize the test sweeps; the process cap
+/// itself is covered deterministically by the library process-cap test.
+static SWEEP_GATE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 /// Run one sweep and return its report.
 pub(crate) async fn sweep(catalog: &Catalog) -> kontor_catalog::SweepReport {
-    catalog.collect_once().await.expect("the sweep completes")
+    let _gate = SWEEP_GATE.lock().await;
+    let report = catalog.collect_once().await.expect("the sweep completes");
+    assert!(
+        report.finished,
+        "the test sweep did not finish: {:?}",
+        report.diagnostics
+    );
+    report
 }
