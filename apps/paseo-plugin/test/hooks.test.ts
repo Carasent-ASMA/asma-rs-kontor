@@ -157,6 +157,7 @@ function paseoDirectLabels(overrides: Record<string, string> = {}): Record<strin
 
 function createRequest(overrides: Partial<AgentCreateRequest> = {}): AgentCreateRequest {
   return {
+    workspaceId: null,
     config: {
       provider: "claude",
       cwd: "/Users/test/carasent/asma-modules",
