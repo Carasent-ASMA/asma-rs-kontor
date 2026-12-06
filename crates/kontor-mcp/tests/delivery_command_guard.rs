@@ -150,6 +150,37 @@ fn recognizes_the_literal_short_commit_option() {
 }
 
 #[test]
+fn recognizes_literal_commit_option_clusters_before_the_terminator() {
+    for (case, command) in [
+        ("flag after a", "git commit -an"),
+        ("flag after v", "git commit -vn -- fixture"),
+        ("flag before another flag", "git commit -na"),
+        ("flag after a message value", "git commit -m fixture -sn"),
+    ] {
+        assert_eq!(
+            decide(command)["hookSpecificOutput"]["permissionDecisionReason"],
+            "Git --no-verify is blocked.",
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn defers_commit_option_values_and_terminated_paths() {
+    for (case, command) in [
+        ("attached message", "git commit -ammention"),
+        ("separate message", "git commit -m -an"),
+        ("separate long message", "git commit --message -an"),
+        ("attached signing key", "git commit -Sname"),
+        ("attached untracked mode", "git commit -unormal"),
+        ("terminated path", "git commit -a -- -an"),
+        ("different subcommand", "git grep -an fixture"),
+    ] {
+        assert_eq!(decide(command), json!({}), "{case}");
+    }
+}
+
+#[test]
 fn refuses_paired_literal_git_hooks_path_environment() {
     // These strings go to the guard's JSON stdin only.
     for (case, command) in [
@@ -215,6 +246,52 @@ fn defers_benign_git_environment_and_unpaired_literals() {
         (
             "unrelated statement",
             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=fixture pwd; git status",
+        ),
+    ] {
+        assert_eq!(decide(command), json!({}), "{case}");
+    }
+}
+
+#[test]
+fn recognizes_paired_hooks_path_with_noncanonical_literal_counts() {
+    for (case, count) in [
+        ("leading plus", "+2"),
+        ("leading space", " 2"),
+        ("space, tab and plus", " \t+02"),
+    ] {
+        let command = format!(
+            "GIT_CONFIG_COUNT='{count}' GIT_CONFIG_KEY_1=core.hooksPath \
+             GIT_CONFIG_VALUE_1=fixture git status"
+        );
+        assert_eq!(
+            decide(&command)["hookSpecificOutput"]["permissionDecisionReason"],
+            "Changing Git core.hooksPath is blocked.",
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn defers_noncanonical_counts_without_a_relevant_pair() {
+    for (case, command) in [
+        (
+            "unrelated key",
+            "GIT_CONFIG_COUNT='+1' GIT_CONFIG_KEY_0=fixture.ownedValue \
+             GIT_CONFIG_VALUE_0=fixture git status",
+        ),
+        (
+            "slot outside count",
+            "GIT_CONFIG_COUNT=' +1' GIT_CONFIG_KEY_1=core.hooksPath \
+             GIT_CONFIG_VALUE_1=fixture git status",
+        ),
+        (
+            "missing value",
+            "GIT_CONFIG_COUNT=' 1' GIT_CONFIG_KEY_0=core.hooksPath git status",
+        ),
+        (
+            "invalid trailing space",
+            "GIT_CONFIG_COUNT='1 ' GIT_CONFIG_KEY_0=core.hooksPath \
+             GIT_CONFIG_VALUE_0=fixture git status",
         ),
     ] {
         assert_eq!(decide(command), json!({}), "{case}");

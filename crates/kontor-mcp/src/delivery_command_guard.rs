@@ -247,6 +247,56 @@ fn git_config_mutation<'a>(
     (mutation || positional.len() >= 2).then_some((shared, positional))
 }
 
+fn commit_short_no_verify(args: &[&str]) -> bool {
+    let mut args = args.iter().copied();
+    while let Some(argument) = args.next() {
+        if argument == "--" {
+            break;
+        }
+        if matches!(
+            argument,
+            "--author"
+                | "--cleanup"
+                | "--date"
+                | "--file"
+                | "--fixup"
+                | "--message"
+                | "--pathspec-from-file"
+                | "--reedit-message"
+                | "--reuse-message"
+                | "--squash"
+                | "--template"
+                | "--trailer"
+        ) {
+            args.next();
+            continue;
+        }
+        let Some(cluster) = argument
+            .strip_prefix('-')
+            .filter(|flags| !flags.starts_with('-'))
+        else {
+            continue;
+        };
+        let mut flags = cluster.chars().peekable();
+        while let Some(flag) = flags.next() {
+            match flag {
+                'n' => return true,
+                'a' | 'e' | 'i' | 'o' | 'p' | 'q' | 's' | 'v' | 'z' => {}
+                'c' | 'C' | 'F' | 'm' | 't' => {
+                    // A value consumes the rest of this cluster, or the next word.
+                    if flags.peek().is_none() {
+                        args.next();
+                    }
+                    break;
+                }
+                // Optional values of -S and -u are attached. Leave other arities opaque.
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
 fn git_refusal(args: &[&str], is_shared: &impl Fn(&str) -> bool) -> Option<&'static str> {
     let mut args = args.iter().copied().peekable();
     while let Some(arg) = args.peek().copied() {
@@ -280,7 +330,8 @@ fn git_refusal(args: &[&str], is_shared: &impl Fn(&str) -> bool) -> Option<&'sta
     if rest
         .iter()
         .take_while(|arg| **arg != "--")
-        .any(|arg| *arg == "--no-verify" || (*subcommand == "commit" && *arg == "-n"))
+        .any(|arg| *arg == "--no-verify")
+        || (*subcommand == "commit" && commit_short_no_verify(rest))
     {
         return Some("Git --no-verify is blocked.");
     }
@@ -334,6 +385,13 @@ fn decimal(text: &str) -> Option<usize> {
     text.parse().ok()
 }
 
+fn git_config_count(text: &str) -> Option<usize> {
+    // Git accepts leading ASCII whitespace and an optional plus on the
+    // count. Keep slot names strict and compare against the parsed count.
+    let text = text.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    decimal(text.strip_prefix('+').unwrap_or(text))
+}
+
 fn config_slot(name: &str, prefix: &str) -> Option<usize> {
     let slot = name.strip_prefix(prefix)?;
     if slot.len() > 1 && slot.starts_with('0') {
@@ -351,7 +409,7 @@ impl GitConfigEnv {
 
     fn set(&mut self, name: &str, value: Option<&str>) {
         if name == "GIT_CONFIG_COUNT" {
-            self.count = value.and_then(decimal);
+            self.count = value.and_then(git_config_count);
         } else if let Some(slot) = config_slot(name, "GIT_CONFIG_KEY_") {
             if value.is_some_and(|key| key.eq_ignore_ascii_case("core.hooksPath")) {
                 self.hooks_keys.insert(slot);
