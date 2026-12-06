@@ -388,7 +388,7 @@ fn decimal(text: &str) -> Option<usize> {
 fn git_config_count(text: &str) -> Option<usize> {
     // Git accepts leading ASCII whitespace and an optional plus on the
     // count. Keep slot names strict and compare against the parsed count.
-    let text = text.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+    let text = text.trim_start_matches(|ch| matches!(ch, ' ' | '\t'..='\r'));
     decimal(text.strip_prefix('+').unwrap_or(text))
 }
 

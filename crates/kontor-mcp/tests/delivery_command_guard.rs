@@ -258,6 +258,7 @@ fn recognizes_paired_hooks_path_with_noncanonical_literal_counts() {
         ("leading plus", "+2"),
         ("leading space", " 2"),
         ("space, tab and plus", " \t+02"),
+        ("vertical tab and plus", "\u{000b}+2"),
     ] {
         let command = format!(
             "GIT_CONFIG_COUNT='{count}' GIT_CONFIG_KEY_1=core.hooksPath \
