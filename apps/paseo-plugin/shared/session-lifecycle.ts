@@ -31,6 +31,15 @@ export const lifecycleRowSchema = z.object({
 });
 export type LifecycleRow = z.infer<typeof lifecycleRowSchema>;
 export const ARCHIVE_BATCH_LIMIT = 50;
+/**
+ * The Paseo daemon abandons every plugin invoke after 30 s (`REQUEST_TIMEOUT_MS`). This is the plugin's own wall for
+ * one lifecycle RPC, measured from handler entry; it leaves ten seconds for the durable review save, transport and
+ * clock skew. The 2026-12-09 incident showed the inventory walk at ~0.5 s and exact reads at 3.6–11.6 s each, so the
+ * read tail is what must be bounded.
+ */
+export const LIFECYCLE_BUDGET_MS = 20_000;
+/** Exact reads in flight for one preview. Small enough not to pile more load on a busy daemon. */
+export const LIFECYCLE_READ_CONCURRENCY = 4;
 /** Stable child-first order; a cyclic native relationship cannot be archived safely. */
 export function archiveOrder(rows: LifecycleRow[]): LifecycleRow[] {
   const byId = new Map(rows.map((row) => [row.id, row])), visiting = new Set<string>(), done = new Set<string>(), ordered: LifecycleRow[] = [];

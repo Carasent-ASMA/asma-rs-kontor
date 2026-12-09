@@ -2527,7 +2527,15 @@ and parent archive may be archived by the host with its parent, even if unselect
 The host exposes no atomic precondition to prevent this concurrent-child cascade.
 
 Requests remain sequential, with the existing durable per-session fences and
-exact-ID readback.
+exact-ID readback. Each preview and execute item is bounded to 20 seconds inside
+the host's 30-second plugin request limit. Preview reads selected sessions with
+at most four exact reads in flight; a read that has not finished by the wall is
+returned as unknown, not verified and not eligible, and is never dispatched.
+Execute keeps its exact pre-dispatch reads and one active-inventory walk per
+item (about half a second on a roughly 700-session host, so the walk is cheap
+relative to the reads); a native archive that outlives the wall returns
+`uncertain`, which **Refresh status** reconciles, and nothing is written after
+the handler answers.
 **Stop before next session** lets the current request settle; it does not undo
 or retry it. Pending rows stay visible, uncertain outcomes offer a metadata-only
 **Refresh status**, and blocked rows keep their reasons. One summary distinguishes archived,

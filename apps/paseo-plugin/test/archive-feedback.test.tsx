@@ -64,6 +64,20 @@ describe("one Archive X", () => {
     expect(changed).toHaveBeenCalledExactlyOnceWith([result]);
     expect(fake.count("sessions.lifecycle-preview")).toBe(1); expect(fake.count("sessions.lifecycle-execute-item")).toBe(1);
   });
+  it("reads the latest saved review back when preview fails instead of leaving only the error", async () => {
+    const saved = { ...latest(), id: "00000000-0000-4000-8000-0000000000d5", action: "archive" as const, rows: [row("fixture-swe")] };
+    const fake = host();
+    // The recovery hook also reads the latest review on mount; every latest read returns the saved review.
+    fake.handlers["sessions.lifecycle-review"] = async (input) => input.reviewId ? null : saved;
+    fake.handlers["sessions.lifecycle-preview"] = async () => { throw new Error("Plugin RPC timed out: kontor.invoke"); };
+    const draw = mount(fake.rpc, () => "host", vi.fn()); draw(); await settle();
+    const result = await draw().lifecycle.prepare("archive", "filtered", ["fixture-swe"]);
+    await settle(); draw();
+    expect(typeof result).toBe("string");
+    expect(result).toContain("latest saved review was read back");
+    expect(draw().lifecycle.review).toMatchObject({ id: saved.id, action: "archive", rows: [{ id: "fixture-swe" }] });
+    expect(draw().lifecycle.error).toContain("Plugin RPC timed out");
+  });
   it("maps each result to one toast; a known close error and a lost acknowledgement read alike", () => {
     const { notifyArchive } = loadHermesScoped<typeof Feedback>("../client/archive-feedback.ts", { react: {}, "@getpaseo/plugin/client": {}, "../shared/session-lifecycle": lifecycle });
     const toast = () => ({ show: vi.fn(), error: vi.fn() });

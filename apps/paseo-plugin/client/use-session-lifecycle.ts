@@ -27,6 +27,21 @@ export function useSessionLifecycle(hostId: string, onChanged: (rows: LifecycleR
   const done = (view: number) => { if (generation.current !== view) return; active.current = false; setBusy(false); setRunning(false); };
   const text = (failure: unknown) => failure instanceof Error ? failure.message : String(failure);
   const fail = (failure: unknown) => setError(text(failure));
+  /** An RPC that outlived its answer may still have saved a review; read it back instead of showing only the failure. */
+  const recover = async (failure: unknown, ids: readonly string[], view: number): Promise<string | null> => {
+    const message = text(failure);
+    try {
+      const saved = await read({});
+      if (generation.current !== view) return null;
+      if (saved && saved.action === "archive" && ids.every((id) => saved.rows.some((row) => row.id === id))) {
+        setReview(saved); setSelected(saved.rows.map((row) => row.id)); setAction(saved.action);
+        const notice = `${message} The request did not return, so the latest saved review was read back. Check its rows before retrying.`;
+        setError(notice); return notice;
+      }
+    } catch { /* The original failure is still the answer when the saved review cannot be read. */ }
+    if (generation.current !== view) return null;
+    fail(failure); return message;
+  };
   // Hermes evaluates plugin bundles with function-scoped let/const, so an updater made in the execute loop would
   // write a later row's ID with an earlier result. Rows reach the updater only as this call's arguments.
   const putRow = (reviewId: string, id: string, result: LifecycleRow) => setReview((current) => current?.id === reviewId ? { ...current, rows: current.rows.map((entry) => entry.id === id ? result : entry) } : current);
@@ -52,7 +67,7 @@ export function useSessionLifecycle(hostId: string, onChanged: (rows: LifecycleR
       if (generation.current !== view) return null;
       setReview({ ...result, rows: [row] }); onChanged([row]);
       return row;
-    } catch (failure) { if (generation.current !== view) return null; fail(failure); return text(failure); }
+    } catch (failure) { if (generation.current !== view) return null; return recover(failure, ids, view); }
     finally { done(view); }
   };
   /** One host review of `id` and its active descendants, child-first; it becomes the review `run` archives. Resolves to
@@ -66,7 +81,7 @@ export function useSessionLifecycle(hostId: string, onChanged: (rows: LifecycleR
       if (generation.current !== view) return null;
       setReview(result); setSelected(result.rows.map((row) => row.id));
       return result;
-    } catch (failure) { if (generation.current !== view) return null; fail(failure); return text(failure); }
+    } catch (failure) { if (generation.current !== view) return null; return recover(failure, [id], view); }
     finally { done(view); }
   };
   /**

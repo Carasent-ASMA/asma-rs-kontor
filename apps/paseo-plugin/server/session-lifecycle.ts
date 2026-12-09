@@ -29,7 +29,7 @@ import { createCompleteScheduleReader, type CompleteScheduleReader } from "./pas
 import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, type CreateOutcome } from "../shared/session-create";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import {
-  TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
+  TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, LIFECYCLE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
   previewLifecycle, executeLifecycleItem, reconcileLifecycleItem, readLifecycleReview, probeSessionAvailability, readSessionDispositions,
   TAKEOVER_EXTERNAL_BOUNDARIES, TAKEOVER_LIMITS, TAKEOVER_PROMPT, takeoverBriefRefSchema, applyTakeover, checkTakeover, reviewTakeover, takeoverOutcomeSchema, takeoverReviewSchema,
   type LifecycleReview, type LifecycleRow, type RecoveryTarget, type SessionAvailability, type TakeoverOutcome, type TakeoverReview, type TakeoverReviewInput, type UnresolvedRef,
@@ -47,6 +47,23 @@ export type LifecycleClient = {
   providers: Pick<PaseoApi["providers"], "snapshot">;
 };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+/** Keep one second of the RPC wall for the durable review save; smaller test budgets keep a quarter. */
+const SAVE_RESERVE_MS = 1_000;
+const budgetDeadline = (budgetMs: number) => Date.now() + Math.max(1, budgetMs - Math.min(SAVE_RESERVE_MS, Math.floor(budgetMs / 4)));
+class BudgetExceeded extends Error {
+  constructor(message: string) { super(message); this.name = "BudgetExceeded"; }
+}
+/** Race one awaited step against the handler's wall. A timed-out read is left to settle; no continuation writes. */
+async function withinBudget<T>(promise: Promise<T>, deadline: number, budgetMs: number): Promise<T> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new BudgetExceeded(`The ${budgetMs} ms lifecycle RPC budget ran out. Nothing further was written or dispatched.`);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new BudgetExceeded(`The ${budgetMs} ms lifecycle RPC budget ran out. Nothing further was written or dispatched.`)), remaining);
+    })]);
+  } finally { if (timer) clearTimeout(timer); }
+}
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const archiveIntentReferenceSchema = z.object({ agentId: z.string(), action: z.literal("archive"), reviewId: z.string().uuid() });
 const fenceSchema = z.object({ reviewId: z.string(), agentId: z.string(), action: z.enum(["resume", "archive", "takeover"]), phase: z.string(), fingerprint: z.string() });
@@ -199,7 +216,9 @@ async function inventory(client: { agents: Pick<LifecycleClient["agents"], "list
 }
 
 /** Host-local durable intents. An interrupted/unknown dispatch is held, never replayed. */
-export function createLifecycleService(client: LifecycleClient, root: string) {
+export function createLifecycleService(client: LifecycleClient, root: string, options: { budgetMs?: number; readConcurrency?: number } = {}) {
+  const budgetMs = options.budgetMs ?? LIFECYCLE_BUDGET_MS;
+  const readConcurrency = Math.max(1, options.readConcurrency ?? LIFECYCLE_READ_CONCURRENCY);
   const ready = () => mkdir(root, { recursive: true, mode: 0o700 });
   const reviewPath = (id: string) => join(root, `${id}.json`);
   const resultPath = (reviewId: string, agentId: string) => join(root, `result-${reviewId}-${hash(agentId)}.json`);
@@ -274,10 +293,42 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
     if (input.action !== "archive") throw new Error(RESUME_REMOVED);
     if (input.scope !== "filtered" || input.agentIds.length < 1 || input.agentIds.length > ARCHIVE_BATCH_LIMIT) throw new Error(`Archive requires 1–${ARCHIVE_BATCH_LIMIT} explicitly selected session IDs in filtered scope.`);
     if (input.descendants && input.agentIds.length !== 1) throw new Error("A branch archive names exactly one parent session.");
-    const all = await inventory(client), ids = new Set(input.descendants ? branch(input.agentIds[0]!, all) : input.agentIds);
+    const deadline = budgetDeadline(budgetMs);
+    const ids = new Set(input.agentIds);
+    let all: Agent[] = [], inventoryProblem: string | null = null;
+    try { all = await withinBudget(inventory(client), deadline, budgetMs); }
+    catch (error) {
+      if (!(error instanceof BudgetExceeded)) throw error;
+      inventoryProblem = `The native inventory was not read within the ${budgetMs} ms archive review budget. Nothing was verified or dispatched; review again when the host is less busy.`;
+    }
+    // A branch preview needs the inventory to name descendants. Without it, only the named parent is returned unknown.
+    if (!inventoryProblem && input.descendants) for (const id of branch(input.agentIds[0]!, all)) ids.add(id);
+    const reads = new Map<string, RefusalRead>();
+    if (!inventoryProblem) {
+      const queue = [...ids], worker = async () => {
+        while (queue.length) {
+          if (Date.now() >= deadline) return;
+          const id = queue.shift()!;
+          try { reads.set(id, await withinBudget(observe(id), deadline, budgetMs)); }
+          catch (error) { if (error instanceof BudgetExceeded) return; throw error; }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(readConcurrency, queue.length) }, worker));
+    }
     const rows: LifecycleRow[] = [];
     for (const id of ids) {
-      const observed = await observe(id), listed = all.find((agent) => agent.id === id);
+      const observed = reads.get(id), listed = all.find((agent) => agent.id === id);
+      if (!observed) {
+        // The read did not finish, or the inventory did: never turn a slow read into an eligible row.
+        const reason = inventoryProblem ?? `This session was not verified within the ${budgetMs} ms archive review budget. Nothing was dispatched for it; review again when the host is less busy.`;
+        rows.push({ id, title: listed?.title ?? id, workspaceId: listed?.workspaceId ?? null, cwd: listed?.cwd ?? "",
+          provider: listed?.provider ?? "", model: listed?.runtimeInfo?.model ?? listed?.model ?? null,
+          effort: listed?.effectiveThinkingOptionId ?? listed?.runtimeInfo?.thinkingOptionId ?? null,
+          mode: listed?.currentModeId ?? listed?.runtimeInfo?.modeId ?? null, nativeStatus: listed?.status ?? "unknown",
+          fingerprint: "unknown", category: "unknown", eligible: false, reason, children: [], outcome: "pending", message: null,
+          availability: { agentId: id, state: "unknown", reason, checkedAt: new Date().toISOString(), revision: "unknown" } });
+        continue;
+      }
       const record = observed.agent ?? listed;
       // No record: the exact read either confirmed absence ("missing") or failed ("unknown"); only absence reads as missing.
       const row: LifecycleRow = record ? lifecycleRow(record, all) : {
@@ -481,19 +532,24 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
     return result;
   }
   async function execute(reviewId: string, agentId: string): Promise<LifecycleRow> {
+    const deadline = budgetDeadline(budgetMs), expired = () => Date.now() >= deadline;
+    const guard = () => { if (expired()) throw new BudgetExceeded(`The ${budgetMs} ms archive execute budget ran out. Nothing further was written or dispatched.`); };
     const review = await read(reviewId);
     const row = review?.rows.find((entry) => entry.id === agentId);
     if (!review || !row) throw new Error("Exact session ID is not in this review.");
     // An earlier Resume receipt is history: it is never executed or replayed, and nothing is read or written for it.
     if (review.action !== "archive") throw new Error(RESUME_REMOVED);
     if (row.outcome !== "pending") return unresolvedArchive(row) ? reconcile(reviewId, agentId) : row;
-    if (!row.eligible) { const blocked = { ...row, outcome: "blocked" as const, message: row.reason }; await saveRow(reviewId, blocked); return blocked; }
+    if (!row.eligible) {
+      const blocked = { ...row, outcome: "blocked" as const, message: row.reason };
+      if (!expired()) await saveRow(reviewId, blocked); return blocked;
+    }
     if (row.children.some((child) => {
       const result = review.rows.find((entry) => entry.id === child.id);
       return !result || !(result.outcome === "already_archived" || result.outcome === "archived" && result.runtime !== "unconfirmed");
     })) {
       const blocked = { ...row, outcome: "blocked" as const, message: "Selected children have not all archived with confirmed outcomes. No parent archive was sent." };
-      await saveRow(reviewId, blocked); return blocked;
+      if (!expired()) await saveRow(reviewId, blocked); return blocked;
     }
     // A per-session lock covers competing reviews/actions and survives worker reload/crash.
     const lockPath = join(root, `intent-${hash(agentId)}.json`);
@@ -515,6 +571,10 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
     }
     // The token makes each fence write unique, so a release never matches another execute's identical fence.
     const token = randomUUID(), preflight = JSON.stringify({ reviewId, agentId, action: review.action, phase: "preflight", fingerprint: row.fingerprint, token });
+    if (expired()) {
+      await lock.close().catch(() => {}); await unlink(lockPath).catch(() => {});
+      return { ...row, outcome: "blocked", message: `The ${budgetMs} ms archive execute budget ran out before the preflight fence was written. Nothing was dispatched.` };
+    }
     await lock.writeFile(preflight); await lock.sync(); await lock.close();
     let ours = preflight;
     let dispatchStarted = false, alreadyArchived = false;
@@ -526,17 +586,17 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
       try { await readFile(doneFile, "utf8"); throw new Error("This exact session revision already has a dispatched action. Reconcile its receipt before another action."); }
       catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error; }
       const agent = client.agents.ref(agentId);
-      const observed = await observe(agentId); row.availability = observed.availability;
+      const observed = await withinBudget(observe(agentId), deadline, budgetMs); row.availability = observed.availability;
       if (!observed.agent) throw new Error(observed.availability.reason);
       const found = { agent: observed.agent };
       alreadyArchived = archivedMembership(found.agent);
       if (found.agent.archivedAt != null) throw new Error(alreadyArchived ? "Already archived on this host. No archive request was sent." : "Archive is recorded but runtime retirement is not confirmed. Check the existing native outcome; no duplicate request was sent.");
       if (archiveRevision(found.agent) !== row.fingerprint) throw new Error("Session changed or disappeared while review was open. Nothing dispatched; create a fresh review.");
-      const all = await inventory(client);
+      const all = await withinBudget(inventory(client), deadline, budgetMs);
       const current = lifecycleRow(found.agent, all);
       if (!current.eligible || current.children.length) throw new Error(current.reason);
       // Final read; nothing slow runs between the child walk and this read.
-      const latest = await observe(agentId); row.availability = latest.availability;
+      const latest = await withinBudget(observe(agentId), deadline, budgetMs); row.availability = latest.availability;
       if (!latest.agent) throw new Error(latest.availability.reason);
       const final = { agent: latest.agent };
       alreadyArchived = archivedMembership(final.agent);
@@ -546,16 +606,17 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
       if (!finalDecision.eligible) throw new Error(finalDecision.reason);
       row.outcome = "intent"; row.message = "Durable intent saved. An interrupted dispatch must be reconciled before retry.";
       const intent = JSON.stringify({ reviewId, agentId, action: review.action, phase: "intent", fingerprint: row.fingerprint, token });
-      if (!await whileOwned(lockPath, ours, async () => { await saveRow(reviewId, row); await writeFile(lockPath, intent, { mode: 0o600 }); }))
+      if (!await whileOwned(lockPath, ours, async () => { guard(); await saveRow(reviewId, row); guard(); await writeFile(lockPath, intent, { mode: 0o600 }); }))
         throw new Error("Another action took this session's fence before dispatch. Nothing was sent; review again.");
       ours = intent;
-      dispatchStarted = true;
+      // The fence is written; only now is the native effect sent. A timed-out dispatch keeps this fence for reconcile.
+      guard(); dispatchStarted = true;
       {
         // A rejected reply can follow a persisted archive, so read before classifying. A rejection is untyped here:
         // a lost acknowledgement looks the same as a close error, so neither is reported as a proven close failure.
-        const reply = await agent.archive().then((receipt) => ({ receipt }), (error: unknown) => ({ error }));
+        const reply = await withinBudget(agent.archive().then((receipt) => ({ receipt }), (error: unknown) => ({ error })), deadline, budgetMs);
         if ("receipt" in reply && "agentId" in reply.receipt && reply.receipt.agentId !== agentId) throw new Error("Archive acknowledgement identified another session. Check native outcome; no retry was made.");
-        const observedAfter = await observe(agentId); row.availability = observedAfter.availability;
+        const observedAfter = await withinBudget(observe(agentId), deadline, budgetMs); row.availability = observedAfter.availability;
         const after = observedAfter.agent;
         if ("error" in reply && !archivedMembership(after)) throw new Error(active(after) ? "Archive not confirmed: the session still reports activity." : `Archive not confirmed: ${errorText(reply.error)}`);
         if (!archivedMembership(after)) throw new Error("Archive returned, but an exact-ID read does not show this session archived and inactive. Check again; do not retry the request.");
@@ -566,25 +627,41 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
           : "Archived. The host did not report its runtime as closed. Durable history and files remain with the host.";
       }
     } catch (error) {
+      const budgetHit = error instanceof BudgetExceeded;
       row.outcome = dispatchStarted ? "uncertain" : row.availability?.state === "missing" ? "absent" : alreadyArchived ? "already_archived" : "blocked";
       row.message = errorText(error);
-      if (row.outcome === "absent") {
+      if (budgetHit) {
+        // A timeout before dispatch records its truthful block and releases its own preflight fence; a dispatched
+        // timeout keeps the intent fence for reconcile and saves nothing after it answers.
+        if (!dispatchStarted) {
+          await saveRow(reviewId, row).catch(() => {});
+          await release(lockPath, ours).catch(() => {});
+        }
+        return row;
+      }
+      if (row.outcome === "absent" && !expired()) {
         await writeFile(removedPath(agentId), JSON.stringify({ agentId, reviewId, observedAt: row.availability!.checkedAt }), { mode: 0o600 });
         row.availability = { ...row.availability!, localRemoval: true };
         row.message = "No native record exists for this exact ID on this host. A local stale-row removal was recorded; no daemon archive was performed.";
       }
     }
     const written = JSON.stringify({ reviewId, agentId, action: review.action, phase: row.runtime === "unconfirmed" ? "unconfirmed" : row.outcome, fingerprint: row.fingerprint, message: row.message, token });
-    const done = async () => { if (dispatchStarted) await writeFile(join(root, `done-${hash(`${agentId}:${row.fingerprint}`)}.json`), JSON.stringify(row), { mode: 0o600 }); };
+    const done = async () => { if (dispatchStarted) { guard(); await writeFile(join(root, `done-${hash(`${agentId}:${row.fingerprint}`)}.json`), JSON.stringify(row), { mode: 0o600 }); } };
     // Unknown effects and an unconfirmed runtime retain the session lock. A fresh review may retry a known preflight block.
-    if (await whileOwned(lockPath, ours, async () => {
-      await saveRow(reviewId, row); await done();
-      if (unresolvedArchive(row)) await writeFile(lockPath, written, { mode: 0o600 }); else await unlink(lockPath);
-    })) return row;
-    // A Check settled and released this fence while the request ran, and a successor may hold the path now: that saved
-    // result and fence stand. This call reports what it observed, unsaved; only the dispatch record is added.
-    await done();
-    return { ...row, message: `${row.message ?? ""} This session's fence now belongs to another action, so this result was not recorded.`.trim() };
+    try {
+      if (await whileOwned(lockPath, ours, async () => {
+        guard(); await saveRow(reviewId, row); await done();
+        if (unresolvedArchive(row)) { guard(); await writeFile(lockPath, written, { mode: 0o600 }); } else { guard(); await unlink(lockPath); }
+      })) return row;
+      // A Check settled and released this fence while the request ran, and a successor may hold the path now: that saved
+      // result and fence stand. This call reports what it observed, unsaved; only the dispatch record is added.
+      await done();
+      return { ...row, message: `${row.message ?? ""} This session's fence now belongs to another action, so this result was not recorded.`.trim() };
+    } catch (error) {
+      // The wall or a changed fence ended the write step. The row already says what was observed; no write follows the answer.
+      if (error instanceof BudgetExceeded) return row;
+      throw error;
+    }
   }
   /** The row execute recorded when its dispatch ended; null unless it parses and names this exact ID, revision and a
    *  readable exact-ID read. Read only: a fault or any mismatch is no evidence, so the fence stays. */
@@ -597,6 +674,8 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
   }
   /** Settles a dispatched archive by an exact-ID read. Never resends; releases only its own fence (G3). */
   async function reconcile(reviewId: string, agentId: string): Promise<LifecycleRow> {
+    const deadline = budgetDeadline(budgetMs), expired = () => Date.now() >= deadline;
+    const guard = () => { if (expired()) throw new BudgetExceeded(`The ${budgetMs} ms archive reconcile budget ran out. Nothing further was written.`); };
     const review = await read(reviewId), row = review?.rows.find((entry) => entry.id === agentId);
     if (review?.action === "resume") throw new Error(RESUME_REMOVED);
     if (!review || !row || review.action !== "archive") throw new Error("Exact archive ID is not in this review.");
@@ -612,14 +691,20 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
     } else if (!unresolvedArchive(row)) {
       // A saved settled row whose release was interrupted: execute releases exactly this owned fence for such a row.
       // A preflight fence belongs to an execute that is releasing it itself.
-      if (owned && lock.data.phase !== "preflight") await release(lockPath, bytes);
+      if (owned && lock.data.phase !== "preflight" && !expired()) await release(lockPath, bytes);
       return row;
     }
     // An earlier Check could replace that saved text. The receipt written with this legacy fence (one per exact ID and
     // revision, never rewritten) keeps it; a pending row's fence belongs to an execute that has not dispatched.
     const legacy = legacySuccess(row) || (owned && row.outcome !== "pending" && lock.success && lock.data.phase === "uncertain"
       && !!(await dispatchReceipt(agentId, row.fingerprint).then((receipt) => receipt && legacySuccess(receipt))));
-    const observed = await observe(agentId), after = observed.agent;
+    let observed: RefusalRead;
+    try { observed = await withinBudget(observe(agentId), deadline, budgetMs); }
+    catch (error) {
+      if (error instanceof BudgetExceeded) return { ...row, message: `Archive status was not read within the ${budgetMs} ms lifecycle RPC budget. The fence is kept; no additional archive request was sent.` };
+      throw error;
+    }
+    const after = observed.agent;
     const closed = archivedMembership(after) && after!.status === "closed";
     const settled = closed || (legacy && owned && archivedMembership(after));
     const foreign = fence !== undefined && !owned ? " This session's archive fence does not belong to this review, so it was not released." : "";
@@ -629,14 +714,19 @@ export function createLifecycleService(client: LifecycleClient, root: string) {
       : archivedMembership(after) ? { outcome: "archived" as const, runtime: "unconfirmed" as const,
         message: "Archived, but an exact-ID read does not show its runtime closed, so stopping it is still not confirmed. The fence is kept; no additional archive request was sent." + foreign }
       : { outcome: "uncertain" as const, runtime: undefined, message: "Archive outcome remains uncertain. The original no-replay fence is preserved. " + observed.availability.reason + foreign }) };
-    if (!owned) { await saveRow(reviewId, result); return result; }
-    // Save before releasing, both only while the fence still holds the bytes read above: an execute finishing, or a
-    // successor, may have changed it during the read; then the saved result and that fence stand, and this call reports
-    // its read unsaved. A failed save keeps
-    // the fence and the unresolved row, so the lookup still lists it; an interrupted release leaves an owned fence
-    // behind a settled row, which the next Check releases. A pending row's fence belongs to an execute in preflight.
-    if (await whileOwned(lockPath, bytes, async () => { await saveRow(reviewId, result); if (settled && row.outcome !== "pending") await unlink(lockPath); })) return result;
-    return { ...result, message: `${result.message ?? ""} This session's fence changed during the read, so this result was not recorded.`.trim() };
+    try {
+      if (!owned) { guard(); await saveRow(reviewId, result); return result; }
+      // Save before releasing, both only while the fence still holds the bytes read above: an execute finishing, or a
+      // successor, may have changed it during the read; then the saved result and that fence stand, and this call reports
+      // its read unsaved. A failed save keeps
+      // the fence and the unresolved row, so the lookup still lists it; an interrupted release leaves an owned fence
+      // behind a settled row, which the next Check releases. A pending row's fence belongs to an execute in preflight.
+      if (await whileOwned(lockPath, bytes, async () => { guard(); await saveRow(reviewId, result); if (settled && row.outcome !== "pending") { guard(); await unlink(lockPath); } })) return result;
+      return { ...result, message: `${result.message ?? ""} This session's fence changed during the read, so this result was not recorded.`.trim() };
+    } catch (error) {
+      if (error instanceof BudgetExceeded) return { ...result, message: `${result.message ?? ""} The ${budgetMs} ms lifecycle RPC budget ran out before the result was recorded. The fence is kept.`.trim() };
+      throw error;
+    }
   }
   return { preview, read, execute, reconcile, probe, dispositions, providerRefusal };
 }
