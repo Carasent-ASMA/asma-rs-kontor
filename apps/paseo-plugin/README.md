@@ -779,10 +779,16 @@ use synthetic data; session-specific readback evidence stays outside the tree.
 
 - **Recently viewed (supported scope).** A user opening a session
   through Kontor's native navigation records that exact session ID and time.
-  Most recent opens come first, one row per session; A → B → A shows A, B.
+  While Kontor's sidebar view is shown, the session in the focused pane is
+  recorded the same way when the view mounts and whenever that session changes,
+  whatever opened it: the parent pill above the composer, a child from the
+  subagents chip or a session tab. Nothing is recorded while another sidebar
+  view is selected or the sidebar is collapsed, and on the compact layout a
+  subagent opens as a sheet over its parent, so the parent stays the shown session.
+  Most recent visits come first, one row per session; A → B → A shows A, B.
   The saved sequence determines order even when wall times tie or the clock moves
   backwards. Recorded times are used only for age and retention; Clear empties
-  the sequence without filtering later opens against its wall time.
+  the sequence without filtering later visits against its wall time.
   Prompts, worker activity, creation/change times, **← Kontor** and **Back to
   Kontor** never add or reorder visits. Storage is scoped by the surface's
   `host.id` and the local app/browser storage profile (iOS settings or web local
@@ -790,7 +796,7 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   This is local user storage, not a detected signed-in identity; **Working as**
   is an assignment filter and never determines ownership of visits. People
   sharing one app/browser profile share its history.
-  It keeps the last 500 distinct sessions opened, with no age limit; visits an
+  It keeps the last 500 distinct sessions visited, with no age limit; visits an
   older build trimmed are not recoverable. Archived and absent sessions are
   hidden while their visits are kept, including during partial/offline reads. **Clear recent on this device** clears the
   selected host only. Without a device store it lasts until Paseo restarts;
@@ -815,8 +821,9 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   counted, timed or ordered as visits. No earlier opening times can be
   recovered from this record.
 - **DEFERRED FUTURE WORK — native Paseo session views (Igor, 2026-10-23).**
-  Openings through the native sidebar or other Paseo screens are outside the
-  supported Kontor-initiated scope. This enhancement is not completed and is
+  Openings through the native sidebar or other Paseo screens are recorded only as
+  the focused-pane session while Kontor's sidebar view is shown (above); otherwise
+  they are outside the supported scope. This enhancement is not completed and is
   not a release prerequisite for the delivered personal Recently viewed list.
   As of 2026-10-23, the Paseo 0.12.0 plugin contract and the
   [public plugin reference](https://paseo.sh/docs/plugins/reference#screens-and-sidebar-items)

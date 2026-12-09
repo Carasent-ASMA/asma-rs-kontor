@@ -106,7 +106,7 @@ describe("Recent in Sessions", () => {
     expect(listedIds()).toEqual(order.filter((id) => id !== "missing" && id !== "alpha-archived"));
     const layout = all().find((element) => element.type === SessionLayoutControl)!;
     expect(layout.props.disabled).toMatch(/^Recent lists sessions in the order you opened them/);
-    expect(textOf(byTestID("sessions-recent-account")[0])).toBe("Recent keeps the last 500 sessions you opened from Kontor on this host and device, with no age limit: 15 kept · 13 shown · 1 hidden by search, scope or filters · 1 not found in this host's current list. Native sidebar opens and other devices are not included.");
+    expect(textOf(byTestID("sessions-recent-account")[0])).toBe("Recent keeps the last 500 sessions opened from Kontor or shown in the focused pane while Kontor's sidebar is visible, on this host and device, with no age limit: 15 kept · 13 shown · 1 hidden by search, scope or filters · 1 not found in this host's current list. Other devices are not included.");
     harness.unmount(); patchSessionView("host-a", { sort: "title" }); mount();
     expect(textOf(byTestID("sessions-applied-filters")[0])).toContain("not open order");
     expect(listedIds()[0]).toBe("delta-error");

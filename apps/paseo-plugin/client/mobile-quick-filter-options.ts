@@ -8,7 +8,7 @@ export const QUICK_FILTER_ICONS: Record<StatusFilter, string> = {
 };
 
 export const QUICK_FILTER_MEANINGS: Record<StatusFilter, string> = {
-  recent: "Sessions you opened from Kontor on this host and device, most recent first, whatever their state. It keeps the last 500. Native sidebar opens and other devices are not included.",
+  recent: "Sessions opened from Kontor or shown in the focused pane while Kontor's sidebar is visible, on this host and device, most recent first, whatever their state. It keeps the last 500. Other devices are not included.",
   activity: "Sessions with a recorded prompt or running turn, newest first. Renames, metadata updates and Mark as unread never count; Paseo records no time for a turn's end.",
   current: "Native-state visibility: running, starting, idle and input-waiting sessions. Provider history is not verified. All includes closed and error sessions; unknown availability stays visible.",
   all: "All sessions in the current search and scope.",

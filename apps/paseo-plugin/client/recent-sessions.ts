@@ -3,10 +3,11 @@ import { isArchivedSession, type DirectoryEntry } from "./session-directory";
 import type { ProfileStorage } from "./viewer-profile";
 
 /**
- * Recent records user opens accepted by native navigation from Kontor, per host and app storage profile.
- * It keeps the last 500 distinct sessions opened, with no age limit; visits an older build trimmed are not recoverable.
+ * Recent records, per host and app storage profile, user opens accepted by native navigation from Kontor and the session
+ * the focused pane shows while Kontor's sidebar view is mounted (sidebar-view.tsx), whatever opened it.
+ * It keeps the last 500 distinct sessions visited, with no age limit; visits an older build trimmed are not recoverable.
  * Only opaque session IDs and times are stored; titles and places are read live from the directory.
- * shortcut: native sidebar views and other devices need a public host view-event/history API.
+ * shortcut: sessions shown while that view is not mounted, and other devices, need a public host view-event/history API.
  */
 export const RECENT_KEPT = 500;
 export const RECENT_SHOWN = 8;

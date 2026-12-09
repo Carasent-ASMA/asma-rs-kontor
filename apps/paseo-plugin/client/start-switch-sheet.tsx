@@ -135,7 +135,7 @@ export function persistenceNote(persistence: RecentState["persistence"]): string
   return null;
 }
 
-const COVERAGE = "Opened from Kontor · this host and app profile only. Native sidebar opens and other devices are not included.";
+const COVERAGE = "Opened from Kontor or shown in the focused pane while Kontor's sidebar is visible · this host and app profile only. Other devices are not included.";
 const stateHelp = (status: StatusFilter, count: SessionStateCount | undefined) => `${quickFilterLabel(status)} · ${count?.label ?? "count unknown"}. ${QUICK_FILTER_MEANINGS[status]}`;
 
 /** Kontor's state toolbar, with Kontor at the end in place of Filters; Filter holds every state and shows one chosen there (ASMA-8851-D2). */
