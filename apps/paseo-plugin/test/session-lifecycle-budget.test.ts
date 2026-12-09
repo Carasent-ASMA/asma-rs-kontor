@@ -5,7 +5,7 @@ import { setImmediate as realSetImmediate, setTimeout as realSetTimeout } from "
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult } from "@getpaseo/client";
 import { createLifecycleService, type LifecycleClient } from "../server/session-lifecycle";
-import { DEFAULT_RECOVERY_TARGET as target, LIFECYCLE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY } from "../shared/session-lifecycle";
+import { DEFAULT_RECOVERY_TARGET as target, LIFECYCLE_BUDGET_MS, LIFECYCLE_EXECUTE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY } from "../shared/session-lifecycle";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -141,12 +141,29 @@ describe("lifecycle RPC budget", () => {
 
     for (const value of selected) {
       const before = fake.counts().listCalls, started = Date.now();
-      const { value: row, answeredAt } = await answerWithin(service.execute(review.id, value.id), LIFECYCLE_BUDGET_MS);
+      const { value: row, answeredAt } = await answerWithin(service.execute(review.id, value.id), LIFECYCLE_EXECUTE_BUDGET_MS);
       expect(row.outcome).toBe("archived");
-      expect(answeredAt - started).toBeLessThanOrEqual(LIFECYCLE_BUDGET_MS);
+      expect(answeredAt - started).toBeLessThanOrEqual(LIFECYCLE_EXECUTE_BUDGET_MS);
       expect(fake.counts().listCalls - before).toBeLessThanOrEqual(1);
     }
-    expect(fake.list).toHaveBeenCalledTimes(1 + 6);
+    // One preview walk, then one shared walk for the whole batch.
+    expect(fake.list).toHaveBeenCalledTimes(2);
+  });
+
+  it("dispatches when two slow pre-dispatch reads fit the larger execute wall", async () => {
+    vi.useFakeTimers();
+    const fake = slowClient([agent("a")], { pageDelayMs: 500, refreshDelayMs: 10_000, archiveDelayMs: 1_000 });
+    const { service } = await setup(fake.client);
+
+    const { value: review } = await answerWithin(service.preview({ action: "archive", scope: "filtered", agentIds: ["a"], target }), LIFECYCLE_BUDGET_MS);
+    const started = Date.now();
+    const { value: row, answeredAt } = await answerWithin(service.execute(review.id, "a"), LIFECYCLE_EXECUTE_BUDGET_MS);
+
+    // Two 10 s pre-dispatch reads plus the 0.5 s walk fit the 25 s working wall, so the archive is sent.
+    expect(fake.archive).toHaveBeenCalledTimes(1);
+    expect(answeredAt - started).toBeLessThanOrEqual(LIFECYCLE_EXECUTE_BUDGET_MS);
+    // The post-archive read also takes 10 s and outlives the wall; the dispatch is still uncertain for reconcile.
+    expect(row.outcome).toBe("uncertain");
   });
 
   it("returns uncertain inside the budget when a native archive outlives it, and writes nothing after answering", async () => {
@@ -156,11 +173,11 @@ describe("lifecycle RPC budget", () => {
 
     const { value: review } = await answerWithin(service.preview({ action: "archive", scope: "filtered", agentIds: ["a"], target }), LIFECYCLE_BUDGET_MS);
     const started = Date.now();
-    const { value: row, answeredAt } = await answerWithin(service.execute(review.id, "a"), LIFECYCLE_BUDGET_MS);
+    const { value: row, answeredAt } = await answerWithin(service.execute(review.id, "a"), LIFECYCLE_EXECUTE_BUDGET_MS);
 
     expect(row.outcome).toBe("uncertain");
     expect(row.message).toMatch(/budget|time/i);
-    expect(answeredAt - started).toBeLessThanOrEqual(LIFECYCLE_BUDGET_MS);
+    expect(answeredAt - started).toBeLessThanOrEqual(LIFECYCLE_EXECUTE_BUDGET_MS);
     const files = await readdir(root);
     const bytes = Object.fromEntries(await Promise.all(files.map(async (name) => [name, await readFile(join(root, name), "utf8")])));
     const receipt = files.find((name) => name.startsWith("result-"));

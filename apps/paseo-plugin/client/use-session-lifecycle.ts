@@ -27,15 +27,20 @@ export function useSessionLifecycle(hostId: string, onChanged: (rows: LifecycleR
   const done = (view: number) => { if (generation.current !== view) return; active.current = false; setBusy(false); setRunning(false); };
   const text = (failure: unknown) => failure instanceof Error ? failure.message : String(failure);
   const fail = (failure: unknown) => setError(text(failure));
-  /** An RPC that outlived its answer may still have saved a review; read it back instead of showing only the failure. */
-  const recover = async (failure: unknown, ids: readonly string[], view: number): Promise<string | null> => {
+  /** An RPC that outlived its answer may still have saved a review; read it back only when it is this request's own. */
+  const recover = async (failure: unknown, ids: readonly string[], requestedAt: string, view: number): Promise<string | null> => {
     const message = text(failure);
+    // A validation or handler failure stays an error; only a transport-shaped failure can leave a review behind.
+    if (!/timed out|timeout|transport|connection|socket|RPC|network/i.test(message)) { fail(failure); return message; }
     try {
       const saved = await read({});
       if (generation.current !== view) return null;
-      if (saved && saved.action === "archive" && ids.every((id) => saved.rows.some((row) => row.id === id))) {
-        setReview(saved); setSelected(saved.rows.map((row) => row.id)); setAction(saved.action);
-        const notice = `${message} The request did not return, so the latest saved review was read back. Check its rows before retrying.`;
+      const requested = [...new Set(ids)].sort(), savedIds = saved ? [...new Set(saved.rows.map((row) => row.id))].sort() : [];
+      const own = !!saved && saved.action === "archive" && Date.parse(saved.createdAt) >= Date.parse(requestedAt) - 5_000;
+      if (own && savedIds.length === requested.length && savedIds.every((id, index) => id === requested[index])) {
+        // Show this request's own review, but never preselect a recovered row: the operator chooses what to retry.
+        setReview(saved); setSelected([]); setAction(saved.action);
+        const notice = `${message} The request did not return, so the latest saved review was read back. Select the rows to retry; nothing was archived.`;
         setError(notice); return notice;
       }
     } catch { /* The original failure is still the answer when the saved review cannot be read. */ }
@@ -50,7 +55,7 @@ export function useSessionLifecycle(hostId: string, onChanged: (rows: LifecycleR
   const prepare = async (action: "archive", scope: LifecycleReview["scope"], ids: string[], confirmArchive = false): Promise<LifecycleRow | string | null> => {
     if (active.current) return null;
     active.current = true; cancel.current = false; setBusy(true); setError(null); setAction(action); setBatch(null);
-    const view = generation.current;
+    const view = generation.current, requestedAt = new Date().toISOString();
     try {
       // Archive takes no route; the review schema still carries one for receipts written before Resume was removed.
       const result = await preview({ action, scope, agentIds: ids, target: DEFAULT_RECOVERY_TARGET });
@@ -67,7 +72,7 @@ export function useSessionLifecycle(hostId: string, onChanged: (rows: LifecycleR
       if (generation.current !== view) return null;
       setReview({ ...result, rows: [row] }); onChanged([row]);
       return row;
-    } catch (failure) { if (generation.current !== view) return null; return recover(failure, ids, view); }
+    } catch (failure) { if (generation.current !== view) return null; return recover(failure, ids, requestedAt, view); }
     finally { done(view); }
   };
   /** One host review of `id` and its active descendants, child-first; it becomes the review `run` archives. Resolves to
@@ -81,7 +86,7 @@ export function useSessionLifecycle(hostId: string, onChanged: (rows: LifecycleR
       if (generation.current !== view) return null;
       setReview(result); setSelected(result.rows.map((row) => row.id));
       return result;
-    } catch (failure) { if (generation.current !== view) return null; return recover(failure, [id], view); }
+    } catch (failure) { if (generation.current !== view) return null; fail(failure); return text(failure); }
     finally { done(view); }
   };
   /**

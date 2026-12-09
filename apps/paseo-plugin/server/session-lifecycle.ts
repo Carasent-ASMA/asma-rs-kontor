@@ -29,7 +29,7 @@ import { createCompleteScheduleReader, type CompleteScheduleReader } from "./pas
 import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, type CreateOutcome } from "../shared/session-create";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import {
-  TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, LIFECYCLE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
+  TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, LIFECYCLE_BUDGET_MS, LIFECYCLE_EXECUTE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
   previewLifecycle, executeLifecycleItem, reconcileLifecycleItem, readLifecycleReview, probeSessionAvailability, readSessionDispositions,
   TAKEOVER_EXTERNAL_BOUNDARIES, TAKEOVER_LIMITS, TAKEOVER_PROMPT, takeoverBriefRefSchema, applyTakeover, checkTakeover, reviewTakeover, takeoverOutcomeSchema, takeoverReviewSchema,
   type LifecycleReview, type LifecycleRow, type RecoveryTarget, type SessionAvailability, type TakeoverOutcome, type TakeoverReview, type TakeoverReviewInput, type UnresolvedRef,
@@ -64,6 +64,12 @@ async function withinBudget<T>(promise: Promise<T>, deadline: number, budgetMs: 
     })]);
   } finally { if (timer) clearTimeout(timer); }
 }
+/** One active-inventory walk per review batch. The snapshot is read-only and expires without a writer. */
+const batchInventories = new Map<string, { at: number; inventory: Agent[]; parents: Set<string> }>();
+const BATCH_INVENTORY_TTL_MS = 30 * 60_000;
+const inventoryCacheKey = (root: string, reviewId: string) => `${root}\0${reviewId}`;
+const parentsIn = (all: Agent[]) => new Set(all.flatMap((agent) => { const parentId = parent(agent); return parentId ? [parentId] : []; }));
+const cacheInventory = (key: string, inventory: Agent[]) => batchInventories.set(key, { at: Date.now(), inventory, parents: parentsIn(inventory) });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const archiveIntentReferenceSchema = z.object({ agentId: z.string(), action: z.literal("archive"), reviewId: z.string().uuid() });
 const fenceSchema = z.object({ reviewId: z.string(), agentId: z.string(), action: z.enum(["resume", "archive", "takeover"]), phase: z.string(), fingerprint: z.string() });
@@ -216,8 +222,9 @@ async function inventory(client: { agents: Pick<LifecycleClient["agents"], "list
 }
 
 /** Host-local durable intents. An interrupted/unknown dispatch is held, never replayed. */
-export function createLifecycleService(client: LifecycleClient, root: string, options: { budgetMs?: number; readConcurrency?: number } = {}) {
+export function createLifecycleService(client: LifecycleClient, root: string, options: { budgetMs?: number; executeBudgetMs?: number; readConcurrency?: number } = {}) {
   const budgetMs = options.budgetMs ?? LIFECYCLE_BUDGET_MS;
+  const executeBudgetMs = options.executeBudgetMs ?? LIFECYCLE_EXECUTE_BUDGET_MS;
   const readConcurrency = Math.max(1, options.readConcurrency ?? LIFECYCLE_READ_CONCURRENCY);
   const ready = () => mkdir(root, { recursive: true, mode: 0o700 });
   const reviewPath = (id: string) => join(root, `${id}.json`);
@@ -532,8 +539,8 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
     return result;
   }
   async function execute(reviewId: string, agentId: string): Promise<LifecycleRow> {
-    const deadline = budgetDeadline(budgetMs), expired = () => Date.now() >= deadline;
-    const guard = () => { if (expired()) throw new BudgetExceeded(`The ${budgetMs} ms archive execute budget ran out. Nothing further was written or dispatched.`); };
+    const deadline = budgetDeadline(executeBudgetMs), expired = () => Date.now() >= deadline;
+    const guard = () => { if (expired()) throw new BudgetExceeded(`The ${executeBudgetMs} ms archive execute budget ran out. Nothing further was written or dispatched.`); };
     const review = await read(reviewId);
     const row = review?.rows.find((entry) => entry.id === agentId);
     if (!review || !row) throw new Error("Exact session ID is not in this review.");
@@ -573,7 +580,7 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
     const token = randomUUID(), preflight = JSON.stringify({ reviewId, agentId, action: review.action, phase: "preflight", fingerprint: row.fingerprint, token });
     if (expired()) {
       await lock.close().catch(() => {}); await unlink(lockPath).catch(() => {});
-      return { ...row, outcome: "blocked", message: `The ${budgetMs} ms archive execute budget ran out before the preflight fence was written. Nothing was dispatched.` };
+      return { ...row, outcome: "blocked", message: `The ${executeBudgetMs} ms archive execute budget ran out before the preflight fence was written. Nothing was dispatched.` };
     }
     await lock.writeFile(preflight); await lock.sync(); await lock.close();
     let ours = preflight;
@@ -586,17 +593,32 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       try { await readFile(doneFile, "utf8"); throw new Error("This exact session revision already has a dispatched action. Reconcile its receipt before another action."); }
       catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error; }
       const agent = client.agents.ref(agentId);
-      const observed = await withinBudget(observe(agentId), deadline, budgetMs); row.availability = observed.availability;
+      const observed = await withinBudget(observe(agentId), deadline, executeBudgetMs); row.availability = observed.availability;
       if (!observed.agent) throw new Error(observed.availability.reason);
       const found = { agent: observed.agent };
       alreadyArchived = archivedMembership(found.agent);
       if (found.agent.archivedAt != null) throw new Error(alreadyArchived ? "Already archived on this host. No archive request was sent." : "Archive is recorded but runtime retirement is not confirmed. Check the existing native outcome; no duplicate request was sent.");
       if (archiveRevision(found.agent) !== row.fingerprint) throw new Error("Session changed or disappeared while review was open. Nothing dispatched; create a fresh review.");
-      const all = await withinBudget(inventory(client), deadline, budgetMs);
+      const cacheKey = inventoryCacheKey(root, reviewId), cached = batchInventories.get(cacheKey), now = Date.now();
+      let all: Agent[];
+      if (cached && now - cached.at < BATCH_INVENTORY_TTL_MS) {
+        all = cached.inventory;
+        // A child can attach after the batch walk. A session the batch knows is a parent gets a fresh walk before
+        // dispatch; leaf sessions share the batch walk. This keeps the child-cascade check meaningful without a walk
+        // for every leaf item.
+        if (cached.parents.has(agentId)) {
+          all = await withinBudget(inventory(client), deadline, executeBudgetMs);
+          cacheInventory(cacheKey, all);
+        }
+      } else {
+        for (const [key, entry] of batchInventories) if (now - entry.at >= BATCH_INVENTORY_TTL_MS) batchInventories.delete(key);
+        all = await withinBudget(inventory(client), deadline, executeBudgetMs);
+        cacheInventory(cacheKey, all);
+      }
       const current = lifecycleRow(found.agent, all);
       if (!current.eligible || current.children.length) throw new Error(current.reason);
       // Final read; nothing slow runs between the child walk and this read.
-      const latest = await withinBudget(observe(agentId), deadline, budgetMs); row.availability = latest.availability;
+      const latest = await withinBudget(observe(agentId), deadline, executeBudgetMs); row.availability = latest.availability;
       if (!latest.agent) throw new Error(latest.availability.reason);
       const final = { agent: latest.agent };
       alreadyArchived = archivedMembership(final.agent);
@@ -614,9 +636,9 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       {
         // A rejected reply can follow a persisted archive, so read before classifying. A rejection is untyped here:
         // a lost acknowledgement looks the same as a close error, so neither is reported as a proven close failure.
-        const reply = await withinBudget(agent.archive().then((receipt) => ({ receipt }), (error: unknown) => ({ error })), deadline, budgetMs);
+        const reply = await withinBudget(agent.archive().then((receipt) => ({ receipt }), (error: unknown) => ({ error })), deadline, executeBudgetMs);
         if ("receipt" in reply && "agentId" in reply.receipt && reply.receipt.agentId !== agentId) throw new Error("Archive acknowledgement identified another session. Check native outcome; no retry was made.");
-        const observedAfter = await withinBudget(observe(agentId), deadline, budgetMs); row.availability = observedAfter.availability;
+        const observedAfter = await withinBudget(observe(agentId), deadline, executeBudgetMs); row.availability = observedAfter.availability;
         const after = observedAfter.agent;
         if ("error" in reply && !archivedMembership(after)) throw new Error(active(after) ? "Archive not confirmed: the session still reports activity." : `Archive not confirmed: ${errorText(reply.error)}`);
         if (!archivedMembership(after)) throw new Error("Archive returned, but an exact-ID read does not show this session archived and inactive. Check again; do not retry the request.");
@@ -644,6 +666,12 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
         row.availability = { ...row.availability!, localRemoval: true };
         row.message = "No native record exists for this exact ID on this host. A local stale-row removal was recorded; no daemon archive was performed.";
       }
+    }
+    // The batch walk is shared; a settled archive is no longer an active child for the next item.
+    if (row.outcome === "archived" || row.outcome === "already_archived" || row.outcome === "absent") {
+      const key = inventoryCacheKey(root, reviewId), entry = batchInventories.get(key);
+      // Keep the batch walk's parent set: a parent whose child just archived can still gain a new child.
+      if (entry) batchInventories.set(key, { ...entry, at: Date.now(), inventory: entry.inventory.filter((agent) => agent.id !== agentId) });
     }
     const written = JSON.stringify({ reviewId, agentId, action: review.action, phase: row.runtime === "unconfirmed" ? "unconfirmed" : row.outcome, fingerprint: row.fingerprint, message: row.message, token });
     const done = async () => { if (dispatchStarted) { guard(); await writeFile(join(root, `done-${hash(`${agentId}:${row.fingerprint}`)}.json`), JSON.stringify(row), { mode: 0o600 }); } };

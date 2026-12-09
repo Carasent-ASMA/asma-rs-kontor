@@ -2527,13 +2527,19 @@ and parent archive may be archived by the host with its parent, even if unselect
 The host exposes no atomic precondition to prevent this concurrent-child cascade.
 
 Requests remain sequential, with the existing durable per-session fences and
-exact-ID readback. Each preview and execute item is bounded to 20 seconds inside
-the host's 30-second plugin request limit. Preview reads selected sessions with
-at most four exact reads in flight; a read that has not finished by the wall is
-returned as unknown, not verified and not eligible, and is never dispatched.
-Execute keeps its exact pre-dispatch reads and one active-inventory walk per
-item (about half a second on a roughly 700-session host, so the walk is cheap
-relative to the reads); a native archive that outlives the wall returns
+exact-ID readback. Preview and reconcile are bounded to 20 seconds and execute
+items to 26 seconds, inside the host's 30-second plugin request limit. Preview
+reads selected sessions with at most four exact reads in flight; a read that
+has not finished by the wall is returned as unknown, not verified and not
+eligible, and is never dispatched. Execute keeps its exact pre-dispatch reads
+and its own 26-second wall because it reads the session twice before dispatch.
+A batch shares one active-inventory walk in the plugin process (about half a
+second on a roughly 700-session host) for sessions the walk knows are leaves; a
+session the batch walk knows is a parent gets a fresh walk before dispatch, so a
+child attached after the batch walk still blocks that parent's archive. A leaf
+that gains a child after the batch walk can still be archived by the host with
+it; the same non-atomic window already exists between the final child check and
+the parent archive. A native archive that outlives the wall returns
 `uncertain`, which **Refresh status** reconciles, and nothing is written after
 the handler answers.
 **Stop before next session** lets the current request settle; it does not undo
