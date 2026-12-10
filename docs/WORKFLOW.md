@@ -14,6 +14,22 @@ closeout rules.
 | **Paseo-direct** (default) | `orchestration: paseo` | A coordinator seat through the plan, the tracker, the project CLI and the runtime | The full method, checked by procedure and evidence |
 | **Kontor-governed** (opt-in) | `orchestration: kontor` | `kontord`, with the same coordinator roles around it | The full method, enforced deterministically by the daemon |
 
+The written surface spellings are defined once in the consuming project's
+orchestration configuration — in ASMA, `config/orchestration/orchestration.yml`,
+`orchestration_surface` block — and this pack reuses those spellings without
+redefining divergent ones ([GLOSSARY.md](GLOSSARY.md#orchestration-surface-spellings)).
+New or explicitly amended plans write the plan field `orchestration: paseo` or
+`orchestration: kontor`, the matching plan marker `Orchestration: paseo` or
+`Orchestration: kontor`, and the tracker label: none for Paseo-direct,
+`orchestration-kontor` for Kontor-governed. The legacy field values
+`paseo-direct` and `kontor-governed`, the legacy marker
+`Orchestration: kontor-governed` and the legacy tracker label
+`kontor-governed` are accepted on read only, during a dual-accept window;
+writers write only the canonical forms above. The window ends only after a
+tracker sweep proves that no epic still carries the legacy label — as of
+2026-12-10, root verified zero such epics in ASMA Jira. That is as-of
+evidence, not a permanent fact.
+
 `workflow: kontor | free` is independent of the surface. `workflow: free` keeps
 the safety floor and any named workflow piece, and drops the remaining
 obligations. `workflow: free` with `orchestration: kontor` is not a valid
@@ -28,8 +44,9 @@ combination.
 - **Paseo-direct** runs the workflow without a daemon. `kontord` unavailability
   never blocks it.
 - **Kontor-governed** runs the workflow through `kontord`. An epic is governed
-  only when the plan states the governed surface and the tracker epic carries
-  the matching governance marker.
+  only when the plan states `orchestration: kontor` and `Orchestration: kontor`
+  and the tracker epic carries the `orchestration-kontor` label (legacy
+  spellings accepted on read only, as above).
 
 In prose, write **Kontor** for the method, **Kontor-governed** for the surface,
 and **`kontord`** for the daemon. The shared value `kontor` appears in two plan

@@ -14,10 +14,32 @@ documents link to them instead of restating them.
 | **`kontord`** | The optional deterministic Rust control plane: daemon, store, `/v1` API, MCP server, CLI and console. | Kontor (bare); the workflow |
 | **Orchestration surface** | How an epic runs the workflow: **Paseo-direct** or **Kontor-governed**. Resolved before kickoff. | workflow definition; runtime; mode |
 | **Paseo-direct** (`orchestration: paseo`) | The workflow run by agents through Paseo, the plan, the tracker and the project CLI, without a daemon. The default. | a lesser workflow; legacy mode |
-| **Kontor-governed** (`orchestration: kontor`) | The workflow run through `kontord`, which owns the task graph, admission, evidence and tracker projection deterministically. Requires the plan marker and the tracker governance marker. | the workflow itself; Kontor (bare) |
+| **Kontor-governed** (`orchestration: kontor`) | The workflow run through `kontord`, which owns the task graph, admission, evidence and tracker projection deterministically. Requires the plan marker `Orchestration: kontor` and the tracker label `orchestration-kontor`; legacy spellings are accepted on read only (see [spellings](#orchestration-surface-spellings)). | the workflow itself; Kontor (bare) |
 | **`workflow: kontor \| free`** | Whether the epic follows the Kontor workflow at all. `free` keeps the safety floor and any named workflow piece. | the surface |
 | **Safety floor** | The rules that hold in every workflow and are never switched off: the tracker stays in the project's configured tracker project; never overwrite another person's work, one writer per branch; no force-push and no ruleset bypass; every check the repository defines must pass; merge only on the configured owner's command, the pull request author's configured merge order, or the owner's explicit configured automatic-merge grant, always through the shared merge gate; no secrets in files; every pull request is reviewed. Secrets stay references and the public tree carries only public material. | optional guardrails |
 | **Workflow piece** | A named procedure used on its own — a review, a committee, a takeover, a handoff, a plan hardening, a decision record. It brings its own rules only while it runs. | workflow stage; mandatory step |
+
+### Orchestration surface spellings
+
+The surface vocabulary is defined once in the consuming project's
+orchestration configuration — in ASMA,
+`config/orchestration/orchestration.yml`, `orchestration_surface` block — and
+the pack reuses those spellings without redefining divergent ones:
+
+| Layer | Paseo-direct | Kontor-governed |
+| --- | --- | --- |
+| Plan field | `orchestration: paseo` | `orchestration: kontor` |
+| Plan marker | `Orchestration: paseo` | `Orchestration: kontor` |
+| Tracker label | *(none)* | `orchestration-kontor` |
+
+Legacy spellings — the field values `paseo-direct` and `kontor-governed`, the
+marker `Orchestration: kontor-governed` and the tracker label
+`kontor-governed` — are accepted on read only, during a dual-accept window;
+writers write only the canonical forms above. The window ends only after a
+tracker sweep proves that no epic still carries the legacy label; as of
+2026-12-10, root verified zero such epics in ASMA Jira. That is as-of
+evidence, not a permanent fact. **Paseo-direct** and **Kontor-governed** in
+prose are surface display names, not written field, marker or label values.
 
 ### The `kontor` value
 

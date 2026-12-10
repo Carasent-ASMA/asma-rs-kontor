@@ -10,7 +10,7 @@ or full policy bodies into the package or brief.
 | Field | Requirement |
 | --- | --- |
 | Procedure revision | Exact git SHA (or pinned revision id) of the skill file used: `seat-handoff` for a transition, `seat-takeover` for a takeover |
-| Orchestration surface | `paseo-direct` or `kontor-governed`, per the [surface rule](../../epic-orchestration/references/orchestration-surface-transition.md#orchestration-surface-transition-rule) |
+| Orchestration surface | `orchestration: paseo` (Paseo-direct) or `orchestration: kontor` (Kontor-governed), per the [surface rule](../../epic-orchestration/references/orchestration-surface-transition.md#orchestration-surface-transition-rule); legacy spellings (`paseo-direct`, `kontor-governed`) are read-only |
 | Selected workflow | Pinned workflow/plan revision id or commit SHA the transition or takeover runs under |
 | Policy provenance | Selected policy source references: path + content hash (for example the activated orchestration bundle hash or an explicit last-valid snapshot id recorded in plan evidence) |
 | Fleet selection and readback | Exact fleet location/hash and selection evidence, role/slot binding, resolved provider/account route/model/effort and observed runtime values; apply [selected fleet enforcement](../../epic-orchestration/references/fleet-selection.md) before accepting the receiving seat |
