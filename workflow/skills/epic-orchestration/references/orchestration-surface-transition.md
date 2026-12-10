@@ -16,20 +16,33 @@ dated commit, the default orchestration surface is **Paseo-direct**, and
   follows, is in the [workflow guide](../../../../docs/WORKFLOW.md#the-kontor-workflow).
   What a bare "Kontor" means is in the
   [glossary](../../../../docs/GLOSSARY.md#the-kontor-value).
-- **Plan spelling and compatibility.** New or explicitly amended plans state
-  `orchestration: paseo` or `orchestration: kontor`, with the selected value and
-  an italic explanation near the start. `paseo` maps to Paseo-direct; older
-  `paseo-direct` and `kontor-governed` values retain their meanings. A missing
-  field remains Paseo-direct. A `kontor` plan also retains
-  `Orchestration: kontor-governed` and the paired tracker label below; the short
-  field alone does not activate governance or transfer a live run. This
-  documentation does not change existing runtime parsers or pins.
+- **Plan spelling and compatibility.** The surface vocabulary — plan field
+  values, plan markers and tracker labels — is defined once in the consuming
+  project's orchestration configuration
+  (`config/orchestration/orchestration.yml`, `orchestration_surface` block);
+  this pack reuses those spellings and does not redefine divergent ones. New
+  or explicitly amended plans state `orchestration: paseo` or
+  `orchestration: kontor`, with the selected value and an italic explanation
+  near the start, and write the matching marker `Orchestration: paseo` or
+  `Orchestration: kontor`. `paseo` maps to Paseo-direct; the older
+  `paseo-direct` and `kontor-governed` field values and the legacy marker
+  `Orchestration: kontor-governed` retain their meanings on read only. A
+  missing field remains Paseo-direct. A `kontor` plan also carries the paired
+  tracker label below; the short field alone does not activate governance or
+  transfer a live run. This documentation does not change existing runtime
+  parsers or pins.
 - **Workflow field.** `workflow: kontor | free` (default `kontor`) is
   independent of the surface; `workflow: free` with `orchestration: kontor` is
   forbidden. Follow the [workflow field](../../../../docs/WORKFLOW.md#1-words-before-rules).
 - **Marker.** An epic is Kontor-governed when its tracker epic carries the
-  label `kontor-governed` **and** its plan states `Orchestration:
-  kontor-governed` in the frontmatter or first section. Either alone is a
+  label `orchestration-kontor` **and** its plan states `Orchestration: kontor`
+  in the frontmatter or first section. The legacy label `kontor-governed` and
+  the legacy marker `Orchestration: kontor-governed` are accepted on read
+  only, during a dual-accept window; writers write only the canonical label
+  and marker. The window ends only after a tracker sweep proves that no epic
+  still carries the legacy label — as of 2026-12-10, a tracker sweep verified
+  zero such epics; that is as-of evidence, not a permanent fact.
+  Paseo-direct carries no tracker governance label. Either element alone is a
   request to add the other, not a selection; the word "Kontor" or a feature
   hosted in the Kontor app selects nothing. Everything else, including every
   epic that predates this rule and has no live `kontord` run, is Paseo-direct.
