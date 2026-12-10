@@ -29,8 +29,9 @@
 
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use kontor_core::DomainError;
 use kontor_core::calendar::{ExecutionAuthorization, TimeRange, WorkScope};
 use kontor_core::id::{
     AccountProfileId, AgentRunId, AggregateRevision, CanonicalDocument, CommandReceiptId,
@@ -46,21 +47,25 @@ use kontor_core::repository::{
     NewProject, NewTask, NewTeamRun, ProjectRepository, RepositoryError, RunClosure, RunRepository,
     SpecRepository, TeamRunClosure,
 };
-use kontor_core::spec::{BudgetBounds, RoleAuthority, TeamRunSnapshot, TeamTemplateRevision};
+use kontor_core::spec::{
+    BudgetBounds, HoldLiftCondition, HoldReasonCode, RoleAuthority, TeamRunSnapshot,
+    TeamTemplateRevision,
+};
 use kontor_core::state::{
     DesiredRunState, RunLifecycle, TaskState, TeamEvidenceSource, TeamTerminalEvidence,
     TerminalEvidence, TerminalEvidenceSource, TerminalOutcome,
 };
-use kontor_scheduler::model::{AuthorizationBudget, AuthorizationEvidence};
+use kontor_scheduler::model::{AuthorizationBudget, AuthorizationEvidence, covering_authority};
 use kontor_scheduler::{
     AdmissionEventId, AdmittedCandidate, CalendarAdmission, CapacityConfig, CapacityLimitKind,
     CapacitySnapshot, OrderingInputs, RejectionCode, RejectionEvidence,
 };
 use kontor_store::{
-    AdmissionCommit, AdmissionScanKey, LeaseEventKind, LeaseRelease, LeaseRenewal,
-    RecordedRejection, SqliteStore,
+    AdmissionCommit, AdmissionOutcome, AdmissionScanKey, AuthorizationRevocation, LeaseEventKind,
+    LeaseRelease, LeaseRenewal, NewHoldTerms, RecordedRejection, SqliteStore,
 };
 use rusqlite::Connection;
+use rusqlite::types::Value;
 use tempfile::TempDir;
 
 // ---------------------------------------------------------------------------
@@ -147,6 +152,71 @@ struct Scope {
     authorization: ExecutionAuthorizationId,
 }
 
+/// The local receipt and the grant are distinct durable rows even in a fixture.
+struct FixtureGrant {
+    id: ExecutionAuthorizationId,
+    scope: WorkScope,
+    budget: BudgetBounds,
+    end: Timestamp,
+    intent: CanonicalDocument,
+}
+
+impl FixtureGrant {
+    fn omitted(id: ExecutionAuthorizationId, scope: WorkScope) -> Self {
+        Self {
+            id,
+            scope,
+            budget: BudgetBounds::unconstrained(),
+            end: at("2026-08-13T00:00:00Z"),
+            intent: CanonicalDocument::from_value(&serde_json::json!({
+                "schema_version": 1,
+                "operation": "execution_arm",
+                "budget": null,
+                "budget_omission_version": 1,
+            }))
+            .expect("the fixture proves omitted budget"),
+        }
+    }
+
+    fn record(&self, store: &SqliteStore, owner: &Scope, label: &str) {
+        let capability_receipt = CommandReceiptId::generate();
+        store
+            .record_intent(&NewCommandIntent {
+                project_id: owner.project,
+                receipt_id: capability_receipt,
+                idempotency_key: IdempotencyKey::parse(&format!("{label}-authorize"))
+                    .expect("a valid key"),
+                kind: CommandKind::AuthorizeExecution,
+                target: self.scope.aggregate(owner.project),
+                target_revision: AggregateRevision::INITIAL,
+                intent: self.intent.clone(),
+                payload: document("authorize-payload"),
+                desired: None,
+                not_before: now(),
+                created_at: now(),
+            })
+            .expect("the capability receipt is recorded");
+
+        store
+            .insert_authorization(&ExecutionAuthorization {
+                id: self.id,
+                project_id: owner.project,
+                scope: self.scope,
+                selected_tasks: Vec::new(),
+                allowed_start: TimeRange {
+                    start: at("2026-08-12T00:00:00Z"),
+                    end: self.end,
+                },
+                max_concurrency: 50,
+                budget: self.budget,
+                created_by: owner.account,
+                capability_receipt,
+                created_at: now(),
+            })
+            .expect("the authorization is stored");
+    }
+}
+
 impl Harness {
     fn new() -> Self {
         let directory = support::state_root();
@@ -156,6 +226,14 @@ impl Harness {
             _directory: directory,
             store,
         }
+    }
+
+    fn reopen(self) -> Self {
+        let Self { _directory, store } = self;
+        drop(store);
+        let store = SqliteStore::open(&_directory.path().join("kontor.db"))
+            .expect("the disposable store reopens");
+        Self { _directory, store }
     }
 
     fn raw(&self) -> Connection {
@@ -170,7 +248,25 @@ impl Harness {
     /// A project with a goal, an account, a team template and an authorization
     /// that arms every task in it.
     fn scope(&self, label: &str) -> Scope {
-        let project = ProjectId::generate();
+        let scope = self.unarmed_scope(label);
+        FixtureGrant::omitted(scope.authorization, WorkScope::Project).record(
+            &self.store,
+            &scope,
+            label,
+        );
+        scope
+    }
+
+    fn unarmed_scope(&self, label: &str) -> Scope {
+        self.unarmed_scope_with_ids(label, ProjectId::generate(), None)
+    }
+
+    fn unarmed_scope_with_ids(
+        &self,
+        label: &str,
+        project: ProjectId,
+        authorization: Option<ExecutionAuthorizationId>,
+    ) -> Scope {
         self.store
             .create_project(&NewProject {
                 id: project,
@@ -227,65 +323,20 @@ impl Harness {
             .insert_team_template(project, &template)
             .expect("the template is stored");
 
-        // An authorization is receipt-backed: the capability receipt has to be a
-        // real `authorize_execution` command against this scope, so the fixture
-        // records one rather than inventing an id.
-        let capability_receipt = CommandReceiptId::generate();
-        self.store
-            .record_intent(&NewCommandIntent {
-                project_id: project,
-                receipt_id: capability_receipt,
-                idempotency_key: IdempotencyKey::parse(&format!("{label}-authorize"))
-                    .expect("a valid key"),
-                kind: CommandKind::AuthorizeExecution,
-                target: AggregateRef::Project {
-                    project_id: project,
-                },
-                target_revision: AggregateRevision::INITIAL,
-                intent: CanonicalDocument::from_value(&serde_json::json!({
-                    "schema_version": 1,
-                    "operation": "execution_arm",
-                    "budget": null,
-                    "budget_omission_version": 1,
-                }))
-                .expect("the fixture proves omitted budget"),
-                payload: document("authorize-payload"),
-                desired: None,
-                not_before: now(),
-                created_at: now(),
-            })
-            .expect("the capability receipt is recorded");
-
-        let authorization = ExecutionAuthorizationId::generate();
-        self.store
-            .insert_authorization(&ExecutionAuthorization {
-                id: authorization,
-                project_id: project,
-                scope: WorkScope::Project,
-                selected_tasks: Vec::new(),
-                allowed_start: TimeRange {
-                    start: at("2026-08-12T00:00:00Z"),
-                    end: at("2026-08-13T00:00:00Z"),
-                },
-                max_concurrency: 50,
-                budget: BudgetBounds::unconstrained(),
-                created_by: account,
-                capability_receipt,
-                created_at: now(),
-            })
-            .expect("the authorization is stored");
-
         Scope {
             project,
             mission,
             account,
             template,
-            authorization,
+            authorization: authorization.unwrap_or_else(ExecutionAuthorizationId::generate),
         }
     }
 
     fn task(&self, scope: &Scope, title: &str, state: TaskState) -> TaskId {
-        let task = TaskId::generate();
+        self.task_with_id(scope, title, state, TaskId::generate())
+    }
+
+    fn task_with_id(&self, scope: &Scope, title: &str, state: TaskState, task: TaskId) -> TaskId {
         self.store
             .create_task(&NewTask {
                 id: task,
@@ -628,46 +679,113 @@ fn an_admission_writes_the_run_the_lease_the_intent_and_the_decision_together() 
     );
 }
 
-/// The exact 2026-08-19 QNR admission evidence shape remains readable by the
-/// supported exact-resume lookup.
-///
-/// This fixture is intentionally copied from the immutable live event rather
-/// than regenerated from today's Rust type. It proves the legacy record itself
-/// carries no `MiniProjectId`; the incident's invariant error came from runtime
-/// fleet selection after recovery, not from decoding this evidence.
-#[test]
-fn exact_recovery_decodes_the_durable_qnr_admission_shape() {
-    let harness = Harness::new();
-    let scope = harness.scope("qnr-recovery-fixture");
-    let task = harness.task(&scope, "Recovery fixture host", TaskState::Ready);
-    let admitted = harness.admitted(&scope, task, None, None);
-    let peers = BTreeSet::new();
-    let parts = Parts::new("qnr-recovery-fixture");
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+fn qnr_recovery_fixture() -> (serde_json::Value, AdmittedCandidate) {
+    let archive: serde_json::Value = serde_json::from_str(include_str!(
         "fixtures/scheduler/qnr-v2-2026-08-19-admission.json"
     ))
     .expect("the copied QNR admission is JSON");
-    let mut request = commit(&scope, &admitted, &peers, &parts, &scope.template, now());
-    request.evidence = CanonicalDocument::from_value(&fixture)
+    let historical = serde_json::from_value(archive["admitted"].clone())
+        .expect("the historical candidate has typed admission identities");
+    (archive, historical)
+}
+
+fn qnr_recovery_scope(harness: &Harness, historical: &AdmittedCandidate) -> Scope {
+    let scope = harness.unarmed_scope_with_ids(
+        "qnr-recovery-fixture",
+        historical.project_id,
+        Some(
+            historical
+                .authorization_id
+                .expect("the historical event names its grant"),
+        ),
+    );
+    // This synthetic receipt seeds the disposable host. The archived evidence
+    // itself carries no original arming receipt.
+    FixtureGrant::omitted(scope.authorization, WorkScope::Project).record(
+        &harness.store,
+        &scope,
+        "qnr-recovery-fixture",
+    );
+    scope
+}
+
+fn record_qnr_recovery_fixture(
+    harness: &Harness,
+    scope: &Scope,
+    task: TaskId,
+    archive: &serde_json::Value,
+) -> Parts {
+    let host = harness.admitted(scope, task, None, None);
+    let peers = BTreeSet::new();
+    let parts = Parts::new("qnr-recovery-fixture");
+    let mut request = commit(scope, &host, &peers, &parts, &scope.template, now());
+    request.evidence = CanonicalDocument::from_value(archive)
         .expect("the copied QNR admission is a canonical document");
-    harness
+    let outcome = harness
         .store
         .admit_candidate(&request)
         .expect("the fixture-hosting admission commits");
+    assert_eq!(outcome.receipt.idempotency_key, parts.launch_key);
+    assert_eq!(outcome.receipt.id, parts.receipt);
+    parts
+}
+
+/// Decode the copied QNR admission through its exact historical join keys.
+#[test]
+fn exact_recovery_decodes_the_durable_qnr_admission_shape() {
+    let (archive, historical) = qnr_recovery_fixture();
+    let harness = Harness::new();
+    let scope = qnr_recovery_scope(&harness, &historical);
+    let task = harness.task_with_id(
+        &scope,
+        "Recovery fixture host",
+        TaskState::Ready,
+        historical.task_id,
+    );
+    let parts = record_qnr_recovery_fixture(&harness, &scope, task, &archive);
 
     let recovered = harness
         .store
         .recoverable_admission(scope.project, parts.team_run, parts.agent_run)
         .expect("the immutable event is readable")
         .expect("the exact run pair resolves");
+    assert_eq!(recovered.admitted.project_id, scope.project);
+    assert_eq!(recovered.admitted.task_id, task);
     assert_eq!(
-        recovered.admitted.task_id,
-        TaskId::parse("01a019c0-eee7-72a1-a8a7-8006a40be8c1").expect("the durable task id")
+        recovered.admitted.authorization_id,
+        Some(scope.authorization)
     );
+    assert_eq!(recovered.admitted, historical);
     assert_eq!(recovered.launch_key, parts.launch_key);
     assert_eq!(
         recovered.admitted.runtime_kind,
         RuntimeKindKey::parse("paseo.agent").expect("the durable runtime kind")
+    );
+
+    assert!(archive["admitted"].get("budget").is_none());
+    let archived_budget =
+        AuthorizationBudget::from_arming_intent(BudgetBounds::unconstrained(), Some(&archive));
+    assert_eq!(archived_budget, AuthorizationBudget::Unknown);
+    assert!(!archived_budget.allows_effects());
+}
+
+#[test]
+fn exact_recovery_refuses_the_durable_qnr_fixture_under_another_task() {
+    let (archive, historical) = qnr_recovery_fixture();
+    let harness = Harness::new();
+    let scope = qnr_recovery_scope(&harness, &historical);
+    let other_task = harness.task(&scope, "Mismatched recovery host", TaskState::Ready);
+    assert_ne!(other_task, historical.task_id);
+    let parts = record_qnr_recovery_fixture(&harness, &scope, other_task, &archive);
+
+    let result =
+        harness
+            .store
+            .recoverable_admission(scope.project, parts.team_run, parts.agent_run);
+    assert_eq!(
+        result,
+        Err(w17_budget_hold()),
+        "the archived task must match the durable host"
     );
 }
 
@@ -2176,6 +2294,652 @@ fn a_reused_launch_key_naming_a_different_task_is_refused() {
         ))
         .expect_err("a reused key with a different target is refused");
     assert!(matches!(error, RepositoryError::Domain(_)), "{error:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Receipt-backed W17 admission controls
+// ---------------------------------------------------------------------------
+
+type AdmissionRows = BTreeMap<&'static str, Vec<Vec<Value>>>;
+
+fn w17_snapshot(connection: &Connection, label: &str) -> AdmissionRows {
+    let mut snapshot = BTreeMap::new();
+    for table in [
+        "tasks",
+        "execution_authorizations",
+        "execution_authorization_tasks",
+        "execution_authorization_revocations",
+        "execution_hold_conditions",
+        "team_runs",
+        "agent_runs",
+        "command_receipts",
+        "command_targets",
+        "command_outbox",
+        "scheduler_admission_events",
+        "resource_leases",
+        "lease_events",
+        "runtime_events",
+    ] {
+        let mut query = connection
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .expect("a fixture table can be read");
+        let columns = query.column_count();
+        let rows = query
+            .query_map([], |row| (0..columns).map(|index| row.get(index)).collect())
+            .expect("the fixture rows can be queried")
+            .collect::<rusqlite::Result<_>>()
+            .expect("all the fixture rows are readable");
+        snapshot.insert(table, rows);
+    }
+    println!("W17-SNAPSHOT {label} {snapshot:?}");
+    snapshot
+}
+
+fn w17_admission(harness: &Harness, scope: &Scope) -> AdmittedCandidate {
+    let task = harness.task(scope, "W17 guarded task", TaskState::Ready);
+    harness.admitted(
+        scope,
+        task,
+        Some(module("w17.admission")),
+        Some(name("/trees/w17-admission")),
+    )
+}
+
+fn w17_budget_hold() -> RepositoryError {
+    DomainError::MissingEvidence {
+        subject: "ExecutionBudget",
+        rule: "the admission lacks proven omission or complete consumed usage and proposed charge",
+    }
+    .into()
+}
+
+#[test]
+fn w17_guard_a1_requires_proven_omission_before_admission() {
+    use serde_json::json;
+
+    let bounded = BudgetBounds {
+        max_tokens: 10,
+        max_commands: 2,
+        max_duration_seconds: 3,
+        max_cost: Money {
+            minor_units: 4,
+            currency: CurrencyCode::parse("USD").unwrap(),
+        },
+    };
+    for (label, limits, intent, omission) in [
+        (
+            "omitted",
+            BudgetBounds::unconstrained(),
+            json!({ "schema_version": 1, "operation": "execution_arm",
+                    "budget": null, "budget_omission_version": 1 }),
+            true,
+        ),
+        (
+            "bounded",
+            bounded,
+            json!({ "schema_version": 1, "operation": "execution_arm", "budget": bounded }),
+            false,
+        ),
+        (
+            "legacy",
+            BudgetBounds::unconstrained(),
+            json!({ "schema_version": 1, "operation": "execution_arm", "budget": null }),
+            false,
+        ),
+        (
+            "bad-version",
+            BudgetBounds::unconstrained(),
+            json!({ "schema_version": 1, "operation": "execution_arm",
+                    "budget": null, "budget_omission_version": 2 }),
+            false,
+        ),
+        (
+            "missing-budget",
+            BudgetBounds::unconstrained(),
+            json!({ "schema_version": 1, "operation": "execution_arm",
+                    "budget_omission_version": 1 }),
+            false,
+        ),
+    ] {
+        let harness = Harness::new();
+        let scope = harness.unarmed_scope(label);
+        let grant = FixtureGrant {
+            budget: limits,
+            intent: CanonicalDocument::from_value(&intent).unwrap(),
+            ..FixtureGrant::omitted(scope.authorization, WorkScope::Project)
+        };
+        grant.record(&harness.store, &scope, label);
+        let admitted = w17_admission(&harness, &scope);
+        let parts = Parts::new(label);
+        let peers = BTreeSet::new();
+        let raw = harness.raw();
+        let before = w17_snapshot(&raw, &format!("A1 {label} before"));
+        let result = harness.store.admit_candidate(&commit(
+            &scope,
+            &admitted,
+            &peers,
+            &parts,
+            &scope.template,
+            now(),
+        ));
+        let after = w17_snapshot(&raw, &format!("A1 {label} after"));
+
+        if omission {
+            let outcome = result.expect("receipt-proven omission admits");
+            assert!(!outcome.replayed);
+            assert_eq!(outcome.receipt.id, parts.receipt);
+            assert_eq!(outcome.admission_event_id, parts.admission);
+            assert_eq!(outcome.module_lease_id, Some(parts.module_lease));
+            assert_eq!(outcome.worktree_lease_id, Some(parts.worktree_lease));
+            for (table, delta) in [
+                ("team_runs", 1),
+                ("agent_runs", 1),
+                ("command_receipts", 1),
+                ("command_targets", 1),
+                ("command_outbox", 1),
+                ("scheduler_admission_events", 1),
+                ("resource_leases", 2),
+                ("lease_events", 2),
+                ("runtime_events", 1),
+            ] {
+                assert_eq!(after[table].len(), before[table].len() + delta, "{table}");
+                assert!(
+                    before[table].iter().all(|row| after[table].contains(row)),
+                    "{table}"
+                );
+            }
+            for table in [
+                "execution_authorizations",
+                "execution_authorization_tasks",
+                "execution_authorization_revocations",
+                "execution_hold_conditions",
+                "tasks",
+            ] {
+                assert_eq!(after[table], before[table], "{table}");
+            }
+            // The runtime-events table also carries local intent bookkeeping.
+            // Admission stores one such row and leaves delivery unclaimed.
+            let local_kind: String = raw
+                .query_row(
+                    "SELECT event_kind FROM runtime_events WHERE command_receipt_id = ?1",
+                    [parts.receipt.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(local_kind, "command_intent");
+            let delivery: (Option<String>, Option<String>, i64) = raw.query_row(
+                "SELECT dispatched_at, claim_token, attempts FROM command_outbox WHERE receipt_id = ?1",
+                [parts.receipt.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(delivery, (None, None, 0));
+
+            let identities: (String, String, String, String, String, String) = raw
+                .query_row(
+                    "SELECT task_id, project_id, authorization_id, team_run_id,
+                            agent_run_id, launch_receipt_id FROM scheduler_admission_events
+                     WHERE id = ?1",
+                    [parts.admission.to_string()],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                identities,
+                (
+                    admitted.task_id.to_string(),
+                    scope.project.to_string(),
+                    scope.authorization.to_string(),
+                    parts.team_run.to_string(),
+                    parts.agent_run.to_string(),
+                    parts.receipt.to_string(),
+                )
+            );
+        } else {
+            assert_eq!(
+                result,
+                Err(w17_budget_hold()),
+                "{label}: explicit or unknown budget must hold"
+            );
+            assert_eq!(
+                after, before,
+                "{label}: refusal must leave every row intact"
+            );
+        }
+    }
+}
+
+fn w17_covering(
+    store: &SqliteStore,
+    scope: &Scope,
+    task: TaskId,
+    at: Timestamp,
+) -> (
+    Option<ExecutionAuthorizationId>,
+    Option<ExecutionAuthorizationId>,
+    bool,
+) {
+    let (active, revoked) = store.list_execution_authorizations(scope.project).unwrap();
+    let (covering, blocked_by) =
+        covering_authority(&active, &revoked, Some(scope.mission), task, at);
+    (
+        covering.as_ref().map(|grant| grant.id),
+        blocked_by,
+        covering.is_some_and(|grant| grant.arms(scope.project, Some(scope.mission), task, at)),
+    )
+}
+
+fn w17_revoke(store: &SqliteStore, scope: &Scope) {
+    let receipt = CommandReceiptId::generate();
+    store
+        .record_intent(&NewCommandIntent {
+            project_id: scope.project,
+            receipt_id: receipt,
+            idempotency_key: IdempotencyKey::parse("w17-revoke").unwrap(),
+            kind: CommandKind::RevokeExecutionAuthorization,
+            target: AggregateRef::Project {
+                project_id: scope.project,
+            },
+            target_revision: AggregateRevision::INITIAL,
+            intent: document("revoke"),
+            payload: document("revoke-payload"),
+            desired: None,
+            not_before: now(),
+            created_at: now(),
+        })
+        .expect("a disposable revocation receipt");
+    store
+        .revoke_authorization(
+            scope.project,
+            scope.authorization,
+            &AuthorizationRevocation {
+                revoked_at: later(1),
+                revoked_by: scope.account,
+                receipt,
+                reason: name("W17 fixture revocation"),
+            },
+            &NewHoldTerms {
+                condition: HoldLiftCondition::ReviewDate,
+                reason_code: HoldReasonCode::WaitingOnDecision,
+                review_by: later(120),
+                dependency_task_id: None,
+            },
+        )
+        .expect("the separate store records the revocation");
+}
+
+#[test]
+fn w17_guard_a2_rechecks_covering_grant_drift() {
+    #[derive(Clone, Copy, Debug)]
+    enum Drift {
+        Replacement,
+        Revocation,
+        Expiry,
+        AbsenceToGrant,
+    }
+
+    for drift in [
+        Drift::Replacement,
+        Drift::Revocation,
+        Drift::Expiry,
+        Drift::AbsenceToGrant,
+    ] {
+        let harness = Harness::new();
+        let scope = harness.unarmed_scope("drift-original");
+        let mut admitted = w17_admission(&harness, &scope);
+        let has_grant = !matches!(drift, Drift::AbsenceToGrant);
+        if has_grant {
+            let mut grant = FixtureGrant::omitted(scope.authorization, WorkScope::Project);
+            if matches!(drift, Drift::Expiry) {
+                grant.end = later(1);
+            }
+            grant.record(&harness.store, &scope, "drift-original");
+        } else {
+            admitted.authorization_id = None;
+        }
+        let raw = harness.raw();
+        let snapshot_authority = w17_covering(&harness.store, &scope, admitted.task_id, now());
+        assert_eq!(
+            snapshot_authority,
+            (admitted.authorization_id, None, has_grant),
+            "{drift:?}"
+        );
+        let snapshot = w17_snapshot(&raw, &format!("A2 {drift:?} before drift"));
+
+        let separate = SqliteStore::open(&harness._directory.path().join("kontor.db")).unwrap();
+        let changed = ExecutionAuthorizationId::generate();
+        let decided = later(2);
+        let expected = match drift {
+            Drift::Replacement | Drift::AbsenceToGrant => {
+                FixtureGrant::omitted(
+                    changed,
+                    WorkScope::Task {
+                        task_id: admitted.task_id,
+                    },
+                )
+                .record(&separate, &scope, "drift-narrow");
+                (Some(changed), None, true)
+            }
+            Drift::Revocation => {
+                w17_revoke(&separate, &scope);
+                (None, Some(scope.authorization), false)
+            }
+            // A window lapses at decision time without changing the immutable grant row.
+            Drift::Expiry => (Some(scope.authorization), None, false),
+        };
+        assert_eq!(
+            w17_covering(&separate, &scope, admitted.task_id, decided),
+            expected,
+            "{drift:?}"
+        );
+        drop(separate);
+        println!("W17-IDENTITY A2 {drift:?} snapshot {snapshot_authority:?} current {expected:?}");
+        let before = w17_snapshot(&raw, &format!("A2 {drift:?} before admission"));
+        if matches!(drift, Drift::Expiry) {
+            assert_eq!(before, snapshot);
+        } else {
+            assert_ne!(before, snapshot);
+        }
+        let parts = Parts::new("grant-drift");
+        let result = harness.store.admit_candidate(&commit(
+            &scope,
+            &admitted,
+            &BTreeSet::new(),
+            &parts,
+            &scope.template,
+            decided,
+        ));
+        let after = w17_snapshot(&raw, &format!("A2 {drift:?} after refusal"));
+        let rule = if matches!(drift, Drift::Expiry) {
+            "the stored authorization does not arm this task now"
+        } else {
+            "the task's covering authorization changed"
+        };
+        assert_eq!(
+            result,
+            Err(RepositoryError::Conflict {
+                subject: "admission",
+                rule
+            }),
+            "{drift:?}"
+        );
+        assert_eq!(
+            after, before,
+            "{drift:?}: grant drift must leave every row intact"
+        );
+    }
+}
+
+#[test]
+fn w17_guard_a3_replays_exact_identity_and_refuses_same_key_conflicts_after_reopen() {
+    let harness = Harness::new();
+    let scope = harness.scope("replay-identity");
+    let admitted = w17_admission(&harness, &scope);
+    let alternate_task = harness.task(&scope, "Other task", TaskState::Ready);
+    let alternate = ExecutionAuthorizationId::generate();
+    FixtureGrant::omitted(
+        alternate,
+        WorkScope::Task {
+            task_id: alternate_task,
+        },
+    )
+    .record(&harness.store, &scope, "replay-other");
+    let parts = Parts::new("replay-identity");
+    let peers = BTreeSet::new();
+    let original = commit(&scope, &admitted, &peers, &parts, &scope.template, now());
+    let first = harness
+        .store
+        .admit_candidate(&original)
+        .expect("original admission");
+    let durable = w17_snapshot(&harness.raw(), "A3 original committed");
+    let exact = |store: &SqliteStore| {
+        let replayed = store.admit_candidate(&original).expect("exact replay");
+        assert_eq!(
+            replayed,
+            AdmissionOutcome {
+                replayed: true,
+                ..first.clone()
+            }
+        );
+    };
+    assert!(!first.replayed);
+    exact(&harness.store);
+    assert_eq!(w17_snapshot(&harness.raw(), "A3 exact replay"), durable);
+    let harness = harness.reopen();
+    exact(&harness.store);
+    let raw = harness.raw();
+    assert_eq!(w17_snapshot(&raw, "A3 reopened replay"), durable);
+
+    for authorization_id in [Some(alternate), None] {
+        let changed = AdmittedCandidate {
+            authorization_id,
+            ..admitted.clone()
+        };
+        let changed_request = commit(&scope, &changed, &peers, &parts, &scope.template, now());
+        let result = harness.store.admit_candidate(&changed_request);
+        let after = w17_snapshot(&raw, &format!("A3 changed grant {authorization_id:?}"));
+        assert_eq!(
+            result,
+            Err(RepositoryError::Conflict {
+                subject: "admission",
+                rule: "the launch receipt belongs to another authorization",
+            }),
+            "A3 changed authorization must refuse even with identical key, target and intent",
+        );
+        assert_eq!(after, durable);
+    }
+
+    let mut other_parts = Parts::new("replay-target");
+    other_parts.launch_key = parts.launch_key.clone();
+    let target_changed = commit(
+        &scope,
+        &admitted,
+        &peers,
+        &other_parts,
+        &scope.template,
+        now(),
+    );
+    let mut intent_changed = commit(&scope, &admitted, &peers, &parts, &scope.template, now());
+    intent_changed.launch.intent = document("different-launch-intent");
+    for (label, request) in [("target", target_changed), ("intent", intent_changed)] {
+        let result = harness.store.admit_candidate(&request);
+        let after = w17_snapshot(&raw, &format!("A3 changed {label}"));
+        assert_eq!(
+            result,
+            Err(DomainError::invalid(
+                "CommandReceipt",
+                "idempotency key reused with a different target or intent",
+            )
+            .into()),
+            "A3 changed {label} must refuse",
+        );
+        assert_eq!(after, durable);
+    }
+}
+
+/// Only a synthetic fixture's event bytes can be rewritten. Reinstate the
+/// original immutable trigger in the same transaction as the corruption.
+fn w17_replace_recovery_evidence(
+    disposable: &mut Connection,
+    event: AdmissionEventId,
+    evidence: &CanonicalDocument,
+    hash: &ContentHash,
+) {
+    let transaction = disposable.transaction().unwrap();
+    let trigger: String = transaction
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name = 'scheduler_admission_events_no_update'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    transaction
+        .execute_batch("DROP TRIGGER scheduler_admission_events_no_update")
+        .unwrap();
+    assert_eq!(transaction.execute(
+        "UPDATE scheduler_admission_events SET evidence = ?1, evidence_hash = ?2 WHERE id = ?3",
+        (evidence.json(), hash.as_str(), event.to_string()),
+    ).unwrap(), 1);
+    transaction.execute_batch(&trigger).unwrap();
+    transaction.commit().unwrap();
+}
+
+#[test]
+fn w17_guard_a4_rejects_corrupt_or_misjoined_recovery_evidence() {
+    let harness = Harness::new();
+    let scope = harness.scope("recovery-identity");
+    let admitted = w17_admission(&harness, &scope);
+    let other = harness.scope("recovery-other-project");
+    let other_task = harness.task(&scope, "Other recovery task", TaskState::Ready);
+    let parts = Parts::new("recovery-identity");
+    let peers = BTreeSet::new();
+    let original = recovery_document(&admitted);
+    let mut request = commit(&scope, &admitted, &peers, &parts, &scope.template, now());
+    request.evidence = original.clone();
+    harness
+        .store
+        .admit_candidate(&request)
+        .expect("joined admission");
+    let read = || {
+        harness
+            .store
+            .recoverable_admission(scope.project, parts.team_run, parts.agent_run)
+    };
+    let mut raw = harness.raw();
+    let durable = w17_snapshot(&raw, "A4 joined before recovery");
+    let recovered = read().unwrap().expect("correctly joined admission");
+    assert_eq!(recovered.admitted, admitted);
+    assert_eq!(recovered.launch_key, parts.launch_key);
+    assert_eq!(w17_snapshot(&raw, "A4 joined after recovery"), durable);
+
+    let mut altered: serde_json::Value = original.deserialize().unwrap();
+    altered["note"] = "altered canonical bytes".into();
+    let altered = CanonicalDocument::from_value(&altered).unwrap();
+    assert_ne!(altered.hash(), original.hash());
+    w17_replace_recovery_evidence(&mut raw, parts.admission, &altered, original.hash());
+    let before = w17_snapshot(&raw, "A4 altered bytes and old digest before");
+    assert_eq!(
+        read().unwrap_err(),
+        DomainError::invalid(
+            "CanonicalDocument",
+            "stored digest does not match the stored bytes"
+        )
+        .into(),
+    );
+    assert_eq!(
+        w17_snapshot(&raw, "A4 altered bytes and old digest after"),
+        before
+    );
+
+    for (label, wrong) in [
+        (
+            "project",
+            AdmittedCandidate {
+                project_id: other.project,
+                ..admitted.clone()
+            },
+        ),
+        (
+            "task",
+            AdmittedCandidate {
+                task_id: other_task,
+                ordering: OrderingInputs {
+                    task_id: other_task,
+                    ..admitted.ordering
+                },
+                ..admitted.clone()
+            },
+        ),
+        (
+            "authorization",
+            AdmittedCandidate {
+                authorization_id: Some(other.authorization),
+                ..admitted.clone()
+            },
+        ),
+    ] {
+        let evidence = recovery_document(&wrong);
+        CanonicalDocument::from_stored(evidence.json(), evidence.hash()).unwrap();
+        w17_replace_recovery_evidence(&mut raw, parts.admission, &evidence, evidence.hash());
+        let before = w17_snapshot(&raw, &format!("A4 wrong {label} before"));
+        let result = read();
+        let after = w17_snapshot(&raw, &format!("A4 wrong {label} after"));
+        assert_eq!(
+            result,
+            Err(w17_budget_hold()),
+            "A4 digest-valid wrong {label} identity must refuse",
+        );
+        assert_eq!(after, before);
+    }
+    w17_replace_recovery_evidence(&mut raw, parts.admission, &original, original.hash());
+    assert_eq!(w17_snapshot(&raw, "A4 restored fixture"), durable);
+    assert_eq!(read().unwrap().unwrap().admitted, admitted);
+}
+
+#[test]
+fn w17_guard_a5_rolls_back_a_late_lease_event_write() {
+    let harness = Harness::new();
+    let scope = harness.scope("rollback-late");
+    let admitted = w17_admission(&harness, &scope);
+    let parts = Parts::new("rollback-late");
+    let peers = BTreeSet::new();
+    let request = commit(&scope, &admitted, &peers, &parts, &scope.template, now());
+    let raw = harness.raw();
+    let before = w17_snapshot(&raw, "A5 before injection");
+    // The trigger fires only after each named earlier write is visible within
+    // the admission transaction. No SQLite error text is exposed by the store.
+    raw.execute_batch(&format!(
+        "CREATE TRIGGER w17_abort_worktree_acquire BEFORE INSERT ON lease_events
+         WHEN NEW.lease_id = '{worktree}' AND NEW.event = 'acquired'
+           AND EXISTS (SELECT 1 FROM team_runs WHERE id = '{team}')
+           AND EXISTS (SELECT 1 FROM agent_runs WHERE id = '{agent}')
+           AND EXISTS (SELECT 1 FROM command_receipts WHERE id = '{receipt}')
+           AND EXISTS (SELECT 1 FROM command_outbox WHERE receipt_id = '{receipt}')
+           AND EXISTS (SELECT 1 FROM runtime_events WHERE command_receipt_id = '{receipt}'
+                            AND event_kind = 'command_intent')
+           AND EXISTS (SELECT 1 FROM scheduler_admission_events WHERE id = '{admission}')
+           AND EXISTS (SELECT 1 FROM resource_leases WHERE id = '{worktree}')
+           AND EXISTS (SELECT 1 FROM lease_events WHERE lease_id = '{module}' AND event = 'acquired')
+         BEGIN SELECT RAISE(ABORT, 'W17 late fixture write'); END;",
+        worktree = parts.worktree_lease, team = parts.team_run, agent = parts.agent_run,
+        receipt = parts.receipt, admission = parts.admission, module = parts.module_lease,
+    )).unwrap();
+
+    let result = harness.store.admit_candidate(&request);
+    let after = w17_snapshot(&raw, "A5 after injected failure");
+    assert_eq!(
+        result,
+        Err(RepositoryError::Conflict {
+            subject: "storage",
+            rule: "a uniqueness, check or immutability constraint refused the write",
+        }),
+    );
+    assert_eq!(after, before, "A5 every earlier write must roll back");
+
+    raw.execute_batch("DROP TRIGGER w17_abort_worktree_acquire")
+        .unwrap();
+    drop(raw);
+    let harness = harness.reopen();
+    let raw = harness.raw();
+    assert_eq!(w17_snapshot(&raw, "A5 reopened after rollback"), before);
+    let outcome = harness
+        .store
+        .admit_candidate(&request)
+        .expect("same fixture with trigger removed");
+    assert!(!outcome.replayed);
+    assert_eq!(outcome.admission_event_id, parts.admission);
+    assert_eq!(outcome.receipt.id, parts.receipt);
+    assert_eq!(outcome.module_lease_id, Some(parts.module_lease));
+    assert_eq!(outcome.worktree_lease_id, Some(parts.worktree_lease));
+    w17_snapshot(&raw, "A5 success without injected trigger");
 }
 
 // ---------------------------------------------------------------------------
