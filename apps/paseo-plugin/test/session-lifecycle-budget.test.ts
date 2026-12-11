@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as realSetImmediate, setTimeout as realSetTimeout } from "node:timers";
@@ -6,6 +6,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult } from "@getpaseo/client";
 import { createLifecycleService, type LifecycleClient } from "../server/session-lifecycle";
 import { DEFAULT_RECOVERY_TARGET as target, LIFECYCLE_BUDGET_MS, LIFECYCLE_EXECUTE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY } from "../shared/session-lifecycle";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, rename: vi.fn(fs.rename) };
+});
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -114,6 +119,17 @@ describe("lifecycle RPC budget", () => {
     expect(fake.list).toHaveBeenCalledTimes(4);
   });
 
+  it("does not start another inventory page after the preview has timed out", async () => {
+    vi.useFakeTimers();
+    const fake = slowClient(Array.from({ length: 201 }, (_, i) => agent(String(i))), { pageDelayMs: 35_000, refreshDelayMs: 1 });
+    const { service } = await setup(fake.client);
+    const { value: review } = await answerWithin(service.preview({ action: "archive", scope: "filtered", agentIds: ["0"], target }), LIFECYCLE_BUDGET_MS);
+    expect(review.rows[0]?.eligible).toBe(false);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(fake.list).toHaveBeenCalledTimes(1);
+    expect(fake.refresh).not.toHaveBeenCalled();
+  });
+
   it("writes nothing after preview answers while timed-out reads are still settling", async () => {
     vi.useFakeTimers();
     const selected = Array.from({ length: 16 }, (_, index) => agent(`s${index}`));
@@ -129,10 +145,25 @@ describe("lifecycle RPC budget", () => {
     expect(await readdir(root)).toEqual(files);
   });
 
-  it("executes six items with at most one inventory walk per execute and inside the budget", async () => {
+  it.each(["label", "field"])("blocks a former leaf when an unselected child appears between items via %s", async (link) => {
+    const fake = slowClient([agent("a"), agent("b")], { pageDelayMs: 1, refreshDelayMs: 1, archiveDelayMs: 1 });
+    const { service } = await setup(fake.client);
+    const review = await service.preview({ action: "archive", scope: "filtered", agentIds: ["a", "b"], target });
+    expect((await service.execute(review.id, "a")).outcome).toBe("archived");
+
+    fake.records.set("new", agent("new", link === "label"
+      ? { labels: { "paseo.parent-agent-id": "b" } }
+      : { parentAgentId: "b" } as Partial<Agent>));
+    const row = await service.execute(review.id, "b");
+    expect(row.outcome).toBe("blocked");
+    expect(row.message).toMatch(/children/);
+    expect(fake.archive.mock.calls).toEqual([["a"]]);
+  });
+
+  it.each([6, 50])("keeps %i items inside their individual budgets with fresh child checks", async (size) => {
     vi.useFakeTimers();
-    const selected = Array.from({ length: 6 }, (_, index) => agent(`s${index}`));
-    const fake = slowClient([...selected, agent("other-a"), agent("other-b")], { pageDelayMs: 2_000, refreshDelayMs: 5_000, archiveDelayMs: 1_000 });
+    const selected = Array.from({ length: size }, (_, index) => agent(`s${index}`));
+    const fake = slowClient([...selected, agent("other-a"), agent("other-b")], { pageDelayMs: 2_000, refreshDelayMs: size === 6 ? 5_000 : 500, archiveDelayMs: 1_000 });
     const { service } = await setup(fake.client);
 
     const previewStart = Date.now();
@@ -146,8 +177,46 @@ describe("lifecycle RPC budget", () => {
       expect(answeredAt - started).toBeLessThanOrEqual(LIFECYCLE_EXECUTE_BUDGET_MS);
       expect(fake.counts().listCalls - before).toBeLessThanOrEqual(1);
     }
-    // One preview walk, then one shared walk for the whole batch.
-    expect(fake.list).toHaveBeenCalledTimes(2);
+    // The host has no complete parent filter. Even a leaf needs a fresh preflight.
+    expect(fake.list).toHaveBeenCalledTimes(1 + selected.length);
+  });
+
+  it("walks once per selected chain item and archives children before their parents", async () => {
+    const fake = slowClient([
+      agent("parent"),
+      agent("child", { labels: { "paseo.parent-agent-id": "parent" } }),
+      agent("leaf", { labels: { "paseo.parent-agent-id": "child" } }),
+    ], { pageDelayMs: 1, refreshDelayMs: 1, archiveDelayMs: 1 });
+    const { service } = await setup(fake.client);
+    const review = await service.preview({ action: "archive", scope: "filtered", agentIds: ["parent", "child", "leaf"], target });
+    for (const id of ["leaf", "child", "parent"]) {
+      expect((await service.execute(review.id, id)).outcome).toBe("archived");
+    }
+    expect(fake.archive.mock.calls).toEqual([["leaf"], ["child"], ["parent"]]);
+    expect(fake.list).toHaveBeenCalledTimes(4); // Preview and three fresh child checks.
+  });
+
+  it("releases its preflight fence even when saving the blocked result consumes the remaining budget", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const fake = slowClient([agent("a")], { pageDelayMs: 1, refreshDelayMs: 1, archiveDelayMs: 1 });
+    const { service, root } = await setup(fake.client);
+    const preview = () => service.preview({ action: "archive", scope: "filtered", agentIds: ["a"], target });
+    const review = await preview();
+    fake.records.set("child", agent("child", { labels: { "paseo.parent-agent-id": "a" } }));
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    vi.mocked(rename).mockImplementationOnce(async (from, to) => {
+      await fs.rename(from, to);
+      vi.setSystemTime(Date.now() + LIFECYCLE_EXECUTE_BUDGET_MS);
+    });
+    expect((await service.execute(review.id, "a")).outcome).toBe("blocked");
+    expect((await service.read(review.id))?.rows[0]?.outcome).toBe("blocked");
+    expect(fake.archive).not.toHaveBeenCalled();
+    expect((await readdir(root)).filter((name) => name.startsWith("intent-"))).toEqual([]);
+
+    fake.records.delete("child");
+    const retry = await preview();
+    expect((await service.execute(retry.id, "a")).outcome).toBe("archived");
+    expect(fake.archive).toHaveBeenCalledTimes(1);
   });
 
   it("dispatches when two slow pre-dispatch reads fit the larger execute wall", async () => {

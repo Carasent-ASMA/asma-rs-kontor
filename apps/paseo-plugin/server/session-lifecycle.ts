@@ -64,12 +64,6 @@ async function withinBudget<T>(promise: Promise<T>, deadline: number, budgetMs: 
     })]);
   } finally { if (timer) clearTimeout(timer); }
 }
-/** One active-inventory walk per review batch. The snapshot is read-only and expires without a writer. */
-const batchInventories = new Map<string, { at: number; inventory: Agent[]; parents: Set<string> }>();
-const BATCH_INVENTORY_TTL_MS = 30 * 60_000;
-const inventoryCacheKey = (root: string, reviewId: string) => `${root}\0${reviewId}`;
-const parentsIn = (all: Agent[]) => new Set(all.flatMap((agent) => { const parentId = parent(agent); return parentId ? [parentId] : []; }));
-const cacheInventory = (key: string, inventory: Agent[]) => batchInventories.set(key, { at: Date.now(), inventory, parents: parentsIn(inventory) });
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const archiveIntentReferenceSchema = z.object({ agentId: z.string(), action: z.literal("archive"), reviewId: z.string().uuid() });
 const fenceSchema = z.object({ reviewId: z.string(), agentId: z.string(), action: z.enum(["resume", "archive", "takeover"]), phase: z.string(), fingerprint: z.string() });
@@ -207,10 +201,12 @@ export function lifecycleRow(agent: Agent, inventory: Agent[]): LifecycleRow {
 }
 
 // Archive needs only the active children (childrenOf skips archived ones), so its walk never reads archived history.
-async function inventory(client: { agents: Pick<LifecycleClient["agents"], "list"> }): Promise<Agent[]> {
+async function inventory(client: { agents: Pick<LifecycleClient["agents"], "list"> }, deadline = Infinity): Promise<Agent[]> {
   const agents = new Map<string, Agent>(), cursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < 1_000; page++) {
+    // A timed-out list can still return a cursor. Do not follow it after answering the caller.
+    if (Date.now() >= deadline) throw new BudgetExceeded("The active session inventory timed out.");
     const result = await client.agents.list({ filter: { includeArchived: false }, page: { limit: 200, ...(cursor ? { cursor } : {}) } });
     for (const { agent } of result.entries) agents.set(agent.id, agent);
     if (!result.pageInfo.hasMore) return [...agents.values()];
@@ -303,7 +299,7 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
     const deadline = budgetDeadline(budgetMs);
     const ids = new Set(input.agentIds);
     let all: Agent[] = [], inventoryProblem: string | null = null;
-    try { all = await withinBudget(inventory(client), deadline, budgetMs); }
+    try { all = await withinBudget(inventory(client, deadline), deadline, budgetMs); }
     catch (error) {
       if (!(error instanceof BudgetExceeded)) throw error;
       inventoryProblem = `The native inventory was not read within the ${budgetMs} ms archive review budget. Nothing was verified or dispatched; review again when the host is less busy.`;
@@ -599,22 +595,8 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
       alreadyArchived = archivedMembership(found.agent);
       if (found.agent.archivedAt != null) throw new Error(alreadyArchived ? "Already archived on this host. No archive request was sent." : "Archive is recorded but runtime retirement is not confirmed. Check the existing native outcome; no duplicate request was sent.");
       if (archiveRevision(found.agent) !== row.fingerprint) throw new Error("Session changed or disappeared while review was open. Nothing dispatched; create a fresh review.");
-      const cacheKey = inventoryCacheKey(root, reviewId), cached = batchInventories.get(cacheKey), now = Date.now();
-      let all: Agent[];
-      if (cached && now - cached.at < BATCH_INVENTORY_TTL_MS) {
-        all = cached.inventory;
-        // A child can attach after the batch walk. A session the batch knows is a parent gets a fresh walk before
-        // dispatch; leaf sessions share the batch walk. This keeps the child-cascade check meaningful without a walk
-        // for every leaf item.
-        if (cached.parents.has(agentId)) {
-          all = await withinBudget(inventory(client), deadline, executeBudgetMs);
-          cacheInventory(cacheKey, all);
-        }
-      } else {
-        for (const [key, entry] of batchInventories) if (now - entry.at >= BATCH_INVENTORY_TTL_MS) batchInventories.delete(key);
-        all = await withinBudget(inventory(client), deadline, executeBudgetMs);
-        cacheInventory(cacheKey, all);
-      }
+      // A leaf can gain a child between items. A label filter misses children linked only by parentAgentId.
+      const all = await withinBudget(inventory(client, deadline), deadline, executeBudgetMs);
       const current = lifecycleRow(found.agent, all);
       if (!current.eligible || current.children.length) throw new Error(current.reason);
       // Final read; nothing slow runs between the child walk and this read.
@@ -667,17 +649,17 @@ export function createLifecycleService(client: LifecycleClient, root: string, op
         row.message = "No native record exists for this exact ID on this host. A local stale-row removal was recorded; no daemon archive was performed.";
       }
     }
-    // The batch walk is shared; a settled archive is no longer an active child for the next item.
-    if (row.outcome === "archived" || row.outcome === "already_archived" || row.outcome === "absent") {
-      const key = inventoryCacheKey(root, reviewId), entry = batchInventories.get(key);
-      // Keep the batch walk's parent set: a parent whose child just archived can still gain a new child.
-      if (entry) batchInventories.set(key, { ...entry, at: Date.now(), inventory: entry.inventory.filter((agent) => agent.id !== agentId) });
-    }
     const written = JSON.stringify({ reviewId, agentId, action: review.action, phase: row.runtime === "unconfirmed" ? "unconfirmed" : row.outcome, fingerprint: row.fingerprint, message: row.message, token });
     const done = async () => { if (dispatchStarted) { guard(); await writeFile(join(root, `done-${hash(`${agentId}:${row.fingerprint}`)}.json`), JSON.stringify(row), { mode: 0o600 }); } };
     // Unknown effects and an unconfirmed runtime retain the session lock. A fresh review may retry a known preflight block.
     try {
       if (await whileOwned(lockPath, ours, async () => {
+        // Finish a preflight refusal under the same ownership check, even if its save uses the reserve.
+        // A dispatched operation keeps its intent for reconciliation if the budget expires.
+        if (!dispatchStarted) {
+          try { await saveRow(reviewId, row); } finally { await unlink(lockPath); }
+          return;
+        }
         guard(); await saveRow(reviewId, row); await done();
         if (unresolvedArchive(row)) { guard(); await writeFile(lockPath, written, { mode: 0o600 }); } else { guard(); await unlink(lockPath); }
       })) return row;
