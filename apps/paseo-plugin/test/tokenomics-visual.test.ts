@@ -136,6 +136,23 @@ describe("native Tokenomics visual contracts", () => {
     d.ws.build!.epics = []; const missing = buildTokenomics(d, tokenomicsLiveFixture(), q).tables.find((t) => t.id === "workstream-totals")!; expect(missing.rows.find((r) => r.key === "build")!.cells[missing.columns.indexOf("Before Jira captured")]).toBe(0);
     expect(built.tables.find((t) => t.id === "epics")!.rows).toHaveLength(3);
   });
+  it("keeps Overview fact scans independent of the number of registered epics", () => {
+    const d = tokenomicsFixture(), live = tokenomicsLiveFixture();
+    const q = query({ show: "all", rev: "check-b", compare: "check-a" });
+    const scans = vi.spyOn(d.facts, "filter");
+    const overview = () => buildTokenomics(d, live, q).tables.find((t) => t.id === "epics")!;
+    const baseline = overview(), initialScans = scans.mock.calls.length;
+    scans.mockClear();
+    d.ws.build!.epics.push(...Array.from({ length: 100 }, (_, i) => `EXAMPLE-${200 + i}`));
+    const expanded = overview();
+    expect(scans.mock.calls.length).toBeLessThanOrEqual(initialScans);
+    expect(expanded.rows).toHaveLength(baseline.rows.length + 100);
+    const delta = expanded.columns.indexOf("Δ tokens");
+    const change = (group: string) => expanded.rows.find((r) => r.cells[0] === group)!.cells[delta];
+    expect(change("Demo build")).toBe(700);
+    expect(change("Review desk")).toBe(350);
+    expect(expanded.rows.at(-1)!.cells[delta]).toBe(0);
+  });
   it("computes workstream cache-hit deltas from full values before display rounding", () => {
     const d = tokenomicsFixture(); d.facts = d.facts.slice(0, 2);
     const before = d.facts[0]!, after = d.facts[1]!;

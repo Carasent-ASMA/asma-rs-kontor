@@ -93,17 +93,20 @@ export function usageModel(d: TokenomicsData, q: TokenomicsQuery) {
   const scope = d.seats.filter((s) => (rev === d.revs.at(-1) || Date.parse(s.created) < cutOf(rev)) && seatPass(s, null)
     && (!bounds || (Date.parse(s.updated || s.created) / 3600000 >= bounds[0]! && Date.parse(s.created) / 3600000 < bounds[1]!)));
   const facts = filtered(), total = aggregate(facts), prior = compare ? aggregate(filtered(compare)) : null;
-  const grouped = (ff: UsageFact[], dims: readonly string[]) => {
+  const groupTotals = (ff: UsageFact[], dims: readonly string[]) => {
     const groups = new Map<string, { labels: string[]; value: Aggregate }>();
     for (const f of ff) for (const part of dims.includes("tt") ? [0, 1, 2, 3] : [undefined]) {
       const s = d.seats[f[0]]!, labels = dims.map((key) => key === "tt" ? ["Cache miss (input)", "Cache hit (read)", "Cache write", "Output"][part!]! : dim(key, f, s));
       const key = JSON.stringify(labels); let group = groups.get(key);
       if (!group) { group = { labels, value: blank() }; groups.set(key, group); } add(group.value, f, part);
     }
-    return [...groups.entries()].map(([key, g]) => row(key, [...g.labels, ...metricCells(g.value), ...(split ? [g.value.cF + g.value.cU, g.value.cR, g.value.cW, g.value.cO] : [])]));
+    return groups;
   };
+  const groupRows = (groups: ReturnType<typeof groupTotals>) =>
+    [...groups.entries()].map(([key, g]) => row(key, [...g.labels, ...metricCells(g.value), ...(split ? [g.value.cF + g.value.cU, g.value.cR, g.value.cW, g.value.cO] : [])]));
+  const grouped = (ff: UsageFact[], dims: readonly string[]) => groupRows(groupTotals(ff, dims));
   const groupedTable = (id: string, title: string, ff: UsageFact[], dims: readonly string[], chart = false, note = "") => table(id, title, [...dims.map((key) => DIMENSION_LABELS[key]!), ...METRIC_COLUMNS, ...(split ? ["$ miss (incl. unsplit billed)", "$ read", "$ write", "$ output"] : [])], grouped(ff, dims), note, chart);
-  return { rev, compare, cutOf, anchor, period, bounds, epics, epicLabel, dim, classes, wsOn, filtered, scope, facts, total, prior, grouped, groupedTable };
+  return { rev, compare, cutOf, anchor, period, bounds, epics, epicLabel, dim, classes, wsOn, filtered, scope, facts, total, prior, groupTotals, groupRows, grouped, groupedTable };
 }
 
 export function tokenomicsOptions(d: TokenomicsData, m: ReturnType<typeof usageModel>) {
@@ -138,8 +141,8 @@ export function pivotRows(m: ReturnType<typeof usageModel>, q: TokenomicsQuery):
 }
 
 function movedChildren(d: TokenomicsData, from: UsageRevision | undefined, to: UsageRevision | undefined, keys: string[]) {
+  if (!keys.length || !from || !to) return [0, 0];
   const children = new Set(d.epics.filter((e) => keys.includes(e.key)).flatMap((e) => e.children.map((c) => c.key))), out = [0, 0];
-  if (!from || !to) return out;
   for (const [key, b] of Object.entries(to.tasks)) if (children.has(key)) { const a = from.tasks[key]; if (!a || a[0] !== b[0]) { if (b[0] === "done") out[0] = out[0]! + 1; else if (b[0] === "indeterminate" && a?.[0] !== "done") out[1] = out[1]! + 1; } }
   return out;
 }
@@ -212,7 +215,7 @@ export function buildTokenomics(d: TokenomicsData, live: TokenomicsLive, q: Toke
   if (q.page.startsWith("cr-")) return reviewTables(d, live, q);
   if (q.page.startsWith("dv-")) return deliveryTables(d, live, q);
   if (q.page === "overview") {
-    const prior = m.prior;
+    const prior = m.prior, comparisonFacts = m.compare ? m.filtered(m.compare) : [];
     const delta = (value: number, before: number | undefined, format: (n: number) => string, epsilon = 1e-9) => before === undefined || Math.abs(value - before) <= epsilon ? undefined : `Δ ${value > before ? "+" : "−"}${format(Math.abs(value - before))} vs ${m.compare!.label} · re-cut`;
     const number = (n: number) => n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(Math.round(n));
     const hit = (a: Aggregate) => 100 * a.read / Math.max(a.fresh + a.read + a.write, 1), sub = (a: Aggregate) => 100 * a.sub / Math.max(tokens(a), 1);
@@ -226,19 +229,31 @@ export function buildTokenomics(d: TokenomicsData, live: TokenomicsLive, q: Toke
     overviewTile("Output tokens", a.out, `${usd(a.cO)} · reasoning ${number(a.reas)}`, delta(a.out, prior?.out, number));
     overviewTile("Seats", `${a.seats.size} / ${m.scope.length}`, "with token data / in scope", delta(a.seats.size, prior?.seats.size, (n) => `${n} seat${n === 1 ? "" : "s"}`));
     overviewTile("Active seat-hours", hours(a.act), "all seats; Codex/Claude gaps capped at 5 min, OpenCode exact", delta(a.act, prior?.act, hours));
-    overviewTile("Orchestrator active hours", hours(adamAct(m.facts)), "Adam sessions only", delta(adamAct(m.facts), m.compare ? adamAct(m.filtered(m.compare)) : undefined, hours));
+    overviewTile("Orchestrator active hours", hours(adamAct(m.facts)), "Adam sessions only", delta(adamAct(m.facts), m.compare ? adamAct(comparisonFacts) : undefined, hours));
     overviewTile("Sub-thread tokens", ratio(a.sub, tokens(a)), `${number(a.sub)} from Codex guardian / spawned sub-agents`, delta(sub(a), prior ? sub(prior) : undefined, (n) => `${n.toFixed(1)} pp`, 0.05));
     overviewTile("Codex Auto Review", a.ar, `Unpriced; excluded from cost estimate. Hypothetical ${d.sensModel} list-rate estimate: ${usd(a.sens)}.`, delta(a.ar, prior?.ar, number));
-    const values = m.grouped(m.facts, ["ws", "epic"]);
+    // Group both cuts once using the same keys as the display and CSV rows.
+    const totals = m.groupTotals(m.facts, ["ws", "epic"]);
+    const previousTotals = m.groupTotals(comparisonFacts, ["ws", "epic"]);
+    const values = m.groupRows(totals);
+    const seen = new Set(totals.keys());
+    const epicKeys = new Map<string, string>();
+    for (const key of m.epics.keys()) {
+      const label = m.epicLabel(key);
+      if (!epicKeys.has(label)) epicKeys.set(label, key);
+    }
     for (const [w, def] of Object.entries(d.ws)) if (m.wsOn(w)) for (const key of new Set([...def.epics, ...m.scope.filter((s) => s.ws === w).map((s) => s.epic)])) {
-      const labels = [def.name, m.epicLabel(key)]; if (!values.some((r) => r.cells[0] === labels[0] && r.cells[1] === labels[1])) values.push(row(JSON.stringify(labels), [...labels, ...metricCells(blank())]));
+      const labels = [def.name, m.epicLabel(key)], id = JSON.stringify(labels);
+      if (!seen.has(id)) {
+        seen.add(id);
+        values.push(row(id, [...labels, ...metricCells(blank())]));
+      }
     }
     tables.push(table("epics", "Epic progress and consumption", ["Workstream", "Epic / desk row", ...METRIC_COLUMNS, "Status", "Done", "In progress", "Todo", "Δ cost ($)", "Δ tokens", "Before status", "Δ done", "Δ in progress", "Δ todo", ...METRIC_COLUMNS.map((c) => `Δ ${c}`), "Jira category", "New done", "New in progress"], values.map((r) => {
-      const key = [...m.epics.keys()].find((k) => m.epicLabel(k) === r.cells[1]), e = key ? m.epics.get(key) : undefined;
+      const key = epicKeys.get(r.cells[1] as string), e = key ? m.epics.get(key) : undefined;
       const progress = key ? m.rev?.epics[key] : undefined, children = e?.children ?? [];
-      const ff = m.facts.filter((f) => m.dim("ws", f, d.seats[f[0]]!) === r.cells[0] && m.dim("epic", f, d.seats[f[0]]!) === r.cells[1]);
-      const priorFacts = m.compare ? m.filtered(m.compare).filter((f) => m.dim("ws", f, d.seats[f[0]]!) === r.cells[0] && m.dim("epic", f, d.seats[f[0]]!) === r.cells[1]) : null;
-      const pa = priorFacts ? aggregate(priorFacts) : null, current = aggregate(ff);
+      const current = totals.get(r.key)?.value ?? blank();
+      const pa = m.compare ? previousTotals.get(r.key)?.value ?? blank() : null;
       const beforeProgress = key ? m.compare?.epics[key] : undefined;
       return { ...r, cells: [...r.cells, progress?.status ?? e?.status ?? "Desk / coordination", progress?.done ?? children.filter((c) => c.cat === "done").length, progress?.wip ?? children.filter((c) => c.cat === "indeterminate").length, progress?.todo ?? children.filter((c) => !["done", "indeterminate"].includes(c.cat)).length, pa ? current.cost - pa.cost : null, pa ? tokens(current) - tokens(pa) : null, beforeProgress?.status ?? null,
         m.compare ? (progress?.done ?? 0) - (beforeProgress?.done ?? 0) : null, m.compare ? (progress?.wip ?? 0) - (beforeProgress?.wip ?? 0) : null, m.compare ? (progress?.todo ?? 0) - (beforeProgress?.todo ?? 0) : null, ...metricCells(current).map((n, i) => pa ? typeof n === "number" ? n - Number(metricCells(pa)[i]) : i === 5 ? 100 * current.read / Math.max(1, current.fresh + current.read + current.write) - 100 * pa.read / Math.max(1, pa.fresh + pa.read + pa.write) : null : null), progress?.cat ?? e?.cat ?? "", ...movedChildren(d, m.compare, m.rev, key ? [key] : [])],
@@ -248,13 +263,13 @@ export function buildTokenomics(d: TokenomicsData, live: TokenomicsLive, q: Toke
     const registered = new Map(Object.values(d.ws).flatMap((w) => w.epics.map((key, index) => [JSON.stringify([w.name, m.epicLabel(key)]), index] as const)));
     epicsTable.display = { columns: epicsTable.columns, rows: epicsTable.rows.filter((r) => registered.has(JSON.stringify(r.cells.slice(0, 2))) || Number(r.cells[5]) > 0).sort((a, b) => (registered.get(JSON.stringify(a.cells.slice(0, 2))) ?? Infinity) - (registered.get(JSON.stringify(b.cells.slice(0, 2))) ?? Infinity) || Number(b.cells[2]) - Number(a.cells[2])) };
     const workstreams = m.groupedTable("workstream-totals", "Workstream consumption totals", m.facts, ["ws"]);
-    const priorWs = m.compare ? m.grouped(m.filtered(m.compare), ["ws"]) : [];
+    const priorWs = m.compare ? m.grouped(comparisonFacts, ["ws"]) : [];
     workstreams.columns.push("Done", "In progress", "Todo", "Δ done", "Δ in progress", "Δ todo", ...METRIC_COLUMNS.map((c) => `Δ ${c}`), "Orchestrator time", "Δ Orchestrator time", "New done", "New in progress", "Before Jira captured");
     workstreams.rows = Object.entries(d.ws).filter(([w]) => m.wsOn(w)).map(([w, def]) => {
       const r = workstreams.rows.find((r) => r.cells[0] === def.name) ?? row(w, [def.name, ...metricCells(blank())]);
       const progress = (revision: UsageRevision | undefined) => def.epics.reduce<[number, number, number]>((a, key) => { const p = revision?.epics[key]; if (p) { a[0] += p.done; a[1] += p.wip; a[2] += p.todo; } return a; }, [0, 0, 0]);
       const current = progress(m.rev), previous = progress(m.compare), prior = priorWs.find((p) => p.cells[0] === def.name);
-      const currentFacts = m.facts.filter((f) => d.seats[f[0]]!.ws === w), beforeFacts = m.compare ? m.filtered(m.compare).filter((f) => d.seats[f[0]]!.ws === w) : [], currentUsage = aggregate(currentFacts), beforeUsage = aggregate(beforeFacts);
+      const currentFacts = m.facts.filter((f) => d.seats[f[0]]!.ws === w), beforeFacts = m.compare ? comparisonFacts.filter((f) => d.seats[f[0]]!.ws === w) : [], currentUsage = aggregate(currentFacts), beforeUsage = aggregate(beforeFacts);
       return { ...r, key: w, cells: [...r.cells, ...current, ...current.map((n, i) => m.compare ? n - previous[i]! : null), ...METRIC_COLUMNS.map((_, i) => m.compare ? typeof r.cells[i + 1] === "number" ? Number(r.cells[i + 1]) - Number(prior?.cells[i + 1] ?? 0) : i === 5 ? 100 * currentUsage.read / Math.max(1, currentUsage.fresh + currentUsage.read + currentUsage.write) - 100 * beforeUsage.read / Math.max(1, beforeUsage.fresh + beforeUsage.read + beforeUsage.write) : null : null), currentFacts.filter((f) => d.seats[f[0]]!.adam).reduce((n, f) => n + f[11] / 3600, 0), m.compare ? currentFacts.filter((f) => d.seats[f[0]]!.adam).reduce((n, f) => n + f[11] / 3600, 0) - beforeFacts.filter((f) => d.seats[f[0]]!.adam).reduce((n, f) => n + f[11] / 3600, 0) : null, ...movedChildren(d, m.compare, m.rev, def.epics), m.compare ? Number(def.epics.some((key) => Boolean(m.compare!.epics[key]))) : null] };
     });
     tables.push(workstreams);
