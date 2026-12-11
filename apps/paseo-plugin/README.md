@@ -2534,7 +2534,21 @@ and parent archive may be archived by the host with its parent, even if unselect
 The host exposes no atomic precondition to prevent this concurrent-child cascade.
 
 Requests remain sequential, with the existing durable per-session fences and
-exact-ID readback.
+exact-ID readback. Preview and reconcile are bounded to 20 seconds and execute
+items to 26 seconds, inside the host's 30-second plugin request limit. Preview
+reads selected sessions with at most four exact reads in flight; a read that
+has not finished by the wall is returned as unknown, not verified and not
+eligible, and is never dispatched. Execute keeps its exact pre-dispatch reads
+and its own 26-second wall because it reads the session twice before dispatch.
+Preview walks the active inventory once. Execute checks the active inventory
+again for each item, including each link in a selected parent chain. Paseo's
+label filter misses children linked only by the parent field, and a session
+can gain a child between items. Any remaining child blocks dispatch. Selected
+children must finish first. If a new child appears, review the selection again.
+The host cannot make this check and archive atomic, so a child attached after
+the final check can still be affected. A native archive that outlives the wall returns
+`uncertain`, which **Refresh status** reconciles, and nothing is written after
+the handler answers.
 **Stop before next session** lets the current request settle; it does not undo
 or retry it. Pending rows stay visible, uncertain outcomes offer a metadata-only
 **Refresh status**, and blocked rows keep their reasons. One summary distinguishes archived,
