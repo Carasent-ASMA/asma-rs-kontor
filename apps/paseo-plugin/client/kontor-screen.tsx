@@ -50,8 +50,8 @@ import { appearanceColors } from "./kontor-appearance";
 // One device store; Recent uses a separate key for each host.
 configureRecentStorage(deviceProfileStorage(() => ({ platform: Platform.OS, settings: Settings })));
 
-const PRIMARY_MOBILE: Destination[] = ["Sessions", "Overview", "Plan", "Board"];
-const PRIMARY_DESKTOP: Destination[] = ["Sessions", "Overview", "Plan", "Board", "Graph", "Delivery"];
+const PRIMARY_MOBILE = DESTINATIONS.slice(0, 4);
+const PRIMARY_DESKTOP = DESTINATIONS.slice(0, 6);
 const ICONS: Partial<Record<Destination, string>> = { Sessions: "List", Overview: "LayoutDashboard", Plan: "BookOpen", Board: "Columns3", Graph: "GitBranch", Delivery: "GitPullRequest" };
 /** Exact sources a page demands; Sessions reads none and never triggers Markdown, a graph or records. */
 export function demandedSourceIdsFor(route: Pick<KontorRoute, "tab" | "sourceId">, sources: readonly ReadSourceSummary[], associationIds: readonly string[] | null): string[] {

@@ -917,7 +917,7 @@ use synthetic data; session-specific readback evidence stays outside the tree.
 
 ## Organization and read-only pages
 
-The plugin body has Sessions, Overview, Plan, Board and More on compact clients.
+The plugin body has Overview, Sessions, Plan, Board and More on compact clients.
 Desktop also exposes Graph and Delivery directly. More contains the remaining
 destinations, including Inbox, Search and Settings. The compact context picker
 offers All projects, observed native projects, confirmed epic keys and configured
