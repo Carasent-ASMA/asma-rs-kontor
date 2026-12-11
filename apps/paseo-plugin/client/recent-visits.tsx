@@ -39,8 +39,8 @@ export function RecentFooter({ recent, known, candidates, shown, colors, tall, o
   const muted = { color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, paddingHorizontal: 4 } as const;
   return <View testID="sessions-recent-footer" style={{ gap: 2, paddingVertical: 12 }}>
     <Text testID="sessions-recent-account" style={muted}>
-      {`Recent keeps the last ${RECENT_KEPT} sessions you opened from Kontor on this host and device, with no age limit: ${kept} kept · ${shown} shown`}
-      {`${hidden ? ` · ${hidden} hidden by search, scope or filters` : ""}${absent ? ` · ${absent} not found in this host's current list` : ""}. Native sidebar opens and other devices are not included.`}
+      {`Recent keeps the last ${RECENT_KEPT} sessions opened from Kontor or shown in the focused pane while Kontor's sidebar is visible, on this host and device, with no age limit: ${kept} kept · ${shown} shown`}
+      {`${hidden ? ` · ${hidden} hidden by search, scope or filters` : ""}${absent ? ` · ${absent} not found in this host's current list` : ""}. Other devices are not included.`}
     </Text>
     {persistence ? <Text style={muted}>{persistence}</Text> : null}
     {saved.ids.length ? <View testID="sessions-recent-saved" style={{ gap: 2, marginTop: 8 }}>

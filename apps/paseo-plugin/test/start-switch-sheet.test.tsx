@@ -76,6 +76,7 @@ import { ArchiveChildrenDialog } from "../client/archive-children";
 import { BulkArchiveDialog } from "../client/bulk-archive";
 import { SwipeToArchive } from "../client/swipe-archive";
 import { configureRecentStorage, recentRows, recordVisit, readRecent } from "../client/recent-sessions";
+import { QUICK_FILTER_MEANINGS } from "../client/mobile-quick-filter-options";
 import { startSwitchCounts, type SwitchView } from "../client/session-state-shortcuts";
 import { matchesMembership, matchesQuery, matchesStatus } from "../client/session-view";
 import { Action } from "../client/page-controls";
@@ -364,7 +365,7 @@ describe("Start or switch sheet", () => {
     press(byTestId(s.tree, "session-action-details")); s.render();
     const details = within(s.tree, "kontor-switch-details");
     const shown = details.filter((node) => node.type === "Text").map((node) => [node.props.children].flat(Infinity).join(""));
-    expect(shown).toEqual(expect.arrayContaining(["LSA • ASMA-1 • Route", "agent-a", "Opened from Kontor on this device", "Unknown: no supported read reports this session's totals."]));
+    expect(shown).toEqual(expect.arrayContaining(["LSA • ASMA-1 • Route", "agent-a", "Last visited on this device", "Unknown: no supported read reports this session's totals."]));
     (byTestId(s.tree, "kontor-switch-details")!.props.footer as { props: { secondary: { onPress(): void } } }).props.secondary.onPress(); s.render();
     expect(byTestId(s.tree, "kontor-switch-details")).toBeUndefined();
     expect(s.onOpen).not.toHaveBeenCalled();
@@ -1052,6 +1053,15 @@ describe("Start or switch sheet", () => {
     expect(text(s.tree)).toContain("Remembered until Paseo restarts on this device.");
   });
 
+  it("says Last visited also holds the session shown while Kontor's sidebar is visible, not only Kontor's opens", () => {
+    const label = byTestId(sheet().tree, "kontor-switch-device")?.props.accessibilityLabel;
+    expect(label).toBe("This device. Opened from Kontor or shown in the focused pane while Kontor's sidebar is visible · this host and app profile only. Other devices are not included.");
+    expect(label).not.toContain("Native sidebar opens");
+    // The Last visited tile's help says the same.
+    expect(QUICK_FILTER_MEANINGS.recent).toContain("Sessions opened from Kontor or shown in the focused pane while Kontor's sidebar is visible");
+    expect(QUICK_FILTER_MEANINGS.recent).not.toContain("Native sidebar opens");
+  });
+
   it("lists without opening when this Paseo app gives plugins no navigation", () => {
     expect(text(sheet({ canOpen: false }).tree)).toContain("does not let plugins open sessions");
   });
@@ -1062,7 +1072,7 @@ describe("Start or switch sheet", () => {
     configureRecentStorage({ read: (key) => values.get(key), write: (key, value) => { if (value !== null) values.set(key, value); } });
     const s = sheet({ directory: directory([sessionEntry("legacy-id"), sessionEntry("agent-a")]) });
     expect(rowIds(s.tree)).not.toContain("legacy-id");
-    expect(byTestId(s.tree, "kontor-switch-device")?.props.accessibilityLabel).toContain("Native sidebar opens and other devices are not included.");
+    expect(byTestId(s.tree, "kontor-switch-device")?.props.accessibilityLabel).toContain("Other devices are not included.");
     expect(text(s.tree)).not.toContain("Prompted");
     expect(text(s.tree)).toContain("Saved entries from an earlier version (1), visit time and host unknown, are listed under Last visited in Sessions.");
     press(action(s.tree, "Clear recent")); s.render();
@@ -1259,7 +1269,7 @@ describe("Start or switch popover from the composer pill", () => {
     expect(rows(p.tree)).toEqual(rows(sheetTree));
     expect(rows(p.tree)).toHaveLength(1);
     const coverage = (tree: Element[]) => byTestId(tree, "kontor-switch-device")?.props.accessibilityLabel;
-    expect(coverage(p.tree)).toContain("Opened from Kontor · this host and app profile only");
+    expect(coverage(p.tree)).toContain("Opened from Kontor or shown in the focused pane while Kontor's sidebar is visible · this host and app profile only");
     expect(coverage(sheetTree)).toBe(coverage(p.tree));
   });
 

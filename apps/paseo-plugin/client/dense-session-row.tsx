@@ -45,7 +45,7 @@ export type DenseRowMode = { readonly kind: "open"; readonly actions?: ReactNode
 export function rowTimeLines(entry: DirectoryEntry, opened: number | null, clock: Clock): { readonly label: string; readonly value: string }[] {
   const activity = lastActivity(entry), updated = parseTime(entry.updatedAt);
   return [
-    { label: "Opened from Kontor on this device", value: opened === null ? "not recorded" : exactTime(opened, clock.zone) },
+    { label: "Last visited on this device", value: opened === null ? "not recorded" : exactTime(opened, clock.zone) },
     { label: "Last activity", value: activity ? `${exactTime(activity.at, clock.zone)} (${activity.source})` : "none recorded" },
     { label: "Metadata updated", value: updated === null ? "unknown" : exactTime(updated, clock.zone) },
   ];
@@ -62,7 +62,7 @@ export const rowTimes = (entry: DirectoryEntry, opened: number | null, clock: Cl
  */
 export function DenseSessionRow({ entry, colors, clock, opened, originTime, current = false, highlighted = false, totals, note = null, spokenDetail = null, mode = { kind: "open" }, onPress, onSelectStart, testID }: {
   entry: DirectoryEntry; colors: Colors; clock: Clock;
-  /** When this device last opened the session from Kontor; null when it never did. */
+  /** This device's Last visited time for the session; null when it has none. */
   opened: number | null;
   /** The time the origin line shows; a list sorted by the last prompt shows `asked`. Absent is `upd` from metadata. */
   originTime?: OriginTime;

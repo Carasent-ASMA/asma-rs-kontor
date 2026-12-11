@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
   useAgents,
@@ -12,6 +12,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { ControlHelpProvider } from "./control-help";
+import { recordVisit } from "./recent-sessions";
 import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor, withdrawHandOff, type SessionNavigation } from "./session-actions";
 import { useStartSwitch } from "./start-switch-sheet";
 import { useSessionDirectory } from "./use-session-directory";
@@ -79,6 +80,9 @@ export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor
  * tiles, search, tree and list, row actions and New lead, so the sidebar adds no second session list to keep in step.
  * Unlike the popover it has native navigation, so a row opens its session directly and stays put beside the conversation.
  * The line above the body names the host, so two connected hosts never look like one inventory.
+ * The session the focused pane shows on this host is a Last visited visit, recorded when the view mounts and whenever
+ * that session changes, whatever opened it. While another sidebar view is selected or the sidebar is collapsed this
+ * view is not mounted, so nothing is recorded.
  */
 function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor, hostId, hostLabel, hostStatus }: PluginSidebarViewProps & {
   onOpenKontor: OpenKontor; hostId: string; hostLabel: string; hostStatus: PluginHostSummary["status"];
@@ -93,9 +97,12 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
     workspaces: new Map(workspaceRefs.map((ref) => [ref.id, ref])),
   }), [agentRefs, workspaceRefs]);
   const open = useMemo(() => screenNavigation(hostId, navigation, refs), [hostId, navigation, refs]);
+  const shownId = active.agent?.hostId === hostId ? active.agent.id : null;
+  // Keyed on the id: the host hands a new `active.agent` object on every render, which would re-stamp the visit each time.
+  useEffect(() => { if (shownId !== null) recordVisit(hostId, shownId); }, [hostId, shownId]);
   const { header, body, footer } = useStartSwitch({
     sidebar: true, compact: layout.compact, colors: theme.colors, hostId, hostStatus, directory: directory.state, canOpen: true, frameHeight: height,
-    currentId: active.agent?.hostId === hostId ? active.agent.id : null,
+    currentId: shownId,
     initialScope: active.workspace?.hostId === hostId ? { workspaceId: active.workspace.id } : {},
     onOpen: (entry) => {
       const result = openSessionById({ entries: directory.state.entries, id: entry.id, serverId: hostId, navigation: open });
