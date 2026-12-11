@@ -674,17 +674,17 @@ describe("Kontor shell native actions", () => {
     expect(hostNavigation("independent-overview-host").route.sourceId).toBeNull();
     screen.openPicker("First plan"); screen.choose("All projects");
     expect((page().props.entries as DirectoryEntry[]).map((entry) => entry.id)).toEqual(["one", "two"]);
-    expect(screen.elements().filter((element) => element.props.tab === true)[0]?.props.icon).toBe("List");
   });
   it("reaches every destination on compact layouts through four tabs and an anchored More menu", () => {
     const screen = mount(true);
     const tabs = screen.elements().filter((element) => element.props.tab === true);
-    expect(tabs.map((element) => element.props.label)).toEqual(["Sessions", "Overview", "Plan", "Board"]);
+    expect(tabs.map((element) => element.props.label)).toEqual(["Overview", "Sessions", "Plan", "Board"]);
+    expect(tabs.map((element) => element.props.icon)).toEqual(["LayoutDashboard", "List", "BookOpen", "Columns3"]);
     expect(tabs.every((element) => element.props.stacked === true)).toBe(true);
     expect(screen.action("More").props).toMatchObject({ stacked: true, expanded: false, selected: false, accessibilityLabel: "More Kontor views" });
     expect(screen.action("More").props.tab).toBeUndefined();
     for (const tab of DESTINATIONS) {
-      if (["Sessions", "Overview", "Plan", "Board"].includes(tab)) { screen.click(tab); expect(screen.action("More").props.selected).toBe(false); }
+      if (["Overview", "Sessions", "Plan", "Board"].includes(tab)) { screen.click(tab); expect(screen.action("More").props.selected).toBe(false); }
       else {
         screen.click("More");
         expect(screen.action("More").props.expanded).toBe(true);
@@ -704,7 +704,7 @@ describe("Kontor shell native actions", () => {
   });
   it("keeps Graph and Delivery directly accessible on desktop with the remaining pages in an end-aligned More dropdown", () => {
     const screen = mount(false);
-    expect(screen.elements().filter((element) => element.props.tab === true).map((element) => element.props.label)).toEqual(["Sessions", "Overview", "Plan", "Board", "Graph", "Delivery"]);
+    expect(screen.elements().filter((element) => element.props.tab === true).map((element) => element.props.label)).toEqual(["Overview", "Sessions", "Plan", "Board", "Graph", "Delivery"]);
     expect(screen.action("More").props).toMatchObject({ trailing: { type: DisclosureChevron, props: { open: false } }, expanded: false });
     screen.click("Graph"); expect(hostNavigation(screen.props.host.id).route.tab).toBe("Graph");
     screen.click("More");
