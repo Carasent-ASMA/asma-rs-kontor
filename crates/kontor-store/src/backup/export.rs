@@ -52,7 +52,7 @@ use crate::events::types::ensure_control_metadata;
 pub const EXPORT_SCHEMA_VERSION: u32 = 18;
 
 /// Selection context cannot be lost by an older export generation.
-const OPERATIONAL_DOMAIN_SCHEMA_VERSION: i64 = 139;
+const OPERATIONAL_DOMAIN_SCHEMA_VERSION: i64 = 141;
 const OPERATIONAL_DOMAIN_EXPORT_VERSION: u32 = 18;
 
 /// The database generation that introduced the launch-intent supersession ledger.

@@ -151,7 +151,7 @@ judged under; `kontor_core::publication::POLICY_REVISION` is 5 at this revision.
 The selected folder's explicit ProjectId and exact root/module mapping must be
 activated in the orchestration bundle; absent policy authorizes nothing. See
 [project publication authority](CONFIGURATION.md#project-publication-authority).
-Decisions cite the governing `source_bundle_hash`; schema v137 requires it for
+Decisions cite the governing `source_bundle_hash`; schema v139 requires it for
 new accepted receipts and preserves older receipts without inventing provenance.
 Changed policy or binding refuses replay of an old acceptance under the same
 caller key. Schema v119 makes the ledger append-only: triggers refuse update

@@ -95,7 +95,7 @@ pub(crate) fn created_state_root() -> TempDir {
     root
 }
 
-/// Return an empty current activation shape to its pre-143 name for a historical
+/// Return an empty current activation shape to its pre-145 name for a historical
 /// fixture that will replay the whole chain. Refuse to erase activation evidence.
 pub(crate) fn rewind_activation_name(connection: &rusqlite::Connection) {
     let evidence: i64 = connection.query_row(
