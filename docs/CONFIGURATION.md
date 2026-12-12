@@ -769,7 +769,7 @@ ASMA's values, exercised by the schema test:
 | `documentation_roots` | `modules/_docs`, `kontor/docs` |
 | `check_runs` | `asma/publication-branch-title`, `asma/publication-identity` |
 | `capacity` | `max_delivery_seats: 2` (owner-set, per team run), `max_parallel_tasks: 7` (Paseo-direct placement ceiling), `start_admission: 4` (placement start) |
-| `time_zone`, `holiday_countries`, `currency` | `Europe/Oslo`, `[NO]`, `NOK` |
+| `time_zone`, `holiday_countries`, `currency` | `Europe/Oslo`, `['NO']`, `NOK` |
 
 ## Configuration authoring inventory (WP-02 refresh)
 
