@@ -4,7 +4,7 @@ import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { jiraHistorySchema, type CanonicalGraph, type SourceRead } from "../shared/read-sources";
 const model = vi.hoisted(() => ({ open: false }));
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useState: () => [model.open, (value: boolean) => { model.open = value; }], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory() }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: () => {}, useState: () => [model.open, (value: boolean) => { model.open = value; }], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory() }));
 vi.mock("react-native", () => ({ ActivityIndicator: "ActivityIndicator", ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
 import { SourceDetails } from "../client/source-details";
@@ -159,7 +159,7 @@ describe("compact Overview source evidence", () => {
       staleReason: null, pages: 1, includeArchived: false, source: "catalog" as const,
       labelsComplete, inventoryComplete: true,
     };
-    const global = overview({ plan, jira: read }, { entries: [catalogRow], directory, scoped: false });
+    const global = overview({ plan, jira: read }, { entries: [catalogRow], directory, scoped: false, query: "all" });
     expect(String(tile(global, "In progress").props.accessibilityLabel)).toContain("In progress: Unknown");
     expect(String(tile(global, "Needs attention").props.accessibilityLabel)).toContain("Needs attention: Unknown");
     expect(String(tile(global, "Epics").props.accessibilityLabel)).toContain("Epics: Unknown");
@@ -212,15 +212,35 @@ describe("compact Overview source evidence", () => {
     expect(visible).toContain("Jira records not captured");
     expect(elements(overview({ plan }, { scoped: true })).some((node) => node.props.accessibilityLabel === "Sources and coverage · Jira not connected")).toBe(true);
   });
+  it("opens a pending permission ahead of routine activity without answering it", () => {
+    const onOpen = vi.fn();
+    const question = sessionEntry("question", { needsInput: true, pendingPermissionCount: 0 });
+    const permission = sessionEntry("permission", { needsInput: true, pendingPermissionCount: 1 });
+    const tree = overview({}, { onOpen, entries: [question, permission], scoped: false });
+    const target = elements(tree).find(e => String(e.props.accessibilityLabel).startsWith("Open session waiting for input"))!;
+    expect(text(tree)).toContain("1 more waiting in Inbox");
+    (target.props.onPress as () => void)();
+    expect(onOpen).toHaveBeenCalledWith(permission);
+  });
+  it("starts global supervision with inbox and decisions while keeping the epic portfolio one action away", () => {
+    const onTab = vi.fn(), setQuery = vi.fn();
+    const tree = overview({ plan, jira: read }, { onTab, setQuery, scoped: false });
+    expect(tile(tree, "Epics")).toBeUndefined();
+    expect(text(tree)).not.toContain("ASMA-8190");
+    const press = (name: string) => (elements(tree).find(e => String(e.props.accessibilityLabel).startsWith(name))!.props.onPress as () => void)();
+    press("Open inbox"); expect(onTab).toHaveBeenCalledWith("Inbox");
+    press("Open decisions"); expect(onTab).toHaveBeenCalledWith("Decisions");
+    press("Epic portfolio"); expect(setQuery).toHaveBeenCalledWith("all");
+  });
   it("lists the historical selection's epics only in an unscoped portfolio and keeps ad-hoc sessions as inventory", () => {
     const entries = [sessionEntry("idle", { status: "idle", labels: { epic: "ASMA-8539" } }), sessionEntry("loose", { status: "running" })];
-    const tree = overview({ plan, jira: read }, { entries, contextLabel: undefined });
+    const tree = overview({ plan, jira: read }, { entries, query: "all", contextLabel: undefined });
     const visible = text(tree);
     expect(visible).toContain("All projects"); expect(visible).not.toMatch(/\d+ of \d+ shown/);
     expect(visible).toContain("2 sessions · 1 running · 1 epic unknown");
     expect(meta(tree)).toContain("Host sessions: 2 sessions · 1 running"); expect(meta(tree)).toContain("1 with an unknown epic stay in Sessions.");
     expect(visible).not.toContain("Unassigned / ad-hoc");
-    const phoneTree = overview({ plan, jira: read }, { entries, contextLabel: undefined, compact: true }); const phone = text(phoneTree);
+    const phoneTree = overview({ plan, jira: read }, { entries, query: "all", contextLabel: undefined, compact: true }); const phone = text(phoneTree);
     // Scope and the exact read stay in the meta label and Sources and coverage; host status lives only in the top-bar Native pill.
     expect(phone).not.toContain("kontord"); expect(phone).not.toContain("Last inventory read ");
     expect(meta(phoneTree)).toContain("Global overview, available without kontord."); expect(meta(phoneTree)).toContain("Last inventory read ");
@@ -230,7 +250,7 @@ describe("compact Overview source evidence", () => {
     expect(visible).toContain("ASMA-8190"); expect(visible).toContain("Plan not captured"); expect(visible).not.toContain("captured tasks remain available");
     expect(visible).toContain("13 / 17 captured tasks done");
     const inspect = elements(tree).find((node) => String(node.props.accessibilityLabel).startsWith("ASMA-8190. Plan not captured"))!;
-    const onEpicTab = vi.fn(); const again = overview({ plan, jira: read }, { entries, onEpicTab });
+    const onEpicTab = vi.fn(); const again = overview({ plan, jira: read }, { entries, onEpicTab, query: "all" });
     (elements(again).find((node) => node.props.accessibilityLabel === inspect.props.accessibilityLabel)!.props.onPress as () => void)();
     expect(onEpicTab).toHaveBeenCalledWith("Board", "ASMA-8190", null);
   });

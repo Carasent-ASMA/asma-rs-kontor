@@ -1137,6 +1137,30 @@ ASMA-8548 component without editing its owned files: nodes start visible; native
 dependency navigation, centre-selected and the wave-list alternate are available.
 Graph controls: − / + zoom, 100% Reset, Fit graph, and Fit as wave list. Pinch is not implemented; device, keyboard, text-scale and runtime qualification remains open.
 
+The all-projects Overview starts with session input, an Inbox shortcut, recorded
+decisions and delivery evidence. The epic portfolio opens on request in groups
+of eight. A scoped Overview goes straight to the portfolio.
+
+On a host with a configured Tokenomics root, Overview reads the local PR desk
+through `pr-desk.read` once per minute while mounted. The server accepts no
+client path or mutation. It resolves `PR_DESK_DIR` or the PR-REVIEW folder
+under the XDG data home. Set the same override for the watchdog, report job
+and plugin when moving the desk. A missing, invalid or over-limit snapshot
+(64 MiB or 500 PRs) shows an unavailable state. Desk observations older than
+15 minutes or more than five minutes ahead suppress readiness. Only a desk
+mark matching the current commit and base can identify a PR for owner merge.
+A merge order alone cannot. Alerts match open requests on the current commit
+and round. The 24-hour quiet filter measures time since the last desk event
+and cannot establish whether a reviewer is running. Changes compare current
+PRs with the previous visit on this host in this app session.
+
+The seven Oslo days count distinct PRs per day. Retained stage records and
+dated findings provide lower bounds for reviews. Fixed findings and merged
+corrections provide lower bounds for corrections. Delivery supplies observed
+merges of PRs seen by the desk and median calendar days from creation to
+merge. Days outside the observation window stay unknown. No merge counts as
+a release. The panel never answers, retries, acknowledges or merges work.
+
 Overview separates native runtime/attention from task progress, lifecycle,
 decisions and delivery. The canonical export supplies task declarations but no
 completion numerator. A configured historical Jira projection may supply captured

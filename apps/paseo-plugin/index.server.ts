@@ -17,12 +17,14 @@ import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
 import { contributeKontorStatus } from "./server/kontor-status";
 import { contributeTokenomics } from "./server/tokenomics";
+import { contributeDesk } from "./server/pr-desk";
 import { readInstalledNavigatorCapabilities } from "./server/session-navigator";
 import { contributeSessionSummaries } from "./server/session-summaries";
 import { contributeWorkCatalog } from "./server/work-catalog";
 
 export default function plugin(server: PluginServerContext): () => void {
   contributeTokenomics(server);
+  contributeDesk(server);
   contributeSessionLifecycle(server);
   contributeSessionQuestions(server);
   const stopPinnedPermissions = contributePinnedPermissionDisposition(server);
