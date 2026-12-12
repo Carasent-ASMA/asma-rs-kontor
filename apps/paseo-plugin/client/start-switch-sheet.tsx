@@ -3,7 +3,7 @@ import { SummaryAttachmentHelp } from "./summary-attachments";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { useHosts, useRpc, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { getPaseoClient, useHosts, useRpc, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import { readCreateOptions, type CreateOptions, type CreateOutcome, type CreateScope } from "../shared/session-create";
 import { handOffOpen, withdrawHandOff, type HandOffTarget, type OpenSessionResult } from "./session-actions";
@@ -81,7 +81,16 @@ export function useCreateOptions(online: boolean, initial: CreateScope = {}): { 
     if (!online) { setState({ status: "offline" }); return; }
     let live = true;
     setState({ status: "loading" });
-    read(Object.keys(scope).length ? scope : {}).then((options) => { if (live) setState({ status: "ready", options }); }, (error: unknown) => { if (live) setState({ status: "error", message: errorText(error) }); });
+    async function load() {
+      const options = await read(scope);
+      // Only the opening workspace/project is a hint. Explicit desk choices must never fall back.
+      if (live && revision === 0 && (scope.workspaceId || scope.projectId) && options.enabled && !options.pending
+        && options.catalogProjectId === null && options.desks[0]) {
+        return read({ projectId: options.desks[0].projectId });
+      }
+      return options;
+    }
+    load().then((options) => { if (live) setState({ status: "ready", options }); }, (error: unknown) => { if (live) setState({ status: "error", message: errorText(error) }); });
     return () => { live = false; };
   }, [online, revision, scope]);
   return { state, refresh: (next) => { setScope(clean(next ?? initial)); setRevision((value) => value + 1); } };
@@ -152,9 +161,27 @@ function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor,
 }
 
 /** Every state in the agreed order, so one the toolbar has no room for is a tap away; then the other states and archived membership, which only Kontor lists. */
-function MorePanel({ colors, status, counts, onStatus, onSessions, onArchived }: {
+function MorePanel({ hostId, online, colors, status, counts, onStatus, onSessions, onArchived }: {
+  hostId: string; online: boolean;
   colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; onStatus(status: StatusFilter): void; onSessions(): void; onArchived(): void;
 }) {
+  const [archived, setArchived] = useState("…");
+  useEffect(() => {
+    if (!online) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // The host reports totals on the first page. Never walk the archive or change the shared subscription.
+    const total = async (includeArchived: boolean) => {
+      const { pageInfo } = await getPaseoClient(hostId).agents.list({ filter: { includeArchived }, page: { limit: 1 }, signal });
+      return "totalCount" in pageInfo && typeof pageInfo.totalCount === "number" ? pageInfo.totalCount : NaN;
+    };
+    setArchived("…");
+    Promise.all([total(true), total(false)]).then(([all, active]) => {
+      if (signal.aborted) return;
+      setArchived(Number.isSafeInteger(all) && Number.isSafeInteger(active) && active >= 0 && all >= active ? String(all - active) : "—");
+    }, () => { if (!signal.aborted) setArchived("—"); });
+    return () => controller.abort();
+  }, [hostId, online]);
   const item = (key: string, label: string, icon: string, help: string, selected: boolean, onPress: () => void, count?: string, iconColor?: string, iconNode?: ReactNode) => <MoreItem key={key} testID={`kontor-switch-more-${key}`}
     label={label} icon={icon} iconNode={iconNode} iconColor={iconColor} help={help} selected={selected} count={count} colors={colors} onPress={onPress} />;
   const state = (filter: StatusFilter, iconColor?: string) => item(filter, quickFilterLabel(filter), QUICK_FILTER_ICONS[filter], stateHelp(filter, counts[filter]), status === filter, () => onStatus(filter), counts[filter]?.text, iconColor,
@@ -165,7 +192,7 @@ function MorePanel({ colors, status, counts, onStatus, onSessions, onArchived }:
     <View role="group" accessibilityLabel="More states" style={group}>
       {MORE_STATUS_FILTERS.map((filter) => state(filter))}
       {item("sessions", "Open in Sessions", "List", "Open this list in Sessions with the current filter and search.", false, onSessions)}
-      {item("archived", "Archived sessions", "Archive", "Archived sessions on this host, listed in Kontor's Sessions with this search.", false, onArchived)}
+      {item("archived", "Archived sessions", "Archive", "Total archived on this host before search. Open the list with the current search.", false, onArchived, online ? archived : "—")}
     </View>
   </View>;
 }
@@ -177,7 +204,7 @@ function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, col
     style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexBasis: "48%", flexGrow: 1, minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8,
       borderRadius: 7, borderWidth: selected || focused ? 2 : 1, borderColor: selected || focused ? colors.accent : colors.border, backgroundColor: pressed || selected ? colors.surface2 : colors.surface1 })}>
     {iconNode ?? <Icon name={icon} size={16} color={iconColor ?? colors.foreground} />}
-    <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 12 }}>{label}</Text>
+    <Text style={{ flex: 1, color: colors.foreground, fontSize: 12 }}>{label}</Text>
     {count ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontVariant: ["tabular-nums"] }}>{count}</Text> : null}
   </Pressable>;
 }
@@ -389,7 +416,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
         selectAll={{ checked: allSelected, unavailable: allSelected ? null : selectAllUnavailable, onPress: () => allSelected ? selection.remove(matches) : selection.selectAll(matches) }} />
         : <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>{heading}{newLead}{close}</View>}
       <SwitchStrip colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => { cancelDelayedOpen(); setMore((value) => !value); }} onKontor={() => { cancelDelayedOpen(); onOverview(); }} />
-      {more ? <MorePanel colors={colors} status={status} counts={counts} onStatus={choose} onSessions={() => showView()} onArchived={() => showView("archived")} /> : null}
+      {more ? <MorePanel key={hostId} hostId={hostId} online={hostStatus === "online"} colors={colors} status={status} counts={counts} onStatus={choose} onSessions={() => showView()} onArchived={() => showView("archived")} /> : null}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: tall ? 44 : 34, paddingHorizontal: 9, borderWidth: searching ? 2 : 1, borderColor: searching ? colors.accent : colors.border, borderRadius: 6 }}>
           <Icon name="Search" size={16} color={colors.foregroundMuted} />
