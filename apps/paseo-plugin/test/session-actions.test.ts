@@ -16,6 +16,17 @@ function navigation(): SessionNavigation & { openAgent: ReturnType<typeof vi.fn>
 describe("switcher view hand-off", () => {
   const running: SwitchView = { status: "running", query: "", membership: "sessions" };
 
+  it("consumes an Overview request even when refused and never falls through to Sessions", () => {
+    const input = { hostId: "host-a", entries: [], navigation: navigation(), onView: vi.fn() };
+    const request = () => ({ ...input, key: handOffOpen(input.hostId, { kind: "overview" }) });
+    expect(openHandOff(request())).toMatchObject({ ok: false, reason: "navigation" });
+    const failed = { ...request(), onOverview: () => { throw new Error("Unavailable"); } };
+    expect(openHandOff(failed)).toEqual({ ok: false, reason: "navigation", message: "Unavailable" });
+    expect(openHandOff(failed)).toMatchObject({ ok: false, reason: "stale" });
+    expect(input.onView).not.toHaveBeenCalled();
+    expect(input.navigation.openAgent).not.toHaveBeenCalled();
+  });
+
   it("refuses a screen without the view handler without opening another destination", () => {
     const nav = navigation();
     const key = handOffOpen("host-a", { kind: "view", ...running });

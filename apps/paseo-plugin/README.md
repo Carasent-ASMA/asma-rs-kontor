@@ -591,8 +591,8 @@ reopening it shows Kontor again.
   **Back to Kontor** does the same as **Open Kontor**; it is an agent-context
   command with the keywords back and return. The plugin SDK gives a command no
   key binding of its own. The
-  existing host-scoped view store is unchanged; physical restoration on this
-  candidate is not claimed and remains a pending device check. A live agent with
+  Sessions tab retains the host's saved list settings when you return through
+  Overview. A live agent with
   no workspace has no composer pill and keeps the sidebar and Command Center
   paths. The plugin does not add or control the native top-left Back button.
 - **Back shortcut (web and desktop).** Settings › **Keyboard** offers **Off**
@@ -688,8 +688,11 @@ route in the form's notes and where its rows would be.
   orders by the newest prompt or running turn start and never by metadata
   updates, attention or Mark as unread. Other states show at most 20 matches.
   The footer reads **N of M**; **Clear recent** appears on **Last visited**.
-- **Kontor carries the view.** **Kontor** opens Kontor's Sessions unscoped with
-  the same state, search and membership; nothing chosen here is discarded.
+- **Return to Overview.** **Kontor** in the sidebar, composer popover or
+  switcher opens **Overview** for all projects, as do **Open Kontor** and
+  **Back to Kontor**. To carry the current filter and search into the full
+  session list, choose **Filter → Open in Sessions**. **Archived sessions**
+  continues to open the archived list.
 - **Layout.** ListTree (grouped) and List (flat) sit beside the search and use
   the saved Sessions layout; the tree is Kontor's own organization tree with its
   groups opened. **Last visited** and **Last activity** are always one list and

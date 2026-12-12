@@ -651,7 +651,7 @@ try {
   }
   for (const width of [320, 390, 1440]) for (const theme of ["light", "dark"]) {
     // One shared state toolbar in Start or switch and in Sessions: whole tiles from the row's measured width, More and the trailing
-    // control pinned; More reaches all nine; a chosen state stays visible through a resize; Kontor gets the state and the search.
+    // control pinned; More reaches all nine; a chosen state stays visible through a resize; Sessions gets the state and the search.
     const { context, page } = await open(width, theme, "unified-switcher");
     const label = `${width}-${theme}`;
     const first = await stateRow(page, "kontor-switch-states", "kontor-switch-state-", `${label} switcher`, SWITCH_PINNED);
@@ -676,15 +676,16 @@ try {
       }
     }
     await page.screenshot({ path: join(values.output, `${label}-toolbar-switcher-favorites.png`) });
-    await page.getByTestId("kontor-switch-kontor").click();
+    await page.getByTestId("kontor-switch-more").click();
+    await page.getByTestId("kontor-switch-more-sessions").click();
     await page.getByTestId("kontor-switch-states").waitFor({ state: "detached" });
-    assert.equal(await sessionsQuery(page), "a", `${label}: Kontor gets the search`);
+    assert.equal(await sessionsQuery(page), "a", `${label}: Sessions gets the search`);
     if (width < 500) {
       const sessions = await stateRow(page, "sessions-mobile-quick-row", "sessions-quick-", `${label} Sessions`, SESSIONS_PINNED);
       assert.deepEqual([sessions.tiles.length, sessions.pressed], [first.tiles.length, ["favorites"]], `${label}: Sessions draws as many tiles and gets the state`);
       await page.screenshot({ path: join(values.output, `${label}-toolbar-sessions.png`) });
-    } else assert.equal(await page.getByTestId("sessions-filter-favorites").getAttribute("aria-pressed"), "true", `${label}: Kontor gets the state`);
-    results.push({ width, theme, stateToolbar: `${first.tiles.length} whole tiles in ${Math.round(first.width)}; More lists nine; Favorites promoted and kept through resize; Kontor gets state and search` });
+    } else assert.equal(await page.getByTestId("sessions-filter-favorites").getAttribute("aria-pressed"), "true", `${label}: Sessions gets the state`);
+    results.push({ width, theme, stateToolbar: `${first.tiles.length} whole tiles in ${Math.round(first.width)}; More lists nine; Favorites promoted and kept through resize; Sessions gets state and search` });
     await context.close();
   }
   for (const [width, theme] of [[320, "light"], [320, "dark"], [390, "light"], [390, "dark"], [1440, "light"]]) {
@@ -832,14 +833,15 @@ try {
     await reach("kontor-model-use", "picker");
     await page.keyboard.press("Escape");
     await surface.waitFor({ state: "detached" });
-    // Open in Kontor leaves the popover and opens Sessions with its state and search.
+    // Open in Sessions leaves the popover and opens Sessions with its state and search.
     await pill.click();
     await page.getByTestId("kontor-switch-search").fill("a");
-    await page.getByTestId("kontor-switch-kontor").click();
+    await page.getByTestId("kontor-switch-more").click();
+    await page.getByTestId("kontor-switch-more-sessions").click();
     await surface.waitFor({ state: "detached" });
     await page.getByTestId("host-agent-shim").waitFor({ state: "detached" });
-    assert.equal(await sessionsQuery(page), "a", `${label}: Kontor gets the search`);
-    results.push({ width, theme, composerPopover: `${sheet ? "sheet titled by the host" : `anchored ${Math.round(box.width)}x${Math.round(box.height)} 12 above the pill`}; ${strip.tiles.length} tiles; Escape, backdrop, focus return; New lead, source, picker reachable; Open in Kontor carries the search` });
+    assert.equal(await sessionsQuery(page), "a", `${label}: Sessions gets the search`);
+    results.push({ width, theme, composerPopover: `${sheet ? "sheet titled by the host" : `anchored ${Math.round(box.width)}x${Math.round(box.height)} 12 above the pill`}; ${strip.tiles.length} tiles; Escape, backdrop, focus return; New lead, source, picker reachable; Open in Sessions carries the search` });
     await context.close();
   }
   for (const [width, height, theme] of [[320, 640, "light"], [320, 640, "dark"], [320, 844, "light"], [320, 844, "dark"], [390, 844, "dark"], [1440, 900, "light"]]) {

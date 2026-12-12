@@ -875,8 +875,51 @@ it("finds a graphless plan by its explicit workstream and shows exact Plan conte
   }
 });
 
+describe("Kontor re-entry", () => {
+  it.each([false, true])("opens Overview again without pinning the tab after entry (compact=%s)", (compact) => {
+    const params = { tab: "Overview", at: "1" };
+    const screen = mount(compact, { tab: "Sessions", projectId: "project" }, { params });
+    const state = hostNavigation(screen.props.host.id);
+    screen.commit();
+    expect(state.route).toMatchObject({ tab: "Overview", ...NO_SCOPE });
+    screen.click("Sessions");
+    screen.commit();
+    expect(state.route.tab).toBe("Sessions");
+    params.at = "2";
+    screen.render();
+    screen.commit();
+    expect(state.route.tab).toBe("Overview");
+    expect(screen.elements().some((node) => node.type === SessionsScreen)).toBe(false);
+  });
+
+  it("opens a bare screen on Overview after leaving Sessions", () => {
+    const screen = mount(false, { tab: "Sessions" });
+    screen.commit();
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Overview");
+    screen.click("Sessions");
+    screen.commit();
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Sessions");
+  });
+
+  it("opens Overview from a switcher hand-off once, keeping the session list intact", () => {
+    const hostId = "reopen-overview";
+    const scope = sessionScopeKey(hostId, hostNavigation(hostId).route);
+    patchSessionView(scope, { query: "billing", status: "running" });
+    const target = handOffOpen(hostId, { kind: "overview" });
+    const screen = mount(false, { tab: "Sessions" }, { hostId, params: { target } });
+    screen.commit();
+    expect(hostNavigation(hostId).route.tab).toBe("Overview");
+    expect(takeHandOff(hostId, target)).toBeNull();
+    expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+    screen.click("Sessions");
+    screen.commit();
+    expect(readSessionView(scope)).toMatchObject({ query: "billing", status: "running" });
+    expect(hostNavigation(hostId).route.tab).toBe("Sessions");
+  });
+});
+
 describe("Start or switch entry", () => {
-  /** The open sheet's Kontor action: Sessions with the switcher's view. */
+  /** The open sheet's Open in Sessions action: Sessions with the switcher's view. */
   const showView = (screen: ReturnType<typeof mount>, view: SwitchView) => {
     (screen.elements().find((node) => node.type === StartSwitchSheet)!.props.onShowView as (view: SwitchView) => void)(view); screen.render();
   };
