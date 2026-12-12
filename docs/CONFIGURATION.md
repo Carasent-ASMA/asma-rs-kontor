@@ -1626,10 +1626,12 @@ example at startup does not activate it.
   logical slots. Activate the approved bundle by hash.
 - On placement **without an activation record**, the compatibility reader
   applies the same guard to the selected file as the legacy reader applied
-  to the state-root file. It requires a regular UTF-8 file of at most
-  256 KiB, owned by the state-root owner, with no symlink or group or other
-  write access. The opened file must match the checked inode. Configured
-  startup refuses a state-root `fleet.yml`.
+  to the state-root file. Startup resolves the reference first, so a symlink
+  to a file inside the selected folder reaches the guard as its target.
+  The resolved file must be a regular UTF-8 file of at most 256 KiB, owned
+  by the state-root owner. Group and other write bits must be clear. The
+  opened file must match the checked inode. Configured startup refuses a
+  state-root `fleet.yml`.
 - Neither form holds credentials, tokens or environment values, and Kontor never
   logs its contents — only the hash and the name of the failing rule.
 
