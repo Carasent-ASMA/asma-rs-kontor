@@ -1179,22 +1179,38 @@ def _restore_render_trees(
     mirror_root: Path,
     mirror_backup: Path,
     *,
-    prior_moved: bool,
-    staged_moved: bool,
-    mirror_started: bool,
+    had_skills: bool,
+    had_mirror: bool,
 ) -> None:
     """Restore the pre-render trees after a failed or interrupted swap."""
 
-    if prior_moved:
-        if staged_moved:
-            _remove_render_tree(skills_root)
+    def restore_move(source: Path, target: Path) -> None:
+        try:
+            os.replace(source, target)
+        except BaseException:
+            # A signal may arrive after rename(2) committed but before the
+            # Python call returned. The paths are the only reliable receipt.
+            if source.exists() or not target.exists():
+                raise
+
+    if had_skills:
         if prior.exists():
-            os.replace(prior, skills_root)
-    if mirror_started:
+            _remove_render_tree(skills_root)
+            restore_move(prior, skills_root)
+        elif not skills_root.exists():
+            raise PackError("original skills tree is unavailable for rollback")
+    else:
+        _remove_render_tree(skills_root)
+
+    if had_mirror:
         _remove_render_tree(mirror_root)
         if mirror_backup.exists():
             mirror_root.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(mirror_backup, mirror_root)
+            restore_move(mirror_backup, mirror_root)
+        elif not mirror_root.exists():
+            raise PackError("original mirror tree is unavailable for rollback")
+    else:
+        _remove_render_tree(mirror_root)
 
 
 def render(project_root: Path, config: Config) -> list[str]:
@@ -1217,21 +1233,17 @@ def render(project_root: Path, config: Config) -> list[str]:
         staged = transaction / "skills"
         prior = transaction / "prior-skills"
         mirror_backup = transaction / "prior-mirror"
+        had_skills = skills_root.exists()
+        had_mirror = mirror_root.exists()
         _stage_render_tree(skills_root, staged, rendered, resources)
-        if mirror_root.exists():
+        if had_mirror:
             shutil.copytree(mirror_root, mirror_backup, symlinks=True)
 
         skills_root.parent.mkdir(parents=True, exist_ok=True)
-        prior_moved = False
-        staged_moved = False
-        mirror_started = False
         try:
-            if skills_root.exists():
+            if had_skills:
                 os.replace(skills_root, prior)
-                prior_moved = True
             os.replace(staged, skills_root)
-            staged_moved = True
-            mirror_started = True
             mirror_messages = run_mirror(project_root)
         except BaseException:
             try:
@@ -1240,9 +1252,8 @@ def render(project_root: Path, config: Config) -> list[str]:
                     prior,
                     mirror_root,
                     mirror_backup,
-                    prior_moved=prior_moved,
-                    staged_moved=staged_moved,
-                    mirror_started=mirror_started,
+                    had_skills=had_skills,
+                    had_mirror=had_mirror,
                 )
             except BaseException as rollback_error:
                 keep_transaction = True

@@ -483,6 +483,139 @@ class RenderTests(PackCase):
 
         self.assertEqual(self._tree_state(project), before)
 
+    def test_swap_interrupts_restore_an_existing_skills_tree(self) -> None:
+        real_replace = os.replace
+        scenarios = (
+            "before-prior",
+            "after-prior",
+            "after-staged",
+            "after-staged-and-restore",
+        )
+
+        for scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                root = self.tmp / scenario
+                config = root / "config"
+                project = root / "project"
+                shutil.copytree(EXAMPLES, config)
+                project.mkdir(parents=True)
+                self.public_docs(project)
+                self.router(project)
+                rendered = self.run_pack(
+                    "--config-dir", str(config), "render", str(project)
+                )
+                self.assertEqual(rendered.returncode, 0, rendered.stderr)
+                local = (
+                    project
+                    / ".github"
+                    / "skills"
+                    / "local-only"
+                    / "SKILL.md"
+                )
+                local.parent.mkdir(parents=True)
+                local.write_text("# Local only\n", encoding="utf-8")
+                before = self._tree_state(project)
+                skills_root = project / ".github" / "skills"
+
+                def interrupt_swap(source: str | Path, target: str | Path) -> None:
+                    source_path = Path(source)
+                    target_path = Path(target)
+                    prior_move = (
+                        source_path == skills_root
+                        and target_path.name == "prior-skills"
+                    )
+                    staged_move = (
+                        source_path.name == "skills"
+                        and source_path.parent.name.startswith(".pack-render-")
+                        and target_path == skills_root
+                    )
+                    restore_move = (
+                        source_path.name == "prior-skills"
+                        and target_path == skills_root
+                    )
+                    if scenario == "before-prior" and prior_move:
+                        raise KeyboardInterrupt
+                    real_replace(source, target)
+                    if scenario == "after-prior" and prior_move:
+                        raise KeyboardInterrupt
+                    if scenario in {
+                        "after-staged",
+                        "after-staged-and-restore",
+                    } and staged_move:
+                        raise KeyboardInterrupt
+                    if scenario == "after-staged-and-restore" and restore_move:
+                        raise KeyboardInterrupt
+
+                with (
+                    mock.patch.object(os, "replace", interrupt_swap),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    pack.render(project, pack.load_config(config))
+
+                self.assertEqual(self._tree_state(project), before)
+                self.assertEqual(local.read_text(encoding="utf-8"), "# Local only\n")
+                self.assertEqual(list(project.glob(".pack-render-*")), [])
+
+    def test_swap_interrupts_leave_a_fresh_project_without_skills(self) -> None:
+        real_replace = os.replace
+        for scenario in ("before-staged", "after-staged"):
+            with self.subTest(scenario=scenario):
+                root = self.tmp / f"fresh-{scenario}"
+                config = root / "config"
+                project = root / "project"
+                shutil.copytree(EXAMPLES, config)
+                project.mkdir(parents=True)
+                skills_root = project / ".github" / "skills"
+
+                def interrupt_swap(source: str | Path, target: str | Path) -> None:
+                    source_path = Path(source)
+                    target_path = Path(target)
+                    staged_move = (
+                        source_path.name == "skills"
+                        and source_path.parent.name.startswith(".pack-render-")
+                        and target_path == skills_root
+                    )
+                    if scenario == "before-staged" and staged_move:
+                        raise KeyboardInterrupt
+                    real_replace(source, target)
+                    if scenario == "after-staged" and staged_move:
+                        raise KeyboardInterrupt
+
+                with (
+                    mock.patch.object(os, "replace", interrupt_swap),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    pack.render(project, pack.load_config(config))
+
+                self.assertFalse(skills_root.exists())
+                self.assertFalse((project / ".agents" / "skills").exists())
+                self.assertEqual(list(project.glob(".pack-render-*")), [])
+
+    def test_a_partial_mirror_interrupt_leaves_a_fresh_project_empty(self) -> None:
+        config = self.config()
+        project = self.tmp / "fresh-partial-mirror"
+        project.mkdir()
+
+        def interrupt_after_partial_mirror(project_root: Path) -> list[str]:
+            partial = (
+                project_root / ".agents" / "skills" / "partial" / "SKILL.md"
+            )
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_text("# Partial mirror\n", encoding="utf-8")
+            raise KeyboardInterrupt
+
+        self.assertFalse((project / ".github" / "skills").exists())
+        self.assertFalse((project / ".agents" / "skills").exists())
+        with (
+            mock.patch.object(pack, "run_mirror", interrupt_after_partial_mirror),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            pack.render(project, pack.load_config(config))
+
+        self.assertFalse((project / ".github" / "skills").exists())
+        self.assertFalse((project / ".agents" / "skills").exists())
+        self.assertEqual(list(project.glob(".pack-render-*")), [])
+
     def test_a_rollback_failure_keeps_the_transaction_backups(self) -> None:
         config = self.config()
         project = self.project(config)
