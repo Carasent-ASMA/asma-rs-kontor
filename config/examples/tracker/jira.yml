@@ -7,8 +7,13 @@ project_key: EXM
 credential_alias: tracker-api-token
 
 # Tracker field, option, issue-type and status maps are installed per Realm
-# like Team Definitions. Point at the project's own YAML specs here; the
-# default example ships none. Entries are {kind: ticket_fields |
-# external_workflow, path: tracker/<name>.yml}; paths are folder-relative.
-# Installing a workflow also installs its one exact matching field mapping.
-specs: []
+# like Team Definitions. These neutral empty specs demonstrate the complete
+# selected-folder contract and install nothing by themselves.
+specs:
+  - {kind: ticket_fields, path: tracker/ticket-fields.yml}
+  - {kind: external_workflow, path: tracker/external-workflow.yml}
+
+issue_types: {}
+sync_status_targets: {}
+terminal_status_categories: []
+defaults: {}

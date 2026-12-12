@@ -1,0 +1,4 @@
+# Silence is not consent. This neutral default authorizes no direct correction.
+schema_version: 1
+default: suggest
+authors: {}

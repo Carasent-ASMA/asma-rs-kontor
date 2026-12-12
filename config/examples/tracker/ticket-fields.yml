@@ -1,0 +1,4 @@
+# Empty neutral field catalog. Replace with the project's installed mapping.
+schema_version: 1
+kind: ticket_fields
+mappings: []

@@ -32,11 +32,17 @@ may sit anywhere on the machine and have any name.
     teams/core-team.yml        pinned Core Team roster
     tpm-supervision.yml        autonomous TPM cadence profile
     pr-desk.yml                PR desk policy: start budget, active-PR policy, silence windows, round limits
+    pr-desk-fleet.yml          neutral PR desk route overlay
+    fix-consent.yml            neutral author correction preference
+    merge-permissions.yml      empty merge-grant registry
+    tooling.yml                project tooling namespaces
   packs/team.yml               selected pack manifest
   packs/profiles.yml           neutral profile/team candidates
   packs/operational-domain.yml topology, roles and delivery correspondence
   packs/committee-presets.yml  neutral committee candidates
-  tracker/jira.yml             tracker connection and credential reference
+  tracker/jira.yml             tracker connection, catalog and credential reference
+  tracker/ticket-fields.yml    neutral ticket-field specification
+  tracker/external-workflow.yml neutral workflow specification
   forge/github-app.example.yml committed GitHub App placeholder
   host.example.yml             committed host schema example
   host.yml                     this machine only; git-ignored, never committed

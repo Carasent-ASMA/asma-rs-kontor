@@ -11,6 +11,8 @@ case is the repository's public schema fixture; it carries no private path.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -139,6 +141,13 @@ class PackCase(unittest.TestCase):
         if asma:
             shutil.copy(
                 ASMA_FIXTURE, config / "orchestration" / "orchestration.yml"
+            )
+            tracker = config / "tracker" / "jira.yml"
+            tracker.write_text(
+                tracker.read_text(encoding="utf-8").replace(
+                    "project_key: EXM", "project_key: ASMA"
+                ),
+                encoding="utf-8",
             )
         return config
 
@@ -283,7 +292,7 @@ class RenderTests(PackCase):
 
     def test_render_accepts_the_asma_team_yaml_shapes(self) -> None:
         config = self.config()
-        (config / "packs" / "team.yml").write_text(
+        (config / "orchestration" / "team-shapes.yml").write_text(
             "seats:\n"
             "- role_slot_id: lsa\n"
             "  role_code: LSA\n"
@@ -427,6 +436,302 @@ class RenderTests(PackCase):
         self.assertFalse(
             (project / ".agents" / "skills" / "epic-orchestration").exists()
         )
+
+    def test_a_mirror_refusal_restores_both_render_trees(self) -> None:
+        config = self.config()
+        project = self.project(config)
+        extra = project / ".agents" / "skills" / "project-only" / "SKILL.md"
+        extra.parent.mkdir(parents=True)
+        extra.write_text("# Project-only skill\n", encoding="utf-8")
+        before = self._tree_state(project)
+
+        orchestration = config / "orchestration" / "orchestration.yml"
+        orchestration.write_text(
+            orchestration.read_text(encoding="utf-8").replace(
+                "owner: Platform Owner", "owner: Other Example Owner"
+            ),
+            encoding="utf-8",
+        )
+        result = self.run_pack(
+            "--config-dir", str(config), "render", str(project)
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".agents-only skills", result.stderr)
+        self.assertEqual(self._tree_state(project), before)
+
+    @staticmethod
+    def _tree_state(project: Path) -> dict[str, tuple[str, bytes | str]]:
+        state: dict[str, tuple[str, bytes | str]] = {}
+        for parent in (project / ".github" / "skills", project / ".agents" / "skills"):
+            if not parent.exists():
+                continue
+            for path in sorted(parent.rglob("*")):
+                relative = path.relative_to(project).as_posix()
+                if path.is_symlink():
+                    state[relative] = ("link", os.readlink(path))
+                elif path.is_dir():
+                    state[relative] = ("dir", "")
+                else:
+                    state[relative] = ("file", path.read_bytes())
+        return state
+
+
+class ConfigRefusalRenderTests(PackCase):
+    """Daemon-parity refusals must happen before a render writes anything."""
+
+    def parser_modes(self) -> list[tuple[str, object]]:
+        modes: list[tuple[str, object]] = [("fallback", None)]
+        if pack._pyyaml is not None:
+            modes.insert(0, ("pyyaml", pack._pyyaml))
+        return modes
+
+    def copied_config(self, label: str, *, asma: bool = False) -> Path:
+        config = self.tmp / label / "config"
+        shutil.copytree(EXAMPLES, config)
+        if asma:
+            shutil.copy(
+                ASMA_FIXTURE, config / "orchestration" / "orchestration.yml"
+            )
+            tracker = config / "tracker" / "jira.yml"
+            tracker.write_text(
+                tracker.read_text(encoding="utf-8").replace(
+                    "project_key: EXM", "project_key: ASMA"
+                ),
+                encoding="utf-8",
+            )
+        return config
+
+    def seeded_project(self, label: str) -> Path:
+        project = self.tmp / label / "project"
+        for mirror in (".github", ".agents"):
+            keep = project / mirror / "skills" / "keep" / "SKILL.md"
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_text("# Keep unchanged\n", encoding="utf-8")
+        return project
+
+    def run_main(
+        self, config: Path, project: Path, parser: object
+    ) -> tuple[int, str, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(pack, "_pyyaml", parser),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = pack.main(
+                ["--config-dir", str(config), "render", str(project)]
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    @staticmethod
+    def tree_state(project: Path) -> dict[str, tuple[str, bytes | str]]:
+        return RenderTests._tree_state(project)
+
+    def assert_refuses_without_writes(
+        self, config: Path, project: Path, parser: object, message: str
+    ) -> None:
+        before = self.tree_state(project)
+        code, _, stderr = self.run_main(config, project, parser)
+        self.assertNotEqual(code, 0)
+        self.assertIn(message, stderr)
+        self.assertEqual(self.tree_state(project), before)
+        written = set(pack._skills(project / ".github" / "skills"))
+        self.assertFalse(written & set(pack._skills(pack.PACK_SKILLS)))
+
+    def test_six_invalid_folders_refuse_before_render_under_both_parsers(self) -> None:
+        def legacy_json(config: Path, _: Path) -> None:
+            (config / "orchestration" / "workstreams.json").write_text(
+                "{}\n", encoding="utf-8"
+            )
+
+        def embedded_key(config: Path, _: Path) -> None:
+            path = config / "orchestration" / "orchestration.yml"
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "    project_key: EXM", "    project_key: WRONG"
+                ),
+                encoding="utf-8",
+            )
+
+        def spec_key(config: Path, _: Path) -> None:
+            path = config / "tracker" / "jira.yml"
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "project_key: EXM", "project_key: WRONG"
+                ),
+                encoding="utf-8",
+            )
+
+        def schema(config: Path, _: Path) -> None:
+            path = config / "orchestration" / "orchestration.yml"
+            path.write_text(
+                path.read_text(encoding="utf-8").replace(
+                    "schema_version: 1", "schema_version: 7", 1
+                ),
+                encoding="utf-8",
+            )
+
+        def missing_desk(config: Path, _: Path) -> None:
+            (config / "orchestration" / "pr-desk.yml").unlink()
+
+        def escaping_desk(config: Path, outside: Path) -> None:
+            outside.write_text("outside: [unreadable\n", encoding="utf-8")
+            desk = config / "orchestration" / "pr-desk.yml"
+            desk.unlink()
+            desk.symlink_to(outside)
+
+        cases = [
+            ("legacy-json", legacy_json, "legacy JSON authoring source"),
+            ("embedded-key", embedded_key, "invalid project identity"),
+            ("spec-key", spec_key, "tracker project_key must equal project.key"),
+            ("schema", schema, "unsupported orchestration schema_version"),
+            ("missing-desk", missing_desk, "config file reference does not exist"),
+            ("escaping-desk", escaping_desk, "escapes the folder"),
+        ]
+        for parser_name, parser in self.parser_modes():
+            for case_name, mutate, message in cases:
+                with self.subTest(parser=parser_name, case=case_name):
+                    label = f"{parser_name}-{case_name}"
+                    config = self.copied_config(label)
+                    project = self.seeded_project(label)
+                    mutate(config, self.tmp / label / "outside.yml")
+                    self.assert_refuses_without_writes(
+                        config, project, parser, message
+                    )
+
+    def test_malformed_yaml_refuses_before_render_under_both_parsers(self) -> None:
+        for parser_name, parser in self.parser_modes():
+            with self.subTest(parser=parser_name):
+                label = f"{parser_name}-malformed"
+                config = self.copied_config(label)
+                project = self.seeded_project(label)
+                orchestration = config / "orchestration" / "orchestration.yml"
+                orchestration.write_text(
+                    orchestration.read_text(encoding="utf-8")
+                    + "malformed: [\n",
+                    encoding="utf-8",
+                )
+                self.assert_refuses_without_writes(
+                    config, project, parser, "orchestration/orchestration.yml"
+                )
+
+    def test_reference_containment_accepts_inside_only(self) -> None:
+        config = self.copied_config("containment")
+        inside = config / "orchestration" / "inside.yml"
+        inside.symlink_to(config / "tracker" / "jira.yml")
+        self.assertEqual(
+            pack._is_relative_inside(config, "orchestration/inside.yml"),
+            (config / "tracker" / "jira.yml").resolve(),
+        )
+
+        outside = self.tmp / "outside.yml"
+        outside.write_text("schema_version: 1\n", encoding="utf-8")
+        escaping = config / "orchestration" / "outside.yml"
+        escaping.symlink_to(outside)
+        with self.assertRaisesRegex(pack.PackError, "escapes the folder"):
+            pack._is_relative_inside(config, "orchestration/outside.yml")
+        with self.assertRaisesRegex(pack.PackError, "escapes the folder"):
+            pack._is_relative_inside(
+                config, "orchestration/../tracker/jira.yml"
+            )
+
+    def test_project_identity_rules_refuse_under_both_parsers(self) -> None:
+        cases = [
+            (
+                "lowercase-key",
+                "  key: EXM\n",
+                "  key: exm\n",
+            ),
+            (
+                "empty-name",
+                "  name: Example Project\n",
+                "  name: '   '\n",
+            ),
+            (
+                "empty-check-runs",
+                "  check_runs: [publication-branch-title]\n",
+                "  check_runs: []\n",
+            ),
+            (
+                "blank-check-run",
+                "  check_runs: [publication-branch-title]\n",
+                "  check_runs: ['']\n",
+            ),
+        ]
+        for parser_name, parser in self.parser_modes():
+            for case_name, old, new in cases:
+                with self.subTest(parser=parser_name, case=case_name):
+                    label = f"{parser_name}-identity-{case_name}"
+                    config = self.copied_config(label)
+                    orchestration = config / "orchestration" / "orchestration.yml"
+                    orchestration.write_text(
+                        orchestration.read_text(encoding="utf-8").replace(
+                            old, new
+                        ),
+                        encoding="utf-8",
+                    )
+                    if case_name == "lowercase-key":
+                        orchestration.write_text(
+                            orchestration.read_text(encoding="utf-8").replace(
+                                "    project_key: EXM\n",
+                                "    project_key: exm\n",
+                            ),
+                            encoding="utf-8",
+                        )
+                        tracker = config / "tracker" / "jira.yml"
+                        tracker.write_text(
+                            tracker.read_text(encoding="utf-8").replace(
+                                "project_key: EXM", "project_key: exm"
+                            ),
+                            encoding="utf-8",
+                        )
+                    project = self.seeded_project(label)
+                    self.assert_refuses_without_writes(
+                        config,
+                        project,
+                        parser,
+                        "invalid project identity in orchestration.yml",
+                    )
+
+    def test_asma_shape_renders_19_skills_and_108_byte_exact_files(self) -> None:
+        for parser_name, parser in self.parser_modes():
+            with self.subTest(parser=parser_name):
+                label = f"{parser_name}-asma"
+                config = self.copied_config(label, asma=True)
+                project = self.tmp / label / "project"
+                project.mkdir()
+                code, stdout, stderr = self.run_main(config, project, parser)
+                self.assertEqual(code, 0, stderr)
+                self.assertIn("rendered 19 skills", stdout)
+                canonical = project / ".github" / "skills"
+                mirror = project / ".agents" / "skills"
+                self.assertEqual(len(pack._skills(canonical)), 19)
+                self.assertEqual(
+                    sum(path.is_file() for path in project.rglob("*")), 108
+                )
+                canonical_files = {
+                    path.relative_to(canonical): path.read_bytes()
+                    for path in canonical.rglob("*")
+                    if path.is_file()
+                }
+                mirror_files = {
+                    path.relative_to(mirror): path.read_bytes()
+                    for path in mirror.rglob("*")
+                    if path.is_file()
+                }
+                self.assertEqual(mirror_files, canonical_files)
+
+                template = (
+                    REPO_ROOT / "workflow" / "templates" / "AGENTS.md"
+                ).read_text(encoding="utf-8")
+                selected = pack.load_config(config)
+                agents = pack._render_text(
+                    template, selected.project, "workflow/templates/AGENTS.md"
+                )
+                self.assertIn("| Holidays | NO |", agents)
+                self.assertNotIn("| Holidays | false |", agents)
 
 
 class ConfigSelectionTests(PackCase):
@@ -1446,20 +1751,28 @@ class CheckTests(PackCase):
         config = self.config()
         orchestration = config / "orchestration" / "orchestration.yml"
         text = orchestration.read_text(encoding="utf-8")
-        text = text.replace("  key: EXM\n", "  key: ktr\n")
+        text = text.replace("  key: EXM\n", "  key: KTR\n")
+        text = text.replace("    project_key: EXM\n", "    project_key: KTR\n")
         text = text.replace(
             "    key_pattern: '^[A-Z][A-Z0-9]{1,9}-[0-9]+$'",
-            "    key_pattern: '^[a-z]+-[0-9]+$'",
+            "    key_pattern: '^KTR-[0-9]+$'",
         )
         orchestration.write_text(text, encoding="utf-8")
+        tracker = config / "tracker" / "jira.yml"
+        tracker.write_text(
+            tracker.read_text(encoding="utf-8").replace(
+                "project_key: EXM", "project_key: KTR"
+            ),
+            encoding="utf-8",
+        )
         project = self.project(config)
         self.add_plan(
             project,
             config,
-            plan=self.plan_text(tracker="ktr-1", epic="ktr-100"),
-            relative="docs/plans/plan-lowercase.md",
+            plan=self.plan_text(tracker="KTR-1", epic="KTR-100"),
+            relative="docs/plans/plan-custom-key.md",
         )
-        self.router(project, [("Lowercase key", "plans/plan-lowercase.md")])
+        self.router(project, [("Custom key", "plans/plan-custom-key.md")])
         result = self.run_pack(
             "--config-dir", str(config), "check", str(project)
         )

@@ -103,5 +103,5 @@ project:
     start_admission: 1
 
   time_zone: Europe/Oslo
-  holiday_countries: [NO]
+  holiday_countries: ['NO']
   currency: NOK

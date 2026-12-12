@@ -829,9 +829,15 @@ fn every_folder_reference_resolves_inside_the_example() {
         "orchestration/teams/core-team.yml",
         "orchestration/tpm-supervision.yml",
         "orchestration/pr-desk.yml",
+        "orchestration/pr-desk-fleet.yml",
+        "orchestration/fix-consent.yml",
+        "orchestration/merge-permissions.yml",
+        "orchestration/tooling.yml",
         "paseo-supervision.yml",
         "packs/team.yml",
         "tracker/jira.yml",
+        "tracker/ticket-fields.yml",
+        "tracker/external-workflow.yml",
         "forge/github-app.example.yml",
     ] {
         assert!(
@@ -1155,6 +1161,23 @@ fn the_pr_desk_policy_files_carry_the_required_values() {
 }
 
 #[test]
+fn g03_holiday_country_no_is_a_string_in_both_public_examples() {
+    for relative in [
+        "config/examples/orchestration/orchestration.yml",
+        "tests/fixtures/config/asma-orchestration.yml",
+    ] {
+        let document = read(relative);
+        let project = &document["project"];
+        let countries = sequence(&project["holiday_countries"], "holiday_countries");
+        assert_eq!(
+            countries.first().and_then(Value::as_str),
+            Some("NO"),
+            "{relative}: G-03 keeps NO as a country code, not YAML false"
+        );
+    }
+}
+
+#[test]
 fn the_neutral_fleet_example_is_schema_2_and_names_no_real_account() {
     let document = text("config/examples/orchestration/fleet.yml");
     let snapshot = FleetSnapshot::parse_policy(&document).expect("the neutral fleet example");
@@ -1386,6 +1409,12 @@ fn the_remaining_neutral_files_are_well_formed_yaml() {
         "config/examples/orchestration/route-qualifications.yml",
         "config/examples/orchestration/tpm-supervision.yml",
         "config/examples/orchestration/pr-desk.yml",
+        "config/examples/orchestration/pr-desk-fleet.yml",
+        "config/examples/orchestration/fix-consent.yml",
+        "config/examples/orchestration/merge-permissions.yml",
+        "config/examples/orchestration/tooling.yml",
+        "config/examples/tracker/ticket-fields.yml",
+        "config/examples/tracker/external-workflow.yml",
         "config/examples/forge/github-app.example.yml",
     ] {
         let value = read(relative);
@@ -1410,6 +1439,16 @@ fn the_remaining_neutral_files_are_well_formed_yaml() {
         tracker.get("specs").and_then(Value::as_sequence).is_some(),
         "tracker/jira.yml declares its specs list"
     );
+    for key in [
+        "issue_types",
+        "sync_status_targets",
+        "terminal_status_categories",
+    ] {
+        assert!(
+            tracker.get(key).is_some(),
+            "tracker/jira.yml declares {key}"
+        );
+    }
 
     let pack = read("config/examples/packs/team.yml");
     for key in ["profile_pack", "operational_domain", "committee_presets"] {

@@ -37,6 +37,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
@@ -486,8 +487,12 @@ def _is_relative_inside(folder: Path, reference: str) -> Path:
     if not isinstance(reference, str) or not reference.strip():
         raise PackError("config file reference must be a nonempty string")
     pure = PurePosixPath(reference)
-    if pure.is_absolute() or ".." in pure.parts:
+    if pure.is_absolute() or any(
+        part in ("", ".", "..") for part in reference.split("/")
+    ):
         raise PackError(f"config file reference escapes the folder: {reference}")
+    if pure.suffix not in (".yml", ".yaml"):
+        raise PackError(f"config authoring source must be YAML: {reference}")
     resolved = (folder / pure).resolve()
     try:
         resolved.relative_to(folder.resolve())
@@ -508,16 +513,46 @@ class Config:
     key_pattern: re.Pattern[str]
 
 
+def _load_config_tree(folder: Path) -> dict[Path, object]:
+    """Validate containment for the whole authoring tree before reading it."""
+
+    sources: list[tuple[Path, Path]] = []
+    for path in sorted(folder.rglob("*")):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        relative = path.relative_to(folder)
+        if path.suffix == ".json":
+            raise PackError(
+                f"{relative}: legacy JSON authoring source; migrate to YAML"
+            )
+        if path.suffix not in (".yml", ".yaml"):
+            continue
+        resolved = _is_relative_inside(folder, relative.as_posix())
+        if not resolved.is_file():
+            raise PackError(f"config file reference does not exist: {relative}")
+        sources.append((relative, resolved))
+
+    documents: dict[Path, object] = {}
+    errors: list[str] = []
+    for relative, resolved in sources:
+        try:
+            documents[resolved] = load_yaml(resolved)
+        except YamlError as exc:
+            errors.append(f"{relative}: {exc}")
+    if errors:
+        raise PackError("; ".join(errors))
+    return documents
+
+
 def _required_keys(
-    folder: Path, data: dict[str, object]
+    folder: Path,
+    data: dict[str, object],
+    documents: dict[Path, object],
 ) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, tuple[str, ...]]]:
     schema_path = folder / "orchestration" / "orchestration.schema.yml"
     if not schema_path.is_file():
         return ROOT_REQUIRED, PROJECT_REQUIRED, NESTED_REQUIRED
-    try:
-        schema = load_yaml(schema_path)
-    except YamlError as exc:
-        raise PackError(f"{schema_path}: {exc}") from exc
+    schema = documents.get(schema_path.resolve())
     if not isinstance(schema, dict):
         raise PackError(f"{schema_path}: schema must be a mapping")
     root = schema.get("required")
@@ -550,29 +585,22 @@ def load_config(folder: Path) -> Config:
     if not folder.is_dir():
         raise PackError(f"config folder is not a directory: {folder}")
 
-    errors: list[str] = []
-    for path in sorted(folder.rglob("*")):
-        if path.is_file() and path.suffix in (".yml", ".yaml"):
-            try:
-                load_yaml(path)
-            except YamlError as exc:
-                errors.append(f"{path.relative_to(folder)}: {exc}")
-    if errors:
-        raise PackError("; ".join(errors))
+    documents = _load_config_tree(folder)
 
-    orchestration = folder / "orchestration" / "orchestration.yml"
+    orchestration = _is_relative_inside(
+        folder, "orchestration/orchestration.yml"
+    )
     if not orchestration.is_file():
         raise PackError(
             f"config folder has no orchestration/orchestration.yml: {folder}"
         )
-    try:
-        data = load_yaml(orchestration)
-    except YamlError as exc:
-        raise PackError(f"{orchestration}: {exc}") from exc
+    data = documents.get(orchestration)
     if not isinstance(data, dict):
         raise PackError(f"{orchestration}: expected a mapping")
 
-    root_required, project_required, nested_required = _required_keys(folder, data)
+    root_required, project_required, nested_required = _required_keys(
+        folder, data, documents
+    )
     missing = [key for key in root_required if key not in data]
     if missing:
         raise PackError(f"{orchestration}: missing {', '.join(missing)}")
@@ -595,11 +623,33 @@ def load_config(folder: Path) -> Config:
             )
 
     key = project.get("key")
-    if not isinstance(key, str) or not key.strip():
-        raise PackError(f"{orchestration}: project.key is required")
     tracker = project["tracker"]
     if not isinstance(tracker, dict):
         raise PackError(f"{orchestration}: project.tracker must be a mapping")
+    name = project.get("name")
+    check_runs = project.get("check_runs")
+    if (
+        data.get("schema_version") != 1
+        or type(data.get("schema_version")) is not int
+    ):
+        raise PackError(
+            f"{orchestration}: unsupported orchestration schema_version"
+        )
+    if (
+        not isinstance(key, str)
+        or not key
+        or key[0] not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        or any(character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" for character in key)
+        or tracker.get("project_key") != key
+        or not isinstance(name, str)
+        or not name.strip()
+        or not isinstance(check_runs, list)
+        or not check_runs
+        or any(not isinstance(value, str) or not value.strip() for value in check_runs)
+    ):
+        raise PackError(
+            f"{orchestration}: invalid project identity in orchestration.yml"
+        )
     pattern = tracker.get("key_pattern")
     if not isinstance(pattern, str) or not pattern:
         raise PackError(f"{orchestration}: project.tracker.key_pattern is required")
@@ -610,17 +660,70 @@ def load_config(folder: Path) -> Config:
             f"{orchestration}: project.tracker.key_pattern is invalid: {exc}"
         ) from exc
 
-    references = [data.get("fleet"), data.get("core_team")]
-    references.extend(
-        project.get(key) for key in ("team_pack", "fleet", "supervision")
-    )
-    references.append(tracker.get("spec"))
-    for reference in references:
-        if reference is None:
+    pr_desk = project.get("pr_desk")
+    references = [
+        ("fleet", data.get("fleet"), True),
+        ("core_team", data.get("core_team"), True),
+        ("project.team_pack", project.get("team_pack"), True),
+        ("project.fleet", project.get("fleet"), True),
+        ("project.supervision", project.get("supervision"), True),
+        ("project.tracker.spec", tracker.get("spec"), True),
+        (
+            "project.pr_desk.settings",
+            pr_desk.get("settings") if isinstance(pr_desk, dict) else None,
+            isinstance(pr_desk, dict),
+        ),
+    ]
+    resolved_references: dict[str, Path] = {}
+    for label, reference, required in references:
+        if reference is None and not required:
             continue
-        resolved = _is_relative_inside(folder, str(reference))
+        if not isinstance(reference, str) or not reference.strip():
+            raise PackError(f"{orchestration}: {label} must name a config file")
+        resolved = _is_relative_inside(folder, reference)
         if not resolved.is_file():
             raise PackError(f"config file reference does not exist: {reference}")
+        resolved_references[reference] = resolved
+    tracker_spec = tracker.get("spec")
+    if isinstance(tracker_spec, str):
+        catalog = documents.get(resolved_references[tracker_spec])
+        if not isinstance(catalog, dict) or catalog.get("project_key") != key:
+            raise PackError(
+                f"{tracker_spec}: tracker project_key must equal project.key"
+            )
+        specs = catalog.get("specs", [])
+        if not isinstance(specs, list):
+            raise PackError(f"{tracker_spec}: specs must be a list")
+        for index, spec in enumerate(specs):
+            reference = spec.get("path") if isinstance(spec, dict) else None
+            if not isinstance(reference, str):
+                raise PackError(
+                    f"{tracker_spec}: spec {index} needs a config file path"
+                )
+            resolved = _is_relative_inside(folder, reference)
+            if not resolved.is_file():
+                raise PackError(
+                    f"config file reference does not exist: {reference}"
+                )
+
+    team_pack = project.get("team_pack")
+    if isinstance(team_pack, str):
+        manifest = documents.get(resolved_references[team_pack])
+        if not isinstance(manifest, dict):
+            raise PackError(f"{team_pack}: team pack must be a mapping")
+        for field in (
+            "profile_pack",
+            "operational_domain",
+            "committee_presets",
+        ):
+            reference = manifest.get(field)
+            if not isinstance(reference, str):
+                raise PackError(f"{team_pack}: {field} is required")
+            resolved = _is_relative_inside(folder, reference)
+            if not resolved.is_file():
+                raise PackError(
+                    f"config file reference does not exist: {reference}"
+                )
     return Config(folder, data, project, compiled)
 
 
@@ -1009,37 +1112,103 @@ def run_mirror(project_root: Path) -> list[str]:
     return messages
 
 
-def render(project_root: Path, config: Config) -> list[str]:
-    rendered, resources = _rendered_skills(config.project, project_root)
+def _remove_render_tree(path: Path) -> None:
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def _stage_render_tree(
+    source_root: Path,
+    destination: Path,
+    rendered: dict[str, dict[str, bytes]],
+    resources: dict[Path, Path],
+) -> None:
+    if source_root.is_symlink():
+        raise PackError(f"refusing to replace symlinked skills root: {source_root}")
+    if source_root.exists() and not source_root.is_dir():
+        raise PackError(f"refusing to replace non-directory skills root: {source_root}")
+    if source_root.exists():
+        shutil.copytree(source_root, destination, symlinks=True)
+    else:
+        destination.mkdir(parents=True)
+
     for name, files in rendered.items():
-        destination = project_root / ".github" / "skills" / name
-        if destination.is_symlink():
-            raise PackError(f"refusing to replace symlinked skill: {destination}")
-        if destination.exists() and not destination.is_dir():
-            raise PackError(f"refusing to replace non-directory skill: {destination}")
-        if destination.exists():
-            shutil.rmtree(destination)
+        current = source_root / name
+        if current.is_symlink():
+            raise PackError(f"refusing to replace symlinked skill: {current}")
+        if current.exists() and not current.is_dir():
+            raise PackError(f"refusing to replace non-directory skill: {current}")
+        staged = destination / name
+        _remove_render_tree(staged)
         for relative, data in files.items():
-            path = destination / relative
+            path = staged / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
 
-    pack_root = project_root / ".github" / "skills" / PACK_RESOURCES_DIRNAME
-    if pack_root.is_symlink():
+    current_pack = source_root / PACK_RESOURCES_DIRNAME
+    if current_pack.is_symlink():
         raise PackError(
-            f"refusing to replace symlinked pack resources: {pack_root}"
+            f"refusing to replace symlinked pack resources: {current_pack}"
         )
-    if pack_root.exists() and not pack_root.is_dir():
+    if current_pack.exists() and not current_pack.is_dir():
         raise PackError(
-            f"refusing to replace non-directory pack resources: {pack_root}"
+            f"refusing to replace non-directory pack resources: {current_pack}"
         )
-    if pack_root.exists():
-        shutil.rmtree(pack_root)
-    if resources:
-        for relative, source in sorted(resources.items()):
-            destination = pack_root / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, destination)
+    staged_pack = destination / PACK_RESOURCES_DIRNAME
+    _remove_render_tree(staged_pack)
+    for relative, source in sorted(resources.items()):
+        target = staged_pack / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+
+
+def render(project_root: Path, config: Config) -> list[str]:
+    config = load_config(config.folder)
+    rendered, resources = _rendered_skills(config.project, project_root)
+    skills_root = project_root / ".github" / "skills"
+    pack_root = skills_root / PACK_RESOURCES_DIRNAME
+    mirror_root = project_root / ".agents" / "skills"
+    if mirror_root.is_symlink():
+        raise PackError(f"refusing to replace symlinked mirror root: {mirror_root}")
+    if mirror_root.exists() and not mirror_root.is_dir():
+        raise PackError(f"refusing to replace non-directory mirror root: {mirror_root}")
+
+    project_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=".pack-render-", dir=project_root
+    ) as temporary:
+        transaction = Path(temporary)
+        staged = transaction / "skills"
+        prior = transaction / "prior-skills"
+        mirror_backup = transaction / "prior-mirror"
+        _stage_render_tree(skills_root, staged, rendered, resources)
+        if mirror_root.exists():
+            shutil.copytree(mirror_root, mirror_backup, symlinks=True)
+
+        skills_root.parent.mkdir(parents=True, exist_ok=True)
+        if skills_root.exists():
+            os.replace(skills_root, prior)
+        try:
+            os.replace(staged, skills_root)
+        except Exception:
+            if prior.exists():
+                os.replace(prior, skills_root)
+            raise
+        try:
+            mirror_messages = run_mirror(project_root)
+        except Exception:
+            _remove_render_tree(skills_root)
+            if prior.exists():
+                os.replace(prior, skills_root)
+            _remove_render_tree(mirror_root)
+            if mirror_backup.exists():
+                mirror_root.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(mirror_backup, mirror_root)
+            raise
+        _remove_render_tree(prior)
+        _remove_render_tree(mirror_backup)
 
     messages = [
         f"rendered {len(rendered)} skills into "
@@ -1049,7 +1218,7 @@ def render(project_root: Path, config: Config) -> list[str]:
         messages.append(
             f"installed {len(resources)} pack resource(s) into {pack_root}"
         )
-    messages.extend(run_mirror(project_root))
+    messages.extend(mirror_messages)
     return messages
 
 

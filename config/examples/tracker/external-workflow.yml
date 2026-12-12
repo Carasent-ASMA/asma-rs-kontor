@@ -1,0 +1,6 @@
+# Empty neutral workflow. The reopen target is synthetic and grants no effect.
+schema_version: 1
+kind: external_workflow
+milestones: []
+reopen:
+  status_name: Example Open
