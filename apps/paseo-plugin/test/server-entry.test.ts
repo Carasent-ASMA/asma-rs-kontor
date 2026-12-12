@@ -91,6 +91,12 @@ describe("server entry floor mode", () => {
     registered.cleanup();
   });
 
+  it("registers the read-only desk projection once", () => {
+    const desk = start();
+    expect(desk.handlers.filter(name => name.startsWith("pr-desk."))).toEqual(["pr-desk.read"]);
+    desk.cleanup();
+  });
+
   it("registers summary-only RPCs and exactly one capabilities handler without attachment", () => {
     const started = start();
     for (const name of ["sessions.navigator-capabilities", "sessions.summary-save", "sessions.summary-read", "sessions.summary-latest"]) expect(started.handlers.filter(item => item === name)).toHaveLength(1);

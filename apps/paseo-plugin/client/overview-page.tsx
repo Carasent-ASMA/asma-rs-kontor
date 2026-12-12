@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import { sourceReadPending, type SourceRead } from "../shared/read-sources";
 import type { WorkCatalogRead } from "../shared/work-catalog";
 import { WorkCatalogStatus } from "./catalog-status";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
-import { confirmedEpic, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
+import { confirmedEpic, inboxEntries, recordedDecisions, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
 import { inventoryReadLabel } from "./native-freshness";
 import { SourceDetails } from "./source-details";
 import { Action, Copy, Disclosure, type Colors } from "./page-controls";
@@ -13,6 +13,7 @@ import { kontordSentence } from "./kontord-copy";
 
 type EpicTab = "Plan" | "Board" | "Graph" | "Sessions";
 type Props = {
+  desk?: ReactNode; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: "Inbox" | "Decisions" | "Delivery") => void;
   colors: Colors; compact?: boolean; contextLabel?: string; scoped?: boolean; epicScoped?: boolean; entries: readonly DirectoryEntry[]; directory: DirectoryState;
   reads: Readonly<Record<string, SourceRead>>; query: string; setQuery: (query: string) => void;
   sourceError?: string | null; catalog?: WorkCatalogRead | null; kontord?: string;
@@ -78,6 +79,14 @@ export function OverviewPage(props: Props) {
     ["delivered", "Delivered", "Unknown", "Delivery confirmation not captured", null],
   ];
   const total = nativeSummary(props.entries);
+  const decisions = recordedDecisions(reads);
+  const inbox = inboxEntries(props.entries).length;
+  const waiting = props.entries.filter(entry => entry.needsInput && !entry.archivedAt);
+  const first = waiting.find(entry => entry.pendingPermissionCount > 0) ?? waiting[0];
+  const inboxKnown = props.directory.inventoryComplete === true && !props.directory.staleReason;
+  const portfolioOpen = props.scoped || FILTERS.some(key => props.query === key);
+  const [extraRows, setExtraRows] = useState(0);
+  const limit = 8 + extraRows;
   const loose = props.entries.filter((entry) => confirmedEpic(entry) === null).length;
   const jira = reads.filter((read) => read.source.kind === "jira");
   const observed = [...new Set(jira.flatMap((read) => read.status !== "ready" ? [] : read.jiraHistory ? [day(read.jiraHistory.generated)] : read.epicIdentity ? [day(read.epicIdentity.as_of)] : []))];
@@ -92,9 +101,52 @@ export function OverviewPage(props: Props) {
   return <View onLayout={(event) => setWidth(event.nativeEvent.layout.width)} style={{ width: "100%", maxWidth: 1100, alignSelf: "center", gap: 14 }}>
     {/* One title and one meta line; scope, exact counts and the read time stay in Sources and coverage. */}
     <View style={{ gap: props.compact ? 3 : 4 }}>
-      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 21 : 25, fontWeight: "600" }}>{props.contextLabel ?? "All projects"}</Text>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 20 : 23, fontWeight: "600" }}>{props.contextLabel ?? "All projects"}</Text>
       <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{meta}</Text>
     </View>
+    {!props.scoped ? <>
+      {first ? <Pressable accessibilityRole="button" accessibilityLabel={`Open session waiting for input: ${first.title}`}
+        onPress={() => props.onOpen(first)} style={{ gap: 3, minHeight: 48, justifyContent: "center", paddingLeft: 12,
+          borderLeftWidth: 3, borderColor: readableInk("#90baff", colors) }}>
+        <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>
+          {first.pendingPermissionCount ? "Permission requested" : "Input requested"} · {first.title} ›
+        </Text>
+        {waiting.length > 1 ? <Copy colors={colors} small muted>{waiting.length - 1} more waiting in Inbox</Copy> : null}
+      </Pressable> : null}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Action small label={`Inbox · ${inboxKnown ? inbox : inbox ? inbox + "+" : "Unknown"}`} accessibilityLabel="Open inbox" colors={colors} onPress={() => props.onTab("Inbox")} />
+        <Action small label={`Decisions · ${decisions.open === null ? "Not captured" : decisions.open + (decisions.complete ? "" : "+")}`} accessibilityLabel="Open decisions" colors={colors} onPress={() => props.onTab("Decisions")} />
+        <Action small label="Delivery evidence" colors={colors} onPress={() => props.onTab("Delivery")} />
+      </View>
+      {props.desk}
+      <Pressable accessibilityRole="button" accessibilityLabel="Epic portfolio" accessibilityState={{ expanded: !!portfolioOpen }}
+        aria-expanded={!!portfolioOpen} onPress={() => props.setQuery(portfolioOpen ? "" : "all")}
+        style={{ borderTopWidth: 1, borderColor: colors.border, paddingVertical: 12, minHeight: 50, gap: 4 }}>
+        <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{portfolioOpen ? "▾" : "▸"} Epic portfolio</Text>
+        <Copy small muted colors={colors}>{labelsComplete ? `${rows.length} epics · ${matching("active")} with running sessions · ${matching("review")} with session alerts` : "Epic attribution incomplete"} · {jiraLabel}</Copy>
+      </Pressable>
+    </> : null}
+    {portfolioOpen ? <>
+    <View accessibilityLabel="Portfolio filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+      {tiles.map(([key, label, value, help, qualifier]) => <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: filter === key }} aria-pressed={filter === key} accessibilityLabel={`${label}: ${value}. ${help}`} onPress={() => props.setQuery(key === "all" && props.scoped ? "" : key)}
+        style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 10, borderRadius: 8, backgroundColor: filter === key ? colors.surface2 : colors.surface1 }}>
+        <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: filter === key ? "600" : "400" }}>{label} · {value}</Text>
+        {qualifier ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{qualifier}</Text> : null}
+      </Pressable>)}
+    </View>
+    {sessionAttributionUnknown && (filter === "active" || filter === "review") ? <Copy colors={colors} muted small>Session attribution is unknown: shared catalog rows carry no labels, so this filter cannot say none match.</Copy> : null}
+    {filter === "decisions" && undecided ? <Copy colors={colors} muted small>Decision records were not captured for {undecided} of these epics; they are shown as Unknown. This does not mean none are waiting.</Copy> : null}
+    {filter === "delivered" ? <Copy colors={colors} muted small>Delivery confirmations were not captured, so every epic is shown as Unknown. Recorded pull requests and checks do not establish delivery.</Copy> : null}
+    <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surface1, overflow: "hidden" }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingHorizontal: 14, paddingVertical: 11, borderBottomWidth: 1, borderColor: colors.border }}>
+        <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tiles.find(([key]) => key === filter)![1]}</Text>
+        {filteredCountUnknown ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Filtered count unavailable</Text> : shown.length !== rows.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{shown.length} of {rows.length} shown</Text> : null}
+      </View>
+      {shown.length ? shown.slice(0, limit).map((row, index) => <PortfolioItem key={row.id} row={row} last={index === shown.length - 1} wide={wide} readingDecisions={readingDecisions} readingDelivery={readingDelivery} {...props} />)
+        : <View style={{ padding: 14, gap: 8, alignItems: "flex-start" }}><Copy colors={colors}>{sessionAttributionUnknown && (filter === "active" || filter === "review") ? "Session attribution unknown for this filter." : rows.length ? "No epics in this group." : "No epics, plans or Jira records in this scope."}</Copy>{rows.length && !(sessionAttributionUnknown && (filter === "active" || filter === "review")) ? <Action small={!props.compact} label="Show all epics" colors={colors} onPress={() => props.setQuery("")} /> : null}</View>}
+    </View>
+    {shown.length > limit ? <Action label="Show more epics" colors={colors} onPress={() => setExtraRows(n => n + 12)} /> : null}
+    </> : null}
     <Disclosure small label={`Sources and coverage · ${jiraLabel}${catalogCue ? ` · ${catalogCue}` : ""}`} accessibilityLabel={`Sources and coverage · ${jiraLabel}${observed.length ? ", not live" : ""}${catalogCue ? `, ${catalogCue}` : ""}`} colors={colors}>
       <View testID="overview-sources" style={{ gap: 8, paddingTop: 4, paddingBottom: 6 }}>
         <Copy colors={colors} muted small>{scope} Native sessions come from this host. The Native status at the top describes that host connection only; plans, Jira and records are captured sources with their own dates.</Copy>
@@ -109,25 +161,6 @@ export function OverviewPage(props: Props) {
         <Copy colors={colors} muted small>Governed scheduler and gates: not shown here. {props.kontord ?? kontordSentence(null)}</Copy>
       </View>
     </Disclosure>
-    <View accessibilityLabel="Portfolio filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-      {tiles.map(([key, label, value, help, qualifier]) => <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: filter === key }} aria-pressed={filter === key} accessibilityLabel={`${label}: ${value}. ${help}`} onPress={() => props.setQuery(key === "all" ? "" : key)}
-        style={{ flexGrow: 1, flexBasis: width >= 900 ? "30%" : "45%", gap: 2, padding: props.compact ? 10 : 12, borderWidth: 1, borderRadius: 10, borderColor: filter === key ? colors.accent : colors.border, backgroundColor: filter === key ? colors.surface2 : colors.surface1 }}>
-        <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{label}</Text>
-        <Text style={{ color: typeof value === "number" ? colors.foreground : colors.foregroundMuted, fontSize: typeof value === "number" ? 24 : 16, lineHeight: 30, fontWeight: "600" }}>{value}</Text>
-        {qualifier ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{qualifier}</Text> : null}
-      </Pressable>)}
-    </View>
-    {sessionAttributionUnknown && (filter === "active" || filter === "review") ? <Copy colors={colors} muted small>Session attribution is unknown: shared catalog rows carry no labels, so this filter cannot say none match.</Copy> : null}
-    {filter === "decisions" && undecided ? <Copy colors={colors} muted small>Decision records were not captured for {undecided} of these epics; they are shown as Unknown. This does not mean none are waiting.</Copy> : null}
-    {filter === "delivered" ? <Copy colors={colors} muted small>Delivery confirmations were not captured, so every epic is shown as Unknown. Recorded pull requests and checks do not establish delivery.</Copy> : null}
-    <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surface1, overflow: "hidden" }}>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingHorizontal: 14, paddingVertical: 11, borderBottomWidth: 1, borderColor: colors.border }}>
-        <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tiles.find(([key]) => key === filter)![1]}</Text>
-        {filteredCountUnknown ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Filtered count unavailable</Text> : shown.length !== rows.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{shown.length} of {rows.length} shown</Text> : null}
-      </View>
-      {shown.length ? shown.map((row, index) => <PortfolioItem key={row.id} row={row} last={index === shown.length - 1} wide={wide} readingDecisions={readingDecisions} readingDelivery={readingDelivery} {...props} />)
-        : <View style={{ padding: 14, gap: 8, alignItems: "flex-start" }}><Copy colors={colors}>{sessionAttributionUnknown && (filter === "active" || filter === "review") ? "Session attribution unknown for this filter." : rows.length ? "No epics in this group." : "No epics, plans or Jira records in this scope."}</Copy>{rows.length && !(sessionAttributionUnknown && (filter === "active" || filter === "review")) ? <Action small={!props.compact} label="Show all epics" colors={colors} onPress={() => props.setQuery("")} /> : null}</View>}
-    </View>
   </View>;
 }
 function PortfolioItem({ row, last, wide, readingDecisions, readingDelivery, colors, compact, onSource, onEpicTab, sourceError, directory }: Props & { row: PortfolioRow; last: boolean; wide: boolean; readingDecisions: boolean; readingDelivery: boolean }) {

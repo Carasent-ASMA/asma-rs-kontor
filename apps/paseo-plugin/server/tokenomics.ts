@@ -34,11 +34,17 @@ export function parseLiveAssignment(raw: string): TokenomicsLive {
   return tokenomicsLiveSchema.parse(JSON.parse(match[1]!));
 }
 const configSchema = z.object({ root: z.string().refine(isAbsolute) }).strict();
-async function configuredRoot(): Promise<{ root: string | null; sourceKind: NonNullable<TokenomicsView["sourceKind"]> }> {
+export async function configuredRoot(): Promise<{ root: string | null; sourceKind: NonNullable<TokenomicsView["sourceKind"]> }> {
   if (process.env.KONTOR_PLUGIN_TOKENOMICS_ROOT !== undefined) return { root: configSchema.parse({ root: process.env.KONTOR_PLUGIN_TOKENOMICS_ROOT }).root, sourceKind: "environment" };
   const path = join(dirname(readConfig().paseoWorktreesRoot), "plugin-config", "kontor", "tokenomics.json");
   try { return { root: configSchema.parse(JSON.parse(await readReportFile(path, CONFIG_MAX_BYTES))).root, sourceKind: "config" }; }
   catch (error) { if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { root: null, sourceKind: "unconfigured" }; throw error; }
+}
+/** Private reports must stay inside the configured root, including through directory links. */
+export async function readLiveReport(directory: string): Promise<string> {
+  const stats = await realpath(join(directory, "_stats")), within = relative(directory, stats);
+  if (within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) throw new Error("Live source escapes its configured root");
+  return readReportFile(join(stats, "live.js"), LIVE_MAX_BYTES);
 }
 export type ReportSnapshot = { data: TokenomicsData | null; live: TokenomicsLive; revision: string | null; diagnostics: string[]; readAt: string; sourceKind?: TokenomicsView["sourceKind"] };
 export async function readTokenomicsSnapshot(root: string | null, now = new Date()): Promise<ReportSnapshot> {
@@ -52,9 +58,7 @@ export async function readTokenomicsSnapshot(root: string | null, now = new Date
     result.data = parsed.data;
     const hash = createHash("sha256").update(raw);
     try {
-      const stats = await realpath(join(directory, "_stats")), within = relative(directory, stats);
-      if (within === ".." || within.startsWith(`..${sep}`) || isAbsolute(within)) throw new Error("Live source escapes its configured root");
-      const liveRaw = await readReportFile(join(stats, "live.js"), LIVE_MAX_BYTES);
+      const liveRaw = await readLiveReport(directory);
       result.live = parseLiveAssignment(liveRaw); hash.update(liveRaw);
     } catch { result.diagnostics.push("Private live report is missing, malformed, changed during read, or outside its limit. Code Review and Delivery are unavailable."); }
     result.revision = hash.digest("hex");
