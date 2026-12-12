@@ -3,8 +3,20 @@ packages:
 overrides:
   '@vitest/mocker': 4.1.12
   'brace-expansion@>=2.0.0 <2.1.7': 2.1.7
+  # React Native 0.81 and its codegen use glob.sync, which glob 14 retains.
+  # Move the two callback-era consumers first so the security pin does not
+  # substitute glob 14 underneath APIs that it removed.
+  'rimraf@3.0.2': 6.1.4
+  'test-exclude@6.0.0': 8.0.0
+  'glob@7.2.3': 14.0.6
+  'glob@13.0.6': 14.0.6
   'js-yaml@>=4.0.0 <4.3.2': 4.3.2
+  # test-exclude 8 still declares minimatch 10; 11.0.10 is the first release
+  # outside all current advisories and retains the API used by test-exclude.
+  'minimatch@10.2.6': 11.0.10
   source-map-js: 1.2.2
+  'terser@5.51.2': 5.51.3
   undici: 8.12.3
   vite: 8.2.4
+  'ws@6.2.6': 6.2.7
   zod: 4.6.6
