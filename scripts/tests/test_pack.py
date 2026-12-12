@@ -616,6 +616,138 @@ class RenderTests(PackCase):
         self.assertFalse((project / ".agents" / "skills").exists())
         self.assertEqual(list(project.glob(".pack-render-*")), [])
 
+    def test_a_successful_render_preserves_an_unrelated_local_skill(self) -> None:
+        config = self.config()
+        project = self.project(config)
+        local = project / ".github" / "skills" / "local-only" / "SKILL.md"
+        local.parent.mkdir(parents=True)
+        local.write_text("# Local only\n", encoding="utf-8")
+        orchestration = config / "orchestration" / "orchestration.yml"
+        orchestration.write_text(
+            orchestration.read_text(encoding="utf-8").replace(
+                "owner: Platform Owner", "owner: Other Example Owner"
+            ),
+            encoding="utf-8",
+        )
+
+        pack.render(project, pack.load_config(config))
+
+        self.assertEqual(local.read_text(encoding="utf-8"), "# Local only\n")
+
+    def test_a_failed_restore_rename_keeps_the_original_backup(self) -> None:
+        config = self.config()
+        project = self.project(config)
+        skills_root = project / ".github" / "skills"
+        local = skills_root / "local-only" / "SKILL.md"
+        local.parent.mkdir(parents=True)
+        local.write_text("# Local only\n", encoding="utf-8")
+        real_replace = os.replace
+
+        def interrupt_then_fail_restore(
+            source: str | Path, target: str | Path
+        ) -> None:
+            source_path = Path(source)
+            target_path = Path(target)
+            staged_move = (
+                source_path.name == "skills"
+                and source_path.parent.name.startswith(".pack-render-")
+                and target_path == skills_root
+            )
+            restore_move = (
+                source_path.name == "prior-skills"
+                and target_path == skills_root
+            )
+            if restore_move:
+                raise OSError("injected restore rename failure")
+            real_replace(source, target)
+            if staged_move:
+                raise KeyboardInterrupt
+
+        with (
+            mock.patch.object(os, "replace", interrupt_then_fail_restore),
+            self.assertRaisesRegex(
+                pack.PackError, "render rollback failed; backups kept at "
+            ) as caught,
+        ):
+            pack.render(project, pack.load_config(config))
+
+        transaction = Path(str(caught.exception).split("backups kept at ", 1)[1])
+        self.addCleanup(shutil.rmtree, transaction, ignore_errors=True)
+        self.assertEqual(
+            (transaction / "prior-skills/local-only/SKILL.md").read_text(
+                encoding="utf-8"
+            ),
+            "# Local only\n",
+        )
+        self.assertTrue((transaction / "prior-mirror").is_dir())
+
+    def test_missing_original_trees_fail_closed_and_keep_the_transaction(self) -> None:
+        real_replace = os.replace
+        cases = ("canonical", "mirror")
+        for case in cases:
+            with self.subTest(case=case):
+                root = self.tmp / f"missing-original-{case}"
+                config = root / "config"
+                project = root / "project"
+                shutil.copytree(EXAMPLES, config)
+                project.mkdir(parents=True)
+                self.public_docs(project)
+                self.router(project)
+                rendered = self.run_pack(
+                    "--config-dir", str(config), "render", str(project)
+                )
+                self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+                if case == "canonical":
+                    skills_root = project / ".github" / "skills"
+
+                    def lose_original(
+                        source: str | Path, target: str | Path
+                    ) -> None:
+                        source_path = Path(source)
+                        target_path = Path(target)
+                        if (
+                            source_path == skills_root
+                            and target_path.name == "prior-skills"
+                        ):
+                            shutil.rmtree(source_path)
+                            raise OSError("injected missing canonical tree")
+                        real_replace(source, target)
+
+                    context = mock.patch.object(os, "replace", lose_original)
+                else:
+
+                    def lose_original_mirror(project_root: Path) -> list[str]:
+                        shutil.rmtree(project_root / ".agents" / "skills")
+                        transaction = next(project_root.glob(".pack-render-*"))
+                        shutil.rmtree(transaction / "prior-mirror")
+                        raise KeyboardInterrupt
+
+                    context = mock.patch.object(
+                        pack, "run_mirror", lose_original_mirror
+                    )
+
+                expected = (
+                    "original skills tree is unavailable for rollback"
+                    if case == "canonical"
+                    else "original mirror tree is unavailable for rollback"
+                )
+                with (
+                    context,
+                    self.assertRaisesRegex(
+                        pack.PackError, "render rollback failed; backups kept at "
+                    ) as caught,
+                ):
+                    pack.render(project, pack.load_config(config))
+
+                self.assertIsNotNone(caught.exception.__cause__)
+                self.assertIn(expected, str(caught.exception.__cause__))
+                transaction = Path(
+                    str(caught.exception).split("backups kept at ", 1)[1]
+                )
+                self.addCleanup(shutil.rmtree, transaction, ignore_errors=True)
+                self.assertTrue(transaction.is_dir())
+
     def test_a_rollback_failure_keeps_the_transaction_backups(self) -> None:
         config = self.config()
         project = self.project(config)
@@ -835,6 +967,15 @@ class ConfigRefusalRenderTests(PackCase):
             pack.PackError, "config authoring source must be YAML"
         ):
             pack._is_relative_inside(config, "tracker/jira.txt")
+        for noncanonical in (
+            "tracker/./jira.yml",
+            "tracker//jira.yml",
+            "tracker/jira.yml/",
+        ):
+            with self.subTest(reference=noncanonical), self.assertRaisesRegex(
+                pack.PackError, "escapes the folder"
+            ):
+                pack._is_relative_inside(config, noncanonical)
 
     def test_direct_load_refuses_a_missing_tracker_spec(self) -> None:
         config = self.copied_config("missing-tracker-spec")
@@ -852,6 +993,21 @@ class ConfigRefusalRenderTests(PackCase):
         with self.assertRaisesRegex(
             pack.PackError, "config file reference does not exist: tracker/missing.yml"
         ):
+            pack.load_config(config)
+
+    def test_direct_load_refuses_an_escaping_tracker_spec(self) -> None:
+        config = self.copied_config("escaping-tracker-spec")
+        catalog = config / "tracker" / "jira.yml"
+        catalog.write_text(
+            catalog.read_text(encoding="utf-8").replace(
+                "path: tracker/external-workflow.yml",
+                "path: ../outside.yml",
+            ),
+            encoding="utf-8",
+        )
+        outside = config.parent / "outside.yml"
+        outside.write_text("schema_version: 1\n", encoding="utf-8")
+        with self.assertRaisesRegex(pack.PackError, "escapes the folder"):
             pack.load_config(config)
 
     def test_direct_load_refuses_a_missing_team_pack_reference(self) -> None:
@@ -900,6 +1056,21 @@ class ConfigRefusalRenderTests(PackCase):
         ):
             pack.load_config(config)
 
+    def test_direct_load_refuses_a_null_declared_reference(self) -> None:
+        config = self.copied_config("null-supervision-reference")
+        orchestration = config / "orchestration" / "orchestration.yml"
+        orchestration.write_text(
+            orchestration.read_text(encoding="utf-8").replace(
+                "supervision: orchestration/tpm-supervision.yml",
+                "supervision: null",
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            pack.PackError, "project.supervision must name a config file"
+        ):
+            pack.load_config(config)
+
     def test_render_revalidates_the_selected_folder_before_swapping(self) -> None:
         config = self.copied_config("render-revalidation")
         selected = pack.load_config(config)
@@ -921,6 +1092,11 @@ class ConfigRefusalRenderTests(PackCase):
                 "lowercase-key",
                 "  key: EXM\n",
                 "  key: exm\n",
+            ),
+            (
+                "numeric-leading-key",
+                "  key: EXM\n",
+                "  key: 1EX\n",
             ),
             (
                 "empty-name",
@@ -950,18 +1126,22 @@ class ConfigRefusalRenderTests(PackCase):
                         ),
                         encoding="utf-8",
                     )
-                    if case_name == "lowercase-key":
+                    if case_name in {"lowercase-key", "numeric-leading-key"}:
+                        replacement_key = (
+                            "exm" if case_name == "lowercase-key" else "1EX"
+                        )
                         orchestration.write_text(
                             orchestration.read_text(encoding="utf-8").replace(
                                 "    project_key: EXM\n",
-                                "    project_key: exm\n",
+                                f"    project_key: {replacement_key}\n",
                             ),
                             encoding="utf-8",
                         )
                         tracker = config / "tracker" / "jira.yml"
                         tracker.write_text(
                             tracker.read_text(encoding="utf-8").replace(
-                                "project_key: EXM", "project_key: exm"
+                                "project_key: EXM",
+                                f"project_key: {replacement_key}",
                             ),
                             encoding="utf-8",
                         )

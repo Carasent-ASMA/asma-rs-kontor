@@ -487,6 +487,8 @@ def _is_relative_inside(folder: Path, reference: str) -> Path:
     if not isinstance(reference, str) or not reference.strip():
         raise PackError("config file reference must be a nonempty string")
     pure = PurePosixPath(reference)
+    # Pack authoring requires one canonical spelling even where the daemon
+    # normalizes dot segments, repeated separators or a trailing separator.
     if pure.is_absolute() or any(
         part in ("", ".", "..") for part in reference.split("/")
     ):
@@ -1182,7 +1184,11 @@ def _restore_render_trees(
     had_skills: bool,
     had_mirror: bool,
 ) -> None:
-    """Restore the pre-render trees after a failed or interrupted swap."""
+    """Restore the pre-render trees after a Python-level interruption.
+
+    A hard process kill between renames can leave the original in an orphaned
+    ``.pack-render-*`` directory; inspect that directory before retrying.
+    """
 
     def restore_move(source: Path, target: Path) -> None:
         try:
