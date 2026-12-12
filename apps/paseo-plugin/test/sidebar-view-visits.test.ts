@@ -9,8 +9,9 @@ const model = vi.hoisted(() => ({
   hosts: [] as Array<{ serverId: string; label: string; status: "online" | "offline" }>,
   agents: [] as Array<{ kind: "agent"; key: string; hostId: string; id: string }>,
   entries: [] as DirectoryEntry[],
-  switch: null as null | { currentId?: string | null; onOpen(entry: DirectoryEntry): void },
+  switch: null as null | { currentId?: string | null; onOverview(): void; onOpen(entry: DirectoryEntry): void },
   openAgent: vi.fn(),
+  openKontor: vi.fn<(_key: string, _host: string) => null>(() => null),
 }));
 
 vi.mock("react", () => ({
@@ -34,6 +35,7 @@ vi.mock("../client/recent-sessions", async (original) => {
 
 import { clearRecent, configureRecentStorage, readRecent, recentRows, recordVisit } from "../client/recent-sessions";
 import { KontorSidebarView } from "../client/sidebar-view";
+import { takeHandOff } from "../client/session-actions";
 
 const HOST_A = "srv_a", HOST_B = "srv_b";
 const T0 = Date.parse("2026-12-09T12:00:00.000Z");
@@ -49,7 +51,7 @@ function show(agent: ReturnType<typeof ref> | null, { at = T0, hostId }: { at?: 
   vi.setSystemTime(at);
   const props = { theme: { colors: {} }, layout: { compact: false }, active: { agent, workspace: null },
     navigation: { openAgent: model.openAgent, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
-    dismiss: () => {}, onOpenKontor: () => null } as unknown as Parameters<typeof KontorSidebarView>[0];
+    dismiss: () => {}, onOpenKontor: model.openKontor } as unknown as Parameters<typeof KontorSidebarView>[0];
   harness.current.render(() => {
     const element = KontorSidebarView(props) as unknown as { type: (props: object) => unknown; props: object };
     return element.type(hostId ? { ...element.props, hostId } : element.props);
@@ -68,6 +70,15 @@ describe("Kontor sidebar view records the shown session as Last visited", () => 
     model.switch = null;
   });
   afterEach(() => vi.useRealTimers());
+
+  it("hands the Kontor tile to Overview on the shown host without opening a session", () => {
+    show(ref(HOST_B, "agt_1"));
+    model.switch!.onOverview();
+    expect(model.openKontor).toHaveBeenCalledExactlyOnceWith(expect.any(String), HOST_B);
+    const [key] = model.openKontor.mock.calls[0]!;
+    expect(takeHandOff(HOST_B, key)).toEqual({ kind: "overview" });
+    expect(model.openAgent).not.toHaveBeenCalled();
+  });
 
   it("records each session the focused pane shows on this host, most recent first", () => {
     show(ref(HOST_A, "agt_1"), { at: T0 });

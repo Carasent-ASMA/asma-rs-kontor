@@ -126,10 +126,15 @@ describe("Kontor client entry", () => {
     expect(sidebar.id).toBe(SESSIONS_SIDEBAR_ID);
     expect(sidebar.title).toBe("Kontor");
     expect(typeof sidebar.Component).toBe("function");
-    const row = (sidebar.Component as (props: object) => { props: { icon: string } })({
+    const openScreen = vi.fn();
+    const row = (sidebar.Component as (props: object) => { props: { icon: string; onPress(): void } })({
+      openScreen,
       host: { id: "host-a", label: "Host A" },
     });
     expect(row.props.icon).toBe("Building2");
+    const overview = { screenId: SESSIONS_SCREEN_ID, params: { tab: "Overview", at: expect.any(String) } };
+    row.props.onPress();
+    expect(openScreen).toHaveBeenCalledExactlyOnceWith(overview);
     expect(reactEffects.current).toHaveLength(1);
     reactEffects.current[0]!();
 
@@ -140,7 +145,7 @@ describe("Kontor client entry", () => {
     expect(command.icon).toBe("Building2");
     const opened: unknown[] = [];
     command.onSelect({ openScreen: (input) => opened.push(input) });
-    expect(opened).toEqual([{ screenId: SESSIONS_SCREEN_ID }]);
+    expect(opened).toEqual([overview]);
 
     const backCommand = calls[3]!.value as CommandContribution;
     expect(backCommand.id).toBe(BACK_COMMAND_ID);
@@ -151,7 +156,7 @@ describe("Kontor client entry", () => {
     expect(backCommand.keywords).toEqual(expect.arrayContaining(["back", "kontor"]));
     const returned: unknown[] = [];
     backCommand.onSelect({ openScreen: (input) => returned.push(input), agent: { id: "agent-left" } });
-    expect(returned).toEqual([{ screenId: SESSIONS_SCREEN_ID }]);
+    expect(returned).toEqual([overview]);
     // Returning to Kontor never rewrites an opening time.
     expect(recordVisit).not.toHaveBeenCalled();
 

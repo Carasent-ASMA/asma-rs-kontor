@@ -13,7 +13,7 @@ import {
 import { useToast } from "@getpaseo/plugin/client/react-native";
 import { ControlHelpProvider } from "./control-help";
 import { recordVisit } from "./recent-sessions";
-import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor, withdrawHandOff, type SessionNavigation } from "./session-actions";
+import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor, withdrawHandOff, type HandOffTarget, type SessionNavigation } from "./session-actions";
 import { useStartSwitch } from "./start-switch-sheet";
 import { useSessionDirectory } from "./use-session-directory";
 
@@ -100,6 +100,10 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
   const shownId = active.agent?.hostId === hostId ? active.agent.id : null;
   // Keyed on the id: the host hands a new `active.agent` object on every render, which would re-stamp the visit each time.
   useEffect(() => { if (shownId !== null) recordVisit(hostId, shownId); }, [hostId, shownId]);
+  const openPage = (target: Extract<HandOffTarget, { kind: "overview" | "view" }>) => {
+    const failure = onOpenKontor(handOffOpen(hostId, target), hostId);
+    if (failure) toast.error(failure); else dismiss();
+  };
   const { header, body, footer } = useStartSwitch({
     sidebar: true, compact: layout.compact, colors: theme.colors, hostId, hostStatus, directory: directory.state, canOpen: true, frameHeight: height,
     currentId: shownId,
@@ -110,11 +114,8 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
     },
     onOpenTakeover: (outcome) => openTakeoverSuccessor({ outcome, serverId: hostId, navigation: open }),
     onOpenCreated: (outcome) => openCreatedSession({ outcome, serverId: hostId, navigation: open }),
-    // The Kontor tile: the full Sessions screen with this state, search and membership; on a phone the drawer gives way to it.
-    onShowView: (view) => {
-      const failure = onOpenKontor(handOffOpen(hostId, { kind: "view", ...view }), hostId);
-      if (failure) toast.error(failure); else dismiss();
-    },
+    onOverview: () => openPage({ kind: "overview" }),
+    onShowView: (view) => openPage({ kind: "view", ...view }),
     onClose: dismiss,
   });
   return <ControlHelpProvider colors={theme.colors}>

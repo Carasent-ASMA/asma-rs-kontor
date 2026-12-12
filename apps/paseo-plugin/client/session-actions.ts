@@ -18,6 +18,7 @@ export type OpenSessionResult =
 
 /** What a composer popover asks the Kontor screen to open; plugin popovers get no session navigation of their own. */
 export type HandOffTarget =
+  | { readonly kind: "overview" }
   | { readonly kind: "session"; readonly agentId: string }
   | { readonly kind: "created"; readonly outcome: CreateOutcome }
   | { readonly kind: "takeover"; readonly outcome: TakeoverOutcome; readonly onOpened?: (result: OpenSessionResult) => void }
@@ -67,12 +68,19 @@ export function openHandOff(input: {
   readonly key: string | undefined;
   readonly entries: readonly DirectoryEntry[];
   readonly navigation: SessionNavigation | undefined;
+  readonly onOverview?: () => void;
   readonly onView?: (view: SwitchView) => void;
 }): OpenSessionResult | null {
   if (!input.key) return null;
   const target = takeHandOff(input.hostId, input.key);
   if (!target) {
     return { ok: false, reason: "stale", message: "This Kontor request was already handled or has expired. Nothing was opened; choose the session again." };
+  }
+  if (target.kind === "overview") {
+    if (!input.onOverview) return { ok: false, reason: "navigation", message: "This Kontor screen cannot show Overview." };
+    try { input.onOverview(); }
+    catch (error) { return { ok: false, reason: "navigation", message: error instanceof Error ? error.message : String(error) }; }
+    return { ok: true };
   }
   if (target.kind === "view") {
     if (!input.onView) return { ok: false, reason: "navigation", message: "This Kontor screen cannot show the switcher's sessions. Open Sessions and choose the state and search again." };

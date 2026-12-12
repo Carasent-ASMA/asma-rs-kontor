@@ -23,7 +23,7 @@ import { useSessionRetirementProjection } from "./use-session-lifecycle";
 import { emptyDirectoryState, type DirectoryEntry } from "./session-directory";
 import { clearSessionFilterPatch, patchSessionView, readSessionView, sessionViewTransition } from "./session-view-store";
 import { DeskPanel } from "./pr-desk-panel";
-import { DESTINATIONS, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
+import { DESTINATIONS, INITIAL_ROUTE, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
 import { Action, DisclosureChevron, IconButton, type Colors } from "./page-controls";
 import { ReadOnlyPage } from "./read-only-pages";
@@ -130,7 +130,13 @@ function HostScreen(props: PluginScreenProps) {
     prepare?.(next);
     setRoute({ ...next }); setQuery(readRouteView(host.id, next).query); setMenu(null);
   }, [host.id]);
-  // Kontor from the sheet or the composer popover: unscoped Sessions showing exactly the switcher's state, search and membership.
+  // Ordinary entry is a navigation event. Subsequent tab choices stay put until the next open.
+  const showOverview = () => visit(INITIAL_ROUTE);
+  const bareEntry = Object.keys(props.params).length === 0;
+  useEffect(() => {
+    if (bareEntry || props.params.tab === "Overview") showOverview();
+  }, [host.id, bareEntry, props.params.tab, props.params.at]);
+  // Only an explicit list request replaces the Sessions filters.
   const showView = (view: SwitchView) => visit({ tab: "Sessions", ...NO_SCOPE }, undefined, (next) => {
     const scope = sessionScopeKey(host.id, next);
     const current = readSessionView(scope);
@@ -156,7 +162,7 @@ function HostScreen(props: PluginScreenProps) {
       toast.error(`This Kontor sidebar shows ${shown}; the full Kontor screen opens on ${host.label} only. Use the sidebar rows for ${shown}, or open Kontor on ${host.label}.`);
       return;
     }
-    const result = openHandOff({ hostId: host.id, key: props.params.target, entries: directory.state.entries, navigation: props.navigation, onView: showView });
+    const result = openHandOff({ hostId: host.id, key: props.params.target, entries: directory.state.entries, navigation: props.navigation, onOverview: showOverview, onView: showView });
     if (result && !result.ok && result.reason !== "stale") toast.error(result.message);
   }, [props.params.target, props.params.handoffHost]);
   useEffect(() => {
@@ -323,7 +329,7 @@ function HostScreen(props: PluginScreenProps) {
     canOpen={!!props.navigation} onClose={() => setMenu(null)} onOpen={(entry) => { setMenu(null); open(entry); }}
     onOpenTakeover={(outcome) => { const result = openTakeoverSuccessor({ outcome, serverId: host.id, navigation: props.navigation }); if (result.ok) setMenu(null); else toast.error(result.message); return result; }}
     onOpenCreated={(outcome) => { const result = openCreatedSession({ outcome, serverId: host.id, navigation: props.navigation }); if (result.ok) setMenu(null); return result; }}
-    onShowView={(view) => { showView(view); setMenu(null); }} /> : null;
+    onOverview={showOverview} onShowView={showView} /> : null;
   let page;
   if (route.tab === "Tokenomics") page = <TokenomicsPage key={routeViewKey(route)} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact}
     initialQuery={readPageView(host.id, route, tokenomicsQuerySchema.parse({}))} onQuery={(value) => writePageView(host.id, route, value)} onCopy={copyText}

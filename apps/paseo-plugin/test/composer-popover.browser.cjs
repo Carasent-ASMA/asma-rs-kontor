@@ -121,7 +121,7 @@ const navigation={openAgent:input=>{window.fixture.opens.push(input);},openWorks
 /** Stand-in for the Kontor screen's hand-off effect: the same call, keyed on the same param. */
 function KontorStandIn({params}){const directory=useSessionDirectory({hostId:HOST,hostStatus:'online'});const toast=useToast();const [view,setView]=useState(()=>readSessionView(HOST));
  // The switcher's state, search and membership arrive whole, as the Kontor screen's Sessions applies them.
- useEffect(()=>{const result=openHandOff({hostId:HOST,key:params.target,entries:directory.state.entries,navigation,onView:shown=>{const next=patchSessionView(HOST,switchViewPatch(readSessionView(HOST),shown));setView(next);window.fixture.views.push(shown)}});
+ useEffect(()=>{const result=openHandOff({hostId:HOST,key:params.target,entries:directory.state.entries,navigation,onOverview:()=>window.fixture.views.push('Overview'),onView:shown=>{const next=patchSessionView(HOST,switchViewPatch(readSessionView(HOST),shown));setView(next);window.fixture.views.push(shown)}});
   window.fixture.results.push(result);if(result&&!result.ok&&result.reason!=='stale')toast.error(result.message);},[params.target]);
  const matching=view.status==='provider_blocked'?providerBlockedView({state:directory.state,includeArchived:false,candidates:directory.state.entries,reads:new Map(),freshness:'Live',blocked:null}).sessions:filterDirectoryEntries(directory.state.entries,view);
  return <View><Text testID="fixture-status-filter" style={{color:colors.foreground}}>{view.status}</Text><Text testID="fixture-status-ids" style={{color:colors.foreground}}>{matching.map(entry=>entry.id).join(',')}</Text><Text testID="fixture-screen" style={{color:colors.foreground,margin:16}}>Kontor {params.target?'with a request':'without a request'}</Text></View>;}
@@ -417,7 +417,7 @@ async function run(name, test) {
         // Provider blocked stays unknown until Kontor's Sessions reads the refusals; it is under More.
         await page.getByTestId('kontor-switch-more').click();assert.equal(await page.getByTestId('kontor-switch-more-provider_blocked').getAttribute('aria-label'),'Provider blocked (observed), …');await page.getByTestId('kontor-switch-more').click();
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-        await page.getByRole('button',{name:'New lead',exact:true}).waitFor();await page.getByRole('button',{name:'Open in Kontor',exact:true}).waitFor();
+        await page.getByRole('button',{name:'New lead',exact:true}).waitFor();await page.getByRole('button',{name:'Open Kontor Overview',exact:true}).waitFor();
         const before=await page.evaluate(()=>({calls:window.fixture.inventoryCalls.length,draft:window.fixture.draft,pending:window.fixture.pendingQuestion}));
         await page.screenshot({path:path.join(output,`statuses-${width}-${theme}.png`)});
         await page.evaluate(()=>window.fixture.release());await page.getByTestId('host-popover').waitFor({state:'detached'});await openPopover(page);assert.equal(await page.evaluate(()=>window.fixture.inventoryCalls.length),before.calls,'opening strip must add zero inventory requests');
@@ -425,10 +425,11 @@ async function run(name, test) {
         assert.match(await page.getByTestId('kontor-switch-freshness').innerText(),/offline/i);
         await page.evaluate(()=>window.fixture.setHost('online'));await page.waitForFunction(()=>document.querySelector('[data-testid=kontor-switch-state-running]')?.textContent==='2');
         const afterReconnect=await page.evaluate(()=>window.fixture.inventoryCalls.length);await page.evaluate(()=>window.fixture.release());await page.getByTestId('host-popover').waitFor({state:'detached'});await openPopover(page);assert.equal(await page.evaluate(()=>window.fixture.inventoryCalls.length),afterReconnect);
-        // A state narrows the switcher in place; Open in Kontor hands that view to Sessions whole.
+        // A state narrows the switcher in place; Open in Sessions hands off the entire view.
         const press=page.getByTestId('kontor-switch-state-needs_input');await press.focus();assert.equal(await press.evaluate(node=>document.activeElement===node),true);await press.press('Enter');
         await expect(press).toHaveAttribute('aria-pressed','true');assert.deepEqual((await listedIds(page)).sort(),['batch-02','dup-2']);
-        await page.getByRole('button',{name:'Open in Kontor',exact:true}).click();
+        await page.getByTestId('kontor-switch-more').click();
+        await page.getByTestId('kontor-switch-more-sessions').click();
         await page.waitForFunction(()=>window.fixture.views.length===1);await expect(page.getByTestId('fixture-status-filter')).toHaveText('needs_input');
         assert.deepEqual((await page.getByTestId('fixture-status-ids').innerText()).split(',').sort(),['batch-02','dup-2']);
         const result=await page.evaluate(()=>({screens:window.fixture.screens.length,closes:window.fixture.closes,draft:window.fixture.draft,pending:window.fixture.pendingQuestion,opens:window.fixture.opens,views:window.fixture.views,rpcs:window.fixture.calls.map(call=>call.name)}));
@@ -451,8 +452,8 @@ async function run(name, test) {
         // The host owns dismissal: the body adds no Close. Its title is checked last.
         assert.equal(await page.getByRole('heading', { name: 'Start or switch', exact: true }).count(), 0);
         assert.equal(await page.getByRole('button', { name: /^Close/ }).count(), 0);
-        // The search target is its 44pt field around the input; the strip's Open in Kontor shares the strip's 40pt floor.
-        const controls = [page.getByRole('button', { name: 'Open in Kontor', exact: true }), page.getByRole('button', { name: 'New lead', exact: true }), page.getByRole('textbox', { name: 'Find a session', exact: true }).locator('xpath=..'),
+        // The search target is its 44pt field around the input; the strip's Open Kontor Overview shares the strip's 40pt floor.
+        const controls = [page.getByRole('button', { name: 'Open Kontor Overview', exact: true }), page.getByRole('button', { name: 'New lead', exact: true }), page.getByRole('textbox', { name: 'Find a session', exact: true }).locator('xpath=..'),
           page.getByTestId('session-row-dup-1'), page.getByTestId('session-row-dup-2'), page.getByRole('button', { name: 'Clear recent on this device', exact: true })];
         await expect(controls[0]).toBeInViewport();
         await expect(controls[1]).toBeVisible();
@@ -498,14 +499,14 @@ async function run(name, test) {
         assert.equal(now.opens.length, 1); assert.deepEqual(now.toasts, []);
       } finally { await context.close(); }
     });
-    for (const width of [320, 390, 1440]) await run(`${width}-open-kontor-hands-off-view`, async () => {
+    for (const width of [320, 390, 1440]) await run(`${width}-open-kontor-opens-overview`, async () => {
       const { page, context } = await pageFor(width);
       try {
-        await page.getByRole('button', { name: 'Open in Kontor', exact: true }).click();
+        await page.getByRole('button', { name: 'Open Kontor Overview', exact: true }).click();
         await page.getByText('Kontor with a request', { exact: true }).waitFor();
         const now = await state(page);
         assert.equal(now.screens.length, 1); assertKeyOnly(now.screens[0], ['dup', 'Route']);
-        assert.deepEqual(now.views, [{ status: 'recent', query: '', membership: 'sessions' }]);
+        assert.deepEqual(now.views, ['Overview']);
         assert.equal(await page.getByTestId('host-popover').count(), 0);
         assert.deepEqual(now.opens, []); assert.deepEqual(now.toasts, []);
         // StrictMode ran the effect twice: the second read found the key used.
@@ -525,7 +526,8 @@ async function run(name, test) {
         await page.getByRole('button', { name: 'Show the other 5 of 25', exact: true }).click();
         await expect(page.getByTestId('kontor-switch-count')).toHaveText('25 of 25');
         assert.equal((await listedIds(page)).length, 25);
-        await page.getByRole('button', { name: 'Open in Kontor', exact: true }).click();
+        await page.getByTestId('kontor-switch-more').click();
+        await page.getByTestId('kontor-switch-more-sessions').click();
         await page.getByText('Kontor with a request', { exact: true }).waitFor();
         const now = await state(page);
         assert.equal(now.screens.length, 1); assertKeyOnly(now.screens[0], ['batch']);

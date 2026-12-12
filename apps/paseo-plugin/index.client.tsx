@@ -39,6 +39,11 @@ function runCleanup(
   }
 }
 
+// A new request must reach the screen even when Paseo reuses the mounted route.
+function overviewEntry() {
+  return { screenId: SESSIONS_SCREEN_ID, params: { tab: "Overview", at: String(Date.now()) } };
+}
+
 function SessionsSidebarItem({
   host,
   currentScreen,
@@ -53,7 +58,7 @@ function SessionsSidebarItem({
       icon="Building2"
       label="Kontor"
       active={currentScreen?.screenId === SESSIONS_SCREEN_ID}
-      onPress={() => openScreen({ screenId: SESSIONS_SCREEN_ID })}
+      onPress={() => openScreen(overviewEntry())}
     />
   );
 }
@@ -80,7 +85,7 @@ export default function contribute(client: PluginClientContext): () => void {
       keywords: ["sessions", "agents", "navigator", "kontor"],
       context: "global",
       onSelect({ openScreen }) {
-        openScreen({ screenId: SESSIONS_SCREEN_ID });
+        openScreen(overviewEntry());
       },
     }),
     // The composer's Kontor pill as a command, for the Command Center of an opened session.
@@ -91,7 +96,7 @@ export default function contribute(client: PluginClientContext): () => void {
       keywords: ["back", "return", "kontor", "sessions"],
       context: "agent",
       onSelect({ openScreen }) {
-        openScreen({ screenId: SESSIONS_SCREEN_ID });
+        openScreen(overviewEntry());
       },
     }),
     client.addCommandCenterItem({

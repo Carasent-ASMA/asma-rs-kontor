@@ -147,13 +147,13 @@ function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor,
   return <StateToolbar testID="kontor-switch-states" stateTestID="kontor-switch-state-" colors={colors} status={status} counts={counts} onStatus={onStatus} chosenRef={chosenRef} tileSize={tileSize}
     more={{ ref: extra ? chosenRef : undefined, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state, the other states and archived sessions",
       icon: extra ? QUICK_FILTER_ICONS[extra] : "ListFilter", selected: !!extra, expanded: more, count: extra ? counts[extra] : undefined, caption: extra ? undefined : "Filter", onPress: onMore }}
-    trailing={{ testID: "kontor-switch-kontor", label: "Open in Kontor", help: "Open Kontor's Sessions on this host with this state and search; nothing here is discarded.",
+    trailing={{ testID: "kontor-switch-kontor", label: "Open Kontor Overview", help: "Open Overview for all projects on this host.",
       icon: "Building2", caption: "Kontor", onPress: onKontor }} />;
 }
 
 /** Every state in the agreed order, so one the toolbar has no room for is a tap away; then the other states and archived membership, which only Kontor lists. */
-function MorePanel({ colors, status, counts, onStatus, onArchived }: {
-  colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; onStatus(status: StatusFilter): void; onArchived(): void;
+function MorePanel({ colors, status, counts, onStatus, onSessions, onArchived }: {
+  colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; onStatus(status: StatusFilter): void; onSessions(): void; onArchived(): void;
 }) {
   const item = (key: string, label: string, icon: string, help: string, selected: boolean, onPress: () => void, count?: string, iconColor?: string, iconNode?: ReactNode) => <MoreItem key={key} testID={`kontor-switch-more-${key}`}
     label={label} icon={icon} iconNode={iconNode} iconColor={iconColor} help={help} selected={selected} count={count} colors={colors} onPress={onPress} />;
@@ -164,6 +164,7 @@ function MorePanel({ colors, status, counts, onStatus, onArchived }: {
     <View role="group" accessibilityLabel="All states" style={group}>{QUICK_STATUS_FILTERS.map((filter) => state(filter, sessionStatusInk(filter, colors)))}</View>
     <View role="group" accessibilityLabel="More states" style={group}>
       {MORE_STATUS_FILTERS.map((filter) => state(filter))}
+      {item("sessions", "Open in Sessions", "List", "Open this list in Sessions with the current filter and search.", false, onSessions)}
       {item("archived", "Archived sessions", "Archive", "Archived sessions on this host, listed in Kontor's Sessions with this search.", false, onArchived)}
     </View>
   </View>;
@@ -198,6 +199,7 @@ type StartSwitchProps = {
   onOpenCreated: (outcome: CreateOutcome) => OpenSessionResult;
   onOpenTakeover?: (outcome: TakeoverOutcome) => OpenSessionResult;
   onOpen: (entry: DirectoryEntry) => void;
+  onOverview: () => void;
   /** Kontor's Sessions with this state, search and membership. */
   onShowView: (view: SwitchView) => void;
   onClose: () => void;
@@ -236,7 +238,7 @@ export function popoverBodyHeight(window: number, compact: boolean, line: number
  * state strip, search and layout over this host's sessions, plus New lead as a header action when the host allows it.
  * Rows open only through `onOpen`, so each surface keeps its own single open path and its refusals.
  */
-export function useStartSwitch({ compact, colors, hostId, hostStatus, directory, canOpen, onOpenCreated, onOpenTakeover, onOpen, onShowView, onClose, popover = false, sidebar = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0 }: StartSwitchProps) {
+export function useStartSwitch({ compact, colors, hostId, hostStatus, directory, canOpen, onOpenCreated, onOpenTakeover, onOpen, onOverview, onShowView, onClose, popover = false, sidebar = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0 }: StartSwitchProps) {
   const [mode, setMode] = useState<"switch" | "new">(initialSource ? "new" : "switch");
   const creation = useRef({ hostId, open: !!initialSource });
   const scope = creation.current;
@@ -386,8 +388,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       {selection.selecting ? <SelectionHeader count={selection.selected.length} total={matches.length} hidden={selection.hidden} colors={colors} onDone={selection.clear}
         selectAll={{ checked: allSelected, unavailable: allSelected ? null : selectAllUnavailable, onPress: () => allSelected ? selection.remove(matches) : selection.selectAll(matches) }} />
         : <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>{heading}{newLead}{close}</View>}
-      <SwitchStrip colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => { cancelDelayedOpen(); setMore((value) => !value); }} onKontor={() => showView()} />
-      {more ? <MorePanel colors={colors} status={status} counts={counts} onStatus={choose} onArchived={() => showView("archived")} /> : null}
+      <SwitchStrip colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => { cancelDelayedOpen(); setMore((value) => !value); }} onKontor={() => { cancelDelayedOpen(); onOverview(); }} />
+      {more ? <MorePanel colors={colors} status={status} counts={counts} onStatus={choose} onSessions={() => showView()} onArchived={() => showView("archived")} /> : null}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: tall ? 44 : 34, paddingHorizontal: 9, borderWidth: searching ? 2 : 1, borderColor: searching ? colors.accent : colors.border, borderRadius: 6 }}>
           <Icon name="Search" size={16} color={colors.foregroundMuted} />
@@ -535,15 +537,17 @@ export function StartSwitchPopover(props: PluginButtonContentProps & { openScree
     return null;
   };
   const handOff = (target: HandOffTarget) => {
-    if (target.kind === "view" && viewOpened.current) return null;
-    if (target.kind === "view") viewOpened.current = true;
+    const opensPage = target.kind === "overview" || target.kind === "view";
+    if (opensPage && viewOpened.current) return null;
+    if (opensPage) viewOpened.current = true;
     const failure = go(handOffOpen(host.id, target), target.kind !== "takeover");
-    if (failure && target.kind === "view") viewOpened.current = false;
+    if (failure && opensPage) viewOpened.current = false;
     return failure;
   };
   const report = (failure: string | null) => { if (failure) toast.error(failure); };
   const { header, body, footer } = useStartSwitch({ compact: layout.compact, colors: theme.colors, hostId: host.id, hostStatus, directory: directory.state, canOpen: true,
     onOpen: (entry) => report(handOff({ kind: "session", agentId: entry.id })),
+    onOverview: () => report(handOff({ kind: "overview" })),
     onShowView: (view) => report(handOff({ kind: "view", ...view })),
     onOpenTakeover: (outcome) => {
       if (!openingOwner.current.mounted || openingOwner.current.hostId !== host.id) return { ok: false, reason: "navigation", message: "The original host view changed before the replacement could open." };

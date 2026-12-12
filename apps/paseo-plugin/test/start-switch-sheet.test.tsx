@@ -195,7 +195,7 @@ describe("Start or switch sheet", () => {
     recordVisit("host-a", "agent-a", Date.now() - 60_000);
     const onOpen = vi.fn(), onOpenCreated = vi.fn(() => ({ ok: true } as const)), onShowView = vi.fn(), onClose = vi.fn();
     const all = { anchor: { current: null }, root: { current: null }, rootSize: { width: 1440, height: 900 }, compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
-      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen, onOpenCreated, onShowView, onClose, ...props };
+      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen, onOpenCreated, onOverview: vi.fn(), onShowView, onClose, ...props };
     let tree: Element[] = [];
     const render = () => { model.cursor = 0; model.effect = 0; tree = elements(StartSwitchSheet(all)); return tree; };
     render();
@@ -227,7 +227,7 @@ describe("Start or switch sheet", () => {
     // flat sibling list, which would erase the provider chain this test exists to check.
     model.platform = "ios";
     const all = { compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
-      directory: complete(RUNNING), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onShowView: vi.fn(), onClose: vi.fn(), popover: true as const };
+      directory: complete(RUNNING), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onOverview: vi.fn(), onShowView: vi.fn(), onClose: vi.fn(), popover: true as const };
     const render = () => { model.cursor = 0; model.effect = 0; return useStartSwitch(all); };
     let out = render();
     press(byTestId(scoped([out.header, out.body], { live: false, visible: false }).map((entry) => entry.node), "kontor-switch-state-running"));
@@ -320,7 +320,7 @@ describe("Start or switch sheet", () => {
     recordVisit("host-a", "agent-a", Date.now() - 60_000);
     const onOpen = vi.fn(), onOpenCreated = vi.fn(() => ({ ok: true } as const)), onShowView = vi.fn(), onClose = vi.fn();
     const all = { compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
-      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen, onOpenCreated, onShowView, onClose, popover: true as const };
+      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen, onOpenCreated, onOverview: vi.fn(), onShowView, onClose, popover: true as const };
     let popoverTree: Element[] = [];
     const render = () => { model.cursor = 0; model.effect = 0; popoverTree = elements(useStartSwitch(all).body); return popoverTree; };
     render();
@@ -550,7 +550,7 @@ describe("Start or switch sheet", () => {
     // ASMA-8851-D3: the tiles fill the row but ask a shrink-to-fit host for no more than the 296pt row's four.
     expect(states!.props.style).toEqual({ flex: 1, width: 0, minWidth: 4 * 48 - 4, flexDirection: "row", gap: 4 });
     expect(within(s.tree, "kontor-switch-states").some((node) => node.type === "ScrollView")).toBe(false);
-    expect(byTestId(s.tree, "kontor-switch-kontor")?.props).toMatchObject({ icon: "Building2", caption: "Kontor", label: "Open in Kontor" });
+    expect(byTestId(s.tree, "kontor-switch-kontor")?.props).toMatchObject({ icon: "Building2", caption: "Kontor", label: "Open Kontor Overview" });
     expect(tiles(s).map((node) => [node.props.label, node.props.count])).toEqual(STATES.slice(0, shown).map((state) => [expect.stringMatching(/^[A-Z].*, .+/), expect.objectContaining({ label: expect.any(String) })]));
   });
 
@@ -691,11 +691,21 @@ describe("Start or switch sheet", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("opens Overview from Kontor even with an active filter and search", () => {
+    const s = sheet({ directory: complete(RUNNING) });
+    choose(s, "kontor-switch-state-running");
+    search(s, "billing");
+    press(byTestId(s.tree, "kontor-switch-kontor"));
+    expect(s.props.onOverview).toHaveBeenCalledOnce();
+    expect(s.onShowView).not.toHaveBeenCalled();
+  });
+
   it("hands Kontor the chosen state and trimmed search in ordinary Sessions", () => {
     const s = sheet({ directory: complete(RUNNING) });
     choose(s, "kontor-switch-state-running");
     search(s, " billing ");
-    press(byTestId(s.tree, "kontor-switch-kontor"));
+    choose(s, "kontor-switch-more");
+    press(byTestId(s.tree, "kontor-switch-more-sessions"));
     expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "running", query: "billing", membership: "sessions" });
     expect(s.onOpen).not.toHaveBeenCalled();
   });
@@ -708,7 +718,7 @@ describe("Start or switch sheet", () => {
     choose(s, "kontor-switch-more");
     expect(byTestId(s.tree, "kontor-switch-more")?.props.expanded).toBe(true);
     expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.onPress).map((node) => node.props.label)).toEqual(["Last visited", "Last activity", "Running", "Questions",
-      "Errors", "All", "Idle", "Attention", "Favorites", "Current", "Background tasks", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Archived sessions"]);
+      "Errors", "All", "Idle", "Attention", "Favorites", "Current", "Background tasks", "Starting", "Closed", "Earlier errors", "Provider blocked (observed)", "Open in Sessions", "Archived sessions"]);
     expect(within(s.tree, "kontor-switch-more-panel").filter((node) => node.props.role === "group").map((node) => node.props.accessibilityLabel)).toEqual(["All states", "More states"]);
     expect(byTestId(s.tree, "kontor-switch-more-recent")?.props).toMatchObject({ selected: true, icon: "Clock" });
     search(s, " route ");
@@ -1035,7 +1045,8 @@ describe("Start or switch sheet", () => {
     expect(rowIds(s.tree)).toEqual(listed.rows.map((entry) => entry.id));
     expect(startSwitchCounts(complete(entries), "Live", { query: " route ", recent: recentIds }).recent.numerator).toBe(String(listed.total));
     expect(byTestId(s.tree, "kontor-switch-state-recent")?.props.count).toMatchObject({ numerator: String(listed.total) });
-    press(byTestId(s.tree, "kontor-switch-kontor"));
+    choose(s, "kontor-switch-more");
+    press(byTestId(s.tree, "kontor-switch-more-sessions"));
     expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "recent", query: "route", membership: "sessions" });
     const view = s.onShowView.mock.calls[0]![0] as SwitchView;
     const kontor = entries.filter((entry) => matchesMembership(entry, view.membership) && matchesStatus(entry, view.status, [], recentIds) && matchesQuery(entry, view.query));
@@ -1094,7 +1105,7 @@ describe("Start or switch sheet", () => {
       takeover: { supported: true, limits: [hostLimit] }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true } }));
     recordVisit("host-a", "agent-a", Date.now() - 60_000);
     const all = { anchor: { current: null }, root: { current: null }, rootSize: { width: 1440, height: 900 }, frameHeight: 330, compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
-      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onShowView: vi.fn(), onClose: vi.fn() };
+      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onOverview: vi.fn(), onShowView: vi.fn(), onClose: vi.fn() };
     const render = () => { model.cursor = 0; model.effect = 0; return useStartSwitch(all); };
     let out = render();
     // Start selecting the way a row does.
@@ -1157,7 +1168,7 @@ describe("Start or switch sheet", () => {
       takeover: { supported: true }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true } }));
     recordVisit("host-a", "agent-a", Date.now() - 60_000);
     const all = { anchor: { current: null }, root: { current: null }, rootSize: { width: 1440, height: 900 }, frameHeight: 330, compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
-      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onShowView: vi.fn(), onClose: vi.fn() };
+      directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onOverview: vi.fn(), onShowView: vi.fn(), onClose: vi.fn() };
     const render = () => { model.cursor = 0; model.effect = 0; return useStartSwitch(all); };
     let out = render();
     const row = scoped([out.header, out.body], { live: true, visible: true }).map((entry) => entry.node)
@@ -1264,7 +1275,7 @@ describe("Start or switch popover from the composer pill", () => {
   it("draws the same Last visited rows and coverage note as the Kontor screen's sheet", () => {
     const p = pop();
     const sheetTree = elements(StartSwitchSheet({ anchor: { current: null }, root: { current: null }, rootSize: { width: 1440, height: 900 }, compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online",
-      directory: model.directory, canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(), onShowView: vi.fn(), onClose: vi.fn() }));
+      directory: model.directory, canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(), onOverview: vi.fn(), onShowView: vi.fn(), onClose: vi.fn() }));
     const rows = (tree: Element[]) => tree.filter((node) => node.props.testID === "session-row-body").map((node) => node.props.accessibilityLabel);
     expect(rows(p.tree)).toEqual(rows(sheetTree));
     expect(rows(p.tree)).toHaveLength(1);
@@ -1285,13 +1296,22 @@ describe("Start or switch popover from the composer pill", () => {
     expect(rowIds(p.tree)).toEqual(["run"]);
     expect(p.openScreen).not.toHaveBeenCalled();
     p.search(" route ");
-    const kontor = byTestId(p.tree, "kontor-switch-kontor")!.props.onPress as () => void;
-    kontor(); kontor();
     press(byTestId(p.tree, "kontor-switch-more")); p.render();
+    const sessions = byTestId(p.tree, "kontor-switch-more-sessions")!.props.onPress as () => void;
+    sessions(); sessions();
     press(byTestId(p.tree, "kontor-switch-more-archived"));
     expect(p.openScreen).toHaveBeenCalledTimes(1); expect(p.close).toHaveBeenCalledTimes(1);
     expect(takeHandOff("host-a", handedKey(p))).toEqual({ kind: "view", status: "running", query: "route", membership: "sessions" });
     expect(readRecent("host-a").record.visits).toHaveLength(1);
+  });
+
+  it("hands off Overview once when returning from a conversation via Kontor", () => {
+    const p = pop();
+    const open = byTestId(p.tree, "kontor-switch-kontor")!.props.onPress as () => void;
+    open(); open();
+    expect(p.openScreen).toHaveBeenCalledOnce();
+    expect(p.close).toHaveBeenCalledOnce();
+    expect(takeHandOff("host-a", handedKey(p))).toEqual({ kind: "overview" });
   });
 
   it("keeps a failed view hand-off visible and retryable, without closing or retaining its failed request", () => {
