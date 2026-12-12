@@ -314,7 +314,10 @@ physical acceptance.
 **Scope:** the existing R26 P1–P5 proposal ends at `create_one_seat` and explicitly excludes project/workspace creation. R26-EXT-01 separately schedules the missing outcome: find, reuse or create the native project/workspace with exact configured identity, root, parentage and authoritative readback; then admit the seat only through the accepted seat-only grant boundary.
 
 **Operation authority and prerequisites:** accepted WP08/WP10 configuration ownership; an explicit registered project ID (never title/cwd substitution); authoritative host project/workspace capability and exact native identity readback; qualified authority for create versus reuse; no copied parser/catalog; no raw-native bypass claim; no silent widening of the seat-only grant.
+Each route must authenticate the caller and apply a guard that verifies the caller's authority for the requested operation (ASMA-8530).
 
 **Acceptance:** per-route capability matrix for new-project, existing-project reuse, workspace find/reuse/create and seat-only admission, each with positive, negative and no-effect cases. Wrong/missing/stale/foreign identity, ambiguous parentage, duplicate concurrent create, retry after lost/ambiguous response and authoritative-readback absence must refuse or remain unknown with no duplicate effect. No top-level project rooted at a task/review worktree. Planned/attached/observed stay distinct. Durable retry/concurrency and exact configured readback are required before affected admission.
+For each route, demonstrate refusal with zero effects when the caller is missing or wrong, even when the destination is correct.
 
 **Hold:** Q-05/DEP-006 remains OPEN until this row has a published revision and qualified evidence. It does not authorize runtime creation, cleanup, restart, install, merge or tracker action.
+Closing Q-05/DEP-006 also requires accepted evidence tied to the exact revision claimed for each route, covering route behavior, caller and guard checks, idempotency and authoritative readback.
