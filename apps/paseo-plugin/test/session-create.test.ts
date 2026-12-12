@@ -910,3 +910,16 @@ describe("takeover operating mode choice", () => {
     expect(takeoverModeChoice(PROVIDERS, "claude", null, "claude")).toEqual({ kind: "require", reason: "Claude Code: the source operating mode was not reported, so its inherited mode cannot be confirmed." });
   });
 });
+
+it("uses a stable per-request provisional topic only on opted-in, unbound, fresh chats", async () => {
+  const { service, create } = await setup();
+  const input = request({ topic: undefined, autoTopic: true });
+  const title = "LSA • ADHOC • NEW CONVERSATION " + input.requestId.slice(0, 8).toUpperCase();
+  expect(await service.create(input)).toMatchObject({ state: "verified", title });
+  expect(await service.record(input.requestId)).toMatchObject({ request: { autoTopic: true, title, labels: { "title.auto": title } } });
+  expect(await service.create(input)).toMatchObject({ state: "verified", title });
+  for (const patch of [{ topic: "Typed" }, { start: "from-jira" as const }, { sourceAgentId: "another" }]) {
+    expect(await service.create(request({ topic: undefined, autoTopic: true, ...patch }))).toMatchObject({ state: "refused" });
+  }
+  expect(create).toHaveBeenCalledTimes(1);
+});

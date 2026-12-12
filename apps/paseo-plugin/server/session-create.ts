@@ -10,6 +10,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { summaryPinSchema, UNSUPPORTED } from "../shared/session-navigator";
 import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
+import { contributeChatTitles } from "./chat-title";
 import { canonicalLeadProblem } from "./session-canonical";
 import { readPinnedSummary, summaryStateRoot } from "./session-summaries";
 import { readProviderCatalog } from "./provider-catalog";
@@ -17,7 +18,7 @@ import type { HostConfigDeps } from "./opencode-config";
 import { readFloor } from "./floor";
 import {
   CREATE_REQUEST_LABEL, CREATE_ROLES, CREATE_SCOPE, CREATE_STARTS, JIRA_KEY_PATTERN, PERSONA_PROVIDERS, TITLE_AUTO_LABEL, TITLE_SEPARATOR, checkCreate, createChoiceProblem, createOutcomeSchema, createProviders, createRequestSchema,
-  deskIssueProblem, deskKind, deskName, executeCreate, featureValuesProblem, featureValuesSchema, issueTopic, jiraIssueSchema, leadTitle, leadWorkspaceName, normalizeTopic, readCreateFeatures, readCreateOptions, settingIdProblem, topicProblem,
+  deskIssueProblem, deskKind, deskName, executeCreate, featureValuesProblem, featureValuesSchema, issueTopic, jiraIssueSchema, leadTitle, leadWorkspaceName, normalizeTopic, openingTopic, readCreateFeatures, readCreateOptions, settingIdProblem, topicProblem,
   type CreateDesk, type CreateFeature, type CreateOptions, type CreateOutcome, type CreateRequest, type CreateRole, type CreateScope, type CreateStart, type FeatureValues, type JiraIssue, type JiraIssueClass, type LeadWorkspace,
 } from "../shared/session-create";
 
@@ -170,6 +171,7 @@ export function bootstrapPrompt(persona: string, source: string | null, supporte
  * allowlist; ASMA-8641's takeover caller reuses it with its own spec.
  */
 export type SeatCreateSpec = {
+  autoTopic?: true;
   requestId: string;
   title: string;
   labels: Record<string, string>;
@@ -237,7 +239,7 @@ const recordSchema = z.object({
   }).passthrough(),
   outcome: createOutcomeSchema.nullable(),
 });
-type CreateRecord = z.infer<typeof recordSchema>;
+export type CreateRecord = z.infer<typeof recordSchema>;
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -652,6 +654,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       labels: spec.labels, provider: spec.provider, model: spec.model, effort: spec.effort, modeId: spec.modeId,
       ...(spec.featureValues && Object.keys(spec.featureValues).length ? { featureValues: spec.featureValues } : {}),
       ...(plan.sourceSummary ? { sourceSummary: plan.sourceSummary } : {}),
+      ...(spec.autoTopic ? { autoTopic: true } : {}),
       ...(spec.bootstrap ? { bootstrapPrompt: spec.bootstrap } : {}), at: new Date().toISOString() }, outcome: null };
     try { await writeRecord(record); } catch (error) {
       // Not dispatched; a partial intent is removed so it does not block, and stays blocking if it cannot be.
@@ -696,6 +699,9 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   /** New session's caller: role, desk and start choose the title, labels, persona and lead workspace. */
   async function buildNewSession(input: CreateRequest): Promise<SeatCreatePlan> {
     const refusal = (message: string, title = "") => ({ refused: message, requestId: input.requestId, title }) as const;
+    if (input.autoTopic && (input.start !== "ad-hoc" || input.role !== "LSA" || input.topic !== undefined || input.issueKey || input.sourceAgentId || input.sourceSummary)) {
+      return refusal("Automatic topics are only available for fresh ad hoc chats without a supplied topic.");
+    }
     if (input.role === "TPM" && input.start === "ad-hoc") return refusal("Ad hoc creates an LSA only. Choose LSA, or start from a Jira ticket.");
     const workspaces = await allPages((cursor) => client.workspaces.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) } }));
     const desk = desksOf(workspaces).find((entry) => entry.projectId === input.projectId);
@@ -715,7 +721,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       if (issue.epic) canonicalEpic = wanted;
       topic = input.topic === undefined ? issueTopic(issue.summary) : normalizeTopic(input.topic);
     } else {
-      topic = normalizeTopic(input.topic ?? "");
+      topic = input.autoTopic ? openingTopic(input.requestId) : normalizeTopic(input.topic ?? "");
     }
     const problem = topicProblem(topic);
     if (problem) return refusal(problem);
@@ -748,6 +754,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     const labels: Record<string, string> = { role: input.role, [TITLE_AUTO_LABEL]: title, persona: personaVersion(personaKind, supported), [CREATE_REQUEST_LABEL]: input.requestId,
       ...(key && desk.kind === "adam" ? { epic: key } : key && desk.kind === "tickets" ? { ticket: key } : {}) };
     return { sourceSummary: pinned, spec: {
+      autoTopic: input.autoTopic,
       requestId: input.requestId, title, labels, provider: input.provider, model: input.model, effort: input.effort, modeId: input.modeId, featureValues: input.featureValues,
       workspaceId, anchorWorkspaceId: desk.anchorWorkspaceId, workspaceName, cwd: desk.cwd,
       createWorkspace: workspaceId ? null : () => createLeadWorkspace(client, desk, workspaceName),
@@ -793,10 +800,12 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   return { options, features, create: (input: CreateRequest) => createSeat(input.requestId, () => buildNewSession(input)), check, createSeat, preflight, record: readRecord };
 }
 
-export function contributeSessionCreate(server: PluginServerContext): void {
+export function contributeSessionCreate(server: PluginServerContext): () => void {
   const root = createStateRoot(), file = createSwitchFile();
   server.handle(readCreateOptions, (input, { paseo }) => createSessionCreateService(paseo, root, file).options(input));
   server.handle(executeCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file).create(input));
   server.handle(readCreateFeatures, (input, { paseo }) => createSessionCreateService(paseo, root, file).features(input));
   server.handle(checkCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file).check(input.requestId));
+  return contributeChatTitles(server, (paseo, requestId) => createSwitchProblem(file)
+    ? Promise.resolve(null) : createSessionCreateService(paseo, root, file).record(requestId));
 }

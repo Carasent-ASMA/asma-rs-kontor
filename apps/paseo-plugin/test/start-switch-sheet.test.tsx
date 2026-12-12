@@ -969,7 +969,11 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-new-lead")).toBeUndefined();
     await settle(); s.render();
     expect(model.rpc["sessions.create-options"]).toHaveBeenCalledTimes(1);
-    expect(text(within(s.tree, "kontor-switch-new-lead"))).toBe("New lead");
+    expect(text(within(s.tree, "kontor-switch-new-chat"))).toBe("New chat");
+    choose(s, "kontor-switch-new-chat");
+    const quick = s.tree.find((node) => node.type === NewLsaForm)!;
+    expect(quick.props.quickChat).toBe(true);
+    (quick.props.onCancel as () => void)(); s.render();
     choose(s, "kontor-switch-new-lead");
     expect(s.tree[0]!.props.label).toBe("New lead");
     const form = s.tree.find((node) => node.type === NewLsaForm)!;
@@ -1012,7 +1016,7 @@ describe("Start or switch sheet", () => {
     expect(frames.at(-1)).toEqual({ hint: "Choose a Jira issue.", blocked: true, why: "Choose a Jira issue." });
     // The visible and assistive reasons name the read, then settle on the actual blocker; a stale read never appears.
     const shown = frames.map((frame) => frame.hint).filter((hint, index, all) => index === 0 || hint !== all[index - 1]);
-    expect(shown).toEqual(["Type a topic of at least 3 characters.", null, "Choose a Jira issue.", waiting, "Choose a Jira issue."]);
+    expect(shown).toEqual([null, "Choose a Jira issue.", waiting, "Choose a Jira issue."]);
   });
 
   it.each(["dismissal", "Back", "Cancel"])("invalidates the creation continuation immediately on %s", async (leave) => {

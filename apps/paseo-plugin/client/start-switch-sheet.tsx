@@ -270,8 +270,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const creation = useRef({ hostId, open: !!initialSource });
   const scope = creation.current;
   // The source New lead opens with; each start gets a fresh form, so a pinned source never leaks into the next one.
-  const [lead, setLead] = useState<{ key: number; source: LeadSource | null }>({ key: 0, source: initialSource });
-  const startNew = (source: LeadSource | null = null) => { creation.current = { hostId, open: true }; setLead((current) => ({ key: current.key + 1, source })); setMode("new"); };
+  const [lead, setLead] = useState({ key: 0, source: initialSource, quick: false });
+  const startNew = (source: LeadSource | null = null, quick = false) => {
+    cancelDelayedOpen();
+    creation.current = { hostId, open: true };
+    setLead((current) => ({ key: current.key + 1, source, quick }));
+    setMode("new");
+  };
   const leaveNew = () => { creation.current.open = false; setMode("switch"); };
   const [query, setQuery] = useState("");
   // A switcher asks "where was I", so it opens on Recent; the sidebar is a standing navigator and opens on Last activity.
@@ -403,12 +408,20 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const close = popover || sidebar ? null : <Action small label="Close" accessibilityLabel="Close start or switch" colors={colors} onPress={dismiss} />;
   const pending = create.state.status === "ready" && create.state.options.pending;
   const newLead = create.state.status === "ready" && (pending || create.state.options.enabled)
-    ? <Pressable testID="kontor-switch-new-lead" accessibilityRole="button" accessibilityLabel={pending ? "Check pending session creation" : "New lead"} onPress={() => startNew()}
-      style={({ pressed }: { pressed: boolean }) => ({ minHeight: tall ? 44 : 34, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, borderRadius: 7,
-        backgroundColor: colors.accent, opacity: pressed ? 0.85 : 1 })}>
-      <Icon name={pending ? "Loader" : "Plus"} size={16} color={colors.accentForeground} />
-      <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{pending ? "Check creation" : "New lead"}</Text>
-    </Pressable> : null;
+    ? <View style={{ flexDirection: "row", borderRadius: 7, backgroundColor: colors.accent }}>
+      <Pressable testID={pending ? "kontor-switch-new-lead" : "kontor-switch-new-chat"} accessibilityRole="button"
+        accessibilityLabel={pending ? "Check pending session creation" : "New chat"} onPress={() => startNew(null, !pending)}
+        style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 9, opacity: pressed ? 0.75 : 1 })}>
+        <Icon name={pending ? "Loader" : "Plus"} size={16} color={colors.accentForeground} />
+        <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{pending ? "Check creation" : "New chat"}</Text>
+      </Pressable>
+      {pending ? null : <Pressable testID="kontor-switch-new-lead" accessibilityRole="button" accessibilityLabel="New lead"
+        accessibilityHint="Choose a desk, model, topic or Jira issue" onPress={() => startNew()}
+        style={({ pressed }) => ({ width: 44, minHeight: 44, alignItems: "center", justifyContent: "center",
+          borderLeftWidth: 1, borderLeftColor: colors.surface0, opacity: pressed ? 0.75 : 1 })}>
+        <Icon name="ChevronDown" size={16} color={colors.accentForeground} />
+      </Pressable>}
+    </View> : null;
   // New lead's heading goes to the form, which sets its model chip at the right (board B1); Back returns to the list.
   const header = mode === "new" ? null
     : <View style={{ gap: 6, paddingBottom: 4 }}>
@@ -477,9 +490,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   </>;
   const list = { testID: "kontor-switch-list", role: "list", accessibilityLabel: `${quickFilterLabel(status)} sessions${query.trim() ? ` matching ${query.trim()}` : ""}` } as const;
   const body = mode === "new"
-    ? <NewLsaForm key={lead.key} initialSource={lead.source} hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}
+    ? <NewLsaForm key={lead.key} quickChat={lead.quick} initialSource={lead.source} hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}
       isActive={() => scope === creation.current && scope.open && scope.hostId === hostId}
-      onOpenCreated={onOpenCreated} onCancel={leaveNew} sources={entries.filter((entry) => matchesMembership(entry, "sessions"))} opened={opened}
+      onOpenCreated={(outcome) => {
+        const result = onOpenCreated(outcome);
+        if (sidebar && result.ok) leaveNew();
+        return result;
+      }} onCancel={leaveNew} sources={entries.filter((entry) => matchesMembership(entry, "sessions"))} opened={opened}
       pickerHeight={popover ? (line) => popoverBodyHeight(window.height, compact, line) : undefined}
       header={<><IconButton label="Back to sessions" icon="ChevronLeft" colors={colors} onPress={leaveNew} />{heading}</>} />
     // The host's popover already scrolls; a second vertical scroller inside it would fight it on touch.

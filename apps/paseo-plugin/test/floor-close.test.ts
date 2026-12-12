@@ -120,6 +120,7 @@ describe("server entry when floor.json fails to close", () => {
         hooks.push(name);
         return () => {};
       },
+      addHook: () => () => {},
       on: () => () => {},
       handle: () => {},
       registerSettings: () => ({

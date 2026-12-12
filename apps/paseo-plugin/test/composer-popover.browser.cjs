@@ -24,7 +24,7 @@ assert.equal(renderer('react/package.json').version, '19.1.0');
 assert.equal(renderer('react-dom/package.json').version, '19.1.0');
 assert.equal(renderer('react-native-web/package.json').version, '0.21.4');
 const iconRoot = path.join(rootOf(renderer, 'lucide-react'), 'dist/esm/icons');
-const fixtureGlyphs = { Play: 'play', MessageCircleQuestion: 'message-circle-question', Ban: 'ban', CircleAlert: 'circle-alert', X: 'x' };
+const fixtureGlyphs = { Play: 'play', MessageCircleQuestion: 'message-circle-question', Ban: 'ban', CircleAlert: 'circle-alert', X: 'x', Plus: 'plus', ChevronDown: 'chevron-down' };
 const glyphImports = Object.entries(fixtureGlyphs).map(([name, file]) => `import ${name} from ${JSON.stringify(path.join(iconRoot, file + '.mjs'))};`).join('\n');
 const client = file => JSON.stringify(path.join(plugin, 'client', file));
 fs.writeFileSync(path.join(fixture, 'package.json'), '{"private":true,"type":"module"}\n');
@@ -35,13 +35,14 @@ export const useRpc = contract => input => window.fixture.rpc(contract.name, inp
 export const getPaseoClient = hostId => window.fixture.client(hostId);
 import {useSyncExternalStore} from 'react';
 let cache;
-// No saved new-lead default is read here, so a lead names its model explicitly.
-export const useSettings = () => ({ status: 'loading' });
+import { DEFAULT_ORGANIZATION_SETTINGS } from ${client('../shared/organization.ts')};
+export const useSettings = () => new URLSearchParams(location.search).has('quick') ?
+  {status:'ready',values:{...DEFAULT_ORGANIZATION_SETTINGS,newLeadDefault:{provider:'active',model:'first',effort:null}}} : { status: 'loading' };
 export const useHosts = () => useSyncExternalStore(listener=>{window.fixture.hostListeners.add(listener);return()=>window.fixture.hostListeners.delete(listener)},()=>{const status=window.fixture.hostStatus;if(cache?.[0].status!==status)cache=[{serverId:'fixture-a',label:'Fixture host',status}];return cache});
 `);
 fs.writeFileSync(path.join(fixture, 'sdk-native.tsx'), `import React from 'react';
 ${glyphImports}
-const icons={Play,MessageCircleQuestion,Ban,CircleAlert,X};
+const icons={Play,MessageCircleQuestion,Ban,CircleAlert,X,Plus,ChevronDown};
 import {Pressable,Text,View} from 'react-native';
 export {TextInput,ScrollView,FlatList} from 'react-native';
 export const copyText = async () => {};
@@ -92,7 +93,7 @@ window.fixture={archiveMode:'confirmed',hostStatus:'online',hostListeners:new Se
     return catalog;}
   if(name==='sessions.create-features')return {features:[],problem:null};
   if(name==='sessions.navigator-capabilities'){const no={supported:false,reason:'Not offered by this fixture host.'};return {usageTotals:no,summaries:no,draftAttach:no,takeover:no,takeoverBulk:no,takeoverRoute:no};}
-  if(name==='sessions.create'){await new Promise(resolve=>setTimeout(resolve,120));return {requestId:input.requestId,state:'verified',title:'LSA • ADHOC • '+input.topic,agentId:'fixture-created-exact',workspaceId:'wks-adhoc',message:'Created and verified.',differences:[],persona:'supported',checkedAt:new Date().toISOString()};}
+  if(name==='sessions.create'){await new Promise(resolve=>setTimeout(resolve,120));return {requestId:input.requestId,state:'verified',title:'LSA • ADHOC • '+(input.autoTopic?'NEW CONVERSATION '+input.requestId.slice(0,8).toUpperCase():input.topic),agentId:'fixture-created-exact',workspaceId:'wks-adhoc',message:'Created and verified.',differences:[],persona:'supported',checkedAt:new Date().toISOString()};}
   if(name==='sessions.lifecycle-preview'){
    // branchMode 'hold' leaves a branch review unanswered; 'fail' refuses it as an incomplete inventory would; 'hold-next'
    // holds only the next branch review until window.fixture.releaseBranch(), then answers it unchanged.
@@ -294,7 +295,9 @@ async function run(name, test) {
         await actionsMenu(page).getByRole('button',{name:'Close',exact:true}).click();await actionsMenu(page).waitFor({state:'detached'});
         await expect(page.getByTestId('session-row-batch-01')).toHaveCount(1);await expect(page.getByRole('textbox',{name:'Find a session',exact:true})).toHaveValue('Batch');
         await expect(page.getByRole('button',{name:'Open Sessions to review archive',exact:true})).toHaveCount(1);assert.equal(await count('sessions.lifecycle-execute-item'),2);
-        assert.equal(await page.evaluate(()=>window.fixture.inventoryCalls.length),initial.inventory,'Archive UI must not add inventory reads');await page.screenshot({path:path.join(output,`archive-menu-${width}-uncertain.png`)});
+        const extra=await page.evaluate(start=>window.fixture.inventoryCalls.slice(start).map(({filter,page,subscribe})=>[filter,page,!!subscribe]),initial.inventory);
+        assert.deepEqual(extra,[true,false].map(includeArchived=>[{includeArchived},{limit:1},false]),'Only the More panel reads both totals, without another inventory walk');
+        await page.screenshot({path:path.join(output,`archive-menu-${width}-uncertain.png`)});
         assert.deepEqual(errors,[]);
         assert.deepEqual([busy?null:'a running single archive shows it is in progress',heldDisabled==='true'?null:'an unavailable menu item is exposed as disabled'].filter(Boolean),[]);
         return{box,openBox,inventoryReads:initial.inventory,preview:await count('sessions.lifecycle-preview'),execute:await count('sessions.lifecycle-execute-item'),exactId:true,noOpenOrClose:true,uncertainRetained:true,errors};
@@ -535,6 +538,26 @@ async function run(name, test) {
         assert.equal(now.screens.length, 1); assertKeyOnly(now.screens[0], ['batch']);
         assert.deepEqual(now.views, [{ status: 'all', query: 'batch', membership: 'sessions' }]); assert.deepEqual(now.opens, []); assert.deepEqual(now.toasts, []);
         assert.deepEqual(now.recent, ['dup-2', 'dup-1']);
+      } finally { await context.close(); }
+    });
+    for (const width of [320, 390, 1440]) for (const theme of ['light','dark']) await run(`${width}-new-chat-${theme}`, async () => {
+      const { page, context } = await pageFor(width, theme, '&quick');
+      try {
+        const chat = page.getByRole('button', { name: 'New chat', exact: true });
+        await chat.waitFor();
+        const button = await chat.boundingBox(), more = await page.getByTestId('kontor-switch-new-lead').boundingBox();
+        assert.ok(button.height >= 44 && more.width >= 44 && button.x + button.width <= more.x + 1 && more.x + more.width <= width);
+        await page.screenshot({ path: path.join(output, `${width}-new-chat-${theme}.png`) });
+        await chat.click();
+        await page.waitForFunction(() => window.fixture.opens.length === 1);
+        const created = await page.evaluate(() => window.fixture.calls.filter(call => call.name === 'sessions.create'));
+        assert.equal(created.length, 1);
+        assert.equal(created[0].input.autoTopic, true);
+        assert.equal(created[0].input.model, 'first');
+        assert.equal(created[0].input.start, 'ad-hoc');
+        const now = await state(page);
+        assert.deepEqual(now.opens, [{ agentId: 'fixture-created-exact', serverId: 'fixture-a' }]);
+        assert.deepEqual(now.toasts, []);
       } finally { await context.close(); }
     });
     for (const width of [320, 390, 1440]) await run(`${width}-new-lsa-inside-popover`, async () => {

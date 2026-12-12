@@ -669,8 +669,8 @@ route in the form's notes and where its rows would be.
 - **One sheet.** **Start or switch** in the Kontor context row (an icon button
   on compact layouts), the global Command Center item **Start or switch
   Kontor session…** and the chat's composer pill open one switcher: **Start or
-  switch session** for **This host**, with a compact **New lead** at the right of
-  the heading when the host allows creation.
+  switch session** for **This host**. When creation is enabled, **+ New chat**
+  starts a conversation and the arrow beside it opens **New lead** for custom setup.
 - **States filter in place.** The strip under the heading has **Last visited**,
   **Last activity**, **Running**, **Questions** and **Errors**, each an icon over
   its count, then **More** and **Kontor** (Building2). Hold or hover a state for
@@ -852,6 +852,20 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   privacy and cross-device acceptance. A Paseo change is not automatically
   required to synchronize visits initiated through Kontor. Native views from
   outside Kontor still need the separate view-event capability above.
+- **New chat.** Start one ad hoc LSA in the Adam desk and open its verified
+  session. It uses the saved New lead provider, model, effort and model
+  settings, or the Codex catalog default if none was saved. The provider
+  supplies the mode. Missing choices or a dangerous default mode require
+  setup first. A pending creation offers **Check creation** instead.
+- **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
+  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. After a completed
+  turn, Kontor uses the first suitable user message to replace just the topic
+  with up to six uppercase words. This runs locally across providers without
+  another model call. Greetings, bootstrap prompts and messages that look
+  sensitive can leave the temporary title in place until a later turn.
+  Avoid secrets in opening messages. The host checks the verified creation
+  record and original title again before applying the name. A manual rename
+  stops automatic naming. Jira and handoff starts keep their existing rules.
 - **New lead (bounded create).** Available by default when
   `$PASEO_HOME/plugin-config/kontor/create.json`
   (default `~/.paseo/plugin-config/kontor/create.json`) is absent on the host
@@ -877,8 +891,8 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   `DESK • PR REVIEW` offers ad hoc only, keeping the existing PR desk creation
   path. The server re-reads the issue at create time; a mismatched desk and
   issue type, a Done or unknown issue, or an unavailable Jira refuses without
-  creating anything. Provider, model, effort and mode default to the host's
-  role profile, else the provider's own defaults; a dangerous mode is marked.
+  creating anything. The form uses the same model defaults as New chat and
+  marks dangerous modes.
   The provider catalog is read from the selected desk's working directory.
   Pickers show only enabled, ready providers and their selectable models.
   Loading, unknown, unavailable and failed reads have separate messages and a
@@ -900,14 +914,14 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   otherwise the operator must reconcile it on the host. An unsettled or
   unreadable record blocks the next create until it is settled. **Created and
   verified** and **Created with differences** show the exact returned native
-  session ID and an explicit **Open session** button. Creating alone never
-  navigates or records Recently viewed. Open uses supported app navigation
+  session ID and an explicit **Open session** button. Only **New chat**
+  opens a matching verified result automatically. Open uses supported app navigation
   without waiting for the full session directory; differences stay visible. If
   opening fails, the created ID stays visible with **Open session** to retry;
   retrying Open never creates another session. Closing the form or changing
   hosts invalidates old Open actions and late replies; it cannot cancel an
   already dispatched create. Recently viewed is recorded by the existing
-  device-local helper only after a successful user-initiated Open of that exact
+  device-local helper only after a successful Open of that exact
   host and session ID. The SDK does not acknowledge that a native conversation
   finished rendering. When the app lacks plugin navigation, use Sessions to
   find the displayed ID. Nothing is
@@ -1814,6 +1828,8 @@ The plugin registers the first two hooks unless the operator turns the floor
 off with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
 The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
+The independent `agent.turn.after` hook names opted-in chats only while
+creation is enabled, using the host's configured Paseo CLI.
 
 The hooks add no menu and no agent-creation path. The navigator adds the
 Kontor screen, sidebar row, the **Open Kontor** and **Back to Kontor** Command

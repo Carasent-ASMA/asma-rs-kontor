@@ -361,7 +361,7 @@ describe("New lead form", () => {
     expect(byTestId(f.tree, "kontor-new-lsa-create")?.props).toMatchObject({ disabled: true, accessibilityHint: waiting, accessibilityState: { disabled: true }, "aria-disabled": true });
     model.settings = ready();
     await settle(); f.render();
-    (byTestId(f.tree, "kontor-new-lsa-topic")!.props.onChangeText as (value: string) => void)(""); f.render();
+    (byTestId(f.tree, "kontor-new-lsa-topic")!.props.onChangeText as (value: string) => void)("AB"); f.render();
     const actual = "Type a topic of at least 3 characters.";
     expect(byTestId(f.tree, "kontor-new-lsa-problem")?.props.children).toBe(actual);
     expect(byTestId(f.tree, "kontor-new-lsa-create")?.props).toMatchObject({ disabled: true, accessibilityHint: actual, accessibilityState: { disabled: true }, "aria-disabled": true });
@@ -963,5 +963,60 @@ describe("Choose source", () => {
     expect(text(p.tree)).toContain("Saved summary · r3");
     press(byTestId(p.tree, "kontor-lead-source-use"));
     expect(onUse).toHaveBeenCalledExactlyOnceWith({ entry: sources[0], summary: { ...SUMMARY, sourceAgentId: "agent-src" } });
+  });
+});
+
+describe("New chat", () => {
+  it("waits for saved settings, uses the same defaults and opens the verified result once", async () => {
+    model.settings = ready({ provider: "codex", model: "gpt-6.1-sol", effort: "xhigh", featureValues: { plan_mode: false } });
+    const props = formProps({ quickChat: true });
+    const f = mount(NewLsaForm, props);
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    await settle(); f.render(); f.render(); await settle(); f.render();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledTimes(1);
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledWith(expect.objectContaining({ role: "LSA", start: "ad-hoc", projectId: "prj-adam",
+      provider: "codex", model: "gpt-6.1-sol", effort: "xhigh", modeId: "auto", featureValues: { plan_mode: false }, autoTopic: true }));
+    expect(props.onOpenCreated).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: "agent-new" }));
+  });
+
+  it("opens model settings instead of silently changing an unavailable provider", async () => {
+    model.settings = ready({ provider: "missing", model: "gone", effort: null });
+    const f = mount(NewLsaForm, formProps({ quickChat: true }));
+    await settle(); f.render();
+    expect(f.tree.some((node) => node.type === ModelPicker)).toBe(true);
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it("asks for setup when the provider's default mode is dangerous", async () => {
+    const options = { ...OPTIONS, providers: [{ ...CODEX, defaultMode: "full-access" }] };
+    const f = mount(NewLsaForm, formProps({ quickChat: true, options: { status: "ready", options } }));
+    await settle(); f.render();
+    expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeDefined();
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it("requests Adam once and falls back to setup if the refreshed catalog is still for another desk", async () => {
+    const options = { ...OPTIONS, catalogProjectId: "prj-other" };
+    const f = mount(NewLsaForm, formProps({ quickChat: true, options: { status: "ready", options } }));
+    await settle(); f.render();
+    f.props.options = { status: "ready", options: { ...options } };
+    f.render(); f.render();
+    expect(f.props.onRefresh).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: "prj-adam" }));
+    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props.disabled).toBe(true);
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it("allows a blank topic on a fresh chat without changing titles supplied by the user", () => {
+    expect(resolveDraft(OPTIONS, { topic: " " })).toMatchObject({ problem: null, autoTopic: true });
+    expect(resolveDraft(OPTIONS, { topic: "My Topic" })).toMatchObject({ title: "LSA • ADHOC • My Topic", autoTopic: false });
+    expect(resolveDraft(OPTIONS, { topic: "", sourceAgentId: "prior" }).problem).toMatch(/at least/);
+  });
+
+  it.each(["unknown", "differences", "refused"] as const)("does not auto-open or dispatch twice on %s", async (state) => {
+    model.rpc["sessions.create"]!.mockImplementation(async input => ({ ...await reply(input), state }));
+    const props = formProps({ quickChat: true }), f = mount(NewLsaForm, props);
+    await settle(); f.render(); f.render();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledTimes(1);
+    expect(props.onOpenCreated).not.toHaveBeenCalled();
   });
 });

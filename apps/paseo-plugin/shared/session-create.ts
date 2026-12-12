@@ -18,6 +18,8 @@ export const TOPIC_MAX = 48;
 export const CREATE_REQUEST_LABEL = "create.request";
 /** The title the session or Kontor last wrote; a native rename that differs stops automation. */
 export const TITLE_AUTO_LABEL = "title.auto";
+/** Distinct while two fresh chats are still waiting for their first topic. */
+export const openingTopic = (requestId: string) => `NEW CONVERSATION ${requestId.slice(0, 8).toUpperCase()}`;
 /** Providers whose `systemPrompt` mapping was confirmed on the host; any other gets a bootstrap prompt. */
 export const PERSONA_PROVIDERS: readonly string[] = ["claude", "codex"];
 export const JIRA_KEY_PATTERN = /^ASMA-[1-9]\d*$/;
@@ -345,6 +347,8 @@ export const createRequestSchema = z.object({
   projectId: id,
   /** The title topic. A From Jira start without one takes the issue summary; the key is never part of it. */
   topic: z.string().max(400).optional(),
+  /** Opt in only for a fresh, untitled ad hoc conversation. */
+  autoTopic: z.literal(true).optional(),
   issueKey: z.string().max(200).nullable().optional(),
   /** A source session whose handoff summary the new lead reads before its first task. */
   sourceAgentId: z.string().max(200).nullable().optional(),

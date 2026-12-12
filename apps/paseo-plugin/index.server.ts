@@ -30,7 +30,7 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopPinnedPermissions = contributePinnedPermissionDisposition(server);
   contributeProceduralTakeover(server);
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
-  contributeSessionCreate(server);
+  const stopChatTitles = contributeSessionCreate(server);
   contributeSessionPromotion(server);
   contributeVendorUsage(server);
   contributeSessionSummaries(server, { capabilities: readInstalledNavigatorCapabilities });
@@ -52,5 +52,5 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopHooks = floor.enabled ? contribute(server) : () => {};
   // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
   const stopPlacement = contributePlacement(server, floor.enabled);
-  return () => { stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); };
+  return () => { stopChatTitles(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); };
 }

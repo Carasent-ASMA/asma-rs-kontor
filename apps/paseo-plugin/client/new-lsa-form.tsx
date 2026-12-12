@@ -3,7 +3,7 @@ import { Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { getPaseoClient, useRpc } from "@getpaseo/plugin/client";
 import { newRequestId } from "./request-id";
-import { checkCreate, executeCreate, featureValuesProblem, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, topicProblem, TOPIC_MAX,
+import { checkCreate, executeCreate, featureValuesProblem, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, openingTopic, topicProblem, TOPIC_MAX,
   type CreateFeature, type CreateOptions, type CreateOutcome, type CreateProvider, type CreateRole, type CreateScope, type CreateStart, type FeatureValues, type JiraIssue } from "../shared/session-create";
 import type { NewLeadDefault } from "../shared/organization";
 import type { SummaryRevision } from "../shared/session-navigator";
@@ -82,7 +82,8 @@ export function resolveDraft(options: CreateOptions, draft: CreateDraft, saved: 
   const staleMode = !mode && (!!modeId || !!provider?.modes.length);
   const issueSummaryTopic = issue ? issueTopic(issue.summary) : "";
   const topic = start === AD_HOC ? normalizeTopic(draft.topic) : issue ? normalizeTopic(draft.jiraTopic ?? issueSummaryTopic) : "";
-  const title = start === FROM_JIRA ? (issue ? leadTitle(role, issue.key, topic) : "") : leadTitle(role, null, topic);
+  const autoTopic = start === AD_HOC && !topic && !draft.sourceAgentId;
+  const title = start === FROM_JIRA ? (issue ? leadTitle(role, issue.key, topic) : "") : leadTitle(role, null, autoTopic ? "NEW CONVERSATION" : topic);
   const workspaceName = leadWorkspaceName(role, start);
   const sourceAgentId = draft.sourceAgentId?.trim() || null;
   let problem: string | null = null;
@@ -94,14 +95,14 @@ export function resolveDraft(options: CreateOptions, draft: CreateDraft, saved: 
   else if (!desk) problem = options.desks.length ? "The selected desk is no longer available. Choose a listed desk or Refresh desks." : "No desk on this host has lead workspaces.";
   else if (options.catalogProjectId !== desk.projectId) problem = "Refresh this desk's provider catalog before creating a lead.";
   else if (role === "TPM" && start === AD_HOC) problem = "Ad hoc creates an LSA only. Choose LSA, or start from a Jira ticket.";
-  else if (topicProblem(topic)) problem = topicProblem(topic);
+  else if (!autoTopic && topicProblem(topic)) problem = topicProblem(topic);
   // A chosen provider this host has switched off is named with why, and never substituted.
   else if (!provider?.available) problem = !providerId ? options.providers.some((entry) => entry.available) ? codexUnknown(options.providers) : "No active provider is available for this desk."
     : `${provider ? `${provider.label}: ${provider.note}` : `Provider ${providerId} is no longer active.`} Choose an active provider.`;
   else if (!model) problem = modelId ? `Model ${modelId} is no longer active for ${provider.label}. Choose an active model.` : `${provider.label} flags no default model. Choose a model for this lead.`;
   else if (staleEffort) problem = `Effort ${effortId ?? "none"} is no longer offered for ${model.label}. Choose an available effort.`;
   else if (staleMode) problem = `Mode ${modeId ?? "none"} is no longer offered by ${provider.label}. Choose an available mode.`;
-  return { desk, role, start, issue, issueSummaryTopic, provider, model, effort, mode, featureValues, topic, title, workspaceName,
+  return { desk, role, start, issue, issueSummaryTopic, provider, model, effort, mode, featureValues, topic, autoTopic, title, workspaceName,
     workspaceMissing: !!desk && !desk.lead[workspaceName], sourceAgentId, problem, staleEffort, staleMode,
     /** Codex's own default, and the default an unchosen model takes; `note` names a saved default this host no longer offers. */
     codex, lead, defaultNote: auto || !providerId ? lead.note : null };
@@ -135,7 +136,8 @@ function leadName(providers: readonly CreateProvider[], choice: LeadModel | null
   return model ? `${model.label}${effort ? ` · ${effort.label}` : ""}` : null;
 }
 
-export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpen, isActive = () => true, onOpenCreated, onCancel, sources, opened, header, initialSource = null, hostScrolls = false, pickerHeight }: {
+export function NewLsaForm({ quickChat = false, hostId, colors, compact, options, onRefresh, canOpen, isActive = () => true, onOpenCreated, onCancel, sources, opened, header, initialSource = null, hostScrolls = false, pickerHeight }: {
+  quickChat?: boolean;
   hostId: string; colors: Colors; compact: boolean; options: CreateOptionsState; onRefresh: (scope?: CreateScope) => void; canOpen: boolean;
   onOpenCreated: (outcome: CreateOutcome) => OpenSessionResult; onCancel: () => void;
   /** A sheet close invalidates pending continuations immediately, before React's unmount cleanup. */
@@ -155,7 +157,10 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
 }) {
   const execute = useRpc(executeCreate), check = useRpc(checkCreate);
   const settings = useOrganizationSettings();
-  const [draft, setDraft] = useState<CreateDraft>(() => ({ topic: "", role: "LSA", start: AD_HOC, projectId: options.status === "ready" ? options.options.catalogProjectId ?? undefined : undefined,
+  const [quick, setQuick] = useState(quickChat && !initialSource);
+  const switchingDesk = useRef<CreateOptions | null>(null);
+  const [draft, setDraft] = useState<CreateDraft>(() => ({ topic: "", role: "LSA", start: AD_HOC, projectId: options.status === "ready"
+    ? (quick ? options.options.desks.find((desk) => desk.kind === "adam")?.projectId : undefined) ?? options.options.catalogProjectId ?? undefined : undefined,
     ...(initialSource ? { sourceAgentId: initialSource.entry.id } : {}) }));
   const [phase, setPhase] = useState<Phase>({ kind: "draft" });
   const [picker, setPicker] = useState<Picker | null>(null);
@@ -257,39 +262,20 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
   const lastListed = useRef<{ model: string; features: readonly CreateFeature[] } | null>(null);
   if (features && modelKey) lastListed.current = { model: modelKey, features: features.problem ? [] : features.features };
   const providerLabel = choice?.provider?.label ?? "This provider";
-  if (phase.kind === "busy") return wrap(<View accessibilityLiveRegion="polite" aria-live="polite"><Copy colors={colors}>{phase.label} Nothing is reported until the host answers.</Copy></View>);
-  if (phase.kind === "result") return outcomeView(phase.outcome, providerLabel);
-  if (phase.kind === "lost") return wrap(<View testID="kontor-new-lsa-lost" accessibilityLiveRegion="polite" aria-live="polite" style={{ gap: 8 }}>
-    <Text accessibilityRole="header" style={{ color: colors.statusWarning, fontSize: 14, fontWeight: "600" }}>Outcome unknown</Text>
-    <Text selectable style={{ color: colors.foreground, fontSize: 13 }}>{phase.title}</Text>
-    <Copy colors={colors} small>{phase.message} The request may or may not have reached the host. Do not retry; Check asks the host.</Copy>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-      <Action small label="Check" accessibilityLabel="Check the host for this creation" colors={colors} onPress={() => runCheck(phase.requestId, phase.title)} />
-    </View>
-  </View>);
-  if (!choice || !ready) {
-    const text = options.status === "error" ? `Kontor could not read this host's options (${options.message}).` : options.status === "offline" ? "Host offline. Nothing can be created until it reconnects." : "Reading this host's desks and providers…";
-    return wrap(<>
-      <Copy colors={colors} muted>{text}</Copy>
-      {options.status === "error" ? <Action small label="Try again" colors={colors} onPress={() => onRefresh(scopeOf(draft))} /> : null}
-    </>);
-  }
   const unchosen = draft.provider === undefined && draft.model === undefined;
+  const hasFeatures = choice && Object.keys(choice.featureValues).length > 0;
   const settingsReading = unchosen && settings.state.status === "loading" ? "Reading the new-lead default…"
-    : Object.keys(choice.featureValues).length && !features ? "Reading this model's settings…" : null;
-  const settingsProblem = settingsReading ?? (!Object.keys(choice.featureValues).length || !features ? null
+    : hasFeatures && !features ? "Reading this model's settings…" : null;
+  const settingsProblem = settingsReading ?? (!choice || !hasFeatures || !features ? null
     : features.problem ? `Model settings could not be read: ${features.problem}` : featureValuesProblem(features.features, choice.featureValues));
-  const problem = (options.status === "ready" ? choice.problem ?? settingsProblem : options.status === "error"
+  const problem = (options.status === "ready" && choice ? choice.problem ?? settingsProblem : options.status === "error"
     ? `Choices could not be refreshed (${options.message}). Refresh choices before creating a lead.`
     : "Refreshing this desk's choices…")
     ?? (source && source.hostId !== hostId ? "Choose a source session on this host, or Clear the source." : sourceProblem);
   // While a choices or settings read is in flight Create is blocked, so the visible and assistive reasons both name it.
   const hint = problem;
-  // An unsettled earlier request (this device or another) is shown instead of the form until a Check settles it.
-  if (ready.pending) return outcomeView(ready.pending, providerLabel);
-
-  const submit = async () => {
-    if (!isCurrent() || currentOptions.current.status !== "ready" || submitted.current || problem || !choice.desk || !choice.provider || !choice.model) return;
+  const submit = async (openAfterCreate = false) => {
+    if (!isCurrent() || currentOptions.current.status !== "ready" || submitted.current || problem || !choice?.desk || !choice.provider || !choice.model) return;
     submitted.current = true;
     // A pinned summary revision never changes, so only a session whose last message travels is read again.
     if (source && !source.summary) {
@@ -310,16 +296,63 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
       }
     }
     if (!isCurrent() || currentOptions.current.status !== "ready") { submitted.current = false; if (isCurrent()) setPhase({ kind: "draft" }); return; }
-    const requestId = newRequestId(), title = choice.title;
+    const requestId = newRequestId();
+    const title = choice.autoTopic ? leadTitle(choice.role, null, openingTopic(requestId)) : choice.title;
     setPhase({ kind: "busy", requestId, label: `Creating “${title}”…` });
-    execute({ requestId, role: choice.role, start: choice.start, projectId: choice.desk.projectId, topic: choice.topic,
+    execute({ requestId, role: choice.role, start: choice.start, projectId: choice.desk.projectId,
+      ...(choice.autoTopic ? { autoTopic: true as const } : { topic: choice.topic }),
       ...(choice.start === FROM_JIRA ? { issueKey: choice.issue?.key ?? null } : {}),
       ...(source?.summary ? { sourceAgentId: null, sourceSummary: { summaryId: source.summary.summaryId, revision: source.summary.revision } } : { sourceAgentId: choice.sourceAgentId }),
       provider: choice.provider.id, model: choice.model.id, effort: choice.effort?.id ?? null, modeId: choice.mode?.id ?? null,
       ...(Object.keys(choice.featureValues).length ? { featureValues: choice.featureValues } : {}) })
-      .then((outcome) => finish(outcome, requestId, title),
+      .then((outcome) => {
+        finish(outcome, requestId, title);
+        if (openAfterCreate && outcome.requestId === requestId && outcome.state === "verified" && outcome.agentId) openCreated(outcome);
+      },
         (error: unknown) => { if (isCurrent()) setPhase({ kind: "lost", requestId, title, message: `The Kontor server did not answer (${error instanceof Error ? error.message : String(error)}).` }); });
   };
+  // Only this fresh form owns the one tap. Check/retry, edits and returning from the picker never auto-submit.
+  useEffect(() => {
+    if (!quick || submitted.current || !isCurrent() || options.status === "loading") return;
+    if (!choice || !ready || options.status !== "ready" || ready.pending || !ready.enabled || !canOpen || choice.desk?.kind !== "adam") {
+      setQuick(false);
+      return;
+    }
+    if (ready.catalogProjectId !== choice.desk.projectId) {
+      if (switchingDesk.current !== ready) {
+        if (switchingDesk.current) return setQuick(false);
+        switchingDesk.current = ready;
+        onRefresh(scopeOf(draft));
+      }
+      return;
+    }
+    if (settingsReading) return;
+    setQuick(false);
+    if (settings.state.status !== "ready" || choice.defaultNote || !choice.model || settingsProblem) {
+      setPicker("model");
+      return;
+    }
+    if (!problem && !choice.mode?.dangerous && choice.autoTopic) void submit(true);
+  });
+  if (phase.kind === "busy") return wrap(<View accessibilityLiveRegion="polite" aria-live="polite"><Copy colors={colors}>{phase.label} Nothing is reported until the host answers.</Copy></View>);
+  if (phase.kind === "result") return outcomeView(phase.outcome, providerLabel);
+  if (phase.kind === "lost") return wrap(<View testID="kontor-new-lsa-lost" accessibilityLiveRegion="polite" aria-live="polite" style={{ gap: 8 }}>
+    <Text accessibilityRole="header" style={{ color: colors.statusWarning, fontSize: 14, fontWeight: "600" }}>Outcome unknown</Text>
+    <Text selectable style={{ color: colors.foreground, fontSize: 13 }}>{phase.title}</Text>
+    <Copy colors={colors} small>{phase.message} The request may or may not have reached the host. Do not retry; Check asks the host.</Copy>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      <Action small label="Check" accessibilityLabel="Check the host for this creation" colors={colors} onPress={() => runCheck(phase.requestId, phase.title)} />
+    </View>
+  </View>);
+  if (!choice || !ready) {
+    const text = options.status === "error" ? `Kontor could not read this host's options (${options.message}).` : options.status === "offline" ? "Host offline. Nothing can be created until it reconnects." : "Reading this host's desks and providers…";
+    return wrap(<>
+      <Copy colors={colors} muted>{text}</Copy>
+      {options.status === "error" ? <Action small label="Try again" colors={colors} onPress={() => onRefresh(scopeOf(draft))} /> : null}
+    </>);
+  }
+  if (ready.pending) return outcomeView(ready.pending, providerLabel);
+  if (quick) return wrap(<Copy colors={colors}>Starting a new chat…</Copy>);
   const set = (patch: Partial<CreateDraft>) => setDraft({ ...draft, ...patch });
   // A desk that is no longer listed is never read again; without a listed desk the read lists the desks that remain.
   const listedDesk = (projectId: string | null | undefined) => ready.desks.some((entry) => entry.projectId === projectId) ? projectId ?? undefined : undefined;
@@ -441,8 +474,8 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
         <Text style={muted}>Starts as the issue summary. Editing it keeps {choice.issue.key}.</Text>
       </View> : null}
     </View> : <View style={{ gap: 4 }}>
-      <Text style={heading}>Topic</Text>
-      <TextInput testID="kontor-new-lsa-topic" accessibilityLabel="Topic" placeholder="What this lead is about" autoFocus={!compact} maxLength={TOPIC_MAX} value={draft.topic}
+      <Text style={heading}>{source ? "Topic" : "Topic (optional)"}</Text>
+      <TextInput testID="kontor-new-lsa-topic" accessibilityLabel="Topic" placeholder={source ? "What this lead is about" : "Named from your conversation"} autoFocus={!compact} maxLength={TOPIC_MAX} value={draft.topic}
         onChangeText={(topic) => set({ topic })} onSubmitEditing={() => { if (!problem) submit(); }} returnKeyType="go"
         placeholderTextColor={colors.foregroundMuted} style={input} />
     </View>}
@@ -498,7 +531,7 @@ export function NewLsaForm({ hostId, colors, compact, options, onRefresh, canOpe
   </>, <>
       <Action small label="Cancel" colors={colors} onPress={onCancel} />
       <Pressable testID="kontor-new-lsa-create" accessibilityRole="button" accessibilityLabel={`Create ${choice.title || "lead"}`} accessibilityHint={problem ?? undefined} accessibilityState={{ disabled: !!problem }} aria-disabled={!!problem}
-        disabled={!!problem} onPress={submit} style={{ minHeight: tall ? 44 : 30, paddingHorizontal: 12, borderRadius: 6, justifyContent: "center", backgroundColor: problem ? colors.surface2 : colors.accent, opacity: problem ? 0.6 : 1 }}>
+        disabled={!!problem} onPress={() => void submit()} style={{ minHeight: tall ? 44 : 30, paddingHorizontal: 12, borderRadius: 6, justifyContent: "center", backgroundColor: problem ? colors.surface2 : colors.accent, opacity: problem ? 0.6 : 1 }}>
         <Text style={{ color: problem ? colors.foregroundMuted : colors.accentForeground, fontSize: 12, fontWeight: "600" }}>Create lead</Text>
       </Pressable>
   </>, chip, source?.summary ? "Source summary is attached before the first task." : null);
