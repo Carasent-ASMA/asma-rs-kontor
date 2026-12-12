@@ -21,28 +21,8 @@ yanked = "deny"
 # affected iterator is never constructed by the scaffold; upstream fix requires
 # glib >=0.20 which gtk-rs 0.18 cannot adopt. KON-MVP-17 re-evaluates when the
 # desktop shell is implemented.
-#
-# zip <9.0.0 extraction advisories (RUSTSEC-2026-0367, -0368, -0369): zip 3.0.0
-# is a build dependency of utoipa-swagger-ui 9.0.2 (kontor-api). As of 2026-10-17
-# no release reaches zip >=9.0.0: utoipa-swagger-ui 10.0.1 still requires
-# zip ^8.6. The use is build-script only. (zip 8.6.0 via libsodium-sys-stable
-# left the tree with Stronghold, ASMA-8645.) utoipa-swagger-ui never calls
-# `ZipArchive::extract`, but its own loop
-# copies each entry's raw Unix mode (`unix_mode()`, `fs::set_permissions`) into
-# OUT_DIR, so it repeats the RUSTSEC-2026-0367 SUID/SGID behaviour. Residual
-# risk: the input is the Swagger UI v5.17.14 archive from a pinned HTTPS GitHub
-# URL, so only a compromised upstream archive, or a build environment that sets
-# SWAGGER_UI_DOWNLOAD_URL, reaches it. That loop is utoipa-swagger-ui code, so
-# re-check it when lifting.
-# Owner: KR-13 (ASMA-8520, release candidate qualification). Review by
-# 2026-11-16. Lift: utoipa-swagger-ui releases with zip >=9.0.0; upgrade it and
-# remove these entries here and in .cargo/audit.toml (cargo deny then reports
-# them as advisory-not-detected).
 ignore = [
     "RUSTSEC-2024-0429",
-    { id = "RUSTSEC-2026-0367", reason = "zip build-script use only; utoipa-swagger-ui copies raw entry modes (residual risk above); no release reaches zip >=9.0.0; owner KR-13 (ASMA-8520); review by 2026-11-16" },
-    { id = "RUSTSEC-2026-0368", reason = "zip build-script use only; no release reaches zip >=9.0.0; owner KR-13 (ASMA-8520); review by 2026-11-16" },
-    { id = "RUSTSEC-2026-0369", reason = "zip build-script use only; no release reaches zip >=9.0.0; owner KR-13 (ASMA-8520); review by 2026-11-16" },
 ]
 
 [bans]

@@ -35,7 +35,6 @@ tower = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 utoipa = { workspace = true }
-utoipa-swagger-ui = { workspace = true }
 url = { workspace = true }
 bytes = { workspace = true }
 jiff = { workspace = true }
