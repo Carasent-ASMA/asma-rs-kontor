@@ -1205,11 +1205,7 @@ fn content_gap_persists_only_binding_continuity_and_audit_ref() {
     let mut statement = connection
         .prepare("SELECT * FROM runtime_content_gaps")
         .expect("readable");
-    let columns: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
     assert_eq!(
         columns,
         vec![
