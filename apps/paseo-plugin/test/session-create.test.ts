@@ -911,12 +911,29 @@ describe("takeover operating mode choice", () => {
   });
 });
 
+it("allows a typed opening topic on Adam and verifies an accepted split as a separate handoff", async () => {
+  const s = await setup();
+  const input = request(), split = request({ topic: "CHECK STALE PULL REQUESTS" });
+  const summary = "Keep the existing permissions. Decide the alert threshold.";
+  expect(await s.service.create(split, summary)).toMatchObject({ state: "refused", message: expect.stringContaining("existing Adam") });
+  expect(s.create).not.toHaveBeenCalled();
+  s.live.push(workspace("wks-adam-adhoc", "prj-adam", "DESK • ADAM", "ADHOC"));
+  expect(await s.service.create(input)).toMatchObject({ state: "verified" });
+  expect((await s.service.record(input.requestId))?.request.openingChat).toBe(true);
+  expect(await s.service.create(request({ modeId: "bypassPermissions" }), summary)).toMatchObject({ state: "refused" });
+  const outcomes = await Promise.all([s.service.create(split, summary), s.service.create(split, summary)]);
+  for (const outcome of outcomes) expect(outcome).toMatchObject({ state: "verified", message: expect.stringMatching(/handoff summary/) });
+  expect((await s.service.record(split.requestId))?.request.openingChat).toBeUndefined();
+  expect(s.create).toHaveBeenCalledTimes(2);
+  expect(s.create.mock.calls[1]![0].prompt).toContain(summary);
+});
+
 it("uses a stable per-request provisional topic only on opted-in, unbound, fresh chats", async () => {
   const { service, create } = await setup();
   const input = request({ topic: undefined, autoTopic: true });
   const title = "LSA • ADHOC • NEW CONVERSATION " + input.requestId.slice(0, 8).toUpperCase();
   expect(await service.create(input)).toMatchObject({ state: "verified", title });
-  expect(await service.record(input.requestId)).toMatchObject({ request: { autoTopic: true, title, labels: { "title.auto": title } } });
+  expect(await service.record(input.requestId)).toMatchObject({ request: { openingChat: true, autoTopic: true, title, labels: { "title.auto": title } } });
   expect(await service.create(input)).toMatchObject({ state: "verified", title });
   for (const patch of [{ topic: "Typed" }, { start: "from-jira" as const }, { sourceAgentId: "another" }]) {
     expect(await service.create(request({ topic: undefined, autoTopic: true, ...patch }))).toMatchObject({ state: "refused" });

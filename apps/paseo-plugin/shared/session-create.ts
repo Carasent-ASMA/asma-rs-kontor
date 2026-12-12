@@ -367,3 +367,16 @@ export const readCreateOptions = defineRpc({ name: "sessions.create-options", in
 export const executeCreate = defineRpc({ name: "sessions.create", input: createRequestSchema, output: createOutcomeSchema });
 export const readCreateFeatures = defineRpc({ name: "sessions.create-features", input: z.object({ projectId: id, provider: id, model: id }).strict(), output: createFeaturesSchema });
 export const checkCreate = defineRpc({ name: "sessions.create-check", input: z.object({ requestId: z.string().uuid() }).strict(), output: createOutcomeSchema });
+
+export const topicOffer = z.object({
+  id: z.string().uuid(), topic: z.string().min(3).max(96), handoff: z.string().trim().min(5).max(1200),
+}).strict();
+export const topicKind = "kontor-new-topic";
+export const topicChoice = defineRpc({
+  name: "sessions.topic-choice",
+  input: z.object({
+    agentId: id, offer: topicOffer, action: z.enum(["read", "stay", "start", "check"]),
+    selection: createRequestSchema.pick({ projectId: true, provider: true, model: true, effort: true, modeId: true, featureValues: true }).optional(),
+  }).strict(),
+  output: z.object({ state: z.enum(["offered", "stayed", "started"]), outcome: createOutcomeSchema.optional() }),
+});
