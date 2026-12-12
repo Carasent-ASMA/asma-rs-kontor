@@ -7,8 +7,8 @@ project_key: EXM
 credential_alias: tracker-api-token
 
 # Tracker field, option, issue-type and status maps are installed per Realm
-# like Team Definitions. These neutral empty specs demonstrate the complete
-# selected-folder contract and install nothing by themselves.
+# like Team Definitions. These minimal synthetic specs demonstrate the complete
+# selected-folder contract and grant no tracker access by themselves.
 specs:
   - {kind: ticket_fields, path: tracker/ticket-fields.yml}
   - {kind: external_workflow, path: tracker/external-workflow.yml}

@@ -460,6 +460,68 @@ class RenderTests(PackCase):
         self.assertIn(".agents-only skills", result.stderr)
         self.assertEqual(self._tree_state(project), before)
 
+    def test_an_interrupt_restores_both_render_trees(self) -> None:
+        config = self.config()
+        project = self.project(config)
+        before = self._tree_state(project)
+
+        def interrupt_after_partial_mirror(project_root: Path) -> list[str]:
+            partial = (
+                project_root / ".agents" / "skills" / "partial" / "SKILL.md"
+            )
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_text("# Partial mirror\n", encoding="utf-8")
+            raise KeyboardInterrupt
+
+        with (
+            mock.patch.object(
+                pack, "run_mirror", interrupt_after_partial_mirror
+            ),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            pack.render(project, pack.load_config(config))
+
+        self.assertEqual(self._tree_state(project), before)
+
+    def test_a_rollback_failure_keeps_the_transaction_backups(self) -> None:
+        config = self.config()
+        project = self.project(config)
+        skills_root = project / ".github" / "skills"
+        real_remove = pack._remove_render_tree
+
+        def interrupt_after_partial_mirror(project_root: Path) -> list[str]:
+            partial = (
+                project_root / ".agents" / "skills" / "partial" / "SKILL.md"
+            )
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_text("# Partial mirror\n", encoding="utf-8")
+            raise KeyboardInterrupt
+
+        def refuse_canonical_restore(path: Path) -> None:
+            if path == skills_root:
+                raise OSError("injected rollback failure")
+            real_remove(path)
+
+        with (
+            mock.patch.object(
+                pack, "run_mirror", interrupt_after_partial_mirror
+            ),
+            mock.patch.object(
+                pack, "_remove_render_tree", refuse_canonical_restore
+            ),
+            self.assertRaisesRegex(
+                pack.PackError, "render rollback failed; backups kept at "
+            ) as caught,
+        ):
+            pack.render(project, pack.load_config(config))
+
+        transaction = Path(
+            str(caught.exception).split("backups kept at ", 1)[1]
+        )
+        self.addCleanup(shutil.rmtree, transaction, ignore_errors=True)
+        self.assertTrue((transaction / "prior-skills").is_dir())
+        self.assertTrue((transaction / "prior-mirror").is_dir())
+
     @staticmethod
     def _tree_state(project: Path) -> dict[str, tuple[str, bytes | str]]:
         state: dict[str, tuple[str, bytes | str]] = {}
@@ -636,6 +698,89 @@ class ConfigRefusalRenderTests(PackCase):
             pack._is_relative_inside(
                 config, "orchestration/../tracker/jira.yml"
             )
+        with self.assertRaisesRegex(
+            pack.PackError, "config authoring source must be YAML"
+        ):
+            pack._is_relative_inside(config, "tracker/jira.txt")
+
+    def test_direct_load_refuses_a_missing_tracker_spec(self) -> None:
+        config = self.copied_config("missing-tracker-spec")
+        catalog = config / "tracker" / "jira.yml"
+        catalog.write_text(
+            catalog.read_text(encoding="utf-8").replace(
+                "  - {kind: external_workflow, "
+                "path: tracker/external-workflow.yml}\n",
+                "  - {kind: external_workflow, "
+                "path: tracker/external-workflow.yml}\n"
+                "  - {kind: ticket_fields, path: tracker/missing.yml}\n",
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            pack.PackError, "config file reference does not exist: tracker/missing.yml"
+        ):
+            pack.load_config(config)
+
+    def test_direct_load_refuses_a_missing_team_pack_reference(self) -> None:
+        config = self.copied_config("missing-team-pack-reference")
+        manifest = config / "packs" / "team.yml"
+        manifest.write_text(
+            manifest.read_text(encoding="utf-8").replace(
+                'profile_pack: "packs/profiles.yml"',
+                'profile_pack: "packs/missing.yml"',
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            pack.PackError, "config file reference does not exist: packs/missing.yml"
+        ):
+            pack.load_config(config)
+
+    def test_direct_load_refuses_a_boolean_schema_version(self) -> None:
+        config = self.copied_config("boolean-schema-version")
+        orchestration = config / "orchestration" / "orchestration.yml"
+        orchestration.write_text(
+            orchestration.read_text(encoding="utf-8").replace(
+                "schema_version: 1", "schema_version: true", 1
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            pack.PackError, "unsupported orchestration schema_version"
+        ):
+            pack.load_config(config)
+
+    def test_direct_load_refuses_a_missing_pr_desk_settings_reference(self) -> None:
+        config = self.copied_config("missing-pr-desk-settings")
+        orchestration = config / "orchestration" / "orchestration.yml"
+        orchestration.write_text(
+            orchestration.read_text(encoding="utf-8").replace(
+                "settings: orchestration/pr-desk.yml",
+                "settings: orchestration/missing-pr-desk.yml",
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            pack.PackError,
+            "config file reference does not exist: "
+            "orchestration/missing-pr-desk.yml",
+        ):
+            pack.load_config(config)
+
+    def test_render_revalidates_the_selected_folder_before_swapping(self) -> None:
+        config = self.copied_config("render-revalidation")
+        selected = pack.load_config(config)
+        project = self.seeded_project("render-revalidation")
+        before = self.tree_state(project)
+        (config / "orchestration" / "workstreams.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+
+        with self.assertRaisesRegex(
+            pack.PackError, "legacy JSON authoring source"
+        ):
+            pack.render(project, selected)
+        self.assertEqual(self.tree_state(project), before)
 
     def test_project_identity_rules_refuse_under_both_parsers(self) -> None:
         cases = [
@@ -732,6 +877,17 @@ class ConfigRefusalRenderTests(PackCase):
                 )
                 self.assertIn("| Holidays | NO |", agents)
                 self.assertNotIn("| Holidays | false |", agents)
+
+    def test_neutral_holiday_country_is_a_string_under_both_parsers(self) -> None:
+        source = EXAMPLES / "orchestration" / "orchestration.yml"
+        for parser_name, parser in self.parser_modes():
+            with self.subTest(parser=parser_name), mock.patch.object(
+                pack, "_pyyaml", parser
+            ):
+                document = pack.load_yaml(source)
+                countries = document["project"]["holiday_countries"]
+                self.assertEqual(countries, ["NO"])
+                self.assertIs(type(countries[0]), str)
 
 
 class ConfigSelectionTests(PackCase):
@@ -1755,7 +1911,7 @@ class CheckTests(PackCase):
         text = text.replace("    project_key: EXM\n", "    project_key: KTR\n")
         text = text.replace(
             "    key_pattern: '^[A-Z][A-Z0-9]{1,9}-[0-9]+$'",
-            "    key_pattern: '^KTR-[0-9]+$'",
+            "    key_pattern: '^KTR_[0-9]+$'",
         )
         orchestration.write_text(text, encoding="utf-8")
         tracker = config / "tracker" / "jira.yml"
@@ -1769,7 +1925,7 @@ class CheckTests(PackCase):
         self.add_plan(
             project,
             config,
-            plan=self.plan_text(tracker="KTR-1", epic="KTR-100"),
+            plan=self.plan_text(tracker="KTR_1", epic="KTR_100"),
             relative="docs/plans/plan-custom-key.md",
         )
         self.router(project, [("Custom key", "plans/plan-custom-key.md")])

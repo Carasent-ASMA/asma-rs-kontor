@@ -1,4 +1,17 @@
-# Empty neutral field catalog. Replace with the project's installed mapping.
+# Minimal neutral field catalog. All identities are synthetic and grant no
+# tracker access; a consuming project replaces this with its installed map.
 schema_version: 1
-kind: ticket_fields
-mappings: []
+connector: connector.jira
+project: exm
+issue_type: task
+version: 1
+mappings:
+  - key: summary
+    owner: kontor
+    direction: outbound
+    external:
+      field_id: summary
+      field_type: text
+      encoding: plain_text
+      options: []
+    required: false

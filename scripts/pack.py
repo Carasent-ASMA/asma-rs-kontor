@@ -676,6 +676,9 @@ def load_config(folder: Path) -> Config:
     ]
     resolved_references: dict[str, Path] = {}
     for label, reference, required in references:
+        # Pack authoring is intentionally stricter than daemon composition:
+        # a declared path is never null, even where the daemon treats a null
+        # optional reference as absent.
         if reference is None and not required:
             continue
         if not isinstance(reference, str) or not reference.strip():
@@ -1125,6 +1128,12 @@ def _stage_render_tree(
     rendered: dict[str, dict[str, bytes]],
     resources: dict[Path, Path],
 ) -> None:
+    """Copy one snapshot; concurrent edits after the copy are not merged.
+
+    The caller serializes renders. The final swap replaces the complete
+    ``.github/skills`` tree, so an edit made there during this copy can be
+    lost when the staged snapshot is installed.
+    """
     if source_root.is_symlink():
         raise PackError(f"refusing to replace symlinked skills root: {source_root}")
     if source_root.exists() and not source_root.is_dir():
@@ -1164,6 +1173,30 @@ def _stage_render_tree(
         shutil.copyfile(source, target)
 
 
+def _restore_render_trees(
+    skills_root: Path,
+    prior: Path,
+    mirror_root: Path,
+    mirror_backup: Path,
+    *,
+    prior_moved: bool,
+    staged_moved: bool,
+    mirror_started: bool,
+) -> None:
+    """Restore the pre-render trees after a failed or interrupted swap."""
+
+    if prior_moved:
+        if staged_moved:
+            _remove_render_tree(skills_root)
+        if prior.exists():
+            os.replace(prior, skills_root)
+    if mirror_started:
+        _remove_render_tree(mirror_root)
+        if mirror_backup.exists():
+            mirror_root.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(mirror_backup, mirror_root)
+
+
 def render(project_root: Path, config: Config) -> list[str]:
     config = load_config(config.folder)
     rendered, resources = _rendered_skills(config.project, project_root)
@@ -1176,10 +1209,11 @@ def render(project_root: Path, config: Config) -> list[str]:
         raise PackError(f"refusing to replace non-directory mirror root: {mirror_root}")
 
     project_root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix=".pack-render-", dir=project_root
-    ) as temporary:
-        transaction = Path(temporary)
+    transaction = Path(
+        tempfile.mkdtemp(prefix=".pack-render-", dir=project_root)
+    )
+    keep_transaction = False
+    try:
         staged = transaction / "skills"
         prior = transaction / "prior-skills"
         mirror_backup = transaction / "prior-mirror"
@@ -1188,27 +1222,39 @@ def render(project_root: Path, config: Config) -> list[str]:
             shutil.copytree(mirror_root, mirror_backup, symlinks=True)
 
         skills_root.parent.mkdir(parents=True, exist_ok=True)
-        if skills_root.exists():
-            os.replace(skills_root, prior)
+        prior_moved = False
+        staged_moved = False
+        mirror_started = False
         try:
+            if skills_root.exists():
+                os.replace(skills_root, prior)
+                prior_moved = True
             os.replace(staged, skills_root)
-        except Exception:
-            if prior.exists():
-                os.replace(prior, skills_root)
-            raise
-        try:
+            staged_moved = True
+            mirror_started = True
             mirror_messages = run_mirror(project_root)
-        except Exception:
-            _remove_render_tree(skills_root)
-            if prior.exists():
-                os.replace(prior, skills_root)
-            _remove_render_tree(mirror_root)
-            if mirror_backup.exists():
-                mirror_root.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(mirror_backup, mirror_root)
+        except BaseException:
+            try:
+                _restore_render_trees(
+                    skills_root,
+                    prior,
+                    mirror_root,
+                    mirror_backup,
+                    prior_moved=prior_moved,
+                    staged_moved=staged_moved,
+                    mirror_started=mirror_started,
+                )
+            except BaseException as rollback_error:
+                keep_transaction = True
+                raise PackError(
+                    f"render rollback failed; backups kept at {transaction}"
+                ) from rollback_error
             raise
         _remove_render_tree(prior)
         _remove_render_tree(mirror_backup)
+    finally:
+        if not keep_transaction:
+            _remove_render_tree(transaction)
 
     messages = [
         f"rendered {len(rendered)} skills into "
