@@ -6,6 +6,10 @@ overrides:
   # React Native 0.81 and its codegen use glob.sync, which glob 14 retains.
   # Move the two callback-era consumers first so the security pin does not
   # substitute glob 14 underneath APIs that it removed.
+  # chromium-edge-launcher 0.2.0 requires rimraf's callable 3.x CommonJS API;
+  # its declared Kontor inbound edge only discovers Edge installations, but
+  # preserve the launcher's documented destroyTmp contract as well.
+  'chromium-edge-launcher@0.2.0>rimraf': 3.0.2
   'rimraf@3.0.2': 6.1.4
   'test-exclude@6.0.0': 8.0.0
   'glob@7.2.3': 14.0.6
