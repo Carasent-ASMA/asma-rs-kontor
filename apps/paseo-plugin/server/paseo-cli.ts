@@ -40,8 +40,14 @@ function exactId(agentId: string): string | null {
 export function createPaseoPublicCli(
   config: Pick<KontorPluginConfig, "paseoCommand" | "paseoHome" | "paseoHost">,
   run: Run = runPublicCli,
-): PaseoPublicCli {
+): PaseoPublicCli & { nameChat(agentId: string, title: string): Promise<void> } {
   return {
+    async nameChat(agentId, title) {
+      const id = exactId(agentId);
+      // The CLI splits --label on commas, even inside a quoted value.
+      if (!id || !/^LSA • ADHOC • [^,=•·\p{C}]{3,48}$/u.test(title)) throw new Error("Invalid chat title or target.");
+      await run(config.paseoCommand, ["agent", "update", id, "--name", title, "--label", `title.auto=${title}`, "--json", ...daemonArgs(config)]);
+    },
     async rename(agentId, title) {
       const id = exactId(agentId);
       if (!id || !title.trim() || title.length > 2000 || /[\r\n\0]/.test(title)) return { ok: false, unavailable: false, message: "Invalid exact rename target/title; nothing was sent." };

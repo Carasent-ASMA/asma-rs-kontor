@@ -188,6 +188,7 @@ describe("supported permission response and pending readback", () => {
     const server = {
       addHook: (name: string, hook: Hook) => {
         calls.push(name);
+        if (name === "agent.turn.after") return () => {};
         if (name === "agent.permission.before") permissionHook = hook;
         return remove;
       },
