@@ -1,6 +1,7 @@
 """Offline checks for replay reference examples and pack text validation."""
 
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -111,9 +112,18 @@ class PackTextBoundaryTests(unittest.TestCase):
 
     def test_render_rejects_rtl_override_from_selected_parameter(self):
         self.skill.write_text(self.clean + "{{ project.name }}\n", encoding="utf-8")
-        self.config.project["name"] = "x\u202ey"
+        config_folder = self.root / "config"
+        shutil.copytree(self.config.folder, config_folder)
+        orchestration = config_folder / "orchestration/orchestration.yml"
+        orchestration.write_text(
+            orchestration.read_text(encoding="utf-8").replace(
+                "name: Example Project", "name: x\u202ey"
+            ),
+            encoding="utf-8",
+        )
+        selected = pack.load_config(config_folder)
         with self.assertRaisesRegex(pack.PackError, r"rendered/sample/SKILL.md:6:2:.*U\+202E"):
-            pack.render(self.project, self.config)
+            pack.render(self.project, selected)
         self.assertEqual(list(self.project.iterdir()), [])
 
     def test_render_rejects_a_hidden_character_in_a_template(self):

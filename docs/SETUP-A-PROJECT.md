@@ -627,9 +627,9 @@ required key is in
 | Capacity | `capacity.max_delivery_seats`, `max_parallel_tasks`, `start_admission` | `2`, `7`, `4` | `1`, `2`, `1` |
 | Calendar | `time_zone`, `holiday_countries`, `currency` | `Europe/Oslo`, `['NO']`, `NOK` | `Europe/Oslo`, `['NO']`, `NOK` |
 
-The table shows the required quoted form. The shipped neutral example still has
-`holiday_countries: [NO]`; YAML 1.1 reads that as `[false]`, so a render shows
-`Holidays | false` (gap G-03). Quote two-letter country codes as `['NO']`.
+The table and shipped neutral example use the required quoted form. A pack-parser
+regression checks that `holiday_countries: ['NO']` stays the string `NO` under
+both supported parser paths; unquoted `[NO]` is YAML 1.1 `[false]` (gap G-03).
 
 The same YAML 1.1 trap applies to `yes`, `no`, `on` and `off`: quote them as
 `'yes'`, `'no'`, `'on'` and `'off'`. Quote numeric-looking versions such as

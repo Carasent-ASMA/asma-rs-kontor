@@ -1,8 +1,8 @@
 schema_version: 1
 generated:
   source: "tests/fixtures/config/asma-orchestration.yml"
-  source_revision: "sha256:82465f12cd6b472928ea48498720994e236603cfc9c3dd30cb41c77a0a9d1fbb"
-  source_sha256: "82465f12cd6b472928ea48498720994e236603cfc9c3dd30cb41c77a0a9d1fbb"
+  source_revision: "sha256:02f4cc21af314dfed666b808aaee913f18b2bf446c763f025e08f520353b8cb3"
+  source_sha256: "02f4cc21af314dfed666b808aaee913f18b2bf446c763f025e08f520353b8cb3"
 project:
   key: "ASMA"
   forge:

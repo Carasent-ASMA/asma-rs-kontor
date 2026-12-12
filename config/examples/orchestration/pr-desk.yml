@@ -9,3 +9,39 @@ ready_silence_days: 5
 draft_silence_days: 14
 fix_round_limit: 1
 revise_round_limit: 1
+
+# Synthetic direct-consumer values. They demonstrate the complete selected
+# config contract without activating a desk or naming a real installation.
+runtime:
+  time_zone: UTC
+  limits:
+    max_starts: 1
+    start_retries: 1
+    facts_bytes: 40000
+    stale_after_seconds: 600
+    poll_interval_seconds: 180
+    review_budget: 1
+    push_timeout_seconds: 600
+    max_revisions: 1
+    route_limit: 1
+    notices_per_pass: 1
+    notices_per_day: 1
+  notices:
+    desk_note: Example desk note.
+    legacy_desk_note: Example legacy desk note.
+    not_enabled: Example desk is not enabled.
+    one_desk_warning: Example permits one desk.
+    draft: Example draft notice.
+    granted: Example grant on {date}.
+    not_granted: Example refusal on {date}.
+    out_of_scope: Example out-of-scope notice on {date}.
+
+desk:
+  org: example-org
+  project: Example PR Desk
+  tpm_workspace: Example TPM
+  owner: Example Owner
+  decided_by: Example Operator
+  date: '2026-01-01'
+
+check_areas: {}

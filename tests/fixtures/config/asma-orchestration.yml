@@ -65,5 +65,5 @@ project:
     max_parallel_tasks: 7
     start_admission: 4
   time_zone: Europe/Oslo
-  holiday_countries: [NO]
+  holiday_countries: ['NO']
   currency: NOK
