@@ -1,9 +1,16 @@
 # Neutral config folder
 
-This folder is one complete, project-neutral example of the config folder the
-Kontor workflow pack selects. Copy it, replace the placeholder values, and pass
-its absolute path to every consumer. Nothing here names a real account, host,
-person, tracker project or repository.
+This is a project-neutral example with placeholders. Its optional watchdog
+sample **enables succession**. For a new installation use the pinned pack's
+[setup copy step](../../docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly).
+It takes only committed files and excludes the watchdog and alert samples.
+Never copy over an existing selection. Preserve the operator's settings,
+replace placeholders in the new folder and pass its absolute path to every
+consumer.
+
+Links beginning with `../../docs/` apply in the pack checkout only. When
+reading a copied README, open `docs/SETUP-A-PROJECT.md` §7.1 and
+`docs/CONFIGURATION.md` in the pinned pack checkout.
 
 ## Selection
 
@@ -40,26 +47,30 @@ may sit anywhere on the machine and have any name.
   packs/profiles.yml           neutral profile/team candidates
   packs/operational-domain.yml topology, roles and delivery correspondence
   packs/committee-presets.yml  neutral committee candidates
-  tracker/jira.yml             tracker connection, catalog and credential reference
+  tracker/jira.yml             tracker specification entry and catalog
+  tracker/connectors.yml       optional operator binding, absent from the example
   tracker/ticket-fields.yml    neutral ticket-field specification
   tracker/external-workflow.yml neutral workflow specification
   forge/github-app.example.yml committed GitHub App placeholder
   host.example.yml             committed host schema example
   host.yml                     this machine only; git-ignored, never committed
   quota-signals.yml            optional vendor refusal wording
-  paseo-supervision.yml        sample for <state-root>/supervision.yml, not a project key
-  attention.yml                sample for <state-root>/attention.yml; absent means no alerts
-  attention.env                sample for <state-root>/.env (mode 600): attention URL and mentions
+  paseo-supervision.yml        optional watchdog policy (shipped example enabled)
+  attention.yml                optional alert policy in the selected folder
+  attention.env                alert environment sample only
   .gitignore                   ignores host.yml
 ```
 
 `project.supervision` follows plan §1.1 and names
 `orchestration/tpm-supervision.yml`, the `autonomous_tpm_v1` cadence profile.
-The Paseo watchdog policy is a different file: the daemon reads
-`<state-root>/supervision.yml`; `paseo-supervision.yml` here is only the sample
-copied to that state-root path. It is not a key in `project:`. The neutral TPM
-file carries the full consumer shape; the schema test requires every top-level
-and nested key so a new project cannot copy an incomplete profile.
+Keep the complete cadence profile. The schema test checks its top-level and
+nested keys. Separately, the daemon reads optional `paseo-supervision.yml`
+at the selected folder root. The shipped schema 2 example sets
+`watchdog.enabled: true` and `recovery.max_concurrent_successions: 5`.
+For a fresh opt-out leave the file absent or supply a reviewed disabled
+policy before startup. Configured startup refuses the legacy state-root
+`supervision.yml` and `attention.yml` paths. Use the selected folder for
+these optional policies, regardless of older sample comments.
 
 `project.pr_desk` also follows plan §1.1. `command` is the command line that
 invokes the project's desk; `settings` names the pinned
@@ -76,8 +87,8 @@ Paths are classified, not resolved uniformly:
   `project.fleet`, `project.supervision`, `project.tracker.spec`,
   `project.pr_desk.settings`) resolve from the selected folder root. They are
   relative, must stay inside the folder, and must exist. `project.supervision`
-  names the TPM cadence profile only; the Paseo watchdog policy is
-  `<state-root>/supervision.yml`.
+  names the TPM cadence profile only. The daemon looks for the separate
+  `paseo-supervision.yml` directly in the selected folder.
 - **Desk history paths** (`project.pr_desk.history_root`) resolve under
   `host.paths.data_root`, stay inside it, and are not config references. The
   learning log is `<resolved root>/learning.log`, resolved by `PR_DESK_DIR`,
@@ -98,7 +109,7 @@ Paths are classified, not resolved uniformly:
 | --- | --- | --- | --- |
 | Bootstrap | folder selection, `host.yml`, state root, endpoints, ports, credential references | before the daemon starts | requires a restart for new placements; invalid input refuses start; active runs keep their resolved-route snapshot |
 | Activated policy | fleet policy, orchestration bundle, Core Team roster, tracker specs, team/profile packs, committee presets | through preview → publish → activate, bound by content hash | no live effect until activated; active runs keep their pins |
-| Startup-read | `quota-signals.yml`, `<state-root>/supervision.yml` (Paseo watchdog) | at daemon start | validated then; invalid input refuses start |
+| Startup-read | Selected folder's `quota-signals.yml`, `attention.yml` and `paseo-supervision.yml` (Paseo watchdog) | at daemon start | validated then, invalid input refuses start |
 | Generated projection | a native-format file rendered from YAML | whenever its consumer reads it | never hand-edited; regenerate from its YAML source |
 | Test data | fixtures under `tests/fixtures/` | tests only | not deployment configuration |
 
