@@ -8,6 +8,7 @@ import { useHosts } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { contributeReturnControl } from "./client/return-control";
 import { contributePromotionCommand } from "./client/promotion-command";
+import { registerTopicOffer } from "./client/topic-offer";
 import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
 import { KONTOR_SIDEBAR_VIEW_ID, KontorSidebarView, openKontor } from "./client/sidebar-view";
@@ -68,6 +69,7 @@ export default function contribute(client: PluginClientContext): () => void {
   const SummaryScreen = (props: PluginScreenProps) => createElement(SummaryAttachmentAvailability.Provider, { value: summaryAttachments.available }, createElement(KontorScreen, props));
   contributePromotionCommand(client);
   const cleanups = [
+    registerTopicOffer(client, SESSIONS_SCREEN_ID),
     client.addScreen({
       id: SESSIONS_SCREEN_ID,
       title: "Kontor",

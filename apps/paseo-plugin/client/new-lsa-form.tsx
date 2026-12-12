@@ -478,6 +478,9 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
       <TextInput testID="kontor-new-lsa-topic" accessibilityLabel="Topic" placeholder={source ? "What this lead is about" : "Named from your conversation"} autoFocus={!compact} maxLength={TOPIC_MAX} value={draft.topic}
         onChangeText={(topic) => set({ topic })} onSubmitEditing={() => { if (!problem) submit(); }} returnKeyType="go"
         placeholderTextColor={colors.foregroundMuted} style={input} />
+      {!source && choice.desk?.kind === "adam" ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+        The LSA may refine this topic once in the first five minutes. Renaming the chat yourself keeps your title.
+      </Text> : null}
     </View>}
     <View style={{ gap: 4 }}>
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>

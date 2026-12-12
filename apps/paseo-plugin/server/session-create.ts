@@ -172,6 +172,8 @@ export function bootstrapPrompt(persona: string, source: string | null, supporte
  */
 export type SeatCreateSpec = {
   autoTopic?: true;
+  openingChat?: true;
+  requireSafeMode?: true;
   requestId: string;
   title: string;
   labels: Record<string, string>;
@@ -611,8 +613,11 @@ export function createSessionCreateService(client: CreateClient, root: string, s
         overridesProblem: config ? null : UNCONFIRMED_HARNESS });
       const withheld = catalog.problemFor(spec.provider);
       if (withheld) return { problem: withheld };
-      const choice = createChoiceProblem(createProviders(catalog), spec);
+      const providers = createProviders(catalog);
+      const choice = createChoiceProblem(providers, spec);
       if (choice) return { problem: choice };
+      if (spec.requireSafeMode && providers.find(p => p.id === spec.provider)?.modes.some(m => m.id === spec.modeId && m.dangerous))
+        return { problem: "Review the operating mode in New lead before starting." };
       if (spec.featureValues && Object.keys(spec.featureValues).length) {
         const listed = await createFeatures(client, cwd, spec);
         const settings = listed.problem ? `Model settings could not be read: ${listed.problem}.` : featureValuesProblem(listed.features, spec.featureValues);
@@ -655,6 +660,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       ...(spec.featureValues && Object.keys(spec.featureValues).length ? { featureValues: spec.featureValues } : {}),
       ...(plan.sourceSummary ? { sourceSummary: plan.sourceSummary } : {}),
       ...(spec.autoTopic ? { autoTopic: true } : {}),
+      ...(spec.openingChat ? { openingChat: true } : {}),
       ...(spec.bootstrap ? { bootstrapPrompt: spec.bootstrap } : {}), at: new Date().toISOString() }, outcome: null };
     try { await writeRecord(record); } catch (error) {
       // Not dispatched; a partial intent is removed so it does not block, and stays blocking if it cannot be.
@@ -697,7 +703,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   });
 
   /** New session's caller: role, desk and start choose the title, labels, persona and lead workspace. */
-  async function buildNewSession(input: CreateRequest): Promise<SeatCreatePlan> {
+  async function buildNewSession(input: CreateRequest, handoff?: string): Promise<SeatCreatePlan> {
     const refusal = (message: string, title = "") => ({ refused: message, requestId: input.requestId, title }) as const;
     if (input.autoTopic && (input.start !== "ad-hoc" || input.role !== "LSA" || input.topic !== undefined || input.issueKey || input.sourceAgentId || input.sourceSummary)) {
       return refusal("Automatic topics are only available for fresh ad hoc chats without a supplied topic.");
@@ -730,7 +736,10 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       const canonical = await canonicalLeadProblem(client, root, canonicalEpic);
       if (canonical) return refusal(canonical, title);
     }
-    let source: string | null = null;
+    if (handoff && (desk.kind !== "adam" || input.start !== "ad-hoc" || input.role !== "LSA" || !desk.lead.ADHOC)) {
+      return refusal("A new discussion needs the existing Adam ad hoc workspace.", title);
+    }
+    let source: string | null = handoff ?? null;
     let pinned: z.infer<typeof summaryPinSchema> | null = null;
     if (input.sourceSummary) {
       const pin = summaryPinSchema.parse(input.sourceSummary);
@@ -755,6 +764,8 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       ...(key && desk.kind === "adam" ? { epic: key } : key && desk.kind === "tickets" ? { ticket: key } : {}) };
     return { sourceSummary: pinned, spec: {
       autoTopic: input.autoTopic,
+      ...(handoff ? { requireSafeMode: true as const } : {}),
+      ...(desk.kind === "adam" && input.start === "ad-hoc" && !source ? { openingChat: true as const } : {}),
       requestId: input.requestId, title, labels, provider: input.provider, model: input.model, effort: input.effort, modeId: input.modeId, featureValues: input.featureValues,
       workspaceId, anchorWorkspaceId: desk.anchorWorkspaceId, workspaceName, cwd: desk.cwd,
       createWorkspace: workspaceId ? null : () => createLeadWorkspace(client, desk, workspaceName),
@@ -797,7 +808,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     catch (error) { return { features: [], problem: errorText(error) }; }
   }
 
-  return { options, features, create: (input: CreateRequest) => createSeat(input.requestId, () => buildNewSession(input)), check, createSeat, preflight, record: readRecord };
+  return { options, features, create: (input: CreateRequest, handoff?: string) => createSeat(input.requestId, () => buildNewSession(input, handoff)), check, createSeat, preflight, record: readRecord };
 }
 
 export function contributeSessionCreate(server: PluginServerContext): () => void {
@@ -806,6 +817,5 @@ export function contributeSessionCreate(server: PluginServerContext): () => void
   server.handle(executeCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file).create(input));
   server.handle(readCreateFeatures, (input, { paseo }) => createSessionCreateService(paseo, root, file).features(input));
   server.handle(checkCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file).check(input.requestId));
-  return contributeChatTitles(server, (paseo, requestId) => createSwitchProblem(file)
-    ? Promise.resolve(null) : createSessionCreateService(paseo, root, file).record(requestId));
+  return contributeChatTitles(server, root, (paseo) => createSwitchProblem(file) ? null : createSessionCreateService(paseo, root, file));
 }

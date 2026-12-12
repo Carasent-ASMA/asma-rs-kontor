@@ -858,14 +858,27 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   supplies the mode. Missing choices or a dangerous default mode require
   setup first. A pending creation offers **Check creation** instead.
 - **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
-  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. After a completed
-  turn, Kontor uses the first suitable user message to replace just the topic
-  with up to six uppercase words. This runs locally across providers without
-  another model call. Greetings, bootstrap prompts and messages that look
-  sensitive can leave the temporary title in place until a later turn.
-  Avoid secrets in opening messages. The host checks the verified creation
-  record and original title again before applying the name. A manual rename
-  stops automatic naming. Jira and handoff starts keep their existing rules.
+  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. The session's own
+  model can wait for clarification and propose the purpose in three to six
+  uppercase words. On Adam it may also improve a typed opening topic when a
+  shorter name conveys the intent more clearly. There is no separate model job.
+  With no usable proposal or missing tool support the original title stays.
+  The window covers the first three meaningful user turns and ends five
+  minutes after the first, whichever comes first. After a successful turn
+  Kontor verifies the conversation, creation receipt, identity and original
+  name. It records one attempt before sending the name and label together.
+  Later manual titles take precedence. Paseo has no atomic conditional rename,
+  so an edit between the final read and the update can still race the write.
+  Jira and handoff starts keep their existing names.
+- **A separate topic.** Refining the original goal stays in this chat.
+  For an independent goal without an owner or issue, the Adam LSA can
+  offer a new topic with the decisions, constraints, open questions and next
+  step. **Continue here** keeps this chat. **Start new LSA** uses the New
+  lead default and the existing Adam ADHOC workspace, with the displayed
+  handoff as context. The original conversation remains available. Repeated
+  clicks use the same creation request. **Check** reads an uncertain result.
+  Existing work follows the canonical lead and handoff rules. Keep secrets
+  out of titles and summaries.
 - **New lead (bounded create).** Available by default when
   `$PASEO_HOME/plugin-config/kontor/create.json`
   (default `~/.paseo/plugin-config/kontor/create.json`) is absent on the host
@@ -1828,10 +1841,13 @@ The plugin registers the first two hooks unless the operator turns the floor
 off with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
 The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
-The independent `agent.turn.after` hook names opted-in chats only while
-creation is enabled, using the host's configured Paseo CLI.
+While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
+to eligible chats and `offer_new_lsa` to fresh Adam chats. After a successful
+turn, `agent.turn.after` can apply a name with the configured Paseo CLI or
+append an offer to the timeline. Neither tool creates a session. Only an
+operator choosing **Start new LSA** sends the offer to the creation service.
 
-The hooks add no menu and no agent-creation path. The navigator adds the
+The navigator adds the
 Kontor screen, sidebar row, the **Open Kontor** and **Back to Kontor** Command
 Center commands and the per-agent **← Kontor** composer pill described above.
 

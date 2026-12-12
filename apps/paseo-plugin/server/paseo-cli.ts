@@ -45,7 +45,7 @@ export function createPaseoPublicCli(
     async nameChat(agentId, title) {
       const id = exactId(agentId);
       // The CLI splits --label on commas, even inside a quoted value.
-      if (!id || !/^LSA • ADHOC • [^,=•·\p{C}]{3,48}$/u.test(title)) throw new Error("Invalid chat title or target.");
+      if (!id || title !== title.toUpperCase() || !/^LSA • ADHOC • [^,=•·\p{C}]{3,48}$/u.test(title)) throw new Error("Invalid chat title or target.");
       await run(config.paseoCommand, ["agent", "update", id, "--name", title, "--label", `title.auto=${title}`, "--json", ...daemonArgs(config)]);
     },
     async rename(agentId, title) {

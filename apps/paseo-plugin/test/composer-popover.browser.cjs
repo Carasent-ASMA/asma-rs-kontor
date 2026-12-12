@@ -54,6 +54,7 @@ fs.writeFileSync(path.join(fixture, 'main.tsx'), `import React,{StrictMode,useEf
 import {createRoot} from 'react-dom/client'; import {Pressable,ScrollView,Text,View} from 'react-native';
 import {useToast} from '@getpaseo/plugin/client/react-native';
 import {StartSwitchPopover} from ${client('start-switch-sheet.tsx')};
+import {registerTopicOffer} from ${client('topic-offer.tsx')};
 import {openHandOff} from ${client('session-actions.ts')};
 import {configureRecentStorage,readRecent,recordVisit} from ${client('recent-sessions.ts')};
 import {useSessionDirectory,startHostDirectory} from ${client('use-session-directory.ts')};
@@ -88,6 +89,9 @@ window.fixture={archiveMode:'confirmed',hostStatus:'online',hostListeners:new Se
  client:hostId=>{if(hostId!==HOST)throw new Error('Unexpected host '+hostId);return {agents:{list}};},
  recent:()=>readRecent(HOST).record.visits.map(visit=>visit.id),
  rpc:async(name,input)=>{window.fixture.calls.push({name,input});
+  if(name==='sessions.topic-choice')return input.action==='start'
+   ?{state:'started',outcome:{state:'verified',agentId:'fixture-created-exact',workspaceId:'wks-adhoc',message:'Created and verified.'}}
+   :{state:input.action==='stay'?'stayed':'offered'};
   if(name==='sessions.create-options'){await new Promise(resolve=>setTimeout(resolve,10));
     if(query.has('outside')&&input.workspaceId)return {...catalog,catalogProjectId:null,providers:[]};
     return catalog;}
@@ -140,6 +144,10 @@ function App(){const pill=useRef(null);const [open,setOpen]=useState(false),[rou
  const close=()=>{window.fixture.closes++;if(!window.fixture.holdClose)dismiss();};
  const content=<StartSwitchPopover host={{id:HOST,label:'Fixture host'}} theme={{colors}} layout={{compact,platform:'web'}} {...current} close={close} openScreen={openScreen} screenId="kontor"/>;
  const frame={borderWidth:1,borderColor:colors.border,backgroundColor:colors.surface1,overflow:'hidden'};
+ if(query.has('topic')&&!route){
+  const Offer=registerTopicOffer({openScreen,addTimelineRenderer:renderer=>renderer.Component},'kontor');
+  return <Offer agentId="dup-1" host={{id:HOST}} theme={{colors}} item={{data:{id:'fixture',topic:'REVIEW STALE PRS',handoff:'Keep existing permissions. Decide when to flag a stale PR.'}}}/>;
+ }
  return <View style={{height:innerHeight,width:innerWidth,backgroundColor:colors.surface0}}>
   {route?<StrictMode key={mount}><KontorStandIn params={route.params??{}}/></StrictMode>:<Text style={{color:colors.foreground,margin:16}}>Composer</Text>}
   <Pressable ref={pill} testID="host-pill" accessibilityRole="button" accessibilityLabel="Kontor" onPress={()=>setOpen(!open)} style={{position:'absolute',left:16,bottom:16,minHeight:44,minWidth:88,justifyContent:'center',paddingHorizontal:12,borderWidth:1,borderColor:colors.border,borderRadius:22}}><Text style={{color:colors.foreground}}>Kontor</Text></Pressable>
@@ -161,7 +169,7 @@ async function pageFor(width, theme = 'light', extra = '') {
   page.setDefaultTimeout(5000);
   await page.goto(server.resolvedUrls.local[0] + '?theme=' + theme + extra, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(()=>window.fixture?.inventoryCalls.length>=2);
-  await openPopover(page);
+  if(!extra.includes('&topic'))await openPopover(page);
   return { page, context };
 }
 async function openPopover(page) {
@@ -538,6 +546,36 @@ async function run(name, test) {
         assert.equal(now.screens.length, 1); assertKeyOnly(now.screens[0], ['batch']);
         assert.deepEqual(now.views, [{ status: 'all', query: 'batch', membership: 'sessions' }]); assert.deepEqual(now.opens, []); assert.deepEqual(now.toasts, []);
         assert.deepEqual(now.recent, ['dup-2', 'dup-1']);
+      } finally { await context.close(); }
+    });
+    for (const width of [320, 390, 1440]) for (const theme of ['light','dark']) await run(`${width}-topic-offer-${theme}`, async () => {
+      const { page, context } = await pageFor(width, theme, '&quick&topic');
+      try {
+        const start = page.getByRole('button', { name: 'Start new LSA', exact: true });
+        const stay = page.getByRole('button', { name: 'Continue here', exact: true });
+        await start.waitFor();
+        await stay.waitFor();
+        await page.getByText('Keep existing permissions.', {exact:false}).waitFor();
+        for (const button of [start, stay]) {
+          const box = await button.boundingBox();
+          assert.ok(box.x >= 0 && box.x + box.width <= width);
+        }
+        const decisions = () => page.evaluate(() => window.fixture.calls.filter(c => c.name === 'sessions.topic-choice').map(c => c.input));
+        assert.deepEqual((await decisions()).map(c => c.action), ['read']);
+        await page.screenshot({ path: path.join(output, `${width}-topic-offer-${theme}.png`) });
+        if (theme === 'dark') {
+          await stay.click();
+          await page.getByText('Continuing here').waitFor();
+          assert.deepEqual((await decisions()).map(c => c.action), ['read','stay']);
+          assert.deepEqual((await state(page)).opens, []);
+        } else {
+          await start.click();
+          await page.waitForFunction(() => window.fixture.opens.length === 1);
+          const calls = await decisions();
+          assert.deepEqual(calls.map(c => c.action), ['read','start']);
+          assert.equal(calls[1].selection.model, 'first');
+          assert.deepEqual((await state(page)).opens, [{ agentId: 'fixture-created-exact', serverId: 'fixture-a' }]);
+        }
       } finally { await context.close(); }
     });
     for (const width of [320, 390, 1440]) for (const theme of ['light','dark']) await run(`${width}-new-chat-${theme}`, async () => {
