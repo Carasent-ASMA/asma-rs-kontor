@@ -180,6 +180,9 @@ export function issueDesk<D extends Pick<CreateDesk, "project" | "kind">>(desks:
   return problem ? { desk: null, problem } : { desk, problem: null };
 }
 
+const chatProfile = z.object({ bindingKey: id, policyHash: z.string().regex(/^[a-f0-9]{64}$/), chain: id }).strict();
+export type ChatProfile = z.infer<typeof chatProfile>;
+
 /**
  * - `verified`: the host's readback of the new session matches every requested field (and bootstrap delivery when required).
  * - `differences`: created; the readback differs in the listed fields. Check returns the same outcome; it does not upgrade to verified.
@@ -196,6 +199,8 @@ export const createOutcomeSchema = z.object({
   differences: z.array(z.string()),
   persona: z.enum(["supported", "unverified"]),
   checkedAt: z.string(),
+  chatProfile: chatProfile.optional(),
+  routeNotice: z.string().optional(),
 }).strict();
 export type CreateOutcome = z.infer<typeof createOutcomeSchema>;
 
@@ -349,6 +354,7 @@ export const createRequestSchema = z.object({
   topic: z.string().max(400).optional(),
   /** Opt in only for a fresh, untitled ad hoc conversation. */
   autoTopic: z.literal(true).optional(),
+  quickChat: z.object({ profile: chatProfile.optional() }).strict().optional(),
   issueKey: z.string().max(200).nullable().optional(),
   /** A source session whose handoff summary the new lead reads before its first task. */
   sourceAgentId: z.string().max(200).nullable().optional(),

@@ -7,6 +7,8 @@ import type { PaseoApi, PaseoAgentListResult } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SummaryPin, SummaryRevision } from "../shared/session-navigator";
 import { readConfig, type KontorPluginConfig } from "./config";
+import { chatFleet } from "./chat-route";
+import { confirmedTitleRequest } from "./chat-title";
 import { parent, seatBinding } from "./labels";
 import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
@@ -1030,7 +1032,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
 
   type Assessment = { state: TakeoverReview["state"]; message: string; agent: Agent | null; owner: TakeoverAdapter | null; association: TakeoverReview["association"]; route: TakeoverRoute | null; pinned: Pinned | null; limits: string[] };
   /** Every check a takeover passes before its intent, from exact reads; `pinned` only when all of them pass. */
-  async function assess(agentId: string, chosen: string | null, requestId: string, chosenRoute: ExplicitTakeoverRoute | null, preparedRef?: BriefRef): Promise<Assessment> {
+  async function assess(agentId: string, chosen: string | null, requestId: string, chosenRoute: ExplicitTakeoverRoute | null, preparedRef?: BriefRef, blockedRevision?: string): Promise<Assessment> {
     let association: TakeoverReview["association"] = { bindingKey: null, source: null, choices: [] }, limits = TAKEOVER_LIMITS;
     let agent: Agent | null = null, owner: TakeoverAdapter | null = null, route: TakeoverRoute | null = null;
     const answer = (state: TakeoverReview["state"], message: string, pinned: Pinned | null = null): Assessment => ({ state, message, agent, owner, association, route, pinned, limits });
@@ -1038,6 +1040,8 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (first === undefined) return answer("unknown", "This session could not be read on this host.");
     if (!first) return answer("refused", "This session is not on this host.");
     agent = first;
+    if (blockedRevision && (first.updatedAt !== blockedRevision || !["error", "running"].includes(first.status) || !refusalKind(first)))
+      return answer("refused", "The blocked session changed. Refresh before continuing.");
     // Read the durable successor record before any summary, route or effect. A corrupt record is unknown, never a
     // reason to create another successor.
     const markerRead = await readSuccessorMarker(agentId);
@@ -1093,12 +1097,24 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       if (!supervisor || supervisor.archivedAt != null) return answer("refused", "Its owning session is not active on this host, so its supervisor cannot be kept.");
       ownerRevision = lifecycleRevision(supervisor);
     }
+    let chat: Awaited<ReturnType<typeof chatFleet>> | undefined;
+    let chatBinding: string | null = null;
     if (direct.createRequest) {
       let record;
       try { record = await deps.create.record(direct.createRequest); } catch (error) { return answer("unknown", `Its creation record could not be read: ${errorText(error)}.`); }
       if (record?.request.requestId !== direct.createRequest || record.outcome?.requestId !== direct.createRequest || record.outcome.agentId !== agentId || record.outcome.state !== "verified") return answer("refused", "Its creation record on this host does not name this session as verified, so its provenance cannot be verified.");
-      if (readbackDifferences(first, record.request).length) return answer("refused", "This session no longer matches its verified creation record. Its owner must reconcile that before takeover.");
-      created = hash(JSON.stringify(record));
+      const expected = await confirmedTitleRequest(deps.promotionRoot, record, first);
+      if (!expected || readbackDifferences(first, expected).length) return answer("refused", "This session no longer matches its verified creation record. Its owner must reconcile that before takeover.");
+      created = hash(JSON.stringify([record, expected.title]));
+      if (record.request.openingChat && !chosenRoute && promotion.state === "none") {
+        if (!workspace.projectId || (record.request.projectId && record.request.projectId !== workspace.projectId))
+          return answer("refused", "This chat no longer matches its original project.");
+        try { chat = await chatFleet(workspace.projectId); }
+        catch { return answer("choose", "No verified LSA profile matches this project and active revision. Choose a model for this takeover."); }
+        const previous = record.request.chatProfile;
+        if (previous && !isDeepStrictEqual(previous, chat.profile)) return answer("choose", "The original LSA profile changed. Choose a model.");
+        if (previous || chat.associated) chatBinding = chat.profile.bindingKey;
+      }
     }
     // Auto follows the recorded/chosen configured chain. An explicit model is validated against the host snapshot.
     let recorded: string | null = null, choices: ProfileChoice[] | null = null, fleetCatalog: ConfiguredAccountCatalog | null = null;
@@ -1108,7 +1124,9 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     } else {
       try { recorded = (await readDurable(associationPath(agentId), associationSchema))?.bindingKey ?? null; } catch (error) { return answer("unknown", `Its recorded chain could not be read: ${errorText(error)}.`); }
       try {
-        const discovery = await deps.operatorFleetDiscovery();
+        if (chat && recorded && recorded !== chat.profile.bindingKey) return answer("refused", "The recorded chain conflicts with this chat's LSA binding.");
+        recorded ??= chatBinding;
+        const discovery = chat ? { choices: [{ bindingKey: chat.profile.bindingKey, chain: chat.profile.chain }], catalog: chat.catalog } : await deps.operatorFleetDiscovery();
         choices = discovery.choices;
         fleetCatalog = discovery.catalog;
       } catch (error) {
@@ -1174,9 +1192,12 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       try { health = await Promise.resolve(deps.evidence({ mode, cwd: first.cwd, catalog: fleetCatalog })); }
       catch (error) { return answer("unknown", `Provider route evidence could not be read: ${errorText(error)}.`); }
       health = joinSessionLocalRefusalToRouteHealth(health, sessionRefusal, mode);
+      if (chat) health = { ...health, observations: health.observations.filter(o => o.account === first.provider) };
       if (!health.observations.length) limits = [...limits, UNOBSERVED_LIMIT];
       route = await resolveTakeoverRoute(deps.config, direct, { agentId, bindingKey: association.bindingKey }, health, deps.run);
       if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);
+      if (chat && (route.provenance.policyHash !== chat.profile.policyHash || route.provenance.chain !== chat.profile.chain ||
+        route.selected.account !== first.provider)) return answer("refused", "The LSA policy or provider account changed. Choose a model.");
       evidence = routeEvidenceDigest(health, sessionRefusal, fleetCatalog.revision);
     }
     if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);
@@ -1282,7 +1303,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     // An explicit null in this request asks for Auto; an omitted route keeps the review's earlier choice.
     const chosenRoute = input.route === null ? null : input.route ?? (priorRoute.success ? priorRoute.data : null);
     const preparedBrief = input.preparedBrief ?? prior?.preparedBrief;
-    const found = await assess(input.agentId, chosen, requestId, chosenRoute, preparedBrief), agent = found.agent, spec = found.pinned?.spec ?? null;
+    const found = await assess(input.agentId, chosen, requestId, chosenRoute, preparedBrief, input.blockedRevision), agent = found.agent, spec = found.pinned?.spec ?? null;
     const nonce = found.pinned ? randomBytes(32).toString("hex") : null;
     const view: TakeoverReview = {
       reviewId, revision, agentId: input.agentId, checkedAt: new Date().toISOString(), state: found.state, message: found.message,

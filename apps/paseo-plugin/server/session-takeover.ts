@@ -398,7 +398,7 @@ export const runResolver: ResolverRun = (command, args) => new Promise((settle, 
 
 /**
  * The plugin's one Operator read: the local `kontor fleet-policy-resolve` for one direct session's configured binding,
- * under host route evidence. Only the confirmed native takeover's review and apply call it. The command, state root
+ * under host route evidence. New chat and takeover share this read. The command, state root
  * and argument vector are fixed here; `--tier operator` declares the local gate's tier for this child alone and is
  * not identity proof. No daemon, credential, network or activation write is involved.
  */
@@ -409,6 +409,11 @@ export async function resolveTakeoverRoute(config: Pick<KontorPluginConfig, "cli
   if (!request.success) return without("refused", "The takeover request names something a takeover cannot take. Nothing was resolved.");
   const key = request.data.bindingKey;
   if (!key) return without("refused", "No configured chain is associated with this session. Choose an existing configured profile for it in the review; a title, role or model is never used to infer one.");
+  return resolveFleetRoute(config, key, health, run);
+}
+
+export async function resolveFleetRoute(config: Pick<KontorPluginConfig, "cliCommand" | "stateRoot">, key: string, health: RouteHealth, run: ResolverRun = runResolver): Promise<TakeoverRoute> {
+  if (!BINDING_KEY.test(key)) return without("refused", "Invalid configured binding.");
   const evidence = routeHealthSchema.safeParse(health);
   if (!evidence.success) return without("refused", "The host's route evidence is malformed. Nothing was resolved.");
   const args = ["--state-root", config.stateRoot, "--tier", "operator", "fleet-policy-resolve", `--binding-key=${key}`, `--route-health=${JSON.stringify(evidence.data)}`];

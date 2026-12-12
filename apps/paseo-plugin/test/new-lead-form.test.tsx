@@ -991,7 +991,7 @@ describe("New chat", () => {
     const options = { ...OPTIONS, providers: [{ ...CODEX, defaultMode: "full-access" }] };
     const f = mount(NewLsaForm, formProps({ quickChat: true, options: { status: "ready", options } }));
     await settle(); f.render();
-    expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeDefined();
+    expect(f.tree.find(n => n.type === ModelPicker)?.props.note).toMatch(/permission mode/);
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
@@ -1019,4 +1019,28 @@ describe("New chat", () => {
     expect(model.rpc["sessions.create"]).toHaveBeenCalledTimes(1);
     expect(props.onOpenCreated).not.toHaveBeenCalled();
   });
+});
+
+it("keeps an unavailable saved model for host selection, then sends only an explicitly selected profile", async () => {
+  const saved = { provider: "codex", model: "missing", effort: "xhigh", featureValues: { plan_mode: false } };
+  model.settings = ready(saved);
+  const profile = { bindingKey: "leadership/" + "a".repeat(64) + "/lsa", policyHash: "b".repeat(64), chain: "first" };
+  model.rpc["sessions.create"]!.mockImplementationOnce(async input => ({ ...await reply(input), state: "refused", agentId: null, chatProfile: profile, message: "Choose a profile." }));
+  const f = mount(NewLsaForm, formProps({ quickChat: true }));
+  await settle(); f.render(); f.render();
+  expect(model.rpc["sessions.create"]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...saved, quickChat: {} }));
+  expect(f.tree.find(n => n.type === ModelPicker)?.props.note).toBe("Choose a profile.");
+  const button = f.tree.find(n => n.props.label === "Use LSA · first for this chat");
+  press(button); press(button);
+  expect(model.rpc["sessions.create"]).toHaveBeenCalledTimes(2);
+  expect(model.rpc["sessions.create"]).toHaveBeenLastCalledWith(expect.objectContaining({ ...saved, quickChat: { profile } }));
+  expect(model.settings.save).not.toHaveBeenCalled();
+});
+
+it("keeps a lost quick reply on Check without another submit", async () => {
+  model.rpc["sessions.create"]!.mockRejectedValueOnce(new Error("reply lost"));
+  const f = mount(NewLsaForm, formProps({ quickChat: true }));
+  await settle(); f.render(); f.render();
+  expect(byTestId(f.tree, "kontor-new-lsa-lost")).toBeDefined();
+  expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
 });

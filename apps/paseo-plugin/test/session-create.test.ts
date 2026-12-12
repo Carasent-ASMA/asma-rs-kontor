@@ -481,11 +481,17 @@ describe("new session create", () => {
     expect(s.create).toHaveBeenCalledTimes(1);
     const sent = s.create.mock.calls[0]![0];
     expect(sent).toEqual({ idempotencyKey: input.requestId, title,
-      labels: { role: "LSA", "title.auto": title, persona: PERSONA_VERSION, "create.request": input.requestId },
+      labels: { role: "LSA", "title.auto": title, persona: personaVersion("lsa-chat", true), "create.request": input.requestId },
       config: { provider: "claude/opus", modeId: "default", thinkingOptionId: "max", systemPrompt: expect.stringContaining("may be promoted in place") } });
     expect(Object.keys(sent.labels!).some((key) => key.startsWith("kontor.") || key.includes("orchestration"))).toBe(false);
-    expect(sent.config.systemPrompt).toContain("desk DESK • ADAM, workspace ADHOC (id assigned at creation)");
+    expect(sent.config.systemPrompt).toContain("desk DESK • ADAM, workspace ADHOC (wks-created)");
     expect(sent.config.systemPrompt).toContain(SCOPE_LABEL_RULE);
+    expect(sent.config.systemPrompt).toContain("greetings, brainstorming");
+    expect(sent.config.systemPrompt).not.toContain("Before acting, load");
+    expect(sent.config.systemPrompt).toContain('"requestedModel":"opus"');
+    expect(sent.config.systemPrompt).toContain('"projectId":"prj-adam"');
+    expect(sent.config.systemPrompt).toContain('"cwd":"/fixtures/wks-adam-anchor"');
+    expect(sent.config.systemPrompt).toContain('"permissionMode":"default"');
     expect(sent.config.systemPrompt).toContain("verified successor in a seat takeover");
     expect(sent).not.toHaveProperty("prompt");
     expect(s.intents).toEqual([expect.objectContaining({ outcome: null, request: expect.objectContaining({ requestId: input.requestId, title, workspaceId: "wks-created" }) })]);
@@ -939,4 +945,31 @@ it("uses a stable per-request provisional topic only on opted-in, unbound, fresh
     expect(await service.create(request({ topic: undefined, autoTopic: true, ...patch }))).toMatchObject({ state: "refused" });
   }
   expect(create).toHaveBeenCalledTimes(1);
+});
+
+it("uses compact role context in a bootstrap without sending a system prompt or giving a task", async () => {
+  const s = await setup();
+  await s.service.create(request({ provider: "opencode", model: "big", modeId: null, effort: null }));
+  const sent = s.create.mock.calls[0]![0];
+  expect(sent.config.systemPrompt).toBeUndefined();
+  expect(sent.prompt).toContain("greetings, brainstorming");
+  expect(sent.prompt).toContain("bootstrap message, not a task");
+  expect(sent.prompt).toContain('"workspaceId":"wks-created"');
+});
+
+it.each(["verified", "stale", "changed", "lost", "unsafe"] as const)("checks quick creation and repeat dispatch on %s", async state => {
+  const s = await setup();
+  s.live.push(workspace("wks-adam-adhoc", "prj-adam", "DESK • ADAM", "ADHOC"));
+  const input = request({ topic: undefined, autoTopic: true, quickChat: {}, modeId: state === "unsafe" ? "bypassPermissions" : "default" });
+  const route = { model: "opus", effort: "max", notice: "Using opus", validUntil: Date.now() + 60000 };
+  const select = vi.fn().mockResolvedValueOnce(route).mockResolvedValue(state === "stale" ? { ...route, validUntil: 0 } : state === "changed" ? { ...route, model: "other" } : route);
+  const service = createSessionCreateService(s.client, s.stateRoot, s.switchFile, undefined, undefined, undefined, s.host, async () => null, select);
+  if (state === "lost") s.create.mockRejectedValueOnce(new Error("reply lost"));
+  const results = await Promise.all([service.create(input), service.create(input)]);
+  for (const result of results) expect(result.state).toBe(state === "verified" ? "verified" : state === "lost" ? "unknown" : "refused");
+  if (state === "lost") {
+    expect(await service.check(input.requestId)).toMatchObject({ state: "unknown" });
+    expect(await service.create({ ...input, requestId: randomUUID() })).toMatchObject({ state: "refused" });
+  }
+  expect(s.create).toHaveBeenCalledTimes(state === "verified" || state === "lost" ? 1 : 0);
 });

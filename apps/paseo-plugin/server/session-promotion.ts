@@ -47,7 +47,7 @@ function sourceState(current: { agent: Agent; workspace: PaseoWorkspace; native:
   const [role, scope, topic] = current.native.titleAuto.split(TITLE_SEPARATOR);
   if (role !== "LSA" || scope !== "ADHOC" || !topic?.trim()) return "The source session's title.auto is not an LSA • ADHOC • <topic> title.";
   const issued = labels.persona ?? "";
-  const effective = personaVersion("lsa-ad-hoc", true);
+  const effective = issued === personaVersion("lsa-chat", true) ? issued : personaVersion("lsa-ad-hoc", true);
   const legacy = issued !== effective && (issued.startsWith("kontor-lsa-adhoc@") || issued.startsWith("kontor-lsa-adhoc+bootstrap@"));
   if (issued !== effective && !legacy) return "This session does not carry a current ADHOC LSA persona.";
   return { agent: current.agent, workspace: current.workspace, native: current.native, persona: { issued, effective }, legacy };

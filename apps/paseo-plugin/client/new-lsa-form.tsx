@@ -4,7 +4,7 @@ import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { getPaseoClient, useRpc } from "@getpaseo/plugin/client";
 import { newRequestId } from "./request-id";
 import { checkCreate, executeCreate, featureValuesProblem, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, openingTopic, topicProblem, TOPIC_MAX,
-  type CreateFeature, type CreateOptions, type CreateOutcome, type CreateProvider, type CreateRole, type CreateScope, type CreateStart, type FeatureValues, type JiraIssue } from "../shared/session-create";
+  type ChatProfile, type CreateRequest, type CreateFeature, type CreateOptions, type CreateOutcome, type CreateProvider, type CreateRole, type CreateScope, type CreateStart, type FeatureValues, type JiraIssue } from "../shared/session-create";
 import type { NewLeadDefault } from "../shared/organization";
 import type { SummaryRevision } from "../shared/session-navigator";
 import { Action, COARSE_POINTER, Copy, IconButton, type Colors } from "./page-controls";
@@ -157,6 +157,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
 }) {
   const execute = useRpc(executeCreate), check = useRpc(checkCreate);
   const settings = useOrganizationSettings();
+  const [routeIssue, setRouteIssue] = useState<{ reason: string; profile?: ChatProfile } | null>(null);
   const [quick, setQuick] = useState(quickChat && !initialSource);
   const switchingDesk = useRef<CreateOptions | null>(null);
   const [draft, setDraft] = useState<CreateDraft>(() => ({ topic: "", role: "LSA", start: AD_HOC, projectId: options.status === "ready"
@@ -240,6 +241,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
       <Text selectable style={{ color: colors.foreground, fontSize: 13 }}>{outcome.title}</Text>
       {outcome.agentId ? <Text selectable style={muted}>Session ID: {outcome.agentId}</Text> : null}
       <Copy colors={colors} small>{outcome.message}</Copy>
+      {outcome.routeNotice ? <Copy colors={colors}>{outcome.routeNotice}</Copy> : null}
       {outcome.differences.map((line) => <Text key={line} style={muted}>• {line}</Text>)}
       {created ? <Text style={muted}>{personaLine(outcome.persona, providerLabel)}</Text> : null}
       {openNote ? <Text style={muted}>{openNote}</Text> : null}
@@ -274,7 +276,30 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
     ?? (source && source.hostId !== hostId ? "Choose a source session on this host, or Clear the source." : sourceProblem);
   // While a choices or settings read is in flight Create is blocked, so the visible and assistive reasons both name it.
   const hint = problem;
-  const submit = async (openAfterCreate = false) => {
+  const chooseModel = (reason: string, profile?: ChatProfile) => {
+    submitted.current = false;
+    setQuick(false);
+    setPhase({ kind: "draft" });
+    setRouteIssue({ reason, profile });
+    setPicker("model");
+  };
+  const dispatch = (input: CreateRequest, title: string) => {
+    const { requestId } = input;
+    setPicker(null);
+    setPhase({ kind: "busy", requestId, label: `Creating “${title}”…` });
+    execute(input).then(outcome => {
+      if (!isCurrent()) return;
+      if (input.quickChat && outcome.requestId === requestId && outcome.state === "refused") {
+        chooseModel(outcome.message, outcome.chatProfile);
+        return;
+      }
+      finish(outcome, requestId, title);
+      if (input.quickChat && outcome.requestId === requestId && outcome.state === "verified" && outcome.agentId) openCreated(outcome);
+    }, (error: unknown) => {
+      if (isCurrent()) setPhase({ kind: "lost", requestId, title, message: `The Kontor server did not answer (${error instanceof Error ? error.message : String(error)}).` });
+    });
+  };
+  const submit = async () => {
     if (!isCurrent() || currentOptions.current.status !== "ready" || submitted.current || problem || !choice?.desk || !choice.provider || !choice.model) return;
     submitted.current = true;
     // A pinned summary revision never changes, so only a session whose last message travels is read again.
@@ -298,18 +323,26 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
     if (!isCurrent() || currentOptions.current.status !== "ready") { submitted.current = false; if (isCurrent()) setPhase({ kind: "draft" }); return; }
     const requestId = newRequestId();
     const title = choice.autoTopic ? leadTitle(choice.role, null, openingTopic(requestId)) : choice.title;
-    setPhase({ kind: "busy", requestId, label: `Creating “${title}”…` });
-    execute({ requestId, role: choice.role, start: choice.start, projectId: choice.desk.projectId,
+    dispatch({ requestId, role: choice.role, start: choice.start, projectId: choice.desk.projectId,
       ...(choice.autoTopic ? { autoTopic: true as const } : { topic: choice.topic }),
       ...(choice.start === FROM_JIRA ? { issueKey: choice.issue?.key ?? null } : {}),
       ...(source?.summary ? { sourceAgentId: null, sourceSummary: { summaryId: source.summary.summaryId, revision: source.summary.revision } } : { sourceAgentId: choice.sourceAgentId }),
       provider: choice.provider.id, model: choice.model.id, effort: choice.effort?.id ?? null, modeId: choice.mode?.id ?? null,
-      ...(Object.keys(choice.featureValues).length ? { featureValues: choice.featureValues } : {}) })
-      .then((outcome) => {
-        finish(outcome, requestId, title);
-        if (openAfterCreate && outcome.requestId === requestId && outcome.state === "verified" && outcome.agentId) openCreated(outcome);
-      },
-        (error: unknown) => { if (isCurrent()) setPhase({ kind: "lost", requestId, title, message: `The Kontor server did not answer (${error instanceof Error ? error.message : String(error)}).` }); });
+      ...(Object.keys(choice.featureValues).length ? { featureValues: choice.featureValues } : {}) }, title);
+  };
+  const startChat = (profile?: ChatProfile) => {
+    if (!isCurrent() || currentOptions.current.status !== "ready" || submitted.current || !choice?.desk || !ready || !canOpen ||
+      ready.pending || !ready.enabled || !choice.autoTopic || choice.desk.kind !== "adam" || choice.desk.projectId !== ready.catalogProjectId) return;
+    setQuick(false);
+    const wanted = saved ?? choice.codex;
+    const provider = ready.providers.find(p => p.id === wanted?.provider);
+    const mode = provider?.modes.find(m => m.id === provider.defaultMode);
+    if (settings.state.status !== "ready" || !wanted || !provider || !mode || mode.dangerous || settingsProblem && !choice.defaultNote)
+      return chooseModel(settingsProblem ?? "The default model, provider or safe permission mode could not be verified. Choose settings for this chat.");
+    submitted.current = true;
+    const requestId = newRequestId();
+    dispatch({ requestId, role: "LSA", start: AD_HOC, projectId: choice.desk.projectId, autoTopic: true,
+      quickChat: profile ? { profile } : {}, ...wanted, modeId: mode.id }, leadTitle("LSA", null, openingTopic(requestId)));
   };
   // Only this fresh form owns the one tap. Check/retry, edits and returning from the picker never auto-submit.
   useEffect(() => {
@@ -327,12 +360,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
       return;
     }
     if (settingsReading) return;
-    setQuick(false);
-    if (settings.state.status !== "ready" || choice.defaultNote || !choice.model || settingsProblem) {
-      setPicker("model");
-      return;
-    }
-    if (!problem && !choice.mode?.dangerous && choice.autoTopic) void submit(true);
+    startChat();
   });
   if (phase.kind === "busy") return wrap(<View accessibilityLiveRegion="polite" aria-live="polite"><Copy colors={colors}>{phase.label} Nothing is reported until the host answers.</Copy></View>);
   if (phase.kind === "result") return outcomeView(phase.outcome, providerLabel);
@@ -390,13 +418,17 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
     onUse={(next) => { setSource({ hostId, entry: next.entry, contextProblem: null, summary: next.summary }); setSourceProblem(null); set({ sourceAgentId: next.entry.id }); closePicker(); }} />
     : <SourceSessionPicker hostId={hostId} colors={colors} selected={source?.hostId === hostId ? source.entry.id : null}
       onBack={closePicker} onSelect={(next) => { setSource(next); setSourceProblem(null); set({ sourceAgentId: next.entry.id }); closePicker(); }} />;
-  if (picker === "model") return <ModelPicker colors={colors} compact={compact} hostScrolls={hostScrolls} providers={ready.providers} projectId={choice.desk?.projectId ?? null} codex={choice.codex}
-    value={choice.provider && choice.model ? { provider: choice.provider.id, model: choice.model.id, effort: choice.effort?.id ?? null, modeId: choice.mode?.id ?? null, featureValues: choice.featureValues } : null}
-    onCancel={closePicker} onUse={(next: PickedModel) => { set({ provider: next.provider, model: next.model, effort: next.effort, modeId: next.modeId, featureValues: next.featureValues }); closePicker(); }}
-    defaults={settings.state.status === "ready" ? { name: defaultName,
-      make: (next) => saveDefault({ provider: next.provider, model: next.model, effort: next.effort, ...(Object.keys(next.featureValues).length ? { featureValues: next.featureValues } : {}) },
-        "The new-lead default was not saved. This lead still uses the chosen model."),
-      reset: () => saveDefault(null, "The new-lead default was not reset.") } : undefined} />;
+  if (picker === "model") {
+    const models = <ModelPicker note={routeIssue?.reason} colors={colors} compact={compact} hostScrolls={hostScrolls} providers={ready.providers} projectId={choice.desk?.projectId ?? null} codex={choice.codex}
+      value={choice.provider && choice.model ? { provider: choice.provider.id, model: choice.model.id, effort: choice.effort?.id ?? null, modeId: choice.mode?.id ?? null, featureValues: choice.featureValues } : null}
+      onCancel={() => { setRouteIssue(null); closePicker(); }} onUse={(next: PickedModel) => { setRouteIssue(null); set({ provider: next.provider, model: next.model, effort: next.effort, modeId: next.modeId, featureValues: next.featureValues }); closePicker(); }}
+      defaults={!routeIssue && settings.state.status === "ready" ? { name: defaultName,
+        make: (next) => saveDefault({ provider: next.provider, model: next.model, effort: next.effort, ...(Object.keys(next.featureValues).length ? { featureValues: next.featureValues } : {}) },
+          "The new-lead default was not saved. This lead still uses the chosen model."),
+        reset: () => saveDefault(null, "The new-lead default was not reset.") } : undefined} />;
+    return routeIssue?.profile ? <><Action small colors={colors} label={`Use LSA · ${routeIssue.profile.chain} for this chat`}
+      disabled={options.status !== "ready" || !canOpen || settings.state.status !== "ready"} onPress={() => startChat(routeIssue.profile)} />{models}</> : models;
+  }
   const chip = <View style={{ alignSelf: header === undefined ? "flex-end" : "auto", alignItems: "flex-end", gap: 2, flexShrink: 1, maxWidth: "62%" }}>
     <Pressable ref={lastPicker.current === "model" ? pickerReturn : undefined} testID="kontor-new-lead-model" accessibilityRole="button" onPress={() => setPicker("model")}
       accessibilityLabel={`Model: ${choice.model ? `${choice.model.label}, ${choice.model.id}` : "none chosen"}${chipDetail ? `, ${chipDetail}` : ""}${fast ? ", Fast" : ""}${tag ? `, ${tag}` : ""}. Change model`}

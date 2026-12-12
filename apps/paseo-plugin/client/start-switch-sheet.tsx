@@ -493,6 +493,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     ? <NewLsaForm key={lead.key} quickChat={lead.quick} initialSource={lead.source} hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}
       isActive={() => scope === creation.current && scope.open && scope.hostId === hostId}
       onOpenCreated={(outcome) => {
+        if (outcome.routeNotice) toast.show(outcome.routeNotice);
         const result = onOpenCreated(outcome);
         if (sidebar && result.ok) leaveNew();
         return result;

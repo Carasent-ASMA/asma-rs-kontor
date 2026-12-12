@@ -855,8 +855,26 @@ use synthetic data; session-specific readback evidence stays outside the tree.
 - **New chat.** Start one ad hoc LSA in the Adam desk and open its verified
   session. It uses the saved New lead provider, model, effort and model
   settings, or the Codex catalog default if none was saved. The provider
-  supplies the mode. Missing choices or a dangerous default mode require
-  setup first. A pending creation offers **Check creation** instead.
+  supplies the mode. A fresh Adam chat receives the role, desk, project,
+  workspace, checkout and requested model settings at creation. The open
+  hook adds the native session ID where supported. Other providers keep
+  the bootstrap path. Greetings and brainstorming can proceed directly.
+  Requested work, evidence and handoffs still require the applicable checks.
+- **Fallback for this chat.** An unavailable default can use the first
+  eligible model on the same account and mode in the activated LSA chain.
+  The configured operator source must belong to this state root. Its
+  project ID must match the Adam desk, or the operator must explicitly
+  choose the unscoped profile for this chat. The activated roster must
+  identify one ad hoc LSA and the policy must bind that exact revision.
+  The host rechecks settings, placement, route health and selection before
+  dispatch. A notice names the actual fallback and why it was used.
+  Missing evidence, incompatible settings or another account require a
+  choice in the picker. No preference changes. An uncertain creation offers
+  **Check** and never submits a replacement.
+- **Continue with next available model** in a blocked session's menu starts
+  a takeover review. Check the proposed model, mode and handoff before
+  confirming retirement. A refusal belongs only to its own session.
+  Missing profiles or unsupported modes may require manual model selection.
 - **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
   start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. The session's own
   model can wait for clarification and propose the purpose in three to six
@@ -867,7 +885,9 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   minutes after the first, whichever comes first. After a successful turn
   Kontor verifies the conversation, creation receipt, identity and original
   name. It records one attempt before sending the name and label together.
-  Later manual titles take precedence. Paseo has no atomic conditional rename,
+  Only a separate confirmation after exact title and label readback lets
+  takeover recognize that automatic change. Earlier attempts without
+  confirmation still need reconciliation. Later manual titles take precedence. Paseo has no atomic conditional rename,
   so an edit between the final read and the update can still race the write.
   Jira and handoff starts keep their existing names.
 - **A separate topic.** Refining the original goal stays in this chat.
@@ -2038,7 +2058,7 @@ All values are optional and read from the daemon environment:
 | --- | --- | --- |
 | `KONTOR_PLUGIN_STATE_ROOT` | `~/.local/state/kontor/asma` | State root argument passed to `kontor-mcp`. |
 | `KONTOR_PLUGIN_MCP_COMMAND` | `kontor-mcp` | Command used for the composed server. |
-| `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Command a confirmed native takeover runs for its one local fleet selection read (`fleet-policy-resolve`). |
+| `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Local fleet selection command for New chat fallback and native takeover (`fleet-policy-resolve`). |
 | `KONTOR_PLUGIN_ASMA_COMMAND` | none | Absolute installed `asma` executable for Jira and plan-export reads. When absent, the plugin resolves `~/.local/bin/asma`, the configured workspace's `.venv/bin/asma`, and standard absolute install locations; it never runs a shell or a caller-supplied command. |
 | `KONTOR_PLUGIN_PASEO_COMMAND` | `paseo` | Installed public Paseo CLI used only for the bounded exact-source stop and schedule-read adapter. |
 | `KONTOR_PLUGIN_PASEO_HOME` | `PASEO_HOME`, else none | Optional `--home` passed to that public CLI, which takes one daemon selector, so the home wins over the host; never from a review or UI caller. |

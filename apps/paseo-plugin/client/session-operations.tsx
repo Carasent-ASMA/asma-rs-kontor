@@ -113,9 +113,9 @@ export function useSessionOperations({ hostId, online, colors, compact, entries,
       seat ? { key: "takeover", label: next?.kind === "confirm" ? "Review takeover" : next?.label ?? "Takeover unfinished", icon: next?.kind === "check" ? "CircleHelp" : next?.kind === "confirm" ? "ShieldAlert" : "RefreshCw",
         detail: seat.line, footer: seat.detail ?? undefined, unavailable: offline ?? running ?? (next ? null : seat.detail ?? "Nothing here can finish this takeover."),
         perform: () => next?.kind === "confirm" ? setSheet({ kind: "results" }) : settle(entry.id) }
-      : { key: "takeover", label: "Take over", icon: "RefreshCw",
+      : { key: "takeover", label: entry.providerBlocked ? "Continue with next available model" : "Take over", icon: "RefreshCw",
         detail: modeUnreadable ? "Choose a model and an operating mode" : "Continue in a replacement session",
-        caption: modeUnreadable ? "Auto cannot confirm a permission boundary without a reported mode." : "Auto uses the first available model in the chain.",
+        caption: entry.providerBlocked ? "Review the replacement and confirm before anything is retired." : modeUnreadable ? "Auto cannot confirm a permission boundary without a reported mode." : "Auto uses the first available model in the chain.",
         footer: disclosure, unavailable: takeoverUnavailable([entry]) ?? (modeUnreadable ? reason("takeoverRoute") : null),
         perform: modeUnreadable ? () => setSheet({ kind: "picker", seats: [entry] }) : () => start([entry], null),
         option: { label: "Auto", accessibilityLabel: `Choose a model for taking over ${entry.title}`, unavailable: reason("takeoverRoute") ?? (modeUnreadable ? MODE_UNREADABLE_AUTO : null),
@@ -129,7 +129,7 @@ export function useSessionOperations({ hostId, online, colors, compact, entries,
       onAttach={(revision) => setSheet({ kind: "attach", source: sheet.source, revision })} />
     : sheet?.kind === "attach" ? <AttachSheet source={sheet.source} revision={sheet.revision} colors={colors} onClose={close} />
     : sheet?.kind === "picker" ? <TakeoverPicker seats={sheet.seats} disclosures={disclosures} colors={colors} compact={compact} onCancel={close} onUse={(route) => start(sheet.seats, route)} />
-    : sheet?.kind === "results" && takeover.run ? <TakeoverResults run={takeover.run} colors={colors} onRetry={takeover.retry} onSeat={takeover.act} onDecline={takeover.decline} onClose={() => { close(); takeover.clear(); }} />
+    : sheet?.kind === "results" && takeover.run ? <TakeoverResults run={takeover.run} colors={colors} onRetry={takeover.retry} onSeat={takeover.act} onProfile={takeover.chooseProfile} onDecline={takeover.decline} onClose={() => { close(); takeover.clear(); }} />
     : null;
   // Unresolved seats outlive their sheet; this reopens them from any surface of the host, including archived predecessors.
   const notice = pending.length && sheet === null ? <Pressable testID="takeover-unfinished" accessibilityRole="button" accessibilityLabel={`${takeoverSummary(pending)}. Open takeover results`}

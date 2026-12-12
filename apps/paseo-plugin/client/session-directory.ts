@@ -1,3 +1,4 @@
+import { refusalKind } from "../shared/provider-block";
 import { freshAvailability, nativeArchiveMembership } from "../shared/session-lifecycle";
 import type {
   OwnedSubscription,
@@ -95,6 +96,8 @@ export type DirectoryEntry = {
   readonly backgroundWork?: BackgroundWork;
   readonly cwd: string;
   readonly workspaceId: string | null;
+  /** A display hint only. The review must read the same blocked revision. */
+  readonly providerBlocked?: boolean;
   readonly provider: string;
   readonly model: string | null;
   /** The permission mode the session runs with, as Paseo reports it; null when it reports none. */
@@ -395,6 +398,7 @@ export function toDirectoryEntry(
     id: agent.id,
     title,
     status: agent.status,
+    ...(!agent.archivedAt && (agent.status === "error" || agent.status === "running") && refusalKind(agent) ? { providerBlocked: true } : {}),
     requiresAttention: agent.requiresAttention === true,
     attentionReason,
     attentionTimestamp: agent.attentionTimestamp ?? null,
