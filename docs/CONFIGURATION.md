@@ -458,7 +458,7 @@ with no client application version. Readiness still checks the actual server
 version against the supported 0.8.0 floor and verifies each required capability;
 this cleanup does not qualify a new server release or advance KR-14.
 
-Schema 143 renames the activation authority to `epic_activations` and its command
+Schema 145 renames the activation authority to `epic_activations` and its command
 kind to `activate_epic` through the existing ordered migration transaction. It
 retains receipt IDs, canonical intent bytes/digests, frozen pins and activation
 rows; only the typed command kind and table name change. A retry compares all
@@ -639,7 +639,7 @@ backfill markers. Selected-folder epic bootstrap requires a published Core Team.
 
 Project and epic Team Definition selection records have an optional
 `operational_domain_bundle_hash`, pointing to the existing canonical bundle
-manifest rather than changing definition/topology identity. Schema 139 adds the
+manifest rather than changing definition/topology identity. Schema 141 adds the
 nullable columns to the existing tables without filling historical rows. A
 project selection compares the expected domain hash alongside the expected
 definition; an epic pin remains immutable when the project default changes.
@@ -661,7 +661,7 @@ Preview binds the current and proposed domain bundle hashes and exact roster,
 including when the definition is unchanged. Prompt-only or delivery-only edits
 therefore require publication, activation and a new selection preview. Apply
 compares the project, roster and selection again and commits the selection and
-its exact command result atomically. Schema 140 extends the existing exact-intent
+its exact command result atomically. Schema 142 extends the existing exact-intent
 local-result ledger to this command; it adds no table or pointer. Replay reads
 that original result even if
 the project default or activation later changes; it never re-selects current
@@ -672,7 +672,7 @@ Epic preview and apply require an explicit project domain selection and publishe
 Core Team with frozen purposes. They verify the immutable bundle, exact published
 Team Definition/topology/catalog and roster agreement. New creation copies the
 domain hash, definition, topology and exact roster in the same transaction as the
-graph and its creation intent/result/receipt. Schema 141 admits epic creation to
+graph and its creation intent/result/receipt. Schema 143 admits epic creation to
 the existing exact-intent local-result ledger; no new table, pointer or backfill
 is introduced. A changed selection or roster between resolution and commit
 refuses and rolls back all of these writes. The receipt remains

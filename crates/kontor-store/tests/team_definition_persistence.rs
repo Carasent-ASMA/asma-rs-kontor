@@ -312,6 +312,50 @@ fn snapshot(definition: &TeamDefinitionSpec) -> TeamDefinitionSnapshot {
     TeamDefinitionSnapshot::from_revision(definition).expect("a snapshot")
 }
 
+/// Exercise every operational-domain export boundary against canonical bytes.
+fn assert_operational_domain_export_boundary_matrix(
+    source: &kontor_store::backup::KontorExportV1,
+    has_pins: bool,
+) {
+    assert_eq!(
+        kontor_store::SCHEMA_VERSION,
+        145,
+        "the release matrix is bound to the current migration tree"
+    );
+    for database_schema_version in [138_i64, 139, 140, 141, kontor_store::SCHEMA_VERSION] {
+        for export_schema_version in [17_u32, 18] {
+            let mut candidate = source.clone();
+            candidate.database_schema_version = database_schema_version;
+            candidate.schema_version = export_schema_version;
+            let bytes = candidate.canonical_bytes().expect("canonical export bytes");
+            let parsed = kontor_store::backup::KontorExportV1::parse(&bytes);
+            let accepted = if has_pins {
+                database_schema_version >= 141 && export_schema_version == 18
+            } else {
+                database_schema_version < 141 || export_schema_version == 18
+            };
+
+            if accepted {
+                let parsed = parsed.unwrap_or_else(|error| {
+                    panic!(
+                        "DB {database_schema_version} format {export_schema_version} pins={has_pins} must be accepted: {error:?}"
+                    )
+                });
+                assert_eq!(
+                    parsed.canonical_bytes().expect("round-trip bytes"),
+                    bytes,
+                    "DB {database_schema_version} format {export_schema_version} pins={has_pins} must round-trip byte exactly"
+                );
+            } else {
+                assert!(
+                    parsed.is_err(),
+                    "DB {database_schema_version} format {export_schema_version} pins={has_pins} must be refused"
+                );
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Publication
 // ---------------------------------------------------------------------------
@@ -479,6 +523,7 @@ fn domain_context_is_cas_bound_even_when_definition_is_unchanged_and_epics_keep_
             .as_deref(),
         Some(first.as_str())
     );
+    assert_operational_domain_export_boundary_matrix(&exported, true);
     let mut old_generation = exported.clone();
     old_generation.schema_version = 17;
     assert!(
@@ -552,9 +597,10 @@ fn legacy_domain_context_stays_absent_and_upgrade_preserves_original_record_byte
         pin
     );
     let export = kontor_store::backup::export_realm(&f.store, f.created_at).unwrap();
+    assert_operational_domain_export_boundary_matrix(&export, false);
     let records = export.canonical_records_bytes().unwrap();
     assert!(!String::from_utf8_lossy(&records).contains("operational_domain_bundle_hash"));
-    // Reconstruct the previous column shape in this disposable store only.
+    // Reconstruct the pre-141 column shape in this disposable store only.
     let connection = rusqlite::Connection::open(f.home.path().join("kontor.db")).unwrap();
     let placements:i64=connection.query_row("SELECT count(*) FROM topology_nodes WHERE consultation_intent IS NOT NULL OR consultation_git_readback IS NOT NULL",[],|row|row.get(0)).unwrap();
     assert_eq!(
@@ -565,7 +611,7 @@ fn legacy_domain_context_stays_absent_and_upgrade_preserves_original_record_byte
     support::rewind_activation_name(&connection);
     connection.execute_batch("ALTER TABLE project_team_definition_defaults DROP COLUMN operational_domain_bundle_hash;
         ALTER TABLE mini_project_team_definition_snapshots DROP COLUMN operational_domain_bundle_hash;
-        PRAGMA user_version = 138;").unwrap();
+        PRAGMA user_version = 140;").unwrap();
     drop(connection);
     drop(f.store);
     let reopened = SqliteStore::open(&f.home.path().join("kontor.db")).unwrap();
