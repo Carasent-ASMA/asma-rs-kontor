@@ -1,11 +1,16 @@
 # Neutral config folder
 
 This is a project-neutral example with placeholders. Its optional watchdog
-sample **enables succession**. For a new installation follow the
-[setup copy step](../../docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly),
-which excludes that file and the alert samples. Never copy over an existing
-selection. Preserve the operator's settings, replace placeholders in the new
-folder and pass its absolute path to every consumer.
+sample **enables succession**. For a new installation use the pinned pack's
+[setup copy step](../../docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly).
+It takes only committed files and excludes the watchdog and alert samples.
+Never copy over an existing selection. Preserve the operator's settings,
+replace placeholders in the new folder and pass its absolute path to every
+consumer.
+
+Links beginning with `../../docs/` apply in the pack checkout only. When
+reading a copied README, open `docs/SETUP-A-PROJECT.md` §7.1 and
+`docs/CONFIGURATION.md` in the pinned pack checkout.
 
 ## Selection
 

@@ -41,12 +41,13 @@ You need:
 - a secret store for the tracker and forge credentials. This runbook creates
   references only; it never handles the values.
 
-Define two paths for the session. They are placeholders in this document and
-must be absolute in the shell that runs the commands:
+Use absolute paths for the session. Set `PACK_REVISION` to the full commit ID
+from the project's approved pack pin, independently of the checkout.
 
 ```sh
-PACK=<absolute path to this asma-rs-kontor checkout>
-PROJECT=<absolute path to the project checkout>
+PACK='<absolute path to the pinned asma-rs-kontor checkout>'
+PACK_REVISION='<approved full commit ID>'
+PROJECT='<absolute path to the project checkout>'
 CONFIG="$PROJECT/config"
 ```
 
@@ -309,10 +310,12 @@ OpenCode reads `AGENTS.md` without a config file. If `opencode.json` specifies
 `copilot-instructions.md` again duplicates context. Keep the unconditional
 total at or below 16 KiB.
 
-For native JSON, record the YAML sources and the generated content hash in
-the setup evidence (Q-03). Regenerate the files and check for drift. Never
-hand-edit them. ASMA's WP-11 tool `_tools/scripts/project_native_config.py`
-generates `opencode.json` and `.github/mcp.json` from the selected
+Q-03 is the rule for native JSON projections. Author the values in YAML,
+regenerate the JSON and check for drift. Never hand-edit the output. Record
+the source paths and generated content hash in the setup evidence.
+In `Carasent-ASMA/asma-modules` at `c51df2c1` (#3971), the WP-11 tool
+`_tools/scripts/project_native_config.py` generates `opencode.json` and
+`.github/mcp.json` from the selected
 `orchestration/tooling.yml` and `orchestration/fleet.yml`. It records source
 paths and compares bytes with `--check`. The public pack ships no harness
 projection generator. Leave those files absent unless the project owns a
@@ -489,19 +492,39 @@ Select one folder for the project/user installation. **If it already exists,
 skip the copy.** Review its settings in place, including any operator decision
 about supervision. Never overlay a sample on a selected folder.
 
-For a **new** folder only, run this with an unused destination. `copytree`
-requires a new directory and includes the tracked `.gitignore`. If a copy
-fails, inspect the result before selecting it.
+For a **new** folder, verify the checkout against the pin and stage only
+the committed example tree. This excludes local files even if Git ignores
+them. The copy includes the tracked `.gitignore` and requires an unused
+destination. Stop on any error. If the copy failed partway through, inspect
+the result before choosing a fresh destination.
 
 ```sh
-python3 - "$PACK/config/examples" "$CONFIG" <<'PY'
+python3 - "$PACK" "$PACK_REVISION" "$CONFIG" <<'PY'
 import shutil
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
+from zipfile import ZipFile
 
-shutil.copytree(
-    sys.argv[1], sys.argv[2],
-    ignore=shutil.ignore_patterns("paseo-supervision.yml", "attention.yml", "attention.env"),
-)
+pack, pin, destination = sys.argv[1:]
+git = ["git", "-C", pack]
+head = subprocess.check_output([*git, "rev-parse", "--verify", "HEAD^{commit}"], text=True).strip()
+if head != pin:
+    raise SystemExit("The pack checkout does not match the approved revision")
+
+with tempfile.TemporaryDirectory() as tmp:
+    archive = Path(tmp) / "examples.zip"
+    subprocess.run(
+        [*git, "archive", "--format=zip", f"--output={archive}", pin, "config/examples"],
+        check=True,
+    )
+    with ZipFile(archive) as source:
+        source.extractall(tmp)
+    shutil.copytree(
+        Path(tmp) / "config/examples", destination,
+        ignore=shutil.ignore_patterns("paseo-supervision.yml", "attention.yml", "attention.env"),
+    )
 PY
 ```
 
@@ -944,11 +967,15 @@ reproduced; the row carries forward until it closes. Status is `open`,
 
 | Id | Type | Severity | Gap | Evidence | Observed revision | Owner | Closes when | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| G-01 | `kontord` | blocking | Governed activation, deployment with readback and a pilot remain unproven. | At `fd792117` only the pack read the selected folder. At `01b13da6`, rechecked at `6ce50f8c`, `crates/kontor-daemon/src/config_folder.rs` and `lib.rs` select and validate it. Check the deployed reader and activation against the L3 conditions in §12. | `fd792117` | WP-08 | `kontord` reads the selected folder, refuses a missing folder, an invalid file and an unactivated edit, and a governed plan validates against it. | open |
+| G-01 | `kontord` | blocking | The governed checks for missing folders, invalid files, unactivated edits and plan validation remain open, as do activation, deployment readback and a pilot. Without an activation record, the compatibility reader can apply a valid schema 1 edit on placement. | At `fd792117` only the pack read the selected folder. At `01b13da6`, rechecked at `6ce50f8c`, `crates/kontor-daemon/src/main.rs:152–180` passes the flag and environment to `ConfigFolder::select`. Compare pinned and unpinned placement in `crates/kontor-daemon/src/fleet.rs` before claiming refusal (§12). | `fd792117` | WP-08 | `kontord` reads the selected folder, refuses a missing folder, an invalid file and an unactivated edit, and a governed plan validates against it. | open |
 | G-02 | `tool` | minor | `pack.py install-adapters` refuses a project root after `render` because `render` owns `.agents/skills` as the byte mirror; its adapter scan needs `SKILL.md`, so it also skips the `.pack` dot-directory. | `install-adapters --check` on a rendered project root exits 2 with `adapter path is owned by the target`; use manual `.pack` links pending WP-09 verification at the rendered root and in a fresh module. | `fd792117` | WP-09 (fresh-project proof) | The project-root adapter path and the project and module `.pack` links work without manual repair, or WP-09 closes or carries it with fresh-project evidence. | open |
 | G-03 | `workflow` | minor | `pack.load_config` accepts an unquoted `holiday_countries: [NO]` as `[False]` under PyYAML 6.0.3 and the fallback without refusing it, and `pack._render_text` then renders `workflow/templates/AGENTS.md` as `\| Holidays \| false \|`; a fresh project has not yet proved the corrected quoted example. | At checked revision `01b13da6`, `config/examples/orchestration/orchestration.yml:106` and `tests/fixtures/config/asma-orchestration.yml:68` use `['NO']`. `ConfigRefusalRenderTests.test_neutral_holiday_country_is_a_string_under_both_parsers` (`scripts/tests/test_pack.py:1194-1203`) parses the neutral source and asserts `['NO']` with a string element under both parser modes when PyYAML is installed. LSA independently used input `config/examples/orchestration/orchestration.yml`, template `workflow/templates/AGENTS.md`, and `pack._render_text` with the parsed `project` mapping under PyYAML 6.0.3 and the fallback (`pack._pyyaml = None`): the rendered output contained `\| Holidays \| NO \|`; the unquoted control parsed as `[False]` and rendered `\| Holidays \| false \|`. No fresh-project render exists, and WP-09 has not made its close-or-carry disposition, so neither closure alternative is met. | `fd792117` | WP-09 (fresh-project proof) | The neutral example quotes country codes and a fresh render shows `NO`, or WP-09 closes or carries it with fresh-project evidence. | open |
 | G-04 | `workflow` | minor | The pack ships the documentation router but no task/path procedure-router template. | `workflow/templates/` has `index-router.md` only for documentation routing. WP-09 must check the planned procedure template against both a task and a path on a fresh project. | `fd792117` | WP-09 (fresh-project proof) | The pack ships the task/path router template, or WP-09 closes or carries it with fresh-project evidence. | open |
-| G-05 | `tool` | advisory | `pack.py check` validates the project block, paths, skills, links, routers, holds and graphs; it does not validate fleet-route semantics, tracker field maps or `host.yml` routes. | Check fleet and host routing through WP-08 activation and bootstrap, then exercise route and tracker mapping refusals through the WP-10 desk and CLI. Structural pack checks cannot supply that evidence. | `fd792117` | WP-08 (activation) / WP-10 (direct desk and CLI readers) | The activation path and the direct readers validate those files at their named rung, or WP-08/WP-10 close or carry the scope with evidence. | open |
+| G-05 | `tool` | advisory | `pack.py check` validates the project block, paths, skills, links, routers, holds and graphs; it does not validate fleet-route semantics, tracker field maps or `host.yml` routes. | `pack.py check` has no fleet-route, tracker-field-map or `host.yml` route validator. Check fleet and host routing through WP-08 activation and bootstrap, then exercise route and tracker mapping refusals through the WP-10 desk and CLI. | `fd792117` | WP-08 (activation) / WP-10 (direct desk and CLI readers) | The activation path and the direct readers validate those files at their named rung, or WP-08/WP-10 close or carry the scope with evidence. | open |
+| G-06 | `workflow` | major | Shipped instructions can direct operators to rejected state-root files or confuse a tracker specification with a connector binding. Follow §7.1 and the [startup sources](CONFIGURATION.md#daemon-startup). | In `workflow/skills/`, see `epic-orchestration/SKILL.md:209–210`, its `references/paseo-direct-native-placement.md:208` and `references/autonomous-tpm-operation.md:15`, `seat-handoff/SKILL.md:162` and `README.md` (WP03-INV-02). In `config/examples/`, see `attention.yml:1`, `quota-signals.yml:3–4` and the connection label in `tracker/jira.yml:1–2`. | `e45ab469` | WP-03 (pack skills) and WP-02 (examples) | Source skills, invariant and sample comments agree with the selected-folder reader, and a regression checks regenerated skills and sample guidance against the startup paths and connector/spec distinction. | open |
+
+For G-03, see the YAML 1.1 country-code warning under
+[§7.3, Fill the project block](#73-fill-the-project-block).
 
 WP-09 owns G-02, G-03 and G-04 through its fresh-project proof: that proof must
 either close each row or mark it `carried` with its evidence. G-01 remains the
