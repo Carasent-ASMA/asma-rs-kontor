@@ -48,16 +48,21 @@ Kontor YAML; a harness-owned file is a generated projection instead.
 kontor-daemon --state-root <realm-state-root> --config-dir <config-folder>
 ```
 
-Serving requires an explicit selection. The daemon reports the canonical
-absolute folder and project key; relative references in the entry file resolve
-from that folder, including when its name contains spaces. Startup validates
-YAML sources and refuses legacy editable sources in the state root with a
-migration instruction before claiming the realm. It never chooses a legacy
-source as a fallback. Recovery operations on snapshots and exports still work
-without authoring configuration. `install-jira-credential` uses the selected
-folder and keeps the credential address scoped to the state root and realm.
+Serving requires an explicit selection. Pass `--config-dir` or set
+`KONTOR_CONFIG_DIR` in the service environment. The flag takes precedence.
+The daemon reports the canonical absolute folder and project key. Relative
+references in the entry file resolve from that folder, including when its
+name contains spaces. Direct tools use the same YAML source.
 
-The first loader slice reads these bootstrap sources:
+Configured startup validates the selected folder and refuses legacy editable
+sources in the state root with a migration instruction before claiming the
+realm. It never falls back to them, even if a selected file is optional.
+The [legacy paths](#where-configuration-lives) below are migration references
+only. Snapshot and export recovery still work without authoring configuration.
+`install-jira-credential` uses the selected folder and keeps the credential
+address scoped to the state root and realm.
+
+Configured startup reads these bootstrap sources:
 
 | Selected-folder source | Contents |
 | --- | --- |
@@ -75,7 +80,8 @@ slots and route binding remain separate host settings. The runtime fields below
 are the legacy document reference, not a second editable JSON source.
 
 Fleet authoring comes from the entry's `fleet` reference. Published history,
-activation records, credentials and the database stay under the state root.
+activation records, realm access credentials and the database stay under
+the state root. Jira credentials stay in the OS keychain.
 Existing activations and run pins remain authoritative: editing the selected
 fleet file or publishing a candidate does not activate it. Embedded callers
 that explicitly supply a runtime registry retain their existing composition
@@ -169,7 +175,7 @@ effect.
 | --- | --- | --- | --- |
 | Bootstrap | folder selection, `host.yml`, state root, endpoints and ports, credential references | before daemon start | restart required for new placements; invalid input refuses start; active runs keep their frozen `resolved_route` snapshot |
 | Activated policy | fleet policy, orchestration bundle, Core Team roster, route qualification records, tracker specs, team/profile packs, committee presets | preview → publish → activate, bound by content hash | no live effect until activated; running work keeps its pins |
-| Startup-read | `quota-signals.yml`, `<state-root>/supervision.yml` (Paseo watchdog) | daemon start | validated then; invalid input refuses start |
+| Startup-read | Selected folder's `quota-signals.yml`, `attention.yml` and `paseo-supervision.yml` (Paseo watchdog) | daemon start | validated then, invalid input refuses start |
 | Generated projection | a native-format file rendered from YAML | consumer read | never hand-edited; regenerate from its YAML source |
 | Test data | fixtures under `tests/fixtures/` | tests only | not deployment configuration |
 
@@ -443,15 +449,13 @@ host route before a launch or retirement effect. Native readback, retries and
 restart recovery use that saved binding. A host route edit affects new
 placements without rewriting an active run's snapshot or the fleet policy.
 
-The bundle base also changes. The current reader resolves selectors from
-`<config folder>/orchestration/` and requires the manifest names `fleet.yml` and
-`teams/core-team.yml`. The successor resolves from the selected folder root:
-`fleet: orchestration/fleet.yml` and
-`core_team: orchestration/teams/core-team.yml`. Migration maps the old manifest
-name `fleet.yml` to `orchestration/fleet.yml` and `teams/core-team.yml` to
-`orchestration/teams/core-team.yml`, compares the resolved bytes by content
-hash, preserves active pins and refuses a conflicting old and new source. No
-manifest reader changes before KR-14.
+In the selected folder, write `fleet: orchestration/fleet.yml` and
+`core_team: orchestration/teams/core-team.yml`. These references resolve from
+the folder root. The bundle resolver works on supplied bytes. It also accepts
+the short selectors `fleet.yml` and `teams/core-team.yml` for compatibility
+and keeps those short manifest keys for the source hashes. They do not
+change the startup base for file references. During migration compare the
+resolved bytes by hash and preserve active pins.
 
 The Paseo transport announces only its existing protocol number and capabilities,
 with no client application version. Readiness still checks the actual server
@@ -466,15 +470,15 @@ operation arguments and reuses the frozen receipt intent. Older binaries must
 refuse the newer schema; rollback requires a compatible binary, never a forced
 schema-version downgrade. The historical migration CHECK lists remain frozen.
 
-For ASMA, the selected folder is `asma-modules/config/`. Its successor
-references are `fleet: orchestration/fleet.yml`,
+ASMA's repository example under `asma-modules/config/` uses
+`fleet: orchestration/fleet.yml`,
 `supervision: orchestration/tpm-supervision.yml` (the TPM cadence profile),
 `tracker.spec: tracker/jira.yml`, `pr_desk.settings: orchestration/pr-desk.yml`
 and `team_pack: packs/team.yml`; its project
 resources use `resource_roots` `modules`/`kontor` against the two repositories.
-The Paseo watchdog policy is not a project key: it is
-`<state-root>/supervision.yml`. The fixtures above are labelled for that
-migration and are test data, not deployment files.
+The daemon reads optional `paseo-supervision.yml` at the selected folder root,
+separately from the TPM cadence. Only the legacy reader used state-root
+`supervision.yml`. A fixture does not select a deployment folder.
 
 The vendor-independence rule uses the canonical `models.<name>.vendor`, never
 the working provider or harness. A `glm-acp-agent` route that serves a canonical
@@ -547,10 +551,10 @@ consumers must record and preserve.
 
 ### The `project:` block in `orchestration.yml`
 
-The block is additive to the existing bundle selector (`schema_version`,
-`fleet`, `core_team`). Until WP-08 extends the bundle reader, the selector keys
-are the only ones read; this document and the schema test define the block so
-the readers cannot drift apart. The machine-readable key list is
+The block extends the selector (`schema_version`, `fleet`, `core_team`).
+Configured startup requires `project:`. The bundle resolver also reads
+project settings when present, including branch rules, publication policy,
+the runtime matrix and consultation layout. The machine-readable key list is
 [`config/examples/orchestration/orchestration.schema.yml`](../config/examples/orchestration/orchestration.schema.yml);
 the neutral example is
 [`config/examples/orchestration/orchestration.yml`](../config/examples/orchestration/orchestration.yml)
@@ -570,7 +574,7 @@ and ASMA's concrete values are the test case in
 | `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. |
 | `team_pack` | path | Folder-relative YAML manifest selecting profile/team, operational-domain and committee candidates; see the selected-pack contract below. |
 | `fleet` | path | Folder-relative fleet policy; must agree with the bundle selector. |
-| `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. Not the Paseo watchdog policy, which is `<state-root>/supervision.yml`. |
+| `supervision` | path | Folder-relative `autonomous_tpm_v1` cadence profile. The separate watchdog policy is `paseo-supervision.yml` in the selected folder. |
 | `pr_desk` | mapping | `command` (the desk invocation line), `settings` (folder-relative `orchestration/pr-desk.yml`), `history_root` (relative to `host.paths.data_root`); see the PR desk contract below. |
 | `merge_authority` | mapping | `role`, `policy`. |
 | `documentation_roots` | list | Project documentation roots. |
@@ -761,7 +765,7 @@ ASMA's values, exercised by the schema test:
 | `forge.repositories` | `Carasent-ASMA/asma-modules`, `Carasent-ASMA/asma-rs-kontor` |
 | `forge.base_branch` | `master` |
 | `cli.command` | `asma` |
-| `project.supervision` | `orchestration/tpm-supervision.yml` (`autonomous_tpm_v1` TPM cadence profile; the Paseo watchdog is `<state-root>/supervision.yml`) |
+| `project.supervision` | `orchestration/tpm-supervision.yml` (TPM cadence only). The daemon reads the separate `paseo-supervision.yml` at the selected folder root. |
 | `project.pr_desk.command` | `python3 _tools/ai-orchestration/pr_desk.py` |
 | `project.pr_desk.settings`, `project.pr_desk.history_root` | `orchestration/pr-desk.yml`, `pr-review` |
 | `host.paths.pr_desk` | ASMA's `host.yml` sets it to the current desk folder (host data, not committed), so the learning log stays there |
@@ -784,7 +788,7 @@ recorded as such instead of being migrated.
 | `config/examples/orchestration/fleet.yml` | neutral example; tests | Keep neutral schema-version-2 example. The runtime/parser tests use `tests/fixtures/config/fleet.yml`. | None; no real account is named. | WP-02 (fixed) |
 | `config/examples/quota-signals.yml` | neutral example; tests | Keep neutral example. The parser tests use `tests/fixtures/config/quota-signals.yml`. | None; example markers match no live vendor copy. | WP-02 (fixed) |
 | `docs/CONFIGURATION.md` GitHub App example | documentation | Placeholders only. | None. | WP-02 (fixed) |
-| `<state-root>/jira.json` | human-edited; daemon Jira connector | YAML `tracker/jira.yml`. | Read the old file once, back it up, compare resolved values, then refuse both old and new sources together; project the native JSON only if a consumer still requires it. | WP-08, WP-10 |
+| `<state-root>/jira.json` | Legacy connector binding | Selected `tracker/connectors.yml` | Compare migrated bindings and keychain aliases. Keep the tracker specification at `project.tracker.spec` separate. | WP-08, WP-10 |
 | `<state-root>/config/github-app.json` | human-edited; daemon publication gateway | YAML `forge/github-app.yml` plus a credential/PEM reference. | Same backup/equivalence migration; keep the PEM outside the repository. Native JSON is a generated projection with provenance. | WP-08 |
 | `<state-root>/memory-cognee.json` | human-edited; daemon experience transport | YAML `orchestration/memory.yml`. | Same migration; disabled stays the default. | WP-08 |
 | `<state-root>/runtimes.json` | human-edited; daemon runtime composition | YAML `host.yml` (`runtime`, `provider_accounts`, `routes`) plus project `runtime.matrix`. | Migrate per host; no credential value moves into YAML. | WP-08 |
@@ -797,7 +801,7 @@ recorded as such instead of being migrated.
 | `crates/kontor-jira/tests/fixtures/*.json` | Test-only historical tracker documents; no deployment compiles them. | ASMA's six authored specs move to its selected `tracker/*.yml`; neutral folders declare their own specs or none. | Selected catalogs offer candidates; explicit Admin installation atomically publishes field/workflow hashes per realm/project. Installed bytes keep their immutable pins. | WP-08 |
 | `crates/kontor-mcp/seats/*.json` | human-edited MCP seat configurations; external clients, `crates/kontor-mcp/tests/seats.rs` and `seats/README.md` | YAML seat profiles in `packs/`, rendered to the native seat files. | Generate the three native JSON files from YAML with source provenance; do not add a second authority model. | WP-08, WP-10 |
 | `plugin-config/kontor/floor.json` | operator-owned server file; Paseo plugin server start (KN-04 / ASMA-8551) | **Proposal:** YAML source `orchestration/plugin-floor.yml`; generated projection at `<PASEO_HOME>/plugin-config/kontor/floor.json`. | See the KN-04 proposal below. The decision's value table, read-once/reload-only behaviour and doubt-leaves-floor-on rule are unchanged. | WP-05, WP-08, KN-04 successor |
-| `opencode.json`, `.github/mcp.json` | harness-native files (ASMA) | Generated projections from YAML. | Q-03: no handwritten JSON exception; render deterministically and record the YAML source. | WP-11 |
+| `opencode.json`, `.github/mcp.json` | harness-native files (ASMA) | Generated projections from YAML. | Q-03 requires deterministic regeneration. Record source paths and content hashes in verification evidence. Never hand-edit the JSON. | WP-11 |
 | `.github/agent-policy-inventory.json` | generated inventory read by agent-policy checks | Keep generated. | Render deterministically from the source metadata; never hand-edit. | WP-11 |
 | `.cursor/agent-policy-inventory.json` | generated inventory read by Cursor adapter checks | Keep generated. | Same generated-projection rule as the GitHub inventory. | WP-11 |
 | `.cursor/mcp.json` | symlink to `.github/mcp.json` in ASMA, not a separate projection | Keep the symlink; the target is the generated projection. | Regenerate the target from the YAML MCP source with provenance; no handwritten JSON exception. | WP-11 |
@@ -844,6 +848,12 @@ not change the plugin or its decision.
 
 ## Where configuration lives
 
+**Legacy rows describe migration inputs only.** Configured startup rejects
+these state-root entries even when their contents match the selected YAML.
+It also rejects state-root `attention.yml`. Use the [selected-folder
+sources](#daemon-startup). Keep generated state such as `fleet-activation.json`
+in the realm. Never create an editable state-root copy for startup.
+
 | Location | Holds | Schema; when absent |
 | --- | --- | --- |
 | Selected config folder (§1.1) | Authored settings that vary by project, user or machine: orchestration, tracker, packs, fleet, quota signals and `host.yml` | YAML only; selected explicitly with `--config-dir` or `KONTOR_CONFIG_DIR`; a missing or invalid folder is refused by name |
@@ -856,33 +866,29 @@ not change the plugin or its decision.
 | `<state-root>/kontor.lock` | The exclusive state-root lock a serving daemon, and every stopped-realm operator command, holds | Generated |
 | `<state-root>/credentials.json` | The realm's three tier secrets, `0600`, read by the CLI and every MCP server | `schema_version: 1`; generated at first start |
 | `<state-root>/endpoint.json` | The bound loopback `base_url`, rewritten after every bind | `schema_version: 1`; generated. Clients read it when present and otherwise use `http://127.0.0.1:7717` |
-| `<state-root>/runtimes.json` | Runtime family, plane endpoint, per-account provider aliases, the plane's default seat posture, and per-plane outage controls (`unavailable_providers`, catalogued `provider_fallbacks`) | Generation `5`; generation `4` is read as a `5` that declares no posture, which resolves to `ask`; generation `3` is refused rather than upgraded, because it can compose the right sessions under misleading names. Absent: no runtimes, and session routes answer unconfigured |
-| `<state-root>/succession-summarizer.json` | Optional governed succession summarizer selection: `{"schema_version": 1, "runtime_family": "<family>"}`. Its absence keeps the typed degraded handoff and dispatches no summary. A present document refuses the daemon start when it is malformed, names a family the composed fleet does not hold, or names a runtime that does not declare the `summarize` capability. No shipped runtime supports summaries yet — Paseo, Codex and AO do not declare it — so only a runtime implementing the governed summary surface can be selected; until one ships, summaries stay degraded and ASMA-8340 stays open | `schema_version: 1`; absent: typed degraded handoff. Present but malformed, an unknown family or a runtime without the `summarize` capability refuses the start |
-| `<state-root>/supervision.yml` | Optional seat supervision policy. Schema v1 is validation/classification only; schema v2 can explicitly enable resident bounded succession (see below) | `schema_version` 1 or 2; absent: no supervisor |
-| `<state-root>/quota-signals.yml` | Vendor exhaustion wording, applied to a seat's own refusal text (see below) | `schema_version: 1`; absent: refusal classification is inert. Present but invalid refuses the start |
-| `<state-root>/fleet.yml` | Live model routing — domains, accounts, models, chains and seat bindings, read at every placement (see below) | `schema_version: 1`; absent: template routing. Not read while `fleet-activation.json` exists |
-| `<state-root>/fleet-activation.json` | Generated: which published fleet policy placement reads, by content hash — and, for an aligned (schema_version 2) activation, which orchestration bundle and Core Team roster. Written only by activation; while it exists, `fleet.yml` is not read (see below) | `schema_version` 1 or 2; absent: unmigrated `fleet.yml` behaviour |
+| Legacy `<state-root>/runtimes.json` | Runtime family, plane endpoint, per-account provider aliases, the plane's default seat posture, and per-plane outage controls (`unavailable_providers`, catalogued `provider_fallbacks`) | Generation `5`; generation `4` is read as a `5` that declares no posture, which resolves to `ask`; generation `3` is refused rather than upgraded, because it can compose the right sessions under misleading names. Absent: no runtimes, and session routes answer unconfigured |
+| Legacy `<state-root>/succession-summarizer.json` | Optional governed succession summarizer selection: `{"schema_version": 1, "runtime_family": "<family>"}`. Its absence keeps the typed degraded handoff and dispatches no summary. A present document refuses the daemon start when it is malformed, names a family the composed fleet does not hold, or names a runtime that does not declare the `summarize` capability. No shipped runtime supports summaries yet — Paseo, Codex and AO do not declare it — so only a runtime implementing the governed summary surface can be selected; until one ships, summaries stay degraded and ASMA-8340 stays open | `schema_version: 1`; absent: typed degraded handoff. Present but malformed, an unknown family or a runtime without the `summarize` capability refuses the start |
+| Legacy `<state-root>/supervision.yml` | Old watchdog reader only. The selected file is `paseo-supervision.yml`, separate from the TPM cadence. | Schema 1 or 2. No selected file means no supervisor. |
+| Legacy `<state-root>/quota-signals.yml` | Vendor refusal wording now comes from the selected folder's `quota-signals.yml`. | Schema 1. Absent means no signals. |
+| Legacy `<state-root>/fleet.yml` | Unmigrated routing input. Author `orchestration/fleet.yml` in the selected folder. | Legacy schema 1. Configured startup refuses the old path. |
+| `<state-root>/fleet-activation.json` | Current generated pointer to the published policy hash. A v2 record also pins the orchestration bundle and Core Team roster. Only activation writes it. | Schema 1 or 2. Without a pin, see [fleet configuration](#fleet-configuration-fleetyml). |
 | `<state-root>/fleet-status.json`, `fleet-history/`, `fleet-decisions/` | Generated: the last `fleet.yml` load result, accepted and published policy copies by hash, and per-placement decision and launch-provenance logs (see below) | Generated |
 | `<state-root>/core-team-history/`, `<state-root>/orchestration-history/` | Generated, immutable: canonical Core Team revisions and orchestration bundle manifests, each named by its content hash; `orchestration-history/domains/` retains exact domain YAML bytes (see below) | Generated by bundle publication |
-| `<state-root>/jira.json` | Jira connectors keyed by Kontor project id: endpoint, project key, credential alias, the confirmed epic keys automatic reconciliation may touch, and extra create fields (see below) | `schema_version: 1`; absent: Jira is not configured. Present but invalid refuses the start |
-| OS keychain service `kontor-jira:<realm-id>:<sha256 of the canonical state root>` | The Jira `email`/`api_token` for each alias `jira.json` names, written only by `kontor-daemon install-jira-credential` (see below) | Absent: Jira calls for that alias fail as an `unavailable` credential refusal |
-| `<state-root>/config/github-app.json` | Optional GitHub App gateway for publication identity; its PEM key lives outside every repository (see below) | `schema_version: 1`; absent: no forge check is posted. Present but invalid refuses the start |
-| `<state-root>/memory-cognee.json` | Optional bounded experience-retrieval configuration; disabled by default (see below) | No version field, strict JSON, at most 8 KiB; absent: lexical recall only. Present but invalid refuses the start |
+| Legacy `<state-root>/jira.json` | Old connector bindings. Configured startup reads `tracker/connectors.yml` from the selected folder. | Schema 1. No selected binding file means no Jira connector. |
+| OS keychain service `kontor-jira:<realm-id>:<sha256 of the canonical state root>` | Jira credentials under each alias named by `tracker/connectors.yml`, written by `kontor-daemon install-jira-credential` | Calls for a missing alias fail with an `unavailable` credential refusal. |
+| Legacy `<state-root>/config/github-app.json` | Optional GitHub App gateway for publication identity; its PEM key lives outside every repository (see below) | `schema_version: 1`; absent: no forge check is posted. Present but invalid refuses the start |
+| Legacy `<state-root>/memory-cognee.json` | Optional bounded experience-retrieval configuration; disabled by default (see below) | No version field, strict JSON, at most 8 KiB; absent: lexical recall only. Present but invalid refuses the start |
 | `<state-root>/provider-homes/` | One credential home per provider account — `CODEX_HOME` for Codex, `CLAUDE_CONFIG_DIR` for Claude. At startup the daemon reconciles each owned Codex home's `config.toml`: `codebase-memory-mcp` is made non-required and the `kontor` server's `env_vars` names `KONTOR_AUTH`; no secret value is written | Absent: no approved account homes |
 | `<state-root>/runtime-roots/` | Generated: daemon-owned working directories, including each desk's `<project id>/desk-<desk node id>` and each PR review room's `…-room-<room node id>` | Generated |
 | `<state-root>/hosted-directory-publications/` | Generated, private: the recovery journal for seat MCP composition into a desk's non-Git directory (see Seat MCP surface) | Generated |
 | `<state-root>/backups/` | Default directory of `kontor-daemon snapshot` / `snapshots`; see [`RECOVERY.md`](../RECOVERY.md) | Generated |
 | `crates/kontor-mcp/seats/*.json` | Which tier and serve profile one MCP server process runs at | See [the seats README](../crates/kontor-mcp/seats/README.md) |
-| Project checkout `config/orchestration/` | `orchestration.yml`, `fleet.yml` and `teams/core-team.yml`, the authoring sources of an orchestration bundle (see below) | Sent as exact bytes to the bundle operations; the daemon never reads a checkout |
+| Selected folder's `orchestration/` | `orchestration.yml`, `fleet.yml` and `teams/core-team.yml` | Startup resolves the references in the selected folder. Bundle operations take the exact source bytes. |
 | Daemon environment `KONTOR_SEAT_MCP` | `off` disables seat MCP composition (files and creation frames) for every plane | Absent or any other value: composition on |
 
-The state-root rows above describe the current runtime layout. Every
-human-edited setting that varies by project, user or machine belongs in the
-selected YAML folder instead; WP-08 migrates the remaining JSON readers and
-WP-10 migrates ASMA's orchestration files, including adding the six desk
-policy keys to the existing `config/orchestration/pr-desk.yml` and retiring
-its `desk_folder` in favour of `project.pr_desk.history_root` plus
-`host.paths.pr_desk`. Generated state and secrets stay in the state root.
+Keep project, user and machine authoring inputs in the selected YAML folder.
+Keep generated records in the state root and Jira credentials in the OS
+keychain. Migration preserves existing pins.
 
 Everything in the database is published through a preview/apply pair with a
 content hash: the apply is compared against the hash the preview returned, so a
@@ -894,7 +900,8 @@ specification cannot change between the two.
 > PR records source and synthetic qualification only; live credential resolution and projection
 > activation are not recorded here.
 
-`memory-cognee.json` is optional, strict JSON, at most 8 KiB. Absence keeps
+Selected startup reads optional `orchestration/memory.yml`. The strict JSON
+shape below (`memory-cognee.json`, at most 8 KiB) is for migration. Absence keeps
 typed, bounded lexical recall enabled and performs no Cognee network work.
 Only explicitly `provider_eligible` approved revisions enter the store's minimal
 projection preview. The default document policy remains `local_only`.
@@ -959,6 +966,10 @@ An explicit purge returns the accepted typed refusal and preserves the binding.
 
 ## Provider-unavailability markers (`runtimes.json`)
 
+The JSON operations below describe the legacy runtime document. Configured
+startup reads runtime settings from `host.yml` under `runtime.planes`.
+Do not create a state-root JSON file to change a selected setting.
+
 `unavailable_providers` on a runtime setting is an operational outage marker:
 launch admission refuses that provider until the entry is gone. The daemon
 composes the set once, at start, so an outage that lifts leaves a marker that no
@@ -978,8 +989,7 @@ holds the marker and the provider to remove.
   file keeps its permissions. A document that changed since the preview is a
   `revision_conflict`. Apply holds `<state-root>/runtimes.json.lock` across
   every writer's read, comparison and rename, so two corrections cannot
-  overwrite each other. A manual edit cannot take that lock: edit
-  `runtimes.json` by hand only with the daemon stopped.
+  overwrite each other. Manual edits would bypass that lock.
 - **Idempotent replay.** The key is judged before the revision and claimed
   durably before the document is written: a retry of a completed correction
   answers `replayed` without a second write — even when an operator restored
@@ -1104,31 +1114,30 @@ generation-4 shape.
 
 ## Jira connector and credentials
 
-`<state-root>/jira.json` connects Kontor projects to Jira. It is strict JSON
-(unknown fields are refused) keyed by Kontor project id, and it never holds a
-credential:
+The optional `tracker/connectors.yml` in the selected folder binds each
+Kontor project id to an endpoint, project key and OS keychain alias.
+Separately, `project.tracker.spec` names the tracker specification entry
+(for example `tracker/jira.yml`), which references the ticket field and
+workflow specifications. Selecting a specification does not bind a connector.
 
-```json
-{
-  "schema_version": 1,
-  "projects": [
-    {
-      "project_id": "<kontor project id>",
-      "endpoint": "https://example.atlassian.net",
-      "project_key": "<TRACKER-KEY>",
-      "credential_alias": "<credential-alias>",
-      "create_fields": { "epic": {}, "task": {} }
-    }
-  ]
-}
+```yaml
+schema_version: 1
+projects:
+  - project_id: "00000000-0000-7000-8000-000000000001"
+    endpoint: "https://example.atlassian.invalid"
+    project_key: "EXM"
+    credential_alias: "tracker-api-token"
+    create_fields: {epic: {}, task: {}}
 ```
 
-- This native JSON file is the current reader's shape. It is a human-edited
-  source and migrates to `tracker/jira.yml` in the selected config folder; the
-  native file then becomes a generated projection or is removed with its reader.
-- Absent means Jira is not configured. A file that cannot be read, does not
-  parse, declares another `schema_version` or configures one project twice
-  refuses the daemon start.
+The native `<state-root>/jira.json` is a legacy migration reference only.
+Compare its non-secret binding fields with the selected YAML during migration.
+Configured startup refuses the old file. Never put credential values in a
+repository, example or plain file.
+
+- Without `tracker/connectors.yml` no connector is configured. Startup refuses
+  an unreadable or invalid file, an unsupported `schema_version` or a
+  duplicate project binding.
 - `endpoint` must be HTTPS, or HTTP on an explicit loopback host, with no
   userinfo, query or fragment. Redirects are not followed.
 - `credential_alias` is a non-secret name of at most 128 characters with no
@@ -1144,32 +1153,33 @@ credential:
   epic is either named here after an operator confirms it or explicitly
   excluded.
 
-The credential lives in the OS keychain (`/usr/bin/security` on macOS, the
-platform keyring elsewhere) under service
+The credential lives in the OS keychain under service
 `kontor-jira:<realm-id>:<SHA-256 of the canonical state-root path>` and the
 alias as account. Because the address binds the realm and its root, a copied
 database under another root cannot overwrite the original realm's entry. There
 is no fallback to an older host-global address: an alias enrolled before this
 build must be installed again.
 
-Install it with the daemon's stopped-realm command, piping the document from a
-password manager so it never appears in argv or shell history:
+For the stopped-realm command, set `PASSWORD_MANAGER_EXPORT` to the executable
+that streams the credential document from your password manager. Set
+`CREDENTIAL_ALIAS` to the configured alias. Keep secret values out of arguments,
+environment variables and shell history.
 
 ```sh
 # The realm must be stopped: the command takes the state-root lock.
-<password-manager command> | kontor-daemon --state-root /absolute/state/root \
-  install-jira-credential --alias work
-# stdin: {"email": "...", "api_token": "..."}
+"$PASSWORD_MANAGER_EXPORT" | kontor-daemon --state-root "$STATE_ROOT" \
+  --config-dir "$CONFIG" install-jira-credential --alias "$CREDENTIAL_ALIAS"
 ```
 
 The command refuses before it reads stdin unless the state root is absolute and
 canonicalizable, the lock is free (`state_root_locked`), `kontor.db` is an
-initialized realm at this build's exact schema (it is never created or
-migrated: start the upgraded daemon once, then stop it), and `jira.json`
-references the alias. The document must be exactly `email` and `api_token`,
-non-blank, without control characters and at most 8,192 bytes. A write is
-accepted only after the stored bytes read back exactly; on a failed write or
-readback the previous entry is restored, or a new one removed, and verified.
+initialized realm at this build's exact schema and the selected
+`tracker/connectors.yml` references the alias. This command never creates
+or migrates the database. The document must contain exactly `email` and
+`api_token`. Both must be non-blank and contain no control characters. The
+document limit is 8,192 bytes. A write is accepted only after the stored
+bytes read back exactly. If either step fails, the installer restores the
+previous entry or removes the new one and verifies the result.
 An outcome reporting that rollback could not be proven must be reconciled
 before the realm is restarted. Errors are static and never echo the input.
 
@@ -1276,11 +1286,15 @@ child work.
 
 ## Seat supervision
 
-Copy [`config/examples/paseo-supervision.yml`](../config/examples/paseo-supervision.yml)
-to `<state-root>/supervision.yml` only when this Realm should opt into the
-resident succession engine. This is the Paseo watchdog/recovery policy, not
-`project.supervision`; that project key names the autonomous TPM cadence
-profile. Enablement is deliberately explicit:
+Configured startup reads the optional `paseo-supervision.yml` in the selected
+folder. The legacy reader used `<state-root>/supervision.yml`, which now
+blocks startup. `project.supervision` names only the TPM cadence profile.
+
+The [shipped example](../config/examples/paseo-supervision.yml) **enables**
+succession. Use the [fresh-folder copy step](SETUP-A-PROJECT.md#71-select-the-folder-explicitly)
+to omit it. Preserve any existing operator choice. For a fresh opt-out leave
+the file absent or review and set `watchdog.enabled: false` before startup.
+Check the effective policy separately from any live succession test.
 
 - with no file, no supervisor starts;
 - schema v1 remains readable for legacy classification and starts no automatic
@@ -1377,7 +1391,7 @@ its own bounded `POST` sequence (per-attempt `timeout_seconds`, at most
 `max_attempts`, plus backoff between attempts), the command path never awaits
 it, and a failed destination is logged with its receipt id and discarded without
 affecting other destinations or the command result. The waiting-seat observation class
-rides the `supervision.yml` cadence; it adds no resident task.
+rides the selected `paseo-supervision.yml` cadence and adds no resident task.
 
 The resident loop waits for the startup reconciliation barrier, first resumes
 due durable attempts, then rebuilds its inventory on the configured cadence and
@@ -1583,42 +1597,32 @@ claimable rather than assumed.
 is the neutral schema-version-2 example: placeholder accounts, synthetic model
 ids and no real account. The runtime tests use
 `tests/fixtures/config/fleet.yml` instead, so they pass without the owner's
-fleet. The example is the successor policy; copy it into the selected config
-folder under `orchestration/fleet.yml` and replace every placeholder before
-publishing it.
+fleet. Author the project's policy at `orchestration/fleet.yml` in the
+selected folder. Replace the placeholders and keep host-specific routes and
+native aliases in `host.yml`.
 
-**Current reader (state root, schema_version 1).** The live, unmigrated
-`<state-root>/fleet.yml` re-reads on **every seat placement** — seat fill, seat
-replacement, quota takeover, succession refresh, Committee invoke, Committee
-seat recovery and Advisor invoke — so one edit changes the next placement with
-no rebuild, restart or template republish. It lives outside every git checkout,
-so a branch switch can never change routing. Its `domains.accounts` values are
-the native account aliases that reader routes through; it has no host-route
-layer.
+**Activated routing.** [Preview, publish and activate](#activated-fleet-policy-asma-8280)
+the reviewed policy or bundle by content hash. Read back the active hash.
+An edit or publication alone has no live effect on pinned routing. Active
+runs keep their resolved routes. Startup still validates the selected input.
 
-**Successor reader (selected config folder, schema_version 2).** The selected
-folder is the authoring source. The policy is previewed, published and activated
-through the policy path and bound by content hash; an unactivated edit has no
-live effect. The successor treats `domains.accounts` as logical slots and
-resolves native aliases and provider/harness routes from `host.yml`. The neutral
-example is this successor. WP-08 makes the daemon read it through the same
-activation path; until then the example is a schema fixture.
+**Without an activation record**, the compatibility reader checks for
+changes on placement and accepts only schema 1. Configured startup supplies
+the selected fleet path. Only the legacy state-root reader looks for
+`<state-root>/fleet.yml` with native account aliases. Loading the schema 2
+example at startup does not activate it.
 
 > **Status:** merged in PR #271 (`7ffd650d`, ASMA-8255). The committed example is
 > a parseable schema-version-2 policy, not a record of any realm's live file.
 
 ### File rules
 
-- Current reader: `<state-root>/fleet.yml` must be a regular file, not a
-  symlink, owned by the same user as the state root, and not writable by group
-  or others (`chmod 600`). It is at most 256 KiB and must be UTF-8; unknown
-  fields are rejected at every level, and the shipped example is a parseable
-  starting point.
-- Successor policy: `orchestration/fleet.yml` is a config-file reference
-  relative to the selected folder, contained in it, and must exist. It is
-  activated through preview/publish/activate and bound by content hash.
-- The current reader's `domains.accounts` values are native account aliases. The
-  successor treats them as logical slots; native aliases live in `host.yml`.
+- The selected `orchestration/fleet.yml` reference must exist and stay
+  inside the selected folder. With host routing, `domains.accounts` names
+  logical slots. Activate the approved bundle by hash.
+- Legacy reader only: the state-root file had to be a regular UTF-8 file,
+  at most 256 KiB, owned by the state-root owner, with no symlink or group
+  or other write access. Configured startup refuses this path.
 - Neither form holds credentials, tokens or environment values, and Kontor never
   logs its contents — only the hash and the name of the failing rule.
 
@@ -1658,11 +1662,9 @@ rules:
     team/<team_template_id>/verify: team/<team_template_id>/implement
 ```
 
-> The state-root `fleet.yml` reader reads only `schema_version: 1` at this
-> revision. The committed neutral example is `schema_version: 2`, the published
-> policy successor described below; publish it through the policy operations
-> rather than copying it to the state root. WP-08 makes both forms readable from
-> the selected config folder.
+> The schema 1 example above describes the legacy format. The neutral
+> selected-folder example uses schema 2. Use the policy operations below
+> for publication and activation. Never copy either file into a state root.
 
 A **domain** is one failure domain: the accounts that go down together, for
 example one vendor plan. A **chain** is an ordered list of **steps**, each step
@@ -1697,12 +1699,10 @@ eligibility, provider availability and the rules below still decide.
 
 ### `unavailable`
 
-`unavailable.domains` switches off a whole domain and `unavailable.accounts` a
-single alias; matching routes are dropped while a chain is flattened, so the
-next placement skips them. Use it for a provider that does not work at all.
-Quota exhaustion needs no entry: Kontor's quota evidence already walks past an
-exhausted account. The `runtimes.json` `unavailable_providers` list still
-applies on top.
+`unavailable.domains` excludes a whole domain and `unavailable.accounts`
+excludes a single account. Activate the changed policy for new placements
+on a pinned realm. For quota exhaustion the resolver already skips exhausted
+accounts. The runtime plane's `unavailable_providers` list also applies.
 
 ### The three rules
 
@@ -1717,10 +1717,10 @@ applies on top.
 
 ### Readback and receipts
 
-After every load attempt Kontor rewrites `<state-root>/fleet-status.json`
-(`active_hash`, `loaded_at`, `last_error`), so an edit is confirmed or rejected
-at once. An invalid edit keeps the last valid snapshot, reports the failing rule
-there, and is never applied in part. Every accepted version is stored once under
+Read the activation record for the policy placement uses. On the unpinned
+compatibility path, `<state-root>/fleet-status.json` records load attempts
+(`active_hash`, `loaded_at`, `last_error`). An invalid edit leaves the last
+valid snapshot in use. Accepted policy bytes are stored by hash under
 `<state-root>/fleet-history/<hash>.yml`, and each admitted fleet placement
 appends one JSON line, including its step and sub-step, to
 `<state-root>/fleet-decisions/<team_run_id>.jsonl`. Leadership effects under an
@@ -1728,17 +1728,20 @@ activated policy append to `fleet-decisions/leadership/<seat_binding_id>.jsonl`,
 and each launch that carries fleet provenance appends what it requested and what
 the runtime observed to `fleet-decisions/launches/<subject>.jsonl`; all three
 are `0600`.
-Rollback is one copy from `fleet-history/`.
 
 ### Turning it off, and removing a model safely
 
-Deleting `<state-root>/fleet.yml` is the supported way to turn the feature off:
-every placement then behaves exactly as if the file had never existed.
+Control routing through the activation pin. To switch off a domain or
+account, mark it unavailable, preview and publish the change, activate the
+approved hash and verify it by readback. To roll back, activate the previous
+approved hash. Only the legacy reader treated a missing state-root fleet
+file as a return to template routing. Do not delete realm files to change
+routing.
 
-To remove a model from a live file, **remove it from every `chains` entry
-first** — the validator rejects a file that deletes a model while a chain still
-names it. Delete it from `models` only once no live seat is frozen on it:
-explicit-route commands (bridge moves, `replace_seat` with a named route,
+Remove a model from every `chains` entry before removing it from `models`.
+The validator rejects dangling references. Keep the model until no live
+seat is frozen on it, then preview, publish and activate the revision.
+Explicit-route commands (bridge moves, `replace_seat` with a named route,
 an Admin `model_route` on seat fill, and consultation seat recovery naming the
 frozen route) re-check that exact route against the catalog when they run.
 Automatic quota takeover walks the declared chain and is not affected.
@@ -1760,9 +1763,8 @@ acceptance.
 > (`4097afb8`, ASMA-8278, 2026-10-04). No realm activation record is kept in
 > this repository.
 
-The policy both orchestration modes share is authored in the project checkout
-and handed to Kontor through four admin operations, which the CLI and MCP
-registry serve from the same route table:
+Both orchestration options use the selected folder's policy. The CLI and
+MCP registry expose the same four admin operations:
 
 | Operation | Effect |
 | --- | --- |
@@ -1776,9 +1778,8 @@ record and artifact are both re-verified on every read: file rules, content
 hash and schema. Editing `fleet.yml`, a checkout, or publishing without
 activating has no effect. A record or artifact that fails verification refuses
 every placement that resolves a fleet binding, naming the failed check; it
-never falls back to `fleet.yml` or to template routing. Deleting the record
-returns the Realm to the unmigrated `fleet.yml` behaviour above. Rollback is
-activating a recorded hash.
+never falls back to `fleet.yml` or to template routing. Roll back by
+activating a recorded hash through the appropriate policy or bundle operation.
 
 A published policy names accounts, models and seats; it never locates or
 authenticates them. Preview and publish refuse any value that carries
@@ -1829,10 +1830,10 @@ unchanged headroom chain and record no eligibility.
 #### Aligned activation: the orchestration bundle
 
 A schema_version 2 activation record names one orchestration bundle as well as
-its policy. The bundle is authored in `config/orchestration/`:
-`orchestration.yml` (`schema_version: 1`, `fleet: fleet.yml`,
-`core_team: teams/core-team.yml`) selects the policy and the explicit Core Team
-source. `teams/core-team.yml` pins one role catalog by `catalog_id`, `version`
+its policy. In the selected folder, `orchestration/orchestration.yml`
+(`schema_version: 1`, `fleet: orchestration/fleet.yml`,
+`core_team: orchestration/teams/core-team.yml`) selects the policy and the
+explicit Core Team source. The latter pins one role catalog by `catalog_id`, `version`
 and `content_hash`, and declares every seat in order — including the selected
 domain's required purpose owners — with its `role_slot_id`, `role_code`, `presence` and
 `ad_hoc_allowed`. The publisher resolves it through the Core Team resolver, and
@@ -2032,19 +2033,13 @@ through the production Paseo runtime. See
 
 [`config/examples/quota-signals.yml`](../config/examples/quota-signals.yml) is
 the neutral example: its markers are deliberately fake and match no live vendor
-copy. The parser tests use `tests/fixtures/config/quota-signals.yml`. Copy the
-example to `<state-root>/quota-signals.yml` (and, after WP-08, into the selected
-config folder) and replace every marker with captured vendor wording. The sentences are data on purpose: a vendor rewords its
-message far more often than Kontor ships, and encoding them as Rust constants
-would make tracking a copy change a rebuild.
-
-Install and read it back:
+copy. The parser tests use `tests/fixtures/config/quota-signals.yml`.
+Review `quota-signals.yml` in the selected folder and replace the example
+markers with captured vendor wording. Startup validates the file when
+present. The legacy state-root path is refused. After an authorized
+deployment, read back the resulting classifications with
 
 ```sh
-cp config/examples/quota-signals.yml "$KONTOR_STATE_ROOT/quota-signals.yml"
-$EDITOR "$KONTOR_STATE_ROOT/quota-signals.yml"
-# Readback: the daemon refuses to start on a present-but-invalid document, so a
-# clean start is the readback. Confirm what it now classifies with:
 kontor --state-root "$KONTOR_STATE_ROOT" provider-quota-states-list
 ```
 
@@ -2269,8 +2264,8 @@ Apps → New GitHub App) with:
 - generate one private key and store the PEM outside every repository, mode
   `0600`, for example `<state-root>/config/github-app.pem`.
 
-The successor authoring source is `forge/github-app.yml` in the selected config
-folder; the committed placeholder is
+The authoring source is `forge/github-app.yml` in the selected folder.
+The committed placeholder is
 [`config/examples/forge/github-app.example.yml`](../config/examples/forge/github-app.example.yml):
 
 ```yaml
@@ -2286,10 +2281,8 @@ poll_seconds: 60
 
 `app_id` and `installation_id` are integers; replace the numeric placeholders
 with the App's own ids. The PEM path is a reference; the key itself stays
-outside every repository. Today the native `<state root>/config/github-app.json`
-file is a human-edited source. It migrates to `forge/github-app.yml`, with the
-PEM path as a reference; the JSON file then becomes a generated projection with
-provenance.
+outside every repository. The native state-root `config/github-app.json`
+is a legacy migration source. Selected startup refuses its presence.
 
 For selected-folder startup, `project.check_runs` must contain exactly one
 `publication-identity` name, either unprefixed or ending in
