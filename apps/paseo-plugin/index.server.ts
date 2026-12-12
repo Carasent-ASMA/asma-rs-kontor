@@ -30,11 +30,15 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopPinnedPermissions = contributePinnedPermissionDisposition(server);
   contributeProceduralTakeover(server);
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
-  const stopChatTitles = contributeSessionCreate(server);
+  const settings = server.registerSettings(organizationSettings);
+  const stopChatTitles = contributeSessionCreate(server, async () => {
+    const state = await settings.read();
+    if (state.status !== "ready") throw new Error("New lead settings are unavailable.");
+    return state.values.newLeadDefault ?? null;
+  });
   contributeSessionPromotion(server);
   contributeVendorUsage(server);
   contributeSessionSummaries(server, { capabilities: readInstalledNavigatorCapabilities });
-  const settings = server.registerSettings(organizationSettings);
   server.registerSettings(keyboardSettings);
   server.handle(readTeamsSource, (input) => {
     const catalog = sourceCatalog();

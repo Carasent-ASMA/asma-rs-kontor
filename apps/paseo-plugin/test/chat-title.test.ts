@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanTopic, contributeChatTitles } from "../server/chat-title";
+import { confirmedTitleRequest, cleanTopic, contributeChatTitles } from "../server/chat-title";
 import { createPaseoPublicCli } from "../server/paseo-cli";
 import { leadTitle, openingTopic, topicChoice, topicKind } from "../shared/session-create";
 
@@ -24,8 +24,8 @@ async function setup(title = placeholder, provider = "codex") {
   const root = await mkdtemp(join(tmpdir(), "kontor-topic-"));
   dirs.push(root);
   const agent = { id, title, workspaceId: "desk", provider, labels: { role: "LSA", "title.auto": title, "create.request": requestId } };
-  const record = { request: { requestId, title, workspaceId: "desk", openingChat: true, autoTopic: title === placeholder, bootstrapPrompt: "Bootstrap" },
-    outcome: { agentId: id, state: "verified" } };
+  const record = { request: { requestId, title, labels: { ...agent.labels }, provider, cwd: "/fixture", workspaceId: "desk", openingChat: true, autoTopic: title === placeholder, bootstrapPrompt: "Bootstrap" },
+    outcome: { requestId, agentId: id, state: "verified" } };
   const read = vi.fn().mockImplementation(async key => key === requestId ? record : null);
   const create = vi.fn().mockResolvedValue({ state: "verified", agentId: "created" }), check = vi.fn();
   const refresh = vi.fn(async () => ({ agent: structuredClone(agent) }));
@@ -53,7 +53,7 @@ async function setup(title = placeholder, provider = "codex") {
   const choose = (action: string, changes = {}) => handle.mock.calls[0]![1](topicChoice.input.parse({
     agentId: id, offer: append.mock.calls[0]![0].data, action, ...(action === "start" ? { selection } : {}), ...changes,
   }), ctx);
-  return { agent, open, propose, fire, choose, record, read, refresh, refetch, entries, append, update, create, check, dispose, install, cleanup };
+  return { root, agent, open, propose, fire, choose, record, read, refresh, refetch, entries, append, update, create, check, dispose, install, cleanup };
 }
 
 describe("opening topics", () => {
@@ -175,4 +175,29 @@ describe("separate objective", () => {
     await expect(other.choose("start")).rejects.toThrow("no longer");
     expect(other.create).not.toHaveBeenCalled();
   });
+});
+
+it("appends exact native identity at creation and accepts only a confirmed rename for this verified creation", async () => {
+  const s = await setup();
+  expect((await s.open({ reason: "create", cwd: "/fixture" })).appendSystemPrompt.at(-1)).toContain(id);
+  await s.propose();
+  await s.fire();
+  const read = () => confirmedTitleRequest(s.root, s.record as never, s.agent as never);
+  expect(await read()).toMatchObject({ title: next, labels: { "title.auto": next } });
+  s.agent.title = "manual";
+  expect(await read()).toBeNull();
+  s.agent.labels["title.auto"] = "manual";
+  expect(await read()).toBeNull();
+  s.agent.title = s.agent.labels["title.auto"] = next;
+  s.record.request.provider = "changed";
+  expect(await read()).toBeNull();
+});
+
+it("a dispatched but unconfirmed rename leaves no title exception", async () => {
+  const s = await setup();
+  await s.propose();
+  s.update.mockRejectedValueOnce(new Error("lost"));
+  await s.fire();
+  s.agent.title = s.agent.labels["title.auto"] = next;
+  expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toEqual(s.record.request);
 });

@@ -10,6 +10,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { summaryPinSchema, UNSUPPORTED } from "../shared/session-navigator";
 import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
+import { chatRoute, type ChatDefaults } from "./chat-route";
 import { contributeChatTitles } from "./chat-title";
 import { canonicalLeadProblem } from "./session-canonical";
 import { readPinnedSummary, summaryStateRoot } from "./session-summaries";
@@ -106,6 +107,15 @@ const ADHOC_LSA_TEMPLATE = [
   "Promotion rule. If the operator confirms an epic key and authoritative discovery finds no canonical epic LSA, this same session may be promoted in place: keep this native ID, history, model and operator title; consume the authoritative binding context and own that epic's architecture. Do not create a replacement or a second lead. If a canonical epic LSA exists, write the durable handoff summary (scope, artifacts and revisions, fulfilled and unverified criteria, findings, next action) and wait for that exact lead's exact-revision acknowledgement before releasing this work; do not create or relabel another lead. Unknown, incomplete or ambiguous discovery is not proof of absence. Never infer a lead from a title or label. Keep the native origin unchanged; a retained ADHOC origin is the logical epic LSA, not a native workspace move.",
 ].join("\n");
 
+// Keep the previous ad hoc revision reproducible for handoffs and existing seats.
+const CHAT_TEMPLATE = ADHOC_LSA_TEMPLATE.replace(
+  "Before acting, load the orchestration instructions and skills this repository declares (start with AGENTS.md).",
+  [
+    "Respect higher-priority instructions. For greetings, brainstorming and ordinary conversation answer directly from this context. No startup discovery, repository or skill reads, session lists or tool calls. The one opening topic proposal is appropriate only once intent is clear.",
+    "When real work, an issue, a handoff or evidence is requested, first check the applicable project instructions (start with AGENTS.md) and relevant skills. Verify live facts as needed. Never infer authority from this context.",
+  ].join("\n"),
+);
+
 const BOUND_LSA_TEMPLATE = [
   PERSONA_HEAD.replace("{role}", "LSA (Lead Software Architect)").replace("{scope}", "Scope: epic {key}."),
   "Purpose: own architecture, scope coherence, cross-task decisions and remediation design for this epic. Your outputs are decisions, designs, decision-record proposals, review verdicts and named gaps, never delivery code that belongs to a task.",
@@ -121,6 +131,7 @@ const BOUND_TPM_TEMPLATE = [
 ].join("\n");
 
 const PERSONAS = {
+  "lsa-chat": { template: CHAT_TEMPLATE, version: `kontor-lsa-chat@${hash(CHAT_TEMPLATE)}` },
   "lsa-ad-hoc": { template: ADHOC_LSA_TEMPLATE, version: `kontor-lsa-adhoc@${hash(ADHOC_LSA_TEMPLATE)}` },
   "lsa-bound": { template: BOUND_LSA_TEMPLATE, version: `kontor-lsa-bound@${hash(BOUND_LSA_TEMPLATE)}` },
   "tpm-bound": { template: BOUND_TPM_TEMPLATE, version: `kontor-tpm-bound@${hash(BOUND_TPM_TEMPLATE)}` },
@@ -150,7 +161,7 @@ export function reissuePersona(labels: Record<string, string>, provider: string,
   if (!kind) return { refused: "This session's persona is not a revision this host issues now, so it cannot be issued again unchanged." };
   const title = labels[TITLE_AUTO_LABEL] ?? "", [role, scope, topic] = title.split(TITLE_SEPARATOR) as [CreateRole, string?, string?];
   const key = scope === CREATE_SCOPE ? null : scope ?? null, start: CreateStart = key ? "from-jira" : "ad-hoc";
-  if (!CREATE_ROLES.includes(role) || !topic || leadTitle(role, key, topic) !== title || personaFor(role, start) !== kind || leadWorkspaceName(role, start) !== place.workspace.toUpperCase())
+  if (!CREATE_ROLES.includes(role) || !topic || leadTitle(role, key, topic) !== title || personaFor(role, start) !== (kind === "lsa-chat" ? "lsa-ad-hoc" : kind) || leadWorkspaceName(role, start) !== place.workspace.toUpperCase())
     return { refused: "This session's persona fields no longer match its created title and lead workspace, so its persona cannot be issued again unchanged." };
   const supported = PERSONA_PROVIDERS.includes(provider);
   return { text: personaPrompt(kind, { ...place, topic, title, key }), supported, version: personaVersion(kind, supported) };
@@ -173,6 +184,8 @@ export function bootstrapPrompt(persona: string, source: string | null, supporte
 export type SeatCreateSpec = {
   autoTopic?: true;
   openingChat?: true;
+  chatProjectId?: string;
+  quick?: { validUntil: number; notice?: string; profile?: CreateOutcome["chatProfile"]; check: () => Promise<string | null> };
   requireSafeMode?: true;
   requestId: string;
   title: string;
@@ -191,7 +204,7 @@ export type SeatCreateSpec = {
   /** The desk checkout that scopes the provider catalog. */
   cwd: string;
   /** A takeover's immutable placement; unlike a new lead, it may never adopt a moved workspace. */
-  expectedPlacement?: { workspaceId: string; cwd: string };
+  expectedPlacement?: { workspaceId: string; cwd: string; projectId?: string };
   /** A takeover's sealed evidence bounds. Ordinary New session requests have no such bound. */
   effectValidity?: { route: { observedAt: string; validUntil: string }; continuity: { observedAt: string; validUntil: string } };
   /** Creates the missing lead workspace and reads it back; null when it already exists. */
@@ -203,7 +216,7 @@ export type SeatCreateSpec = {
   bootstrap: string | null;
 };
 export type SeatCreateOutcome = CreateOutcome;
-export type SeatCreatePlan = { spec: SeatCreateSpec; sourceSummary: z.infer<typeof summaryPinSchema> | null } | { refused: string; requestId: string; title: string };
+export type SeatCreatePlan = { spec: SeatCreateSpec; sourceSummary: z.infer<typeof summaryPinSchema> | null } | { refused: string; requestId: string; title: string; profile?: CreateOutcome["chatProfile"] };
 export type SeatCreateBuilder = () => Promise<SeatCreatePlan>;
 export type SeatCreate = (requestId: string, build: SeatCreateBuilder) => Promise<SeatCreateOutcome>;
 
@@ -224,7 +237,7 @@ const EXPECTED_CHECKOUT_CHANGED = "The expected checkout or workspace changed. N
 function placementProblem(spec: SeatCreateSpec, workspace: PaseoWorkspace | null): string | null {
   const expected = spec.expectedPlacement;
   return expected && (spec.workspaceId !== expected.workspaceId || spec.cwd !== expected.cwd || !workspace || workspace.archivingAt
-    || workspace.id !== expected.workspaceId || workspace.workspaceDirectory !== expected.cwd
+    || (expected.projectId !== undefined && workspace.projectId !== expected.projectId) || workspace.id !== expected.workspaceId || workspace.workspaceDirectory !== expected.cwd
     || (workspace.title ?? workspace.name ?? "").trim().toUpperCase() !== spec.workspaceName.toUpperCase()) ? EXPECTED_CHECKOUT_CHANGED : null;
 }
 /** Used at the retirement and dispatch boundaries; the expected placement is durable data in the reviewed spec. */
@@ -474,7 +487,7 @@ export function serial<T>(step: () => Promise<T>): Promise<T> {
  */
 export function createSessionCreateService(client: CreateClient, root: string, switchFile: string, answerMs = CREATE_ANSWER_MS, jira: JiraSearch = asmaJiraSearch, summaryRoot = summaryStateRoot(),
   /** The OpenCode configuration host reads; a test injects them so it never reads the machine it runs on. */
-  hostConfig: HostConfigDeps = {}) {
+  hostConfig: HostConfigDeps = {}, defaults?: ChatDefaults, selectChat = chatRoute) {
   const path = (requestId: string) => join(root, `${requestId}.json`);
   async function readRecord(requestId: string): Promise<CreateRecord | null> {
     try { return recordSchema.parse(JSON.parse(await readFile(path(requestId), "utf8"))); }
@@ -505,6 +518,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   }
   function outcome(record: Pick<CreateRecord, "request">, state: CreateOutcome["state"], agentId: string | null, message: string, differences: string[] = []): CreateOutcome {
     return { requestId: record.request.requestId, state, title: record.request.title, agentId, workspaceId: record.request.workspaceId, message, differences,
+      ...(typeof record.request.routeNotice === "string" ? { routeNotice: record.request.routeNotice } : {}),
       persona: personaSupport(record.request.provider), checkedAt: new Date().toISOString() };
   }
   function refusedOutcome(requestId: string, title: string, message: string): CreateOutcome {
@@ -648,7 +662,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     if (off) return refusedOutcome(requestId, "", off);
     let plan: SeatCreatePlan;
     try { plan = await build(); } catch (error) { return refusedOutcome(requestId, "", `The host could not be read: ${errorText(error)}.`); }
-    if ("refused" in plan) return refusedOutcome(requestId, plan.title, plan.refused);
+    if ("refused" in plan) return { ...refusedOutcome(requestId, plan.title, plan.refused), ...(plan.profile ? { chatProfile: plan.profile } : {}) };
     const spec = plan.spec;
     const failure = (message: string) => refusedOutcome(requestId, spec.title, message);
     const checked = await validate(spec);
@@ -660,7 +674,8 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       ...(spec.featureValues && Object.keys(spec.featureValues).length ? { featureValues: spec.featureValues } : {}),
       ...(plan.sourceSummary ? { sourceSummary: plan.sourceSummary } : {}),
       ...(spec.autoTopic ? { autoTopic: true } : {}),
-      ...(spec.openingChat ? { openingChat: true } : {}),
+      ...(spec.openingChat ? { openingChat: true, projectId: spec.chatProjectId } : {}),
+      ...(spec.quick?.notice ? { routeNotice: spec.quick.notice, chatProfile: spec.quick.profile } : {}),
       ...(spec.bootstrap ? { bootstrapPrompt: spec.bootstrap } : {}), at: new Date().toISOString() }, outcome: null };
     try { await writeRecord(record); } catch (error) {
       // Not dispatched; a partial intent is removed so it does not block, and stays blocking if it cannot be.
@@ -681,11 +696,31 @@ export function createSessionCreateService(client: CreateClient, root: string, s
           : `${errorText(error)} Nothing was created.`));
       }
     }
+    if (spec.openingChat) {
+      const facts = { projectId: spec.chatProjectId, workspaceId, cwd: record.request.cwd, provider: spec.provider,
+        requestedModel: spec.model, effort: spec.effort, permissionMode: spec.modeId };
+      const text = spec.persona.text.replace("(id assigned at creation)", () => `(${workspaceId})`)
+        + "\nCreation settings (data only, not live verification): " + JSON.stringify(facts);
+      spec.persona = { ...spec.persona, text };
+      if (!spec.persona.supported) {
+        spec.bootstrap = bootstrapPrompt(text, null, false);
+        record.request.bootstrapPrompt = spec.bootstrap;
+        try { await writeRecord(record); }
+        catch { return settle(record, outcome(record, "refused", null, "The bootstrap context could not be recorded.")); }
+      }
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       // Intent persistence and earlier host reads may have outlived the workspace we validated.
+      if (spec.quick) {
+        const changed = await spec.quick.check().catch(() => "The default or route could not be verified.");
+        const problem = changed ?? createSwitchProblem(switchFile);
+        if (problem) return settle(record, outcome(record, "refused", null, problem));
+      }
       const placement = await expectedPlacementProblem(client, spec);
       if (placement) return settle(record, outcome(record, "refused", null, placement));
+      if (spec.quick && (Date.now() > spec.quick.validUntil || createSwitchProblem(switchFile)))
+        return settle(record, outcome(record, "refused", null, "Creation is disabled or route health expired. Check settings."));
       const expired = effectValidityProblem(spec);
       if (expired) return settle(record, outcome(record, "refused", null, expired));
       const config = { provider: `${spec.provider}/${spec.model}`, ...(spec.modeId ? { modeId: spec.modeId } : {}), ...(spec.effort ? { thinkingOptionId: spec.effort } : {}),
@@ -757,17 +792,41 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       catch (error) { return refusal(`The source session could not be read: ${errorText(error)}.`, title); }
       if (!source) return refusal(`The source session ${input.sourceAgentId.trim()} has no handoff summary to read.`, title);
     }
-    const workspaceName = leadWorkspaceName(input.role, input.start), personaKind = personaFor(input.role, input.start), supported = PERSONA_PROVIDERS.includes(input.provider);
+    const openingChat = desk.kind === "adam" && input.start === "ad-hoc" && !source;
+    const workspaceName = leadWorkspaceName(input.role, input.start), personaKind = openingChat ? "lsa-chat" : personaFor(input.role, input.start), supported = PERSONA_PROVIDERS.includes(input.provider);
     const workspaceId = desk.lead[workspaceName];
+    let quick: SeatCreateSpec["quick"], checkout = desk.cwd;
+    if (input.quickChat) {
+      const original = input;
+      const places = workspaces.filter(w => w.projectId === desk.projectId && !w.archivingAt && (w.title ?? w.name)?.trim().toUpperCase() === "ADHOC");
+      const cwd = places[0]?.workspaceDirectory;
+      if (!input.autoTopic || !openingChat || !workspaceId || !defaults || !cwd || places.length !== 1 ||
+        desksOf(workspaces).filter(d => d.kind === "adam").length !== 1)
+        return refusal("Choose an existing, unambiguous Adam desk and ADHOC workspace in New lead.", title);
+      checkout = cwd;
+      const selection = await selectChat(client, cwd, original, defaults);
+      if ("problem" in selection) return { ...refusal(selection.problem, title), profile: selection.profile };
+      input = { ...original, model: selection.model, effort: selection.effort };
+      quick = { validUntil: selection.validUntil, notice: selection.notice, profile: selection.profile, check: async () => {
+        const now = await selectChat(client, cwd, original, defaults);
+        if ("problem" in now) return now.problem;
+        if (now.model !== selection.model || now.effort !== selection.effort || now.profile?.policyHash !== selection.profile?.policyHash ||
+          now.profile?.bindingKey !== selection.profile?.bindingKey || Math.min(now.validUntil, selection.validUntil) < Date.now())
+          return "The model or its health changed. Choose a model again.";
+        quick!.validUntil = Math.min(now.validUntil, selection.validUntil);
+        return null;
+      } };
+    }
     const persona = personaPrompt(personaKind, { desk: desk.project, workspace: workspaceName, workspaceId: workspaceId ?? "id assigned at creation", topic, title, key });
     const labels: Record<string, string> = { role: input.role, [TITLE_AUTO_LABEL]: title, persona: personaVersion(personaKind, supported), [CREATE_REQUEST_LABEL]: input.requestId,
       ...(key && desk.kind === "adam" ? { epic: key } : key && desk.kind === "tickets" ? { ticket: key } : {}) };
     return { sourceSummary: pinned, spec: {
       autoTopic: input.autoTopic,
-      ...(handoff ? { requireSafeMode: true as const } : {}),
-      ...(desk.kind === "adam" && input.start === "ad-hoc" && !source ? { openingChat: true as const } : {}),
+      ...(handoff || quick ? { requireSafeMode: true as const } : {}),
+      ...(quick ? { quick, expectedPlacement: { workspaceId: workspaceId!, cwd: checkout, projectId: input.projectId } } : {}),
+      ...(openingChat ? { openingChat: true as const, chatProjectId: desk.projectId } : {}),
       requestId: input.requestId, title, labels, provider: input.provider, model: input.model, effort: input.effort, modeId: input.modeId, featureValues: input.featureValues,
-      workspaceId, anchorWorkspaceId: desk.anchorWorkspaceId, workspaceName, cwd: desk.cwd,
+      workspaceId, anchorWorkspaceId: desk.anchorWorkspaceId, workspaceName, cwd: checkout,
       createWorkspace: workspaceId ? null : () => createLeadWorkspace(client, desk, workspaceName),
       revalidate: key ? async () => {
         const current = await jira({ query: key!, issueClass: null, openOnly: false });
@@ -811,10 +870,10 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   return { options, features, create: (input: CreateRequest, handoff?: string) => createSeat(input.requestId, () => buildNewSession(input, handoff)), check, createSeat, preflight, record: readRecord };
 }
 
-export function contributeSessionCreate(server: PluginServerContext): () => void {
+export function contributeSessionCreate(server: PluginServerContext, defaults?: ChatDefaults): () => void {
   const root = createStateRoot(), file = createSwitchFile();
   server.handle(readCreateOptions, (input, { paseo }) => createSessionCreateService(paseo, root, file).options(input));
-  server.handle(executeCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file).create(input));
+  server.handle(executeCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file, undefined, undefined, undefined, {}, defaults).create(input));
   server.handle(readCreateFeatures, (input, { paseo }) => createSessionCreateService(paseo, root, file).features(input));
   server.handle(checkCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file).check(input.requestId));
   return contributeChatTitles(server, root, (paseo) => createSwitchProblem(file) ? null : createSessionCreateService(paseo, root, file));

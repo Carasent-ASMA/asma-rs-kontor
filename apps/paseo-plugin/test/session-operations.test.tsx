@@ -404,3 +404,10 @@ describe("the actions menu's keys", () => {
     items[2]!.focus.mockClear(); press("ArrowDown"); expect(focused()).toBe(0);
   });
 });
+
+it("offers an explicit provider continuation without starting one on render", async () => {
+  const h = await mount();
+  const item = action(h.render(), { ...A, providerBlocked: true }, "takeover");
+  expect(item.label).toBe("Continue with next available model");
+  expect(host.rpc["sessions.takeover-review"]).not.toHaveBeenCalled();
+});

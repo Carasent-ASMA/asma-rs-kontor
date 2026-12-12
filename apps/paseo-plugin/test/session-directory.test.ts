@@ -2072,3 +2072,13 @@ describe("routine refresh after an Archive X", () => {
     await s.directory.dispose();
   });
 });
+
+it("offers a continuation hint only on an active native error or running provider refusal", () => {
+  for (const status of ["idle", "error", "running"] as const) {
+    const source = entry("issue", { status });
+    expect(toDirectoryEntry(source).providerBlocked).toBeUndefined();
+    const agent = { ...source.agent, lastError: "quota" };
+    expect(!!toDirectoryEntry({ ...source, agent }).providerBlocked).toBe(status !== "idle");
+    expect(toDirectoryEntry({ ...source, agent: { ...agent, archivedAt: "2026-01-01" } }).providerBlocked).toBeUndefined();
+  }
+});

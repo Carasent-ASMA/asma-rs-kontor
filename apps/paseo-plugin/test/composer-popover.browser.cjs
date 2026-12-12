@@ -47,7 +47,7 @@ import {Pressable,Text,View} from 'react-native';
 export {TextInput,ScrollView,FlatList} from 'react-native';
 export const copyText = async () => {};
 export const Modal = Object.assign(({open,title,onOpenChange,children}) => open ? <View role="dialog" aria-label={title}><Pressable accessibilityRole="button" accessibilityLabel="Close" onPress={()=>onOpenChange(false)}><Text>×</Text></Pressable>{children}</View> : null, { Content: ({children}) => <View>{children}</View> });
-export const useToast = () => ({ error: message => { window.fixture.toasts.push(message); }, show: () => {} });
+export const useToast = () => ({ error: message => { window.fixture.toasts.push(message); }, show: message => window.fixture.toasts.push(message) });
 export const Icon = ({name,icon,size=16,color}) => {if (icon && typeof icon.svg === 'string') return <span aria-hidden="true" data-icon="kontor-rainbow" style={{display:'inline-flex',width:size,height:size,alignItems:'center',justifyContent:'center'}} dangerouslySetInnerHTML={{__html:icon.svg}} />;const Glyph=icons[name];return Glyph?<Glyph aria-hidden="true" width={size} height={size} color={color}/>:<span aria-hidden="true" style={{width:size,height:size,color}}>‹</span>;};
 `);
 fs.writeFileSync(path.join(fixture, 'main.tsx'), `import React,{StrictMode,useEffect,useRef,useState} from 'react';
@@ -84,7 +84,7 @@ const list=async(options={})=>{window.fixture.inventoryCalls.push(options);const
 const now=Date.now(); recordVisit(HOST,'dup-1',now-120000); recordVisit(HOST,'dup-2',now-60000);
 const catalog={enabled:true,disabledReason:null,pending:null,notes:[],catalogProjectId:'project-adam',issues:[],jiraProblem:null,
  desks:[{projectId:'project-adam',project:'DESK • ADAM',desk:'ADAM',kind:'adam',cwd:'/fixture/project-adam',lead:{ADHOC:'wks-adhoc',LSA:'wks-lsa',TPM:'wks-tpm'}}],profile:null,
- providers:[{id:'active',label:'Active provider',status:'ready',available:true,note:null,persona:'supported',models:[{id:'first',label:'Active model',efforts:[],defaultEffort:null}],defaultModel:'first',modes:[],defaultMode:null}]};
+ providers:[{id:'active',label:'Active provider',status:'ready',available:true,note:null,persona:'supported',models:[{id:'first',label:'Active model',efforts:[],defaultEffort:null}],defaultModel:'first',modes:[{id:'safe',label:'Safe',dangerous:false}],defaultMode:'safe'}]};
 window.fixture={archiveMode:'confirmed',hostStatus:'online',hostListeners:new Set(),inventoryCalls:[],observers:[],views:[],draft:'unfinished chat draft',pendingQuestion:'pending-permission',calls:[],screens:[],opens:[],toasts:[],results:[],closes:0,holdArrival:false,holdClose:false,failOpenScreen:false,
  client:hostId=>{if(hostId!==HOST)throw new Error('Unexpected host '+hostId);return {agents:{list}};},
  recent:()=>readRecent(HOST).record.visits.map(visit=>visit.id),
@@ -97,7 +97,8 @@ window.fixture={archiveMode:'confirmed',hostStatus:'online',hostListeners:new Se
     return catalog;}
   if(name==='sessions.create-features')return {features:[],problem:null};
   if(name==='sessions.navigator-capabilities'){const no={supported:false,reason:'Not offered by this fixture host.'};return {usageTotals:no,summaries:no,draftAttach:no,takeover:no,takeoverBulk:no,takeoverRoute:no};}
-  if(name==='sessions.create'){await new Promise(resolve=>setTimeout(resolve,120));return {requestId:input.requestId,state:'verified',title:'LSA • ADHOC • '+(input.autoTopic?'NEW CONVERSATION '+input.requestId.slice(0,8).toUpperCase():input.topic),agentId:'fixture-created-exact',workspaceId:'wks-adhoc',message:'Created and verified.',differences:[],persona:'supported',checkedAt:new Date().toISOString()};}
+  if(name==='sessions.create' && query.has('profile') && !input.quickChat.profile)return {requestId:input.requestId,state:'refused',message:'Select an LSA profile.',chatProfile:{bindingKey:'fixture',chain:'Primary',policyHash:'a'.repeat(64)}};
+  if(name==='sessions.create'){await new Promise(resolve=>setTimeout(resolve,120));return {requestId:input.requestId,state:'verified',title:'LSA • ADHOC • '+(input.autoTopic?'NEW CONVERSATION '+input.requestId.slice(0,8).toUpperCase():input.topic),agentId:'fixture-created-exact',workspaceId:'wks-adhoc',message:'Created and verified.',routeNotice:query.has('profile')?'First unavailable. Using second.':undefined,differences:[],persona:'supported',checkedAt:new Date().toISOString()};}
   if(name==='sessions.lifecycle-preview'){
    // branchMode 'hold' leaves a branch review unanswered; 'fail' refuses it as an incomplete inventory would; 'hold-next'
    // holds only the next branch review until window.fixture.releaseBranch(), then answers it unchanged.
@@ -596,6 +597,19 @@ async function run(name, test) {
         const now = await state(page);
         assert.deepEqual(now.opens, [{ agentId: 'fixture-created-exact', serverId: 'fixture-a' }]);
         assert.deepEqual(now.toasts, []);
+      } finally { await context.close(); }
+    });
+    for (const width of [320, 1440]) await run(`${width}-new-chat-profile`, async () => {
+      const { page, context } = await pageFor(width, 'light', '&quick&profile');
+      try {
+        await page.getByRole('button', { name: 'New chat', exact: true }).click();
+        await expect(page.getByTestId('kontor-model-note')).toHaveText('Select an LSA profile.');
+        await page.getByRole('button', { name: 'Use LSA · Primary for this chat' }).click();
+        await page.waitForFunction(() => window.fixture.opens.length === 1);
+        const calls = await page.evaluate(() => window.fixture.calls.filter(c => c.name === 'sessions.create'));
+        assert.equal(calls.length, 2);
+        assert.equal(calls[1].input.quickChat.profile.chain, 'Primary');
+        assert.deepEqual((await state(page)).toasts, ['First unavailable. Using second.']);
       } finally { await context.close(); }
     });
     for (const width of [320, 390, 1440]) await run(`${width}-new-lsa-inside-popover`, async () => {

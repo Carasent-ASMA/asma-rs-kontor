@@ -2779,3 +2779,39 @@ describe("R11 prepared procedural owner", () => {
   });
 
 });
+
+it("accepts only the exact confirmed opening title and keeps every other creation check", async () => {
+  const requestId = randomUUID(), title = "LSA • ADHOC • CHECK THE PARSER";
+  const original = "LSA • ADHOC • NEW CONVERSATION ABCDEF12";
+  const predecessor = agent("chat", { title, labels: { role: "LSA", "create.request": requestId, "title.auto": title, persona: personaVersion("lsa-chat", true) } });
+  const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "ADHOC" }, targetProvider: "claude" });
+  const record = { request: { requestId, title: original, openingChat: true, autoTopic: true, projectId: WORKSPACE.projectId,
+    cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: { ...predecessor.labels, "title.auto": original },
+    provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+    outcome: { requestId, state: "verified" as const, title: original, agentId: predecessor.id, workspaceId: predecessor.workspaceId!,
+      message: "Created and verified", differences: [], persona: "supported" as const, checkedAt: "2026-10-25T08:00:00Z" } };
+  h.deps.create = { ...h.deps.create, record: async () => record };
+  const review = () => h.service.review({ agentId: predecessor.id, bindingKey: null, route: { provider: "claude", model: "claude-opus-5", effort: "xhigh" } });
+  const dir = join(h.createRoot, "topics");
+  await makeDirectory(dir, { recursive: true });
+  await writeFile(join(dir, requestId + ".named"), predecessor.id);
+  expect((await review()).state).toBe("refused");
+  const receipt = (agentId: string) => writeFile(join(dir, requestId + ".confirmed"), JSON.stringify({ requestId, agentId, title, creation: hash(JSON.stringify(record)) }));
+  await receipt("other");
+  expect((await review()).state).toBe("refused");
+  await receipt(predecessor.id);
+  const accepted = await review();
+  expect(accepted.state, accepted.message).toBe("ready");
+  expect(accepted.successor?.title).toBe(title);
+  for (const patch of [{ title: "Manual" }, { labels: { ...predecessor.labels, "title.auto": "manual" } }, { model: "another" }, { currentModeId: "other" }]) {
+    h.agents.set(predecessor.id, { ...predecessor, ...patch });
+    expect((await review()).state).toBe("refused");
+  }
+  expect(h.effects.archive).toEqual([]);
+});
+
+it("refuses stale provider-block actions before preparing a takeover", async () => {
+  const h = await host();
+  expect(await h.service.review({ agentId: "agent-1", bindingKey: KEY, blockedRevision: "another" })).toMatchObject({ state: "refused", message: expect.stringContaining("changed") });
+  expect(h.effects.resolve).toEqual([]);
+});

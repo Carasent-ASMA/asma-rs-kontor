@@ -135,6 +135,7 @@ export const takeoverReviewInputSchema = z.object({
   revision: z.number().int().positive().optional(),
   /** One of the review's offered profiles, for a session with no recorded chain; null keeps the earlier choice. */
   bindingKey: z.string().max(400).nullable(),
+  blockedRevision: id.optional(),
   /** A model chosen for this takeover only, instead of the chain's first available route; null or absent keeps Auto.
    *  `mode` names the successor's operating mode for this takeover when the source's own mode cannot be inherited. */
   route: z.object({ provider: id, model: id, effort: id.nullable(), mode: id.optional(), featureValues: featureValuesSchema.optional() }).strict().nullable().optional(),

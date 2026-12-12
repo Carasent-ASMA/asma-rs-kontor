@@ -486,3 +486,27 @@ describe("automatic verified replacement opening", () => {
     draw().act("a"); expect(open).toHaveBeenCalledTimes(1); expect(rpc["sessions.takeover-apply"]).toHaveBeenCalledTimes(1);
   });
 });
+
+it("keeps a blocked session until explicit confirmation even with no additional limits", async () => {
+  const draw = () => harness.current.render(() => useTakeoverRun("blocked-chat", []));
+  await draw().start([{ ...entries("1")[0]!, providerBlocked: true, updatedAt: "revision" }], null);
+  expect(rpc["sessions.takeover-review"]).toHaveBeenCalledWith({ agentId: "1", bindingKey: null, blockedRevision: "revision" });
+  expect(rpc["sessions.takeover-apply"]).not.toHaveBeenCalled();
+  expect(draw().run!.seats[0]!.held?.limits[0]).toContain("codex/gpt-6.1-sol");
+  draw().act("1");
+  await settle();
+  expect(rpc["sessions.takeover-apply"]).toHaveBeenCalledOnce();
+});
+
+it("uses only an explicitly offered binding on a blocked seat and waits for confirmation", async () => {
+  const draw = () => harness.current.render(() => useTakeoverRun("profile-chat", []));
+  rpc["sessions.takeover-review"]!.mockResolvedValueOnce(review("1", "choose", { association: { source: null, bindingKey: null, choices: [{ bindingKey: "advisor/example", chain: "first" }] } }));
+  await draw().start([{ ...entries("1")[0]!, providerBlocked: true, updatedAt: "revision" }], null);
+  draw().chooseProfile("1", "other");
+  expect(rpc["sessions.takeover-review"]).toHaveBeenCalledOnce();
+  draw().chooseProfile("1", "advisor/example");
+  await settle();
+  expect(rpc["sessions.takeover-review"]).toHaveBeenLastCalledWith({ agentId: "1", bindingKey: "advisor/example", blockedRevision: "revision" });
+  expect(draw().run!.seats[0]!.state).toBe("review");
+  expect(rpc["sessions.takeover-apply"]).not.toHaveBeenCalled();
+});

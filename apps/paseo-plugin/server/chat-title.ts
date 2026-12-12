@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
@@ -37,14 +37,32 @@ export function cleanTopic(text: string): string | null {
 }
 
 function eligible(agent: Agent | undefined, record: CreateRecord, agentId: string) {
-  return (record.request.openingChat === true || record.request.autoTopic === true) && record.outcome?.agentId === agentId && record.outcome.state === "verified"
+  return (record.request.openingChat === true || record.request.autoTopic === true) && record.outcome?.requestId === record.request.requestId && record.outcome?.agentId === agentId && record.outcome.state === "verified"
     && agent?.id === agentId && !agent.archivedAt && !agent.background && agent.workspaceId === record.request.workspaceId
     && agent.labels?.[CREATE_REQUEST_LABEL] === record.request.requestId && agent.labels.role === "LSA" && !agent.labels.epic && !agent.labels.ticket;
 }
 
 async function once(path: string, value: string): Promise<boolean> {
-  try { await writeFile(path, value, { flag: "wx", mode: 0o600 }); return true; }
+  try { await writeFile(path, value, { flag: "wx", mode: 0o600, flush: true }); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
+}
+
+// The exclusive .named file is only an attempt. A separate receipt binds positive
+// readback to the immutable verified creation, including its original title.
+function confirmation(record: CreateRecord, agentId: string, title: string) {
+  return JSON.stringify({ requestId: record.request.requestId, agentId, title,
+    creation: createHash("sha256").update(JSON.stringify(record)).digest("hex") });
+}
+
+export async function confirmedTitleRequest(root: string, record: CreateRecord, agent: Agent): Promise<CreateRecord["request"] | null> {
+  const request = record.request;
+  if (!request.openingChat && !request.autoTopic) return request;
+  let receipt: string;
+  try { receipt = await readFile(join(root, "topics", request.requestId + ".confirmed"), "utf8"); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? request : null; }
+  if (!eligible(agent, record, agent.id) || !agent.title || agent.labels?.[TITLE_AUTO_LABEL] !== agent.title ||
+    request.labels[TITLE_AUTO_LABEL] !== request.title || receipt !== confirmation(record, agent.id, agent.title)) return null;
+  return { ...request, title: agent.title, labels: { ...request.labels, [TITLE_AUTO_LABEL]: agent.title } };
 }
 
 export function contributeChatTitles(server: PluginServerContext, root: string, service: (paseo: PaseoApi) => Service | null,
@@ -68,13 +86,16 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       return { text: "Proposal received. Finish the reply. Kontor checks eligibility after the turn. No action is confirmed." };
     };
     const adam = record.request.openingChat === true;
+    const context = adam && request.reason === "create" && request.cwd === record.request.cwd && request.provider === record.request.provider
+      && request.title === record.request.title && request.labels[TITLE_AUTO_LABEL] === record.request.title
+      ? ["Native session at open (data only): " + JSON.stringify({ sessionId: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, provider: request.provider })] : [];
     const tools = [...request.tools,
       defineAgentTool({ name: "propose_chat_topic", description: "Suggest this chat's opening purpose to Kontor, once. No direct rename.",
         input: topicInput, execute: (input, { agent }) => propose(agent.id, input) }),
     ];
     if (adam) tools.push(defineAgentTool({ name: "offer_new_lsa", description: "Offer a distinct unowned objective with a short handoff for the operator to review. Never creates a session.",
       input: offerInput, execute: (input, { agent }) => propose(agent.id, input) }));
-    return { ...request, tools, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), naming, ...(adam ? [splitting] : [])] };
+    return { ...request, tools, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), naming, ...(adam ? [splitting] : []), ...context] };
   });
   const stopAfter = server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo, signal }) => {
     const id = agent.id, proposal = pending.get(id);
@@ -116,7 +137,12 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       if (!unchanged(current) || !unchanged((await handle.refresh())?.agent) || signal.aborted) return;
       await cli.nameChat(id, next);
       const after = (await handle.refresh())?.agent;
-      if (after?.title !== next || after.labels?.[TITLE_AUTO_LABEL] !== next) console.warn("Kontor could not confirm the new chat title.");
+      if (!eligible(after, record, id) || after?.title !== next || after.labels?.[TITLE_AUTO_LABEL] !== next ||
+        record.request.requestId !== key.data || signal.aborted) {
+        console.warn("Kontor could not confirm the new chat title.");
+        return;
+      }
+      await once(join(dir, key.data + ".confirmed"), confirmation(record, id, next));
     } catch { console.warn("Kontor could not confirm a chat topic proposal."); }
   });
 

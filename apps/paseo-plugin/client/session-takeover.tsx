@@ -32,6 +32,9 @@ export type SeatResult = {
   readonly model: string | null;
   readonly navigationOutcome?: TakeoverOutcome;
   readonly reviewId: string | null; readonly next: TakeoverOutcome["next"];
+  readonly blockedRevision?: string;
+  readonly profiles?: TakeoverReview["association"]["choices"];
+  readonly profile?: string;
   /** A `review` seat's exact review: the limits it states beyond what was shown, and what confirming it sends back unchanged. */
   readonly held?: { readonly revision: number; readonly digest: string; readonly limits: readonly string[] } | null;
 };
@@ -141,11 +144,19 @@ export function useTakeoverRun(hostId: string, disclosed: readonly string[], onF
     let answer: TakeoverReview;
     // The review schema names the mode `mode`; the picker's own choice keeps it as `modeId` between operations.
     const chosen = route && { provider: route.provider, model: route.model, effort: route.effort, ...(route.modeId ? { mode: route.modeId } : {}), featureValues: route.featureValues };
-    try { answer = await review({ agentId: seat.id, bindingKey: null, ...(chosen ? { route: chosen } : {}) }); }
+    try { answer = await review({ agentId: seat.id, bindingKey: seat.profile ?? null, ...(seat.blockedRevision ? { blockedRevision: seat.blockedRevision } : {}), ...(chosen ? { route: chosen } : {}) }); }
     catch (error) { return { ...seat, state: "kept", line: KEPT, detail: `Kontor could not review this takeover (${failure(error)}). Nothing was sent.`, next: "review" }; }
+    if (answer.agentId !== seat.id) return { ...seat, state: "kept", line: KEPT, detail: "The review names another session.", next: "none" };
+    if (seat.blockedRevision && answer.state === "choose" && !chosen)
+      return { ...reviewResult(seat, answer), profiles: answer.association.choices };
     if (answer.state !== "ready" || !answer.digest) return reviewResult(seat, answer);
     const reviewed = { ...seat, model: answer.successor ? modelAlias(answer.successor.model) : null, reviewId: answer.reviewId };
     const unseen = answer.limits.filter((limit) => !disclosed.includes(limit));
+    if (seat.blockedRevision) {
+      const next = answer.successor;
+      if (!next) return { ...seat, state: "kept", line: KEPT, detail: "No replacement was confirmed.", next: "none" };
+      unseen.unshift(`Provider blocked. Continue on ${next.provider}/${next.model} · ${next.effort ?? "default effort"} · ${next.mode ?? "mode unknown"}? ${TAKEOVER_EFFECTS}`);
+    }
     if (unseen.length) return { ...reviewed, state: "review", line: "Review needed · Original kept", detail: answer.message, next: "review", held: { revision: answer.revision, digest: answer.digest, limits: unseen } };
     return confirm(reviewed, { reviewId: answer.reviewId, revision: answer.revision, digest: answer.digest });
   };
@@ -170,11 +181,17 @@ export function useTakeoverRun(hostId: string, disclosed: readonly string[], onF
   return {
     run, busy: takeoverBusy(hostId),
     /** Starts a new run, or answers why not without touching the host's run; the check and the start share one turn. */
-    start: async (entries: readonly Pick<DirectoryEntry, "id" | "title">[], route: TakeoverRoute): Promise<string | null> => {
+    start: async (entries: readonly (Pick<DirectoryEntry, "id" | "title" | "providerBlocked"> & Partial<Pick<DirectoryEntry, "updatedAt">>)[], route: TakeoverRoute): Promise<string | null> => {
       const busy = takeoverBusy(hostId);
       if (busy) return busy;
-      await go(entries.map((entry) => ({ id: entry.id, title: entry.title, state: "queued", line: "Queued", detail: null, model: null, reviewId: null, next: "review" })), route);
+      await go(entries.map((entry) => ({ id: entry.id, title: entry.title, ...(entry.providerBlocked && entry.updatedAt ? { blockedRevision: entry.updatedAt } : {}), state: "queued", line: "Queued", detail: null, model: null, reviewId: null, next: "review" })), route);
       return null;
+    },
+    chooseProfile: (id: string, profile: string) => {
+      const now = idle();
+      const seat = now?.seats.find(s => s.id === id);
+      if (!now || now.route || !seat?.profiles?.some(p => p.bindingKey === profile) || seat.state !== "kept") return;
+      void go(now.seats.map(s => s === seat ? { ...s, profiles: undefined, profile, next: "review" } : s), null, new Set([id]));
     },
     retry: () => { const now = idle(); if (now) void go(now.seats, now.route); },
     /** Check, Finish or Confirm one seat of this host's run, leaving every other seat as it is. */
@@ -213,7 +230,7 @@ const ICONS: Record<SeatState, [string, "statusSuccess" | "statusWarning" | "sta
  * Board D3: one result per seat, Close LEFT and Retry remaining RIGHT; continued seats are never restarted. A seat that
  * needs its own step says so with its button: Check, Finish, or Decline and Confirm under the limits it lists.
  */
-export function TakeoverResults({ run, colors, onClose, onRetry, onSeat, onDecline }: { run: TakeoverRun; colors: Colors; onClose: () => void; onRetry: () => void; onSeat: (id: string) => void; onDecline: (id: string) => void }) {
+export function TakeoverResults({ run, colors, onClose, onRetry, onSeat, onProfile, onDecline }: { onProfile?: (id: string, key: string) => void; run: TakeoverRun; colors: Colors; onClose: () => void; onRetry: () => void; onSeat: (id: string) => void; onDecline: (id: string) => void }) {
   const remaining = run.seats.filter(retryable).length, muted = { color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 } as const;
   const button = (testID: string, label: string, spoken: string, onPress: () => void) => <Pressable key={testID} testID={testID} accessibilityRole="button" accessibilityLabel={spoken} disabled={run.running}
     aria-disabled={run.running || undefined} accessibilityState={{ disabled: run.running }} onPress={onPress} style={{ minHeight: 44, justifyContent: "center", opacity: run.running ? 0.5 : 1 }}>
@@ -238,6 +255,7 @@ export function TakeoverResults({ run, colors, onClose, onRetry, onSeat, onDecli
             <Text style={{ color: colors.foreground, fontSize: 12 }}>{seat.line}</Text>
             {/* The whole reason, wrapped: why the original was kept and why Retry leaves the seat out are read here, not only spoken. */}
             {seat.detail ? <Text style={muted}>{seat.detail}</Text> : null}
+            {onProfile && seat.profiles?.map(p => button(`profile-${seat.id}-${p.bindingKey}`, `Review ${p.chain} · ${p.bindingKey}`, `Review ${p.chain} for ${seat.title}`, () => onProfile(seat.id, p.bindingKey)))}
             {seat.held ? <View testID={`takeover-limits-${seat.id}`} role="list" accessibilityLabel="Limits to review" style={{ gap: 2 }}>
               {seat.held.limits.map((limit) => <Text key={limit} role="listitem" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{`• ${limit}`}</Text>)}
             </View> : null}
