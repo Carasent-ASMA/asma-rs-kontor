@@ -692,7 +692,9 @@ route in the form's notes and where its rows would be.
   switcher opens **Overview** for all projects, as do **Open Kontor** and
   **Back to Kontor**. To carry the current filter and search into the full
   session list, choose **Filter → Open in Sessions**. **Archived sessions**
-  continues to open the archived list.
+  shows the host total before search. Opening Filter reads the difference
+  between two first-page totals, with and without archived sessions. It shows
+  **…** while reading and **—** if unavailable. Selecting it keeps the search.
 - **Layout.** ListTree (grouped) and List (flat) sit beside the search and use
   the saved Sessions layout; the tree is Kontor's own organization tree with its
   groups opened. **Last visited** and **Last activity** are always one list and
@@ -858,6 +860,9 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   unreadable path (including a dangling symlink in any component) keeps it off.
   The sheet says why. The file is read on every request and never written by
   the plugin.
+  When the opening workspace or project has no desk, New lead loads the
+  models for the first listed desk shown in the form. An explicit choice
+  of desk never falls back to another desk.
   Submitting **New lead** creates one Adam lead in the desk's lead
   workspace. Ad hoc is LSA-only and lands in `ADHOC`; From Jira ticket puts an
   `LSA` or `TPM` in `LSA` or `TPM`. A missing lead workspace is created on the

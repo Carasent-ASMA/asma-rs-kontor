@@ -12,7 +12,7 @@ const model = vi.hoisted(() => ({
   stores: {} as Record<string, HookStore>,
   rpc: {} as Record<string, ReturnType<typeof vi.fn>>,
   operationCallbacks: [] as Array<{ onOpenTakeover?: (outcome: import("../shared/session-lifecycle").TakeoverOutcome) => import("../client/session-actions").OpenSessionResult }>,
-  focusControl: vi.fn(),
+  focusControl: vi.fn(), list: vi.fn(),
   platform: "web",
   hosts: [] as { serverId: string; label: string; status: string }[],
   toast: { error: vi.fn(), show: vi.fn() },
@@ -52,7 +52,7 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   useSyncExternalStore: <T,>(_subscribe: unknown, read: () => T) => read() }));
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", View: "View", Text: "Text",
   Pressable: "Pressable", Image: "Image", PanResponder: { create: () => ({ panHandlers: {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } }));
-vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => model.rpc[contract.name], useHosts: () => model.hosts, useSettings: () => model.settings, getPaseoClient: () => ({}) }));
+vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => model.rpc[contract.name], useHosts: () => model.hosts, useSettings: () => model.settings, getPaseoClient: () => ({ agents: { list: model.list } }) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon", ScrollView: "ScrollView", useToast: () => model.toast,
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }), copyText: (text: string) => model.copyText(text) }));
 vi.mock("../client/mobile-filters", () => ({ focusControl: model.focusControl }));
@@ -147,6 +147,7 @@ beforeEach(async () => {
   model.unmount();
   model.slots = []; model.cursor = 0; model.effect = 0; model.deps = []; model.stores = {};
   model.focusControl.mockClear();
+  model.list.mockReset().mockResolvedValue({ pageInfo: {} });
   model.platform = "web";
   model.hosts = [{ serverId: "host-a", label: "Host A", status: "online" }];
   model.toast = { error: vi.fn(), show: vi.fn() };
@@ -710,6 +711,41 @@ describe("Start or switch sheet", () => {
     expect(s.onOpen).not.toHaveBeenCalled();
   });
 
+  it("reads only the host totals when Filter opens and keeps the archive search separate", async () => {
+    model.list.mockImplementation(async ({ filter }) => ({ pageInfo: { totalCount: filter.includeArchived ? 7877 : 723, hasMore: true } }));
+    const s = sheet();
+    expect(model.list).not.toHaveBeenCalled();
+    choose(s, "kontor-switch-more");
+    const count = () => byTestId(s.tree, "kontor-switch-more-archived")?.props.count;
+    expect(count()).toBe("…");
+    await settle(); s.render();
+    expect(count()).toBe("7154");
+    search(s, "route");
+    expect(count()).toBe("7154");
+    expect(model.list).toHaveBeenCalledTimes(2);
+    for (const [request] of model.list.mock.calls) {
+      expect(request.page).toEqual({ limit: 1 });
+      expect(request.subscribe).toBeUndefined();
+    }
+    press(byTestId(s.tree, "kontor-switch-more-archived"));
+    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "all", query: "route", membership: "archived" });
+  });
+
+  it.each([[0, 0, "0"], [9, 10, "—"], [undefined, 3, "—"], [3, null, "—"]])("handles archive totals %s and %s", async (all, active, expected) => {
+    model.list.mockImplementation(async ({ filter }) => ({ pageInfo: { totalCount: filter.includeArchived ? all : active } }));
+    const s = sheet();
+    choose(s, "kontor-switch-more");
+    await settle(); s.render();
+    expect(byTestId(s.tree, "kontor-switch-more-archived")?.props.count).toBe(expected);
+  });
+
+  it("keeps the archive action available offline without asking for totals", () => {
+    const s = sheet({ hostStatus: "offline" });
+    choose(s, "kontor-switch-more");
+    expect(model.list).not.toHaveBeenCalled();
+    expect(byTestId(s.tree, "kontor-switch-more-archived")?.props.count).toBe("—");
+  });
+
   it("opens More with the other states and archived sessions; Archived hands Kontor the search in archived membership", () => {
     const s = sheet();
     expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
@@ -908,6 +944,24 @@ describe("Start or switch sheet", () => {
     (s.tree[0]!.props.onClose as () => void)();
     await settle();
     expect(model.focusControl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([{ workspaceId: "regular-workspace" }, { projectId: "regular-project" }])("loads the displayed desk's models when the initial context has no desk (%o)", async (initialScope) => {
+    const read = model.rpc["sessions.create-options"]!;
+    read.mockResolvedValueOnce({ ...OPTIONS, catalogProjectId: null, providers: [] });
+    const s = sheet({ initialScope });
+    await settle(); s.render();
+    expect(read.mock.calls).toEqual([[initialScope], [{ projectId: "prj-adam" }]]);
+    choose(s, "kontor-switch-new-lead");
+    const form = s.tree.find((node) => node.type === NewLsaForm)!;
+    expect(form.props.options).toMatchObject({ status: "ready", options: OPTIONS });
+    // An explicit desk disappearing during a refresh must never switch the lead to another desk.
+    read.mockResolvedValueOnce({ ...OPTIONS, catalogProjectId: null, providers: [] });
+    (form.props.onRefresh as (scope: object) => void)({ projectId: "missing" });
+    s.render(); await settle(); s.render();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenLastCalledWith({ projectId: "missing" });
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
   it("offers New lead only after the host's options say it is on, and opens the form in place", async () => {

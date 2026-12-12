@@ -75,10 +75,10 @@ Object.assign(rows[0].agent,{status:'running'});Object.assign(rows[1].agent,{att
 if(query.get('family')){rows.push(page('fam-parent','Family lead'),page('fam-child','Family worker'));rows[rows.length-1].agent.status='running';}
 const kids=id=>rows.filter(row=>id==='fam-parent'&&row.agent.id==='fam-child'&&row.agent.archivedAt===null).map(({agent})=>({id:agent.id,title:agent.title,status:agent.status,workspaceId:agent.workspaceId}));
 const list=async(options={})=>{window.fixture.inventoryCalls.push(options);const visible=rows.filter(row=>options.filter?.includeArchived===true||row.agent.archivedAt===null);
- if(options.subscribe){const limit=options.page?.limit??200,entries=visible.slice(0,limit);const snapshot={requestId:'fixture',subscriptionId:'sub-1',entries,pageInfo:{hasMore:visible.length>entries.length,nextCursor:visible.length>entries.length?String(entries.length):null,prevCursor:null}};
+ if(options.subscribe){const limit=options.page?.limit??200,entries=visible.slice(0,limit);const snapshot={requestId:'fixture',subscriptionId:'sub-1',entries,pageInfo:{totalCount:visible.length,hasMore:visible.length>entries.length,nextCursor:visible.length>entries.length?String(entries.length):null,prevCursor:null}};
   return {...snapshot,subscription:{subscriptionId:'sub-1',ready:Promise.resolve(snapshot),subscribe:observer=>{window.fixture.observers.push(observer);observer.snapshot();return()=>{};},release:async()=>{}}};}
  const start=Number(options.page?.cursor??0),end=start+(options.page?.limit??200);
- return {requestId:'fixture',entries:visible.slice(start,end),pageInfo:{hasMore:end<visible.length,nextCursor:end<visible.length?String(end):null,prevCursor:null}};};
+ return {requestId:'fixture',entries:visible.slice(start,end),pageInfo:{totalCount:visible.length,hasMore:end<visible.length,nextCursor:end<visible.length?String(end):null,prevCursor:null}};};
 const now=Date.now(); recordVisit(HOST,'dup-1',now-120000); recordVisit(HOST,'dup-2',now-60000);
 const catalog={enabled:true,disabledReason:null,pending:null,notes:[],catalogProjectId:'project-adam',issues:[],jiraProblem:null,
  desks:[{projectId:'project-adam',project:'DESK • ADAM',desk:'ADAM',kind:'adam',cwd:'/fixture/project-adam',lead:{ADHOC:'wks-adhoc',LSA:'wks-lsa',TPM:'wks-tpm'}}],profile:null,
@@ -87,7 +87,9 @@ window.fixture={archiveMode:'confirmed',hostStatus:'online',hostListeners:new Se
  client:hostId=>{if(hostId!==HOST)throw new Error('Unexpected host '+hostId);return {agents:{list}};},
  recent:()=>readRecent(HOST).record.visits.map(visit=>visit.id),
  rpc:async(name,input)=>{window.fixture.calls.push({name,input});
-  if(name==='sessions.create-options'){await new Promise(resolve=>setTimeout(resolve,10));return catalog;}
+  if(name==='sessions.create-options'){await new Promise(resolve=>setTimeout(resolve,10));
+    if(query.has('outside')&&input.workspaceId)return {...catalog,catalogProjectId:null,providers:[]};
+    return catalog;}
   if(name==='sessions.create-features')return {features:[],problem:null};
   if(name==='sessions.navigator-capabilities'){const no={supported:false,reason:'Not offered by this fixture host.'};return {usageTotals:no,summaries:no,draftAttach:no,takeover:no,takeoverBulk:no,takeoverRoute:no};}
   if(name==='sessions.create'){await new Promise(resolve=>setTimeout(resolve,120));return {requestId:input.requestId,state:'verified',title:'LSA • ADHOC • '+input.topic,agentId:'fixture-created-exact',workspaceId:'wks-adhoc',message:'Created and verified.',differences:[],persona:'supported',checkedAt:new Date().toISOString()};}
@@ -619,6 +621,21 @@ async function run(name, test) {
         const now = await state(page);
         assert.deepEqual(now.screens, []); assert.deepEqual(now.opens, []); assert.deepEqual(now.toasts, []);
         return { observation };
+      } finally { await context.close(); }
+    });
+    for (const width of [320, 390, 1440]) await run(`${width}-archive-count-and-outside-desk`, async () => {
+      const { page, context } = await pageFor(width, 'dark', '&outside=1');
+      try {
+        await page.getByTestId('kontor-switch-more').click();
+        const archived = page.getByTestId('kontor-switch-more-archived');
+        await expect(archived).toHaveAttribute('aria-label', 'Archived sessions, 1');
+        await expect(archived).toContainText('1');
+        await archived.screenshot({ path: path.join(output, `archived-${width}.png`) });
+        await page.getByTestId('kontor-switch-more').click();
+        await page.getByRole('button', { name: 'New lead', exact: true }).click();
+        await chooseModel(page);
+        const calls = await page.evaluate(() => window.fixture.calls.filter(call => call.name === 'sessions.create-options'));
+        assert.deepEqual(calls.map(call => call.input), [{ workspaceId: 'wks-adam' }, { projectId: 'project-adam' }]);
       } finally { await context.close(); }
     });
     await run('1440-desk-inference-from-workspace', async () => {

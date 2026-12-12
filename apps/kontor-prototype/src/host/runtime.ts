@@ -93,7 +93,7 @@ function listAgents(options: { filter?: { includeArchived?: boolean }; page?: { 
   const result: Record<string, unknown> = {
     requestId: `req_${Date.now()}`,
     entries: page.map((value) => ({ agent: value.agent, project: value.project })),
-    pageInfo: { hasMore, nextCursor: hasMore ? String(start + limit) : null },
+    pageInfo: { hasMore, nextCursor: hasMore ? String(start + limit) : null, totalCount: all.length },
   };
   if (options.subscribe) {
     let observer: Observer | null = null;
