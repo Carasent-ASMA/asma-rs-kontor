@@ -92,6 +92,14 @@ describe("server entry floor mode", () => {
     registered.cleanup();
   });
 
+  it("registers title edits and in-place provider switches once alongside replacement", () => {
+    const started = start();
+    for (const name of ["sessions.rename", "sessions.provider-switch", "sessions.takeover-apply"]) {
+      expect(started.handlers.filter(item => item === name)).toHaveLength(1);
+    }
+    started.cleanup();
+  });
+
   it("registers the independent capacity reads once without account controls", () => {
     const started = start();
     expect(started.handlers.filter(name => name.startsWith("capacity."))).toEqual(["capacity.usage", "capacity.routing", "capacity.history", "capacity.timeline", "capacity.providers", "capacity.stats"]);
