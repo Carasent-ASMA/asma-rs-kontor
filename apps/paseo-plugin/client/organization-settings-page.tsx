@@ -27,7 +27,7 @@ function sourceSummary(read: SourceRead, colors: Colors) {
   const full = `${read.source.title} · ${read.status} · ${read.source.kind === "jira" ? "Historical Jira snapshot" : read.source.revisionKind}. ${read.source.kind === "jira" ? `Observed ${read.jiraHistory?.generated ?? "Unknown"} · not live` : `Read ${read.readAt}`}`;
   return <Text selectable accessibilityLabel={full} style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>{parts.filter(Boolean).join(" · ")}</Text>;
 }
-export function OrganizationSettingsPage({ state, colors, entries, workspaces, sources, reads, sourceError, teamsSnapshots = {}, teamsErrors = {}, sourcesAvailable = false, refresh, onOpenTeams, keyboard, kontord = kontordSentence(null) }: {
+export function OrganizationSettingsPage({ state, colors, entries, workspaces, sources, reads, sourceError, teamsSnapshots = {}, teamsErrors = {}, sourcesAvailable = false, refresh, onOpenTeams, keyboard, capacity, kontord = kontordSentence(null) }: {
   state: OrganizationSettingsState; colors: Colors; entries: readonly DirectoryEntry[];
   sources: readonly ReadSourceSummary[]; sourceError: string | null; refresh: () => void;
   workspaces: readonly OrganizationWorkspace[];
@@ -39,6 +39,7 @@ export function OrganizationSettingsPage({ state, colors, entries, workspaces, s
   onOpenTeams?: () => void;
   /** The Keyboard card, kept in its own settings document. */
   keyboard?: ReactNode;
+  capacity?: ReactNode;
   /** What kontor.status observed on this host; unknown when absent. */
   kontord?: string;
 }) {
@@ -57,6 +58,7 @@ export function OrganizationSettingsPage({ state, colors, entries, workspaces, s
     if (draft) setDraft({ ...draft, values: { ...draft.values, ...patch } });
   };
   return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 12, paddingBottom: 32, gap: 12, width: "100%", maxWidth: 820, alignSelf: "center" }}>
+    {capacity}
     <Card title="Presentation and associations" colors={colors}>
       <Copy colors={colors} muted small>Shared by every client of this host.{draft ? " Changes apply only after Save." : ""}</Copy>
       {/* Saved and not editing: the revision is in the summary's label; any other state is shown. */}

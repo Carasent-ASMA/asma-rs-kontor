@@ -1,3 +1,4 @@
+import { Capacity } from "./ai-capacity";
 import { backgroundUnavailable, sessionStateCounts, type SessionStateCount } from "./session-state-counts";
 import { providerBlockedView, type ProviderRefusalReads } from "./provider-blocked-filter";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
@@ -3163,6 +3164,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       <ScrollView testID="sessions-details-lines" {...(pageDocument() ? { tabIndex: 0, role: "region", accessibilityLabel: "Model, reported usage, timing and placement" } as const : {})}
         onFocus={() => setDetailsLinesFocused(true)} onBlur={() => setDetailsLinesFocused(false)}
         style={{ flexGrow: 0, flexShrink: 1, borderRadius: 6, ...(detailsLinesFocused ? { outlineColor: colors.accent, outlineStyle: "solid", outlineWidth: 2 } as const : null) }}>
+        <Capacity hostId={host.id} online={hostOnline} colors={colors} session={{ entry: detailsEntry, entries: availability.entries,
+          onOpen: navigation && state.live ? entry => { closeDetails(); handleOpen(entry); } : undefined }} />
         <SessionUsageLines entry={detailsEntry} colors={colors} stale={showBanner} />
         <SessionDetailSection title="Session totals" values={[totalsDetail(rowTotals.get(detailsEntry.id))]} colors={colors} />
         <SessionDetailSection title="Timing" colors={colors}>

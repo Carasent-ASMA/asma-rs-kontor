@@ -1,3 +1,4 @@
+import { Capacity } from "./ai-capacity";
 import type { TakeoverOutcome } from "../shared/session-lifecycle";
 import { SummaryAttachmentHelp } from "./summary-attachments";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
@@ -520,7 +521,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const detailsEntry = detailsId === null ? null : entries.find((entry) => entry.id === detailsId) ?? null;
   const layers = <>
     {ops.layer}
-    {detailsEntry ? <SwitchDetails entry={detailsEntry} colors={colors} clock={clock} opened={opened.get(detailsEntry.id) ?? null} totals={totals.get(detailsEntry.id) ?? null}
+    {detailsEntry ? <SwitchDetails capacity={<Capacity hostId={hostId} online={hostStatus === "online"} colors={colors}
+      session={{ entry: detailsEntry, entries, onOpen: canOpen && directory.live ? entry => { setDetailsId(null); onOpen(entry); } : undefined }} />}
+      entry={detailsEntry} colors={colors} clock={clock} opened={opened.get(detailsEntry.id) ?? null} totals={totals.get(detailsEntry.id) ?? null}
       stale={freshness !== "Live"} onClose={() => setDetailsId(null)} /> : null}
     {archive.family ? <ArchiveChildrenDialog entry={archive.family} lifecycle={archive.lifecycle} colors={colors} online={hostStatus === "online"} onClose={archive.closeFamily}
       onArchive={(review) => { archive.confirmFamily(review); setBulkOpen("run"); }} /> : null}
@@ -536,12 +539,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
 }
 
 /** Board C1's Details for a switcher row: its full values, read-only. Kontor's own Details adds placement, plan and retirement. */
-function SwitchDetails({ entry, colors, clock, opened, totals, stale, onClose }: {
-  entry: DirectoryEntry; colors: Colors; clock: Clock; opened: number | null; totals: SessionTotals | null; stale: boolean; onClose: () => void;
+function SwitchDetails({ capacity, entry, colors, clock, opened, totals, stale, onClose }: {
+  capacity: ReactNode; entry: DirectoryEntry; colors: Colors; clock: Clock; opened: number | null; totals: SessionTotals | null; stale: boolean; onClose: () => void;
 }) {
   return <OperationSheet testID="kontor-switch-details" title="Details" subtitle={entry.title} colors={colors} onClose={onClose}
     footer={<SheetFooter colors={colors} secondary={{ testID: "kontor-switch-details-close", label: "Close", accessibilityLabel: `Close details: ${entry.title}`, onPress: onClose }} />}>
     <SessionDetailSection title="Session" colors={colors} values={[{ label: "Title", value: entry.title }, { label: "Session ID", value: entry.id }, ...rowTimeLines(entry, opened, clock)]} />
+    {capacity}
     <SessionUsageLines entry={entry} colors={colors} stale={stale} />
     <SessionDetailSection title="Session totals" values={[totalsDetail(totals)]} colors={colors} />
     <SessionDetailSection title="Native status and availability" values={sessionRowDetails(entry)} colors={colors} />

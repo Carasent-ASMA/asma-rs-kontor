@@ -1,6 +1,7 @@
 import { contributeProceduralTakeover } from "./server/procedural-takeover";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeVendorUsage } from "./server/vendor-usage";
+import { contributeCapacity } from "./server/ai-capacity";
 import { contribute, contributePlacement } from "./server/hooks";
 import { readFloor, reportFloor } from "./server/floor";
 import { organizationSettings } from "./shared/organization";
@@ -38,6 +39,7 @@ export default function plugin(server: PluginServerContext): () => void {
   });
   contributeSessionPromotion(server);
   contributeVendorUsage(server);
+  contributeCapacity(server);
   contributeSessionSummaries(server, { capabilities: readInstalledNavigatorCapabilities });
   server.registerSettings(keyboardSettings);
   server.handle(readTeamsSource, (input) => {

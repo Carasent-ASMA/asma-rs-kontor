@@ -9,6 +9,40 @@ The manifest requires Paseo `>=0.19.1`, with no upper version bound. Older
 versions are unsupported. Features still require their runtime capabilities;
 meeting the version floor alone does not qualify every feature.
 
+## AI capacity
+
+Open **AI capacity** in **Overview** or **More → Settings**. The card covers
+the current Paseo host across all projects. Expand it for the remaining
+percentage, reset in local time and freshness of each reported window.
+**Session account** in **Details** in Sessions and Start or switch shows
+only reports Paseo associates with that exact session. Session token totals
+remain separate.
+
+- A report can describe a model or a special limit. Several reports can share
+  a provider. Counts describe reports and windows. They cannot predict whether
+  a chat can use an account. An unknown window never counts as empty.
+- The card marks readings stale after 15 minutes, after a reported reset or
+  when the source signals a cached fallback. Missing or future observation
+  times leave freshness unknown. A stale percentage is a historical reading.
+  **Read again** asks for the host snapshot without forcing a provider refresh.
+  Refresh manual sources in Paseo.
+- The host SDK's `listUsageReports` supplies account reports and the exact
+  agent filter via the optional public Node connector. It uses the existing
+  server-selected `paseoHost` only on loopback and checks the daemon identity
+  before and after reading. Without this capability, the host view can use
+  `providers.listUsage()` with partial coverage and numbered rows. This fallback
+  cannot determine session accounts. Unknown sources and malformed rows are
+  excluded and flagged. Reads cover up to 100 reports and 32 windows per report.
+- Report and account references conceal private labels and change on worker
+  restart. They are separate even when quotas coincide. The plugin stores no
+  reports and makes no account, provider, model or routing changes.
+- The optional ZeroSub v1 state read runs separately when expanded. In a
+  pending move the live account is still `pendingAccountId`, with `accountId`
+  as the destination. Details checks the last 100 canonical timeline entries
+  for ZeroSub v1 switch events. A continuation requires an explicit
+  `continuedIn.agentId` and a matching session in the live directory. A
+  follow-up alone does not establish a continuation.
+
 ## Native Tokenomics reports
 
 Open **More → Tokenomics** in the existing Kontor screen. This read-only native

@@ -1,4 +1,6 @@
 import { tokenomicsRpc } from "../fixtures/tokenomics";
+import { capacityFixture } from "../fixtures/ai-capacity";
+import type { CapacityScope } from "../../../paseo-plugin/shared/ai-capacity";
 import type { PaseoApi } from "@getpaseo/client";
 import { DEFAULT_ORGANIZATION_SETTINGS, organizationSettingsSchema, type OrganizationSettings } from "../../../paseo-plugin/shared/organization";
 import { DEFAULT_KEYBOARD_SETTINGS, keyboardSettingsSchema, type KeyboardSettings } from "../../../paseo-plugin/shared/keyboard";
@@ -169,6 +171,11 @@ const createRpc = fixtureCreate(scenario.inventory === "integration" || scenario
 export async function invokeRpc(method: string, input: unknown): Promise<unknown> {
   await new Promise((resolve) => setTimeout(resolve, 60));
   if (hostStatus !== "online") throw new Error("Prototype host is offline (simulated).");
+  if (method.startsWith("capacity.")) {
+    const scope = input as CapacityScope;
+    if (scope.hostId !== HOST_ID || scenario.id !== "integrated-review") return { ...scope, status: "unavailable" };
+    return capacityFixture(method, scope, params.get("capacity"));
+  }
   if (method === "sessions.create-options" || method === "sessions.create" || method === "sessions.create-check" || method === "sessions.create-features") return createRpc(method, input);
   // Explicit fixture-only pending read: the real hook must keep missing counts unknown.
   if (method === "sessions.usage-totals" && params.get("usage") === "pending") return new Promise(() => {});
