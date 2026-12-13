@@ -170,7 +170,7 @@ describe("contributeSessionRename", () => {
     expect(f.update).not.toHaveBeenCalled();
   });
 
-  it.each(["Route review", "A • B • C", "Review • ADHOC • Notes", "LSA • Personal • Notes"])("leaves %s free-form", async (title) => {
+  it.each(["Route review", "Garden • Plans"])("leaves %s free-form", async (title) => {
     const f = fixture({ title });
     await expect(f.call({ title: "Completely new name" })).resolves.toMatchObject({ title: "Completely new name" });
     expect(f.update).toHaveBeenCalledExactlyOnceWith(AGENT, { name: "Completely new name" });
@@ -185,9 +185,16 @@ describe("contributeSessionRename", () => {
     expect(f.update).toHaveBeenCalledExactlyOnceWith(AGENT, { name: title });
   });
 
-  it("does not let a plain session impersonate a system title", async () => {
+  it.each(["REV A • ASMA-123 • Review", "REV B•ADHOC•Notes", "LSA • Personal • Notes", "A • B • C"])("protects both displayed identifiers in %s", async title => {
+    const f = fixture({ title });
+    await expect(f.call({ title: "QA • ADHOC • New" })).rejects.toThrow("Keep");
+    await expect(f.call({ title: "Plain" })).rejects.toThrow("Keep");
+    expect(f.update).not.toHaveBeenCalled();
+  });
+
+  it.each([NEXT, "LSA•ADHOC•Notes", "REV A • TEST-1 • Review"])("does not let a plain session impersonate a system title %s", async title => {
     const f = fixture({ title: "Plain" });
-    await expect(f.call({ title: NEXT })).rejects.toThrow("system");
+    await expect(f.call({ title })).rejects.toThrow("system");
     expect(f.update).not.toHaveBeenCalled();
   });
 

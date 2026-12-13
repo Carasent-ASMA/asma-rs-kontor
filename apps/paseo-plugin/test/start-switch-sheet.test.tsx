@@ -947,6 +947,20 @@ describe("Start or switch sheet", () => {
     expect(model.focusControl).toHaveBeenCalledTimes(2);
   });
 
+  it("shows a disabled New chat while the multi-host sidebar checks the installation", async () => {
+    model.hosts.push({ serverId: "host-b", status: "online", label: "B" });
+    let finish!: (value: string) => void;
+    model.rpc["projects.host"] = vi.fn(() => new Promise<string>(resolve => { finish = resolve; }));
+    const s = sheet({ sidebar: true });
+    await settle(); s.render();
+    expect(byTestId(s.tree, "kontor-switch-new-chat")?.props).toMatchObject({ disabled: true, onPress: undefined, accessibilityState: { busy: true } });
+    expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
+    expect(rowIds(s.tree)).toEqual([]);
+    finish("host-a"); await settle(); s.render(); await settle(); s.render();
+    expect(byTestId(s.tree, "kontor-switch-new-chat")?.props.disabled).toBe(false);
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
   it("blocks a sidebar tied to another installation before reading the new lead catalog", async () => {
     model.hosts.push({ serverId: "host-b", status: "online", label: "B" });
     model.rpc["projects.host"] = vi.fn(async () => "host-b");

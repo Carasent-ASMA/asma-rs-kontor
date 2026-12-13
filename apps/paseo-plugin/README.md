@@ -1067,9 +1067,10 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   stay as typed; blank and multi-line titles are refused. A title that moved
   while the editor was open is shown, never overwritten, and a duplicate save
   is answered from the verified readback instead of being sent twice. Only
-  the name changes. For system titles, the role and scope appear above
-  the editor as read-only text. Only the topic is editable. Plain titles
-  cannot assign system identifiers. Manual and automatic writes are serialized per session on the
+  the name changes. For titles with two bullet separators, the first two
+  fields appear above the editor as read-only text. Only the topic is
+  editable. Plain titles cannot assign system identifiers. Manual and
+  automatic writes are serialized per session on the
   server and each revalidates inside that queue, so an automatic write that
   lands second stands down instead of overwriting the manual title.
   Archived sessions keep their recorded title.

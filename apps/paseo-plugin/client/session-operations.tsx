@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, type ComponentRef } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { readCreateOptions, TITLE_SEPARATOR, type CreateOptions } from "../shared/session-create";
+import { readCreateOptions, type CreateOptions } from "../shared/session-create";
 import { manualTitleProblem, renameSession, titlePrefix, titleProblem } from "../shared/session-rename";
 import { readSwitchCapability, switchProvider } from "../shared/session-switch";
 import type { NavigatorCapability, SummaryRevision } from "../shared/session-navigator";
@@ -116,7 +116,7 @@ function SwitchSheet({ source, colors, compact, onDone, onSwitched }: { source: 
 function TitleEditor({ source, colors, onDone, onSaved }: { source: DirectoryEntry; colors: Colors; onDone: () => void; onSaved: (title: string) => void }) {
   const rename = useRpc(renameSession);
   const prefix = titlePrefix(source.title);
-  const identity = prefix.slice(0, -TITLE_SEPARATOR.length);
+  const identity = prefix.slice(0, prefix.lastIndexOf("•")).trimEnd();
   const [draft, setDraft] = useState(source.title.slice(prefix.length));
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);

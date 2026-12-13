@@ -472,7 +472,7 @@ describe("useSessionOperations title editor", () => {
     return () => harness.current.render(() => (element.type as (props: unknown) => unknown)(element.props)) as unknown as EditorElement[];
   };
 
-  it.each(["LSA • ADHOC", "SWE • ASMA-123", "AUD • TEST-0001"])("shows %s outside the editable topic and preserves the exact identifiers", async identity => {
+  it.each(["LSA • ADHOC", "SWE • ASMA-123", "AUD • TEST-0001", "REV A • ADHOC", "REV B • TEST-4"])("shows %s outside the editable topic and preserves the exact identifiers", async identity => {
     const rename = host.rpc["sessions.rename"] = vi.fn(async (input: { title: string }) => ({ ...input, serverId: "srv-1" }));
     const source = { ...A, title: identity + " • Garden • Plans" };
     const draw = openEditor(await mount(), source);
@@ -486,6 +486,18 @@ describe("useSessionOperations title editor", () => {
     input.props.onChangeText("  Spring • Hage  ");
     byTestID(draw(), "session-title-save").props.onPress();
     expect(rename).toHaveBeenCalledExactlyOnceWith({ agentId: A.id, expectedTitle: source.title, title: identity + " • Spring • Hage" });
+    await settle();
+  });
+
+  it("preserves compact bullet spacing on save", async () => {
+    const rename = host.rpc["sessions.rename"] = vi.fn(async (input: { title: string }) => ({ ...input, serverId: "srv-1" }));
+    const source = { ...A, title: "REV A•ADHOC•Garden" };
+    const draw = openEditor(await mount(), source);
+    const input = byTestID(draw(), "session-title-input");
+    expect(input.props.value).toBe("Garden");
+    input.props.onChangeText("Spring");
+    byTestID(draw(), "session-title-save").props.onPress();
+    expect(rename).toHaveBeenCalledExactlyOnceWith({ agentId: A.id, expectedTitle: source.title, title: "REV A•ADHOC•Spring" });
     await settle();
   });
 

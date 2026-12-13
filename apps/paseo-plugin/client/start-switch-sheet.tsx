@@ -464,7 +464,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   </View>;
   const close = popover || sidebar ? null : <Action small label="Close" accessibilityLabel="Close start or switch" colors={colors} onPress={dismiss} />;
   const pending = connected && create.state.status === "ready" && create.state.options.pending;
-  const loading = create.state.status === "loading" || organization.state.status === "loading";
+  const pendingHost = hostMismatch && installation === null && hostStatus === "online";
+  const loading = pendingHost || create.state.status === "loading" || organization.state.status === "loading";
   const canPickProject = !project && !!library?.projects.length;
   const disabled = !connected || create.state.status !== "ready" || (!pending && !create.state.options.enabled && !canPickProject);
   const controlState = { disabled, busy: loading };
@@ -604,8 +605,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // (source-picker rows, mode bodies). On the web each mark observes its own viewport; on native an
   // unmeasured descendant is not known visible, so it stays static.
   if (hostMismatch) {
-    const pendingHost = installation === null && hostStatus === "online";
-    return { label: "Kontor host", header: null, footer: null, dismiss, body:
+    return { label: "Kontor host", header: <View style={{ alignItems: "flex-end" }}>{newLead}</View>, footer: null, dismiss, body:
       <View style={{ gap: 8, padding: 10 }}>
         <Text style={{ color: colors.foregroundMuted }}>{pendingHost ? "Checking the Kontor host…" :
           "Kontor can’t verify this sidebar on the active host. Open Kontor and choose the host in the header."}</Text>
