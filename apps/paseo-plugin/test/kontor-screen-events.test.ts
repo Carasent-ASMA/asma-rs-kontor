@@ -1143,3 +1143,13 @@ describe("composer popover hand-off", () => {
     expect(model.directoryInputs.every((input) => input.includeArchived)).toBe(true);
   });
 });
+
+it("supplies capacity reads and session navigation only for the live host directory", () => {
+  const screen = mount(true, { tab: "Overview" });
+  const capacity = () => (screen.elements().find(node => node.type === ReadOnlyPage)!.props.capacity as ReactElement<Record<string, unknown>>).props;
+  expect(capacity()).toMatchObject({ hostId: screen.props.host.id, initialOpen: true, directory: [], onOpen: undefined });
+  model.directory = { ...emptyDirectoryState(false), live: true, entries: model.entries };
+  screen.render();
+  expect(capacity().directory).toMatchObject([{ id: "native" }]);
+  expect(typeof capacity().onOpen).toBe("function");
+});

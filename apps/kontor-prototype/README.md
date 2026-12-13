@@ -12,8 +12,12 @@ the reference delta, retained files and remaining boundaries.
 ## AI capacity preview
 
 Use `?scenario=integrated-review` for synthetic host-wide reports in Overview
-and Settings. Open Details for the Codex model report in Sessions or Start
+and Settings. Compare two Codex accounts, a Claude account and **Other reports**.
+**OpenCode usage** includes a connected provider without usage, historical
+usage, missing prices and a separate balance. Switch periods and metrics,
+then expand a provider for its models. Open Details for the Codex model report in Sessions or Start
 or switch to see an account move and a linked continuation. Append
+`&capacity=partial` for incomplete discovery and unavailable stats, or
 `&capacity=empty`, `unavailable`, `pending`, `unsupported` or `timeout` to
 exercise incomplete data. The last two affect only ZeroSub.
 

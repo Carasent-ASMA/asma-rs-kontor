@@ -29,11 +29,11 @@ function labelOf({ id, label, durationSeconds }: z.infer<typeof nativeWindow>, i
   if (id === "five_hour") return "5 hours";
   if (id === "weekly" || id === "seven_day") return "Weekly";
   if (id === "extra_usage_monthly") return "Monthly spend";
-  if (durationSeconds === 18000) return "5 hours";
-  if (durationSeconds === 604800) return "Weekly";
-  const duration = durationSeconds && durationSeconds % 3600 === 0
+  const duration = durationSeconds === 604800 ? "Weekly" : durationSeconds && durationSeconds % 3600 === 0
     ? `${durationSeconds / 3600} h` : null;
   if (id.startsWith("code_review:")) return ["Code review", duration].filter(Boolean).join(" · ");
+  if (durationSeconds === 18000) return "5 hours";
+  if (durationSeconds === 604800) return "Weekly";
   return [duration, `Window ${index + 1}`].filter(Boolean).join(" · ");
 }
 
@@ -144,10 +144,10 @@ export function accountRouting(value: unknown, agentId: string | null): AccountR
     }
     links.observedAt = new Date().toISOString();
     links.routes = data.agents.flatMap(route => {
-      const current = route.pendingAccountId ?? route.accountId;
+      if (route.pendingAccountId !== null) return [];
+      const current = route.accountId;
       if (ambiguous.has(route.agentId) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(route.agentId) ||
-        byId.get(current)?.family !== route.family || byId.get(route.accountId)?.family !== route.family ||
-        route.pendingAccountId === route.accountId) return [];
+        byId.get(current)?.family !== route.family) return [];
       return [{ agentId: route.agentId, account: reference("Account", route.family, current) }];
     });
   }

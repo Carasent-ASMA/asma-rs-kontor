@@ -50,10 +50,11 @@ describe("capacity projection", () => {
     expect(JSON.stringify(result)).not.toContain(privateText);
   });
   it("links host sessions only to unambiguous current accounts", () => {
-    const result = accountRouting(state, null)!;
-    expect(result.routes).toEqual([{ agentId: "one", account: result.rows[0]!.label }]);
-    for (const agents of [[route, route], [{ ...route, family: "other" }], [{ ...route, agentId: privateText }],
-      [{ ...route, accountId: "other" }], [{ ...route, pendingAccountId: route.accountId }]])
+    const confirmed = { ...route, pendingAccountId: null };
+    const result = accountRouting({ ...state, agents: [confirmed] }, null)!;
+    expect(result.routes).toEqual([{ agentId: "one", account: result.rows[1]!.label }]);
+    for (const agents of [[route], [confirmed, confirmed], [{ ...confirmed, family: "other" }], [{ ...confirmed, agentId: privateText }],
+      [{ ...confirmed, accountId: "other" }], [{ ...route, pendingAccountId: route.accountId }]])
       expect(accountRouting({ ...state, agents }, null)?.routes).toEqual([]);
   });
   it("preserves duplicate basic sources without claiming per-row timestamps", () => {

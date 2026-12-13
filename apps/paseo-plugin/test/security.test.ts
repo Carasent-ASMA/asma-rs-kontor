@@ -35,6 +35,7 @@ describe("no Kontor write credential", () => {
       const text = source(file);
       expect(text, file).not.toMatch(/[\"'](?:admin|operator)[\"']/);
       expect(text, file).not.toContain("credentials.json");
+      expect(text, file).not.toMatch(/_BALANCE_KEY|api\.deepseek\.com|openrouter\.ai\/api/);
       expect(text, file).not.toContain("KONTOR_AUTH");
       expect(text, file).not.toContain("daemon-keypair");
     }
@@ -52,6 +53,8 @@ describe("no Kontor write credential", () => {
 
 const clientFiles = [
   "../client/ai-capacity.tsx",
+  "../client/provider-usage.tsx",
+  "../client/provider-view.ts",
   "../client/capacity-view.ts",
   "../shared/ai-capacity.ts",
   "../client/session-compact-content.tsx",
@@ -108,6 +111,7 @@ describe("client navigation stays on the borrowed host connection", () => {
       const text = source(file);
       expect(text, file).not.toContain("KONTOR_AUTH");
       expect(text, file).not.toContain("credentials.json");
+      expect(text, file).not.toMatch(/_BALANCE_KEY|api\.deepseek\.com|openrouter\.ai\/api/);
       expect(text, file).not.toContain("kontor-mcp");
       expect(text, file).not.toMatch(
         /node:child_process|node:fs|node:net|node:http|writeFile|appendFile|fetch\(/,
