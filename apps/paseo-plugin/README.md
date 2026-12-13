@@ -66,8 +66,11 @@ stable opaque tag, and never invent a letter for an offline account.
   intervals in the selected series, not the sum of account or source coverage
   and not the first-to-last distance. A reading gap above twice the sampling
   cadence (capped at one hour), an unknown/stale/cached/future reading or a
-  reset change breaks the interval. Sampler heartbeats alone never claim
-  coverage. A sparse series can still have few readings inside that union.
+  reset change breaks the interval. A late contradictory reading also clears
+  any carried span that crosses it, including downstream points; the graph
+  uses the same cadence rule and never interpolates over a break. Sampler
+  heartbeats alone never claim coverage. A sparse series can still have few
+  readings inside that union.
 - **Limit episodes** lists observed transitions into and out of a limited
   account state. **Account block estimates** shows only what a source reported
   as the blocked-until time. **Recurring use** requires fully elapsed,

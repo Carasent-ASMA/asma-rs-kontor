@@ -436,13 +436,30 @@ function ensureObservedFrom(store: Store, sampleIntervalMs: number) {
   }
   for (const points of groups.values()) {
     let previous: StorePoint | null = null;
+    let breakAt = Number.NEGATIVE_INFINITY;
     for (const point of points.sort((left, right) => left.a - right.a)) {
-      if (point.q !== "observed") { previous = null; continue; }
+      if (point.q !== "observed") {
+        breakAt = Math.max(breakAt, point.a);
+        point.f = null;
+        previous = null;
+        continue;
+      }
+      const reset = point.r !== null ? iso(point.r) : null;
+      const previousReset = previous?.r !== null && previous?.r !== undefined ? iso(previous.r) : null;
+      const changedReset = !!previous && !sameReset(previousReset, reset);
+      // Break at the last observation before the reset, not at this retained
+      // (possibly compacted) point: a legitimate span may start after the
+      // previous cycle's last observation and before this point.
+      if (changedReset) breakAt = Math.max(breakAt, previous!.a);
       const existing = point.f !== null && point.f < point.a ? point.f : null;
-      if (previous && sameReset(previous.r !== null ? iso(previous.r) : null, point.r !== null ? iso(point.r) : null) &&
-        point.a - previous.a > 0 && point.a - previous.a <= coverageGapMs(sampleIntervalMs)) {
+      if (existing !== null && existing > breakAt) {
+        // A carried span is retained only while no explicit contradictory
+        // reading (unknown, other reset or out-of-order cache) lies inside it.
+        point.f = existing;
+      } else if (previous && !changedReset && point.a - previous.a > 0 &&
+        point.a - previous.a <= coverageGapMs(sampleIntervalMs)) {
         point.f = previous.f ?? previous.a;
-      } else point.f = existing;
+      } else point.f = null;
       previous = point;
     }
   }

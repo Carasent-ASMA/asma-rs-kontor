@@ -312,15 +312,26 @@ export function observedCoverageIntervals(series: HistorySeries, sampleIntervalM
   const maxGap = coverageGapMs(sampleIntervalMs);
   const intervals: { from: number; to: number; reset: string | null }[] = [];
   let previous: HistoryPoint | null = null;
+  let breakAt = Number.NEGATIVE_INFINITY;
   for (const point of sortPoints(series.points)) {
-    if (point.quality !== "observed" || point.used === null) { previous = null; continue; }
     const at = Date.parse(point.at);
+    if (point.quality !== "observed" || point.used === null) {
+      breakAt = Math.max(breakAt, at);
+      previous = null;
+      continue;
+    }
+    // A reset change breaks at the last observation before the new cycle, not
+    // at this retained point: a carried span may begin after the previous
+    // observation but before the first compacted point of the new cycle.
+    if (previous && !sameReset(previous.reset, point.reset)) breakAt = Math.max(breakAt, Date.parse(previous.at));
     if (previous && sameReset(previous.reset, point.reset)) {
       const gap = at - Date.parse(previous.at);
       if (gap > 0 && gap <= maxGap) intervals.push({ from: Date.parse(previous.at), to: at, reset: point.reset });
     }
     const from = point.observedFrom ? Date.parse(point.observedFrom) : NaN;
-    if (Number.isFinite(from) && from < at) intervals.push({ from, to: at, reset: point.reset });
+    // A carried span must not cross an explicit unknown reading or a reset
+    // change, including one inserted after the original observation.
+    if (Number.isFinite(from) && from < at && from > breakAt) intervals.push({ from, to: at, reset: point.reset });
     previous = point;
   }
   intervals.sort((left, right) => left.from - right.from || left.to - right.to);
@@ -447,7 +458,7 @@ export function clipCoverage(coverage: HistoryCoverage[], from: Date, to: Date):
 export function chartRuns(series: HistorySeries, _coverage: HistoryCoverage[], sampleIntervalMs: number): HistoryPoint[][] {
   // Connection decisions use the observations themselves. A source heartbeat
   // cannot extend coverage, and a first single observation always renders.
-  const maxGap = Math.max(2 * sampleIntervalMs, 60_000);
+  const maxGap = coverageGapMs(sampleIntervalMs);
   const runs: HistoryPoint[][] = [];
   let run: HistoryPoint[] = [];
   let previous: HistoryPoint | null = null;

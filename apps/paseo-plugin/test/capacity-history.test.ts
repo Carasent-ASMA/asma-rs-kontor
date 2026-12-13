@@ -6,8 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CapacityRow } from "../shared/ai-capacity";
 import {
   accountBlockEstimates, chartRuns, customHistoryRange, defaultHistorySeries, lastCalendarDates, limitEpisodes,
-  matchesWindowFilter, observationCoveredMs, observationSpans, parseWholeCount, presetCalendarDates,
-  REAL_WAIT_UNAVAILABLE, recurringUse, type HistoryPoint, type HistoryRange, type HistorySeries,
+  matchesWindowFilter, observationCoveredMs, observedCoverageIntervals, observationSpans, parseWholeCount,
+  presetCalendarDates, REAL_WAIT_UNAVAILABLE, recurringUse, type HistoryPoint, type HistoryRange, type HistorySeries,
 } from "../shared/capacity-history";
 import { createCapacityHistory, HistoryUnavailable } from "../server/capacity-history";
 import { historyRouting, nativeReports } from "../server/capacity-reports";
@@ -223,6 +223,70 @@ describe("capacity history store", () => {
     expect(find(0).points.some(point => point.observedFrom)).toBe(true);
   });
 
+  it("invalidates a carried span after a delayed cached reading and survives restart", async () => {
+    const history = service();
+    const account = "account_12345678", window = "window_12345678";
+    const at = (minutes: number) => iso(NOW + minutes * 60000);
+    const observed = (minutes: number) => row(account, window, {
+      asOf: at(minutes), windows: [{ key: window, label: "Weekly", left: 60, reset: iso(NOW + 7 * 86400000) }],
+    });
+    expect(await history.recordReports({ hostId: "local", rows: [observed(0)], partial: false, at: NOW })).toBe(true);
+    expect(await history.recordReports({ hostId: "local", rows: [observed(20)], partial: false, at: NOW + 20 * 60000 })).toBe(true);
+    expect(await history.recordReports({ hostId: "local", rows: [observed(30)], partial: false, at: NOW + 30 * 60000 })).toBe(true);
+    expect(await history.recordReports({ hostId: "local", rows: [row(account, window, {
+      asOf: at(10), cached: true, windows: [{ key: window, label: "Weekly", left: 60, reset: iso(NOW + 7 * 86400000) }],
+    })], partial: false, at: NOW + 31 * 60000 })).toBe(true);
+    const points = async () => (await service().read({ hostId: "local", range })).series[0]!.points;
+    const first = await points();
+    expect(first.find(point => point.at === at(20))?.observedFrom).toBeUndefined();
+    expect(first.find(point => point.at === at(30))?.observedFrom).toBe(at(20));
+    const restarted = await points();
+    expect(restarted.find(point => point.at === at(20))?.observedFrom).toBeUndefined();
+    expect(restarted.find(point => point.at === at(30))?.observedFrom).toBe(at(20));
+  });
+
+  it("preserves rising weekly coverage through repeated compaction", async () => {
+    const start = NOW - 35 * 86400000, tick = 600_000, week = 7 * 86400000;
+    const points: unknown[] = [];
+    for (let cycle = 0; cycle < 5; cycle++) {
+      for (let index = 1; index < 1008; index++) {
+        const at = start + cycle * week + index * tick;
+        points.push({ s: "window_12345678", a: at, c: at, u: 10 + cycle * 10, r: start + (cycle + 1) * week, q: "observed" });
+      }
+    }
+    writeRaw({
+      version: 1, points, segments: [], limits: [], truncated: false, reduced: false,
+      series: { window_12345678: { host: "local", source: "paseo", provider: "Claude", account: "account_12345678", tag: "abcdef12", window: "Weekly" } },
+    });
+    const history = service();
+    for (let pass = 0; pass < 2; pass++) {
+      expect(await history.recordReports({ hostId: "local", rows: [], partial: false, at: NOW })).toBe(true);
+    }
+    const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+    const [shown] = (await history.read({ hostId: "local", range: { from: day(start - 86400000), to: day(NOW), fromOffsetMinutes: 0, endOffsetMinutes: 0 } })).series;
+    const covered = observationCoveredMs(observationSpans([shown!], tick, new Date(start), new Date(NOW)));
+    expect(covered).toBeGreaterThan(0.7 * 5 * 168 * 3600000);
+    expect(recurringUse(shown!, NOW, customHistoryRange({ from: day(start - 86400000), to: day(NOW), fromOffsetMinutes: 0, endOffsetMinutes: 0 })!, tick).eligible).toBe(4);
+  });
+
+  it("does not infer coverage from daily compacted points", async () => {
+    const points = Array.from({ length: 24 }, (_, index) => {
+      const at = NOW - 100 * 86400000 + index * 3600000;
+      return { s: "window_12345678", a: at, c: at, u: 40, r: NOW + 86400000, q: "observed" };
+    });
+    writeRaw({
+      version: 1, points, segments: [], limits: [], truncated: false, reduced: false,
+      series: { window_12345678: { host: "local", source: "paseo", provider: "Codex", account: "account_12345678", tag: "abcdef12", window: "Weekly" } },
+    });
+    const history = service();
+    expect(await history.recordReports({ hostId: "local", rows: [], partial: false, at: NOW })).toBe(true);
+    const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+    const result = await history.read({ hostId: "local", range: { from: day(NOW - 110 * 86400000), to: day(NOW), fromOffsetMinutes: 0, endOffsetMinutes: 0 } });
+    expect(result.reduced).toBe(true);
+    const covered = observationCoveredMs(observationSpans(result.series, 600000, new Date(NOW - 110 * 86400000), new Date(NOW)));
+    expect(covered).toBe(0);
+  });
+
   it("caps one series at 8192 points, marks truncation and partial limit transitions", async () => {
     const points: unknown[] = [];
     for (let index = 0; index < 9_000; index++) {
@@ -288,8 +352,9 @@ describe("capacity history store", () => {
   });
 });
 
-const point = (at: number, used: number | null, reset: number | null, quality: HistoryPoint["quality"] = "observed"): HistoryPoint => ({
+const point = (at: number, used: number | null, reset: number | null, quality: HistoryPoint["quality"] = "observed", observedFrom?: number): HistoryPoint => ({
   at: iso(at), collectedAt: iso(at), used, reset: reset === null ? null : iso(reset), quality,
+  ...(observedFrom !== undefined ? { observedFrom: iso(observedFrom) } : {}),
 });
 const series = (points: HistoryPoint[], over: Partial<HistorySeries> = {}): HistorySeries => ({
   key: "window_12345678", accountKey: "account_12345678", provider: "Codex", accountTag: "abcdef12",
@@ -371,6 +436,39 @@ describe("capacity history evidence", () => {
     expect(observationSpans([unknown], 600000, new Date(NOW - 3600000), new Date(NOW + 3600000))).toEqual([]);
     expect(chartRuns(unknown, [], 600000)).toEqual([]);
     expect(recurringUse(unknown, NOW + 3600000, undefined, 600000)).toMatchObject({ eligible: 0, classification: "insufficient" });
+  });
+
+  it("breaks chart runs at the effective cadence instead of connecting a 24-hour hole", () => {
+    const reset = NOW + 7 * 86400000;
+    const runs = chartRuns(series([
+      point(NOW, 20, reset), point(NOW + 86400000, 30, reset),
+    ]), [], 86400000);
+    expect(runs.map(run => run.map(item => item.at))).toEqual([[iso(NOW)], [iso(NOW + 86400000)]]);
+    expect(observationSpans([series([point(NOW, 20, reset), point(NOW + 86400000, 30, reset)])], 86400000, new Date(NOW - 1000), new Date(NOW + 2 * 86400000))).toEqual([]);
+    const unknown = chartRuns(series([
+      point(NOW, 20, reset), point(NOW + 600000, null, null, "cached"), point(NOW + 1200000, 30, reset),
+    ]), [], 600000);
+    expect(unknown.map(run => run.map(item => item.at))).toEqual([[iso(NOW)], [iso(NOW + 1200000)]]);
+  });
+
+  it("does not let a carried span cross a late cached or reset-contradicting point", () => {
+    const reset = NOW + 7 * 86400000;
+    const delayed = series([
+      point(NOW, 20, reset), point(NOW + 20 * 60000, 30, reset, "observed", NOW),
+      point(NOW + 30 * 60000, 40, reset, "observed", NOW),
+      point(NOW + 10 * 60000, null, null, "cached"),
+    ]);
+    expect(observedCoverageIntervals(delayed, 600000)).toEqual([
+      { from: iso(NOW + 20 * 60000), to: iso(NOW + 30 * 60000), reset: iso(reset) },
+    ]);
+    const otherReset = series([
+      point(NOW, 20, reset), point(NOW + 20 * 60000, 30, reset, "observed", NOW),
+      point(NOW + 30 * 60000, 40, reset, "observed", NOW),
+      point(NOW + 10 * 60000, 50, reset + 86400000),
+    ]);
+    expect(observedCoverageIntervals(otherReset, 600000)).toEqual([
+      { from: iso(NOW + 20 * 60000), to: iso(NOW + 30 * 60000), reset: iso(reset) },
+    ]);
   });
 
   it("keeps plain weekly, five-hour and separate model windows distinct", () => {
