@@ -6,7 +6,7 @@ import type { AccountHistory, AccountRouting, AccountSwitch, CapacityReports, Ca
 // credentials or identities. Only known source names and local references leave.
 const sources = new Map(Object.entries({
   codex: "Codex", claude: "Claude", cursor: "Cursor", copilot: "Copilot", kimi: "Kimi", grok: "Grok",
-  zai: "Z.ai", minimax: "MiniMax", "opencode-go": "OpenCode Go", "openrouter-host": "OpenRouter",
+  zai: "Z.ai", "zai-coding-plan": "Z.ai Coding Plan", minimax: "MiniMax", "opencode-go": "OpenCode Go", "openrouter-host": "OpenRouter",
   pi: "Pi", antigravity: "Antigravity",
 }));
 const salt = randomBytes(32);
@@ -32,6 +32,8 @@ function labelOf({ id, label, durationSeconds }: z.infer<typeof nativeWindow>, i
   const duration = durationSeconds === 604800 ? "Weekly" : durationSeconds && durationSeconds % 3600 === 0
     ? `${durationSeconds / 3600} h` : null;
   if (id.startsWith("code_review:")) return ["Code review", duration].filter(Boolean).join(" · ");
+  if (durationSeconds === 18000) return "5 hours";
+  if (durationSeconds === 604800) return "Weekly";
   return [duration, `Window ${index + 1}`].filter(Boolean).join(" · ");
 }
 
@@ -42,7 +44,11 @@ function projectWindow(input: z.infer<typeof nativeWindow>, index: number) {
   return { label: labelOf(input, index), left, reset: resetsAt ?? null };
 }
 
+const nativeBalance = z.object({
+  unit: z.enum(["credits", "usd", "tokens", "requests"]), remaining: z.number(), resetsAt: timestamp.nullish(),
+});
 const report = z.object({
+  balances: z.array(z.unknown()).optional(),
   status: z.enum(["available", "unavailable", "not_fetched", "error"]),
   problem: z.object({ kind: z.string() }).optional(), observedAt: z.unknown().optional(), windows: z.array(z.unknown()).optional(),
 });
@@ -78,9 +84,18 @@ export function nativeReports(value: unknown, basic = false): CapacityReports | 
         windows.push(projectWindow(parsed.data, i));
       }
     }
+    const balances: CapacityRow["balances"] = [];
+    if (detail.status === "available" && detail.balances) {
+      if (detail.balances.length > 32) partial = true;
+      for (const raw of detail.balances.slice(0, 32)) {
+        const item = nativeBalance.safeParse(raw).data;
+        if (!item) { partial = true; continue; }
+        balances.push({ unit: item.unit, remaining: item.remaining, reset: item.resetsAt ?? null });
+      }
+    }
     const success = "successfulAt" in entry ? entry.successfulAt : undefined;
     rows.push({
-      label, manual: entry.refresh === "manual", cached: "refreshDeferred" in entry && !!entry.refreshDeferred,
+      label, balances, manual: entry.refresh === "manual", cached: "refreshDeferred" in entry && !!entry.refreshDeferred,
       status: detail.status === "available" ? "reported" : detail.status === "unavailable" && detail.problem?.kind === "no_quota" ? "no_quota" : detail.status,
       asOf: time(detail.observedAt ?? success ?? entry.fetchedAt), windows, until: null,
     });
@@ -118,7 +133,25 @@ export function accountRouting(value: unknown, agentId: string | null): AccountR
       destination = reference("Account", route.family, route.accountId);
     }
   }
-  return { destination, rows: accounts.map(({ id, family, status, limitedUntil, usage }) => ({
+  // A duplicate, missing or cross-family route establishes no session link.
+  const links: Pick<AccountRouting, "observedAt" | "routes"> = {};
+  if (agentId === null) {
+    const byId = new Map(accounts.map(a => [a.id, a]));
+    const seen = new Set<string>(), ambiguous = new Set<string>();
+    for (const route of data.agents) {
+      if (seen.has(route.agentId)) ambiguous.add(route.agentId);
+      seen.add(route.agentId);
+    }
+    links.observedAt = new Date().toISOString();
+    links.routes = data.agents.flatMap(route => {
+      if (route.pendingAccountId !== null) return [];
+      const current = route.accountId;
+      if (ambiguous.has(route.agentId) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(route.agentId) ||
+        byId.get(current)?.family !== route.family) return [];
+      return [{ agentId: route.agentId, account: reference("Account", route.family, current) }];
+    });
+  }
+  return { ...links, destination, rows: accounts.map(({ id, family, status, limitedUntil, usage }) => ({
     label: reference("Account", family, id), status, until: limitedUntil,
     manual: false, cached: !!usage?.cached || usage?.error != null, asOf: usage?.fetchedAt ?? null,
     windows: usage?.windows.map((w, index) => projectWindow({ ...w, usedPct: w.usedPercent, durationSeconds: w.minutes ? w.minutes * 60 : undefined }, index)) ?? [],

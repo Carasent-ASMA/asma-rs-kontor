@@ -1,6 +1,7 @@
+import { affected, cached, comparison, measure, metrics, money, remaining, warning } from "../client/provider-view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CapacityReports, CapacityRow } from "../shared/ai-capacity";
-import { freshness, observeCapacity, summary } from "../client/capacity-view";
+import { compactCount, freshness, observeCapacity, summary } from "../client/capacity-view";
 
 const now = Date.parse("2026-11-15T00:00:00Z");
 const at = (ms: number) => new Date(now + ms).toISOString();
@@ -72,4 +73,57 @@ describe("capacity read lifetime", () => {
     expect(show).toHaveBeenCalledExactlyOnceWith("timeout");
     expect(read).toHaveBeenCalledExactlyOnceWith(scope);
   });
+});
+
+describe("host comparison", () => {
+  const usage = { input: 70, read: 25, write: 5, output: 20, reasoning: 2, cost: 0.25, steps: 1 };
+  const provider = { label: "Example", connected: true, balance: { amounts: [{ currency: "USD" as const, value: 0.0001 }], available: true } };
+  it("keeps unpriced, history-only and zero-history rows separate from live balances", () => {
+    const rows = comparison({ asOf: at(0), partial: false, rows: [provider, { ...provider, label: "Other" }] },
+      { asOf: at(0), partial: false, range: null, sessions: 3, unpriced: 1, total: usage, models: [
+        { ...usage, provider: "Example", model: "A" }, { ...usage, cost: null, provider: "Example", model: "B" },
+        { ...usage, provider: "History", model: "C" },
+      ] });
+    expect(rows).toMatchObject([{ total: { cost: 0.25, input: 140, read: 50, write: 10, output: 40, reasoning: 4 }, unpriced: 1 },
+      { total: null }, { provider: { connected: false, balance: null } }]);
+    expect(remaining(provider, at(0), now)).toBe("<$0.001");
+    expect(remaining(provider, at(1), now)).toBe("Stale");
+    expect(remaining(provider, at(-900000), now)).toBe("Stale");
+    expect(money(null)).toBe("Unknown");
+    expect(money(0)).toBe("$0.00");
+    expect(cached(usage)).toBe("25%");
+    expect(cached({ ...usage, input: 0, read: 0, write: 0 })).toBe("Unknown");
+    expect(metrics.map(m => measure(usage, m))).toEqual([100, 20, 0.25, 25]);
+  });
+  it("shows low warnings only while current and only links confirmed restrictions", () => {
+    const low = { ...row, windows: [{ label: "Weekly", left: 10, reset: at(1000) }] };
+    expect(warning(low, now)).toMatchObject({ level: 2, reset: at(1000) });
+    expect(warning(row, now)).toMatchObject({ level: 1 });
+    expect(warning(low, now + 1000)).toBeNull();
+    expect(warning({ ...low, cached: true }, now)).toBeNull();
+    const state = { observedAt: at(0), routes: [{ agentId: "a", account: "Example" }], destination: null, rows: [row] };
+    expect(affected(state, now).size).toBe(0);
+    const limited = { ...state, rows: [{ ...row, status: "limited" as const, until: at(1000) }] };
+    expect([...affected(limited, now)]).toEqual(["a"]);
+    expect(affected(limited, now + 1000).size).toBe(0);
+    expect(affected({ ...limited, observedAt: at(-900000) }, now).size).toBe(0);
+    expect(freshness({ ...row, balances: [{ remaining: 1, unit: "credits", reset: at(0) }] }, now)).toBe("Stale");
+  });
+  it("rejects replies for another period", async () => {
+    vi.useFakeTimers();
+    try {
+      const show = vi.fn();
+      observeCapacity({ ...scope, days: 0 }, async () => ({ ...reply, days: 7 }), show);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(show).toHaveBeenCalledWith("unavailable");
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+describe("compact counts", () => {
+  it.each([
+    [0, "0"], [999, "999"], [1000, "1K"], [1500, "1.5K"], [12300, "12.3K"], [125000, "125K"],
+    [999499, "999K"], [999500, "1M"], [999999, "1M"], [1000000, "1M"], [12345678, "12.3M"],
+    [999499999, "999M"], [999999999, "1B"], [1000000000, "1B"], [1435000000, "1.44B"], [1400000000, "1.4B"],
+  ] as const)("formats %i as %s", (n, expected) => expect(compactCount(n)).toBe(expected));
 });

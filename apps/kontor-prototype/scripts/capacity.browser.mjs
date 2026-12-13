@@ -63,30 +63,84 @@ async function details(page, id, inSwitcher) {
   return panel;
 }
 try {
-  for (const width of [390, 1440]) for (const theme of ["light", "dark"]) {
-    const page = await open(width, theme);
+  for (const width of [320, 390, 820, 1440]) for (const theme of ["light", "dark"]) {
+    const page = await open(width, theme, width === 320 || width === 820 ? "&textScale=1.3" : "");
     await tab(page, "Overview");
-    await expect(trigger(page)).toHaveAttribute("aria-expanded", "false");
-    await expect(card(page)).toContainText("1 window at limit");
-    await fits(card(page));
-    if (width === 390) await trigger(page).tap();
-    else { await trigger(page).focus(); await page.keyboard.press("Enter"); }
+    const panelButton = name => card(page).getByRole("button", { name, exact: typeof name === "string" });
+    async function activate(name) {
+      const button = panelButton(name);
+      await button.waitFor();
+      if (width < 500) await button.tap();
+      else { await button.focus(); await page.keyboard.press("Enter"); }
+    }
     await expect(trigger(page)).toHaveAttribute("aria-expanded", "true");
-    await expect(card(page)).toContainText("Manual refresh only");
-    await expect(card(page)).toContainText("Weekly · Opus · 19% left");
-    await expect(card(page)).toContainText("Stale");
-    await expect(card(page)).toContainText("Reset unknown");
-    await expect(card(page)).toContainText("ZeroSub accounts");
-    await fits(card(page));
+    await expect(card(page)).toContainText("1 window at limit");
+    await expect(card(page)).toContainText("Account A");
+    await expect(card(page)).toContainText("Account B");
+    await expect(card(page)).not.toContainText("126 credits left");
+    await expect(card(page)).toContainText("1 session on restricted accounts");
+    await expect(card(page)).toContainText("$27.25");
     await page.screenshot({ path: join(output, `${width}-${theme}-capacity.png`) });
+    await fits(card(page));
+    await activate("1 session on restricted accounts");
+    await activate(/^Details · Model report/);
+    await expect(page.getByTestId("capacity-details")).toContainText("Session account");
+    await page.getByTestId("capacity-details").getByRole("button", { name: "Close", exact: true }).click();
+    await activate(/^Codex · Account B/);
+    await expect(card(page)).toContainText("85% left · 15% used");
+    await activate(/^Other reports/);
+    await expect(card(page)).toContainText("126 credits left");
+    await activate(/^Codex · Report 1/);
+    await expect(card(page)).toContainText("43% left · 57% used");
+    await activate(/^Claude · Report 3/);
+    await expect(card(page)).toContainText("Weekly · Opus · Unknown");
+    await expect(card(page)).not.toContainText("19% left");
+    await expect(card(page)).toContainText("Stale");
+    await activate(/^Cursor · Report 6/);
+    await expect(card(page)).toContainText("Manual refresh only");
+    await fits(card(page));
+    await activate("OpenCode usage");
+    const usage = card(page).getByTestId("opencode-usage");
+    await expect(usage).toContainText("$7.00");
+    await panelButton("7 days").evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+    await page.screenshot({ path: join(output, `${width}-${theme}-totals.png`) });
+    await expect(usage).toContainText("2 unpriced");
+    await expect(usage).toContainText("Partial estimate");
+    await expect(usage).toContainText("50%");
+    for (const [days, cost] of [["7 days", "$7.00"], ["30 days", "$30.00"], ["Today", "$1.00"]]) {
+      await activate(days);
+      await expect(usage).toContainText(cost);
+      await expect(usage).toContainText("$27.25");
+      await fits(card(page));
+    }
+    for (const metric of ["Cache", "Output", "Input", "Cost"]) {
+      await activate(metric);
+      await expect(panelButton(metric)).toHaveAttribute("aria-pressed", "true");
+    }
+    await page.screenshot({ path: join(output, `${width}-${theme}-usage.png`) });
+
+    await activate(/^DeepSeek · Connected/);
+    await expect(usage).toContainText("Model B · Unpriced");
+    await expect(usage).toContainText("Reasoning");
+    await expect(usage).toContainText("New input");
+    await expect(usage).toContainText("Cache write");
+    await activate(/^Provider 3 · Connected/);
+    await expect(usage).toContainText("No usage this period");
+    await expect(panelButton(/^Provider 4 · History/)).toHaveCount(1);
+    await fits(card(page));
+    await activate("Accounts");
+    await activate("Refresh AI capacity");
+    await expect(card(page)).toContainText("1 session on restricted accounts");
     await trigger(page).click();
     await expect(card(page).getByTestId("capacity-breakdown")).toHaveCount(0);
     await page.getByRole("button", { name: /^More Kontor views/ }).click();
     await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
     await trigger(page).click();
-    await expect(card(page)).toContainText("Weekly · 71% left");
+    await activate("OpenCode usage");
+    await expect(card(page)).toContainText("API-equivalent cost");
     await expect(page.getByTestId("settings-saved-summary")).toHaveCount(1);
     await tab(page, "Sessions");
+    if (width >= 820) await page.getByTestId("sessions-search").fill("Model report");
     const panel = await details(page, "agt_model_report_0", false);
     await expect(panel).toContainText("Move pending");
     await expect(panel).toContainText("limit · stayed");
@@ -106,25 +160,67 @@ try {
     await expect(unlinked).not.toContainText("71% left");
     await page.getByTestId("kontor-switch-details-close").click();
     const linked = await details(page, "agt_model_report_0", true);
-    await expect(linked).toContainText("Current account");
+    await expect(linked).toContainText("Account move");
     await fits(linked);
     await linked.getByRole("button", { name: /^Open continuation/ }).click();
     await expect(page.getByTestId("host-agent-shim")).toContainText("Observed runtime differs");
     await page.context().close();
     console.log("PASS", width, theme, "overview, settings, both details, continuation");
   }
-  for (const [mode, note] of [["unsupported", "Unsupported format"], ["timeout", "Read timed out"], ["empty", "No AI reports"], ["unavailable", "Unavailable"], ["pending", "Reading…"]]) {
+  for (const [mode, note] of [["unsupported", "Unsupported format"], ["timeout", "Read timed out"], ["empty", "No AI reports"], ["unavailable", "Unavailable"], ["pending", "Reading…"], ["partial", "Connections · Partial"]]) {
     const page = await open(320, "dark", `&textScale=1.3&capacity=${mode}`);
     await tab(page, "Overview");
-    await trigger(page).click();
     await expect(card(page)).toContainText(note);
-    if (mode === "unsupported" || mode === "timeout") await expect(card(page)).toContainText("43% left");
+    if (mode === "unsupported" || mode === "timeout") await expect(card(page)).toContainText("43%");
     await fits(card(page));
     await switcher(page);
     await expect(page.getByTestId("kontor-switch-new-chat")).toBeEnabled();
     await page.context().close();
     console.log("PASS", mode, "320px enlarged text and New chat");
   }
+  for (const width of [320, 1280]) {
+    const page = await open(width, width === 320 ? "dark" : "light", "&capacity=large&textScale=1.3");
+    await tab(page, "Overview");
+    await card(page).getByRole("button", { name: "OpenCode usage" }).click();
+    const usage = card(page).getByTestId("opencode-usage");
+    for (const value of ["1.44B", "1.4B", "125K", "1M", "12.3K", "1.5K sessions", "$78.25", "Input · 1.44B"]) {
+      await expect(usage).toContainText(value);
+    }
+    await fits(card(page));
+    const exact = usage.getByRole("button", { name: "Exact counts" });
+    await exact.evaluate(el => el.scrollIntoView({ block: "start", behavior: "instant" }));
+    await page.screenshot({ path: join(output, `${width}-large-counts.png`) });
+    if (width === 320) await exact.tap();
+    else { await exact.focus(); await page.keyboard.press("Enter"); }
+    await expect(exact).toHaveAttribute("aria-pressed", "true");
+    await usage.getByRole("button", { name: /^DeepSeek · Connected/ }).click();
+    for (const n of [1435000000, 1400000000, 999999, 12300]) {
+      const value = await page.evaluate(count => count.toLocaleString(), n);
+      const fields = usage.getByText(value, { exact: true });
+      await expect(fields).toHaveCount(3);
+      if (n === 1435000000) assert(await fields.evaluateAll(elements => elements.every(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return range.getClientRects().length === 1;
+      })), "Exact count split across lines");
+    }
+    await fits(card(page));
+    await exact.click();
+    await expect(exact).toHaveAttribute("aria-pressed", "false");
+    await page.context().close();
+    console.log("PASS", width, "compact and exact totals, provider and model counts");
+  }
+  const many = await open(390, "dark", "&capacity=many");
+  await tab(many, "Overview");
+  const links = card(many).getByRole("button", { name: /^Details · Model report/ });
+  await card(many).getByRole("button", { name: "7 sessions on restricted accounts" }).tap();
+  await expect(links).toHaveCount(5);
+  await card(many).getByRole("button", { name: "Next", exact: true }).tap();
+  await expect(links).toHaveCount(2);
+  await card(many).getByRole("button", { name: "Previous", exact: true }).tap();
+  await expect(links).toHaveCount(5);
+  await many.context().close();
+  console.log("PASS paged links for confirmed routes");
   for (const message of unimplemented) console.log("Fixture gap", message);
   assert.deepEqual(errors, []);
 } finally {

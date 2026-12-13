@@ -11,37 +11,84 @@ meeting the version floor alone does not qualify every feature.
 
 ## AI capacity
 
-Open **AI capacity** in **Overview** or **More → Settings**. The card covers
-the current Paseo host across all projects. Expand it for the remaining
-percentage, reset in local time and freshness of each reported window.
-**Session account** in **Details** in Sessions and Start or switch shows
-only reports Paseo associates with that exact session. Session token totals
-remain separate.
+**Overview → AI capacity** covers all projects on the current host. **More →
+Settings** opens the same card. Expand an account for its observed time, used
+and remaining percentages, reset times and measured balances. **Refresh** asks
+for a new snapshot. It does not force manual sources to refresh in Paseo.
 
-- A report can describe a model or a special limit. Several reports can share
-  a provider. Counts describe reports and windows. They cannot predict whether
-  a chat can use an account. An unknown window never counts as empty.
-- The card marks readings stale after 15 minutes, after a reported reset or
-  when the source signals a cached fallback. Missing or future observation
-  times leave freshness unknown. A stale percentage is a historical reading.
-  **Read again** asks for the host snapshot without forcing a provider refresh.
-  Refresh manual sources in Paseo.
-- The host SDK's `listUsageReports` supplies account reports and the exact
-  agent filter via the optional public Node connector. It uses the existing
-  server-selected `paseoHost` only on loopback and checks the daemon identity
-  before and after reading. Without this capability, the host view can use
-  `providers.listUsage()` with partial coverage and numbered rows. This fallback
-  cannot determine session accounts. Unknown sources and malformed rows are
-  excluded and flagged. Reads cover up to 100 reports and 32 windows per report.
-- Report and account references conceal private labels and change on worker
-  restart. They are separate even when quotas coincide. The plugin stores no
-  reports and makes no account, provider, model or routing changes.
-- The optional ZeroSub v1 state read runs separately when expanded. In a
-  pending move the live account is still `pendingAccountId`, with `accountId`
-  as the destination. Details checks the last 100 canonical timeline entries
-  for ZeroSub v1 switch events. A continuation requires an explicit
-  `continuedIn.agentId` and a matching session in the live directory. A
-  follow-up alone does not establish a continuation.
+- A window at zero is at its limit. A window with up to 10% left is low.
+  A model-specific limit alone cannot establish that a session is blocked.
+  Reports may overlap. Never add a Paseo report to a ZeroSub account.
+- Cached readings, reports at least 15 minutes old and passed resets suppress
+  current amounts. Missing or future timestamps leave freshness unknown.
+  The card ages locally without polling. A dash means the value is unknown
+  or does not apply. Report numbers and account letters apply to one snapshot.
+- The optional public Node connector uses the configured loopback
+  `paseoHost` and checks server identity before and after reading
+  `listUsageReports`. The host-only `providers.listUsage()` fallback is partial.
+  Unknown sources and malformed rows are flagged as gaps. The card accepts
+  up to 100 reports with 32 windows and 32 balances each. Z.ai quota windows
+  and reported plan credits remain separate from cash balances.
+- Optional ZeroSub v1 accounts appear first. **Other reports** retains the
+  Paseo rows. Affected sessions require a recent, unambiguous route to a
+  restricted account and an exact match in the live directory. Pending moves
+  are excluded. Expand the count for up to five sessions per page and choose
+  **Details**. Missing routes or an unavailable directory leave impact unknown.
+- **Session account** in Sessions and Start or switch uses the exact agent
+  filter. A pending move and the last 100 canonical timeline entries can add
+  switch history. A continuation requires an explicit `continuedIn.agentId`
+  and a matching session. Session token totals remain separate.
+
+### OpenCode usage
+
+Select **OpenCode usage** for today, seven days (default) or 30 days in host
+time. Switch the comparison bars between total input, output, estimated cost
+and cache reads. Counts use K for thousands, M for millions and B for
+billions. Choose **Exact counts** for the full totals and expand a provider
+to read exact provider and model counts. Total input
+includes new input, cache reads and cache writes. Cached input is the fraction
+of that total served by reads. Reasoning appears separately from output.
+
+**API-equivalent cost** sums only positive model estimates in USD. OpenCode
+does not establish billed spend. Missing and zero rates remain unpriced.
+Incomplete model coverage or unpriced rows make the estimate partial. Global
+token counters come directly from the report. Provider totals cover only the
+listed rows. **Remaining** is an independent, current host balance. Changing
+the period does not query it again or subtract historical estimates from it.
+
+The server uses OpenCode 2.4.5 public CLI metadata from
+`auth list --format json` (only top-level integration IDs) and
+`stats --days 0|7|30 --models --cost --json --limit 100`. A connection means
+listed on the host, without testing access. History can remain after a
+connection disappears. The model catalog cannot prove a connection.
+Unknown names receive worker-local opaque references. The plugin does not
+read credential files, export authentication or run project commands.
+It uses the first installed OpenCode executable in the Homebrew, local system,
+system or default user OpenCode bin directories, from the filesystem root
+with a restricted environment. Custom project settings and alternate data
+homes are outside this view. Each command has an eight-second deadline and
+a 512 KiB output cap. Concurrent requests for the same read share one run.
+
+### Optional provider balances
+
+Balances are off by default. Only an authorized host administrator can opt in
+through the plugin server environment. Keep secrets in the host's secret
+management system. Do not enter keys in Kontor or provide inference
+credentials to enable these reads. Leave a source disabled unless an
+appropriate dedicated secret is already available.
+
+| Source | Host opt-in | Host secret reference | Measure |
+| --- | --- | --- | --- |
+| [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/) | `KONTOR_PLUGIN_DEEPSEEK_BALANCE=1` | `KONTOR_PLUGIN_DEEPSEEK_BALANCE_KEY` | Reported USD or CNY total by currency and API availability |
+| [OpenRouter](https://openrouter.ai/docs/api/api-reference/credits/get-credits) | `KONTOR_PLUGIN_OPENROUTER_BALANCE=1` | `KONTOR_PLUGIN_OPENROUTER_BALANCE_KEY` | Management key only. USD credits less usage |
+
+The plugin issues only fixed HTTPS GET requests to the documented endpoints.
+Redirects are rejected. Each read has a four-second deadline and 16 KiB
+response limit. Missing permission, malformed data or a failed read leaves
+the corresponding balance unknown. The balance belongs to the configured
+host key. A provider match cannot establish which account funded a session.
+No credentials, raw responses or errors are returned to the client or passed
+to OpenCode. The plugin makes no account, purchase, sign-in or routing changes.
 
 ## Native Tokenomics reports
 
