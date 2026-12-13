@@ -39,6 +39,62 @@ for a new snapshot. It does not force manual sources to refresh in Paseo.
   switch history. A continuation requires an explicit `continuedIn.agentId`
   and a matching session. Session token totals remain separate.
 
+### History
+
+Select **History** for used-quota observations over local calendar time. The
+chart shares one time axis and one 0–100% used axis; lines break at resets and
+at gaps with no observation, and the first single observation renders even when
+its timestamp precedes collection coverage. Dense series omit point markers and
+share the tap targets; distinguish them by colour and line pattern. Legend
+names are the same **Account** letters as the live view. `limitedUntil`
+remains an account block estimate, never a proven human wait.
+
+- **Last** days, weeks or months is rolling from now. **Days**,
+  **Weeks**, **Months** presets, **Custom** dates and **Apply** use the
+  inclusive local calendar: each preset ends at exclusive local midnight
+  after its last day, with the next day's UTC offset across a DST change.
+  The range is capped at 400 days. Invalid dates are rejected, not clamped.
+- **Weekly**, **5 hours**, **Models** and **All windows** pick the window
+  kind and reset the selected series; provider and account filters narrow it
+  further. The default is one plain weekly series per account (filling to eight
+  only when weekly series are absent or fewer), and separate model windows stay
+  separate series. A live snapshot still shows the current route in
+  **Session account**; a changed route is never inferred as a switch.
+- The exact table under **Coverage, gaps and exact values** pages 40
+  observations at a time. Coverage is the union of actual observed readings in
+  the selected series, not the sum of account or source coverage, and sampler
+  heartbeats alone never claim coverage. A sparse series can still have few
+  readings inside that union.
+- **Limit episodes** lists observed transitions into and out of a limited
+  account state. **Account block estimates** shows only what a source reported
+  as the blocked-until time. **Recurring use** requires fully elapsed,
+  well-covered independent cycles with observations near the start and reset,
+  no large gap, no current or clipped cycle and no mixed downgrade; reset drift
+  up to five minutes still counts as one cycle.
+
+#### History storage and sampling
+
+History is private to this host and bounded. It lives under
+`<paseoHome>/plugin-state/kontor/capacity-history-v1/history.json` with private
+permissions and atomic replacement, and restarts from the same file. A
+persisted HMAC salt under `capacity-identity-v1/salt` derives stable opaque
+account and window keys; account ids, labels, chat and secrets are never keys.
+The store keeps 400 days, full resolution for seven days, hourly peak plus
+latest from 7–90 days, then daily. It is capped at 40,000 points and 8,192 per
+series, 8 MiB, 512 series, 2,000 coverage segments and 2,000 limit events; one
+read returns at most 128 series and 4,096 points per series. Truncation and
+reduced resolution are labelled in the view.
+
+The background sampler calls only the loopback `zerosub.state {}` endpoint
+every ten minutes (configurable from one minute to one day through
+`KONTOR_PLUGIN_CAPACITY_SAMPLE_MS`). It never lists reports, forces a vendor
+refresh or reads OpenCode stats, does not overlap runs and stops on cleanup.
+Native Paseo and ZeroSub report observations are stored only as a byproduct of
+an existing host-wide capacity read, after the host self-check; a
+session-scoped read is never recorded. A duplicate reading at the same
+observation instant is deduplicated, and a conflicting duplicate is discarded
+rather than overwritten.
+
 ### OpenCode usage
 
 Select **OpenCode usage** for today, seven days (default) or 30 days in host

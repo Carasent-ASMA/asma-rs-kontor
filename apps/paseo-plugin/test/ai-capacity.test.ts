@@ -226,7 +226,7 @@ describe("scoped capacity RPCs", () => {
     const { handlers, paseo, history } = harness();
     const input = {
       hostId: "local", agentId: null,
-      range: { from: "2026-12-01", to: "2026-12-13", fromOffsetMinutes: 0, toOffsetMinutes: 0 },
+      range: { from: "2026-12-01", to: "2026-12-13", fromOffsetMinutes: 0, endOffsetMinutes: 0 },
     };
     const result = readTimeline.output.parse(await handlers.get(readTimeline.name)!(input, { paseo }));
     expect(result).toMatchObject({ status: "ok", hostId: "local", agentId: null, range: input.range });

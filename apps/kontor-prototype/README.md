@@ -13,21 +13,27 @@ the reference delta, retained files and remaining boundaries.
 
 Use `?scenario=integrated-review` for synthetic host-wide reports in Overview
 and Settings. Compare two Codex accounts, a Claude account and **Other reports**.
-**OpenCode usage** includes a connected provider without usage, historical
+**History** shows synthetic used-percent series with a gap, a reset boundary, a
+stale reading without a percentage, a limit episode and an account block
+estimate. Change **Last** or the calendar presets, open **Custom**, filter
+providers or accounts and page the exact values. **OpenCode usage** includes a
+connected provider without usage, historical
 usage, missing prices and a separate balance. Switch periods and metrics,
 then expand a provider for its models. Open Details for the Codex model report in Sessions or Start
 or switch to see an account move and a linked continuation. Append
 `&capacity=partial` for incomplete discovery and unavailable stats, or
 `&capacity=empty`, `unavailable`, `pending`, `unsupported` or `timeout` to
-exercise incomplete data. The last two affect only ZeroSub. Use `&capacity=large`
+exercise incomplete data; the same modes gate the history read. The last two affect only ZeroSub. Use `&capacity=large`
 to compare abbreviated and exact counts or `&capacity=many` to page through affected sessions.
 
 After building the prototype, run the focused check from the repository root
 with `EVIDENCE_DIR` outside the checkout and optionally `CHROMIUM` set to the
 browser executable. Run `node apps/kontor-prototype/scripts/capacity.browser.mjs`.
 It uses the workspace Playwright dependency and a temporary loopback server.
-It reports the fixture's missing PR desk and shared work catalog projections
-separately from errors in the account flows.
+It captures the settled History chart at phone and desktop widths and asserts
+the panel and the next sibling do not overlap. It reports the fixture's missing
+PR desk and shared work catalog projections separately from errors in the
+account flows.
 
 ## Tokenomics report preview
 

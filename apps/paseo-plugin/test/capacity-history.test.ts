@@ -5,16 +5,16 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CapacityRow } from "../shared/ai-capacity";
 import {
-  accountBlockEstimates, chartRuns, customHistoryRange, lastCalendarDates, limitEpisodes,
-  presetCalendarDates, REAL_WAIT_UNAVAILABLE, recurringUse, type HistoryPoint,
-  type HistoryRange, type HistorySeries,
+  accountBlockEstimates, chartRuns, customHistoryRange, defaultHistorySeries, lastCalendarDates, limitEpisodes,
+  matchesWindowFilter, observationCoveredMs, observationSpans, presetCalendarDates, REAL_WAIT_UNAVAILABLE,
+  recurringUse, type HistoryPoint, type HistoryRange, type HistorySeries,
 } from "../shared/capacity-history";
 import { createCapacityHistory, HistoryUnavailable } from "../server/capacity-history";
 import type { OpaqueIdentity } from "../server/opaque-identity";
 
 const NOW = Date.parse("2026-12-13T12:00:00Z");
 const iso = (ms: number) => new Date(ms).toISOString();
-const range: HistoryRange = { from: "2026-12-01", to: "2026-12-13", fromOffsetMinutes: 0, toOffsetMinutes: 0 };
+const range: HistoryRange = { from: "2026-12-01", to: "2026-12-13", fromOffsetMinutes: 0, endOffsetMinutes: 0 };
 const identity: OpaqueIdentity = {
   key: (kind, host, ...parts) => kind[0] + createHash("sha256").update(JSON.stringify([host, ...parts])).digest("hex").slice(0, 17),
   tag: key => key.slice(-8),
@@ -118,12 +118,20 @@ describe("capacity history store", () => {
   });
 
   it("validates inclusive local calendar ranges, DST offsets and arbitrary last X", () => {
-    const dst = customHistoryRange({ from: "2026-03-28", to: "2026-03-30", fromOffsetMinutes: -60, toOffsetMinutes: -120 })!;
+    const dst = customHistoryRange({ from: "2026-03-28", to: "2026-03-30", fromOffsetMinutes: -60, endOffsetMinutes: -120 })!;
     expect(dst.from.toISOString()).toBe("2026-03-27T23:00:00.000Z");
     expect(dst.to.toISOString()).toBe("2026-03-30T22:00:00.000Z");
-    expect(customHistoryRange({ from: "2026-02-30", to: "2026-03-01", fromOffsetMinutes: 0, toOffsetMinutes: 0 })).toBeNull();
-    expect(customHistoryRange({ from: "2026-03-02", to: "2026-03-01", fromOffsetMinutes: 0, toOffsetMinutes: 0 })).toBeNull();
-    expect(customHistoryRange({ from: "2025-01-01", to: "2026-12-01", fromOffsetMinutes: 0, toOffsetMinutes: 0 })).toBeNull();
+    const spring = customHistoryRange({ from: "2026-03-29", to: "2026-03-29", fromOffsetMinutes: -60, endOffsetMinutes: -120 })!;
+    expect(spring.from.toISOString()).toBe("2026-03-28T23:00:00.000Z");
+    expect(spring.to.toISOString()).toBe("2026-03-29T22:00:00.000Z");
+    expect(spring.to.getTime() - spring.from.getTime()).toBe(23 * 3600000);
+    const autumn = customHistoryRange({ from: "2026-10-25", to: "2026-10-25", fromOffsetMinutes: -120, endOffsetMinutes: -60 })!;
+    expect(autumn.from.toISOString()).toBe("2026-10-24T22:00:00.000Z");
+    expect(autumn.to.toISOString()).toBe("2026-10-25T23:00:00.000Z");
+    expect(autumn.to.getTime() - autumn.from.getTime()).toBe(25 * 3600000);
+    expect(customHistoryRange({ from: "2026-02-30", to: "2026-03-01", fromOffsetMinutes: 0, endOffsetMinutes: 0 })).toBeNull();
+    expect(customHistoryRange({ from: "2026-03-02", to: "2026-03-01", fromOffsetMinutes: 0, endOffsetMinutes: 0 })).toBeNull();
+    expect(customHistoryRange({ from: "2025-01-01", to: "2026-12-01", fromOffsetMinutes: 0, endOffsetMinutes: 0 })).toBeNull();
     expect(lastCalendarDates(5, "weeks", "2026-12-13")).toEqual({ from: "2026-11-09", to: "2026-12-13" });
     expect(lastCalendarDates(2, "months", "2026-05-31")).toEqual({ from: "2026-03-31", to: "2026-05-31" });
     expect(presetCalendarDates("3m", "2026-05-31")).toEqual({ from: "2026-02-28", to: "2026-05-31" });
@@ -193,6 +201,46 @@ describe("capacity history evidence", () => {
     expect(recurringUse(series(mixed), base + 40 * 86400000)).toMatchObject({ classification: "mixed", under25Recurring: false, saturationRecurring: false });
     const drift = points.slice(0, 4).map(item => ({ ...item, reset: item.reset ? iso(Date.parse(item.reset) + 120000) : null }));
     expect(recurringUse(series(drift), base + 30 * 86400000).cycles).toHaveLength(1);
+  });
+
+
+
+  it("keeps plain weekly, five-hour and separate model windows distinct", () => {
+    const windows = ["5 hours", "Weekly", "Weekly · Opus", "Hourly"].map(window => series([], { window, key: `window_${window.length}_${window}` }));
+    expect(windows.filter(item => matchesWindowFilter(item, "weekly")).map(item => item.window)).toEqual(["Weekly"]);
+    expect(windows.filter(item => matchesWindowFilter(item, "five")).map(item => item.window)).toEqual(["5 hours"]);
+    expect(windows.filter(item => matchesWindowFilter(item, "model")).map(item => item.window)).toEqual(["Weekly · Opus"]);
+    expect(windows.filter(item => matchesWindowFilter(item, "all"))).toHaveLength(4);
+  });
+
+  it("defaults to one weekly series per account, then fills to the chart limit", () => {
+    const accounts = ["account_a", "account_b", "account_c", "account_d", "account_e", "account_f", "account_g", "account_h", "account_i"];
+    const candidates = accounts.flatMap((accountKey, index) => [
+      series([point(NOW, 10, NOW + 86400000)], { accountKey, key: `window_${index}_weekly`, window: "Weekly", accountTag: accountKey.slice(-1) }),
+      series([point(NOW, 20, NOW + 86400000)], { accountKey, key: `window_${index}_five`, window: "5 hours", accountTag: accountKey.slice(-1) }),
+    ]);
+    const picked = defaultHistorySeries(candidates);
+    expect(picked).toHaveLength(8);
+    expect(picked.slice(0, 8).filter(item => item.window === "Weekly")).toHaveLength(8);
+    expect(new Set(picked.map(item => item.accountKey)).size).toBe(8);
+    const weeklyOnly = defaultHistorySeries(candidates.filter(item => item.window === "Weekly"));
+    expect(weeklyOnly.every(item => item.window === "Weekly")).toBe(true);
+    expect(defaultHistorySeries(candidates, 3)).toHaveLength(3);
+  });
+
+  it("unions actual observed-reading spans instead of summing series or sampler heartbeats", () => {
+    const a = series([
+      point(NOW, 10, NOW + 86400000), point(NOW + 600000, 20, NOW + 86400000),
+      point(NOW + 1200000, 30, NOW + 86400000), point(NOW + 4200000, 40, NOW + 86400000),
+    ]);
+    const b = series([
+      point(NOW + 300000, 5, NOW + 86400000), point(NOW + 900000, 15, NOW + 86400000),
+      point(NOW + 1500000, 25, NOW + 86400000),
+    ], { key: "window_87654321", accountKey: "account_87654321", accountTag: "87654321" });
+    const spans = observationSpans([a, b], 600000, new Date(NOW - 60000), new Date(NOW + 7200000));
+    expect(spans).toHaveLength(1);
+    expect(observationCoveredMs(spans)).toBe(25 * 60000);
+    expect(observationSpans([series([point(NOW, 20, null)])], 600000, new Date(NOW - 60000), new Date(NOW + 60000))).toEqual([]);
   });
 
   it("renders a first single observation and breaks at coverage gaps, resets and unknown readings", () => {

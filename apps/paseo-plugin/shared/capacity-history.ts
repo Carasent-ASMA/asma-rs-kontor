@@ -13,7 +13,9 @@ const offset = z.int().min(-840).max(840);
  * therefore validates one path and a DST change cannot move a boundary.
  */
 export const historyRangeSchema = z.object({
-  from: localDate, to: localDate, fromOffsetMinutes: offset, toOffsetMinutes: offset,
+  from: localDate, to: localDate, fromOffsetMinutes: offset,
+  /** Offset at local midnight on the day after `to`, the exclusive end day. */
+  endOffsetMinutes: offset,
 }).strict();
 export type HistoryRange = z.infer<typeof historyRangeSchema>;
 export type HistorySpan = { from: Date; to: Date };
@@ -95,7 +97,10 @@ export function customHistoryRange(input: HistoryRange): HistorySpan | null {
   const from = parseLocalDate(input.from), to = parseLocalDate(input.to);
   if (!from || !to) return null;
   const start = dayStart(from, input.fromOffsetMinutes);
-  const end = dayStart(to, input.toOffsetMinutes) + 86400000;
+  // `to` is inclusive: the exclusive end is local midnight on the next
+  // calendar day, using that day's offset across a DST change.
+  const endDay = shiftDays(to, -1);
+  const end = dayStart(endDay, input.endOffsetMinutes);
   const span = end - start;
   if (!Number.isFinite(span) || span <= 0 || span > MAX_HISTORY_DAYS * 86400000) return null;
   return { from: new Date(start), to: new Date(end) };
@@ -362,23 +367,15 @@ export function clipCoverage(coverage: HistoryCoverage[], from: Date, to: Date):
  * the sampling cadence can justify. A first single observation is rendered even
  * though its source timestamp precedes the collection segment's start.
  */
-export function chartRuns(series: HistorySeries, coverage: HistoryCoverage[], sampleIntervalMs: number): HistoryPoint[][] {
-  const segments = coverage.filter(item => item.source === series.source);
+export function chartRuns(series: HistorySeries, _coverage: HistoryCoverage[], sampleIntervalMs: number): HistoryPoint[][] {
+  // Connection decisions use the observations themselves. A source heartbeat
+  // cannot extend coverage, and a first single observation always renders.
   const maxGap = Math.max(2 * sampleIntervalMs, 60_000);
-  const covered = (at: string) => {
-    const time = Date.parse(at);
-    return segments.some(item => {
-      const from = Date.parse(item.from), to = Date.parse(item.to);
-      // A fresh source reading can precede the collection heartbeat by up to
-      // the live-view freshness window.
-      return (time >= from && time <= to) || (time < from && from - time <= 15 * 60_000);
-    });
-  };
   const runs: HistoryPoint[][] = [];
   let run: HistoryPoint[] = [];
   let previous: HistoryPoint | null = null;
   for (const point of sortPoints(series.points)) {
-    if (point.quality !== "observed" || point.used === null || !covered(point.at)) {
+    if (point.quality !== "observed" || point.used === null) {
       if (run.length) runs.push(run);
       run = [];
       previous = point;
@@ -402,6 +399,71 @@ export function chartRuns(series: HistorySeries, coverage: HistoryCoverage[], sa
 export function coveredMs(coverage: HistoryCoverage[], from: Date, to: Date): number {
   return clipCoverage(coverage, from, to).reduce((sum, item) =>
     sum + Math.max(0, Date.parse(item.to) - Date.parse(item.from)), 0);
+}
+
+export type ObservationSpan = { from: string; to: string };
+
+export type HistoryWindowFilter = "weekly" | "five" | "model" | "all";
+
+/** Weekly and 5-hour windows are exact labels; model windows are the separate
+ * "Weekly · <model>" series and never mix with the plain weekly window. */
+export function matchesWindowFilter(series: HistorySeries, filter: HistoryWindowFilter): boolean {
+  if (filter === "all") return true;
+  if (filter === "weekly") return series.window === "Weekly";
+  if (filter === "five") return series.window === "5 hours";
+  return series.window.startsWith("Weekly · ");
+}
+
+/** One series per account first, preferring a plain weekly window, then fill
+ * with the remaining windows up to the chart limit. */
+export function defaultHistorySeries(candidates: readonly HistorySeries[], limit = 8): HistorySeries[] {
+  const byAccount = new Map<string, HistorySeries[]>();
+  for (const item of candidates) byAccount.set(item.accountKey, [...(byAccount.get(item.accountKey) ?? []), item]);
+  const picks: HistorySeries[] = [];
+  for (const rows of byAccount.values()) {
+    const preferred = rows.find(item => item.window === "Weekly") ?? rows.find(item => item.window === "5 hours") ?? rows[0];
+    if (preferred && picks.length < limit) picks.push(preferred);
+  }
+  const ordered = [...candidates].sort((left, right) =>
+    Number(right.window === "Weekly") - Number(left.window === "Weekly") ||
+    left.provider.localeCompare(right.provider) || left.accountTag.localeCompare(right.accountTag) || left.window.localeCompare(right.window));
+  for (const item of ordered) {
+    if (picks.length >= limit) break;
+    if (!picks.some(existing => existing.key === item.key)) picks.push(item);
+  }
+  return picks.slice(0, limit);
+}
+
+/**
+ * The actual observed-reading spans of the selected series, merged as a union.
+ * A source heartbeat alone never claims coverage, and overlapping series never
+ * add their coverage twice.
+ */
+export function observationSpans(series: readonly HistorySeries[], sampleIntervalMs: number, from: Date, to: Date): ObservationSpan[] {
+  const maxGap = Math.max(2 * sampleIntervalMs, 60_000);
+  const spans: { from: number; to: number }[] = [];
+  for (const item of series) {
+    const observed = sortPoints(item.points).filter(point =>
+      point.quality === "observed" && point.used !== null &&
+      Date.parse(point.at) >= from.getTime() && Date.parse(point.at) <= to.getTime());
+    for (let index = 1; index < observed.length; index++) {
+      const previous = observed[index - 1]!, current = observed[index]!;
+      const start = Date.parse(previous.at), end = Date.parse(current.at);
+      if (end - start <= maxGap && end > start) spans.push({ from: start, to: end });
+    }
+  }
+  spans.sort((left, right) => left.from - right.from || left.to - right.to);
+  const merged: { from: number; to: number }[] = [];
+  for (const span of spans) {
+    const last = merged.at(-1);
+    if (last && span.from <= last.to + 60_000) last.to = Math.max(last.to, span.to);
+    else merged.push({ ...span });
+  }
+  return merged.map(span => ({ from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString() }));
+}
+
+export function observationCoveredMs(spans: readonly ObservationSpan[]): number {
+  return spans.reduce((sum, span) => sum + Math.max(0, Date.parse(span.to) - Date.parse(span.from)), 0);
 }
 
 export function humanDuration(ms: number): string {
