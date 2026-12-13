@@ -7,7 +7,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.3.0] - Release candidate
+## [0.3.0] - 2026-12-13
 
 ### Upgrade notes
 
@@ -343,7 +343,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The neutral example quotes the holiday country code `'NO'` (#620, #622).
   On 2026-12-13, LSA tested PyYAML 6.0.3 and the fallback parser in four
-  fresh EXM projects at candidate `d7744146`. With either parser, the rendered
+  fresh EXM projects on the 0.3.0 release candidate. With either parser, the rendered
   entry showed `| Holidays | NO |` for the quoted example and
   `| Holidays | false |` for the unquoted control. All four passed
   `pack check`. WP-09’s decision on [G-03](docs/SETUP-A-PROJECT.md) remains open.
