@@ -19,7 +19,7 @@ export type Scenario = {
   /** The saved keyboard document; without it the Back shortcut is off, as on a new host. */
   readonly keyboard?: Partial<KeyboardSettings>;
   readonly start?: {
-    readonly tab?: "Sessions" | "Board" | "Overview" | "Plan" | "Tokenomics";
+    readonly tab?: "Sessions" | "Board" | "Overview" | "Settings" | "Plan" | "Tokenomics";
     readonly sourceId?: string;
     readonly query?: string;
     readonly status?: "error" | "needs_input" | "running" | "attention" | "earlier_error";
@@ -63,6 +63,9 @@ export const SCENARIOS: readonly Scenario[] = [
   { id: "compact-icons", title: "Compact controls: combined review", summary: "Fictional combined inventory: configured/reported/missing/custom models, absent/zero token reports, stale cases, roles and long titles. Hover or focus controls for help; touch opens exact Details. Source and status semantics remain unchanged.", inventory: "integration", sources: true, start: { grouping: "flat", query: "Model report" } },
   { id: "compact-icons-stale", title: "Compact controls: stale inventory", summary: "The combined fixture host goes offline at 3 seconds; model and counter report age remains unknown. Details preserves all source limits.", inventory: "integration", sources: true, start: { grouping: "flat", query: "Model report" }, hostOfflineAfterMs: 3000 },
   { id: "baseline", title: "Baseline", summary: "Default inventory, Sessions tree with one epic open.", inventory: "base", sources: true, settings: EXPANDED },
+  { id: "desk-review", title: "PR desk", summary: "Synthetic PRs, evidence, limits and blockers.", inventory: "base", sources: true, start: { tab: "Overview" } },
+  { id: "source-health", title: "Source health", summary: "Large synthetic plan catalog with incomplete reads.", inventory: "base", sources: true, start: { tab: "Settings" } },
+  { id: "source-stale", title: "Source health offline", summary: "Retained fixture reads after disconnection.", inventory: "base", sources: true, start: { tab: "Settings" }, hostOfflineAfterMs: 4000 },
   { id: "integrated-review", title: "Combined navigator review", summary: "All applicable plugin changes: timestamps, lifecycle, native desks, compact header and model reports. Sessions and plan catalogs are fictional; 19 real-source reads are separate qualification evidence. Host title overlap is not delivered here.", inventory: "integration", sources: true, start: { grouping: "flat" } },
   { id: "integrated-roles", title: "Combined review: Roles", summary: "Combined fictional inventory in Roles, with exact times and model/report Details.", inventory: "integration", sources: true, settings: { grouping: "role", expandedGroups: { "roles/role:SWE": true, "roles/role:QA": true, "roles/role:AUD": true, "roles/role:TPM": true } } },
   { id: "integrated-offline", title: "Combined review: stale", summary: "The combined fictional host goes offline after 3 seconds; timestamps and reports remain explicitly last-known.", inventory: "integration", sources: true, start: { grouping: "flat" }, hostOfflineAfterMs: 3000 },

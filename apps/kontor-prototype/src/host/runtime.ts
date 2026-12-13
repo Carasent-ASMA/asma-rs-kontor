@@ -16,6 +16,7 @@ import { fixtureTakeover, isTakeoverSimMode } from "./session-takeover";
 import { integrationSessions, SYNTHETIC_RECORDED_TOTALS, SYNTHETIC_TOTALS } from "../fixtures/integration";
 import { capturedFixture } from "../fixtures/captured";
 import { recentStorageKey } from "../../../paseo-plugin/client/recent-sessions";
+import { deskFixture, sourceFixtures } from "../fixtures/supervision";
 import { SOURCE_READS } from "../fixtures/sources";
 import { responsibilityFixture } from "../fixtures/responsibility";
 import { SCENARIOS, type Scenario } from "../scenarios";
@@ -153,6 +154,8 @@ export const fakePaseo = refusingProxy("paseo", {
 
 // Configured sources (plugin RPC) --------------------------------------------
 
+const largeCatalog = scenario.id === "source-health" || scenario.id === "source-stale";
+const reads = largeCatalog ? sourceFixtures() : scenario.sources ? SOURCE_READS : [];
 const lifecycleRpc = fixtureLifecycle(fixtureSessions, simulateUpdate);
 const navigator = fixtureNavigator(fixtureSessions, scenario.syntheticTotals === "recorded-child" ? SYNTHETIC_RECORDED_TOTALS : scenario.syntheticTotals ? SYNTHETIC_TOTALS : null);
 const takeover = fixtureTakeover({ get: fixtureSessions, update: simulateUpdate, navigator, mode: takeoverSim, add: (row) => { upsert(row); logHostEvent("simulated.update", `Created ${row.agent.id} in fixture memory only`); } });
@@ -186,7 +189,11 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
   if (NAVIGATOR_RPCS.has(method)) return navigator.invoke(method, input);
   if (method.startsWith("sessions.takeover-")) return takeover.invoke(method, input);
   if (method.startsWith("sessions.")) return lifecycleRpc(method, input);
-  const reads = scenario.sources ? SOURCE_READS : [];
+  if (method === "pr-desk.read") {
+    const mode = params.get("desk") ?? "normal";
+    return scenario.id === "desk-review" && mode !== "missing" ? deskFixture(mode) : null;
+  }
+  if (largeCatalog && method === "teams.sources.read") throw new Error("Synthetic adapter failure");
   const catalog = { sources: reads.map((read) => read.source), diagnostics: [], registry: { path: "fixtures/workstreams.json", revision: "fixture-registry-1", workstreams: { kontor: { name: "Kontor" } }, desks: { review: { name: "Review desk" } }, diagnostics: [] } };
   switch (method) {
     case "tokenomics.read":
@@ -200,7 +207,7 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
       return catalog;
     case "sources.summaries":
       logHostEvent("sources.summaries", `${reads.length} metadata-only fixture reads`);
-      return { ...catalog, reads: Object.fromEntries(reads.map(read => [read.source.id, { ...read, content: null, graph: null, records: null }])) };
+      return { ...catalog, reads: Object.fromEntries(reads.filter(read => !largeCatalog || (read.source.id !== "sample-12" && read.source.id !== "operator")).map(read => [read.source.id, { ...read, content: null, graph: null, records: null }])) };
     case "responsibility.read":
       return responsibilityFixture();
     case "kontor.status":

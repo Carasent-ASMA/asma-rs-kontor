@@ -17,7 +17,7 @@ const stages = [
   ["starting", "Starting", "#e68d70"], ["done", "Review done", "#69cba3"], ["other", "Other", "#939693"],
 ] as const;
 const labels = { ready: "Marked ready", orders: "Merge orders", setup: "Blocked starts", queue: "Queued",
-  decisions: "Decisions", blockers: "Blockers", quiet: "Quiet 24h+", changed: "New commit", aged: "Age 24h+",
+  decisions: "PR decisions", blockers: "Blockers", quiet: "Quiet 24h+", changed: "New commit", aged: "Age 24h+",
   relevance: "Still needed?", alerts: "Desk alerts", exhausted: "Limits reached", failed: "Failed starts", held: "Held starts" };
 type Filter = keyof typeof deskFilters | typeof stages[number][0] | "all";
 export const initialDeskView = { filter: null as Filter | "updates" | null, search: "", page: 0, selected: "", stages: false };
@@ -111,16 +111,20 @@ function DeskItem({ row: r, colors, onLink, compact, open, toggle }: Pick<Props,
   </View>;
 }
 
-function Trends({ colors, trend }: { colors: Colors; trend: NonNullable<DeskSnapshot["trend"]> }) {
+function Trends({ colors, trend, compact }: { compact: boolean; colors: Colors; trend: NonNullable<DeskSnapshot["trend"]> }) {
   const today = trend.days[6]!;
+  const show = (count: number | null) => count === null ? "—" : compactCount(count);
   return <View style={{ gap: 4 }}>
-    <Copy small colors={colors}>Observed today · {today.reviewed ?? "—"} reviewed · {today.corrected ?? "—"} corrected · {today.merged === null ? "merges unavailable" : today.merged + " merged"}</Copy>
+    <Copy small colors={colors}>Observed today · {show(today.reviewed)} reviewed · {show(today.corrected)} corrected · {today.merged === null ? "merges unavailable" : show(today.merged) + " merged"}</Copy>
     <Copy small muted colors={colors}>Partial counts · Delivery {stamp(trend.deliveryAt)}</Copy>
     <Disclosure label="Seven-day trends" colors={colors}>
       <View style={{ gap: 8 }}>
         <Copy small muted colors={colors}>Observed PRs per Oslo day · — means unavailable</Copy>
-        {[["Day", "Reviewed", "Corrected", "Merged", "Median days"],
-          ...trend.days.map(d => [d.date.slice(5), d.reviewed, d.corrected, d.merged, d.medianDays])].map((line, i) =>
+        {compact ? trend.days.map(d => <View key={d.date} style={{ paddingVertical: 4, borderTopWidth: 1, borderColor: colors.border }}>
+          <Copy small colors={colors}>{d.date.slice(5)} · {show(d.reviewed)} reviewed · {show(d.corrected)} corrected</Copy>
+          <Copy small muted colors={colors}>{show(d.merged)} merged · Median {d.medianDays === null ? "—" : Number(d.medianDays.toFixed(2))} days</Copy>
+        </View>) : [["Day", "Reviewed", "Corrected", "Merged", "Median days"],
+          ...trend.days.map(d => [d.date.slice(5), show(d.reviewed), show(d.corrected), show(d.merged), d.medianDays])].map((line, i) =>
           <View key={i} style={{ flexDirection: "row", gap: 4, alignItems: "center", backgroundColor: i === 7 ? colors.surface2 : undefined, paddingVertical: 4 }}>
             {line.map((v, j) => <Text key={j} style={{ flex: j === 0 ? 0.85 : 1, color: colors.foreground, fontSize: 12, textAlign: j ? "right" : "left", fontWeight: i === 0 || i === 7 ? "600" : "400", fontVariant: ["tabular-nums"] }}>{v ?? "—"}</Text>)}
           </View>)}
@@ -149,7 +153,7 @@ export function DeskPanel(props: Props) {
       visits.set(hostId, new Map(data.rows.map(r => [r.ref, signature(r)])));
   }, [data, hostId, online, result.isError, result.isFetching]);
   const refresh = <Action small colors={colors} label={result.isFetching ? "Refreshing…" : "Refresh desk"}
-    disabled={!online || result.isFetching} onPress={() => result.refetch()} />;
+    disabled={!online || result.isFetching} onPress={result.refetch} />;
   if (!data || result.isError || !online) return <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
     <Copy colors={colors}>{!online ? "PR desk unavailable while offline" : result.isPending ? "Reading PR desk…" : "PR desk unavailable or unsupported · Decisions and blockers unknown"}</Copy>
     {refresh}
@@ -191,6 +195,7 @@ function DeskView({ colors, compact, data, onLink, previous, refresh, initial, o
   const heading = { color: colors.foreground, fontSize: 16, fontWeight: "600" } as const;
   const wrap = { ...filterRow, justifyContent: "space-between", alignItems: "center" } as const;
   const secondary = filter === "relevance" || filter === "alerts" || filter === "exhausted" || filter === "quiet";
+  const stageList = view.stages && pipeline.some(([k]) => k === filter && k !== "waiting for author");
   const list = filter ? <View style={{ gap: 6 }}>
     <View style={wrap}>
       <Text accessibilityRole="header" style={heading}>{title} · {filtered.length}</Text>
@@ -214,27 +219,27 @@ function DeskView({ colors, compact, data, onLink, previous, refresh, initial, o
       <Text accessibilityRole="header" style={heading}>PR desk · {rows.length} PRs</Text>
       {refresh}
     </View>
-    <Copy small muted colors={colors}>All projects · Updated {stamp(data.asOf)}</Copy>
+    <Copy small muted colors={colors}>Updated {stamp(data.asOf)}</Copy>
     {stale ? <Text accessibilityRole="alert" style={{ color: readableInk(amber, colors, 4.5) }}>Stale or ahead of clock · Last recorded counts only. Readiness unknown.</Text> : null}
     <View style={filterRow}>
-      {tile("decisions", "Decisions", amber)}
-      {tile("blockers", "Blockers", "#e97974")}
+      {tile("decisions", labels.decisions, amber)}
+      {tile("blockers", labels.blockers, "#e97974")}
       {tile("waiting for author", "With author", "#a79bdc")}
-      {tile("failed", "Failed starts", amber)}
-      {tile("orders", "Merge orders")}
-      {tile("ready", "Marked ready", mint, stale)}
-      {tile("changed", "New commit")}
-      {tile("aged", "Age 24h+")}
-      {count("held") ? tile("held", "Held starts", amber) : null}
-      {queued.length ? tile("queue", "Queued") : null}
+      {tile("failed", labels.failed, amber)}
+      {tile("orders", labels.orders)}
+      {tile("ready", labels.ready, mint, stale)}
+      {tile("changed", labels.changed)}
+      {tile("aged", labels.aged)}
+      {count("held") ? tile("held", labels.held, amber) : null}
+      {queued.length ? tile("queue", labels.queue) : null}
       {previous && !stale && count("updates") ? tile("updates", "Since visit") : null}
       {tile("all", "All PRs")}
     </View>
-    <Copy small colors={colors}>Decisions need the owner · Blockers are open blocking findings. PR counts overlap.</Copy>
-    <Copy small muted colors={colors}>Age at {stamp(data.readAt)} since last event, queue entry or failure.</Copy>
+    <Copy small colors={colors}>Owner decisions · Open blocking findings · Counts overlap.</Copy>
+    <Copy small muted colors={colors}>Age since last event, queue entry or failure at read time.</Copy>
     {active.some(r => !r.head || !r.github || r.changed || r.confirmed === null)
-      ? <Copy small colors={colors}>Incomplete coverage · Only matching commits count toward decisions and blockers.</Copy> : null}
-    {!secondary && (!view.stages || !pipeline.some(([k]) => k === filter && k !== "waiting for author")) ? list : null}
+      ? <Copy small colors={colors}>Partial evidence · Decisions and blockers require matching commits.</Copy> : null}
+    {!secondary && !stageList ? list : null}
     <View style={wrap}>
       <Copy colors={colors}>{active.length} active · {count("reviewing") + count("re-review")} in review · {count("fixing")} fixing</Copy>
       <Action colors={colors} label={view.stages ? "Hide stages" : "View stages"} expanded={view.stages} small onPress={() => update({ stages: !view.stages })} />
@@ -243,9 +248,9 @@ function DeskView({ colors, compact, data, onLink, previous, refresh, initial, o
       {pipeline.map(([k, , c]) => <View key={k} style={{ flex: count(k), backgroundColor: c }} />)}
     </View> : null}
     {view.stages ? <View style={filterRow}>{pipeline.map(([k, label, c]) => tile(k, label, c))}</View> : null}
-    {view.stages && pipeline.some(([k]) => k === filter && k !== "waiting for author") ? list : null}
+    {stageList ? list : null}
     {queued.length ? <Copy small colors={colors}>Oldest known queue age · {oldest >= 0 ? age(oldest) : "unknown"}</Copy> : null}
-    {data.trend ? <Trends colors={colors} trend={data.trend} /> : null}
+    {data.trend ? <Trends compact={compact} colors={colors} trend={data.trend} /> : null}
     <View style={filterRow}>
       {tile("relevance", labels.relevance)}
       {tile("quiet", labels.quiet)}
@@ -255,6 +260,7 @@ function DeskView({ colors, compact, data, onLink, previous, refresh, initial, o
     {secondary ? list : null}
     <Disclosure label="More checks and coverage" small colors={colors}>
       <View style={{ gap: 8 }}>
+        <Copy small muted colors={colors}>All projects · Read {stamp(data.readAt)}. Decisions and blockers require matching desk and GitHub commits.</Copy>
         {!data.alertsAvailable ? <Copy colors={colors}>Desk alerts unavailable</Copy> : null}
         <Copy small muted colors={colors}>Counts overlap. Owner decisions are recorded takeovers and exhausted limits. Marked ready requires a matching desk mark. Checks and permissions can change. Reviewed and merged PRs still need delivery evidence.</Copy>
         <Copy small muted colors={colors}>Quiet means no recorded desk event for 24 hours during review or fixing. Work may still be running. Alerts match the current commit and round and can belong to the Kontor AI team.</Copy>
