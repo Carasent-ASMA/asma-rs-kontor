@@ -1,6 +1,6 @@
-import { createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { AccountHistory, AccountRouting, AccountSwitch, CapacityReports, CapacityRow } from "../shared/ai-capacity";
+import type { OpaqueIdentity } from "./opaque-identity";
 
 // Labels, display names, problems, details and account fields can contain
 // credentials or identities. Only known source names and local references leave.
@@ -9,10 +9,25 @@ const sources = new Map(Object.entries({
   zai: "Z.ai", "zai-coding-plan": "Z.ai Coding Plan", minimax: "MiniMax", "opencode-go": "OpenCode Go", "openrouter-host": "OpenRouter",
   pi: "Pi", antigravity: "Antigravity",
 }));
-const salt = randomBytes(32);
-function reference(kind: "Account" | "Report", source: string, id: string) {
-  const tag = createHmac("sha256", salt).update(JSON.stringify([kind, source, id])).digest("hex").slice(0, 8);
-  return `${sources.get(source) ?? "Other"} · ${kind} ${tag}`;
+
+function sourceName(source: string) {
+  return sources.get(source) ?? "Other";
+}
+export const CAPACITY_PROVIDER_NAMES: ReadonlySet<string> = new Set([...sources.values(), "Other"]);
+const WINDOW_LABEL = /^(?:5 hours|Weekly|Monthly spend|Window \d{1,3}|Weekly · (?:Opus|Sonnet|Haiku|Fable|Spark|GPT-\d(?:\.\d+)?)(?: [0-9.]{1,5})?|Code review(?: · (?:\d{1,3} h|Weekly))?|\d{1,4} h(?: · Window \d{1,3})?)$/;
+export function safeProviderName(value: string) {
+  return CAPACITY_PROVIDER_NAMES.has(value);
+}
+/** Window labels stored on disk must be our normalized public form, never a raw vendor label. */
+export function safeWindowLabel(value: string) {
+  return WINDOW_LABEL.test(value);
+}
+
+/** A stable tag is derived only from the persisted HMAC salt; the fallback is
+ * explicitly order-based and receives a null history key. */
+function reference(kind: "Account" | "Report", source: string, key: string | null, identity: OpaqueIdentity | null, fallback: number) {
+  const name = sourceName(source);
+  return identity && key ? `${name} · ${kind} ${identity.tag(key)}` : `${name} · ${kind} ${fallback}`;
 }
 
 const timestamp = z.iso.datetime({ offset: true });
@@ -23,25 +38,38 @@ const nativeWindow = z.object({
   id: key, label: key, remainingPct: pct.nullish(), usedPct: pct.nullish(),
   durationSeconds: z.number().positive().int().max(366 * 86400).optional(), resetsAt: timestamp.nullish(),
 });
+function canonicalModel(value: string) {
+  const match = /^(?:Weekly\s*·\s*)?(Opus|Sonnet|Haiku|Fable|Spark|GPT-\d(?:\.\d+)?)(?:\s+([0-9.]{1,5}))?$/i.exec(value.trim());
+  if (!match) return null;
+  const raw = match[1]!;
+  const model = /^gpt-/i.test(raw) ? `GPT-${raw.slice(4)}` : raw[0]!.toUpperCase() + raw.slice(1).toLowerCase();
+  return `Weekly · ${model}${match[2] ? ` ${match[2]}` : ""}`;
+}
 function labelOf({ id, label, durationSeconds }: z.infer<typeof nativeWindow>, index: number) {
-  const model = /^(?:Weekly · )?(Opus|Sonnet|Haiku|Fable|Spark|GPT-\d)(?: [0-9.]{1,5})?$/i.exec(label);
-  if (model && /^Weekly · /i.test(label)) return label;
-  if (id === "five_hour") return "5 hours";
-  if (id === "weekly" || id === "seven_day") return "Weekly";
-  if (id === "extra_usage_monthly") return "Monthly spend";
-  const duration = durationSeconds === 604800 ? "Weekly" : durationSeconds && durationSeconds % 3600 === 0
-    ? `${durationSeconds / 3600} h` : null;
-  if (id.startsWith("code_review:")) return ["Code review", duration].filter(Boolean).join(" · ");
-  if (durationSeconds === 18000) return "5 hours";
-  if (durationSeconds === 604800) return "Weekly";
-  return [duration, `Window ${index + 1}`].filter(Boolean).join(" · ");
+  const model = canonicalModel(label);
+  if (model && /^Weekly\s*·/i.test(label.trim())) return model;
+  const duration = durationSeconds === 604800 ? "Weekly" : durationSeconds && durationSeconds % 3600 === 0 ? `${durationSeconds / 3600} h` : null;
+  const candidate = id === "five_hour" ? "5 hours"
+    : id === "weekly" || id === "seven_day" ? "Weekly"
+      : id === "extra_usage_monthly" ? "Monthly spend"
+        : id.startsWith("code_review:") ? ["Code review", duration].filter(Boolean).join(" · ")
+          : durationSeconds === 18000 ? "5 hours"
+            : durationSeconds === 604800 ? "Weekly"
+              : [duration, `Window ${index + 1}`].filter(Boolean).join(" · ");
+  return safeWindowLabel(candidate) ? candidate : `Window ${index + 1}`;
 }
 
-function projectWindow(input: z.infer<typeof nativeWindow>, index: number) {
+function projectWindow(input: z.infer<typeof nativeWindow>, index: number, windowKey: string | null) {
   const { usedPct, remainingPct, resetsAt } = input;
   const inconsistent = usedPct != null && remainingPct != null && Math.abs(100 - usedPct - remainingPct) > 0.01;
   const left = inconsistent ? null : remainingPct ?? (usedPct == null ? null : 100 - usedPct);
-  return { label: labelOf(input, index), left, reset: resetsAt ?? null };
+  return { key: windowKey, label: labelOf(input, index), left, reset: resetsAt ?? null };
+}
+
+/** Namespace the owner kind as well as its opaque key: a native source and a
+ * ZeroSub family may share a display name and local id, but never a window. */
+function windowKeyFor(owner: "report" | "account", ownerKey: string | null, windowId: string, duplicates: Set<string>, identity: OpaqueIdentity | null, hostId: string) {
+  return identity && ownerKey && !duplicates.has(windowId) ? identity.key("window", hostId, owner, ownerKey, windowId) : null;
 }
 
 const nativeBalance = z.object({
@@ -60,7 +88,7 @@ const basicEntry = report.extend({ providerId: key, fetchedAt: z.unknown().optio
 
 /** The compatibility API can omit manual sources and per-account timestamps.
  * Never assign the aggregate fetch time (the newest report) to another row. */
-export function nativeReports(value: unknown, basic = false): CapacityReports | null {
+export function nativeReports(value: unknown, basic = false, hostId = "", identity: OpaqueIdentity | null = null): CapacityReports | null {
   if (!Array.isArray(value)) return null;
   const rows: CapacityRow[] = [];
   const seen = new Set<string>();
@@ -69,20 +97,26 @@ export function nativeReports(value: unknown, basic = false): CapacityReports | 
     const entry = basic ? basicEntry.safeParse(input).data : fullEntry.safeParse(input).data;
     if (!entry) { partial = true; continue; }
     const source = "sourceId" in entry ? entry.sourceId : entry.providerId;
-    const name = sources.get(source);
-    if (!name) { partial = true; continue; }
-    const label = "id" in entry ? reference("Report", source, entry.id) : `${name} · Report ${index + 1}`;
-    if (seen.has(label)) { partial = true; continue; }
-    seen.add(label);
+    if (!sources.has(source)) { partial = true; continue; }
+    const reportKey = "id" in entry && identity ? identity.key("report", hostId, source, entry.id) : null;
+    const label = reference("Report", source, reportKey, identity, index + 1);
+    if (seen.has(reportKey ?? label)) { partial = true; continue; }
+    seen.add(reportKey ?? label);
     const detail = "report" in entry ? entry.report : entry;
     const windows: CapacityRow["windows"] = [];
-    if (detail.status === "available") {
-      if (!detail.windows || detail.windows.length > 32) partial = true;
-      for (const [i, raw] of (detail.windows ?? []).slice(0, 32).entries()) {
-        const parsed = nativeWindow.safeParse(raw);
-        if (!parsed.success) { partial = true; continue; }
-        windows.push(projectWindow(parsed.data, i));
-      }
+    const windowIds = new Map<string, number>();
+    for (const raw of detail.status === "available" ? (detail.windows ?? []) : []) {
+      const parsed = nativeWindow.safeParse(raw);
+      if (!parsed.success) continue;
+      windowIds.set(parsed.data.id, (windowIds.get(parsed.data.id) ?? 0) + 1);
+    }
+    const duplicates = new Set([...windowIds].filter(([, count]) => count > 1).map(([id]) => id));
+    if (detail.status === "available" && (detail.windows?.length ?? 0) > 32) partial = true;
+    for (const [i, raw] of (detail.status === "available" ? (detail.windows ?? []).slice(0, 32) : []).entries()) {
+      const parsed = nativeWindow.safeParse(raw);
+      if (!parsed.success) { partial = true; continue; }
+      if (duplicates.has(parsed.data.id)) partial = true;
+      windows.push(projectWindow(parsed.data, i, "id" in entry ? windowKeyFor("report", reportKey, parsed.data.id, duplicates, identity, hostId) : null));
     }
     const balances: CapacityRow["balances"] = [];
     if (detail.status === "available" && detail.balances) {
@@ -95,6 +129,7 @@ export function nativeReports(value: unknown, basic = false): CapacityReports | 
     }
     const success = "successfulAt" in entry ? entry.successfulAt : undefined;
     rows.push({
+      key: reportKey,
       label, balances, manual: entry.refresh === "manual", cached: "refreshDeferred" in entry && !!entry.refreshDeferred,
       status: detail.status === "available" ? "reported" : detail.status === "unavailable" && detail.problem?.kind === "no_quota" ? "no_quota" : detail.status,
       asOf: time(detail.observedAt ?? success ?? entry.fetchedAt), windows, until: null,
@@ -115,11 +150,32 @@ const state = z.object({
   version: z.literal(1).default(1), accounts: z.array(account).max(100),
   agents: z.array(z.object({ agentId: key, family: key, accountId: key, pendingAccountId: key.nullable() })).max(10000),
 });
-export function accountRouting(value: unknown, agentId: string | null): AccountRouting | null {
+
+function projectAccounts(data: z.infer<typeof state>, hostId: string, identity: OpaqueIdentity | null): CapacityRow[] {
+  return data.accounts.map(({ id, family, status, limitedUntil, usage }, index) => {
+    const accountKey = identity ? identity.key("account", hostId, family, id) : null;
+    const windowIds = new Map<string, number>();
+    for (const window of usage?.windows ?? []) windowIds.set(window.id, (windowIds.get(window.id) ?? 0) + 1);
+    const duplicates = new Set([...windowIds].filter(([, count]) => count > 1).map(([windowId]) => windowId));
+    return {
+      key: accountKey,
+      label: reference("Account", family, accountKey, identity, index + 1), status, until: limitedUntil,
+      manual: false, cached: !!usage?.cached || usage?.error != null, asOf: usage?.fetchedAt ?? null,
+      windows: usage?.windows.map((w, windowIndex) => projectWindow(
+        { ...w, usedPct: w.usedPercent, durationSeconds: w.minutes ? w.minutes * 60 : undefined },
+        windowIndex,
+        identity ? windowKeyFor("account", accountKey, w.id, duplicates, identity, hostId) : null,
+      )) ?? [],
+    };
+  });
+}
+
+export function accountRouting(value: unknown, agentId: string | null, hostId = "", identity: OpaqueIdentity | null = null): AccountRouting | null {
   const data = state.safeParse(value).data;
   if (!data || new Set(data.accounts.map(a => a.id)).size !== data.accounts.length) return null;
   let accounts = data.accounts;
-  let destination = null;
+  const allRows = projectAccounts(data, hostId, identity);
+  let destination: string | null = null;
   if (agentId !== null) {
     const matches = data.agents.filter(a => a.agentId === agentId);
     if (matches.length > 1) return null;
@@ -127,12 +183,15 @@ export function accountRouting(value: unknown, agentId: string | null): AccountR
     if (!route) return { rows: [], destination: null };
     const current = route.pendingAccountId ?? route.accountId;
     accounts = accounts.filter(a => a.id === current && a.family === route.family);
-    if (!accounts.length) return null;
+    const index = data.accounts.findIndex(a => a.id === current);
+    if (!accounts.length || index < 0) return null;
     if (route.pendingAccountId !== null) {
       if (current === route.accountId || !data.accounts.some(a => a.id === route.accountId && a.family === route.family)) return null;
-      destination = reference("Account", route.family, route.accountId);
+      destination = allRows[data.accounts.findIndex(a => a.id === route.accountId)]!.label;
     }
   }
+  const allowed = new Set(accounts.map(a => a.id));
+  const rows = allRows.filter((_, index) => allowed.has(data.accounts[index]!.id));
   // A duplicate, missing or cross-family route establishes no session link.
   const links: Pick<AccountRouting, "observedAt" | "routes"> = {};
   if (agentId === null) {
@@ -146,16 +205,23 @@ export function accountRouting(value: unknown, agentId: string | null): AccountR
     links.routes = data.agents.flatMap(route => {
       if (route.pendingAccountId !== null) return [];
       const current = route.accountId;
+      const index = data.accounts.findIndex(a => a.id === current);
       if (ambiguous.has(route.agentId) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(route.agentId) ||
-        byId.get(current)?.family !== route.family) return [];
-      return [{ agentId: route.agentId, account: reference("Account", route.family, current) }];
+        byId.get(current)?.family !== route.family || index < 0) return [];
+      return [{ agentId: route.agentId, account: allRows[index]!.label }];
     });
   }
-  return { ...links, destination, rows: accounts.map(({ id, family, status, limitedUntil, usage }) => ({
-    label: reference("Account", family, id), status, until: limitedUntil,
-    manual: false, cached: !!usage?.cached || usage?.error != null, asOf: usage?.fetchedAt ?? null,
-    windows: usage?.windows.map((w, index) => projectWindow({ ...w, usedPct: w.usedPercent, durationSeconds: w.minutes ? w.minutes * 60 : undefined }, index)) ?? [],
-  })) };
+  return { ...links, destination, rows };
+}
+
+export type HistoryRouting = { rows: CapacityRow[] };
+
+/** Full host-wide ZeroSub rows used only by the local observation store.
+ * Routes are not retained: a changed route is not a switch cause. */
+export function historyRouting(value: unknown, hostId: string, identity: OpaqueIdentity): HistoryRouting | null {
+  const data = state.safeParse(value).data;
+  if (!data || new Set(data.accounts.map(a => a.id)).size !== data.accounts.length) return null;
+  return { rows: projectAccounts(data, hostId, identity) };
 }
 
 const switchItem = z.object({

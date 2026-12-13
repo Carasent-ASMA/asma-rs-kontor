@@ -54,6 +54,28 @@ const switcher = page => page.getByRole("button", { name: "Start or switch sessi
 async function fits(panel) {
   assert(await panel.evaluate(el => [el, ...el.querySelectorAll("div")].every(node => node.scrollWidth <= node.clientWidth + 2)), "capacity content overflows");
 }
+async function settle(page) {
+  await page.evaluate(async () => {
+    await document.fonts?.ready;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+}
+async function contained(history) {
+  const problem = await history.evaluate(element => {
+    const card = element.closest('[data-testid="ai-capacity"]');
+    if (!card) return "History is outside the AI capacity card";
+    const box = element.getBoundingClientRect(), cardBox = card.getBoundingClientRect();
+    if (box.height < 120) return `History height ${Math.round(box.height)} px is too small`;
+    if (box.bottom > cardBox.bottom + 1) return `History exceeds its card by ${Math.round(box.bottom - cardBox.bottom)} px`;
+    if (element.scrollHeight > element.clientHeight + 2) return `History clips content by ${element.scrollHeight - element.clientHeight} px`;
+    const siblings = [...(card.parentElement?.children ?? [])];
+    const next = siblings[siblings.indexOf(card) + 1];
+    const nextBox = next?.getBoundingClientRect();
+    if (nextBox && nextBox.height > 0 && box.bottom > nextBox.top + 1) return `History overlaps the next sibling by ${Math.round(box.bottom - nextBox.top)} px`;
+    return null;
+  });
+  assert.equal(problem, null, problem);
+}
 async function details(page, id, inSwitcher) {
   const root = inSwitcher ? page.getByTestId("kontor-switch-list") : page;
   await root.getByTestId("session-actions-" + id).click();
@@ -128,6 +150,54 @@ try {
     await expect(usage).toContainText("No usage this period");
     await expect(panelButton(/^Provider 4 · History/)).toHaveCount(1);
     await fits(card(page));
+    await activate("History");
+    const history = card(page).getByTestId("capacity-history");
+    await history.waitFor();
+    await expect(history).toContainText("Used %");
+    await expect(history).toContainText("Local time");
+    await expect(history).toContainText("Limit episodes");
+    await expect(history).toContainText("Account block estimates");
+    await expect(history).toContainText("Codex · Account A · ");
+    await expect(history.getByRole("img")).toBeVisible();
+    await settle(page);
+    await contained(history);
+    await fits(card(page));
+    await page.screenshot({ path: join(output, `${width}-${theme}-history.png`) });
+    await expect(history.getByRole("button", { name: "Models", exact: true })).toBeVisible();
+    await history.getByRole("button", { name: "5 hours", exact: true }).click();
+    await expect(history).toContainText("· 5 hours ·");
+    await history.getByRole("button", { name: "Weekly", exact: true }).click();
+    await expect(history).toContainText("· Weekly ·");
+    await expect(history).not.toContainText("· 5 hours ·");
+    await settle(page);
+    await contained(history);
+    await fits(card(page));
+    await activate("Custom");
+    const fromDate = history.getByLabel("From date, YYYY-MM-DD");
+    const toDate = history.getByLabel("To date, YYYY-MM-DD");
+    await fromDate.fill("2026-02-30");
+    await toDate.fill("2026-03-01");
+    await history.getByRole("button", { name: "Apply dates", exact: true }).click();
+    await expect(history).toContainText("Use real dates");
+    const calendar = new Date(), start = new Date(calendar.getFullYear(), calendar.getMonth(), calendar.getDate() - 6);
+    const key = date => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+    await fromDate.fill(key(start));
+    await toDate.fill(key(calendar));
+    await history.getByRole("button", { name: "Apply dates", exact: true }).click();
+    await expect(history).toContainText(key(start) + " → " + key(calendar));
+    await history.getByRole("button", { name: /^Providers and accounts/ }).click();
+    await history.getByRole("button", { name: "Codex", exact: true }).first().click();
+    const weeklyLegend = await history.getByText(/· Weekly ·/).allTextContents();
+    expect(weeklyLegend.length).toBeGreaterThan(0);
+    expect(weeklyLegend.every(text => text.includes("Codex") && !text.includes("Claude"))).toBe(true);
+    await history.getByRole("button", { name: /^Account block estimates/ }).click();
+    await expect(history).toContainText("No proven human wait is available");
+    await history.getByRole("button", { name: /^Coverage, gaps and exact values/ }).click();
+    await expect(history).toContainText("observed");
+    await settle(page);
+    await contained(history);
+    await fits(card(page));
+    await page.screenshot({ path: join(output, `${width}-${theme}-history-exact.png`) });
     await activate("Accounts");
     await activate("Refresh AI capacity");
     await expect(card(page)).toContainText("1 session on restricted accounts");

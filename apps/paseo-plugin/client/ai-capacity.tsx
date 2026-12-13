@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { readCapacity, readRouting, readSwitches, type AccountHistory, type AccountRouting, type Period, type CapacityReports, type CapacityRow, type CapacityScope } from "../shared/ai-capacity";
 import { freshAvailability } from "../shared/session-lifecycle";
-import { compactCount, freshness, gap, observeCapacity, summary, type Reading } from "./capacity-view";
+import { compactCount, freshness, gap, HOST_WIDE_ROUTE_TIMEOUT_MS, observeCapacity, summary, type Reading } from "./capacity-view";
 import { Action, Copy, Disclosure, DisclosureChevron, pressFeedback, type Colors } from "./page-controls";
 import { isArchivedSession, type DirectoryEntry } from "./session-directory";
 import { OperationSheet, SheetFooter } from "./operation-sheet";
@@ -12,6 +12,7 @@ import { SessionUsageLines } from "./session-usage-view";
 import { Bar, OpenCode, useProviders } from "./provider-usage";
 import { affected, money, percent, recent, warning } from "./provider-view";
 import { readableInk } from "./session-status-ink";
+import { CapacityHistory } from "./capacity-history";
 
 type Props = {
   hostId: string; online: boolean; colors: Colors;
@@ -204,7 +205,7 @@ function AffectedSessions({ entries, colors, select }: {
 
 function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Props) {
   const [open, setOpen] = useState(!!initialOpen);
-  const [detail, setDetail] = useState(false);
+  const [mode, setMode] = useState<"accounts" | "history" | "usage">("accounts");
   const [days, setDays] = useState<Period>(7);
   const [revision, refresh] = useState(0);
   const [, setNow] = useState(Date.now);
@@ -222,7 +223,7 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
   }, [hostId, read, revision]);
   useEffect(() => {
     setRouting("loading");
-    return observeCapacity({ hostId, agentId: null }, route, setRouting);
+    return observeCapacity({ hostId, agentId: null }, route, setRouting, HOST_WIDE_ROUTE_TIMEOUT_MS);
   }, [hostId, route, revision]);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 15000);
@@ -234,6 +235,9 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
   const reportsForDisplay = native.map((row, i) => ({ ...row, label: row.label.split(" · ")[0] + " · Report " + (i + 1) }));
   const accountsForDisplay = accounts.map((row, i) => ({ ...row, label: row.label.split(" · ")[0] + " · Account " +
     (i < 26 ? String.fromCharCode(65 + i) : String(i + 1)) }));
+  const accountLabels: Record<string, string> = {};
+  native.forEach((row, index) => { if (row.key) accountLabels[row.key] = reportsForDisplay[index]!.label; });
+  accounts.forEach((row, index) => { if (row.key) accountLabels[row.key] = accountsForDisplay[index]!.label; });
   const warnings = [...reportsForDisplay, ...accountsForDisplay].flatMap(row => {
     const signal = warning(row, now, observedAt);
     return signal ? [{ ...signal, label: row.label }] : [];
@@ -274,11 +278,12 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
     {linked.length ? <AffectedSessions entries={linked} colors={colors} select={select} /> : null}
     {open ? <View testID="capacity-breakdown" style={{ gap: 8, paddingBottom: 10 }}>
       <View style={wrap}>
-        <Action label="Accounts" selected={!detail} onPress={() => setDetail(false)} colors={colors} />
-        <Action label="OpenCode usage" selected={detail} onPress={() => setDetail(true)} colors={colors} />
+        <Action label="Accounts" selected={mode === "accounts"} onPress={() => setMode("accounts")} colors={colors} />
+        <Action label="History" selected={mode === "history"} onPress={() => setMode("history")} colors={colors} />
+        <Action label="OpenCode usage" selected={mode === "usage"} onPress={() => setMode("usage")} colors={colors} />
       </View>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
-        {!detail ? <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 310, minWidth: 0, gap: 4 }}>
+      {mode === "history" ? <CapacityHistory hostId={hostId} colors={colors} reports={reports} routing={routing} revision={revision} accountLabels={accountLabels} /> : <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
+        {mode === "accounts" ? <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 310, minWidth: 0, gap: 4 }}>
           <View style={line}>
             <Text style={[heading, nameCell]}>{accounts.length ? "ZeroSub" : "Paseo"}</Text>
             <Text style={[legend, valueCell]}>5h left</Text>
@@ -294,8 +299,8 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
           {typeof routing === "string" ? <Copy colors={colors} small muted>ZeroSub · {gap[routing]}</Copy> : null}
           <Copy colors={colors} muted small>— Unknown · Low at 10% or less</Copy>
         </View> : null}
-        <OpenCode {...{ hostId, colors, revision, now, days, setDays, providers, detail }} />
-      </View>
+        <OpenCode {...{ hostId, colors, revision, now, days, setDays, providers, detail: mode === "usage" }} />
+      </View>}
     </View> : null}
     {entry ? <OperationSheet testID="capacity-details" title="Details" colors={colors} onClose={() => select(null)}
       footer={<SheetFooter colors={colors} secondary={{ label: "Close", onPress: () => select(null) }}

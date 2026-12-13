@@ -1,19 +1,26 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { capacityHistorySchema, historyRangeSchema } from "./capacity-history";
 
 const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
 const scope = z.object({ hostId: id, agentId: id.nullable() }).strict();
 export type CapacityScope = z.infer<typeof scope>;
 const time = z.iso.datetime({ offset: true }).nullable();
+// A host-scoped, worker-persistent opaque key. Null means this row has no
+// stable identity (for example the host's order-based basic fallback).
+const opaqueKey = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).nullable().default(null);
 const window = z.object({
+  key: opaqueKey,
   label: z.string().max(64),
   left: z.number().min(0).max(100).nullable(),
   reset: time,
 }).strict();
 
-// Report references are opaque, local to one worker. A native report and a
-// ZeroSub account have separate namespaces, even if they share a provider.
+// Report references are opaque and stable across worker restarts. A native
+// report and a ZeroSub account have separate namespaces, even if they share a
+// provider.
 const row = z.object({
+  key: opaqueKey,
   label: z.string().max(64),
   status: z.enum(["reported", "unavailable", "no_quota", "not_fetched", "error", "limited", "checking", "disabled", "signed_out", "ready"]),
   manual: z.boolean(),
@@ -82,6 +89,13 @@ const stats = z.object({
   unpriced: count, models: z.array(counters.extend({ provider: provider.shape.label, model: z.string().max(64) })).max(100),
 }).strict();
 export type Stats = z.infer<typeof stats>;
+
+const historyInput = host.extend({ range: historyRangeSchema }).strict();
+export type CapacityHistoryInput = z.infer<typeof historyInput>;
+export const readTimeline = defineRpc({ name: "capacity.timeline", input: historyInput, output: z.discriminatedUnion("status", [
+  historyInput.extend({ status: z.literal("ok"), data: capacityHistorySchema }),
+  historyInput.extend({ status: z.enum(["unavailable", "unsupported", "timeout"]) }),
+]) });
 
 export const readProviders = defineRpc({ name: "capacity.providers", input: host, output: z.discriminatedUnion("status", [
   host.extend({ status: z.literal("ok"), data: providers }),

@@ -1,8 +1,11 @@
 import type { AccountHistory, AccountRouting, Providers, Stats, CapacityReports, CapacityRow, CapacityScope } from "../shared/ai-capacity";
+import type { CapacityHistory, HistoryRange } from "../shared/capacity-history";
 
-type Payload = CapacityReports | AccountRouting | AccountHistory | Providers | Stats;
+export const HOST_WIDE_ROUTE_TIMEOUT_MS = 56_000;
+
+type Payload = CapacityReports | AccountRouting | AccountHistory | Providers | Stats | CapacityHistory;
 type Gap = "unavailable" | "unsupported" | "timeout";
-type Response<T> = CapacityScope & { days?: number } & ({ status: "ok"; data: T } | { status: Gap });
+type Response<T> = CapacityScope & { days?: number; range?: HistoryRange } & ({ status: "ok"; data: T } | { status: Gap });
 export type Reading<T> = T | Gap | "loading";
 
 /** A single read belongs to the mounted host/session only. The UI deadline
@@ -18,6 +21,27 @@ export function observeCapacity<T extends Payload, S extends CapacityScope>(scop
   const timer = setTimeout(() => finish("timeout"), budget);
   void Promise.resolve().then(() => active ? read(scope) : null).then(reply => {
     if (!reply || reply.hostId !== scope.hostId || reply.agentId !== scope.agentId || ("days" in scope && (!("days" in reply) || reply.days !== scope.days))) return finish("unavailable");
+    finish(reply.status === "ok" ? reply.data : reply.status);
+  }).catch(() => finish("unavailable"));
+  return () => { active = false; clearTimeout(timer); };
+}
+
+const sameRange = (left: HistoryRange, right: HistoryRange) =>
+  left.from === right.from && left.to === right.to &&
+  left.fromOffsetMinutes === right.fromOffsetMinutes && left.endOffsetMinutes === right.endOffsetMinutes;
+
+/** One bounded timeline read for the mounted host and exact calendar range. */
+export function observeTimeline<S extends CapacityScope & { range: HistoryRange }>(scope: S, read: (input: S) => Promise<Response<CapacityHistory>>, show: (value: Reading<CapacityHistory>) => void, budget = 8000) {
+  let active = true;
+  function finish(value: Reading<CapacityHistory>) {
+    if (!active) return;
+    active = false;
+    clearTimeout(timer);
+    show(value);
+  }
+  const timer = setTimeout(() => finish("timeout"), budget);
+  void Promise.resolve().then(() => active ? read(scope) : null).then(reply => {
+    if (!reply || reply.hostId !== scope.hostId || reply.agentId !== null || !reply.range || !sameRange(reply.range, scope.range)) return finish("unavailable");
     finish(reply.status === "ok" ? reply.data : reply.status);
   }).catch(() => finish("unavailable"));
   return () => { active = false; clearTimeout(timer); };

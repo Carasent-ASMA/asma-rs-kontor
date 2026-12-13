@@ -1,9 +1,15 @@
+import { createHash } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { contributeCapacity } from "../server/ai-capacity";
 import { accountRouting, nativeReports, recentSwitches } from "../server/capacity-reports";
-import { readStats, readProviders, readCapacity, readRouting, readSwitches, type CapacityScope } from "../shared/ai-capacity";
+import { readStats, readProviders, readCapacity, readRouting, readSwitches, readTimeline, type CapacityScope } from "../shared/ai-capacity";
+import type { OpaqueIdentity } from "../server/opaque-identity";
 
+const identity: OpaqueIdentity = {
+  key: (kind, host, ...parts) => kind[0] + createHash("sha256").update(JSON.stringify([host, ...parts])).digest("hex").slice(0, 17),
+  tag: key => key.slice(-8),
+};
 const date = "2026-01-01T00:00:00Z";
 const privateText = "redacted@example.invalid";
 const window = { id: "weekly", label: "Weekly", usedPct: 76, resetsAt: date };
@@ -18,13 +24,13 @@ const item = { type: "plugin", pluginId: "zerosub", kind: "zerosub-switch", vers
 describe("capacity projection", () => {
   it("keeps distinct reports per provider, filters other sources, and never exposes arbitrary fields", () => {
     const result = nativeReports([entry, { ...entry, id: "b", refresh: "manual", report: { status: "not_fetched" } },
-      entry, { ...entry, sourceId: "storage" }, null]);
+      entry, { ...entry, sourceId: "storage" }, null], false, "local", identity);
     expect(result?.partial).toBe(true);
     expect(result?.rows).toHaveLength(2);
     expect(result?.rows[0]?.label).not.toBe(result?.rows[1]?.label);
     expect(result?.rows[1]).toMatchObject({ status: "not_fetched", manual: true, windows: [] });
     expect(JSON.stringify(result)).not.toContain(privateText);
-    expect(nativeReports({})).toBeNull();
+    expect(nativeReports({}, false, "local", identity)).toBeNull();
   });
   it("does not promote empty, unavailable, stale, or model-specific windows to account availability", () => {
     const result = nativeReports([{ ...entry, refreshDeferred: true, successfulAt: date, fetchedAt: "later",
@@ -32,7 +38,7 @@ describe("capacity projection", () => {
         { ...window, usedPct: null }, { ...window, usedPct: 75, remainingPct: 99 },
         { ...window, id: "x", label: privateText, usedPct: null, remainingPct: 5 }, { ...window, usedPct: -1 }] } },
       { ...entry, id: "b", report: { status: "unavailable", problem: { kind: "no_quota" }, windows: [window] } },
-      { ...entry, id: "c", report: { status: "error", error: privateText } }]);
+      { ...entry, id: "c", report: { status: "error", error: privateText } }], false, "local", identity);
     expect(result?.partial).toBe(true);
     expect(result?.rows[0]).toMatchObject({ asOf: date, cached: true, windows: [
       { label: "Weekly", left: 24, reset: date }, { label: "Weekly · Opus", left: 0 }, { left: null }, { left: null }, { left: 5 },
@@ -44,33 +50,33 @@ describe("capacity projection", () => {
   it("keeps only measured balances, suppresses private labels and normalizes duration windows", () => {
     const result = nativeReports([{ ...entry, sourceId: "zai", report: { ...report,
       windows: [{ ...window, id: "x", durationSeconds: 18000 }],
-      balances: [{ label: privateText, remaining: 14, unit: "credits" }, { unit: "usd", remaining: "invalid" }] } }]);
+      balances: [{ label: privateText, remaining: 14, unit: "credits" }, { unit: "usd", remaining: "invalid" }] } }], false, "local", identity);
     expect(result).toMatchObject({ partial: true, rows: [{ windows: [{ label: "5 hours" }],
       balances: [{ remaining: 14, unit: "credits", reset: null }] }] });
     expect(JSON.stringify(result)).not.toContain(privateText);
   });
   it("links host sessions only to unambiguous current accounts", () => {
     const confirmed = { ...route, pendingAccountId: null };
-    const result = accountRouting({ ...state, agents: [confirmed] }, null)!;
+    const result = accountRouting({ ...state, agents: [confirmed] }, null, "local", identity)!;
     expect(result.routes).toEqual([{ agentId: "one", account: result.rows[1]!.label }]);
     for (const agents of [[route], [confirmed, confirmed], [{ ...confirmed, family: "other" }], [{ ...confirmed, agentId: privateText }],
       [{ ...confirmed, accountId: "other" }], [{ ...route, pendingAccountId: route.accountId }]])
-      expect(accountRouting({ ...state, agents }, null)?.routes).toEqual([]);
+      expect(accountRouting({ ...state, agents }, null, "local", identity)?.routes).toEqual([]);
   });
   it("preserves duplicate basic sources without claiming per-row timestamps", () => {
     const basic = { providerId: "claude", displayName: privateText, ...report };
-    expect(nativeReports([basic, basic], true)).toMatchObject({ partial: true, basic: true,
+    expect(nativeReports([basic, basic], true, "local", identity)).toMatchObject({ partial: true, basic: true,
       rows: [{ label: "Claude · Report 1", asOf: null }, { label: "Claude · Report 2", asOf: null }] });
   });
   it("distinguishes current from pending, never joins by label or provider and rejects ambiguous routes", () => {
-    const rows = accountRouting(state, null)!.rows;
-    expect(accountRouting({ ...state, version: undefined }, "one")).toEqual({ rows: [rows[0]], destination: rows[1]!.label });
-    expect(accountRouting({ ...state, agents: [{ ...route, pendingAccountId: null }] }, "one")?.rows).toEqual([rows[1]]);
-    expect(accountRouting(state, "other")?.rows).toEqual([]);
+    const rows = accountRouting(state, null, "local", identity)!.rows;
+    expect(accountRouting({ ...state, version: undefined }, "one", "local", identity)).toEqual({ rows: [rows[0]], destination: rows[1]!.label });
+    expect(accountRouting({ ...state, agents: [{ ...route, pendingAccountId: null }] }, "one", "local", identity)?.rows).toEqual([rows[1]]);
+    expect(accountRouting(state, "other", "local", identity)?.rows).toEqual([]);
     expect(JSON.stringify(rows)).not.toContain(privateText);
     for (const invalid of [{ version: 2 }, { agents: [route, route] }, { accounts: [state.accounts[1]] },
       { agents: [{ ...route, family: "claude" }] }, { agents: [{ ...route, pendingAccountId: undefined }] }])
-      expect(accountRouting({ ...state, ...invalid }, "one")).toBeNull();
+      expect(accountRouting({ ...state, ...invalid }, "one", "local", identity)).toBeNull();
   });
   it("uses only the documented plugin envelope and follows even stayed continuations, never continued alone", () => {
     const result = recentSwitches([{ item }, { item: { ...item, pluginId: "other" } }, { item: { ...item, version: 2 } },
@@ -98,10 +104,18 @@ function harness() {
   const handlers = new Map<string, Handler>();
   const open = vi.fn(() => client);
   const usage = { providers: vi.fn(async () => ({ asOf: new Date().toISOString(), rows: [], partial: false })), stats: vi.fn(async () => null) };
-  contributeCapacity({ handle: ({ name }: { name: string }, handler: Handler) => handlers.set(name, handler) } as unknown as PluginServerContext, open as never, usage);
+  const empty = { from: date, to: date, series: [], coverage: [], limits: [], partial: false, truncated: false, reduced: false, sampleIntervalMs: 600000 };
+  const history = {
+    identity, sampleIntervalMs: 600000, isAvailable: () => true,
+    recordReports: vi.fn(async () => true), recordRouting: vi.fn(async () => true),
+    read: vi.fn(async ({ range }: { range: { from: string; to: string } }) => ({
+      ...empty, from: `${range.from}T00:00:00.000Z`, to: `${range.to}T23:59:59.999Z`,
+    })),
+  };
+  contributeCapacity({ handle: ({ name }: { name: string }, handler: Handler) => handlers.set(name, handler) } as unknown as PluginServerContext, open as never, usage, history as never, { sampling: false });
   const call = async (rpc: typeof readCapacity | typeof readRouting | typeof readSwitches, agentId: string | null = "one") =>
     rpc.output.parse(await handlers.get(rpc.name)!({ hostId: "local", agentId }, { paseo }));
-  return { usage, handlers, paseo, client, call, open, address, list, refetch, listUsage };
+  return { usage, handlers, paseo, client, call, open, address, list, refetch, listUsage, history };
 }
 
 describe("scoped capacity RPCs", () => {
@@ -128,6 +142,44 @@ describe("scoped capacity RPCs", () => {
     expect(client.invokePluginRpc).toHaveBeenCalledWith("zerosub", "zerosub.state", {});
     expect(client.close).toHaveBeenCalledTimes(2);
     expect(listUsage).not.toHaveBeenCalled();
+  });
+  it("never records a session-scoped read as a host-wide observation", async () => {
+    const { call, history } = harness();
+    expect(await call(readCapacity)).toMatchObject({ status: "ok", agentId: "one" });
+    expect(await call(readRouting)).toMatchObject({ status: "ok", agentId: "one" });
+    expect(history.recordReports).not.toHaveBeenCalled();
+    expect(history.recordRouting).not.toHaveBeenCalled();
+  });
+  it("allows a slow healthy host-wide ZeroSub read and records only after the host self-check", async () => {
+    vi.useFakeTimers();
+    const { handlers, paseo, client, history } = harness();
+    client.invokePluginRpc.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5000));
+      return state;
+    });
+    history.recordRouting.mockImplementationOnce(async () => {
+      // The self-check has already read the self host before this write.
+      expect(paseo.hosts.list.mock.calls.length).toBeGreaterThanOrEqual(2);
+      return true;
+    });
+    const pending = handlers.get(readRouting.name)!({ hostId: "local", agentId: null }, { paseo });
+    await vi.advanceTimersByTimeAsync(5200);
+    expect(readRouting.output.parse(await pending)).toMatchObject({ status: "ok", agentId: null });
+    expect(history.recordRouting).toHaveBeenCalledOnce();
+    expect(client.close).toHaveBeenCalledOnce();
+  });
+  it("allows a busy host's 18-second ZeroSub route within the production bound", async () => {
+    vi.useFakeTimers();
+    const { handlers, paseo, client, history } = harness();
+    client.invokePluginRpc.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 18_000));
+      return state;
+    });
+    const pending = handlers.get(readRouting.name)!({ hostId: "local", agentId: null }, { paseo });
+    await vi.advanceTimersByTimeAsync(18_100);
+    expect(readRouting.output.parse(await pending)).toMatchObject({ status: "ok", agentId: null });
+    expect(history.recordRouting).toHaveBeenCalledOnce();
+    expect(client.close).toHaveBeenCalledOnce();
   });
   it("only falls back for the host and suppresses private errors", async () => {
     const { client, call, listUsage } = harness();
@@ -182,6 +234,16 @@ describe("scoped capacity RPCs", () => {
     expect(client.close).toHaveBeenCalledTimes(2);
     client.invokePluginRpc.mockResolvedValueOnce({ ...state, version: 9 });
     expect((await call(readRouting)).status).toBe("unsupported");
+  });
+  it("echoes the validated calendar range on a host timeline read", async () => {
+    const { handlers, paseo, history } = harness();
+    const input = {
+      hostId: "local", agentId: null,
+      range: { from: "2026-12-01", to: "2026-12-13", fromOffsetMinutes: 0, endOffsetMinutes: 0 },
+    };
+    const result = readTimeline.output.parse(await handlers.get(readTimeline.name)!(input, { paseo }));
+    expect(result).toMatchObject({ status: "ok", hostId: "local", agentId: null, range: input.range });
+    expect(history.read).toHaveBeenCalledWith({ hostId: "local", range: input.range });
   });
   it("reads a bounded canonical tail for this agent and rejects a mismatched page", async () => {
     const { call, refetch } = harness();

@@ -181,7 +181,38 @@ describe("kontord status probe", () => {
     expect(entry).toContain("const stopCatalog = contributeWorkCatalog(server);");
     expect(entry).toContain("const stopHooks = floor.enabled ? contribute(server) : () => {};");
     expect(entry).toContain("const stopPlacement = contributePlacement(server, floor.enabled);");
-    expect(entry).toContain("return () => { stopChatTitles(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); };");
+    expect(entry).toContain("return () => { stopChatTitles(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); };");
+  });
+});
+
+describe("capacity history boundary", () => {
+  it("samples only ZeroSub state and never lists native reports or reads OpenCode stats in the background", () => {
+    const text = source("../server/capacity-sampler.ts");
+    expect(text).not.toMatch(/listUsageReports|forceRefresh|usage\.stats|providers\.listUsage|paseo\.agents|recentSwitches/);
+    expect(text).toContain('invokePluginRpc("zerosub", "zerosub.state", {})');
+    expect(text).toContain("clearTimeout(first)");
+    expect(text).toContain("clearInterval(timer)");
+  });
+
+  it("keeps the identity salt and observation store private and local", () => {
+    for (const file of ["../server/opaque-identity.ts", "../server/capacity-history.ts"]) {
+      const text = source(file);
+      expect(text, file).not.toMatch(/fetch\(|node:http|node:net|node:child_process|execFile|spawn\(/);
+      expect(text, file).toContain("0o600");
+      expect(text, file).toContain("0o700");
+      expect(text, file).toContain("O_NOFOLLOW");
+    }
+    const history = source("../server/capacity-history.ts");
+    expect(history).toContain("plugin-state");
+    expect(history).toContain("capacity-history-v1");
+    expect(history).not.toMatch(/account\??\.label|\.email|access_token|refresh_token|KONTOR_AUTH/);
+  });
+
+  it("keeps the shared history projection free of file, process and network access", () => {
+    const text = source("../shared/capacity-history.ts");
+    expect(text).not.toMatch(/node:fs|node:child_process|node:http|node:net|fetch\(|process\.env/);
+    expect(text).not.toMatch(/limitedUntil is a proven/);
+    expect(text).toContain("account block estimate, not a wait duration");
   });
 });
 

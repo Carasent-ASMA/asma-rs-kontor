@@ -1,13 +1,13 @@
 import { affected, cached, comparison, measure, metrics, money, remaining, warning } from "../client/provider-view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CapacityReports, CapacityRow } from "../shared/ai-capacity";
-import { compactCount, freshness, observeCapacity, summary } from "../client/capacity-view";
+import { compactCount, freshness, HOST_WIDE_ROUTE_TIMEOUT_MS, observeCapacity, summary } from "../client/capacity-view";
 
 const now = Date.parse("2026-11-15T00:00:00Z");
 const at = (ms: number) => new Date(now + ms).toISOString();
 const row: CapacityRow = {
-  label: "Example", manual: false, asOf: at(-1), cached: false, until: null, status: "reported",
-  windows: [{ label: "Weekly · Opus", left: 0, reset: at(1000) }],
+  key: null, label: "Example", manual: false, asOf: at(-1), cached: false, until: null, status: "reported",
+  windows: [{ key: null, label: "Weekly · Opus", left: 0, reset: at(1000) }],
 };
 const data: CapacityReports = { rows: [row], partial: false, basic: false };
 const scope = { hostId: "host", agentId: "agent" };
@@ -18,7 +18,7 @@ describe("capacity summary", () => {
     expect(summary(data, now)).toBe("1 report · 1 window at limit");
     expect(summary({ ...data, rows: [{ ...row, windows: [] }] }, now)).toBe("1 report · Quota unknown · Partial");
     expect(summary({ ...data, rows: [{ ...row, status: "error" }] }, now)).toBe("1 report · Quota unknown · Partial");
-    expect(summary({ ...data, rows: [{ ...row, windows: [{ label: "Weekly", left: null, reset: null }] }] }, now)).toBe("1 report · Quota unknown · Partial");
+    expect(summary({ ...data, rows: [{ ...row, windows: [{ key: null, label: "Weekly", left: null, reset: null }] }] }, now)).toBe("1 report · Quota unknown · Partial");
     expect(summary({ ...data, rows: [] }, now)).toBe("No AI reports");
     expect(summary({ ...data, rows: [], partial: true }, now)).toBe("No verified reports · Partial");
   });
@@ -34,6 +34,9 @@ describe("capacity summary", () => {
 
 describe("capacity read lifetime", () => {
   afterEach(() => vi.useRealTimers());
+  it("keeps the host-wide route client budget above the 54-second server bound", () => {
+    expect(HOST_WIDE_ROUTE_TIMEOUT_MS).toBe(56_000);
+  });
   it("rejects another host or agent and never exposes transport errors", async () => {
     for (const changes of [{ hostId: "other" }, { agentId: null }, { agentId: "other" }]) {
       vi.useFakeTimers();
@@ -96,7 +99,7 @@ describe("host comparison", () => {
     expect(metrics.map(m => measure(usage, m))).toEqual([100, 20, 0.25, 25]);
   });
   it("shows low warnings only while current and only links confirmed restrictions", () => {
-    const low = { ...row, windows: [{ label: "Weekly", left: 10, reset: at(1000) }] };
+    const low = { ...row, windows: [{ key: null, label: "Weekly", left: 10, reset: at(1000) }] };
     expect(warning(low, now)).toMatchObject({ level: 2, reset: at(1000) });
     expect(warning(row, now)).toMatchObject({ level: 1 });
     expect(warning(low, now + 1000)).toBeNull();
