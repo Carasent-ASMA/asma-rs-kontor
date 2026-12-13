@@ -33,6 +33,9 @@ export function fixtureNavigator(get: () => FixtureSession[], totals: Readonly<R
   const capabilities: NavigatorCapabilities = {
     usageTotals: totals ? { supported: true } : { supported: false, reason: TOTALS_UNKNOWN },
     summaries: { supported: true }, draftAttach: { supported: true },
+    // The prototype has replacement fixtures, but no native rename or provider-switch transport.
+    rename: { supported: false, reason: "SIMULATED: native title edits are unavailable here." },
+    providerSwitch: { supported: false, reason: "SIMULATED: native provider changes are unavailable here." },
     takeover: { supported: true, limits: [TAKEOVER_SIMULATED] }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true },
   };
   const find = (id: string) => {

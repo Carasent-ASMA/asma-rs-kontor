@@ -22,7 +22,10 @@ describe("simulated navigator host", () => {
   it("saves summaries as revisions in page memory: the same source event keeps the revision, a newer one makes the next", async () => {
     const rows = [session("agt_a", "2026-10-25T10:00:00Z")];
     const { invoke } = fixtureNavigator(() => rows);
-    expect(navigatorCapabilitiesSchema.parse(await invoke("sessions.navigator-capabilities", {}))).toMatchObject({ summaries: { supported: true }, usageTotals: { supported: false } });
+    expect(navigatorCapabilitiesSchema.parse(await invoke("sessions.navigator-capabilities", {}))).toMatchObject({
+      summaries: { supported: true }, usageTotals: { supported: false },
+      rename: { supported: false }, providerSwitch: { supported: false }, takeover: { supported: true },
+    });
     expect(await invoke("sessions.summary-latest", { agentIds: ["agt_a"] })).toEqual({ agt_a: null });
     const first = summaryRevisionSchema.parse(await invoke("sessions.summary-save", { agentId: "agt_a" }));
     expect(first).toMatchObject({ revision: 1, sourceAgentId: "agt_a", cutoff: "2026-10-25T10:00:00Z" });
