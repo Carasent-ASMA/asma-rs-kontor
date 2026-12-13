@@ -16,7 +16,13 @@ type HostSummary = { readonly serverId: string; readonly label: string; readonly
 let hostsCache: { status: string; value: readonly HostSummary[] } | null = null;
 function hostsSnapshot(): readonly HostSummary[] {
   const status = currentHostStatus();
-  if (hostsCache?.status !== status) hostsCache = { status, value: [{ serverId: HOST_ID, label: HOST_LABEL, status }] };
+  if (hostsCache?.status !== status) {
+    const value: HostSummary[] = [{ serverId: HOST_ID, label: HOST_LABEL, status }];
+    if (new URLSearchParams(window.location.search).get("hosts") === "2") value.push(HOST_ID === "srv_personal"
+      ? { serverId: "srv_prototype", label: "Prototype host", status: "online" }
+      : { serverId: "srv_personal", label: "Personal host", status: "online" });
+    hostsCache = { status, value };
+  }
   return hostsCache.value;
 }
 

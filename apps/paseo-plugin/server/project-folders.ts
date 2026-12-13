@@ -1,0 +1,93 @@
+import { createHash } from "node:crypto";
+import { opendir, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
+import type { PaseoWorkspace } from "@getpaseo/client";
+import { deskKind, deskName, isAdamWorkspace, isLeadWorkspace } from "../shared/session-create";
+import { selectedProject, type FolderListing, type ProjectLibrary } from "../shared/project-folders";
+
+const MAX_CHILDREN = 250;
+const MAX_VISITS = 4096;
+const problem = "Choose an existing, readable folder on this host. Use its full path or ~/.";
+
+/** This only enumerates names of direct child directories on an explicit folder request. No file contents. */
+export async function inspectFolder(hostId: string, requested: string, action: "browse" | "verify" | "discover"): Promise<FolderListing> {
+  const absolute = requested === "~" ? homedir() : requested.startsWith("~/") ? join(homedir(), requested.slice(2)) : requested;
+  if (!isAbsolute(absolute)) throw new Error(problem);
+  try {
+    const path = await realpath(absolute);
+    if (dirname(path) === path && action !== "browse") throw new Error(problem);
+    const info = await stat(path, { bigint: true });
+    if (!info.isDirectory() || (action === "discover" && requested !== path)) throw new Error(problem);
+    const id = "folder:" + createHash("sha256").update(JSON.stringify([hostId, path, String(info.dev), String(info.ino)])).digest("hex");
+    const children: string[] = [];
+    let truncated = false, visits = 0;
+    const directory = await opendir(path);
+    if (action === "verify") await directory.close();
+    else for await (const entry of directory) {
+      if (++visits > MAX_VISITS) { truncated = true; break; }
+      if (!entry.isDirectory() || entry.name.startsWith(".") || /\p{Cc}/u.test(entry.name)) continue;
+      if (children.length >= MAX_CHILDREN) { truncated = true; break; }
+      children.push(join(path, entry.name));
+    }
+    return { id, path, parent: dirname(path) === path ? null : dirname(path), children: children.sort(), truncated };
+  } catch { throw new Error(problem); }
+}
+
+export type LibraryReader = () => Promise<ProjectLibrary | undefined>;
+
+export async function verifySelection(read: LibraryReader | undefined, id: string) {
+  const library = await read?.();
+  const project = selectedProject(library);
+  const verified = library && project?.id === id ? await inspectFolder(library.hostId, project.path, "verify") : null;
+  if (!project || !verified || verified.id !== id || verified.path !== project.path)
+    throw new Error("The project selection or its folder changed. Select it again before starting a chat.");
+  return project;
+}
+
+const projectName = (w: PaseoWorkspace) => (w.projectCustomName ?? w.projectDisplayName).trim();
+const workspaceName = (w: PaseoWorkspace) => (w.title ?? w.name).trim();
+export function isAdamDesk(w: PaseoWorkspace) {
+  const desk = deskName(projectName(w));
+  return !!desk && deskKind(desk) === "adam";
+}
+
+// Reserve topology names independently of the tracker's project key, including legacy imports.
+const topology = /^(?:DESK|PSW|QSW|ESW|ECP|TSW|ASW|CSW|TSC|RSW)(?:$|[\s•·])/i;
+function usable(w: PaseoWorkspace) {
+  return w.id.trim() && w.projectId.trim() && projectName(w) && workspaceName(w) && w.projectRootPath
+    && !w.internal && !w.background && !w.worktreeSlug && !w.gitRuntime?.isPaseoOwnedWorktree
+    && ["directory", "checkout", "local_checkout"].includes(w.workspaceKind)
+    && (!w.setupStatus || w.setupStatus === "completed");
+}
+
+/** Prefer the adopted Adam lead on this checkout. The desk's project root can be elsewhere.
+ * Outside a desk, require one ordinary workspace at its own project root. A worker's cwd alone is insufficient. */
+export function folderWorkspace(workspaces: readonly PaseoWorkspace[], path: string) {
+  const active = workspaces.filter(w => !w.archivingAt);
+  const matches = active.filter(w => w.workspaceDirectory === path);
+  const adam = matches.filter(w => isAdamDesk(w) && (isLeadWorkspace(workspaceName(w)) || isAdamWorkspace(workspaceName(w))));
+  if (adam.length) {
+    const projects = new Set(adam.map(w => w.projectId));
+    const leads = active.filter(w => projects.has(w.projectId) && workspaceName(w).toUpperCase() === "ADHOC");
+    const lead = leads[0];
+    return projects.size === 1 && leads.length === 1 && lead && lead.workspaceDirectory === path && isAdamDesk(lead)
+      && usable(lead) ? lead : null;
+  }
+  const only = matches[0];
+  if (matches.length !== 1 || !only || !usable(only) || only.projectRootPath !== path || only.parentWorkspaceId) return null;
+  if (topology.test(projectName(only)) || topology.test(workspaceName(only)) || isAdamWorkspace(workspaceName(only))
+    || isLeadWorkspace(workspaceName(only))) return null;
+  return only;
+}
+
+/** Bind the catalog choice to the native placement. A change to a display-only library alias is harmless. */
+export function folderToken(id: string, w: PaseoWorkspace) {
+  const identity = [w.projectId, projectName(w), w.projectKind, w.projectRootPath, w.id, workspaceName(w),
+    w.workspaceKind, w.workspaceDirectory, w.parentWorkspaceId];
+  return id + ":" + createHash("sha256").update(JSON.stringify(identity)).digest("hex");
+}
+
+export function matchesFolder(token: string, workspace: PaseoWorkspace, path: string) {
+  return !!folderWorkspace([workspace], path) && folderToken(token.slice(0, token.lastIndexOf(":")), workspace) === token;
+}

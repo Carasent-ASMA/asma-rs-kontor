@@ -1,4 +1,5 @@
-import { createChoiceProblem, createProviders, featureValuesProblem, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, topicProblem, createRequestSchema,
+import { fixtureFolderDesk } from "./projects";
+import { openingTopic, createChoiceProblem, createProviders, featureValuesProblem, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, topicProblem, createRequestSchema,
   type CreateFeature, type CreateOptions, type CreateOutcome, type CreateRequest, type CreateScope, type JiraIssue, type ProviderSnapshotEntry } from "../../../paseo-plugin/shared/session-create";
 import { capturedCatalog, capturedFeatures, type CapturedCatalog } from "../fixtures/captured";
 import type { FixtureAgent } from "../fixtures/sessions";
@@ -11,7 +12,7 @@ const DESK = { projectId: "prj_proof_adam", project: "DESK • ADAM", desk: "ADA
 /** A host's fictional desks in the native names' order; each lists the same catalog, so any one can be chosen and created on. */
 const DESKS = [DESK, ...([["review", "PR REVIEW", "pr-review"], ["tickets", "TICKETS", "tickets"]] as const).map(([key, desk, kind]) => ({ projectId: `prj_proof_${key}`, project: `DESK • ${desk}`, desk, kind,
   cwd: `/fixture/prj_proof_${key}`, lead: { ADHOC: `wks_proof_${key}_adhoc`, LSA: `wks_proof_${key}_lsa`, TPM: `wks_proof_${key}_tpm` } }))];
-export const fixtureDesk = (projectId: string) => DESKS.find((desk) => desk.projectId === projectId) ?? DESK;
+export const fixtureDesk = (projectId: string) => fixtureFolderDesk(projectId) ?? DESKS.find((desk) => desk.projectId === projectId) ?? DESK;
 const PROFILES = {
   LSA: { name: "LSA (fictional)", provider: "codex", model: "gpt-6.1-sol", modeId: "fixture-mode", effort: "xhigh" },
   TPM: { name: "TPM (fictional)", provider: "codex", model: "gpt-6.1-sol", modeId: "fixture-mode", effort: "xhigh" },
@@ -86,18 +87,21 @@ export function fixtureCreate(enabled: boolean, seats: FixtureSeats, summaries: 
   const unsettled: CreateOutcome | null = pending ? { requestId: crypto.randomUUID(), state: "unknown", title: leadTitle("LSA", null, "SIMULATED pending creation"), agentId: null, workspaceId: null,
     message: "SIMULATED: an earlier creation was sent and its effect is not confirmed. Check reads it; nothing is resent.", differences: [], persona: "supported", checkedAt: new Date().toISOString() } : null;
   if (unsettled) outcomes.set(unsettled.requestId, unsettled);
-  const options = (role: "LSA" | "TPM" = "LSA", projectId?: string): CreateOptions => ({
-    enabled, disabledReason: enabled ? null : "SIMULATED: this scenario has no Adam desk. Use Combined navigator review.",
-    desks: enabled ? DESKS : [],
-    catalogProjectId: enabled ? fixtureDesk(projectId ?? DESK.projectId).projectId : null,
-    providers: structuredClone(PROVIDERS),
-    profile: PROFILES[role],
-    issues: enabled ? [ISSUE] : [],
-    jiraProblem: null,
-    pending: unsettled, notes: ["SIMULATED creation changes only this page's in-memory session map.", CATALOG_NOTE],
-  });
+  const options = (role: "LSA" | "TPM" = "LSA", projectId?: string): CreateOptions => {
+    const project = projectId?.startsWith("folder:") ? fixtureFolderDesk(projectId) : undefined;
+    return {
+      enabled: enabled && project !== null, disabledReason: project === null ? "Open this folder in Paseo first." : enabled ? null : "SIMULATED: this scenario has no Adam desk. Use Combined navigator review.",
+      desks: enabled && project !== null ? project ? [project] : DESKS : [],
+      catalogProjectId: enabled && project !== null ? fixtureDesk(projectId ?? DESK.projectId).projectId : null,
+      providers: structuredClone(PROVIDERS),
+      profile: PROFILES[role],
+      issues: enabled ? [ISSUE] : [],
+      jiraProblem: null,
+      pending: unsettled, notes: ["SIMULATED creation changes only this page's in-memory session map.", CATALOG_NOTE],
+    };
+  };
   const features = (input: { projectId: string; provider: string; model: string }): { features: CreateFeature[]; problem: string | null } => {
-    if (!enabled || !DESKS.some((desk) => desk.projectId === input.projectId)) return { features: [], problem: "SIMULATED: that desk is not on this host." };
+    if (!enabled || (!fixtureFolderDesk(input.projectId) && !DESKS.some((desk) => desk.projectId === input.projectId))) return { features: [], problem: "SIMULATED: that desk is not on this host." };
     const listed = listedFeatures(input.provider, input.model);
     return listed ? { features: listed, problem: null } : { features: [], problem: `SIMULATED: ${input.model} is not in this host's catalog.` };
   };
@@ -116,7 +120,7 @@ export function fixtureCreate(enabled: boolean, seats: FixtureSeats, summaries: 
     const current = options(request.role, request.projectId);
     const desk = current.desks.find((entry) => entry.projectId === request.projectId);
     const issue = request.start === "from-jira" ? current.issues.find((entry) => entry.key === request.issueKey?.trim().toUpperCase()) ?? null : null;
-    const topic = request.start === "from-jira" && request.topic === undefined ? issueTopic(issue?.summary ?? "") : normalizeTopic(request.topic ?? "");
+    const topic = request.autoTopic ? openingTopic(request.requestId) : request.start === "from-jira" && request.topic === undefined ? issueTopic(issue?.summary ?? "") : normalizeTopic(request.topic ?? "");
     const workspaceName = leadWorkspaceName(request.role, request.start);
     const workspaceId = desk?.lead[workspaceName] ?? null;
     const values = request.featureValues ?? {};

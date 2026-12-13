@@ -116,6 +116,17 @@ scenarios and light/dark appearance. Query parameters:
 - `shell.tsx`, `plugin-host.ts`: call the real contribution entry and render its
   screen. Opening a session/workspace shows a host shim instead of a conversation.
 
+## Project switch and host selection
+
+Use `?scenario=integrated-review&sidebar=kontor` and open **All projects**.
+Browse the synthetic home folder, add a shortcut or open Project discovery.
+The fixtures keep changes in page memory and do not access the local disk.
+Use `?scenario=integrated-review&hosts=2` for the simulated Paseo host picker
+on the main screen. A single host has no picker. Add `&sidebar=kontor&mismatch=1`
+to the two-host example to see the sidebar block a different installation.
+After the build, run `EVIDENCE_DIR=/tmp/kontor-project-check node scripts/project-switch.browser.mjs`
+for the desktop, narrow drawer and host selection cases.
+
 ## Browser verification
 
 Use an installed Playwright-compatible module and Chromium executable. The
