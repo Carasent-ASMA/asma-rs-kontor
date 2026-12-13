@@ -134,11 +134,14 @@ do not place or rename by hand.
 At admission, SWE runs a dry-run in its admitted checkout to prove that
 required gate evidence can be produced before spending a review round. SWE
 checks the exact verification commands, the required tools, and minimum
-credential availability without reading or showing secrets. SWE records each
-expected artifact, its storage path, and its reader to keep evidence custody
-clear. If a real prerequisite is missing, SWE stops without guessing or faking
-evidence, records the missing prerequisite, its owner, and the needed remedy,
-and adds no new mechanism, permission, grant, or unowned install.
+credential availability without inspecting or disclosing secrets. SWE records
+each expected artifact, its destination storage path, and its intended reader,
+and runs a safe, authorized, non-destructive check proving each artifact can be
+produced at that destination and read by that reader. Never overwrite existing
+evidence, never inspect credentials, and never infer readiness from command
+exit alone. Missing, denied, or unproven readiness holds handoff and review
+spend with the exact prerequisite, its owner, and the needed remedy, and adds
+no new mechanism, permission, grant, or unowned install.
 
 ### 3.4 Delivery
 
@@ -180,22 +183,27 @@ criterion. An epic-level completion rejection is **remediation**: the LSA
 designs a bounded repair and the TPM dispatches it. A rejection counter is not
 reset by renaming a seat, starting another run or replaying old evidence.
 
-A second rejection by the same gate parks the work. Keep the parked gate, all
-failed findings, the same independent gate and reviewer, and all rejection and
-retry counters intact. Before any authorized send to the project's existing
-bounded advisor disposition route, write one durable record tied to the parked
-decision and artifact revision. Reconcile uncertain delivery before acting, and
-reuse that same record on replay so at most one disposition runs per parked
-episode. Only a qualified and authorized existing route may run. Advice grants
-nothing. It cannot approve a gate, waive a finding, reset a counter, or supply
-missing authority. Only fresh evidence addressing the rejected findings on a
-verified revision can return the work to the same independent gate under
-existing or explicit authority. If that bounded route is unavailable,
-unqualified, or unauthorized, routing stays procedural only and the original
-gate stays parked. When no safe authorized path exists, escalate once with one
-actionable human brief naming the missing evidence, the owner, the decision
-needed, and the resume trigger. This rule adds no new mechanism, profile,
-permission, or grant, and gate measurement stays with its existing owner.
+A second rejection by the same gate parks the work. Keep the parked gate, the
+same independent gate, retained provenance, history, all failed findings, and
+all rejection and retry counters intact. Preserve selected workflow reviewer
+eligibility and any explicit original-signer requirement under existing policy.
+Where existing policy does not require the same named person, allow only an
+already authorized independent successor under the existing successor contract,
+and never revive a parked run. Before any authorized send to the project's
+existing bounded advisor disposition route, write one durable record tied to
+the parked decision and artifact revision. Reconcile uncertain delivery before
+acting, and reuse that same record on replay so at most one disposition runs
+per parked episode. Only a qualified and authorized existing route may run.
+Advice grants nothing. It cannot approve a gate, waive a finding, reset a
+counter, or supply missing authority. Only fresh evidence addressing the
+rejected findings on a verified revision can return the work to the same
+independent gate under existing or explicit authority. If that bounded route is
+unavailable, unqualified, or unauthorized, routing stays procedural only and
+the original gate stays parked. When no safe authorized path exists, escalate
+once with one actionable human brief naming the missing evidence, the owner,
+the decision needed, and the resume trigger. This rule adds no new mechanism,
+profile, permission, or grant, and gate measurement stays with its existing
+owner.
 
 ### 3.6 Completion
 

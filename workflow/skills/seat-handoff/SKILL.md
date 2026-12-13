@@ -72,11 +72,15 @@ transition even when the procedure was followed in chat.
 Before claiming gate readiness or spending a review round, SWE runs a dry-run
 in its admitted checkout within its existing tool profile. SWE checks the exact
 verification commands, the required tools, and minimum credential availability
-without reading or showing secrets. SWE records each expected artifact, its
-storage path, and its reader so custody stays clear. On a real missing
-prerequisite, stop before handoff, record the missing prerequisite, its owner,
-and the needed remedy, and add no new mechanism, permission, grant, or unowned
-install. Gate measurement stays with its existing owner.
+without inspecting or disclosing secrets. SWE records each expected artifact,
+its destination storage path, and its intended reader, and runs a safe,
+authorized, non-destructive check proving each artifact can be produced at that
+destination and read by that reader. Never overwrite existing evidence, never
+inspect credentials, and never infer readiness from command exit alone.
+Missing, denied, or unproven readiness holds handoff and review spend with the
+prerequisite, its owner, and the needed remedy, without adding any new
+mechanism, permission, grant, or unowned install. Gate measurement stays with
+its existing owner.
 
 ## Normal handoff procedure
 
@@ -138,9 +142,14 @@ a universal number in this skill.
 When a gate rejection parks the work under the selected workflow's parking
 rule, apply [review and gates](../../../docs/WORKFLOW.md#35-review-and-gates).
 Do not hard-code a universal rejection threshold in this skill. Keep the parked
-gate, all failed findings, the same independent gate and reviewer, and all
-rejection and retry counters across sessions, takeovers, and replays.
+gate, the same independent gate, retained provenance, history, all failed
+findings, and all rejection and retry counters across sessions, takeovers, and
+replays.
 
+- Keep selected workflow reviewer eligibility and any explicit original-signer
+  requirement under existing policy. Where existing policy does not require the
+  same named person, allow only an already authorized independent successor
+  under the existing successor contract, and never revive a parked run.
 - Before any authorized send to an existing qualified bounded advisor route,
   write one durable record tied to the parked decision and artifact revision.
   Reconcile uncertain delivery before acting, and reuse that record on replay
