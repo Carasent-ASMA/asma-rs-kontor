@@ -38,6 +38,7 @@ beforeEach(() => {
   host.toast = { show: vi.fn() };
   host.rpc = {
     "sessions.navigator-capabilities": vi.fn(async () => SUPPORTED),
+    "sessions.provider-switch-capability": vi.fn(async () => ok),
     "sessions.takeover-review": vi.fn(async (input: { agentId: string }) => ({ reviewId: "00000000-0000-4000-8000-0000000000b1", revision: 1, agentId: input.agentId, checkedAt: "2026-10-26T09:00:00Z",
       state: "blocked", message: "No route has fresh evidence.", predecessor: null, ownership: null, association: { bindingKey: null, source: null, choices: [] }, route: null, successor: null, limits: [], digest: null })),
     "sessions.takeover-apply": vi.fn(), "sessions.takeover-check": vi.fn(),
@@ -447,10 +448,11 @@ describe("the actions menu's keys", () => {
   });
 });
 
-it("offers an explicit provider continuation without starting one on render", async () => {
+it("keeps the same manual Take over action after a provider block", async () => {
   const h = await mount();
   const item = action(h.render(), { ...A, providerBlocked: true }, "takeover");
-  expect(item.label).toBe("Continue with next available model");
+  expect(item.label).toBe("Take over");
+  expect(host.rpc["sessions.provider-switch-capability"]).not.toHaveBeenCalled();
   expect(host.rpc["sessions.takeover-review"]).not.toHaveBeenCalled();
 });
 
@@ -553,6 +555,19 @@ describe("useSessionOperations switch sheet", () => {
     const picker = walkTree(tree).find((node) => (node.type as { name?: string }).name === "ModelPicker")!;
     (picker.props.onUse as (choice: unknown) => void)({ provider: "claude", model: "opus-new", effort: "high", modeId: null, featureValues: {} });
   };
+
+  it("shows an unsupported switch before the model picker or message field", async () => {
+    host.rpc["sessions.provider-switch-capability"] = vi.fn(async () => off("Switching unavailable"));
+    const options = host.rpc["sessions.create-options"] = vi.fn();
+    const send = host.rpc["sessions.provider-switch"] = vi.fn();
+    const draw = openSwitch(await mount());
+    draw(); await settle();
+    const tree = draw();
+    expect(walkTree(tree).some((node) => node.props?.children === "Switching unavailable")).toBe(true);
+    expect(byTestID(tree, "session-switch-text")).toBeUndefined();
+    expect(options).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it("sends the operator's own message with the exact identity it opened with, and only Switch & send dispatches", async () => {
     host.rpc["sessions.create-options"] = vi.fn(async () => ({ providers: [{ id: A.provider }, { id: "claude" }], catalogProjectId: null }));

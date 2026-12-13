@@ -51,11 +51,12 @@ export default function plugin(server: PluginServerContext): () => void {
     return state.status === "ready" ? state.values.projectLibrary : undefined;
   });
   contributeSessionPromotion(server);
-  contributeSessionRename(server, readConfig());
-  const stopSwitch = contributeSessionSwitch(server, readConfig());
+  const sessionConfig = readConfig();
+  contributeSessionRename(server, sessionConfig);
+  const stopSwitch = contributeSessionSwitch(server, sessionConfig);
   contributeVendorUsage(server);
   const stopCapacity = contributeCapacity(server);
-  contributeSessionSummaries(server, { capabilities: readInstalledNavigatorCapabilities });
+  contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
   server.handle(readTeamsSource, (input) => {
     const catalog = sourceCatalog();

@@ -1060,10 +1060,6 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   Missing evidence, incompatible settings or another account require a
   choice in the picker. No preference changes. An uncertain creation offers
   **Check** and never submits a replacement.
-- **Continue with next available model** in a blocked session's menu starts
-  a takeover review. Check the proposed model, mode and handoff before
-  confirming retirement. A refusal belongs only to its own session.
-  Missing profiles or unsupported modes may require manual model selection.
 - **Change title** in a session's menu edits that exact session's title in
   place, on its own host, with the current title prefilled. Case and Unicode
   stay as typed; blank and multi-line titles are refused. A title that moved
@@ -1075,11 +1071,10 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   server and each revalidates inside that queue, so an automatic write that
   lands second stands down instead of overwriting the manual title.
   Archived sessions keep their recorded title.
-- **Take over** in a session's menu is the in-place vendor switch: when the
-  host reports in-place switching it opens a picker offering only other
-  vendors, with an explicit destination operating mode (a mode never carries
-  silently across vendors). The same native session, title, history and
-  permissions continue, and nothing is archived or replaced. The switch
+- **Take over** changes providers in the same session, including after a
+  quota error. Kontor checks the paired host when you open the picker and
+  again before sending. Choose another provider and its operating mode.
+  Your Paseo session, title and history stay in place. The switch
   starts a turn, so it then asks for your own message and sends it as the
   first turn on the new model; Kontor never drafts that message. Listed
   model settings cannot carry into a switch and are refused explicitly

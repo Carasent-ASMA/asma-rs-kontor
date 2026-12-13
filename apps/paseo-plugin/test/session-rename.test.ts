@@ -101,7 +101,9 @@ describe("contributeSessionRename", () => {
       else f.agent.title = "";
       return list();
     };
-    await expect(f.call({ title: NEXT })).rejects.toThrow(change === "archived" ? "Archived" : "title changed");
+    const error = f.call({ title: NEXT });
+    await expect(error).rejects.toThrow(change === "archived" ? "Archived" : "title changed");
+    await expect(error).rejects.not.toThrow("could not confirm");
     expect(f.update).not.toHaveBeenCalled();
   });
 
@@ -113,7 +115,9 @@ describe("contributeSessionRename", () => {
 
   it("requires a configured paired host and the connector before anything is sent", async () => {
     const unpaired = fixture({ host: null });
-    await expect(unpaired.call({ title: NEXT })).rejects.toThrow("No server-selected paired host");
+    const attempt = unpaired.call({ title: NEXT });
+    await expect(attempt).rejects.toThrow("No server-selected paired host");
+    await expect(attempt).rejects.not.toThrow("could not confirm");
     expect(unpaired.createHostClient).not.toHaveBeenCalled();
     const missing = fixture({ loader: async () => null });
     await expect(missing.call({ title: NEXT })).rejects.toThrow("does not provide the public node connector");
@@ -160,8 +164,14 @@ describe("contributeSessionRename", () => {
       expect(f.agent.title).toBe(TITLE);
     });
 
-  it("leaves non-canonical titles free-form", async () => {
-    const f = fixture({ title: "Route review" });
+  it("keeps the role and ticket on a task session", async () => {
+    const f = fixture({ title: "SWE • ASMA-9386 • Fix menu" });
+    await expect(f.call({ title: "SWE • ASMA-123 • Other" })).rejects.toThrow('Keep the "SWE • ASMA-9386" prefix');
+    expect(f.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["Route review", "A • B • C", "Review • ADHOC • Notes", "LSA • Personal • Notes"])("leaves %s free-form", async (title) => {
+    const f = fixture({ title });
     await expect(f.call({ title: "Completely new name" })).resolves.toMatchObject({ title: "Completely new name" });
     expect(f.update).toHaveBeenCalledExactlyOnceWith(AGENT, { name: "Completely new name" });
   });
@@ -213,17 +223,20 @@ describe("rename capability answer", () => {
     let settle: (value: null) => void = () => {};
     const pending = new Promise<null>((resolve) => { settle = resolve; });
     contribute({ handle } as unknown as PluginServerContext, { paseoHost: null }, async () => pending);
-    expect(readInstalledNavigatorCapabilities(paseo as never).rename).toMatchObject({ supported: false, reason: expect.stringContaining("checking") });
+    expect(readInstalledNavigatorCapabilities(paseo as never, "paired").rename).toMatchObject({ supported: false, reason: expect.stringContaining("checking") });
     settle(null);
     await primePublicConnector();
     expect(publicConnectorGap()).toContain("public node connector");
-    expect(readInstalledNavigatorCapabilities(paseo as never).rename).toMatchObject({ supported: false, reason: expect.stringContaining("public node connector") });
+    expect(readInstalledNavigatorCapabilities(paseo as never, "paired").rename).toMatchObject({ supported: false, reason: expect.stringContaining("public node connector") });
   });
 
   it("supports rename once the connector module primed", async () => {
     const { primePublicConnector } = await import("../server/host-connector");
     const { readInstalledNavigatorCapabilities } = await import("../server/session-navigator");
     await primePublicConnector(async () => ({ createHostClient: () => ({}) }));
-    expect(readInstalledNavigatorCapabilities({} as never).rename).toEqual({ supported: true });
+    expect(readInstalledNavigatorCapabilities({} as never, "paired").rename).toEqual({ supported: true });
+    const unpaired = readInstalledNavigatorCapabilities({} as never, null);
+    expect(unpaired.rename).toMatchObject({ supported: false, reason: expect.stringContaining("paired host") });
+    expect(unpaired.providerSwitch).toEqual(unpaired.rename);
   });
 });

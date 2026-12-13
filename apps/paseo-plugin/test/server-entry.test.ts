@@ -94,7 +94,7 @@ describe("server entry floor mode", () => {
 
   it("registers title edits and in-place provider switches once alongside replacement", () => {
     const started = start();
-    for (const name of ["sessions.rename", "sessions.provider-switch", "sessions.takeover-apply"]) {
+    for (const name of ["sessions.rename", "sessions.provider-switch-capability", "sessions.provider-switch", "sessions.takeover-apply"]) {
       expect(started.handlers.filter(item => item === name)).toHaveLength(1);
     }
     started.cleanup();

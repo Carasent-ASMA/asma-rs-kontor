@@ -7,14 +7,14 @@ import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-native
 import { useRpc } from "@getpaseo/plugin/client";
 import { readCreateOptions, type CreateOptions } from "../shared/session-create";
 import { renameSession, titleProblem } from "../shared/session-rename";
-import { switchProvider } from "../shared/session-switch";
+import { readSwitchCapability, switchProvider } from "../shared/session-switch";
 import type { NavigatorCapability, SummaryRevision } from "../shared/session-navigator";
 import { ModelPicker, type PickedModel } from "./model-picker";
 import { modelAlias } from "./session-usage";
 import { codexDefault } from "./new-lead-defaults";
 import type { Colors } from "./page-controls";
 import type { SessionAction } from "./session-actions-menu";
-import type { DirectoryEntry } from "./session-directory";
+import { hasRunningBackgroundWork, type DirectoryEntry } from "./session-directory";
 import { AttachSheet, SummarySheet } from "./session-summary";
 import { readableInk } from "./session-status-ink";
 import { seatAction, TAKEOVER_EFFECTS, takeoverBusy, takeoverSummary, TakeoverResults, unresolved, useTakeoverRun, type TakeoverRoute } from "./session-takeover";
@@ -36,6 +36,7 @@ type Sheet = { readonly kind: "summary"; readonly source: DirectoryEntry }
  */
 function SwitchSheet({ source, colors, compact, onDone, onSwitched }: { source: DirectoryEntry; colors: Colors; compact: boolean; onDone: () => void; onSwitched: (message: string) => void }) {
   const read = useRpc(readCreateOptions);
+  const check = useRpc(readSwitchCapability);
   const send = useRpc(switchProvider);
   const [options, setOptions] = useState<CreateOptions | string | null>(null);
   const [choice, setChoice] = useState<PickedModel | null>(null);
@@ -45,7 +46,13 @@ function SwitchSheet({ source, colors, compact, onDone, onSwitched }: { source: 
   const inFlight = useRef(false);
   useEffect(() => {
     let live = true;
-    read({}).then((value) => { if (live) setOptions(value); }, (error: unknown) => { if (live) setOptions(`Kontor could not read this host's models (${failure(error)}).`); });
+    const load = async () => {
+      const capability = await check({});
+      if (!live) return;
+      const result = capability.supported ? await read({}) : capability.reason;
+      if (live) setOptions(result);
+    };
+    void load().catch(() => { if (live) setOptions("Could not check switching on this host. Reopen Take over to try again."); });
     return () => { live = false; };
   }, []);
   // Same stale-response guard as the title editor: a reply after Cancel neither toasts nor reopens the sheet.
@@ -232,18 +239,17 @@ export function useSessionOperations({ hostId, online, colors, compact, entries,
   const attachUnavailable = offline ?? (!nativeAttachments ? SUMMARY_ATTACHMENT_UNAVAILABLE : null);
   const actions = (entry: DirectoryEntry): SessionAction[] => {
     const seat = pending.find((one) => one.id === entry.id), next = seat && seatAction(seat);
-    const backgroundActive = (entry.backgroundWork?.runningCount ?? entry.backgroundWork?.count ?? 0) > 0;
     return [
       // A held review is confirmed or declined only in its results, where its limits are listed; Check and Finish run from here.
       seat ? { key: "takeover", label: next?.kind === "confirm" ? "Review takeover" : next?.label ?? "Takeover unfinished", icon: next?.kind === "check" ? "CircleHelp" : next?.kind === "confirm" ? "ShieldAlert" : "RefreshCw",
         detail: seat.line, unavailable: offline ?? running ?? (next ? null : seat.detail ?? "Nothing here can finish this takeover."),
         perform: () => next?.kind === "confirm" ? setSheet({ kind: "results" }) : settle(entry.id) }
       // The simple path is the in-place vendor switch in this same session; it never silently falls back to replacement.
-      : { key: "takeover", label: entry.providerBlocked ? "Continue with next available model" : "Take over", icon: "ArrowLeftRight",
+      : { key: "takeover", label: "Take over", icon: "ArrowLeftRight",
         unavailable: offline ?? running ?? takeoverBusy(hostId) ?? reason("providerSwitch") ?? (entry.archivedAt ? "Archived sessions cannot switch models." : null)
           ?? (entry.activeTurn ? "Finish the running turn, then switch models." : null)
           ?? (entry.pendingPermissionCount ? "Resolve the pending permission request, then switch models." : null)
-          ?? (backgroundActive ? "Finish the session's background work, then switch models." : null),
+          ?? (hasRunningBackgroundWork(entry) ? "Finish the session's background work, then switch models." : null),
         perform: () => setSheet({ kind: "switch", source: entry }) },
       // Replacement is its own explicit choice: its picker states the archive consequence and confirms before any effect.
       { key: "replace", label: "Replace session…", icon: "RefreshCw",

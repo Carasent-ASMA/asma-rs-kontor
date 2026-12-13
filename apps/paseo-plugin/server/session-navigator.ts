@@ -20,7 +20,8 @@ export function asTakeoverClient(paseo: PaseoApi): TakeoverClient {
 
 const GOVERNED_CAPABILITY_LIMIT = "A governed seat is handed to its existing authority writer; until that writer accepts the handoff summary before its successor's task effects, the plugin reports the exact missing governed input and retires nothing.";
 /** Rename and in-place switching ride the public node connector; priming starts with the plugin, so an unprimed answer is momentary. */
-function connectorCapability(): Capability {
+function connectorCapability(pairedHost: string | null): Capability {
+  if (!pairedHost?.trim()) return { supported: false, reason: "No paired host is configured." };
   primeInBackground();
   if (!publicConnectorPrimed()) return { supported: false, reason: "Kontor is checking what this host supports; reopen this menu in a moment." };
   const gap = publicConnectorGap();
@@ -29,8 +30,9 @@ function connectorCapability(): Capability {
 }
 
 /** Answers what this installed plugin can drive on the host; unsupported owners stay explicit. */
-export function readInstalledNavigatorCapabilities(paseo: PaseoApi): NavigatorCapabilities {
+export function readInstalledNavigatorCapabilities(paseo: PaseoApi, pairedHost: string | null = null): NavigatorCapabilities {
   const installed = summaryOnlyNavigatorCapabilities(paseo);
+  const connector = connectorCapability(pairedHost);
   return {
     ...installed,
     usageTotals: { supported: true, limits: CODEX_USAGE_LIMITS },
@@ -40,8 +42,8 @@ export function readInstalledNavigatorCapabilities(paseo: PaseoApi): NavigatorCa
       : installed.summaries,
     takeoverRoute: installed.summaries.supported ? { supported: true, limits: ["A picked model is this one takeover's replacement. It is validated against the host's live provider list; the session's current permission mode is kept, and no read-only or other mode is invented.", "Auto follows the session's existing configured chain."] }
       : installed.summaries,
-    rename: connectorCapability(),
-    providerSwitch: connectorCapability(),
+    rename: connector,
+    providerSwitch: connector,
   };
 }
 

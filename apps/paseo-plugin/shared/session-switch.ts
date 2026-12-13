@@ -1,7 +1,15 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { capabilitySchema } from "./session-navigator";
 
 const id = z.string().min(1).max(200);
+
+/** Read only when Take over opens. No session or message is sent for this check. */
+export const readSwitchCapability = defineRpc({
+  name: "sessions.provider-switch-capability",
+  input: z.object({}).strict(),
+  output: capabilitySchema,
+});
 
 /**
  * One in-place native provider switch, sent on the session's own host through the public host connector. The

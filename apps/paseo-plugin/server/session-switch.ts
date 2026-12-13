@@ -3,7 +3,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { KontorPluginConfig } from "./config";
 import { primeInBackground, withPublicHostClient, type PublicHostClient } from "./host-connector";
 import { loadPublicHostConnector, type LoadPublicNodeConnector } from "./paseo-host";
-import { switchProvider, type SwitchOutcome } from "../shared/session-switch";
+import { readSwitchCapability, switchProvider, type SwitchOutcome } from "../shared/session-switch";
 
 /** The connector methods a native switch needs; each is verified at runtime before use. */
 type SwitchClient = PublicHostClient & {
@@ -45,7 +45,7 @@ function blocked(agent: Snapshot, expected: Expected, target: Target): string | 
   if (agent.archivedAt) return "Archived sessions cannot switch models.";
   if (agent.provider !== expected.provider) return agent.provider
     ? `This session moved to ${agent.provider} while the picker was open. Reopen Take over to review it.`
-    : "This session's provider changed while the picker was open. Reopen Take over to review it.";
+    : "Paseo could not identify this session's current provider.";
   if (expected.model && agent.model && agent.model !== expected.model)
     return "This session's model changed while the picker was open. Reopen Take over to review it.";
   if (expected.workspaceId && agent.workspaceId !== expected.workspaceId)
@@ -75,9 +75,18 @@ function exactTarget(before: Snapshot, after: Snapshot | undefined, target: Targ
   if (target.model && after.model !== target.model) return false;
   if (target.modeId && modeOf(after) !== target.modeId) return false;
   if (target.thinkingOptionId && effortOf(after) !== target.thinkingOptionId) return false;
-  if (JSON.stringify(after.lastError ?? null) !== JSON.stringify(before.lastError ?? null)) return false;
-  if (after.status === "error" && before.status !== "error") return false;
-  return true;
+  // Paseo clears the previous provider's error when it starts the new turn.
+  if (after.lastError != null && after.lastError !== before.lastError) return false;
+  return after.status !== "error";
+}
+
+function switchMethod(client: SwitchClient): NonNullable<SwitchClient["switchAgentProvider"]> | string {
+  const features = client.getLastServerInfoMessage?.()?.features;
+  if (!features || features.providerSwitching !== true)
+    return "This host cannot switch models in place. Use Replace session… to start a new session.";
+  if (typeof client.switchAgentProvider !== "function")
+    return "The public host client does not expose in-place switching.";
+  return client.switchAgentProvider;
 }
 
 /**
@@ -93,6 +102,15 @@ export function contributeSessionSwitch(server: PluginServerContext, config: Pic
   primeInBackground(load);
   const inFlight = new Set<string>();
   let disposed = false;
+  server.handle(readSwitchCapability, async (_input, { paseo }) => {
+    if (disposed) return { supported: false as const, reason: STOPPING };
+    const result = await withPublicHostClient(config.paseoHost ?? "", CLIENT_ID, await selfServerId(paseo), async (client) => {
+      const method = switchMethod(client);
+      return typeof method === "string" ? method : null;
+    }, load);
+    const gap = result.ok ? result.value : result.gap;
+    return gap ? { supported: false as const, reason: gap } : { supported: true as const };
+  });
   server.handle(switchProvider, async (input, { paseo }): Promise<SwitchOutcome> => {
     const { agentId } = input;
     const done = (state: SwitchOutcome["state"], message: string, agent?: Snapshot | null): SwitchOutcome =>
@@ -120,17 +138,13 @@ export function contributeSessionSwitch(server: PluginServerContext, config: Pic
       type Work = { kind: "refused"; message: string } | { kind: "queued" } | { kind: "accepted" } | { kind: "unaccepted" };
       const applied = await withPublicHostClient(config.paseoHost ?? "", CLIENT_ID, self, async (client): Promise<Work> => {
         if (disposed) return { kind: "refused", message: STOPPING };
-        const features = client.getLastServerInfoMessage?.()?.features;
-        if (!features || features.providerSwitching !== true)
-          return { kind: "refused", message: "This host cannot switch models in place yet. Update the Paseo host, or use Replace session… for a replacement." };
         const latest = (await ref.refresh())?.agent as Snapshot | undefined;
         if (disposed) return { kind: "refused", message: STOPPING };
         if (!latest || latest.id !== agentId) return { kind: "refused", message: "This session is no longer on this host. Nothing was switched." };
         const moved = blocked(latest, expected, target);
         if (moved) return { kind: "refused", message: moved };
-        const switchTo = (client as SwitchClient).switchAgentProvider;
-        if (typeof switchTo !== "function")
-          return { kind: "refused", message: "The public host client does not expose in-place switching, so nothing was switched. Use Replace session… for a replacement." };
+        const switchTo = switchMethod(client);
+        if (typeof switchTo === "string") return { kind: "refused", message: switchTo };
         const result = await switchTo.call(client, agentId, {
           provider, ...(model ? { model } : {}), ...(modeId ? { modeId } : {}), ...(thinkingOptionId ? { thinkingOptionId } : {}), text,
         });

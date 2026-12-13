@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeSessionSwitch } from "../server/session-switch";
-import { switchProvider } from "../shared/session-switch";
+import { readSwitchCapability, switchProvider } from "../shared/session-switch";
 
 const AGENT = "538b2b51-e681-4f12-a1ae-1ed3644518ca";
 const TITLE = "LSA • ADHOC • Route review";
@@ -51,7 +51,8 @@ function fixture({ provider = "codex", model = "gpt-old" as string | null, host 
       agentId: AGENT, expectedProvider: agent.provider, expectedModel: agent.model, expectedWorkspaceId: agent.workspaceId,
       provider: "claude", model: "opus-new", thinkingOptionId: "high", modeId: "claude-mode", text: "Continue with the new route", ...input,
     }), { paseo });
-  return { agent, switchTo, createHostClient, call, handler, paseo, stop, releaseRefresh: () => releaseRefresh() };
+  const capability = handle.mock.calls.find(([rpc]) => rpc === readSwitchCapability)![1];
+  return { agent, switchTo, createHostClient, call, handler, paseo, stop, check: () => capability({}, { paseo }), releaseRefresh: () => releaseRefresh() };
 }
 
 describe("contributeSessionSwitch", () => {
@@ -62,6 +63,37 @@ describe("contributeSessionSwitch", () => {
     // The provider-local session ID legitimately changes across vendors behind the same Paseo ID.
     expect(f.agent).toMatchObject({ id: AGENT, title: TITLE, workspaceId: "wks-1", provider: "claude", model: "opus-new",
       currentModeId: "claude-mode", effectiveThinkingOptionId: "high", persistence: { sessionId: "native-target" }, archivedAt: null });
+  });
+
+  it.each([null, undefined])("confirms a quota-blocked session when the new turn clears lastError to %s", async (cleared) => {
+    const f = fixture();
+    f.agent.status = "error";
+    f.agent.lastError = "Weekly quota exhausted";
+    const dispatch = f.switchTo.getMockImplementation()!;
+    f.switchTo.mockImplementationOnce((id, options) => {
+      f.agent.status = "running";
+      f.agent.lastError = cleared;
+      return dispatch(id, options);
+    });
+    await expect(f.call()).resolves.toMatchObject({ state: "switched", provider: "claude", model: "opus-new" });
+    expect(f.switchTo).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["running", "New provider rejected the message"],
+    ["error", null],
+  ] as const)("does not confirm a switch with a failing readback (%s, %s)", async (status, error) => {
+    const f = fixture();
+    f.agent.status = "error";
+    f.agent.lastError = "Weekly quota exhausted";
+    const dispatch = f.switchTo.getMockImplementation()!;
+    f.switchTo.mockImplementationOnce((id, options) => {
+      f.agent.status = status;
+      f.agent.lastError = error;
+      return dispatch(id, options);
+    });
+    await expect(f.call()).resolves.toMatchObject({ state: "uncertain" });
+    expect(f.switchTo).toHaveBeenCalledOnce();
   });
 
   it("omits unset model, effort and mode from the dispatch", async () => {
@@ -79,6 +111,7 @@ describe("contributeSessionSwitch", () => {
   });
 
   it.each([
+    ["missing provider", (f: ReturnType<typeof fixture>) => { f.agent.provider = ""; }, "could not identify"],
     ["moved provider", (f: ReturnType<typeof fixture>) => { f.agent.provider = "opencode"; }, "moved to opencode"],
     ["moved model", (f: ReturnType<typeof fixture>) => { f.agent.model = "gpt-other"; }, "model changed"],
     ["moved workspace", (f: ReturnType<typeof fixture>) => { f.agent.workspaceId = "wks-9"; }, "moved workspace"],
@@ -127,11 +160,25 @@ describe("contributeSessionSwitch", () => {
     await expect(f.call()).resolves.toMatchObject({ state: "refused", message: expect.stringContaining("stopping") });
   });
 
+  it("checks the paired host before composing and rechecks at dispatch without switching on a read", async () => {
+    const features = { providerSwitching: true };
+    const f = fixture({ features });
+    await expect(f.check()).resolves.toEqual({ supported: true });
+    expect(f.switchTo).not.toHaveBeenCalled();
+    features.providerSwitching = false;
+    await expect(f.call()).resolves.toMatchObject({ state: "refused" });
+    expect(f.switchTo).not.toHaveBeenCalled();
+    await expect(fixture({ identities: ["server-9"] }).check()).resolves.toMatchObject({ supported: false });
+    await expect(fixture({ host: null }).check()).resolves.toMatchObject({ supported: false });
+  });
+
   it("refuses cleanly when the host has no provider switching or the client lacks the method", async () => {
     const old = fixture({ features: {} });
+    await expect(old.check()).resolves.toMatchObject({ supported: false, reason: expect.stringContaining("cannot switch") });
     await expect(old.call()).resolves.toMatchObject({ state: "refused", message: expect.stringContaining("cannot switch models in place") });
     expect(old.switchTo).not.toHaveBeenCalled();
     const bare = fixture({ withSwitch: false });
+    await expect(bare.check()).resolves.toMatchObject({ supported: false, reason: expect.stringContaining("does not expose") });
     await expect(bare.call()).resolves.toMatchObject({ state: "refused", message: expect.stringContaining("does not expose in-place switching") });
     expect(bare.agent.provider).toBe("codex");
   });
