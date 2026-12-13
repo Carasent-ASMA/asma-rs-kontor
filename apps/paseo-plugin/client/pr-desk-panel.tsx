@@ -6,26 +6,30 @@ import { Pressable, Text, View } from "react-native";
 import { deskFilters, readDesk, type DeskRow, type DeskSnapshot } from "../shared/pr-desk";
 import { Action, Copy, Disclosure, type Colors } from "./page-controls";
 import { jiraIssueUrl } from "./page-data";
+import { CountFilter, filterRow } from "./count-filter";
+import { compactCount } from "./capacity-view";
 import { readableInk } from "./session-status-ink";
 
 const stages = [
   ["waiting for author", "With author", "#a79bdc"], ["re-review", "Re-review", "#8ac6ed"],
   ["reviewing", "Reviewing", "#6499dc"], ["fixing", "Fixing", "#e2ae63"],
+  ["judge", "Judging", "#d8afee"], ["posted", "Posted", "#82cdc0"],
   ["starting", "Starting", "#e68d70"], ["done", "Review done", "#69cba3"], ["other", "Other", "#939693"],
 ] as const;
-const labels = { ready: "Ready for you", orders: "Merge orders", setup: "Blocked starts", queue: "Queued",
-  decisions: "Owner decisions", blockers: "PRs with blockers", quiet: "Quiet 24h+", changed: "Changed commit",
-  relevance: "Still needed?", alerts: "Desk alerts", exhausted: "Limits reached" };
+const labels = { ready: "Marked ready", orders: "Merge orders", setup: "Blocked starts", queue: "Queued",
+  decisions: "PR decisions", blockers: "Blockers", quiet: "Quiet 24h+", changed: "New commit", aged: "Age 24h+",
+  relevance: "Still needed?", alerts: "Desk alerts", exhausted: "Limits reached", failed: "Failed starts", held: "Held starts" };
 type Filter = keyof typeof deskFilters | typeof stages[number][0] | "all";
-type Props = { colors: Colors; compact: boolean; hostId: string; online: boolean; onLink: (url: string) => void };
+export const initialDeskView = { filter: null as Filter | "updates" | null, search: "", page: 0, selected: "", stages: false };
+type Props = { initial: typeof initialDeskView; onView: (view: typeof initialDeskView) => void; colors: Colors; compact: boolean; hostId: string; online: boolean; onLink: (url: string) => void };
 function age(m: number | null) {
   if (m === null) return "Age unknown";
   if (m < 60) return m + "m";
   return m < 1440 ? Math.floor(m / 60) + "h " + m % 60 + "m" : Math.floor(m / 1440) + "d " + Math.floor(m / 60) % 24 + "h";
 }
-const stamp = (t: string | null) => t ? new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "unavailable";
+const stamp = (t: string | null) => t && Number.isFinite(Date.parse(t)) ? new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC" : "unavailable";
 function next(r: DeskRow): [string, string] {
-  if (r.setup) return ["Desk operator", r.setup];
+  if (r.setup) return ["Desk operator", "Inspect workspace setup"];
   if (r.changed) return ["AI review coordinator", "Reconcile the new GitHub commit"];
   if (r.takeover) return ["Desk owner", "Review the requested takeover"];
   if (r.correctionExhausted) return ["Desk owner", "Choose how to proceed after the correction limit"];
@@ -38,51 +42,89 @@ function next(r: DeskRow): [string, string] {
   if (r.stage === "waiting for author") return ["PR author", "Respond to the review"];
   if (r.stage === "fixing") return ["AI engineer", "Check the latest correction"];
   if (r.stage === "done") return ["Merge coordinator", "Check merge conditions and authority"];
+  if (r.stage === "other") return ["Unknown", "Inspect the PR"];
   return ["AI review coordinator", r.round === "Active round" ? "Check reviewer activity" : "Check review scheduling"];
 }
 
-function DeskItem({ row: r, colors, onLink }: Pick<Props, "colors" | "onLink"> & { row: DeskRow }) {
-  const [open, setOpen] = useState(false);
+const quantity = (n: number | null) => n === null ? "unknown" : compactCount(n);
+function DeskItem({ row: r, colors, onLink, compact, open, toggle }: Pick<Props, "colors" | "onLink" | "compact"> & {
+  row: DeskRow; open: boolean; toggle: () => void;
+}) {
   const [actor, action] = next(r);
   const [repo, number] = r.ref.split("#");
   const jira = jiraIssueUrl(r.key);
-  const state = [r.stage === "done" ? "Review done" : r.stage, r.draft && "Draft", r.ordered && "Merge ordered",
-    r.blockers > 0 && r.blockers + " blocking", r.flagged && "Relevance flagged", r.changed && "Commit changed"].filter(Boolean).join(" · ");
+  const basis = r.stage === "failed" ? "Start failed" : r.stage === "queued" ? "Queued" : "Last event";
+  const matched = !!r.head && !!r.github && !r.changed;
+  const state = [r.stage === "done" ? "Review done" : r.stage, r.draft && "Draft", r.ready && "Marked ready",
+    r.ordered && "Merge ordered", r.flagged && "Relevance flagged"].filter(Boolean).join(" · ");
+  const reason = [r.setup, r.changed && "New GitHub commit", r.takeover && "Takeover requested",
+    r.reviewExhausted && ("Review limit" + (r.limit?.spent != null && r.limit.allowed != null
+      ? " " + compactCount(r.limit.spent) + "/" + compactCount(r.limit.allowed) : "")),
+    r.correctionExhausted && "Correction limit", r.blockers > 0 && quantity(r.blockers) + " open blocking",
+    r.mergeIssue, matched && r.ci.startsWith("failing") && "Checks failing"].filter(Boolean).join(" · ");
+  const timing = basis + " · " + age(r.minutes);
   return <View style={{ borderTopWidth: 1, borderColor: colors.border }}>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} aria-expanded={open}
-      accessibilityLabel={`${r.ref} ${r.key}, ${state}. ${action}. ${actor}. ${age(r.minutes)}`}
-      onPress={() => setOpen(!open)} style={{ paddingVertical: 10, gap: 4 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      accessibilityLabel={`${r.ref} ${r.key}, ${state}. ${reason}. ${timing}. Suggested next role ${actor}`}
+      onPress={toggle} style={({ pressed }) => ({ minHeight: 44, padding: 8, gap: 4, borderRadius: 6,
+        backgroundColor: open || pressed ? colors.surface2 : undefined })}>
+      <View style={{ ...filterRow, alignItems: "center" }}>
         <Text style={{ flexShrink: 1, color: colors.foreground, fontWeight: "600", fontSize: 14 }}>{r.ref}</Text>
-        {r.key ? <Copy small muted colors={colors}>{r.key}</Copy> : null}
-        <Text style={{ marginLeft: "auto", color: colors.foregroundMuted, fontSize: 13 }}>{age(r.minutes)} {open ? "▾" : "▸"}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{r.key || "Issue unknown"}</Text>
+        <Text style={{ marginLeft: "auto", color: colors.foregroundMuted, fontSize: 12 }}>{timing} {open ? "▾" : "▸"}</Text>
       </View>
-      <Copy small muted colors={colors}>{state}</Copy>
-      <Copy colors={colors}>{action} · {actor}</Copy>
+      <View style={{ ...filterRow, justifyContent: "space-between" }}>
+        <Text style={{ color: colors.foreground, fontSize: 13, flexShrink: 1 }}>{reason ? reason + " · " : ""}{state}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Next · {actor}</Text>
+      </View>
     </Pressable>
-    {open ? <View style={{ gap: 5, paddingBottom: 10 }}>
-      {r.head ? <Copy small colors={colors}>Workspace {r.head} · GitHub {r.github || "unknown"} · CI {r.ci}</Copy> : null}
-      {r.reviewExhausted || r.correctionExhausted || r.takeover ? <Copy small colors={colors}>{[r.reviewExhausted && "Review limit reached", r.correctionExhausted && "Correction limit reached", r.takeover && "Takeover requested"].filter(Boolean).join(" · ")}</Copy> : null}
-      {r.round ? <Copy small colors={colors}>{r.round} · {r.attempts} correction attempts · {r.alerts ?? "Unknown"} open desk alerts</Copy> : null}
-      {r.ordered ? <Copy small colors={colors}>{r.attempted ? r.mergeIssue : "No merge attempt recorded for this commit"}</Copy> : null}
-      <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
-        <Action label="Open PR" colors={colors} onPress={() => onLink(`https://github.com/Carasent-ASMA/${repo}/pull/${number}`)} />
-        {jira ? <Action label="Open Jira" colors={colors} onPress={() => onLink(jira)} /> : null}
+    {open ? <View style={{ gap: 6, padding: 8 }}>
+      <Copy colors={colors}>Suggested · {actor} · {action}</Copy>
+      <View style={filterRow}>
+        {r.prVerified ? <Action small label="Open PR" colors={colors} onPress={() => onLink(`https://github.com/Carasent-ASMA/${repo}/pull/${number}`)} />
+          : <Copy small muted colors={colors}>PR link unverified</Copy>}
+        {jira ? <Action small label="Open Jira" colors={colors} onPress={() => onLink(jira)} /> : null}
+      </View>
+      <View style={{ flexDirection: compact ? "column" : "row", gap: 10 }}>
+        <View style={{ flex: compact ? undefined : 1, gap: 4 }}>
+          <Copy colors={colors}>Recorded evidence</Copy>
+          {r.limit ? <Copy colors={colors}>Review rounds · {r.limit.spent ?? "unknown"} used of {r.limit.allowed ?? "unknown"} allowed · limit reached {stamp(r.limit.at)}</Copy> : null}
+          <Copy small colors={colors}>Desk {r.head || "unknown"} · GitHub {r.github || "unknown"}</Copy>
+          {matched ? <>
+            <Copy small colors={colors}>Checks · {r.ci || "unknown"} · {r.round}</Copy>
+            <Copy small colors={colors}>Confirmed findings · {quantity(r.confirmed)}{r.confirmed !== null ? " · " + quantity(r.blockers) + " open blocking" : ""}</Copy>
+            <Copy small colors={colors}>Last review on {r.head} · {stamp(r.reviewedAt)}</Copy>
+            {r.completedAt && r.completedAt !== r.reviewedAt ? <Copy small colors={colors}>Round completed · {stamp(r.completedAt)}</Copy> : null}
+            <Copy small colors={colors}>Open alerts · {quantity(r.alerts)}</Copy>
+          </> : <Copy small colors={colors}>No matching commit evidence for checks, reviews or findings.</Copy>}
+          {r.attempts !== null ? <Copy small colors={colors}>PR correction attempts · {quantity(r.attempts)}</Copy> : null}
+          {r.ordered ? <Copy small colors={colors}>{r.attempted ? r.mergeIssue : "No verified merge attempt for this commit"}</Copy> : null}
+        </View>
+        <View style={{ flex: compact ? undefined : 1, gap: 4 }}>
+          <Copy colors={colors}>{basis} · {stamp(r.since)}</Copy>
+          <Copy small muted colors={colors}>Recent PR history · partial, newest first</Copy>
+          {r.events.length ? r.events.map((event, i) => <Copy small key={i} colors={colors}>{stamp(event.at)} · {event.label}</Copy>)
+            : <Copy small colors={colors}>No retained events available</Copy>}
+        </View>
       </View>
     </View> : null}
   </View>;
 }
 
-function Trends({ colors, trend }: { colors: Colors; trend: NonNullable<DeskSnapshot["trend"]> }) {
+function Trends({ colors, trend, compact }: { compact: boolean; colors: Colors; trend: NonNullable<DeskSnapshot["trend"]> }) {
   const today = trend.days[6]!;
+  const show = (count: number | null) => count === null ? "—" : compactCount(count);
   return <View style={{ gap: 4 }}>
-    <Copy small colors={colors}>Observed today · {today.reviewed ?? "—"} reviewed · {today.corrected ?? "—"} corrected · {today.merged === null ? "merges unavailable" : today.merged + " merged"}</Copy>
+    <Copy small colors={colors}>Observed today · {show(today.reviewed)} reviewed · {show(today.corrected)} corrected · {today.merged === null ? "merges unavailable" : show(today.merged) + " merged"}</Copy>
     <Copy small muted colors={colors}>Partial counts · Delivery {stamp(trend.deliveryAt)}</Copy>
     <Disclosure label="Seven-day trends" colors={colors}>
       <View style={{ gap: 8 }}>
         <Copy small muted colors={colors}>Observed PRs per Oslo day · — means unavailable</Copy>
-        {[["Day", "Reviewed", "Corrected", "Merged", "Median days"],
-          ...trend.days.map(d => [d.date.slice(5), d.reviewed, d.corrected, d.merged, d.medianDays])].map((line, i) =>
+        {compact ? trend.days.map(d => <View key={d.date} style={{ paddingVertical: 4, borderTopWidth: 1, borderColor: colors.border }}>
+          <Copy small colors={colors}>{d.date.slice(5)} · {show(d.reviewed)} reviewed · {show(d.corrected)} corrected</Copy>
+          <Copy small muted colors={colors}>{show(d.merged)} merged · Median {d.medianDays === null ? "—" : Number(d.medianDays.toFixed(2))} days</Copy>
+        </View>) : [["Day", "Reviewed", "Corrected", "Merged", "Median days"],
+          ...trend.days.map(d => [d.date.slice(5), show(d.reviewed), show(d.corrected), show(d.merged), d.medianDays])].map((line, i) =>
           <View key={i} style={{ flexDirection: "row", gap: 4, alignItems: "center", backgroundColor: i === 7 ? colors.surface2 : undefined, paddingVertical: 4 }}>
             {line.map((v, j) => <Text key={j} style={{ flex: j === 0 ? 0.85 : 1, color: colors.foreground, fontSize: 12, textAlign: j ? "right" : "left", fontWeight: i === 0 || i === 7 ? "600" : "400", fontVariant: ["tabular-nums"] }}>{v ?? "—"}</Text>)}
           </View>)}
@@ -97,7 +139,7 @@ function Trends({ colors, trend }: { colors: Colors; trend: NonNullable<DeskSnap
 const visits = new Map<string, Map<string, string>>();
 function signature(r: DeskRow) {
   return [r.head, r.github, r.stage, r.ready, r.ordered, r.attempted, r.setup, r.blockers, r.takeover,
-    r.reviewExhausted, r.correctionExhausted, r.ci, r.flagged, r.draft, r.alerts].join("/");
+    r.reviewExhausted, r.correctionExhausted, r.ci, r.flagged, r.draft, r.alerts, r.limit?.spent, r.limit?.allowed, r.reviewedAt].join("/");
 }
 
 export function DeskPanel(props: Props) {
@@ -111,22 +153,24 @@ export function DeskPanel(props: Props) {
       visits.set(hostId, new Map(data.rows.map(r => [r.ref, signature(r)])));
   }, [data, hostId, online, result.isError, result.isFetching]);
   const refresh = <Action small colors={colors} label={result.isFetching ? "Refreshing…" : "Refresh desk"}
-    disabled={!online || result.isFetching} onPress={() => result.refetch()} />;
+    disabled={!online || result.isFetching} onPress={result.refetch} />;
   if (!data || result.isError || !online) return <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-    <Copy colors={colors}>{!online ? "PR desk unavailable while offline" : result.isPending ? "Reading PR desk…" : "PR desk unavailable · Decisions and blockers unknown"}</Copy>
+    <Copy colors={colors}>{!online ? "PR desk unavailable while offline" : result.isPending ? "Reading PR desk…" : "PR desk unavailable or unsupported · Decisions and blockers unknown"}</Copy>
     {refresh}
   </View>;
   return <DeskView {...props} data={data} previous={previous} refresh={refresh} />;
 }
 
-function DeskView({ colors, compact, data, onLink, previous, refresh }: Props & {
+function DeskView({ colors, compact, data, onLink, previous, refresh, initial, onView }: Props & {
   data: DeskSnapshot; previous?: Map<string, string>; refresh: ReactNode;
 }) {
-  const [filter, select] = useState<Filter | "updates" | null>(null);
-  const [details, setDetails] = useState(false);
-  const [search, setSearch] = useState("");
-  const [limit, setLimit] = useState(8);
-  const choose = (f: typeof filter) => { select(f); setSearch(""); setLimit(8); };
+  const [view, setView] = useState(initial);
+  const { filter, search, selected } = view;
+  const update = (patch: Partial<typeof view>) => {
+    const next = { ...view, ...patch };
+    setView(next); onView(next);
+  };
+  const choose = (key: typeof filter) => update({ filter: filter === key ? null : key, page: 0, selected: "", search: "" });
   const { rows, stale } = data;
   const active = rows.filter(r => r.stage !== "queued" && r.stage !== "failed");
   const queued = rows.filter(deskFilters.queue);
@@ -139,98 +183,86 @@ function DeskView({ colors, compact, data, onLink, previous, refresh }: Props & 
   const filtered = filter ? rows.filter(r => matches(filter, r) && (r.ref + " " + r.key).toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => rank(a) - rank(b) || (b.minutes ?? -1) - (a.minutes ?? -1)) : [];
   const pipeline = stages.filter(([k]) => count(k));
-  const wrap = { flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" } as const;
-  const ink = (color: string) => readableInk(color, colors, 4.5);
-  const control = (f: NonNullable<typeof filter>, label: string, color?: string) =>
-    <Pressable key={f} accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected: filter === f }}
-      aria-pressed={filter === f} onPress={() => choose(filter === f ? null : f)} style={({ pressed }) => ({
-        minHeight: 44, paddingHorizontal: 8, borderRadius: 7, justifyContent: "center", backgroundColor: pressed || filter === f ? colors.surface2 : colors.surface1,
-      })}><Text style={{ color: color ? ink(color) : colors.foreground, fontSize: 13, fontWeight: "500" }}>{label}</Text></Pressable>;
   const title = filter === "all" ? "All PRs" : filter === "updates" ? "New or changed PRs" :
     stages.find(([stage]) => stage === filter)?.[1] ?? labels[filter as keyof typeof labels];
-  const amber = "#e6aa67", mint = "#6ec79b";
-  const ownerCount = count("decisions");
-  const needsOwner = count("exhausted");
-  const held = count("setup"), failures = rows.filter(r => r.stage === "failed").length;
-  const item = (key: NonNullable<typeof filter>, message: string, context: string, tone: string) =>
-    <Pressable accessibilityRole="button" key={key} accessibilityLabel={`${key === "updates" ? "Changed PRs" : labels[key as keyof typeof labels]} ${count(key)}`}
-      accessibilityState={{ expanded: filter === key }} aria-expanded={filter === key} onPress={() => choose(filter === key ? null : key)}
-      style={({ pressed }) => ({ minHeight: 52, paddingHorizontal: 12, paddingVertical: 9, borderRadius: 8, borderLeftWidth: 3,
-        borderLeftColor: ink(tone), backgroundColor: pressed || filter === key ? colors.surface2 : colors.surface1,
-        flexDirection: "row", alignItems: "center", gap: 8 })}>
-      <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>{message}</Text>
-        <Copy small colors={colors} muted>{context}</Copy>
-      </View>
-      <Text style={{ color: ink(tone), fontSize: 20 }}>{filter === key ? "⌄" : "›"}</Text>
-    </Pressable>;
-  const list = filter ? <View style={{ gap: 8, paddingTop: 6 }}>
-    <View style={{ ...wrap, justifyContent: "space-between" }}>
-      <Text accessibilityRole="header" style={{ fontSize: 16, fontWeight: "600", color: colors.foreground }}>{title} · {filtered.length}</Text>
+  const amber = "#e6aa67", blue = "#78a7e7", mint = "#6ec79b";
+  const tile = (f: NonNullable<typeof filter>, label: string, tone = blue, unknown = false) =>
+    <CountFilter key={f} label={label} colors={colors} total={rows.length} value={unknown ? null : count(f)}
+      tone={tone} selected={filter === f} onPress={() => choose(f)} />;
+  const pageSize = 6;
+  const page = Math.max(0, Math.min(view.page, Math.ceil(filtered.length / pageSize) - 1));
+  const start = page * pageSize;
+  const heading = { color: colors.foreground, fontSize: 16, fontWeight: "600" } as const;
+  const wrap = { ...filterRow, justifyContent: "space-between", alignItems: "center" } as const;
+  const secondary = filter === "relevance" || filter === "alerts" || filter === "exhausted" || filter === "quiet";
+  const stageList = view.stages && pipeline.some(([k]) => k === filter && k !== "waiting for author");
+  const list = filter ? <View style={{ gap: 6 }}>
+    <View style={wrap}>
+      <Text accessibilityRole="header" style={heading}>{title} · {filtered.length}</Text>
       <Action small label="Close list" colors={colors} onPress={() => choose(null)} />
     </View>
-    <TextInput placeholder="Filter by PR or Jira key" accessibilityLabel="Filter by PR or Jira key" value={search}
-      onChangeText={s => { setSearch(s); setLimit(8); }} placeholderTextColor={colors.foregroundMuted}
+    <TextInput placeholder="Search PR or issue key" accessibilityLabel="Search PR or issue key" value={search}
+      onChangeText={s => update({ search: s, page: 0, selected: "" })} placeholderTextColor={colors.foregroundMuted}
       style={{ color: colors.foreground, minHeight: 44, borderColor: colors.border, borderWidth: 1, borderRadius: 8, paddingHorizontal: 10 }} />
-    <Copy small muted colors={colors}>Suggested next step and role · Age since last desk event, queue entry or failed start</Copy>
-    {filtered.slice(0, limit).map(r => <DeskItem key={r.ref} row={r} colors={colors} onLink={onLink} />)}
-    {!filtered.length ? <Copy colors={colors}>{filter === "ready" && !search ? "No current PR is marked ready for your merge." : "No matching PRs."}</Copy> : null}
-    {filtered.length > limit ? <Action label="Show more PRs" colors={colors} onPress={() => setLimit(limit + 12)} /> : null}
+    {filter === "updates" ? <Copy small colors={colors}>Since the previous Overview visit on this host</Copy> : null}
+    {filtered.length > pageSize ? <View style={wrap}>
+      <Action small label="Previous" disabled={!page} colors={colors} onPress={() => update({ page: page - 1, selected: "" })} />
+      <Copy small colors={colors}>{start + 1}–{Math.min(start + pageSize, filtered.length)} of {filtered.length}</Copy>
+      <Action small label="Next" disabled={start + pageSize >= filtered.length} colors={colors} onPress={() => update({ page: page + 1, selected: "" })} />
+    </View> : null}
+    {filtered.slice(start, start + pageSize).map(r => <DeskItem key={r.ref} row={r} compact={compact} colors={colors}
+      open={selected === r.ref} toggle={() => update({ selected: selected === r.ref ? "" : r.ref })} onLink={onLink} />)}
+    {!filtered.length ? <Copy colors={colors}>{stale || (filter === "alerts" && !data.alertsAvailable) ? "No matching records in available data." : "No matching PRs."}</Copy> : null}
   </View> : null;
-  const titleStyle = { color: colors.foreground, fontSize: 17, fontWeight: "600" } as const;
-  const ownerList = filter === "decisions" || filter === "ready" || filter === "updates";
-  const riskList = filter === "setup" || filter === "blockers" || filter === "quiet";
-  return <View testID="pr-desk" style={{ gap: 9 }}>
-    <View style={{ ...wrap, justifyContent: "space-between" }}>
-      <Text accessibilityRole="header" style={titleStyle}>Needs your judgment</Text>
+  return <View testID="pr-desk" style={{ gap: 8 }}>
+    <View style={wrap}>
+      <Text accessibilityRole="header" style={heading}>PR desk · {rows.length} PRs</Text>
       {refresh}
     </View>
-    {stale ? <Text accessibilityRole="alert" style={{ color: ink(amber) }}>Desk data is stale or the clock is ahead. Merge readiness is unknown.</Text> : null}
-    {ownerCount > 0 ? item("decisions", ownerCount + (ownerCount === 1 ? " PR needs" : " PRs need") + " an owner decision",
-      [needsOwner ? needsOwner + " at a review or correction limit" : "", rows.some(r => r.takeover) ? "Takeover requested" : ""].filter(Boolean).join(" · "), amber) : null}
-    {!stale && count("ready") ? item("ready", count("ready") + " marked for your merge", "Verify the current checks and permissions", mint) : null}
-    {!stale && !ownerCount && !count("ready") ? <Copy colors={colors} muted>No PR desk handoffs recorded.</Copy> : null}
-    <Pressable accessibilityRole="button" accessibilityLabel={`Merge orders ${count("orders")}`} onPress={() => choose(filter === "orders" ? null : "orders")}
-      style={{ justifyContent: "center", minHeight: 44 }}>
-      <Copy colors={colors}>{count("orders")} merge orders · {stale ? "Readiness unknown" : count("ready") + " marked ready for you"} ›</Copy>
-    </Pressable>
-    {previous && !stale && count("updates") ? item("updates", count("updates") + " new or changed PRs", "Since your previous Overview visit in this app session", "#90baff") : null}
-    {ownerList || filter === "orders" ? list : null}
-    <Text accessibilityRole="header" style={titleStyle}>Work at risk</Text>
-    {held > 0 ? item("setup", held + (held === 1 ? " blocked start" : " blocked starts"),
-      (held - failures) + " held · " + failures + " failed · Inspect workspace setup", amber) : null}
-    <View style={wrap}>
-      {control("blockers", "PRs with blockers " + count("blockers"))}
-      {control("quiet", "Quiet 24h+ " + count("quiet"))}
-      {control("queue", "Queued " + queued.length + (oldest >= 0 ? " · oldest " + age(oldest) : ""))}
+    <Copy small muted colors={colors}>Updated {stamp(data.asOf)}</Copy>
+    {stale ? <Text accessibilityRole="alert" style={{ color: readableInk(amber, colors, 4.5) }}>Stale or ahead of clock · Last recorded counts only. Readiness unknown.</Text> : null}
+    <View style={filterRow}>
+      {tile("decisions", labels.decisions, amber)}
+      {tile("blockers", labels.blockers, "#e97974")}
+      {tile("waiting for author", "With author", "#a79bdc")}
+      {tile("failed", labels.failed, amber)}
+      {tile("orders", labels.orders)}
+      {tile("ready", labels.ready, mint, stale)}
+      {tile("changed", labels.changed)}
+      {tile("aged", labels.aged)}
+      {count("held") ? tile("held", labels.held, amber) : null}
+      {queued.length ? tile("queue", labels.queue) : null}
+      {previous && !stale && count("updates") ? tile("updates", "Since visit") : null}
+      {tile("all", "All PRs")}
     </View>
-    {riskList || filter === "queue" ? list : null}
-    <View style={{ ...wrap, justifyContent: "space-between", borderTopWidth: 1, paddingTop: 8, borderColor: colors.border }}>
-      <Text accessibilityRole="header" style={titleStyle}>PR desk · {active.length} active</Text>
-      <Copy small muted colors={colors}>{stamp(data.asOf)}</Copy>
+    <Copy small colors={colors}>Owner decisions · Open blocking findings · Counts overlap.</Copy>
+    <Copy small muted colors={colors}>Age since last event, queue entry or failure at read time.</Copy>
+    {active.some(r => !r.head || !r.github || r.changed || r.confirmed === null)
+      ? <Copy small colors={colors}>Partial evidence · Decisions and blockers require matching commits.</Copy> : null}
+    {!secondary && !stageList ? list : null}
+    <View style={wrap}>
+      <Copy colors={colors}>{active.length} active · {count("reviewing") + count("re-review")} in review · {count("fixing")} fixing</Copy>
+      <Action colors={colors} label={view.stages ? "Hide stages" : "View stages"} expanded={view.stages} small onPress={() => update({ stages: !view.stages })} />
     </View>
     {pipeline.length ? <View style={{ flexDirection: "row", height: 7, gap: 2, overflow: "hidden", borderRadius: 4 }}>
       {pipeline.map(([k, , c]) => <View key={k} style={{ flex: count(k), backgroundColor: c }} />)}
     </View> : null}
-    <View style={{ ...wrap, justifyContent: "space-between" }}>
-      <Copy small muted colors={colors}>{count("waiting for author")} with author · {count("reviewing") + count("re-review")} in review · {count("fixing")} fixing</Copy>
-      <Action colors={colors} label={details ? "Hide stages" : "View stages"} expanded={details} small onPress={() => setDetails(!details)} />
+    {view.stages ? <View style={filterRow}>{pipeline.map(([k, label, c]) => tile(k, label, c))}</View> : null}
+    {stageList ? list : null}
+    {queued.length ? <Copy small colors={colors}>Oldest known queue age · {oldest >= 0 ? age(oldest) : "unknown"}</Copy> : null}
+    {data.trend ? <Trends compact={compact} colors={colors} trend={data.trend} /> : null}
+    <View style={filterRow}>
+      {tile("relevance", labels.relevance)}
+      {tile("quiet", labels.quiet)}
+      {tile("exhausted", labels.exhausted)}
+      {tile("alerts", labels.alerts, amber, !data.alertsAvailable)}
     </View>
-    {details ? <View style={wrap}>{pipeline.map(([k, label, c]) => control(k, label + " " + count(k), c))}</View> : null}
-    <View style={wrap}>
-      <Action colors={colors} label="All PRs" small onPress={() => choose(filter === "all" ? null : "all")} />
-      {control("changed", "Changed commit " + count("changed"))}
-      {control("relevance", "Still needed? " + count("relevance"))}
-    </View>
-    {!ownerList && !riskList && filter !== "orders" && filter !== "queue" ? list : null}
-    {data.trend ? <Trends colors={colors} trend={data.trend} /> : null}
+    {secondary ? list : null}
     <Disclosure label="More checks and coverage" small colors={colors}>
       <View style={{ gap: 8 }}>
-        <View style={wrap}>
-          {(["exhausted", "alerts"] as const).map(k =>
-            k === "alerts" && !data.alertsAvailable ? <Copy key={k} colors={colors}>Desk alerts unavailable</Copy> : control(k, labels[k] + " " + count(k)))}
-        </View>
-        <Copy small muted colors={colors}>Counts overlap. Owner decisions are recorded takeovers and exhausted limits. Ready requires a current desk mark. Reviewed and merged PRs still need delivery evidence.</Copy>
+        <Copy small muted colors={colors}>All projects · Read {stamp(data.readAt)}. Decisions and blockers require matching desk and GitHub commits.</Copy>
+        {!data.alertsAvailable ? <Copy colors={colors}>Desk alerts unavailable</Copy> : null}
+        <Copy small muted colors={colors}>Counts overlap. Owner decisions are recorded takeovers and exhausted limits. Marked ready requires a matching desk mark. Checks and permissions can change. Reviewed and merged PRs still need delivery evidence.</Copy>
         <Copy small muted colors={colors}>Quiet means no recorded desk event for 24 hours during review or fixing. Work may still be running. Alerts match the current commit and round and can belong to the Kontor AI team.</Copy>
         <Copy small muted colors={colors}>Changes compare current PRs with your previous Overview visit on this host during this app session. Departures are excluded. The desk refreshes every minute.</Copy>
       </View>

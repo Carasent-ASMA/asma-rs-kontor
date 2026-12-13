@@ -97,3 +97,43 @@ it("loads the desk independently of missing reports and refuses a symlink in pla
     await expect(readDeskSnapshot(root, null, now)).rejects.toThrow();
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it("retains matching review and limit evidence after history rolls off without copying notes or round IDs", () => {
+  const old = "a".repeat(39) + "f";
+  const started_at = "2026-12-10T10:00:00Z";
+  const budget = { exhausted: { head, at, spent: 4, allowed: 5, owner: "private" }, rounds: [
+    { head: old, id: "private", started_at: at }, { head, started_at, completed_at: at },
+  ] };
+  const record = { ...entry, repo: "Carasent-ASMA/api", review_budget: budget, reviewed_at: at, title: "private",
+    findings: [{ confirmed_head: head }, { confirmed_head: old }] };
+  const data = projectDesk({ ...state, active: {
+    "api#1": record, "api#2": { ...record, github_head: old }, "api#3": { ...record, head_sha: old, github_head: old },
+    "api#4": { ...record, github_head: null }, "api#5": { ...record, review_budget: { exhausted: { head, at: "private", spent: -1 } } },
+  } }, now);
+  expect(data.rows[0]).toMatchObject({ limit: { at, spent: 4, allowed: 5 }, reviewedAt: at, completedAt: at, confirmed: 1,
+    events: [{ label: "Review started", at: started_at }], prVerified: true });
+  for (const row of data.rows.slice(1, 4)) expect(row).toMatchObject({ limit: null, reviewedAt: null, completedAt: null, reviewExhausted: false });
+  expect(data.rows[1]?.events).toEqual([]);
+  expect(data.rows[4]?.limit).toEqual({ at: null, spent: null, allowed: null });
+  expect(JSON.stringify(data)).not.toContain("private");
+});
+
+it("bounds, sorts and allowlists chronology and verifies exact PR destinations including queued records", () => {
+  const result = projectDesk({ ...state, active: { "api#1": { ...entry, repo: "Other/api", last_event_at: "2026-12-12T10:00:00Z" } },
+    seen: { "api#1": { repo: "Carasent-ASMA/api" }, "api#2": { repo: "Carasent-ASMA/api", key: "ASMA-100" } },
+    queue: [{ pr: "api#2", since: "2026-12-10T10:00:00Z" }],
+    events: ["start", "stage", "refresh", "stage", "queue", "private"].map((kind, i) => ({
+      kind, at: "2026-12-10T10:0" + i + ":00Z", pr: "api#1", text: "private" })) }, now);
+  expect(result.rows[0]).toMatchObject({ prVerified: false, minutes: null, since: null });
+  expect(result.rows[0]?.events.map(e => e.label)).toEqual(["Queued", "Stage updated", "Commit updated", "Stage updated"]);
+  expect(result.rows.filter(deskFilters.aged)).toMatchObject([{ ref: "api#2", key: "ASMA-100", prVerified: true, events: [] }]);
+  expect(JSON.stringify(result)).not.toContain("private");
+  expect(() => projectDesk({ ...state, queue: [{ pr: "..#1" }] }, now)).toThrow();
+});
+
+it("excludes the sole open alert for a different round at an identical head", () => {
+  const record = { ...entry, stage: "reviewing", review_budget: { active: { id: "r2", head } } };
+  const alert = { pr: "api#1", head, round: "r1", state: "open" };
+  const result = projectDesk({ ...state, active: { "api#1": record }, attention: { one: alert } }, now);
+  expect(result.rows[0]?.alerts).toBe(0);
+});

@@ -7,7 +7,7 @@ const model = vi.hoisted(() => ({ slots: [] as unknown[], cursor: 0,
     return [this.slots[index] as T, (next) => { this.slots[index] = next; }];
   },
 }));
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useState: <T,>(initial: T) => model.useState(initial) }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useRef: (current: unknown) => ({ current }), useState: <T,>(initial: T) => model.useState(initial) }));
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, ScrollView: "ScrollView", View: "View", Text: "Text" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
 import { OrganizationSettingsPage } from "../client/organization-settings-page";
