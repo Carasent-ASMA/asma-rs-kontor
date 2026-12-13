@@ -344,7 +344,7 @@ describe("ModelPicker with a required takeover mode", () => {
   it("requires a mode for the picked provider, then hands the mode back", async () => {
     const p = seat(null); p.render();
     press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); await read(p);
-    expect(problemText(p.tree)).toBe("Choose an operating mode for the replacement.");
+    expect(problemText(p.tree)).toBe("Choose a mode.");
     expect(use(p.tree).props.disabled).toBe(true);
     expect(disclosure(p)!.props).toMatchObject({ label: "Mode", value: "Choose" });
     (disclosure(p)!.props.onToggle as () => void)(); p.render();
@@ -367,7 +367,7 @@ describe("ModelPicker with a required takeover mode", () => {
     expect(problemText(p.tree)).toBeNull();
     press(pressable(p.tree, "kontor-model-vendor-anthropic")); p.render();
     press(pressable(p.tree, "kontor-model-row-claude/claude-opus-5-5")); await read(p);
-    expect(problemText(p.tree)).toBe("Choose an operating mode for the replacement.");
+    expect(problemText(p.tree)).toBe("Choose a mode.");
     expect(use(p.tree).props.disabled).toBe(true);
   });
 
@@ -376,7 +376,7 @@ describe("ModelPicker with a required takeover mode", () => {
     // A readable source mode keeps Auto available; only the picked destination decides whether a mode is needed.
     expect(auto(p.tree)!.props.disabled).toBe(false);
     press(pressable(p.tree, "kontor-model-row-codex/gpt-6-sol")); await read(p);
-    expect(problemText(p.tree)).toBe("Choose an operating mode for the replacement.");
+    expect(problemText(p.tree)).toBe("Choose a mode.");
     expect(use(p.tree).props.disabled).toBe(true);
     expect(disclosure(p)!.props).toMatchObject({ label: "Mode", value: "Choose" });
     (disclosure(p)!.props.onToggle as () => void)(); p.render();

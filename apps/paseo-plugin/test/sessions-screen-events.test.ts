@@ -1840,7 +1840,7 @@ describe("SessionsScreen toolbar events", () => {
     expect(body.props.accessibilityLabel).toContain(updatedExactly(row, "2026-10-18T10:00:00.000Z"));
     // The menu holds the shared operations first, then Details and Show in tree; it draws every key in board C1's order. Details opens the details only.
     const keys = (menuOf(row).props.actions as SessionAction[]).map((action) => action.key);
-    expect(keys).toEqual(["takeover", "summarize", "attach", "favorite", "copy-id", "details", "show-in-tree", "select", "archive"]);
+    expect(keys).toEqual(["takeover", "replace", "rename", "summarize", "attach", "favorite", "copy-id", "details", "show-in-tree", "select", "archive"]);
     expect([...keys].sort((a, b) => ACTION_ORDER.indexOf(a) - ACTION_ORDER.indexOf(b))).toEqual(ACTION_ORDER);
     expect(actionsButton(row).props.accessibilityLabel).toBe("Actions for SWE • found");
     perform(row, "details");

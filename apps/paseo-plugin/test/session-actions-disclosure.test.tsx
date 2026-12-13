@@ -13,11 +13,12 @@ const walk = (value: any): Element[] => !value || typeof value !== "object" ? []
   : [value, ...walk(value.props?.children)];
 beforeEach(() => { state.open = true; });
 
-it("attaches takeover's disclosure to its own row before Archive without changing actions", () => {
+// ASMA-9386: the lifecycle fine print moved out of the menu; the picker's info control and the selection bar carry it.
+it("keeps the menu compact: no takeover disclosure is drawn on any row, and the actions still perform", () => {
   const takeover = vi.fn(), archive = vi.fn();
   const actions: SessionAction[] = [
     { key: "archive", label: "Archive", icon: "Archive", perform: archive },
-    { key: "takeover", label: "Take over", icon: "Play", footer: "Creates a successor.", perform: takeover },
+    { key: "takeover", label: "Take over", icon: "Play", perform: takeover },
   ];
   const tree = SessionActionsMenu({ entry: { id: "fixture", title: "Fixture" }, colors: {} as never, actions });
   const menu = walk(tree).find((element) => element.props.role === "menu")!;
@@ -25,8 +26,7 @@ it("attaches takeover's disclosure to its own row before Archive without changin
   expect(rows.map((row) => row.props.action.key)).toEqual(["takeover", "archive"]);
   const draw = (row: Element) => (row.type as (props: any) => any)(row.props);
   const taken = draw(rows[0]!), archived = draw(rows[1]!);
-  expect(walk(taken).find((element) => element.props.testID === "session-action-takeover-disclosure")?.props.children).toBe("Creates a successor.");
-  expect(walk(archived).some((element) => element.props.children === "Creates a successor.")).toBe(false);
+  expect(walk(taken).some((element) => element.props.testID === "session-action-takeover-disclosure")).toBe(false);
   expect(walk(tree).some((element) => element.type === "Text" && element.props.children === "Creates a successor.")).toBe(false);
   walk(archived).find((element) => element.props.testID === "session-action-archive")!.props.onPress();
   expect(archive).toHaveBeenCalledOnce(); expect(takeover).not.toHaveBeenCalled();

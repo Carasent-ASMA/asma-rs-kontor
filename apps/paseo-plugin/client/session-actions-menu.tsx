@@ -65,7 +65,7 @@ export function moveMenuFocus(event: MenuKey) {
 }
 
 /** Board C1's order on every surface; a surface lists only the actions it has. */
-export const ACTION_ORDER = ["takeover", "favorite", "summarize", "attach", "copy-id", "details", "show-in-tree", "select", "archive"];
+export const ACTION_ORDER = ["takeover", "replace", "rename", "favorite", "summarize", "attach", "copy-id", "details", "show-in-tree", "select", "archive"];
 
 /**
  * The trailing ellipsis of a session row and the sheet of that session's actions; nothing runs until one is chosen.

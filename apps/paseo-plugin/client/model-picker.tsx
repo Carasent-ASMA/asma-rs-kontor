@@ -173,7 +173,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   const modeProblem = modeChoice && pick
     ? explicitMode
       ? (provider && !provider.modes.length ? `${provider.label} reports no operating modes, so it cannot receive this takeover.`
-        : !pick.modeId ? "Choose an operating mode for the replacement." : createChoiceProblem(providers, pick))
+        : !pick.modeId ? "Choose a mode." : createChoiceProblem(providers, pick))
       : createChoiceProblem(providers.map((entry) => ({ ...entry, modes: [] })), { ...pick, modeId: null })
     : null;
   const baseProblem = modeChoice

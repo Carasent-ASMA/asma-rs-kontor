@@ -26,6 +26,10 @@ export const navigatorCapabilitiesSchema = z.object({
   takeoverBulk: capabilitySchema,
   /** A model chosen for one takeover instead of the seat's own chain. */
   takeoverRoute: capabilitySchema,
+  /** One manual title change on the exact native session, verified by readback on its own host. */
+  rename: capabilitySchema,
+  /** One in-place native provider/model switch in the same session, started by the operator's own message. */
+  providerSwitch: capabilitySchema,
 }).strict();
 export type NavigatorCapabilities = z.infer<typeof navigatorCapabilitiesSchema>;
 export type NavigatorCapability = keyof NavigatorCapabilities;
@@ -87,4 +91,6 @@ export const UNSUPPORTED = {
   takeover: { supported: false, reason: "Take over is held until message admission and task continuation are qualified. Nothing is retired." },
   takeoverBulk: { supported: false, reason: "Take over of several sessions is not qualified on this host; take over one session at a time." },
   takeoverRoute: { supported: false, reason: "This host takes over only on the seat's configured chain; choosing a model for one takeover is not supported." },
+  rename: { supported: false, reason: "This host gives plugins no way to rename a session." },
+  providerSwitch: { supported: false, reason: "This host cannot switch models in place. Use Replace session… to start a new session." },
 } as const satisfies NavigatorCapabilities;

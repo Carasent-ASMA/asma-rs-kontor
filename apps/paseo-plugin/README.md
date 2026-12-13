@@ -1064,6 +1064,34 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   a takeover review. Check the proposed model, mode and handoff before
   confirming retirement. A refusal belongs only to its own session.
   Missing profiles or unsupported modes may require manual model selection.
+- **Change title** in a session's menu edits that exact session's title in
+  place, on its own host, with the current title prefilled. Case and Unicode
+  stay as typed; blank and multi-line titles are refused. A title that moved
+  while the editor was open is shown, never overwritten, and a duplicate save
+  is answered from the verified readback instead of being sent twice. Only
+  the name changes — no label or ownership is touched — and a canonical
+  `ROLE • SCOPE •` prefix is protected while the title after it stays fully
+  editable. Manual and automatic writes are serialized per session on the
+  server and each revalidates inside that queue, so an automatic write that
+  lands second stands down instead of overwriting the manual title.
+  Archived sessions keep their recorded title.
+- **Take over** in a session's menu is the in-place vendor switch: when the
+  host reports in-place switching it opens a picker offering only other
+  vendors, with an explicit destination operating mode (a mode never carries
+  silently across vendors). The same native session, title, history and
+  permissions continue, and nothing is archived or replaced. The switch
+  starts a turn, so it then asks for your own message and sends it as the
+  first turn on the new model; Kontor never drafts that message. Listed
+  model settings cannot carry into a switch and are refused explicitly
+  rather than dropped. A running turn, a pending permission request, active
+  background work, or a session that moved since the picker opened refuses
+  without sending; a queued switch is reported as queued and an unconfirmed
+  one as uncertain — never as switched. The host rejects same-provider
+  direct switches, so same-vendor model changes stay with the session's own
+  controls and are never claimed through this path. **Replace session…** is
+  the separate, explicit replacement path: its picker states the archive
+  consequence and confirms before any effect, with no silent fallback
+  between the two.
 - **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
   start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. The session's own
   model can wait for clarification and propose the purpose in three to six
@@ -1071,7 +1099,7 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   shorter name conveys the intent more clearly. There is no separate model job.
   With no usable proposal or missing tool support the original title stays.
   Kontor checks the window when the tool is called. It covers the first three
-  meaningful user messages and ends five minutes after the first. A complete
+  meaningful user messages, however long they take. A complete
   opening history must identify the human message that began the active turn.
   A relay cannot start a rename. Long replies, later tools and later relays
   in that turn do not expire a timely proposal. The proof stays in memory
