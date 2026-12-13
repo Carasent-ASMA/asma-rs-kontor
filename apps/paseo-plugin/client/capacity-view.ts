@@ -1,6 +1,8 @@
 import type { AccountHistory, AccountRouting, Providers, Stats, CapacityReports, CapacityRow, CapacityScope } from "../shared/ai-capacity";
 import type { CapacityHistory, HistoryRange } from "../shared/capacity-history";
 
+export const HOST_WIDE_ROUTE_TIMEOUT_MS = 56_000;
+
 type Payload = CapacityReports | AccountRouting | AccountHistory | Providers | Stats | CapacityHistory;
 type Gap = "unavailable" | "unsupported" | "timeout";
 type Response<T> = CapacityScope & { days?: number; range?: HistoryRange } & ({ status: "ok"; data: T } | { status: Gap });

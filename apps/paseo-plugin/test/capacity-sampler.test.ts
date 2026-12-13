@@ -88,23 +88,65 @@ describe("passive capacity sampler", () => {
     expect(host.invokePluginRpc).toHaveBeenCalledOnce();
   });
 
-  it("invalidates the continuation when the outer sample deadline expires", async () => {
+  it("keeps a busy host's valid 18-second response inside the 50/54 second bounds", async () => {
     vi.useFakeTimers();
     const store = history();
     const host = client({
-      connect: vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, 4000)); }),
       invokePluginRpc: vi.fn(async () => {
-        await new Promise(resolve => setTimeout(resolve, 9000));
+        await new Promise(resolve => setTimeout(resolve, 18_000));
         return state;
       }),
     });
     const pending = sampleCapacityOnce({ history: store as never, open: () => host as never });
-    await vi.advanceTimersByTimeAsync(12_100);
+    await vi.advanceTimersByTimeAsync(18_100);
+    expect(await pending).toBe(true);
+    expect(store.recordRouting).toHaveBeenCalledOnce();
+    expect(host.close).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("suppresses a reply at the 54-second outer deadline and cleans up timers", async () => {
+    vi.useFakeTimers();
+    const store = history();
+    const host = client({
+      connect: vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, 5000)); }),
+      invokePluginRpc: vi.fn(async () => {
+        await new Promise(resolve => setTimeout(resolve, 49_500));
+        return state;
+      }),
+    });
+    const pending = sampleCapacityOnce({ history: store as never, open: () => host as never });
+    await vi.advanceTimersByTimeAsync(54_100);
     expect(await pending).toBe(false);
     expect(store.recordRouting).not.toHaveBeenCalled();
     expect(host.close).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(2000);
     expect(store.recordRouting).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps at most one sample in flight across interval ticks", async () => {
+    vi.useFakeTimers();
+    const store = history();
+    let active = 0, peak = 0;
+    const host = client({
+      invokePluginRpc: vi.fn(async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise(resolve => setTimeout(resolve, 49_000));
+        active -= 1;
+        return state;
+      }),
+    });
+    const stop = startCapacitySampling({
+      history: store as never, open: () => host as never, intervalMs: 60_000, firstDelayMs: 0,
+    });
+    await vi.advanceTimersByTimeAsync(125_000);
+    expect(peak).toBe(1);
+    expect(host.invokePluginRpc).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(50_000);
+    expect(active).toBe(0);
+    stop();
   });
 
   it("allows a slow healthy sample and bounds the configured interval", async () => {

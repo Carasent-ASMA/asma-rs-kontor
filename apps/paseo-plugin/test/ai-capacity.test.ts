@@ -168,6 +168,19 @@ describe("scoped capacity RPCs", () => {
     expect(history.recordRouting).toHaveBeenCalledOnce();
     expect(client.close).toHaveBeenCalledOnce();
   });
+  it("allows a busy host's 18-second ZeroSub route within the production bound", async () => {
+    vi.useFakeTimers();
+    const { handlers, paseo, client, history } = harness();
+    client.invokePluginRpc.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 18_000));
+      return state;
+    });
+    const pending = handlers.get(readRouting.name)!({ hostId: "local", agentId: null }, { paseo });
+    await vi.advanceTimersByTimeAsync(18_100);
+    expect(readRouting.output.parse(await pending)).toMatchObject({ status: "ok", agentId: null });
+    expect(history.recordRouting).toHaveBeenCalledOnce();
+    expect(client.close).toHaveBeenCalledOnce();
+  });
   it("only falls back for the host and suppresses private errors", async () => {
     const { client, call, listUsage } = harness();
     client.connect.mockRejectedValue(new Error(privateText));

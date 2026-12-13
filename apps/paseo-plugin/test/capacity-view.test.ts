@@ -1,7 +1,7 @@
 import { affected, cached, comparison, measure, metrics, money, remaining, warning } from "../client/provider-view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CapacityReports, CapacityRow } from "../shared/ai-capacity";
-import { compactCount, freshness, observeCapacity, summary } from "../client/capacity-view";
+import { compactCount, freshness, HOST_WIDE_ROUTE_TIMEOUT_MS, observeCapacity, summary } from "../client/capacity-view";
 
 const now = Date.parse("2026-11-15T00:00:00Z");
 const at = (ms: number) => new Date(now + ms).toISOString();
@@ -34,6 +34,9 @@ describe("capacity summary", () => {
 
 describe("capacity read lifetime", () => {
   afterEach(() => vi.useRealTimers());
+  it("keeps the host-wide route client budget above the 54-second server bound", () => {
+    expect(HOST_WIDE_ROUTE_TIMEOUT_MS).toBe(56_000);
+  });
   it("rejects another host or agent and never exposes transport errors", async () => {
     for (const changes of [{ hostId: "other" }, { agentId: null }, { agentId: "other" }]) {
       vi.useFakeTimers();

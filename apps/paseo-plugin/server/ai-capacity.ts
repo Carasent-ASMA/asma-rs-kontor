@@ -66,8 +66,11 @@ export function contributeCapacity(
   server.handle(readRouting, async (scope, { paseo }) => {
     const { hostId, agentId } = scope;
     let value: unknown;
-    const outcome = await scoped(paseo, scope, agentId ? 3200 : 14000, async () => {
-      value = await connected(hostId, open, agentId ? 2400 : 10000, client => client.invokePluginRpc("zerosub", "zerosub.state", {}));
+    // A busy host can take 18 s or more to answer zerosub.state. Host-wide
+    // routing therefore gets 50 s connected / 54 s outer / 56 s client, with
+    // the agent-scoped bounds unchanged and one read per request.
+    const outcome = await scoped(paseo, scope, agentId ? 3200 : 54000, async () => {
+      value = await connected(hostId, open, agentId ? 2400 : 50000, client => client.invokePluginRpc("zerosub", "zerosub.state", {}));
       return accountRouting(value, agentId, hostId, history.identity);
     });
     if (!agentId && outcome.status === "ok" && value && history.identity) {

@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { readCapacity, readRouting, readSwitches, type AccountHistory, type AccountRouting, type Period, type CapacityReports, type CapacityRow, type CapacityScope } from "../shared/ai-capacity";
 import { freshAvailability } from "../shared/session-lifecycle";
-import { compactCount, freshness, gap, observeCapacity, summary, type Reading } from "./capacity-view";
+import { compactCount, freshness, gap, HOST_WIDE_ROUTE_TIMEOUT_MS, observeCapacity, summary, type Reading } from "./capacity-view";
 import { Action, Copy, Disclosure, DisclosureChevron, pressFeedback, type Colors } from "./page-controls";
 import { isArchivedSession, type DirectoryEntry } from "./session-directory";
 import { OperationSheet, SheetFooter } from "./operation-sheet";
@@ -223,7 +223,7 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
   }, [hostId, read, revision]);
   useEffect(() => {
     setRouting("loading");
-    return observeCapacity({ hostId, agentId: null }, route, setRouting, 14000);
+    return observeCapacity({ hostId, agentId: null }, route, setRouting, HOST_WIDE_ROUTE_TIMEOUT_MS);
   }, [hostId, route, revision]);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 15000);

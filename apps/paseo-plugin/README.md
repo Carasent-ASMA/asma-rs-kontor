@@ -38,6 +38,10 @@ for a new snapshot. It does not force manual sources to refresh in Paseo.
   filter. A pending move and the last 100 canonical timeline entries can add
   switch history. A continuation requires an explicit `continuedIn.agentId`
   and a matching session. Session token totals remain separate.
+- A busy host can take 18 seconds or more to answer `zerosub.state`. Host-wide
+  route reads therefore allow 50 seconds connected, a 54-second server outer
+  bound and a 56-second client deadline; session-scoped route reads keep their
+  short bounds. The capacity summary, controls and History read independently.
 
 ### History
 
@@ -103,13 +107,15 @@ labelled in the view.
 
 The background sampler calls only the loopback `zerosub.state {}` endpoint
 every ten minutes (configurable from one minute to one day through
-`KONTOR_PLUGIN_CAPACITY_SAMPLE_MS`). It never lists reports, forces a vendor
-refresh or reads OpenCode stats, does not overlap runs and stops on cleanup.
+`KONTOR_PLUGIN_CAPACITY_SAMPLE_MS`). Its passive read has a 50-second inner
+bound and each sample a 54-second outer deadline. It never lists reports,
+forces a vendor refresh or reads OpenCode stats, keeps one sample outstanding,
+does not retry or overlap runs and stops on cleanup.
 Native Paseo and ZeroSub report observations are stored only as a byproduct of
 an existing host-wide capacity read, after the host self-check; a
 session-scoped read is never recorded. A duplicate reading at the same
 observation instant is deduplicated, and a conflicting duplicate is discarded
-rather than overwritten. The 12-second outer sample deadline owns the record:
+rather than overwritten. The 54-second outer sample deadline owns the record:
 a reply or connection that finishes later is closed and never stored. A store
 is validated before atomic replacement; unsafe individual provider or window
 metadata is skipped and the previous valid file is preserved on failure.

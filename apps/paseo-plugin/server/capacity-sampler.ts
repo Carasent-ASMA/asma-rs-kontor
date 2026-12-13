@@ -2,8 +2,8 @@ import type { CapacityHistoryService } from "./capacity-history";
 import { historyRouting } from "./capacity-reports";
 import { bounded, openLocal, type Connector, type Open } from "./capacity-host";
 
-export const SAMPLE_INNER_MS = 10_000;
-export const SAMPLE_OUTER_MS = 12_000;
+export const SAMPLE_INNER_MS = 50_000;
+export const SAMPLE_OUTER_MS = 54_000;
 export const SAMPLE_FIRST_DELAY_MS = 5_000;
 
 /**
@@ -11,9 +11,10 @@ export const SAMPLE_FIRST_DELAY_MS = 5_000;
  * configured loopback connection. It never lists native usage reports: an
  * automatic usage source may fetch externally when listed, so native report
  * observations are recorded only as a byproduct of an existing capacity read.
- * The read has a 10 s inner bound and the sample has a 12 s outer bound; a
- * different host identity, a timeout, a failed read or a late result after
- * cleanup records nothing.
+ * The read has a 50 s inner bound and the sample has a 54 s outer bound, so a
+ * busy host's 18 s ZeroSub state response is still supported. One sample runs
+ * at a time; a different host identity, a timeout, a failed read or a late
+ * result after cleanup records nothing.
  */
 export async function sampleCapacityOnce(input: {
   history: CapacityHistoryService;
