@@ -7,7 +7,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.3.0] - Release candidate
+## [0.3.0] - 2026-12-13
 
 ### Upgrade notes
 
