@@ -157,7 +157,7 @@ try {
     await expect(history).toContainText("Local time");
     await expect(history).toContainText("Limit episodes");
     await expect(history).toContainText("Account block estimates");
-    await expect(history).toContainText("Codex · Report 1 · ");
+    await expect(history).toContainText("Codex · Account A · ");
     await expect(history.getByRole("img")).toBeVisible();
     await settle(page);
     await contained(history);
@@ -187,7 +187,9 @@ try {
     await expect(history).toContainText(key(start) + " → " + key(calendar));
     await history.getByRole("button", { name: /^Providers and accounts/ }).click();
     await history.getByRole("button", { name: "Codex", exact: true }).first().click();
-    await expect(history).toContainText("Codex · Report 1");
+    const weeklyLegend = await history.getByText(/· Weekly ·/).allTextContents();
+    expect(weeklyLegend.length).toBeGreaterThan(0);
+    expect(weeklyLegend.every(text => text.includes("Codex") && !text.includes("Claude"))).toBe(true);
     await history.getByRole("button", { name: /^Account block estimates/ }).click();
     await expect(history).toContainText("No proven human wait is available");
     await history.getByRole("button", { name: /^Coverage, gaps and exact values/ }).click();

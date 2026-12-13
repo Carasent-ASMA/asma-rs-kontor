@@ -45,9 +45,10 @@ Select **History** for used-quota observations over local calendar time. The
 chart shares one time axis and one 0–100% used axis; lines break at resets and
 at gaps with no observation, and the first single observation renders even when
 its timestamp precedes collection coverage. Dense series omit point markers and
-share the tap targets; distinguish them by colour and line pattern. Legend
-names are the same **Account** letters as the live view. `limitedUntil`
-remains an account block estimate, never a proven human wait.
+share tap targets without hiding points; distinguish them by colour and line
+pattern. Legend and tap labels use the same live Accounts name plus a short
+stable opaque tag, and never invent a letter for an offline account.
+`limitedUntil` remains an account block estimate, never a proven human wait.
 
 - **Last** days, weeks or months is rolling from now. **Days**,
   **Weeks**, **Months** presets, **Custom** dates and **Apply** use the
@@ -61,16 +62,21 @@ remains an account block estimate, never a proven human wait.
   separate series. A live snapshot still shows the current route in
   **Session account**; a changed route is never inferred as a switch.
 - The exact table under **Coverage, gaps and exact values** pages 40
-  observations at a time. Coverage is the union of actual observed readings in
-  the selected series, not the sum of account or source coverage, and sampler
-  heartbeats alone never claim coverage. A sparse series can still have few
-  readings inside that union.
+  observations at a time. Coverage is the union of continuous observed
+  intervals in the selected series, not the sum of account or source coverage
+  and not the first-to-last distance. A reading gap above twice the sampling
+  cadence (capped at one hour), an unknown/stale/cached/future reading or a
+  reset change breaks the interval. Sampler heartbeats alone never claim
+  coverage. A sparse series can still have few readings inside that union.
 - **Limit episodes** lists observed transitions into and out of a limited
   account state. **Account block estimates** shows only what a source reported
   as the blocked-until time. **Recurring use** requires fully elapsed,
-  well-covered independent cycles with observations near the start and reset,
-  no large gap, no current or clipped cycle and no mixed downgrade; reset drift
-  up to five minutes still counts as one cycle.
+  independent reset cycles whose actual observed union covers at least 70% of
+  the cycle, with observations near the start and reset, no hole above a
+  quarter of the cycle, no current or clipped cycle and no mixed downgrade.
+  Eight weekly readings one day apart therefore establish nothing, while
+  dense weekly history keeps its evidence through seven-day compaction. Reset
+  drift up to five minutes still counts as one cycle.
 
 #### History storage and sampling
 
@@ -78,12 +84,19 @@ History is private to this host and bounded. It lives under
 `<paseoHome>/plugin-state/kontor/capacity-history-v1/history.json` with private
 permissions and atomic replacement, and restarts from the same file. A
 persisted HMAC salt under `capacity-identity-v1/salt` derives stable opaque
-account and window keys; account ids, labels, chat and secrets are never keys.
+report/account and window keys, namespaced so a native source and a ZeroSub
+family with the same local id cannot collide; account ids, labels, chat and
+secrets are never keys. Known model and window labels are canonicalized before
+keying and persistence.
 The store keeps 400 days, full resolution for seven days, hourly peak plus
-latest from 7–90 days, then daily. It is capped at 40,000 points and 8,192 per
-series, 8 MiB, 512 series, 2,000 coverage segments and 2,000 limit events; one
-read returns at most 128 series and 4,096 points per series. Truncation and
-reduced resolution are labelled in the view.
+latest from 7–90 days, then daily. Each compacted point keeps a validated
+`observedFrom` start for its continuous observed interval, so dense weekly
+evidence survives compaction without inferring coverage from an hourly or
+daily point alone. The store is capped at 40,000 points and 8,192 per series,
+8 MiB, 512 series, 2,000 coverage segments and 2,000 limit events; one read
+returns at most 128 series, 4,096 points per series and 1,000 limit
+transitions. Truncation, reduced resolution and a partial limit set are
+labelled in the view.
 
 The background sampler calls only the loopback `zerosub.state {}` endpoint
 every ten minutes (configurable from one minute to one day through
@@ -93,7 +106,10 @@ Native Paseo and ZeroSub report observations are stored only as a byproduct of
 an existing host-wide capacity read, after the host self-check; a
 session-scoped read is never recorded. A duplicate reading at the same
 observation instant is deduplicated, and a conflicting duplicate is discarded
-rather than overwritten.
+rather than overwritten. The 12-second outer sample deadline owns the record:
+a reply or connection that finishes later is closed and never stored. A store
+is validated before atomic replacement; unsafe individual provider or window
+metadata is skipped and the previous valid file is preserved on failure.
 
 ### OpenCode usage
 

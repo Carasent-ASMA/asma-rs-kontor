@@ -23,6 +23,7 @@ export async function sampleCapacityOnce(input: {
 }): Promise<boolean> {
   const { history, open = openLocal, now = Date.now, isActive = () => true } = input;
   let client: Connector | null = null;
+  let expired = false;
   try {
     const identity = history.identity;
     if (!identity || !isActive()) return false;
@@ -30,17 +31,22 @@ export async function sampleCapacityOnce(input: {
     if (!client) return false;
     return await bounded(SAMPLE_OUTER_MS, async () => {
       await client!.connect();
+      if (expired) return false;
       const serverId = client!.getLastServerInfoMessage()?.serverId;
       if (!serverId || !isActive()) return false;
       const value = await bounded(SAMPLE_INNER_MS, () => client!.invokePluginRpc("zerosub", "zerosub.state", {}));
-      if (client!.getLastServerInfoMessage()?.serverId !== serverId || !isActive()) return false;
+      // The outer sample deadline owns the record. A reply that arrives after
+      // it must not continue into the store, even if the inner RPC resolved.
+      if (expired || !isActive()) return false;
+      if (client!.getLastServerInfoMessage()?.serverId !== serverId) return false;
       const routing = historyRouting(value, serverId, identity);
-      if (!routing) return false;
+      if (!routing || expired) return false;
       return history.recordRouting({ hostId: serverId, routing, at: now() });
     });
   } catch {
     return false;
   } finally {
+    expired = true;
     void client?.close().catch(() => {});
   }
 }

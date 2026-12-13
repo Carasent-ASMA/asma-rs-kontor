@@ -88,6 +88,25 @@ describe("passive capacity sampler", () => {
     expect(host.invokePluginRpc).toHaveBeenCalledOnce();
   });
 
+  it("invalidates the continuation when the outer sample deadline expires", async () => {
+    vi.useFakeTimers();
+    const store = history();
+    const host = client({
+      connect: vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, 4000)); }),
+      invokePluginRpc: vi.fn(async () => {
+        await new Promise(resolve => setTimeout(resolve, 9000));
+        return state;
+      }),
+    });
+    const pending = sampleCapacityOnce({ history: store as never, open: () => host as never });
+    await vi.advanceTimersByTimeAsync(12_100);
+    expect(await pending).toBe(false);
+    expect(store.recordRouting).not.toHaveBeenCalled();
+    expect(host.close).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(store.recordRouting).not.toHaveBeenCalled();
+  });
+
   it("allows a slow healthy sample and bounds the configured interval", async () => {
     vi.useFakeTimers();
     const store = history();

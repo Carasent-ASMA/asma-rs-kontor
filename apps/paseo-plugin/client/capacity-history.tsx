@@ -5,15 +5,15 @@ import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { readTimeline, type AccountRouting, type CapacityReports } from "../shared/ai-capacity";
 import {
   accountBlockEstimates, customHistoryRange, defaultHistorySeries, lastCalendarDates, limitEpisodes,
-  matchesWindowFilter, observationCoveredMs, observationSpans, parseLocalDate, presetCalendarDates,
-  REAL_WAIT_UNAVAILABLE, recurringUse,
+  matchesWindowFilter, observationCoveredMs, observationSpans, parseLocalDate, parseWholeCount,
+  presetCalendarDates, REAL_WAIT_UNAVAILABLE, recurringUse,
   type CapacityHistory, type HistoryLastUnit, type HistoryPreset, type HistoryPoint,
   type HistoryRange, type HistorySeries, type HistoryWindowFilter,
 } from "../shared/capacity-history";
 import { observeTimeline, type Reading } from "./capacity-view";
 import { Action, Copy, Disclosure, pressFeedback, type Colors } from "./page-controls";
 import { chartSvgLayers } from "./tokenomics-charts";
-import { historyChartScene, nearestHistoryPoint, type ChartScene } from "./capacity-history-chart";
+import { historyChartScene, nearestHistoryPoint, pointerPoint, type ChartScene } from "./capacity-history-chart";
 import { percent } from "./provider-view";
 
 type Props = {
@@ -135,8 +135,8 @@ function Chart({ data, series, colors, label }: { data: CapacityHistory; series:
             <Icon icon={{ svg }} size={Math.max(scene.width, scene.height)} color={colors.foreground} />
           </View>)}
           <Pressable accessibilityRole="button" accessibilityLabel="Inspect capacity history. Tap a point for its exact value; use Exact values for the table."
-            onPress={event => inspect(event.nativeEvent.locationX, event.nativeEvent.locationY)}
-            onPointerMove={event => inspect(event.nativeEvent.offsetX, event.nativeEvent.offsetY)}
+            onPress={event => { const point = pointerPoint(event.nativeEvent); if (point) inspect(point.x, point.y); }}
+            onPointerMove={event => { const point = pointerPoint(event.nativeEvent); if (point) inspect(point.x, point.y); }}
             style={{ position: "absolute", left: 0, top: 0, width: scene.width, height: scene.height }} />
           {selected ? <View pointerEvents="none" style={{ position: "absolute", left: Math.max(0, Math.min(scene.width - 190, selected.x + 10)), top: Math.max(0, Math.min(scene.height - 64, selected.y + 10)), maxWidth: 250, padding: 8, borderWidth: 1, borderColor: colors.border, borderRadius: 8, backgroundColor: colors.surface1, gap: 2 }}>
             <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{selected.label}</Text>
@@ -225,8 +225,8 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
   const toggleAccount = (key: string) => setAccountFilter(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key]);
 
   const applyLast = () => {
-    const count = Number.parseInt(lastValue, 10);
-    if (!Number.isInteger(count) || count < 1 || count > 400) { setRangeError("Enter a whole number from 1 to 400."); return; }
+    const count = parseWholeCount(lastValue);
+    if (count === null) { setRangeError("Enter a whole number from 1 to 400."); return; }
     const next = lastRange(count, lastUnit);
     if (!next || rangeDays(next) > 400) { setRangeError("That range is longer than the 400-day retention."); return; }
     setRangeError(null); setRange(next);
@@ -260,7 +260,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
     return item ? accountName(item) : `${episode.provider} · ${shortTag(episode.accountTag)}`;
   };
   const blocks = value ? accountBlockEstimates(value.limits).filter(item => active.some(series => series.accountKey === item.accountKey)) : [];
-  const recurring = active.map(item => ({ item, result: recurringUse(item, Date.now(), { from, to }) }));
+  const recurring = active.map(item => ({ item, result: recurringUse(item, Date.now(), { from, to }, value?.sampleIntervalMs) }));
   const summary = value ? [
     `${active.length} of ${candidates.length} series`,
     `${accounts.length} account${accounts.length === 1 ? "" : "s"}`,
@@ -317,7 +317,8 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
       unavailable: "History is unavailable. The private store may be unreadable.",
     }[data] : ""}</Copy> : <>
       <Copy colors={colors}>{summary}</Copy>
-      <View style={wrap}>
+      <View style={{ flexDirection: "column", gap: 8, minWidth: 0, maxWidth: "100%" }}>
+        <View style={{ minWidth: 0, maxWidth: "100%" }}>
         <Disclosure colors={colors} label={`Providers and accounts · ${providers.length} and ${accounts.length}`}>
           <View style={wrap}>
             <Action colors={colors} small label="All providers" selected={!providerFilter.length} onPress={() => setProviderFilter([])} />
@@ -328,6 +329,8 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
             {accounts.map(account => <Action key={account.key} colors={colors} small label={account.name} selected={accountFilter.includes(account.key)} onPress={() => toggleAccount(account.key)} />)}
           </View>
         </Disclosure>
+        </View>
+        <View style={{ minWidth: 0, maxWidth: "100%" }}>
         <Disclosure colors={colors} label={`Series · ${active.length} of ${candidates.length} shown`}>
           <Copy small muted colors={colors}>Up to eight series share one time and used-percent scale. Choose windows to compare.</Copy>
           {candidates.map(item => {
@@ -341,6 +344,7 @@ export function CapacityHistory({ hostId, colors, reports, routing, revision, ac
             </Pressable>;
           })}
         </Disclosure>
+        </View>
       </View>
       <Chart data={value} series={active} colors={colors} label={accountName} />
       <View style={wrap}>

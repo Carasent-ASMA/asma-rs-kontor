@@ -15,7 +15,8 @@ Use `?scenario=integrated-review` for synthetic host-wide reports in Overview
 and Settings. Compare two Codex accounts, a Claude account and **Other reports**.
 **History** shows synthetic used-percent series with a gap, a reset boundary, a
 stale reading without a percentage, a limit episode and an account block
-estimate. Change **Last** or the calendar presets, open **Custom**, filter
+estimate. Change **Last**, the calendar presets or the **Weekly** /
+**5 hours** / **Models** / **All windows** switches, open **Custom**, filter
 providers or accounts and page the exact values. **OpenCode usage** includes a
 connected provider without usage, historical
 usage, missing prices and a separate balance. Switch periods and metrics,

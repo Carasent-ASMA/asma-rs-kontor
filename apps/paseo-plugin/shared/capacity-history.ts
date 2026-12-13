@@ -35,8 +35,14 @@ export const historyPointSchema = z.object({
   used: pct.nullable(),
   reset: timestamp.nullable(),
   quality: z.enum(HISTORY_POINT_QUALITY),
+  /** Start of the continuously observed interval ending at `at`, when the
+   * store can prove one through compacted buckets. Never inferred from a
+   * sampler heartbeat or from an hourly/daily point alone. */
+  observedFrom: timestamp.nullable().optional(),
 }).strict().refine(point => (point.quality === "observed") === (point.used !== null), {
   message: "Only observed points carry a used percentage.",
+}).refine(point => point.observedFrom == null || (point.quality === "observed" && Date.parse(point.observedFrom) < Date.parse(point.at)), {
+  message: "observedFrom must precede an observed point.",
 });
 export type HistoryPoint = z.infer<typeof historyPointSchema>;
 
@@ -191,7 +197,19 @@ export type HistoryEpisode = {
 };
 
 const RESET_DRIFT_MS = 5 * 60_000;
-const sameReset = (left: string | null, right: string | null) =>
+/** A reading gap above twice the cadence (capped at one hour) breaks coverage. */
+export const COVERAGE_GAP_CAP_MS = 60 * 60_000;
+export function coverageGapMs(sampleIntervalMs: number) {
+  return Math.min(Math.max(2 * sampleIntervalMs, 60_000), COVERAGE_GAP_CAP_MS);
+}
+/** Reject partial numeric parses such as 1.5 or 2x for a whole count. */
+export function parseWholeCount(value: string, min = 1, max = 400): number | null {
+  const raw = value.trim();
+  if (!/^\d{1,4}$/.test(raw)) return null;
+  const count = Number(raw);
+  return Number.isInteger(count) && count >= min && count <= max ? count : null;
+}
+export const sameReset = (left: string | null, right: string | null) =>
   left === right || (!!left && !!right && Math.abs(Date.parse(left) - Date.parse(right)) <= RESET_DRIFT_MS);
 
 /** One episode per reset cycle, never one per repeated at-limit sample. A
@@ -282,13 +300,62 @@ export type HistoryRecurring = {
   classification: "under25" | "under50" | "saturation" | "mixed" | "normal" | "insufficient";
 };
 
+export type HistoryCoverageInterval = { from: string; to: string; reset: string | null };
+
+/**
+ * Continuous observed intervals in one series. A gap of more than twice the
+ * cadence (capped at one hour), an unknown/stale/cached/future reading or a
+ * reset change breaks the run. `observedFrom` carries a run start through
+ * compaction; it is never synthesized from hourly or daily points alone.
+ */
+export function observedCoverageIntervals(series: HistorySeries, sampleIntervalMs: number): HistoryCoverageInterval[] {
+  const maxGap = coverageGapMs(sampleIntervalMs);
+  const intervals: { from: number; to: number; reset: string | null }[] = [];
+  let previous: HistoryPoint | null = null;
+  for (const point of sortPoints(series.points)) {
+    if (point.quality !== "observed" || point.used === null) { previous = null; continue; }
+    const at = Date.parse(point.at);
+    if (previous && sameReset(previous.reset, point.reset)) {
+      const gap = at - Date.parse(previous.at);
+      if (gap > 0 && gap <= maxGap) intervals.push({ from: Date.parse(previous.at), to: at, reset: point.reset });
+    }
+    const from = point.observedFrom ? Date.parse(point.observedFrom) : NaN;
+    if (Number.isFinite(from) && from < at) intervals.push({ from, to: at, reset: point.reset });
+    previous = point;
+  }
+  intervals.sort((left, right) => left.from - right.from || left.to - right.to);
+  const merged: { from: number; to: number; reset: string | null }[] = [];
+  for (const item of intervals) {
+    const last = merged.at(-1);
+    if (last && sameReset(last.reset, item.reset) && item.from <= last.to) last.to = Math.max(last.to, item.to);
+    else merged.push({ ...item });
+  }
+  return merged.map(item => ({ from: new Date(item.from).toISOString(), to: new Date(item.to).toISOString(), reset: item.reset }));
+}
+
+function clippedMs(intervals: readonly HistoryCoverageInterval[], start: number, end: number) {
+  const clipped = intervals
+    .map(item => ({ from: Math.max(start, Date.parse(item.from)), to: Math.min(end, Date.parse(item.to)) }))
+    .filter(item => item.to > item.from)
+    .sort((left, right) => left.from - right.from || left.to - right.to);
+  const merged: { from: number; to: number }[] = [];
+  for (const item of clipped) {
+    const last = merged.at(-1);
+    if (last && item.from <= last.to) last.to = Math.max(last.to, item.to);
+    else merged.push({ ...item });
+  }
+  return merged;
+}
+
 /**
  * Cycle evidence uses only fully elapsed, well-covered independent reset
- * cycles. Repeated samples inside one cycle count once; a single cycle, a
- * current cycle, a range-clipped cycle or a gap-heavy cycle never establishes
- * a recurring pattern. A mixed set keeps both findings explicit.
+ * cycles. Coverage is the union of actual continuous observed intervals, not
+ * the first-to-last distance. A sparse weekly series, a current cycle, a
+ * range-clipped cycle or a hole-heavy cycle never establishes a pattern. A
+ * mixed set keeps both findings explicit, and missing/unknown readings never
+ * support a downgrade hint.
  */
-export function recurringUse(series: HistorySeries, now = Date.now(), range?: HistorySpan): HistoryRecurring {
+export function recurringUse(series: HistorySeries, now = Date.now(), range?: HistorySpan, sampleIntervalMs = 10 * 60_000): HistoryRecurring {
   const points = sortPoints(series.points).filter(point => point.quality === "observed" && point.used !== null && point.reset);
   const cycles: { reset: string; points: HistoryPoint[] }[] = [];
   for (const point of points) {
@@ -298,29 +365,39 @@ export function recurringUse(series: HistorySeries, now = Date.now(), range?: Hi
       last.reset = point.reset!;
     } else cycles.push({ reset: point.reset!, points: [point] });
   }
+  const intervals = observedCoverageIntervals(series, sampleIntervalMs);
   const result: HistoryCycle[] = [];
   let previous: string | null = null;
   for (const cycle of cycles) {
     const reset = cycle.reset;
-    const durationMs = previous ? Date.parse(reset) - Date.parse(previous) : null;
-    const sorted = sortPoints(cycle.points);
-    const coveredSpanMs = sorted.length > 1 ? Date.parse(sorted.at(-1)!.at) - Date.parse(sorted[0]!.at) : 0;
-    let maxGapMs: number | null = null;
-    for (let index = 1; index < sorted.length; index++) {
-      const gap = Date.parse(sorted[index]!.at) - Date.parse(sorted[index - 1]!.at);
-      maxGapMs = maxGapMs === null ? gap : Math.max(maxGapMs, gap);
+    const start = previous ? Date.parse(previous) : null;
+    const end = Date.parse(reset);
+    const durationMs = start === null ? null : end - start;
+    const cycleIntervals = start === null ? [] : intervals.filter(item => sameReset(item.reset, reset));
+    const covered = start === null ? [] : clippedMs(cycleIntervals, start, end);
+    const coveredSpanMs = covered.reduce((sum, item) => sum + item.to - item.from, 0);
+    const holes: number[] = [];
+    if (start !== null && durationMs !== null) {
+      let cursor = start;
+      for (const item of covered) {
+        if (item.from > cursor) holes.push(item.from - cursor);
+        cursor = Math.max(cursor, item.to);
+      }
+      if (cursor < end) holes.push(end - cursor);
     }
-    const elapsed = Date.parse(reset) <= now;
-    const inRange = !range || (!!previous && Date.parse(previous) >= range.from.getTime() && Date.parse(reset) <= range.to.getTime());
+    const maxGapMs = holes.length ? Math.max(...holes) : null;
+    const first = covered[0] ?? null, last = covered.at(-1) ?? null;
+    const elapsed = end <= now;
+    const inRange = !range || (start !== null && start >= range.from.getTime() && end <= range.to.getTime());
     const usableDuration = durationMs !== null && durationMs > 0 && durationMs <= 31 * 86400000;
-    const nearStart = !!previous && sorted.length > 0 && Date.parse(sorted[0]!.at) - Date.parse(previous) <= Math.max(0.1 * durationMs!, 5 * 60_000);
-    const nearReset = sorted.length > 0 && Date.parse(reset) - Date.parse(sorted.at(-1)!.at) <= Math.max(0.1 * durationMs!, 5 * 60_000);
-    const eligible = elapsed && inRange && usableDuration && sorted.length >= 4 &&
+    const nearStart = start !== null && first !== null && first.from - start <= Math.max(0.1 * durationMs!, 5 * 60_000);
+    const nearReset = last !== null && end - last.to <= Math.max(0.1 * durationMs!, 5 * 60_000);
+    const eligible = elapsed && inRange && usableDuration && covered.length > 0 &&
       coveredSpanMs >= 0.7 * durationMs! && (maxGapMs === null || maxGapMs <= 0.25 * durationMs!) &&
       nearStart && nearReset;
     result.push({
-      reset, start: previous, durationMs, peak: Math.max(0, ...sorted.map(point => point.used!)),
-      observations: sorted.length, coveredSpanMs, maxGapMs, eligible: !!eligible,
+      reset, start: previous, durationMs, peak: Math.max(0, ...cycle.points.map(point => point.used!)),
+      observations: cycle.points.length, coveredSpanMs, maxGapMs, eligible: !!eligible,
     });
     previous = reset;
   }
@@ -383,7 +460,9 @@ export function chartRuns(series: HistorySeries, _coverage: HistoryCoverage[], s
     }
     const resetChanged = !!previous && !sameReset(previous.reset, point.reset);
     const afterReset = !!previous?.reset && Date.parse(point.at) > Date.parse(previous.reset) + RESET_DRIFT_MS;
-    const gap = !!previous && Date.parse(point.at) - Date.parse(previous.at) > maxGap;
+    const bridged = !!previous && !!point.observedFrom &&
+      Date.parse(point.observedFrom) <= Date.parse(previous.at) + maxGap;
+    const gap = !!previous && !bridged && Date.parse(point.at) - Date.parse(previous.at) > maxGap;
     if (!previous || resetChanged || afterReset || gap) {
       if (run.length) runs.push(run);
       run = [point];
@@ -435,28 +514,26 @@ export function defaultHistorySeries(candidates: readonly HistorySeries[], limit
 }
 
 /**
- * The actual observed-reading spans of the selected series, merged as a union.
- * A source heartbeat alone never claims coverage, and overlapping series never
- * add their coverage twice.
+ * The actual continuous observed-reading spans of the selected series, merged
+ * as a union. Overlapping series never add coverage twice, and sampler
+ * heartbeats never claim coverage. Intervals come from adjacent readings at
+ * the effective cadence and from bounded `observedFrom` evidence preserved
+ * through compaction.
  */
 export function observationSpans(series: readonly HistorySeries[], sampleIntervalMs: number, from: Date, to: Date): ObservationSpan[] {
-  const maxGap = Math.max(2 * sampleIntervalMs, 60_000);
+  const start = from.getTime(), end = to.getTime();
   const spans: { from: number; to: number }[] = [];
   for (const item of series) {
-    const observed = sortPoints(item.points).filter(point =>
-      point.quality === "observed" && point.used !== null &&
-      Date.parse(point.at) >= from.getTime() && Date.parse(point.at) <= to.getTime());
-    for (let index = 1; index < observed.length; index++) {
-      const previous = observed[index - 1]!, current = observed[index]!;
-      const start = Date.parse(previous.at), end = Date.parse(current.at);
-      if (end - start <= maxGap && end > start) spans.push({ from: start, to: end });
+    for (const interval of observedCoverageIntervals(item, sampleIntervalMs)) {
+      const clipped = { from: Math.max(start, Date.parse(interval.from)), to: Math.min(end, Date.parse(interval.to)) };
+      if (clipped.to > clipped.from) spans.push(clipped);
     }
   }
   spans.sort((left, right) => left.from - right.from || left.to - right.to);
   const merged: { from: number; to: number }[] = [];
   for (const span of spans) {
     const last = merged.at(-1);
-    if (last && span.from <= last.to + 60_000) last.to = Math.max(last.to, span.to);
+    if (last && span.from <= last.to) last.to = Math.max(last.to, span.to);
     else merged.push({ ...span });
   }
   return merged.map(span => ({ from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString() }));

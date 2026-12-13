@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import type { CapacityRow } from "../shared/ai-capacity";
 import {
-  capacityHistorySchema, clipCoverage, resolveHistoryRange, sortPoints,
+  capacityHistorySchema, clipCoverage, coverageGapMs, resolveHistoryRange, sameReset, sortPoints,
   type CapacityHistory, type HistoryCoverage, type HistoryLimit, type HistoryPoint,
   type HistoryPointQuality, type HistoryRange, type HistorySeries,
 } from "../shared/capacity-history";
@@ -38,8 +38,12 @@ export const MAX_CAPACITY_SAMPLE_MS = 24 * 60 * 60_000;
 const storedPoint = z.object({
   s: key, a: instant, c: instant, u: pct.nullable(), r: instant.nullable(),
   q: z.enum(["observed", "stale", "cached", "future"]),
+  /** Start of the continuously observed interval ending at `a`. */
+  f: instant.nullable().default(null),
 }).strict().refine(point => (point.q === "observed") === (point.u !== null), {
   message: "Only observed stored points carry a percentage.",
+}).refine(point => point.f === null || (point.q === "observed" && point.f < point.a), {
+  message: "Stored observedFrom must precede an observed point.",
 });
 const storedSeries = z.object({
   host: key, source: origin, provider: z.string().min(1).max(48),
@@ -120,7 +124,8 @@ function readingQuality(row: CapacityRow, source: "paseo" | "zerosub", at: numbe
  * allowlisted provider/window metadata before returning anything.
  */
 export function createCapacityHistory(options: Options = {}): CapacityHistoryService {
-  const home = options.home ?? dirname(readConfig().paseoWorktreesRoot);
+  const config = readConfig();
+  const home = options.home ?? config.paseoHome ?? dirname(config.paseoWorktreesRoot);
   const sampleIntervalMs = options.sampleIntervalMs ?? capacitySampleIntervalMs();
   const now = options.now ?? Date.now;
   let identity = options.identity;
@@ -176,7 +181,7 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
 
   async function writeStore(store: Store) {
     await ensureRoot();
-    const bytes = JSON.stringify(store);
+    const bytes = JSON.stringify(storeSchema.parse(store));
     if (Buffer.byteLength(bytes) > MAX_BYTES) throw new HistoryUnavailable();
     const temporary = `${file}.${randomUUID()}.tmp`;
     const handle = await open(temporary, "wx", 0o600);
@@ -205,14 +210,28 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
 
   function seriesFor(store: Store, hostId: string, row: CapacityRow, source: "paseo" | "zerosub", window: CapacityRow["windows"][number], identity: OpaqueIdentity): StoreSeries | null {
     if (!window.key || !row.key) return null;
+    const provider = row.label.split(" · ")[0] ?? "Other";
+    if (!safeProviderName(provider) || !safeWindowLabel(window.label)) return null;
     const existing = store.series[window.key];
     if (existing && (existing.host !== hostId || existing.account !== row.key || existing.window !== window.label || existing.source !== source)) return null;
     const value: StoreSeries = {
-      host: hostId, source, provider: row.label.split(" · ")[0] ?? "Other",
+      host: hostId, source, provider,
       account: row.key, tag: identity.tag(row.key), window: window.label,
     };
     store.series[window.key] = value;
     return value;
+  }
+
+  /** The start of the continuous run carried into this reading, if an
+   * observed point at the effective cadence immediately precedes it. */
+  function observedFromFor(store: Store, seriesKey: string, at: number, reset: number | null) {
+    const previous = store.points.filter(point => point.s === seriesKey && point.a < at)
+      .sort((left, right) => left.a - right.a).at(-1);
+    if (!previous || previous.q !== "observed") return null;
+    const previousReset = previous.r !== null ? iso(previous.r) : null;
+    const currentReset = reset !== null ? iso(reset) : null;
+    if (!sameReset(previousReset, currentReset) || at - previous.a > coverageGapMs(sampleIntervalMs)) return null;
+    return previous.f ?? previous.a;
   }
 
   function addPoints(store: Store, hostId: string, rows: readonly CapacityRow[], source: "paseo" | "zerosub", at: number, identity: OpaqueIdentity) {
@@ -224,11 +243,12 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
         if (!window.left && window.left !== 0) continue;
         const series = seriesFor(store, hostId, row, source, window, identity);
         if (!series) continue;
+        const reset = quality === "observed" ? (window.reset ? Date.parse(window.reset) : null) : null;
         const point: StorePoint = {
           s: window.key!, a: Date.parse(row.asOf!), c: at,
           u: quality === "observed" ? 100 - window.left : null,
-          r: quality === "observed" ? (window.reset ? Date.parse(window.reset) : null) : null,
-          q: quality,
+          r: reset, q: quality,
+          f: quality === "observed" ? observedFromFor(store, window.key!, Date.parse(row.asOf!), reset) : null,
         };
         const current = store.points.find(existing => existing.s === point.s && existing.a === point.a);
         if (!current) {
@@ -240,6 +260,7 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
         if (qualityRank(point.q) > qualityRank(current.q)) {
           current.q = point.q;
           current.c = point.c;
+          current.f = point.f;
         }
       }
     }
@@ -271,7 +292,23 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
   function prune(store: Store, at: number) {
     const cutoff = at - RETENTION_DAYS * 86400000;
     store.points = store.points.filter(point => point.c >= cutoff);
+    sanitize(store);
+    ensureObservedFrom(store, sampleIntervalMs);
     downsample(store, at);
+    const bySeries = new Map<string, StorePoint[]>();
+    for (const point of store.points) {
+      const list = bySeries.get(point.s);
+      if (list) list.push(point);
+      else bySeries.set(point.s, [point]);
+    }
+    const capped = new Set<string>();
+    for (const [seriesKey, points] of bySeries) {
+      if (points.length <= MAX_POINTS_PER_SERIES) continue;
+      const keep = new Set(points.sort((left, right) => left.a - right.a).slice(-MAX_POINTS_PER_SERIES));
+      for (const point of points) if (!keep.has(point)) capped.add(`${point.s}|${point.a}|${point.c}`);
+      store.truncated = true;
+    }
+    if (capped.size) store.points = store.points.filter(point => !capped.has(`${point.s}|${point.a}|${point.c}`));
     if (store.points.length > MAX_POINTS) {
       store.points.sort((left, right) => left.c - right.c);
       store.points = store.points.slice(-MAX_POINTS);
@@ -331,6 +368,7 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
           used: point.q === "observed" ? point.u : null,
           reset: point.q === "observed" && point.r !== null ? iso(point.r) : null,
           quality: point.q,
+          ...(point.f !== null ? { observedFrom: iso(point.f) } : {}),
         });
         bySeries.set(point.s, list);
       }
@@ -353,8 +391,9 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
         .filter(segment => segment.host === hostId)
         .map(segment => ({ from: iso(segment.from), to: iso(segment.to), source: segment.source, status: segment.status })), span.from, span.to);
       if (coverage.length > 1000) partial = true;
-      const limits: HistoryLimit[] = store.limits
-        .filter(item => item.host === hostId && item.at >= from && item.at < to)
+      const inRange = store.limits.filter(item => item.host === hostId && item.at >= from && item.at < to);
+      if (inRange.length > 1000) partial = true;
+      const limits: HistoryLimit[] = inRange
         .sort((left, right) => left.at - right.at)
         .slice(-1000)
         .map(item => ({ accountKey: item.account, at: iso(item.at), until: item.until !== null ? iso(item.until) : null, state: item.state }));
@@ -369,6 +408,44 @@ export function createCapacityHistory(options: Options = {}): CapacityHistorySer
 
 function qualityRank(quality: StorePoint["q"]) {
   return quality === "observed" ? 3 : quality === "stale" ? 2 : quality === "cached" ? 1 : 0;
+}
+
+/** Drop individual metadata that is not an allowlisted provider/window pair,
+ * and drop points that no longer have a series. A later schema validation stops
+ * the atomic replacement, so the previous valid store is never overwritten. */
+function sanitize(store: Store) {
+  for (const [seriesKey, series] of Object.entries(store.series)) {
+    if (!safeProviderName(series.provider) || !safeWindowLabel(series.window)) delete store.series[seriesKey];
+  }
+  for (const point of store.points) {
+    if (point.q !== "observed") point.f = null;
+    if (point.f !== null && (!Number.isInteger(point.f) || point.f >= point.a || point.f < 0)) point.f = null;
+  }
+  store.points = store.points.filter(point => !!store.series[point.s]);
+}
+
+/** Backfill continuous evidence for older full-resolution points before
+ * compaction. A legacy hourly/daily point has no such evidence and stays
+ * isolated; a sampler heartbeat is never a point at all. */
+function ensureObservedFrom(store: Store, sampleIntervalMs: number) {
+  const groups = new Map<string, StorePoint[]>();
+  for (const point of store.points) {
+    const list = groups.get(point.s);
+    if (list) list.push(point);
+    else groups.set(point.s, [point]);
+  }
+  for (const points of groups.values()) {
+    let previous: StorePoint | null = null;
+    for (const point of points.sort((left, right) => left.a - right.a)) {
+      if (point.q !== "observed") { previous = null; continue; }
+      const existing = point.f !== null && point.f < point.a ? point.f : null;
+      if (previous && sameReset(previous.r !== null ? iso(previous.r) : null, point.r !== null ? iso(point.r) : null) &&
+        point.a - previous.a > 0 && point.a - previous.a <= coverageGapMs(sampleIntervalMs)) {
+        point.f = previous.f ?? previous.a;
+      } else point.f = existing;
+      previous = point;
+    }
+  }
 }
 
 /** Keep full resolution for a week, hourly peak+latest to 90 days, then daily. */
@@ -388,11 +465,14 @@ function downsample(store: Store, at: number) {
   }
   for (const points of buckets.values()) {
     const observed = points.filter(point => point.q === "observed");
-    const peak = observed.sort((left, right) => (right.u ?? -1) - (left.u ?? -1))[0];
+    const peak = [...observed].sort((left, right) => (right.u ?? -1) - (left.u ?? -1))[0];
     const latest = [...points].sort((left, right) => left.a - right.a).at(-1)!;
-    if (peak && peak.a !== latest.a) kept.push(peak);
-    kept.push(latest);
-    if (points.length > (peak && peak.a !== latest.a ? 2 : 1)) store.reduced = true;
+    const latestObserved = [...observed].sort((left, right) => left.a - right.a).at(-1);
+    // The latest observed point carries the continuous `f` evidence through
+    // this bucket even when a later stale point is the bucket's latest.
+    const keep = [...new Set([peak, latestObserved, latest].filter((point): point is StorePoint => !!point))];
+    kept.push(...keep);
+    if (points.length > keep.length) store.reduced = true;
   }
   store.points = kept;
 }

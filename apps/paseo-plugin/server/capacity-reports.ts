@@ -14,7 +14,7 @@ function sourceName(source: string) {
   return sources.get(source) ?? "Other";
 }
 export const CAPACITY_PROVIDER_NAMES: ReadonlySet<string> = new Set([...sources.values(), "Other"]);
-const WINDOW_LABEL = /^(?:5 hours|Weekly|Monthly spend|Window \d{1,3}|Weekly · (?:Opus|Sonnet|Haiku|Fable|Spark|GPT-\d)(?: [0-9.]{1,5})?|Code review(?: · (?:\d{1,3} h|Weekly))?|\d{1,4} h(?: · Window \d{1,3})?)$/;
+const WINDOW_LABEL = /^(?:5 hours|Weekly|Monthly spend|Window \d{1,3}|Weekly · (?:Opus|Sonnet|Haiku|Fable|Spark|GPT-\d(?:\.\d+)?)(?: [0-9.]{1,5})?|Code review(?: · (?:\d{1,3} h|Weekly))?|\d{1,4} h(?: · Window \d{1,3})?)$/;
 export function safeProviderName(value: string) {
   return CAPACITY_PROVIDER_NAMES.has(value);
 }
@@ -38,18 +38,25 @@ const nativeWindow = z.object({
   id: key, label: key, remainingPct: pct.nullish(), usedPct: pct.nullish(),
   durationSeconds: z.number().positive().int().max(366 * 86400).optional(), resetsAt: timestamp.nullish(),
 });
+function canonicalModel(value: string) {
+  const match = /^(?:Weekly\s*·\s*)?(Opus|Sonnet|Haiku|Fable|Spark|GPT-\d(?:\.\d+)?)(?:\s+([0-9.]{1,5}))?$/i.exec(value.trim());
+  if (!match) return null;
+  const raw = match[1]!;
+  const model = /^gpt-/i.test(raw) ? `GPT-${raw.slice(4)}` : raw[0]!.toUpperCase() + raw.slice(1).toLowerCase();
+  return `Weekly · ${model}${match[2] ? ` ${match[2]}` : ""}`;
+}
 function labelOf({ id, label, durationSeconds }: z.infer<typeof nativeWindow>, index: number) {
-  const model = /^(?:Weekly · )?(Opus|Sonnet|Haiku|Fable|Spark|GPT-\d)(?: [0-9.]{1,5})?$/i.exec(label);
-  if (model && /^Weekly · /i.test(label)) return label;
-  if (id === "five_hour") return "5 hours";
-  if (id === "weekly" || id === "seven_day") return "Weekly";
-  if (id === "extra_usage_monthly") return "Monthly spend";
-  const duration = durationSeconds === 604800 ? "Weekly" : durationSeconds && durationSeconds % 3600 === 0
-    ? `${durationSeconds / 3600} h` : null;
-  if (id.startsWith("code_review:")) return ["Code review", duration].filter(Boolean).join(" · ");
-  if (durationSeconds === 18000) return "5 hours";
-  if (durationSeconds === 604800) return "Weekly";
-  return [duration, `Window ${index + 1}`].filter(Boolean).join(" · ");
+  const model = canonicalModel(label);
+  if (model && /^Weekly\s*·/i.test(label.trim())) return model;
+  const duration = durationSeconds === 604800 ? "Weekly" : durationSeconds && durationSeconds % 3600 === 0 ? `${durationSeconds / 3600} h` : null;
+  const candidate = id === "five_hour" ? "5 hours"
+    : id === "weekly" || id === "seven_day" ? "Weekly"
+      : id === "extra_usage_monthly" ? "Monthly spend"
+        : id.startsWith("code_review:") ? ["Code review", duration].filter(Boolean).join(" · ")
+          : durationSeconds === 18000 ? "5 hours"
+            : durationSeconds === 604800 ? "Weekly"
+              : [duration, `Window ${index + 1}`].filter(Boolean).join(" · ");
+  return safeWindowLabel(candidate) ? candidate : `Window ${index + 1}`;
 }
 
 function projectWindow(input: z.infer<typeof nativeWindow>, index: number, windowKey: string | null) {
@@ -59,8 +66,10 @@ function projectWindow(input: z.infer<typeof nativeWindow>, index: number, windo
   return { key: windowKey, label: labelOf(input, index), left, reset: resetsAt ?? null };
 }
 
-function windowKeyFor(source: string, accountId: string, windowId: string, duplicates: Set<string>, identity: OpaqueIdentity | null, hostId: string) {
-  return identity && !duplicates.has(windowId) ? identity.key("window", hostId, source, accountId, windowId) : null;
+/** Namespace the owner kind as well as its opaque key: a native source and a
+ * ZeroSub family may share a display name and local id, but never a window. */
+function windowKeyFor(owner: "report" | "account", ownerKey: string | null, windowId: string, duplicates: Set<string>, identity: OpaqueIdentity | null, hostId: string) {
+  return identity && ownerKey && !duplicates.has(windowId) ? identity.key("window", hostId, owner, ownerKey, windowId) : null;
 }
 
 const nativeBalance = z.object({
@@ -106,9 +115,8 @@ export function nativeReports(value: unknown, basic = false, hostId = "", identi
     for (const [i, raw] of (detail.status === "available" ? (detail.windows ?? []).slice(0, 32) : []).entries()) {
       const parsed = nativeWindow.safeParse(raw);
       if (!parsed.success) { partial = true; continue; }
-      const accountId = "id" in entry ? entry.id : String(index);
       if (duplicates.has(parsed.data.id)) partial = true;
-      windows.push(projectWindow(parsed.data, i, "id" in entry ? windowKeyFor(source, accountId, parsed.data.id, duplicates, identity, hostId) : null));
+      windows.push(projectWindow(parsed.data, i, "id" in entry ? windowKeyFor("report", reportKey, parsed.data.id, duplicates, identity, hostId) : null));
     }
     const balances: CapacityRow["balances"] = [];
     if (detail.status === "available" && detail.balances) {
@@ -156,7 +164,7 @@ function projectAccounts(data: z.infer<typeof state>, hostId: string, identity: 
       windows: usage?.windows.map((w, windowIndex) => projectWindow(
         { ...w, usedPct: w.usedPercent, durationSeconds: w.minutes ? w.minutes * 60 : undefined },
         windowIndex,
-        identity ? windowKeyFor(family, id, w.id, duplicates, identity, hostId) : null,
+        identity ? windowKeyFor("account", accountKey, w.id, duplicates, identity, hostId) : null,
       )) ?? [],
     };
   });

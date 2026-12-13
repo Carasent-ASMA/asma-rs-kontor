@@ -112,8 +112,6 @@ export function historyChartScene(input: HistoryChartInput): ChartScene {
     const runs = chartRuns(item, [...coverage], sampleIntervalMs);
     const points = runs.flat();
     const dense = points.length > 300;
-    const markerStep = dense ? Math.max(1, Math.ceil(points.length / 80)) : 1;
-    const hitStep = Math.max(1, Math.ceil(points.length / 120));
     for (const run of runs) {
       if (run.length > 1) {
         const stepPath = Math.max(1, Math.ceil(run.length / 800));
@@ -121,12 +119,18 @@ export function historyChartScene(input: HistoryChartInput): ChartScene {
         const d = "M" + drawn.map(point => `${n(x(Date.parse(point.at)))},${n(y(point.used!))}`).join("L");
         scene.parts.push(shape("path", { d, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round", ...(dash ? { "stroke-dasharray": dash } : {}) }));
       }
+      // Hits are independent of marker rendering: first/last and a point about
+      // every eight pixels keep long dense lines inspectable throughout. A
+      // one-point run always gets a hit and a visible dot, even in a dense series.
+      let lastHitX: number | null = null;
       run.forEach((point, pointIndex) => {
-        const sampled = pointIndex % markerStep === 0 || pointIndex === run.length - 1;
-        if (!sampled) return;
         const px = x(Date.parse(point.at)), py = y(point.used!);
-        if (!dense) scene.parts.push(shape("circle", { cx: px, cy: py, r: 2.6, fill: color, stroke: colors.surface1, "stroke-width": 1 }));
-        if (pointIndex % hitStep !== 0 && pointIndex !== run.length - 1) return;
+        if (!dense || run.length === 1) {
+          scene.parts.push(shape("circle", { cx: px, cy: py, r: 2.6, fill: color, stroke: colors.surface1, "stroke-width": 1 }));
+        }
+        const first = pointIndex === 0, last = pointIndex === run.length - 1;
+        if (!first && !last && lastHitX !== null && px - lastHitX < 8) return;
+        lastHitX = px;
         scene.hits.push({
           x: px - 11, y: py - 11, width: 22, height: 22,
           label: `${labelOf(item)} · ${item.window}`,
@@ -146,6 +150,20 @@ export function historyChartScene(input: HistoryChartInput): ChartScene {
   });
   if (resetSeen) scene.legend.push({ label: "┄ Reset boundary", color: palette.muted, line: true });
   return scene;
+}
+
+export type PointerLike = { locationX?: unknown; locationY?: unknown; offsetX?: unknown; offsetY?: unknown };
+
+/** Web press events can omit locationX/Y; fall back to offsetX/Y. Never use a
+ * non-finite coordinate or touch the DOM. */
+export function pointerPoint(event: PointerLike): { x: number; y: number } | null {
+  const finite = (primary: unknown, fallback: unknown) => {
+    const value = typeof primary === "number" && Number.isFinite(primary) ? primary
+      : typeof fallback === "number" && Number.isFinite(fallback) ? fallback : null;
+    return value;
+  };
+  const x = finite(event.locationX, event.offsetX), y = finite(event.locationY, event.offsetY);
+  return x === null || y === null ? null : { x, y };
 }
 
 /** The nearest drawn point for a pointer/tap in chart coordinates. */

@@ -1,16 +1,17 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CapacityRow } from "../shared/ai-capacity";
 import {
   accountBlockEstimates, chartRuns, customHistoryRange, defaultHistorySeries, lastCalendarDates, limitEpisodes,
-  matchesWindowFilter, observationCoveredMs, observationSpans, presetCalendarDates, REAL_WAIT_UNAVAILABLE,
-  recurringUse, type HistoryPoint, type HistoryRange, type HistorySeries,
+  matchesWindowFilter, observationCoveredMs, observationSpans, parseWholeCount, presetCalendarDates,
+  REAL_WAIT_UNAVAILABLE, recurringUse, type HistoryPoint, type HistoryRange, type HistorySeries,
 } from "../shared/capacity-history";
 import { createCapacityHistory, HistoryUnavailable } from "../server/capacity-history";
-import type { OpaqueIdentity } from "../server/opaque-identity";
+import { historyRouting, nativeReports } from "../server/capacity-reports";
+import { clearOpaqueIdentityCache, createOpaqueIdentity, type OpaqueIdentity } from "../server/opaque-identity";
 
 const NOW = Date.parse("2026-12-13T12:00:00Z");
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -37,11 +38,17 @@ describe("capacity history store", () => {
     vi.stubEnv("KONTOR_PLUGIN_PASEO_HOME", home);
   });
   afterEach(() => {
+    clearOpaqueIdentityCache();
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
   });
   const service = (overrides: { now?: () => number } = {}) =>
     createCapacityHistory({ home, identity, sampleIntervalMs: 600_000, now: overrides.now ?? (() => NOW) });
+  const storeDir = () => join(home, "plugin-state", "kontor", "capacity-history-v1");
+  const writeRaw = (value: unknown) => {
+    mkdirSync(storeDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(storeDir(), "history.json"), JSON.stringify(value), { mode: 0o600 });
+  };
 
   it("persists stable points, dedupes by observation time and survives a restart", async () => {
     const first = service();
@@ -138,6 +145,135 @@ describe("capacity history store", () => {
     expect(lastCalendarDates(401, "days", "2026-12-13")).toBeNull();
   });
 
+  it("uses the KONTOR_PLUGIN_PASEO_HOME override before the worktrees fallback", async () => {
+    const other = mkdtempSync(join(tmpdir(), "kontor-capacity-wrong-home-"));
+    try {
+      vi.stubEnv("PASEO_HOME", other);
+      vi.stubEnv("KONTOR_PLUGIN_PASEO_HOME", home);
+      clearOpaqueIdentityCache();
+      expect(createOpaqueIdentity()).not.toBeNull();
+      expect(existsSync(join(home, "plugin-state", "kontor", "capacity-identity-v1", "salt"))).toBe(true);
+      expect(existsSync(join(other, "plugin-state"))).toBe(false);
+      const history = createCapacityHistory({ sampleIntervalMs: 600_000, now: () => NOW });
+      expect(await history.recordReports({ hostId: "local", rows: [row()], partial: false, at: NOW })).toBe(true);
+      expect(existsSync(join(storeDir(), "history.json"))).toBe(true);
+    } finally {
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it("canonicalizes known model labels before persistence and reread", async () => {
+    const rows = nativeReports([{
+      sourceId: "claude", id: "private-report", fetchedAt: iso(NOW),
+      report: { status: "available", observedAt: iso(NOW - 60_000), windows: [
+        { id: "opus", label: "Weekly · opus", usedPct: 20, resetsAt: iso(NOW + 86400000) },
+        { id: "gpt", label: "weekly · gpt-5.2", usedPct: 30, resetsAt: iso(NOW + 86400000) },
+        { id: "sonnet", label: "Weekly · OPUS 4.5", usedPct: 40, resetsAt: iso(NOW + 86400000) },
+        { id: "code_review:long", label: "code_review:long", usedPct: 10, durationSeconds: 366 * 86400 },
+      ] },
+    }], false, "local", identity)!;
+    expect(rows.rows[0]!.windows.map(window => window.label)).toEqual([
+      "Weekly · Opus", "Weekly · GPT-5.2", "Weekly · Opus 4.5", "Window 4",
+    ]);
+    expect(rows.rows[0]!.windows.every(window => !!window.key)).toBe(true);
+    const history = service();
+    expect(await history.recordReports({ hostId: "local", rows: rows.rows, partial: false, at: NOW })).toBe(true);
+    const result = await history.read({ hostId: "local", range });
+    expect(result.series.map(series => series.window).sort()).toEqual(["Weekly · GPT-5.2", "Weekly · Opus", "Weekly · Opus 4.5", "Window 4"]);
+  });
+
+  it("keeps dense weekly coverage through seven-day reduction and leaves sparse weekly readings ineligible", async () => {
+    const start = NOW - 35 * 86400000, tick = 600_000, week = 7 * 86400000;
+    const series: Record<string, unknown> = {};
+    const points: unknown[] = [];
+    for (const [index, kind] of ["dense", "sparse", "mixed"].entries()) {
+      const account = `account_${index}abcdefg`, key = `window_${index}abcdefg`;
+      series[key] = { host: "local", source: "paseo", provider: "Codex", account, tag: "abcdef12", window: "Weekly" };
+      for (let cycle = 0; cycle < 5; cycle++) {
+        const cycleStart = start + cycle * week, reset = cycleStart + week;
+        const offsets = kind === "sparse"
+          ? [3600000, 86400000, 2 * 86400000, 3 * 86400000, 4 * 86400000, 5 * 86400000, 6 * 86400000, week - 3600000]
+          : Array.from({ length: 1008 }, (_, index) => (index + 1) * tick);
+        for (const offset of offsets) {
+          const at = cycleStart + offset;
+          points.push({ s: key, a: at, c: at, u: kind === "mixed" && cycle === 1 && offset === 5 * 86400000 + tick ? 100 : 20, r: reset, q: "observed" });
+        }
+      }
+    }
+    writeRaw({ version: 1, points, series, segments: [], limits: [], truncated: false, reduced: false });
+    const history = service();
+    expect(await history.recordReports({ hostId: "local", rows: [], partial: false, at: NOW })).toBe(true);
+    const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+    const shown = await history.read({ hostId: "local", range: { from: day(start - 86400000), to: day(NOW), fromOffsetMinutes: 0, endOffsetMinutes: 0 } });
+    expect(shown.reduced).toBe(true);
+    const find = (index: number) => shown.series.find(item => item.accountKey === `account_${index}abcdefg`)!;
+    const evidence = (index: number) => {
+      const item = find(index);
+      const covered = observationCoveredMs(observationSpans([item], tick, new Date(start), new Date(NOW)));
+      return { covered, result: recurringUse(item, NOW, customHistoryRange({ from: day(start - 86400000), to: day(NOW), fromOffsetMinutes: 0, endOffsetMinutes: 0 })!, tick) };
+    };
+    const dense = evidence(0), sparse = evidence(1), mixed = evidence(2);
+    expect(dense.covered).toBeGreaterThan(0.7 * 5 * 168 * 3600000);
+    expect(dense.result).toMatchObject({ classification: "under25" });
+    expect(dense.result.eligible).toBeGreaterThanOrEqual(2);
+    expect(sparse.covered).toBe(0);
+    expect(sparse.result).toMatchObject({ eligible: 0, classification: "insufficient" });
+    expect(mixed.result).toMatchObject({ classification: "mixed" });
+    expect(limitEpisodes(find(2))).toHaveLength(1);
+    expect(find(0).points.some(point => point.observedFrom)).toBe(true);
+  });
+
+  it("caps one series at 8192 points, marks truncation and partial limit transitions", async () => {
+    const points: unknown[] = [];
+    for (let index = 0; index < 9_000; index++) {
+      const at = NOW - 6 * 86400000 + index * 60_000;
+      points.push({ s: "window_12345678", a: at, c: at, u: 40, r: NOW + 7 * 86400000, q: "observed" });
+    }
+    const limits = Array.from({ length: 1001 }, (_, index) => ({
+      host: "local", account: "account_12345678", at: NOW - 4 * 3600000 + index * 1000, until: null, state: index % 2 ? "ready" : "limited",
+    }));
+    writeRaw({
+      version: 1, points, limits, segments: [], truncated: false, reduced: false,
+      series: { window_12345678: { host: "local", source: "paseo", provider: "Codex", account: "account_12345678", tag: "abcdef12", window: "Weekly" } },
+    });
+    const history = createCapacityHistory({ home, identity, sampleIntervalMs: 60_000, now: () => NOW });
+    expect(await history.recordReports({ hostId: "local", rows: [], partial: false, at: NOW })).toBe(true);
+    const stored = JSON.parse(readFileSync(join(storeDir(), "history.json"), "utf8")) as { points: unknown[] };
+    expect(stored.points).toHaveLength(8192);
+    const result = await history.read({ hostId: "local", range });
+    expect(result.truncated).toBe(true);
+    expect(result.partial).toBe(true);
+    expect(result.limits).toHaveLength(1000);
+    expect(result.series[0]!.points.length).toBe(4096);
+  });
+
+  it("skips unsafe stored metadata without losing the previous valid series", async () => {
+    const history = service();
+    expect(await history.recordReports({ hostId: "local", rows: [row()], partial: false, at: NOW })).toBe(true);
+    expect(await history.recordReports({ hostId: "local", rows: [row("account_bad00001", "window_bad000001", {
+      label: "Secret vendor · Report bad", windows: [{ key: "window_bad000001", label: "Weekly · opus", left: 20, reset: iso(NOW + 86400000) }],
+    })], partial: false, at: NOW })).toBe(true);
+    const result = await history.read({ hostId: "local", range });
+    expect(result.series).toHaveLength(1);
+    expect(result.series[0]!.window).toBe("Weekly");
+    expect(result.series[0]!.provider).toBe("Codex");
+  });
+  it("keeps native report and ZeroSub account window keys distinct", () => {
+    const reports = nativeReports([{
+      sourceId: "codex", id: "same-local-id", fetchedAt: iso(NOW),
+      report: { status: "available", observedAt: iso(NOW - 60_000), windows: [{ id: "weekly", label: "Weekly", usedPct: 20, resetsAt: iso(NOW + 86400000) }] },
+    }], false, "local", identity)!;
+    const routing = historyRouting({
+      version: 1, agents: [],
+      accounts: [{ id: "same-local-id", family: "codex", status: "ready", limitedUntil: null, usage: {
+        fetchedAt: iso(NOW - 60_000), windows: [{ id: "weekly", label: "Weekly", usedPercent: 20, resetsAt: iso(NOW + 86400000) }],
+      } }],
+    }, "local", identity)!;
+    expect(reports.rows[0]!.windows[0]!.key).toBeTruthy();
+    expect(routing.rows[0]!.windows[0]!.key).toBeTruthy();
+    expect(reports.rows[0]!.windows[0]!.key).not.toBe(routing.rows[0]!.windows[0]!.key);
+  });
+
   it("refuses a tampered or non-private store", async () => {
     const dir = join(home, "plugin-state", "kontor", "capacity-history-v1");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -182,28 +318,60 @@ describe("capacity history evidence", () => {
     expect(REAL_WAIT_UNAVAILABLE).toMatch(/not a wait duration/i);
   });
 
-  it("requires fully elapsed, well-covered independent cycles for recurring use", () => {
+  it("requires continuously observed, well-covered independent cycles for recurring use", () => {
     const base = Date.parse("2026-01-01T00:00:00Z");
-    const points: HistoryPoint[] = [];
-    for (let cycle = 0; cycle < 5; cycle++) {
-      const start = base + cycle * 7 * 86400000;
-      for (const offset of [3600000, 1 * 86400000, 2 * 86400000, 3 * 86400000, 4 * 86400000, 5 * 86400000, 6 * 86400000, 7 * 86400000 - 3600000]) points.push(point(start + offset, 20, start + 7 * 86400000));
-    }
-    const low = recurringUse(series(points), base + 40 * 86400000);
+    const cadence = 600_000;
+    const cycles = (count: number, windowMs: number, offsets?: (cycle: number) => number[]) => {
+      const points: HistoryPoint[] = [];
+      for (let cycle = 0; cycle < count; cycle++) {
+        const start = base + cycle * windowMs, reset = start + windowMs;
+        for (const offset of offsets?.(cycle) ?? Array.from({ length: Math.floor((windowMs - 2 * cadence) / cadence) }, (_, index) => (index + 1) * cadence)) {
+          points.push(point(start + offset, 20, reset));
+        }
+      }
+      return points;
+    };
+    const weekly = cycles(5, 7 * 86400000);
+    const low = recurringUse(series(weekly), base + 40 * 86400000, undefined, cadence);
     expect(low).toMatchObject({ eligible: 4, under25: 4, under25Recurring: true, classification: "under25" });
-    expect(recurringUse(series(points), base + 15 * 86400000)).toMatchObject({ eligible: 1, under25Recurring: false, classification: "insufficient" });
-    const sparse = points.filter((item, index) => index % 5 !== 0);
-    expect(recurringUse(series(sparse), base + 40 * 86400000).eligible).toBeLessThan(4);
-    const mixed = [
-      ...points.slice(0, 16),
-      ...points.slice(16).map(item => ({ ...item, used: 100 })),
-    ];
-    expect(recurringUse(series(mixed), base + 40 * 86400000)).toMatchObject({ classification: "mixed", under25Recurring: false, saturationRecurring: false });
-    const drift = points.slice(0, 4).map(item => ({ ...item, reset: item.reset ? iso(Date.parse(item.reset) + 120000) : null }));
-    expect(recurringUse(series(drift), base + 30 * 86400000).cycles).toHaveLength(1);
+    expect(recurringUse(series(weekly), base + 15 * 86400000, undefined, cadence)).toMatchObject({ eligible: 1, under25Recurring: false, classification: "insufficient" });
+    const sparseWeekly = cycles(5, 7 * 86400000, () => [3600000, 86400000, 2 * 86400000, 3 * 86400000, 4 * 86400000, 5 * 86400000, 6 * 86400000, 7 * 86400000 - 3600000]);
+    expect(recurringUse(series(sparseWeekly), base + 40 * 86400000, undefined, cadence)).toMatchObject({
+      eligible: 0, under25Recurring: false, classification: "insufficient",
+    });
+    expect(recurringUse(series(sparseWeekly), base + 40 * 86400000, undefined, cadence).cycles.every(cycle => cycle.coveredSpanMs === 0)).toBe(true);
+    const mixed = cycles(5, 7 * 86400000);
+    mixed[Math.floor(mixed.length / 2)] = { ...mixed[Math.floor(mixed.length / 2)]!, used: 100 };
+    expect(recurringUse(series(mixed), base + 40 * 86400000, undefined, cadence)).toMatchObject({
+      classification: "mixed", under25Recurring: false, saturationRecurring: false,
+    });
+    const fiveHour = cycles(5, 5 * 3600000);
+    expect(recurringUse(series(fiveHour, { window: "5 hours" }), base + 30 * 3600000, undefined, cadence)).toMatchObject({
+      eligible: 4, under25Recurring: true, classification: "under25",
+    });
+    const withUnknown = [...weekly];
+    withUnknown.splice(200, 0, point(base + 86400000 + 200 * cadence, null, null, "stale"));
+    const broken = recurringUse(series(withUnknown), base + 40 * 86400000, undefined, cadence);
+    expect(broken.cycles.some(cycle => cycle.maxGapMs !== null && cycle.maxGapMs > 0)).toBe(true);
   });
 
 
+
+  it("rejects partial numeric parses and never turns unknown readings into coverage or hits", () => {
+    expect(parseWholeCount("1.5")).toBeNull();
+    expect(parseWholeCount("2x")).toBeNull();
+    expect(parseWholeCount("0")).toBeNull();
+    expect(parseWholeCount("401")).toBeNull();
+    expect(parseWholeCount(" 12 ")).toBe(12);
+    const unknown = series([
+      point(NOW - 600000, null, null, "stale"),
+      point(NOW, null, null, "cached"),
+      { at: iso(NOW + 600000), collectedAt: iso(NOW + 600000), used: null, reset: null, quality: "future" },
+    ]);
+    expect(observationSpans([unknown], 600000, new Date(NOW - 3600000), new Date(NOW + 3600000))).toEqual([]);
+    expect(chartRuns(unknown, [], 600000)).toEqual([]);
+    expect(recurringUse(unknown, NOW + 3600000, undefined, 600000)).toMatchObject({ eligible: 0, classification: "insufficient" });
+  });
 
   it("keeps plain weekly, five-hour and separate model windows distinct", () => {
     const windows = ["5 hours", "Weekly", "Weekly · Opus", "Hourly"].map(window => series([], { window, key: `window_${window.length}_${window}` }));

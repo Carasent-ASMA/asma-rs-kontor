@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("react-native", () => ({ Pressable: "Pressable", Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({ Icon: "Icon" }));
 import type { HistorySeries } from "../shared/capacity-history";
-import { historyChartScene, nearestHistoryPoint } from "../client/capacity-history-chart";
+import { historyChartScene, nearestHistoryPoint, pointerPoint } from "../client/capacity-history-chart";
 import type { Colors } from "../client/page-controls";
 
 const colors = {
@@ -48,6 +48,13 @@ describe("capacity history chart", () => {
     expect(nearestHistoryPoint(scene, 0, 0, 2)).toBeNull();
   });
 
+  it("reads finite native tap coordinates with a web offset fallback", () => {
+    expect(pointerPoint({ locationX: 35, locationY: 176 })).toEqual({ x: 35, y: 176 });
+    expect(pointerPoint({ locationX: undefined, locationY: undefined, offsetX: 35, offsetY: 176 })).toEqual({ x: 35, y: 176 });
+    expect(pointerPoint({ locationX: Number.NaN, locationY: Number.POSITIVE_INFINITY, offsetX: 35, offsetY: 176 })).toEqual({ x: 35, y: 176 });
+    expect(pointerPoint({ locationX: Number.NaN, offsetX: "35" })).toBeNull();
+  });
+
   it("renders a first single observation without any coverage heartbeat", () => {
     const scene = historyChartScene({
       series: [series({ points: [series().points[0]!] })],
@@ -57,8 +64,8 @@ describe("capacity history chart", () => {
     expect(scene.legend[0]!.label).toContain("20% latest");
   });
 
-  it("keeps the plotted point and path values finite on a dense long range", () => {
-    const points = Array.from({ length: 900 }, (_, index) => {
+  it("keeps dense hit targets independent of marker decimation", () => {
+    const points = Array.from({ length: 983 }, (_, index) => {
       const at = new Date(Date.parse("2026-12-01T00:00:00Z") + index * 600000).toISOString();
       return { at, collectedAt: at, used: index % 101, reset: "2026-12-20T00:00:00Z", quality: "observed" as const };
     });
@@ -67,6 +74,23 @@ describe("capacity history chart", () => {
       sampleIntervalMs: 600000, width: 1440, colors,
     });
     expect(scene.parts.join("")).not.toContain("NaN");
-    expect(scene.hits.length).toBeLessThanOrEqual(600);
+    const centers = [...new Set(scene.hits.map(hit => hit.x + hit.width / 2))].sort((left, right) => left - right);
+    expect(centers.length).toBeGreaterThan(100);
+    expect(Math.max(...centers.slice(1).map((value, index) => value - centers[index]!))).toBeLessThan(20);
+    expect(scene.parts.filter(part => part.startsWith("<circle")).length).toBe(0);
+  });
+
+  it("keeps an isolated single-point run visible and tappable in a dense series", () => {
+    const points = Array.from({ length: 600 }, (_, index) => {
+      const at = new Date(Date.parse("2026-12-01T00:00:00Z") + index * 120000).toISOString();
+      return { at, collectedAt: at, used: 20, reset: null, quality: "observed" as const };
+    });
+    points.push({ at: "2026-12-01T22:00:00.000Z", collectedAt: "2026-12-01T22:00:00.000Z", used: 40, reset: null, quality: "observed" as const });
+    const scene = historyChartScene({
+      series: [series({ points })], coverage: [], from: "2026-12-01T00:00:00Z", to: "2026-12-02T00:00:00Z",
+      sampleIntervalMs: 600000, width: 390, colors,
+    });
+    expect(scene.parts.filter(part => part.startsWith("<circle")).length).toBe(1);
+    expect(scene.hits.some(hit => hit.x + hit.width / 2 > scene.width - 80)).toBe(true);
   });
 });

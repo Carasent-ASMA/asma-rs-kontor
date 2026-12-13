@@ -95,11 +95,13 @@ function identityFrom(salt: Buffer): OpaqueIdentity {
  * owner-only permissions. An unreadable, non-regular or non-private file
  * refuses new history identity instead of silently rotating labels.
  */
-export function createOpaqueIdentity(home = dirname(readConfig().paseoWorktreesRoot)): OpaqueIdentity | null {
-  if (!isAbsolute(home)) return null;
+export function createOpaqueIdentity(home?: string): OpaqueIdentity | null {
+  const config = readConfig();
+  const base = home ?? config.paseoHome ?? dirname(config.paseoWorktreesRoot);
+  if (!isAbsolute(base)) return null;
   let directory: string;
   try {
-    directory = join(resolve(home), ...directoryName);
+    directory = join(resolve(base), ...directoryName);
     const cached = cache.get(directory);
     if (cached) return cached;
     privateDirectory(directory);
