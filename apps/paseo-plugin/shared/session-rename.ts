@@ -3,6 +3,20 @@ import { z } from "zod";
 
 const id = z.string().min(1).max(200);
 
+/** Match the two identifiers shown by rowOrigin, including multi-word roles and nonstandard spacing. */
+export function titlePrefix(title: string): string {
+  const match = /^([^•]+)•([^•]+)•\s*/u.exec(title);
+  return match?.[1]?.trim() && match[2]?.trim() ? match[0] : "";
+}
+
+export function manualTitleProblem(current: string, next: string): string | null {
+  const prefix = titlePrefix(current);
+  if (!prefix && titlePrefix(next.trim())) return "Only the system can assign a role and scope.";
+  if (prefix && (!next.startsWith(prefix) || !next.slice(prefix.length).trim()))
+    return `Keep the "${prefix.slice(0, prefix.lastIndexOf("•")).trimEnd()}" prefix and change the title after it.`;
+  return titleProblem(next);
+}
+
 /**
  * The exact manual-title rules, shared by the editor and the host. Case and Unicode stay exactly as typed;
  * only characters that cannot be one display line are refused.

@@ -52,8 +52,9 @@ export function isAdamDesk(w: PaseoWorkspace) {
   return !!desk && deskKind(desk) === "adam";
 }
 
-// Reserve topology names independently of the tracker's project key, including legacy imports.
-const topology = /^(?:DESK|PSW|QSW|ESW|ECP|TSW|ASW|CSW|TSC|RSW)(?:$|[\s•·])/i;
+// An ESW project can contain an ordinary root checkout. An ESW workspace is still reserved.
+const reserved = /^(?:DESK|PSW|QSW|ECP|TSW|ASW|CSW|TSC|RSW)(?:$|[\s•·])/i;
+const epicWorkspace = /^ESW(?:$|[\s•·])/i;
 function usable(w: PaseoWorkspace) {
   return w.id.trim() && w.projectId.trim() && projectName(w) && workspaceName(w) && w.projectRootPath
     && !w.internal && !w.background && !w.worktreeSlug && !w.gitRuntime?.isPaseoOwnedWorktree
@@ -63,7 +64,8 @@ function usable(w: PaseoWorkspace) {
 
 /** Prefer the adopted Adam lead on this checkout. The desk's project root can be elsewhere.
  * Outside a desk, require one ordinary workspace at its own project root. A worker's cwd alone is insufficient. */
-export function folderWorkspace(workspaces: readonly PaseoWorkspace[], path: string) {
+export function folderPlacement(workspaces: readonly PaseoWorkspace[], path: string):
+  { workspace: PaseoWorkspace; problem: null } | { workspace: null; problem: string } {
   const active = workspaces.filter(w => !w.archivingAt);
   const matches = active.filter(w => w.workspaceDirectory === path);
   const adam = matches.filter(w => isAdamDesk(w) && (isLeadWorkspace(workspaceName(w)) || isAdamWorkspace(workspaceName(w))));
@@ -72,13 +74,22 @@ export function folderWorkspace(workspaces: readonly PaseoWorkspace[], path: str
     const leads = active.filter(w => projects.has(w.projectId) && workspaceName(w).toUpperCase() === "ADHOC");
     const lead = leads[0];
     return projects.size === 1 && leads.length === 1 && lead && lead.workspaceDirectory === path && isAdamDesk(lead)
-      && usable(lead) ? lead : null;
+      && usable(lead) ? { workspace: lead, problem: null }
+      : { workspace: null, problem: "This desk needs one ready ADHOC workspace in the selected folder." };
   }
   const only = matches[0];
-  if (matches.length !== 1 || !only || !usable(only) || only.projectRootPath !== path || only.parentWorkspaceId) return null;
-  if (topology.test(projectName(only)) || topology.test(workspaceName(only)) || isAdamWorkspace(workspaceName(only))
-    || isLeadWorkspace(workspaceName(only))) return null;
-  return only;
+  if (!only) return { workspace: null, problem: "Open this folder as a workspace in Paseo, then refresh." };
+  if (matches.length !== 1) return { workspace: null, problem: "Multiple workspaces use this folder. Choose a folder with one root workspace." };
+  if (!usable(only) || only.projectRootPath !== path || only.parentWorkspaceId)
+    return { workspace: null, problem: "Choose a ready project root in Paseo. Child workspaces and worktrees cannot start project chats." };
+  const name = workspaceName(only);
+  if (reserved.test(projectName(only)) || reserved.test(name) || epicWorkspace.test(name) || isAdamWorkspace(name) || isLeadWorkspace(name))
+    return { workspace: null, problem: "This workspace is reserved for managed work. Choose a project root for New chat." };
+  return { workspace: only, problem: null };
+}
+
+export function folderWorkspace(workspaces: readonly PaseoWorkspace[], path: string) {
+  return folderPlacement(workspaces, path).workspace;
 }
 
 /** Bind the catalog choice to the native placement. A change to a display-only library alias is harmless. */

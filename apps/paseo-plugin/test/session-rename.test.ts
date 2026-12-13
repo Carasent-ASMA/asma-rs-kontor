@@ -170,17 +170,40 @@ describe("contributeSessionRename", () => {
     expect(f.update).not.toHaveBeenCalled();
   });
 
-  it.each(["Route review", "A • B • C", "Review • ADHOC • Notes", "LSA • Personal • Notes"])("leaves %s free-form", async (title) => {
+  it.each(["Route review", "Garden • Plans"])("leaves %s free-form", async (title) => {
     const f = fixture({ title });
     await expect(f.call({ title: "Completely new name" })).resolves.toMatchObject({ title: "Completely new name" });
     expect(f.update).toHaveBeenCalledExactlyOnceWith(AGENT, { name: "Completely new name" });
   });
 
+  it("protects identifiers outside the default project and keeps separators in the topic", async () => {
+    const f = fixture({ title: "LSA • TEST-0001 • Spring • Garden" });
+    await expect(f.call({ title: "LSA • ADHOC • Renamed" })).rejects.toThrow("TEST-0001");
+    expect(f.update).not.toHaveBeenCalled();
+    const title = "LSA • TEST-0001 • Plan • Autumn";
+    await expect(f.call({ title })).resolves.toMatchObject({ title });
+    expect(f.update).toHaveBeenCalledExactlyOnceWith(AGENT, { name: title });
+  });
+
+  it.each(["REV A • ASMA-123 • Review", "REV B•ADHOC•Notes", "LSA • Personal • Notes", "A • B • C"])("protects both displayed identifiers in %s", async title => {
+    const f = fixture({ title });
+    await expect(f.call({ title: "QA • ADHOC • New" })).rejects.toThrow("Keep");
+    await expect(f.call({ title: "Plain" })).rejects.toThrow("Keep");
+    expect(f.update).not.toHaveBeenCalled();
+  });
+
+  it.each([NEXT, "LSA•ADHOC•Notes", "REV A • TEST-1 • Review"])("does not let a plain session impersonate a system title %s", async title => {
+    const f = fixture({ title: "Plain" });
+    await expect(f.call({ title })).rejects.toThrow("system");
+    expect(f.update).not.toHaveBeenCalled();
+  });
+
   it("handles a session with no stored title against the editor's display fallback", async () => {
     const f = fixture({ title: "" });
-    await expect(f.handler(renameSession.input.parse({ agentId: AGENT, expectedTitle: "New session", title: NEXT }), { paseo: f.paseo }))
-      .resolves.toEqual({ agentId: AGENT, title: NEXT, serverId: "server-1" });
-    expect(f.update).toHaveBeenCalledExactlyOnceWith(AGENT, { name: NEXT });
+    const title = "New notes";
+    await expect(f.handler(renameSession.input.parse({ agentId: AGENT, expectedTitle: "New session", title }), { paseo: f.paseo }))
+      .resolves.toEqual({ agentId: AGENT, title, serverId: "server-1" });
+    expect(f.update).toHaveBeenCalledExactlyOnceWith(AGENT, { name: title });
   });
 
   it("waits behind a delayed automatic write on the same agent, then refuses stale instead of overwriting it", async () => {

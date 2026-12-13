@@ -86,6 +86,44 @@ async function fixture(adam = false) {
 }
 
 describe("project chat routing", () => {
+  it.each(["chat", "lead"])("starts a project %s in the sole ordinary root of an ESW project", async form => {
+    const s = await fixture();
+    Object.assign(s.workspace, { projectKind: "git", workspaceKind: "local_checkout", projectCustomName: "ESW • TEST-0001",
+      projectDisplayName: "ESW • TEST-0001", title: "Organize garden plans" });
+    const options = await s.service.options({ projectId: s.id });
+    expect(options).toMatchObject({ enabled: true, profile: null, desks: [{ kind: "other", lead: { ADHOC: "workspace" } }] });
+    const input = s.request({ ...(form === "chat" ? quick : {}), projectId: options.catalogProjectId! });
+    expect(await s.service.create(input)).toMatchObject({ state: "verified", workspaceId: "workspace", agentId: s.created.id });
+    expect(s.create).toHaveBeenCalledOnce();
+    const sent = s.create.mock.calls[0]![0];
+    expect(sent.labels?.persona).toMatch(/^kontor-lsa-project@/);
+    expect(sent.labels).not.toHaveProperty("epic");
+    expect(sent.labels).not.toHaveProperty("ticket");
+    expect(s.provision).not.toHaveBeenCalled();
+    expect(s.jira).not.toHaveBeenCalled();
+  });
+
+  it("blocks stale placement after a second root appears and reports the actual cause", async () => {
+    const s = await fixture();
+    Object.assign(s.workspace, { projectDisplayName: "ESW • TEST-1" });
+    const options = await s.service.options({ projectId: s.id });
+    expect(options.enabled).toBe(true);
+    s.entries.push({ ...s.workspace, id: "duplicate" });
+    expect(await s.service.options({ projectId: s.id })).toMatchObject({ enabled: false, disabledReason: expect.stringContaining("Multiple") });
+    expect(await s.service.create(s.request({ ...quick, projectId: options.catalogProjectId! }))).toMatchObject({ state: "refused" });
+    expect(s.create).not.toHaveBeenCalled();
+    expect(s.provision).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes missing roots from ineligible child workspaces", async () => {
+    const s = await fixture();
+    Object.assign(s.workspace, { parentWorkspaceId: "parent" });
+    expect(await s.service.options({ projectId: s.id })).toMatchObject({ enabled: false, disabledReason: expect.stringContaining("Child workspaces") });
+    s.entries.length = 0;
+    expect(await s.service.options({ projectId: s.id })).toMatchObject({ enabled: false, disabledReason: expect.stringContaining("Open this folder") });
+    expect(s.create).not.toHaveBeenCalled();
+  });
+
   it("binds picker, model features and quick creation to the same host folder and native placement", async () => {
     const s = await fixture();
     expect(s.token).toMatch(new RegExp("^" + s.id + ":[a-f0-9]{64}$"));
@@ -179,7 +217,8 @@ describe("project chat routing", () => {
     Object.assign(s.workspace, { projectDisplayName: "ESW • TEST-10", title: "TSW • TEST-11" });
     s.entries.push({ ...s.workspace, id: "elsewhere", projectId: "other", workspaceDirectory: s.root,
       projectDisplayName: "DESK • ADAM", title: "ADHOC" });
-    expect(await s.service.options({ projectId: s.id, start: "from-jira" })).toMatchObject({ enabled: false, desks: [], catalogProjectId: null });
+    expect(await s.service.options({ projectId: s.id, start: "from-jira" })).toMatchObject({ enabled: false, desks: [], catalogProjectId: null,
+      disabledReason: expect.stringContaining("reserved") });
     expect((await s.service.create(s.request())).state).toBe("refused");
     expect(s.provision).not.toHaveBeenCalled();
     expect(s.jira).not.toHaveBeenCalled();

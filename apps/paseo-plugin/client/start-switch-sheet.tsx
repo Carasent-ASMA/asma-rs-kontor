@@ -463,22 +463,28 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       : <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>This host</Text>}
   </View>;
   const close = popover || sidebar ? null : <Action small label="Close" accessibilityLabel="Close start or switch" colors={colors} onPress={dismiss} />;
-  const pending = create.state.status === "ready" && create.state.options.pending;
-  const newLead = connected && create.state.status === "ready" && (pending || create.state.options.enabled || (!project && library?.projects.length))
-    ? <View style={{ flexDirection: "row", borderRadius: 7, backgroundColor: colors.accent }}>
+  const pending = connected && create.state.status === "ready" && create.state.options.pending;
+  const pendingHost = hostMismatch && installation === null && hostStatus === "online";
+  const loading = pendingHost || create.state.status === "loading" || organization.state.status === "loading";
+  const canPickProject = !project && !!library?.projects.length;
+  const disabled = !connected || create.state.status !== "ready" || (!pending && !create.state.options.enabled && !canPickProject);
+  const controlState = { disabled, busy: loading };
+  const newLead = <View style={{ flexDirection: "row", borderRadius: 7, backgroundColor: colors.accent, opacity: disabled ? 0.65 : 1 }}>
       <Pressable testID={pending ? "kontor-switch-new-lead" : "kontor-switch-new-chat"} accessibilityRole="button"
-        accessibilityLabel={pending ? "Check pending session creation" : "New chat"} onPress={() => pending ? startNew() : newSession(true)}
+        disabled={disabled} aria-disabled={disabled || undefined} accessibilityState={controlState} accessibilityLabel={pending ? "Check pending session creation" : "New chat"}
+        onPress={disabled ? undefined : () => pending ? startNew() : newSession(true)}
         style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 9, opacity: pressed ? 0.75 : 1 })}>
-        <Icon name={pending ? "Loader" : "Plus"} size={16} color={colors.accentForeground} />
+        <Icon name={pending || loading ? "Loader" : "Plus"} size={16} color={colors.accentForeground} />
         <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{pending ? "Check creation" : "New chat"}</Text>
       </Pressable>
       {pending ? null : <Pressable testID="kontor-switch-new-lead" accessibilityRole="button" accessibilityLabel="New lead"
-        accessibilityHint="Choose a desk, model, topic or Jira issue" onPress={() => newSession(false)}
+        disabled={disabled} aria-disabled={disabled || undefined} accessibilityState={controlState}
+        accessibilityHint="Choose a desk, model, topic or Jira issue" onPress={disabled ? undefined : () => newSession(false)}
         style={({ pressed }) => ({ width: 44, minHeight: 44, alignItems: "center", justifyContent: "center",
           borderLeftWidth: 1, borderLeftColor: colors.surface0, opacity: pressed ? 0.75 : 1 })}>
         <Icon name="ChevronDown" size={16} color={colors.accentForeground} />
       </Pressable>}
-    </View> : null;
+    </View>;
   // New lead's heading goes to the form, which sets its model chip at the right (board B1); Back returns to the list.
   const header = mode === "new" ? null
     : <View style={{ gap: 6, paddingBottom: 4 }}>
@@ -599,8 +605,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // (source-picker rows, mode bodies). On the web each mark observes its own viewport; on native an
   // unmeasured descendant is not known visible, so it stays static.
   if (hostMismatch) {
-    const pendingHost = installation === null && hostStatus === "online";
-    return { label: "Kontor host", header: null, footer: null, dismiss, body:
+    return { label: "Kontor host", header: <View style={{ alignItems: "flex-end" }}>{newLead}</View>, footer: null, dismiss, body:
       <View style={{ gap: 8, padding: 10 }}>
         <Text style={{ color: colors.foregroundMuted }}>{pendingHost ? "Checking the Kontor host…" :
           "Kontor can’t verify this sidebar on the active host. Open Kontor and choose the host in the header."}</Text>
