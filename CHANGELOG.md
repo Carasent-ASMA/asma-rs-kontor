@@ -40,6 +40,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Switch projects in the Paseo sidebar to filter sessions. New chat and
   New lead check that the selected project has an unambiguous workspace
   before starting a session (#629).
+- Discover connected providers, compare account capacity and optional
+  reported balances, and view OpenCode usage by period, provider and model.
+  API-equivalent costs are estimates, not billed spend (#630).
+- Inspect PR decisions and blockers against the relevant commit. Search
+  and filter configured sources by type and health, including unread,
+  stale, partial and failed reads (#632).
 - Native Tokenomics reports group usage by revision (#583, #613).
 - Added durable desks. A Team Definition may declare an epic-independent desk,
   a project-level native project and its one workspace, recorded in an
