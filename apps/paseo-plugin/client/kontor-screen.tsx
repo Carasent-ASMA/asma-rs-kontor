@@ -31,6 +31,7 @@ import { Action, DisclosureChevron, IconButton, type Colors } from "./page-contr
 import { ReadOnlyPage } from "./read-only-pages";
 import { DEFAULT_PLAN_VIEW } from "./plan-reader";
 import { DEFAULT_TEAMS_VIEW } from "./teams-source-page";
+import { initialLookup } from "./source-lookup";
 import { OrganizationSettingsPage } from "./organization-settings-page";
 import { openCreatedSession, openTakeoverSuccessor, openHandOff, openSessionById, pendingHandOffHost, withdrawHandOff } from "./session-actions";
 import { confirmedEpic, jiraCapture, jiraIssueUrl, withJiraCapture } from "./page-data";
@@ -349,6 +350,16 @@ function HostScreen(props: PluginScreenProps) {
     workspaceNote={[workspaces.error ?? (workspaces.readAt ? `${workspaces.source === "catalog" ? "Shared catalog" : workspaces.source === "catalog-snapshot" ? "Shared catalog snapshot" : "Workspace list"} read ${new Date(workspaces.readAt).toLocaleTimeString()}` : "Reading the workspace list…"), workspaces.projectError ?? (workspaces.projectsReadAt ? `Projects read ${new Date(workspaces.projectsReadAt).toLocaleTimeString()}` : "Reading the project list…")].join(" · ")} />;
   else if (route.tab === "Settings") page = <OrganizationSettingsPage colors={colors} state={presentation.state} entries={directory.state.entries} workspaces={workspaces.entries.map((workspace) => ({ id: workspace.id, name: workspace.title ?? workspace.name }))} sources={sourceState.sources} reads={sourceState.reads} teamsSnapshots={sourceState.teamsSnapshots} teamsErrors={sourceState.teamsErrors} sourcesAvailable={sourceState.available} sourceError={sourceState.error} kontord={kontord} refresh={() => { void sourceState.refresh(); }}
     capacity={capacity}
+    initialOffset={readRouteView(host.id, route).offset} onScroll={offset => writeRouteView(host.id, route, { offset })}
+    lookup={{ initialLookup: readPageView(host.id, route, initialLookup), onLookup: view => writePageView(host.id, route, view),
+      planIds: sourcesInContext.filter(source => source.kind === "plan").map(source => source.id),
+      openPlan: id => {
+        const plan = sourcesInContext.find(s => s.kind === "plan" && s.id === id);
+        const read = sourceState.reads[id];
+        if (!plan || !sourceState.available || !read || read.status === "unavailable") return;
+        visit({ tab: "Plan", sourceId: id, sourceRevision: plan.expectedSha256 ?? read.revision,
+          projectId: plan.projectId ?? route.projectId, epicKey: sourceEpic(plan, read), originAgentId: null });
+      } }}
     onOpenTeams={() => visit({ tab: "AI teams & sessions", ...tabScope(host.id, "AI teams & sessions") }, undefined, (next) => writePageView(host.id, next, { ...readPageView(host.id, next, DEFAULT_TEAMS_VIEW), configured: true }))}
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
     keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />} />;

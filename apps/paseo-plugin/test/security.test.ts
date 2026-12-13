@@ -52,6 +52,13 @@ describe("no Kontor write credential", () => {
 });
 
 const clientFiles = [
+  "../client/count-filter.tsx",
+  "../client/pr-desk-panel.tsx",
+  "../client/source-health.ts",
+  "../client/source-lookup.tsx",
+  "../client/source-details.tsx",
+  "../client/organization-settings-page.tsx",
+  "../shared/pr-desk.ts",
   "../client/ai-capacity.tsx",
   "../client/provider-usage.tsx",
   "../client/provider-view.ts",

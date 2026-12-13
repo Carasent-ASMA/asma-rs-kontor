@@ -629,6 +629,22 @@ describe("Kontor shell native actions", () => {
     (graph().props.onPlan as (sourceId: string, taskId?: string) => void)("plan-a"); screen.render();
     expect(page().props.planView).toMatchObject({ target: { taskId: "T3" } });
   });
+  it("restricts Settings plan navigation to this project and restores its lookup on Back", () => {
+    model.sources = ["a", "b"].map(id => ({ id, title: id, kind: "plan", path: id + ".md", projectId: id,
+      epic: "ASMA-1", workstream: null, revisionKind: "working copy" }));
+    model.reads = Object.fromEntries(model.sources.map(source => [source.id, { source, status: "ready", readAt: "", revision: "a".repeat(64),
+      modifiedAt: null, content: null, graph: null, records: null, diagnostics: [] }]));
+    const screen = mount(true, { tab: "Settings", projectId: "a" });
+    const lookup = () => (screen.elements().find(e => e.type === OrganizationSettingsPage)!.props as Parameters<typeof OrganizationSettingsPage>[0]).lookup!;
+    expect(lookup().planIds).toEqual(["a"]);
+    lookup().openPlan!("b"); screen.render();
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Settings");
+    lookup().onLookup!({ ...lookup().initialLookup!, query: "ASMA-1", selected: "a" });
+    lookup().openPlan!("a"); screen.render();
+    expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Plan", projectId: "a", sourceId: "a", sourceRevision: "a".repeat(64) });
+    screen.click("Back");
+    expect(lookup().initialLookup).toMatchObject({ query: "ASMA-1", selected: "a" });
+  });
   it("opens configured teams from Settings with the configuration section expanded, and Back returns", () => {
     const screen = mount(true); screen.click("More"); screen.choose("Settings");
     const settings = screen.elements().find((element) => typeof element.props.onOpenTeams === "function")!;
