@@ -19,11 +19,11 @@ workspace = true
 # immutable artifacts it names, shared by the daemon's read path and the
 # `kontor` CLI's local resolution. It writes nothing and holds no cache, so it
 # validates artifacts with their owning typed parsers and holds no mutable authority.
-kontor-core = { path = "../kontor-core", version = "=0.2.1" }
-kontor-fleet = { path = "../kontor-fleet", version = "=0.2.1" }
+kontor-core = { path = "../kontor-core", version = "=0.3.0" }
+kontor-fleet = { path = "../kontor-fleet", version = "=0.3.0" }
 # Validate the exact published domain and its frozen roster through their owners.
-kontor-profiles = { path = "../kontor-profiles", version = "=0.2.1" }
-kontor-teams = { path = "../kontor-teams", version = "=0.2.1" }
+kontor-profiles = { path = "../kontor-profiles", version = "=0.3.0" }
+kontor-teams = { path = "../kontor-teams", version = "=0.3.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }

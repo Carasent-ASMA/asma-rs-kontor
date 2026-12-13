@@ -15,10 +15,10 @@ workspace = true
 # The catalog records instants with the control plane's one timestamp type and
 # generates opaque ids with the one generator, so two clocks and two id sources
 # cannot disagree about the same observation.
-kontor-core = { path = "../kontor-core", version = "=0.2.1" }
+kontor-core = { path = "../kontor-core", version = "=0.3.0" }
 # The read-only Jira seam. This crate never composes the governed write
 # connector; it uses `JiraReadOnly` and the shared credential/transport bounds.
-kontor-jira = { path = "../kontor-jira", version = "=0.2.1" }
+kontor-jira = { path = "../kontor-jira", version = "=0.3.0" }
 # The catalog owns a SEPARATE SQLite file. It reuses the workspace's pinned
 # SQLite build and nothing from `kontor-store`: no governed table, no governed
 # authority and no enrollment requirement.
@@ -42,8 +42,8 @@ tracing = { workspace = true }
 utoipa = { workspace = true }
 
 [dev-dependencies]
-kontor-accounts = { path = "../kontor-accounts", version = "=0.2.1" }
-kontor-core = { path = "../kontor-core", version = "=0.2.1" }
+kontor-accounts = { path = "../kontor-accounts", version = "=0.3.0" }
+kontor-core = { path = "../kontor-core", version = "=0.3.0" }
 secrecy = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
