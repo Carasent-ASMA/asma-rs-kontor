@@ -989,10 +989,15 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   uppercase words. On Adam it may also improve a typed opening topic when a
   shorter name conveys the intent more clearly. There is no separate model job.
   With no usable proposal or missing tool support the original title stays.
-  The window covers the first three meaningful user turns and ends five
-  minutes after the first, whichever comes first. After a successful turn
-  Kontor verifies the conversation, creation receipt, identity and original
-  name. It records one attempt before sending the name and label together.
+  Kontor checks the window when the tool is called. It covers the first three
+  meaningful user messages and ends five minutes after the first. A complete
+  opening history must identify the human message that began the active turn.
+  A relay cannot start a rename. Long replies, later tools and later relays
+  in that turn do not expire a timely proposal. The proof stays in memory
+  until the matching turn ends. Missing evidence or a restart leaves the name
+  alone. Only successful completion permits a rename. Kontor rechecks the
+  session, creation receipt and original name, then records one attempt
+  before sending the name and label together.
   Only a separate confirmation after exact title and label readback lets
   takeover recognize that automatic change. Earlier attempts without
   confirmation still need reconciliation. Later manual titles take precedence. Paseo has no atomic conditional rename,

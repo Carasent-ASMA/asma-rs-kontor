@@ -135,7 +135,16 @@ describe("project chat routing", () => {
     const turn = () => hook("agent.turn.after")({ agent, turnId: "turn", outcome: { kind: "completed" } }, context);
     await turn();
     expect(update).not.toHaveBeenCalled();
-    await open.tools[0].execute({ topic: "design garden layout" }, { agent });
+    const history = vi.mocked(s.client.agents.ref(agent.id).timeline.refetch);
+    const activeTurn = { turnId: "turn", startedAt: new Date().toISOString() };
+    const page = { agentId: agent.id, projection: "canonical", epoch: "first", direction: "tail",
+      endCursor: { epoch: "first", seq: 1 },
+      window: { minSeq: 1, maxSeq: 1, nextSeq: 2 }, hasOlder: false, hasNewer: false, error: null, gap: false, reset: false, staleCursor: false,
+      entries: [{ provider: agent.provider, turnId: "turn", timestamp: activeTurn.startedAt, seqStart: 1, seqEnd: 1,
+        sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }], collapsed: [], item: { type: "user_message", text: "Plan the garden" } }] };
+    history.mockResolvedValueOnce({ ...page, agent: { ...agent, activeTurn } } as never)
+      .mockResolvedValueOnce({ ...page, agent: { ...agent, activeTurn: null } } as never);
+    await open.tools[0].execute({ topic: "design garden layout" }, { agent, ...context });
     await turn();
     expect(agent.title).toBe("LSA • ADHOC • DESIGN GARDEN LAYOUT");
     stop();
