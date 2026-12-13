@@ -6,6 +6,7 @@ import { DEFAULT_CREDENTIAL_TIER } from "../server/config";
 const files = [
   "../index.server.ts",
   "../server/agent-labels.ts",
+  "../server/capacity-reports.ts",
   "../server/config.ts",
   "../server/floor.ts",
   "../server/hooks.ts",
@@ -19,6 +20,12 @@ function source(relative: string): string {
 }
 
 describe("no Kontor write credential", () => {
+  it("keeps capacity on the host SDK with no file, command, control or force-refresh path", () => {
+    const text = source("../server/ai-capacity.ts");
+    expect(text).not.toMatch(/node:(fs|child_process|net|http)|\bfetch\(|forceRefresh|refreshUsage|\.append\(|\.send\(|\.patch\(|\.reload\(/);
+    expect(text.match(/\.invokePluginRpc\([^)]*\)/g)).toEqual(['.invokePluginRpc("zerosub", "zerosub.state", {})']);
+  });
+
   it("always composes the Kontor MCP at observer authority", () => {
     expect(DEFAULT_CREDENTIAL_TIER).toBe("observer");
   });
@@ -44,6 +51,9 @@ describe("no Kontor write credential", () => {
 });
 
 const clientFiles = [
+  "../client/ai-capacity.tsx",
+  "../client/capacity-view.ts",
+  "../shared/ai-capacity.ts",
   "../client/session-compact-content.tsx",
   "../client/mobile-filters.tsx",
   "../client/anchored-menu.tsx",

@@ -18,6 +18,7 @@ import { NO_LINKED_EPIC } from "./session-organization";
 import { kontordSentence } from "./kontord-copy";
 
 type PageProps = {
+  capacity?: ReactNode;
   desk?: ReactNode;
   teamsSources?: readonly ReadSourceSummary[]; teamsJsonReads?: Readonly<Record<string, SourceRead>>;
   teamsSnapshots?: Readonly<Record<string, TeamsSourceSnapshot>>; teamsErrors?: Readonly<Record<string, string>>;

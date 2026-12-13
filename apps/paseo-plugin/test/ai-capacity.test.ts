@@ -74,17 +74,17 @@ function harness() {
     listUsageReports: vi.fn(async () => ({ reports: [entry] })), invokePluginRpc: vi.fn(async (): Promise<unknown> => state),
   };
   const refetch = vi.fn(async () => ({ agentId: "one", entries: [{ item }] }));
-  const refresh = vi.fn(async () => ({ agent: { id: "one" } }));
+  const address = vi.fn(() => ({ serverId: "local", agentId: "one" }));
   const list = vi.fn(async () => ({ self: { serverId: "local" } }));
   const listUsage = vi.fn(async () => ({ providers: [{ providerId: "claude", ...report }] }));
-  const paseo = { hosts: { list }, providers: { listUsage }, agents: { ref: () => ({ refresh, timeline: { refetch } }) } };
+  const paseo = { hosts: { list }, providers: { listUsage }, agents: { ref: () => ({ get address() { return address(); }, timeline: { refetch } }) } };
   type Handler = (scope: CapacityScope, context: { paseo: unknown }) => Promise<unknown>;
   const handlers = new Map<string, Handler>();
   const open = vi.fn(() => client);
   contributeCapacity({ handle: ({ name }: { name: string }, handler: Handler) => handlers.set(name, handler) } as unknown as PluginServerContext, open as never);
   const call = async (rpc: typeof readCapacity | typeof readRouting | typeof readSwitches, agentId: string | null = "one") =>
     rpc.output.parse(await handlers.get(rpc.name)!({ hostId: "local", agentId }, { paseo }));
-  return { client, call, open, refresh, list, refetch, listUsage };
+  return { client, call, open, address, list, refetch, listUsage };
 }
 
 describe("scoped capacity RPCs", () => {
@@ -109,9 +109,9 @@ describe("scoped capacity RPCs", () => {
     expect(listUsage).toHaveBeenCalledTimes(1);
   });
   it("rejects a different origin, connector or agent before or after reading", async () => {
-    const { list, client, call, refresh } = harness();
+    const { list, client, call, address } = harness();
     list.mockResolvedValueOnce({ self: { serverId: "other" } });
-    expect((await call(readCapacity)).status).toBe("unavailable");
+    expect((await call(readCapacity, null)).status).toBe("unavailable");
     expect(client.connect).not.toHaveBeenCalled();
     client.getLastServerInfoMessage.mockReturnValueOnce({ serverId: "other", features: { usageSources: true } });
     expect((await call(readRouting)).status).toBe("unavailable");
@@ -121,8 +121,26 @@ describe("scoped capacity RPCs", () => {
       return state;
     });
     expect((await call(readRouting)).status).toBe("unavailable");
-    refresh.mockResolvedValueOnce({ agent: { id: "one" } }).mockResolvedValueOnce({ agent: { id: "two" } });
+    address.mockReturnValueOnce({ serverId: "local", agentId: "one" }).mockReturnValueOnce({ serverId: "local", agentId: "two" });
     expect((await call(readCapacity)).status).toBe("unavailable");
+    address.mockReturnValueOnce({ serverId: "other", agentId: "one" });
+    expect((await call(readCapacity)).status).toBe("unavailable");
+  });
+  it("allows a slow native snapshot without retrying a timed out host read", async () => {
+    vi.useFakeTimers();
+    const { client, call, listUsage } = harness();
+    client.listUsageReports.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 5400));
+      return { reports: [entry] };
+    });
+    const slow = call(readCapacity, null);
+    await vi.advanceTimersByTimeAsync(5500);
+    expect((await slow).status).toBe("ok");
+    client.listUsageReports.mockImplementationOnce(() => new Promise(() => {}));
+    const hung = call(readCapacity, null);
+    await vi.advanceTimersByTimeAsync(10100);
+    expect((await hung).status).toBe("timeout");
+    expect(listUsage).not.toHaveBeenCalled();
   });
   it("bounds ZeroSub separately, ignores new formats and keeps the host result", async () => {
     vi.useFakeTimers();

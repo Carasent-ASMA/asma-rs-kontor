@@ -9,6 +9,21 @@ The entry imports `../paseo-plugin/index.client.tsx` directly. There is no copie
 plugin client. [Source-sync audit](SOURCE-SYNC.md) pins the source and records
 the reference delta, retained files and remaining boundaries.
 
+## AI capacity preview
+
+Use `?scenario=integrated-review` for synthetic host-wide reports in Overview
+and Settings. Open Details for the Codex model report in Sessions or Start
+or switch to see an account move and a linked continuation. Append
+`&capacity=empty`, `unavailable`, `pending`, `unsupported` or `timeout` to
+exercise incomplete data. The last two affect only ZeroSub.
+
+After building the prototype, run the focused check from the repository root
+with `EVIDENCE_DIR` outside the checkout and optionally `CHROMIUM` set to the
+browser executable. Run `node apps/kontor-prototype/scripts/capacity.browser.mjs`.
+It uses the workspace Playwright dependency and a temporary loopback server.
+It reports the fixture's missing PR desk and shared work catalog projections
+separately from errors in the account flows.
+
 ## Tokenomics report preview
 
 The candidate targets Paseo 0.13.2 or later, matching the SDK used for the native

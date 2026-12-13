@@ -92,6 +92,12 @@ describe("server entry floor mode", () => {
     registered.cleanup();
   });
 
+  it("registers the independent capacity reads once without account controls", () => {
+    const started = start();
+    expect(started.handlers.filter(name => name.startsWith("capacity."))).toEqual(["capacity.usage", "capacity.routing", "capacity.history"]);
+    started.cleanup();
+  });
+
   it("registers the read-only desk projection once", () => {
     const desk = start();
     expect(desk.handlers.filter(name => name.startsWith("pr-desk."))).toEqual(["pr-desk.read"]);
