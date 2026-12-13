@@ -28,6 +28,13 @@ export function capacityFixture(method: string, input: CapacityScope & { days?: 
   }
   if (method === "capacity.stats") {
     if (mode === "partial") return { ...input, status: "unsupported" };
+    if (mode === "large") {
+      const total = { input: 34_875_000, read: 1_400_000_000, write: 125_000, output: 999_999,
+        steps: 12_300, reasoning: 1_500, cost: 78.25 };
+      const data: Stats = { asOf: at(0), sessions: 1500, range: null, partial: false, unpriced: 0, total,
+        models: [{ ...total, provider: "DeepSeek", model: "Model A" }] };
+      return { ...input, status: "ok", data };
+    }
     const scale = mode === "empty" ? 0 : input.days || 1;
     const usage = { steps: 3 * scale, input: 420 * scale, output: 80 * scale, read: 500 * scale, write: 80 * scale, reasoning: 10 * scale };
     const data: Stats = { asOf: at(0), sessions: scale * 2, range: { from: Date.now() - scale * 86400000, to: Date.now() },

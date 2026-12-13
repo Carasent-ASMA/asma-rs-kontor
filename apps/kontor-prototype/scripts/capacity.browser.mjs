@@ -178,6 +178,38 @@ try {
     await page.context().close();
     console.log("PASS", mode, "320px enlarged text and New chat");
   }
+  for (const width of [320, 1280]) {
+    const page = await open(width, width === 320 ? "dark" : "light", "&capacity=large&textScale=1.3");
+    await tab(page, "Overview");
+    await card(page).getByRole("button", { name: "OpenCode usage" }).click();
+    const usage = card(page).getByTestId("opencode-usage");
+    for (const value of ["1.44B", "1.4B", "125K", "1M", "12.3K", "1.5K sessions", "$78.25", "Input · 1.44B"]) {
+      await expect(usage).toContainText(value);
+    }
+    await fits(card(page));
+    const exact = usage.getByRole("button", { name: "Exact counts" });
+    await exact.evaluate(el => el.scrollIntoView({ block: "start", behavior: "instant" }));
+    await page.screenshot({ path: join(output, `${width}-large-counts.png`) });
+    if (width === 320) await exact.tap();
+    else { await exact.focus(); await page.keyboard.press("Enter"); }
+    await expect(exact).toHaveAttribute("aria-pressed", "true");
+    await usage.getByRole("button", { name: /^DeepSeek · Connected/ }).click();
+    for (const n of [1435000000, 1400000000, 999999, 12300]) {
+      const value = await page.evaluate(count => count.toLocaleString(), n);
+      const fields = usage.getByText(value, { exact: true });
+      await expect(fields).toHaveCount(3);
+      if (n === 1435000000) assert(await fields.evaluateAll(elements => elements.every(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return range.getClientRects().length === 1;
+      })), "Exact count split across lines");
+    }
+    await fits(card(page));
+    await exact.click();
+    await expect(exact).toHaveAttribute("aria-pressed", "false");
+    await page.context().close();
+    console.log("PASS", width, "compact and exact totals, provider and model counts");
+  }
   const many = await open(390, "dark", "&capacity=many");
   await tab(many, "Overview");
   const links = card(many).getByRole("button", { name: /^Details · Model report/ });

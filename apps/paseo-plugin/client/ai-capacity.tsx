@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { readCapacity, readRouting, readSwitches, type AccountHistory, type AccountRouting, type Period, type CapacityReports, type CapacityRow, type CapacityScope } from "../shared/ai-capacity";
 import { freshAvailability } from "../shared/session-lifecycle";
-import { freshness, gap, observeCapacity, summary, type Reading } from "./capacity-view";
+import { compactCount, freshness, gap, observeCapacity, summary, type Reading } from "./capacity-view";
 import { Action, Copy, Disclosure, DisclosureChevron, pressFeedback, type Colors } from "./page-controls";
 import { isArchivedSession, type DirectoryEntry } from "./session-directory";
 import { OperationSheet, SheetFooter } from "./operation-sheet";
@@ -171,7 +171,7 @@ function Account({ row, colors, now, observedAt }: QuotaProps & { row: CapacityR
         {status ? <Text style={{ color: highlight ? readableInk(colors.statusWarning, colors, 4.5) : colors.foregroundMuted, fontSize: 12 }}>{status}</Text> : null}
       </View>
       {balance && windows.every(n => n == null) ? <View style={{ flex: 2, minWidth: 0 }}>
-        <Copy colors={colors}>{age === "Recent" ? (balance.unit === "usd" ? money(balance.remaining) : balance.remaining + " " + balance.unit) + " left" : "Unknown"}</Copy>
+        <Copy colors={colors}>{age === "Recent" ? (balance.unit === "usd" ? money(balance.remaining) : compactCount(balance.remaining) + " " + balance.unit) + " left" : "Unknown"}</Copy>
       </View> : windows.map((n, i) => <View key={i} style={{ ...valueCell, gap: 4 }}>
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600", textAlign: "right" }}>{n == null ? "—" : percent(n)}</Text>
         {n == null ? null : <Bar value={n} colors={colors} warn={n <= 10} />}
@@ -187,7 +187,7 @@ function AffectedSessions({ entries, colors, select }: {
 }) {
   const [page, setPage] = useState(0);
   const start = Math.min(page, Math.floor((entries.length - 1) / 5)) * 5;
-  return <Disclosure colors={colors} label={entries.length + (entries.length === 1 ? " session" : " sessions") + " on restricted accounts"}>
+  return <Disclosure colors={colors} label={compactCount(entries.length) + (entries.length === 1 ? " session" : " sessions") + " on restricted accounts"}>
     {entries.slice(start, start + 5).map(entry =>
       <Pressable key={entry.id} accessibilityRole="button" accessibilityLabel={"Details · " + entry.title}
         onPress={() => select(entry.id)} style={({ pressed }) => ({ ...line, ...pressFeedback(colors, pressed), minHeight: 44 })}>

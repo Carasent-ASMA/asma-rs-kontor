@@ -43,7 +43,9 @@ for a new snapshot. It does not force manual sources to refresh in Paseo.
 
 Select **OpenCode usage** for today, seven days (default) or 30 days in host
 time. Switch the comparison bars between total input, output, estimated cost
-and cache reads. Expand a provider for exact counts and model rows. Total input
+and cache reads. Counts use K for thousands, M for millions and B for
+billions. Choose **Exact counts** for the full totals and expand a provider
+to read exact provider and model counts. Total input
 includes new input, cache reads and cache writes. Cached input is the fraction
 of that total served by reads. Reasoning appears separately from output.
 

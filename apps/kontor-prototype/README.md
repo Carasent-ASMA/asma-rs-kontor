@@ -19,7 +19,8 @@ then expand a provider for its models. Open Details for the Codex model report i
 or switch to see an account move and a linked continuation. Append
 `&capacity=partial` for incomplete discovery and unavailable stats, or
 `&capacity=empty`, `unavailable`, `pending`, `unsupported` or `timeout` to
-exercise incomplete data. The last two affect only ZeroSub.
+exercise incomplete data. The last two affect only ZeroSub. Use `&capacity=large`
+to compare abbreviated and exact counts or `&capacity=many` to page through affected sessions.
 
 After building the prototype, run the focused check from the repository root
 with `EVIDENCE_DIR` outside the checkout and optionally `CHROMIUM` set to the

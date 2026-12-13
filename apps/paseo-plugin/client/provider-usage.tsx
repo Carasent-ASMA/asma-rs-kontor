@@ -2,12 +2,11 @@ import { useEffect, useState } from "react";
 import { Pressable, Text, View, type TextStyle } from "react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { readProviders, readStats, type Counters, type Period, type Providers, type Stats } from "../shared/ai-capacity";
-import { gap, observeCapacity, type Reading } from "./capacity-view";
+import { compactCount, gap, observeCapacity, type Reading } from "./capacity-view";
 import { cached, comparison, money, remaining, measure, metrics, type Metric } from "./provider-view";
 import { Action, Copy, Disclosure, DisclosureChevron, pressFeedback, type Colors } from "./page-controls";
 
-const number = (value: number) => value.toLocaleString();
-const compact = (value: number) => value >= 1e9 ? (value / 1e9).toFixed(1) + "B" : value >= 1e6 ? (value / 1e6).toFixed(1) + "M" : value >= 1000 ? (value / 1000).toFixed(1) + "k" : String(value);
+const count = (value: number, exact: boolean) => exact ? value.toLocaleString() : compactCount(value);
 const rowStyle = { flexDirection: "row", alignItems: "center", gap: 6 } as const;
 const wrap = { ...rowStyle, flexWrap: "wrap" } as const;
 const cell = { flex: 1, minWidth: 0 } as const;
@@ -20,16 +19,18 @@ export function Bar({ value, colors, warn = false }: { value: number; colors: Co
   </View>;
 }
 
-function Fields({ counters: c, colors, summary }: { summary?: boolean; counters: Counters; colors: Colors }) {
+function Fields({ counters: c, colors, summary, exact }: { exact: boolean; summary?: boolean; counters: Counters; colors: Colors }) {
   return <View style={wrap}>
     {([["Total input", measure(c, "Input") ?? "Unknown"], ["New input", c.input], ["Output", c.output], ["Reasoning", c.reasoning], ["Cache read", c.read],
-      ["Cache write", c.write], ["Cached input", cached(c)], ["Steps", c.steps], ["API-equivalent cost", money(c.cost)]] as const).filter(([name]) => !summary || name !== "Cached input").map(([name, value]) =>
-      <View key={name} style={{ minWidth: 0, flexBasis: (typeof value === "number" ? number(value) : value).length >= 10 ? 140 : 100, flexGrow: 1, flexShrink: 1, paddingVertical: 4 }}>
+      ["Cache write", c.write], ["Cached input", cached(c)], ["Steps", c.steps], ["API-equivalent cost", money(c.cost)]] as const).filter(([name]) => !summary || name !== "Cached input").map(([name, value]) => {
+      const text = typeof value === "number" ? count(value, exact) : value;
+      return <View key={name} style={{ minWidth: 0, flexBasis: text.length >= 10 ? 140 : 100, flexGrow: 1, flexShrink: 1, paddingVertical: 4 }}>
         <Copy small muted colors={colors}>{name}</Copy>
         <Text selectable style={{ fontSize: 14, color: colors.foreground, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-          {typeof value === "number" ? number(value) : value}
+          {text}
         </Text>
-      </View>)}
+      </View>;
+    })}
   </View>;
 }
 
@@ -60,6 +61,7 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
     return observeCapacity({ hostId, agentId: null, days }, read, value => show({ days, value }), 12500);
   }, [hostId, days, revision, read]);
   const stats = result?.days === days ? result.value : "loading";
+  const [exact, setExact] = useState(false);
   const [expanded, setExpanded] = useState<string[]>([]);
   const [width, setWidth] = useState(0);
   const wide = detail && width >= 535;
@@ -75,10 +77,11 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
   const column = { flex: 1.3, minWidth: 0 };
   const brand = { flex: 1.55, minWidth: 0 };
   const right = { ...numeric, fontSize: 12, color: colors.foregroundMuted };
-  const values = (c: Counters | null) => [c && measure(c, "Input") !== null ? compact(measure(c, "Input")!) : "—", c ? compact(c.output) : "—", c ? cached(c) : "—"];
+  const values = (c: Counters | null) => [c && measure(c, "Input") !== null ? compactCount(measure(c, "Input")!) : "—", c ? compactCount(c.output) : "—", c ? cached(c) : "—"];
   return <View testID="opencode-usage" style={{ ...panel, flexBasis: detail ? "100%" : 330 }}>
     <View style={wrap}>
       <Text accessibilityRole="header" style={{ ...labelStyle, fontSize: 15, flexGrow: 1 }}>OpenCode</Text>
+      {detail || expanded.length ? <Action colors={colors} label="Exact counts" selected={exact} onPress={() => setExact(!exact)} /> : null}
       {detail ? <View style={wrap}>{([0, 7, 30] as const).map(d =>
         <Action key={d} label={daysLabel(d)} selected={days === d} colors={colors} onPress={() => setDays(d)} />)}</View> :
         <Copy muted small colors={colors}>{daysLabel(days)} · API-equivalent cost</Copy>}
@@ -88,8 +91,8 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
         {typeof stats === "string" ? <Copy colors={colors}>Usage · {gap[stats]}</Copy> : <>
           {detail ? <>
             <Copy small muted colors={colors}>{stats.range ? new Date(stats.range.from).toLocaleDateString() + " – " + new Date(stats.range.to).toLocaleDateString() : daysLabel(days)}
-              {stats.sessions !== null ? " · " + number(stats.sessions) + " sessions" : ""}</Copy>
-            <Fields summary counters={stats.total} colors={colors} />
+              {stats.sessions !== null ? " · " + count(stats.sessions, exact) + " sessions" : ""}</Copy>
+            <Fields exact={exact} summary counters={stats.total} colors={colors} />
           </> : <Text style={{ ...labelStyle, fontSize: 15 }}>{price(stats.total)} · {cached(stats.total)} cached input</Text>}
           {detail ? <Copy small colors={colors}>Cached input · {cached(stats.total)}</Copy> : null}
           {cachePct !== null ? <Bar value={cachePct} colors={colors} /> : null}
@@ -141,16 +144,16 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
               <DisclosureChevron open={open} colors={colors} />
             </Pressable>
             {detail && total ? <View style={{ paddingBottom: 6, gap: 4 }}>
-              <Copy small colors={colors}>{metric} · {metric === "Cost" ? money(value) : value === null ? "Unknown" : number(value)}</Copy>
+              <Copy small colors={colors}>{metric} · {metric === "Cost" ? money(value) : value === null ? "Unknown" : compactCount(value)}</Copy>
               {peak && value !== null ? <Bar colors={colors} value={100 * value / peak} /> : null}
             </View> : null}
             {open ? <View style={{ padding: 8, backgroundColor: colors.surface2, gap: 6 }}>
               <Copy colors={colors} small>Remaining · {balance}{asOf && provider.balance ? " · " + new Date(asOf).toLocaleString() : ""}</Copy>
-              {total ? <><PriceNote partial={partial} unpriced={unpriced} colors={colors} /><Fields counters={total} colors={colors} /></> :
+              {total ? <><PriceNote partial={partial} unpriced={unpriced} colors={colors} /><Fields exact={exact} counters={total} colors={colors} /></> :
                 <Copy colors={colors}>{typeof stats === "string" || partial || models.length ? "Usage unknown" : "No usage this period"}</Copy>}
               {models.map(m => <View key={m.model} style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 6 }}>
                 <Text selectable style={labelStyle}>{m.model}{m.cost === null ? " · Unpriced" : ""}</Text>
-                <Fields colors={colors} counters={m} />
+                <Fields exact={exact} colors={colors} counters={m} />
               </View>)}
             </View> : null}
           </View>;

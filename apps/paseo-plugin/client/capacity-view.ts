@@ -30,6 +30,16 @@ export function freshness(row: CapacityRow, now: number) {
   return "Recent";
 }
 
+/** Round before scaling so a carry changes units and half steps stay exact. */
+export function compactCount(value: number): string {
+  if (value < 1000 || !Number.isSafeInteger(value)) return String(value);
+  const step = 10 ** (String(value).length - 3);
+  const rounded = Math.round(value / step) * step;
+  if (rounded >= 1e9) return rounded / 1e9 + "B";
+  if (rounded >= 1e6) return rounded / 1e6 + "M";
+  return rounded / 1000 + "K";
+}
+
 export function summary(reading: Reading<CapacityReports>, now: number) {
   if (typeof reading === "string") return gap[reading];
   const { rows } = reading;
@@ -50,7 +60,7 @@ export function summary(reading: Reading<CapacityReports>, now: number) {
     }
   }
   return [`${rows.length} report${rows.length === 1 ? "" : "s"}`,
-    empty ? `${empty} window${empty === 1 ? "" : "s"} at limit` : known ? `${known} quota window${known === 1 ? "" : "s"}` : "Quota unknown",
+    empty ? `${compactCount(empty)} window${empty === 1 ? "" : "s"} at limit` : known ? `${compactCount(known)} quota window${known === 1 ? "" : "s"}` : "Quota unknown",
     stale ? `${stale} stale` : null, partial ? "Partial" : null].filter(Boolean).join(" · ");
 }
 

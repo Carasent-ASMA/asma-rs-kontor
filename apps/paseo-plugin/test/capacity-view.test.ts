@@ -1,7 +1,7 @@
 import { affected, cached, comparison, measure, metrics, money, remaining, warning } from "../client/provider-view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CapacityReports, CapacityRow } from "../shared/ai-capacity";
-import { freshness, observeCapacity, summary } from "../client/capacity-view";
+import { compactCount, freshness, observeCapacity, summary } from "../client/capacity-view";
 
 const now = Date.parse("2026-11-15T00:00:00Z");
 const at = (ms: number) => new Date(now + ms).toISOString();
@@ -118,4 +118,12 @@ describe("host comparison", () => {
       expect(show).toHaveBeenCalledWith("unavailable");
     } finally { vi.useRealTimers(); }
   });
+});
+
+describe("compact counts", () => {
+  it.each([
+    [0, "0"], [999, "999"], [1000, "1K"], [1500, "1.5K"], [12300, "12.3K"], [125000, "125K"],
+    [999499, "999K"], [999500, "1M"], [999999, "1M"], [1000000, "1M"], [12345678, "12.3M"],
+    [999499999, "999M"], [999999999, "1B"], [1000000000, "1B"], [1435000000, "1.44B"], [1400000000, "1.4B"],
+  ] as const)("formats %i as %s", (n, expected) => expect(compactCount(n)).toBe(expected));
 });
