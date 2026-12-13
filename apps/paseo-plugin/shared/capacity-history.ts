@@ -1,0 +1,415 @@
+import { z } from "zod";
+
+/** The only ranges the History control offers; the server also caps custom spans. */
+export const HISTORY_PRESETS = ["7d", "14d", "28d", "3m", "12m"] as const;
+export type HistoryPreset = (typeof HISTORY_PRESETS)[number];
+export const MAX_HISTORY_DAYS = 400;
+
+const localDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const offset = z.int().min(-840).max(840);
+/**
+ * Every selection, including "last X", reaches the server as inclusive local
+ * calendar dates with the browser's offset on each boundary day. The server
+ * therefore validates one path and a DST change cannot move a boundary.
+ */
+export const historyRangeSchema = z.object({
+  from: localDate, to: localDate, fromOffsetMinutes: offset, toOffsetMinutes: offset,
+}).strict();
+export type HistoryRange = z.infer<typeof historyRangeSchema>;
+export type HistorySpan = { from: Date; to: Date };
+
+const timestamp = z.iso.datetime({ offset: true });
+const pct = z.number().min(0).max(100);
+const opaque = z.string().regex(/^[A-Za-z0-9_-]{8,64}$/);
+const source = z.enum(["paseo", "zerosub"]);
+
+export const HISTORY_POINT_QUALITY = ["observed", "stale", "cached", "future"] as const;
+export type HistoryPointQuality = (typeof HISTORY_POINT_QUALITY)[number];
+export const historyPointSchema = z.object({
+  at: timestamp,
+  collectedAt: timestamp,
+  /** Only an observed reading carries a percentage. Stale, cached and
+   * future readings keep their quality and never expose a value. */
+  used: pct.nullable(),
+  reset: timestamp.nullable(),
+  quality: z.enum(HISTORY_POINT_QUALITY),
+}).strict().refine(point => (point.quality === "observed") === (point.used !== null), {
+  message: "Only observed points carry a used percentage.",
+});
+export type HistoryPoint = z.infer<typeof historyPointSchema>;
+
+export const historySeriesSchema = z.object({
+  key: opaque,
+  accountKey: opaque,
+  provider: z.string().min(1).max(48),
+  accountTag: z.string().min(1).max(16),
+  window: z.string().min(1).max(64),
+  source,
+  points: z.array(historyPointSchema).max(4096),
+}).strict();
+export type HistorySeries = z.infer<typeof historySeriesSchema>;
+
+const coverageSchema = z.object({
+  from: timestamp, to: timestamp, source, status: z.enum(["ok", "partial"]),
+}).strict();
+export type HistoryCoverage = z.infer<typeof coverageSchema>;
+
+const limitSchema = z.object({
+  accountKey: opaque, at: timestamp, until: timestamp.nullable(), state: z.enum(["limited", "ready"]),
+}).strict();
+export type HistoryLimit = z.infer<typeof limitSchema>;
+
+export const capacityHistorySchema = z.object({
+  from: timestamp,
+  to: timestamp,
+  series: z.array(historySeriesSchema).max(128),
+  coverage: z.array(coverageSchema).max(1000),
+  limits: z.array(limitSchema).max(1000),
+  partial: z.boolean(),
+  truncated: z.boolean(),
+  /** True when older observations are kept at hourly/daily peak resolution. */
+  reduced: z.boolean(),
+  sampleIntervalMs: z.number().int().positive(),
+}).strict();
+export type CapacityHistory = z.infer<typeof capacityHistorySchema>;
+
+export function parseLocalDate(value: string): { year: number; month: number; day: number } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return { year, month, day };
+}
+
+function dayStart(day: { year: number; month: number; day: number }, offsetMinutes: number) {
+  return Date.UTC(day.year, day.month - 1, day.day) + offsetMinutes * 60_000;
+}
+
+/**
+ * Custom From/To are inclusive local calendar days. `offsetMinutes` is the
+ * browser's `getTimezoneOffset()` for that day, so both ends stay local across
+ * a daylight-saving change. Invalid, reversed or over-long spans return null.
+ */
+export function customHistoryRange(input: HistoryRange): HistorySpan | null {
+  const from = parseLocalDate(input.from), to = parseLocalDate(input.to);
+  if (!from || !to) return null;
+  const start = dayStart(from, input.fromOffsetMinutes);
+  const end = dayStart(to, input.toOffsetMinutes) + 86400000;
+  const span = end - start;
+  if (!Number.isFinite(span) || span <= 0 || span > MAX_HISTORY_DAYS * 86400000) return null;
+  return { from: new Date(start), to: new Date(end) };
+}
+
+/** Resolve one wire range; all ranges use the same validated calendar path. */
+export function resolveHistoryRange(input: HistoryRange): HistorySpan | null {
+  return customHistoryRange(input);
+}
+
+const pad = (value: number) => String(value).padStart(2, "0");
+const dateKey = (year: number, month: number, day: number) => `${year}-${pad(month)}-${pad(day)}`;
+function daysInMonth(year: number, month: number) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+function shiftMonths(today: { year: number; month: number; day: number }, months: number) {
+  const total = today.year * 12 + (today.month - 1) - months;
+  const year = Math.floor(total / 12), month = total % 12 + 1;
+  return { year, month, day: Math.min(today.day, daysInMonth(year, month)) };
+}
+function shiftDays(today: { year: number; month: number; day: number }, days: number) {
+  const date = new Date(Date.UTC(today.year, today.month - 1, today.day - days));
+  return { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
+}
+
+export type HistoryLastUnit = "days" | "weeks" | "months";
+
+/** Arbitrary "last X days/weeks/months" on inclusive local calendar dates. */
+export function lastCalendarDates(value: number, unit: HistoryLastUnit, todayValue: string): { from: string; to: string } | null {
+  const today = parseLocalDate(todayValue);
+  if (!today || !Number.isInteger(value) || value < 1) return null;
+  const from = unit === "days" ? shiftDays(today, value - 1)
+    : unit === "weeks" ? shiftDays(today, value * 7 - 1)
+      : shiftMonths(today, value);
+  const fromTime = Date.UTC(from.year, from.month - 1, from.day);
+  const toTime = Date.UTC(today.year, today.month - 1, today.day);
+  const days = (toTime - fromTime) / 86400000 + 1;
+  if (!Number.isFinite(days) || days < 1 || days > MAX_HISTORY_DAYS) return null;
+  return { from: dateKey(from.year, from.month, from.day), to: dateKey(today.year, today.month, today.day) };
+}
+
+/** The local calendar dates for a preset; the UI supplies each day's offset. */
+export function presetCalendarDates(preset: HistoryPreset, todayValue: string): { from: string; to: string } | null {
+  const value = preset === "7d" ? 7 : preset === "14d" ? 14 : preset === "28d" ? 4 : preset === "3m" ? 3 : 12;
+  return lastCalendarDates(value, preset === "28d" ? "weeks" : preset.endsWith("m") ? "months" : "days", todayValue);
+}
+
+function qualityRank(quality: HistoryPointQuality) {
+  return quality === "observed" ? 3 : quality === "stale" ? 2 : quality === "cached" ? 1 : 0;
+}
+
+/**
+ * Same numeric observation instant is one point. A quality upgrade is allowed
+ * only when the reading is identical; a conflicting duplicate is rejected so a
+ * stale value can never become an observed percentage.
+ */
+export function mergePoint(points: HistoryPoint[], point: HistoryPoint): boolean {
+  const at = Date.parse(point.at);
+  const index = points.findIndex(existing => Date.parse(existing.at) === at);
+  if (index < 0) {
+    points.push(point);
+    return true;
+  }
+  const existing = points[index]!;
+  const sameReading = existing.used === point.used && existing.reset === point.reset;
+  if (!sameReading) return false;
+  if (qualityRank(point.quality) > qualityRank(existing.quality)) {
+    points[index] = { ...existing, quality: point.quality, collectedAt: point.collectedAt };
+  }
+  return false;
+}
+
+export function sortPoints(points: HistoryPoint[]) {
+  return [...points].sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+}
+
+export type HistoryEpisode = {
+  seriesKey: string;
+  accountKey: string;
+  provider: string;
+  accountTag: string;
+  window: string;
+  start: string;
+  end: string | null;
+  reset: string | null;
+  state: "recovered" | "reset" | "unknown";
+  confirmed: boolean;
+};
+
+const RESET_DRIFT_MS = 5 * 60_000;
+const sameReset = (left: string | null, right: string | null) =>
+  left === right || (!!left && !!right && Math.abs(Date.parse(left) - Date.parse(right)) <= RESET_DRIFT_MS);
+
+/** One episode per reset cycle, never one per repeated at-limit sample. A
+ * reset timestamp that drifts by a few minutes stays the same cycle. */
+export function limitEpisodes(series: HistorySeries): HistoryEpisode[] {
+  const points = sortPoints(series.points).filter(point => point.quality === "observed" && point.used !== null);
+  const cycles: HistoryPoint[][] = [];
+  let current: HistoryPoint[] = [], currentReset: string | null = null;
+  for (const point of points) {
+    if (!current.length || sameReset(currentReset, point.reset)) {
+      current.push(point);
+      currentReset = currentReset ?? point.reset;
+    } else {
+      cycles.push(current);
+      current = [point];
+      currentReset = point.reset;
+    }
+  }
+  if (current.length) cycles.push(current);
+  const episodes: HistoryEpisode[] = [];
+  for (const cycle of cycles) {
+    const atLimit = cycle.filter(point => point.used! >= 100);
+    if (!atLimit.length) continue;
+    const start = atLimit[0]!;
+    const recovered = cycle.find(point => Date.parse(point.at) > Date.parse(start.at) && point.used! < 100);
+    const reset = start.reset;
+    const end = recovered?.at ?? (reset && Date.parse(reset) > Date.parse(start.at) ? reset : null);
+    episodes.push({
+      seriesKey: series.key, accountKey: series.accountKey, provider: series.provider,
+      accountTag: series.accountTag, window: series.window, start: start.at, end, reset,
+      state: recovered ? "recovered" : end ? "reset" : "unknown", confirmed: true,
+    });
+  }
+  return episodes.sort((left, right) => Date.parse(left.start) - Date.parse(right.start));
+}
+
+/** `limitedUntil` is the host's account block estimate, never a proven human wait. */
+export type HistoryBlockEstimate = {
+  accountKey: string;
+  observedAt: string;
+  until: string | null;
+  /** A later ready sample proves the observed block ended, not the full wait. */
+  endedAt: string | null;
+};
+
+export const REAL_WAIT_UNAVAILABLE = "No proven human wait is available. limitedUntil is an account block estimate, not a wait duration.";
+
+export function accountBlockEstimates(limits: HistoryLimit[]): HistoryBlockEstimate[] {
+  const byAccount = new Map<string, HistoryLimit[]>();
+  for (const limit of limits) byAccount.set(limit.accountKey, [...(byAccount.get(limit.accountKey) ?? []), limit]);
+  const estimates: HistoryBlockEstimate[] = [];
+  for (const rows of byAccount.values()) {
+    let open: { observedAt: string; until: string | null } | null = null;
+    for (const row of [...rows].sort((left, right) => Date.parse(left.at) - Date.parse(right.at))) {
+      if (row.state === "limited") {
+        if (!open) open = { observedAt: row.at, until: row.until };
+        else if (row.until !== open.until) open.until = row.until;
+      } else if (row.state === "ready" && open) {
+        estimates.push({ accountKey: row.accountKey, observedAt: open.observedAt, until: open.until, endedAt: row.at });
+        open = null;
+      }
+    }
+    if (open) estimates.push({ accountKey: rows[0]!.accountKey, observedAt: open.observedAt, until: open.until, endedAt: null });
+  }
+  return estimates.sort((left, right) => Date.parse(left.observedAt) - Date.parse(right.observedAt));
+}
+
+export type HistoryCycle = {
+  reset: string;
+  start: string | null;
+  durationMs: number | null;
+  peak: number;
+  observations: number;
+  coveredSpanMs: number;
+  maxGapMs: number | null;
+  eligible: boolean;
+};
+
+export type HistoryRecurring = {
+  cycles: HistoryCycle[];
+  eligible: number;
+  under25: number;
+  under50: number;
+  saturated: number;
+  under25Recurring: boolean;
+  under50Recurring: boolean;
+  saturationRecurring: boolean;
+  classification: "under25" | "under50" | "saturation" | "mixed" | "normal" | "insufficient";
+};
+
+/**
+ * Cycle evidence uses only fully elapsed, well-covered independent reset
+ * cycles. Repeated samples inside one cycle count once; a single cycle, a
+ * current cycle, a range-clipped cycle or a gap-heavy cycle never establishes
+ * a recurring pattern. A mixed set keeps both findings explicit.
+ */
+export function recurringUse(series: HistorySeries, now = Date.now(), range?: HistorySpan): HistoryRecurring {
+  const points = sortPoints(series.points).filter(point => point.quality === "observed" && point.used !== null && point.reset);
+  const cycles: { reset: string; points: HistoryPoint[] }[] = [];
+  for (const point of points) {
+    const last = cycles.at(-1);
+    if (last && sameReset(last.reset, point.reset)) {
+      last.points.push(point);
+      last.reset = point.reset!;
+    } else cycles.push({ reset: point.reset!, points: [point] });
+  }
+  const result: HistoryCycle[] = [];
+  let previous: string | null = null;
+  for (const cycle of cycles) {
+    const reset = cycle.reset;
+    const durationMs = previous ? Date.parse(reset) - Date.parse(previous) : null;
+    const sorted = sortPoints(cycle.points);
+    const coveredSpanMs = sorted.length > 1 ? Date.parse(sorted.at(-1)!.at) - Date.parse(sorted[0]!.at) : 0;
+    let maxGapMs: number | null = null;
+    for (let index = 1; index < sorted.length; index++) {
+      const gap = Date.parse(sorted[index]!.at) - Date.parse(sorted[index - 1]!.at);
+      maxGapMs = maxGapMs === null ? gap : Math.max(maxGapMs, gap);
+    }
+    const elapsed = Date.parse(reset) <= now;
+    const inRange = !range || (!!previous && Date.parse(previous) >= range.from.getTime() && Date.parse(reset) <= range.to.getTime());
+    const usableDuration = durationMs !== null && durationMs > 0 && durationMs <= 31 * 86400000;
+    const nearStart = !!previous && sorted.length > 0 && Date.parse(sorted[0]!.at) - Date.parse(previous) <= Math.max(0.1 * durationMs!, 5 * 60_000);
+    const nearReset = sorted.length > 0 && Date.parse(reset) - Date.parse(sorted.at(-1)!.at) <= Math.max(0.1 * durationMs!, 5 * 60_000);
+    const eligible = elapsed && inRange && usableDuration && sorted.length >= 4 &&
+      coveredSpanMs >= 0.7 * durationMs! && (maxGapMs === null || maxGapMs <= 0.25 * durationMs!) &&
+      nearStart && nearReset;
+    result.push({
+      reset, start: previous, durationMs, peak: Math.max(0, ...sorted.map(point => point.used!)),
+      observations: sorted.length, coveredSpanMs, maxGapMs, eligible: !!eligible,
+    });
+    previous = reset;
+  }
+  const eligible = result.filter(cycle => cycle.eligible);
+  const under25 = eligible.filter(cycle => cycle.peak <= 25).length;
+  const under50 = eligible.filter(cycle => cycle.peak <= 50).length;
+  const saturated = eligible.filter(cycle => cycle.peak >= 90).length;
+  const mixed = under50 >= 1 && saturated >= 1;
+  const under25Recurring = eligible.length >= 2 && under25 >= 2 && saturated === 0 && !mixed;
+  const under50Recurring = eligible.length >= 2 && under50 >= 2 && saturated === 0 && !mixed;
+  const saturationRecurring = eligible.length >= 2 && saturated >= 2 && under50 === 0 && !mixed;
+  const classification = eligible.length < 2 || mixed ? (mixed ? "mixed" : "insufficient")
+    : under25Recurring ? "under25"
+      : saturationRecurring ? "saturation"
+        : under50Recurring ? "under50" : "normal";
+  return {
+    cycles: result, eligible: eligible.length, under25, under50, saturated,
+    under25Recurring, under50Recurring, saturationRecurring, classification,
+  };
+}
+
+/** Coverage is clipped to the visible range and merged when adjacent. */
+export function clipCoverage(coverage: HistoryCoverage[], from: Date, to: Date): HistoryCoverage[] {
+  const source = coverage.filter(item => Date.parse(item.to) > from.getTime() && Date.parse(item.from) < to.getTime())
+    .map(item => ({
+      ...item,
+      from: new Date(Math.max(Date.parse(item.from), from.getTime())).toISOString(),
+      to: new Date(Math.min(Date.parse(item.to), to.getTime())).toISOString(),
+    }))
+    .sort((left, right) => Date.parse(left.from) - Date.parse(right.from));
+  const merged: HistoryCoverage[] = [];
+  for (const item of source) {
+    const last = merged.at(-1);
+    if (last && last.source === item.source && last.status === item.status && Date.parse(item.from) <= Date.parse(last.to) + 60_000) {
+      last.to = item.to;
+    } else merged.push({ ...item });
+  }
+  return merged;
+}
+
+/**
+ * Chart runs break at a reviewed gap, a reset boundary (allowing small reset
+ * clock drift), a non-observed reading, or an observation farther apart than
+ * the sampling cadence can justify. A first single observation is rendered even
+ * though its source timestamp precedes the collection segment's start.
+ */
+export function chartRuns(series: HistorySeries, coverage: HistoryCoverage[], sampleIntervalMs: number): HistoryPoint[][] {
+  const segments = coverage.filter(item => item.source === series.source);
+  const maxGap = Math.max(2 * sampleIntervalMs, 60_000);
+  const covered = (at: string) => {
+    const time = Date.parse(at);
+    return segments.some(item => {
+      const from = Date.parse(item.from), to = Date.parse(item.to);
+      // A fresh source reading can precede the collection heartbeat by up to
+      // the live-view freshness window.
+      return (time >= from && time <= to) || (time < from && from - time <= 15 * 60_000);
+    });
+  };
+  const runs: HistoryPoint[][] = [];
+  let run: HistoryPoint[] = [];
+  let previous: HistoryPoint | null = null;
+  for (const point of sortPoints(series.points)) {
+    if (point.quality !== "observed" || point.used === null || !covered(point.at)) {
+      if (run.length) runs.push(run);
+      run = [];
+      previous = point;
+      continue;
+    }
+    const resetChanged = !!previous && !sameReset(previous.reset, point.reset);
+    const afterReset = !!previous?.reset && Date.parse(point.at) > Date.parse(previous.reset) + RESET_DRIFT_MS;
+    const gap = !!previous && Date.parse(point.at) - Date.parse(previous.at) > maxGap;
+    if (!previous || resetChanged || afterReset || gap) {
+      if (run.length) runs.push(run);
+      run = [point];
+    } else {
+      run.push(point);
+    }
+    previous = point;
+  }
+  if (run.length) runs.push(run);
+  return runs;
+}
+
+export function coveredMs(coverage: HistoryCoverage[], from: Date, to: Date): number {
+  return clipCoverage(coverage, from, to).reduce((sum, item) =>
+    sum + Math.max(0, Date.parse(item.to) - Date.parse(item.from)), 0);
+}
+
+export function humanDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "Unknown";
+  if (ms < 60_000) return "<1 min";
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.round(minutes / 6) / 10;
+  if (hours < 48) return `${hours} h`;
+  return `${Math.round(hours / 24)} d`;
+}

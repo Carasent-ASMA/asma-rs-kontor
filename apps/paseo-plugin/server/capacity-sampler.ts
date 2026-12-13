@@ -1,0 +1,86 @@
+import type { CapacityHistoryService } from "./capacity-history";
+import { historyRouting } from "./capacity-reports";
+import { bounded, openLocal, type Connector, type Open } from "./capacity-host";
+
+export const SAMPLE_INNER_MS = 10_000;
+export const SAMPLE_OUTER_MS = 12_000;
+export const SAMPLE_FIRST_DELAY_MS = 5_000;
+
+/**
+ * One passive host sample of already-observed ZeroSub state through the
+ * configured loopback connection. It never lists native usage reports: an
+ * automatic usage source may fetch externally when listed, so native report
+ * observations are recorded only as a byproduct of an existing capacity read.
+ * The read has a 10 s inner bound and the sample has a 12 s outer bound; a
+ * different host identity, a timeout, a failed read or a late result after
+ * cleanup records nothing.
+ */
+export async function sampleCapacityOnce(input: {
+  history: CapacityHistoryService;
+  open?: Open;
+  now?: () => number;
+  isActive?: () => boolean;
+}): Promise<boolean> {
+  const { history, open = openLocal, now = Date.now, isActive = () => true } = input;
+  let client: Connector | null = null;
+  try {
+    const identity = history.identity;
+    if (!identity || !isActive()) return false;
+    client = open();
+    if (!client) return false;
+    return await bounded(SAMPLE_OUTER_MS, async () => {
+      await client!.connect();
+      const serverId = client!.getLastServerInfoMessage()?.serverId;
+      if (!serverId || !isActive()) return false;
+      const value = await bounded(SAMPLE_INNER_MS, () => client!.invokePluginRpc("zerosub", "zerosub.state", {}));
+      if (client!.getLastServerInfoMessage()?.serverId !== serverId || !isActive()) return false;
+      const routing = historyRouting(value, serverId, identity);
+      if (!routing) return false;
+      return history.recordRouting({ hostId: serverId, routing, at: now() });
+    });
+  } catch {
+    return false;
+  } finally {
+    void client?.close().catch(() => {});
+  }
+}
+
+/**
+ * Passive sampling in the plugin worker, independent of any open client. The
+ * first sample waits five seconds so plugin startup is not blocked; later
+ * samples run at the bounded interval. Only one sample runs at a time, and the
+ * returned cleanup clears both timers and suppresses a late in-flight result.
+ */
+export function startCapacitySampling(input: {
+  history: CapacityHistoryService;
+  open?: Open;
+  intervalMs?: number;
+  firstDelayMs?: number;
+  now?: () => number;
+}): () => void {
+  const interval = Math.min(Math.max(input.intervalMs ?? input.history.sampleIntervalMs, 60_000), 86_400_000);
+  const firstDelay = Math.min(Math.max(input.firstDelayMs ?? SAMPLE_FIRST_DELAY_MS, 0), interval);
+  let stopped = false;
+  let running = false;
+  const run = async () => {
+    if (stopped || running) return;
+    running = true;
+    try {
+      await sampleCapacityOnce({
+        history: input.history, open: input.open, now: input.now,
+        isActive: () => !stopped,
+      });
+    } finally {
+      running = false;
+    }
+  };
+  const first = setTimeout(() => { void run(); }, firstDelay);
+  first.unref?.();
+  const timer = setInterval(() => { void run(); }, interval);
+  timer.unref?.();
+  return () => {
+    stopped = true;
+    clearTimeout(first);
+    clearInterval(timer);
+  };
+}

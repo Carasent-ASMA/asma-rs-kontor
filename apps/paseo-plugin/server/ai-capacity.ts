@@ -1,53 +1,14 @@
-import { readConfig } from "./config";
 import type { PaseoApi } from "@getpaseo/client";
-import type { createLeanHostClient } from "@getpaseo/client/node/lean";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { providerReader } from "./provider-usage";
-import { readStats, readProviders, readCapacity, readRouting, readSwitches, type CapacityScope } from "../shared/ai-capacity";
-import { accountRouting, nativeReports, recentSwitches } from "./capacity-reports";
-
-type Connector = Pick<ReturnType<typeof createLeanHostClient>,
-  "connect" | "getLastServerInfoMessage" | "listUsageReports" | "invokePluginRpc" | "close">;
-type Open = () => Connector | null;
-
-/** The worker supplies the host SDK. Never take a connection, pairing URL,
- * home or command from an RPC. Use only the existing server configuration. */
-function openLocal(): Connector | null {
-  const address = readConfig().paseoHost;
-  if (!address || !/^(?:127\.0\.0\.1|localhost|\[::1\]):[1-9]\d{0,4}$/.test(address)) return null;
-  // Optional public Node entry point, resolved by Paseo's server bundle loader.
-  const specifier = "@getpaseo/client/node/lean";
-  const sdk = require(specifier) as { createLeanHostClient?: typeof createLeanHostClient };
-  return sdk.createLeanHostClient?.(address, {
-    clientId: "kontor-capacity", connectTimeoutMs: 6000, reconnect: { enabled: false },
-    logger: { debug() {}, info() {}, warn() {}, error() {} },
-  }) ?? null;
-}
-
-const timeout = Symbol("timeout");
-async function bounded<T>(ms: number, task: () => Promise<T>) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([task(), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(timeout), ms);
-    })]);
-  } finally { clearTimeout(timer); }
-}
-
-async function connected<T>(hostId: string, open: Open, budget: number, read: (client: Connector) => Promise<T>) {
-  const client = open();
-  if (!client) throw new Error();
-  try {
-    return await bounded(budget, async () => {
-      await client.connect();
-      const matches = () => client.getLastServerInfoMessage()?.serverId === hostId;
-      if (!matches()) throw new Error();
-      const result = await read(client);
-      if (!matches()) throw new Error();
-      return result;
-    });
-  } finally { void client.close().catch(() => {}); }
-}
+import {
+  readStats, readProviders, readCapacity, readRouting, readSwitches, readTimeline,
+  type CapacityScope,
+} from "../shared/ai-capacity";
+import { accountRouting, nativeReports, recentSwitches, historyRouting } from "./capacity-reports";
+import { createCapacityHistory } from "./capacity-history";
+import { bounded, connected, openLocal, timeout, type Open } from "./capacity-host";
+import { startCapacitySampling } from "./capacity-sampler";
 
 // Do not expose SDK diagnostics. They can include private account data.
 async function scoped<T, S extends CapacityScope>(paseo: PaseoApi, scope: S, ms: number, read: () => Promise<T | null>) {
@@ -72,32 +33,61 @@ async function scoped<T, S extends CapacityScope>(paseo: PaseoApi, scope: S, ms:
   }
 }
 
-export function contributeCapacity(server: PluginServerContext, open: Open = openLocal, usage = providerReader()) {
-  server.handle(readCapacity, (scope, { paseo }) => scoped(paseo, scope, 16000, async () => {
+export function contributeCapacity(
+  server: PluginServerContext,
+  open: Open = openLocal,
+  usage = providerReader(),
+  history = createCapacityHistory(),
+  options: { sampling?: boolean } = {},
+) {
+  server.handle(readCapacity, async (scope, { paseo }) => {
     const { hostId, agentId } = scope;
-    try {
-      const reports = await connected(hostId, open, 10000, async client => {
-        if (!client.getLastServerInfoMessage()?.features?.usageSources) throw new Error();
-        return (await client.listUsageReports(agentId ? { agentId } : {})).reports;
-      });
-      const result = nativeReports(reports);
-      if (result || agentId) return result;
-    } catch (error) {
-      // providers.listUsage cannot express an agent filter.
-      if (agentId || error === timeout) throw error;
+    const outcome = await scoped(paseo, scope, 16000, async () => {
+      try {
+        const reports = await connected(hostId, open, 10000, async client => {
+          if (!client.getLastServerInfoMessage()?.features?.usageSources) throw new Error();
+          return (await client.listUsageReports(agentId ? { agentId } : {})).reports;
+        });
+        const result = nativeReports(reports, false, hostId, history.identity);
+        if (result || agentId) return result;
+      } catch (error) {
+        // providers.listUsage cannot express an agent filter.
+        if (agentId || error === timeout) throw error;
+      }
+      return nativeReports((await paseo.providers.listUsage()).providers, true, hostId, history.identity);
+    });
+    // A session-scoped read is not a host-wide observation. Record only once
+    // the host self-check inside scoped() has completed, never before it.
+    if (!agentId && outcome.status === "ok" && outcome.data) {
+      await history.recordReports({ hostId, rows: outcome.data.rows, partial: outcome.data.partial, at: Date.now() });
     }
-    return nativeReports((await paseo.providers.listUsage()).providers, true);
-  }));
-  server.handle(readRouting, (scope, { paseo }) => scoped(paseo, scope, 3200, async () => {
-    const value = await connected(scope.hostId, open, 2400, client => client.invokePluginRpc("zerosub", "zerosub.state", {}));
-    return accountRouting(value, scope.agentId);
-  }));
+    return outcome;
+  });
+  server.handle(readRouting, async (scope, { paseo }) => {
+    const { hostId, agentId } = scope;
+    let value: unknown;
+    const outcome = await scoped(paseo, scope, agentId ? 3200 : 14000, async () => {
+      value = await connected(hostId, open, agentId ? 2400 : 10000, client => client.invokePluginRpc("zerosub", "zerosub.state", {}));
+      return accountRouting(value, agentId, hostId, history.identity);
+    });
+    if (!agentId && outcome.status === "ok" && value && history.identity) {
+      const full = historyRouting(value, hostId, history.identity);
+      if (full) await history.recordRouting({ hostId, routing: full, at: Date.now() });
+    }
+    return outcome;
+  });
   server.handle(readSwitches, (scope, { paseo }) => scoped(paseo, scope, 4500, async () => {
     if (!scope.agentId) return null;
     const page = await paseo.agents.ref(scope.agentId).timeline.refetch({ direction: "tail", projection: "canonical", limit: 100 });
     if (page.agentId !== scope.agentId || page.error || page.gap || page.hasNewer) throw new Error();
     return recentSwitches(page.entries, scope.agentId);
   }));
+  server.handle(readTimeline, (input, { paseo }) => {
+    const scope = { hostId: input.hostId, agentId: null, range: input.range };
+    return scoped(paseo, scope, 6000, () => history.read({ hostId: input.hostId, range: input.range }));
+  });
   server.handle(readProviders, (scope, { paseo }) => scoped(paseo, scope, 10500, usage.providers));
-  server.handle(readStats, (scope, { paseo }) => scoped(paseo, scope, 10500, () => usage.stats(scope.days)));
+  server.handle(readStats, (scope, { paseo }) => scoped(paseo, scope, 12500, () => usage.stats(scope.days)));
+
+  return options.sampling === false ? () => {} : startCapacitySampling({ history, open });
 }

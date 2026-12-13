@@ -49,7 +49,7 @@ export default function plugin(server: PluginServerContext): () => void {
   });
   contributeSessionPromotion(server);
   contributeVendorUsage(server);
-  contributeCapacity(server);
+  const stopCapacity = contributeCapacity(server);
   contributeSessionSummaries(server, { capabilities: readInstalledNavigatorCapabilities });
   server.registerSettings(keyboardSettings);
   server.handle(readTeamsSource, (input) => {
@@ -68,5 +68,5 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopHooks = floor.enabled ? contribute(server) : () => {};
   // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
   const stopPlacement = contributePlacement(server, floor.enabled);
-  return () => { stopChatTitles(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); };
+  return () => { stopChatTitles(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); };
 }
