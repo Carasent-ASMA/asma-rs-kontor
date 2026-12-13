@@ -29,9 +29,9 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The workflow pack provides project templates, reusable skills and a
   selected-folder setup guide (#386, #387, #400, #404, #620). A composition
   preview reads the selected configuration without placing a seat (#537).
-- The shared work catalog reports source freshness, coverage, conflicts and
-  pending verification. Overview shows whether catalog data is live, partial,
-  saved or unavailable (#510, #605, #608, #627).
+- Expand Sources and coverage in Overview to inspect the freshness and
+  conflicts of each source. The short ‘catalog live’ label can persist after
+  a failed or incomplete plan scan. (#510, #605, #608, UI test harness #627)
 - Sessions supports saved summaries, procedural takeover and background
   activity. New chat can start a separate advisory session (#535, #544,
   #565, #623, #625, #626).
@@ -330,9 +330,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- The neutral example quotes the holiday country code `'NO'` to preserve
-  the string in both YAML parsers. Fresh-project proof remains open under
-  G-03 in the [setup guide](docs/SETUP-A-PROJECT.md) (#620, #622).
+- The neutral example quotes the holiday country code `'NO'` (#620, #622).
+  On 2026-12-13, LSA tested PyYAML 6.0.3 and the fallback parser in four
+  fresh EXM projects at candidate `d7744146`. With either parser, the rendered
+  entry showed `| Holidays | NO |` for the quoted example and
+  `| Holidays | false |` for the unquoted control. All four passed
+  `pack check`. WP-09’s decision on [G-03](docs/SETUP-A-PROJECT.md) remains open.
 - Catalog reads are bounded and configuration migration is serialized
   (#605, #608). Bulk archive stays within the plugin request budget (#611).
 - Session visit history keeps the latest visit per session on the selected
