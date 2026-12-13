@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { contributeCapacity } from "../server/ai-capacity";
 import { accountRouting, nativeReports, recentSwitches } from "../server/capacity-reports";
-import { readCapacity, readRouting, readSwitches, type CapacityScope } from "../shared/ai-capacity";
+import { readStats, readProviders, readCapacity, readRouting, readSwitches, type CapacityScope } from "../shared/ai-capacity";
 
 const date = "2026-01-01T00:00:00Z";
 const privateText = "redacted@example.invalid";
@@ -40,6 +40,21 @@ describe("capacity projection", () => {
     expect(result?.rows[1]).toMatchObject({ status: "no_quota", windows: [] });
     expect(result?.rows[2]).toMatchObject({ status: "error", windows: [] });
     expect(JSON.stringify(result)).not.toContain(privateText);
+  });
+  it("keeps only measured balances, suppresses private labels and normalizes duration windows", () => {
+    const result = nativeReports([{ ...entry, sourceId: "zai", report: { ...report,
+      windows: [{ ...window, id: "x", durationSeconds: 18000 }],
+      balances: [{ label: privateText, remaining: 14, unit: "credits" }, { unit: "usd", remaining: "invalid" }] } }]);
+    expect(result).toMatchObject({ partial: true, rows: [{ windows: [{ label: "5 hours" }],
+      balances: [{ remaining: 14, unit: "credits", reset: null }] }] });
+    expect(JSON.stringify(result)).not.toContain(privateText);
+  });
+  it("links host sessions only to unambiguous current accounts", () => {
+    const result = accountRouting(state, null)!;
+    expect(result.routes).toEqual([{ agentId: "one", account: result.rows[0]!.label }]);
+    for (const agents of [[route, route], [{ ...route, family: "other" }], [{ ...route, agentId: privateText }],
+      [{ ...route, accountId: "other" }], [{ ...route, pendingAccountId: route.accountId }]])
+      expect(accountRouting({ ...state, agents }, null)?.routes).toEqual([]);
   });
   it("preserves duplicate basic sources without claiming per-row timestamps", () => {
     const basic = { providerId: "claude", displayName: privateText, ...report };
@@ -81,14 +96,27 @@ function harness() {
   type Handler = (scope: CapacityScope, context: { paseo: unknown }) => Promise<unknown>;
   const handlers = new Map<string, Handler>();
   const open = vi.fn(() => client);
-  contributeCapacity({ handle: ({ name }: { name: string }, handler: Handler) => handlers.set(name, handler) } as unknown as PluginServerContext, open as never);
+  const usage = { providers: vi.fn(async () => ({ asOf: new Date().toISOString(), rows: [], partial: false })), stats: vi.fn(async () => null) };
+  contributeCapacity({ handle: ({ name }: { name: string }, handler: Handler) => handlers.set(name, handler) } as unknown as PluginServerContext, open as never, usage);
   const call = async (rpc: typeof readCapacity | typeof readRouting | typeof readSwitches, agentId: string | null = "one") =>
     rpc.output.parse(await handlers.get(rpc.name)!({ hostId: "local", agentId }, { paseo }));
-  return { client, call, open, address, list, refetch, listUsage };
+  return { usage, handlers, paseo, client, call, open, address, list, refetch, listUsage };
 }
 
 describe("scoped capacity RPCs", () => {
   afterEach(() => vi.useRealTimers());
+  it("binds both OpenCode methods to the self host before and after reading", async () => {
+    const { usage, handlers, paseo, list } = harness();
+    const input = { hostId: "local", agentId: null, days: 7 as const };
+    list.mockResolvedValueOnce({ self: { serverId: "other" } });
+    expect(await handlers.get(readStats.name)!(input, { paseo })).toEqual({ ...input, status: "unavailable" });
+    expect(usage.stats).not.toHaveBeenCalled();
+    expect(await handlers.get(readStats.name)!(input, { paseo })).toEqual({ ...input, status: "unsupported" });
+    expect(usage.stats).toHaveBeenCalledWith(7);
+    list.mockResolvedValueOnce({ self: { serverId: "local" } }).mockResolvedValueOnce({ self: { serverId: "other" } });
+    expect(await handlers.get(readProviders.name)!({ hostId: "local", agentId: null }, { paseo })).toMatchObject({ status: "unavailable" });
+    expect(usage.providers).toHaveBeenCalledTimes(1);
+  });
   it("reads only on demand, using the exact agent without force refresh, and closes connections", async () => {
     const { client, call, open, listUsage } = harness();
     expect(open).not.toHaveBeenCalled();

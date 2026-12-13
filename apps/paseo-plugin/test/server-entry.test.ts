@@ -94,7 +94,7 @@ describe("server entry floor mode", () => {
 
   it("registers the independent capacity reads once without account controls", () => {
     const started = start();
-    expect(started.handlers.filter(name => name.startsWith("capacity."))).toEqual(["capacity.usage", "capacity.routing", "capacity.history"]);
+    expect(started.handlers.filter(name => name.startsWith("capacity."))).toEqual(["capacity.usage", "capacity.routing", "capacity.history", "capacity.providers", "capacity.stats"]);
     started.cleanup();
   });
 

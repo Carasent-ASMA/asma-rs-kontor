@@ -2,7 +2,8 @@ import { readConfig } from "./config";
 import type { PaseoApi } from "@getpaseo/client";
 import type { createLeanHostClient } from "@getpaseo/client/node/lean";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { readCapacity, readRouting, readSwitches, type CapacityScope } from "../shared/ai-capacity";
+import { providerReader } from "./provider-usage";
+import { readStats, readProviders, readCapacity, readRouting, readSwitches, type CapacityScope } from "../shared/ai-capacity";
 import { accountRouting, nativeReports, recentSwitches } from "./capacity-reports";
 
 type Connector = Pick<ReturnType<typeof createLeanHostClient>,
@@ -49,7 +50,7 @@ async function connected<T>(hostId: string, open: Open, budget: number, read: (c
 }
 
 // Do not expose SDK diagnostics. They can include private account data.
-async function scoped<T>(paseo: PaseoApi, scope: CapacityScope, ms: number, read: () => Promise<T | null>) {
+async function scoped<T, S extends CapacityScope>(paseo: PaseoApi, scope: S, ms: number, read: () => Promise<T | null>) {
   const { hostId, agentId } = scope;
   const check = async () => {
     if (agentId) {
@@ -71,7 +72,7 @@ async function scoped<T>(paseo: PaseoApi, scope: CapacityScope, ms: number, read
   }
 }
 
-export function contributeCapacity(server: PluginServerContext, open: Open = openLocal) {
+export function contributeCapacity(server: PluginServerContext, open: Open = openLocal, usage = providerReader()) {
   server.handle(readCapacity, (scope, { paseo }) => scoped(paseo, scope, 16000, async () => {
     const { hostId, agentId } = scope;
     try {
@@ -97,4 +98,6 @@ export function contributeCapacity(server: PluginServerContext, open: Open = ope
     if (page.agentId !== scope.agentId || page.error || page.gap || page.hasNewer) throw new Error();
     return recentSwitches(page.entries, scope.agentId);
   }));
+  server.handle(readProviders, (scope, { paseo }) => scoped(paseo, scope, 10500, usage.providers));
+  server.handle(readStats, (scope, { paseo }) => scoped(paseo, scope, 10500, () => usage.stats(scope.days)));
 }

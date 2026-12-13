@@ -21,12 +21,17 @@ const row = z.object({
   asOf: time,
   until: time,
   windows: z.array(window).max(32),
+  balances: z.array(z.object({
+    unit: z.enum(["credits", "usd", "tokens", "requests"]), remaining: z.number(), reset: time,
+  }).strict()).max(32).optional(),
 }).strict();
 export type CapacityRow = z.infer<typeof row>;
 const reports = z.object({ rows: z.array(row).max(100), partial: z.boolean(), basic: z.boolean() }).strict();
 export type CapacityReports = z.infer<typeof reports>;
 const routing = z.object({
   rows: z.array(row).max(100),
+  observedAt: z.iso.datetime().optional(),
+  routes: z.array(z.object({ agentId: id, account: z.string().max(64) }).strict()).max(10000).optional(),
   destination: z.string().max(64).nullable(),
 }).strict();
 export type AccountRouting = z.infer<typeof routing>;
@@ -50,3 +55,39 @@ function read<T extends z.ZodType>(name: string, data: T) {
 export const readCapacity = read("capacity.usage", reports);
 export const readRouting = read("capacity.routing", routing);
 export const readSwitches = read("capacity.history", history);
+
+const host = scope.extend({ agentId: z.null() });
+const period = host.extend({ days: z.union([z.literal(0), z.literal(7), z.literal(30)]) });
+export type Period = z.infer<typeof period>["days"];
+const amount = z.object({ currency: z.enum(["USD", "CNY"]), value: z.number() }).strict();
+const provider = z.object({
+  label: z.string().min(1).max(48),
+  connected: z.boolean(),
+  balance: z.object({ amounts: z.array(amount).min(1).max(2), available: z.boolean().nullable() }).strict().nullable(),
+}).strict();
+export type Provider = z.infer<typeof provider>;
+const providers = z.object({
+  asOf: z.iso.datetime(), rows: z.array(provider).max(102), partial: z.boolean(),
+}).strict();
+export type Providers = z.infer<typeof providers>;
+const count = z.int().nonnegative();
+const counters = z.object({
+  steps: count, input: count, output: count, reasoning: count, read: count, write: count,
+  cost: z.number().positive().nullable(),
+}).strict();
+export type Counters = z.infer<typeof counters>;
+const stats = z.object({
+  asOf: z.iso.datetime(), partial: z.boolean(), total: counters,
+  sessions: count.nullable(), range: z.object({ from: count, to: count }).strict().nullable(),
+  unpriced: count, models: z.array(counters.extend({ provider: provider.shape.label, model: z.string().max(64) })).max(100),
+}).strict();
+export type Stats = z.infer<typeof stats>;
+
+export const readProviders = defineRpc({ name: "capacity.providers", input: host, output: z.discriminatedUnion("status", [
+  host.extend({ status: z.literal("ok"), data: providers }),
+  host.extend({ status: z.enum(["unavailable", "unsupported", "timeout"]) }),
+]) });
+export const readStats = defineRpc({ name: "capacity.stats", input: period, output: z.discriminatedUnion("status", [
+  period.extend({ status: z.literal("ok"), data: stats }),
+  period.extend({ status: z.enum(["unavailable", "unsupported", "timeout"]) }),
+]) });
