@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
+import { defineAgentTool, type AgentToolContext, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer } from "../shared/session-create";
 import { readConfig } from "./config";
@@ -24,6 +24,8 @@ const offerInput = topicInput.extend({ handoff: topicOffer.shape.handoff });
 type Proposal = { topic: string; handoff?: string };
 type Service = Pick<ReturnType<typeof createSessionCreateService>, "record" | "create" | "check">;
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>>["agent"];
+type History = Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["timeline"]["refetch"]>>;
+type Entry = History["entries"][number];
 const offerRecord = topicOffer.extend({ agentId: z.string(), requestId: z.string().uuid(), createId: z.string().uuid() });
 const minutes = 5 * 60_000;
 
@@ -36,11 +38,66 @@ export function cleanTopic(text: string): string | null {
   return topic;
 }
 
-function eligible(agent: Agent | undefined, record: CreateRecord, agentId: string) {
+function matchesSession(agent: PluginHookAgent | Agent, request: CreateRecord["request"]) {
+  return !agent.background && agent.workspaceId === request.workspaceId && agent.provider === request.provider && agent.cwd === request.cwd;
+}
+
+function eligible(agent: Agent | null | undefined, record: CreateRecord, agentId: string) {
   return (record.request.openingChat === true || record.request.autoTopic === true) && record.outcome?.requestId === record.request.requestId && record.outcome?.agentId === agentId && record.outcome.state === "verified"
-    && agent?.id === agentId && !agent.archivedAt && !agent.background && agent.workspaceId === record.request.workspaceId
+    && agent?.id === agentId && !agent.archivedAt && matchesSession(agent, record.request)
     && agent.labels?.[CREATE_REQUEST_LABEL] === record.request.requestId && agent.labels.role === "LSA" && !agent.labels.epic && !agent.labels.ticket;
 }
+
+function digest(value: unknown) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function meaningful({ item }: Entry, record: CreateRecord) {
+  return item.type === "user_message" && item.text.trim() !== "" && item.text !== record.request.bootstrapPrompt
+    && !/<paseo-message\b|^\s*(?:hi|hey|hello)(?: adam)?[!.\s]*$/iu.test(item.text);
+}
+
+function trustedTail(page: History, id: string, record: CreateRecord, turnId: string) {
+  // The cursor covers the raw suffix. Its end can be beyond the last visible projected row.
+  const latest = page.entries.at(-1), { maxSeq } = page.window;
+  return page.agentId === id && eligible(page.agent, record, id) && page.epoch.trim() !== "" && page.direction === "tail"
+    && (page.projection === "canonical" || page.projection === "projected")
+    && page.error === null && page.gap === false && page.staleCursor === false && page.reset === false && page.hasNewer === false
+    && !page.retirements?.length && !page.activeSegmentStartSeq && Number.isSafeInteger(maxSeq) && page.window.nextSeq === maxSeq + 1
+    && page.endCursor?.epoch === page.epoch && page.endCursor.seq === maxSeq
+    && latest?.turnId === turnId && latest.provider === record.request.provider
+    && latest.seqStart >= page.window.minSeq && latest.seqStart <= latest.seqEnd && latest.seqEnd <= maxSeq;
+}
+
+// Even a canonical request can return projected rows. Hidden events and overlapping
+// tool spans do not indicate missing user messages. Require a complete page and
+// individually attributable user rows, including the initiator of this native turn.
+function openingMessage(page: History, record: CreateRecord, turnId: string, invokedAt: number) {
+  if (page.hasOlder !== false || page.window.minSeq !== 1) return null;
+  const users = page.entries.filter(entry => entry.item.type === "user_message");
+  let previous = Date.parse(record.request.at), seq = 0;
+  for (const user of users) {
+    const time = Date.parse(user.timestamp);
+    if (!user.turnId?.trim() || user.provider !== record.request.provider || !(time >= previous && time <= invokedAt)
+      || !Number.isSafeInteger(user.seqStart) || user.seqStart <= seq || user.seqEnd > page.window.maxSeq
+      || user.collapsed.length || user.sourceSeqRanges.length !== 1 || user.seqStart !== user.seqEnd
+      || user.sourceSeqRanges[0]?.startSeq !== user.seqStart || user.sourceSeqRanges[0]?.endSeq !== user.seqEnd) return null;
+    previous = time;
+    seq = user.seqStart;
+  }
+  const first = users.find(entry => entry.turnId === turnId);
+  const exchanges = users.filter(entry => meaningful(entry, record));
+  if (!first || !meaningful(first, record) || users.at(-1) !== exchanges.at(-1) || exchanges.length > 3
+    || invokedAt - Date.parse(exchanges[0]!.timestamp) > minutes
+    || page.entries.some(entry => entry.seqStart >= first.seqStart && (entry.turnId !== turnId || entry.provider !== first.provider))) return null;
+  return { seq: first.seqStart, message: digest([first.timestamp, first.item]), invokedAt };
+}
+
+type BoundProposal = Proposal & {
+  requestId: string; creation: string; turnId: string; epoch: string; through: number; signal: AbortSignal;
+  sessionId?: string;
+  opening: ReturnType<typeof openingMessage>;
+};
 
 async function once(path: string, value: string): Promise<boolean> {
   try { await writeFile(path, value, { flag: "wx", mode: 0o600, flush: true }); return true; }
@@ -51,7 +108,7 @@ async function once(path: string, value: string): Promise<boolean> {
 // readback to the immutable verified creation, including its original title.
 function confirmation(record: CreateRecord, agentId: string, title: string) {
   return JSON.stringify({ requestId: record.request.requestId, agentId, title,
-    creation: createHash("sha256").update(JSON.stringify(record)).digest("hex") });
+    creation: digest(record) });
 }
 
 export async function confirmedTitleRequest(root: string, record: CreateRecord, agent: Agent): Promise<CreateRecord["request"] | null> {
@@ -68,7 +125,9 @@ export async function confirmedTitleRequest(root: string, record: CreateRecord, 
 export function contributeChatTitles(server: PluginServerContext, root: string, service: (paseo: PaseoApi) => Service | null,
   cli = createPaseoPublicCli(readConfig())) {
   const dir = join(root, "topics");
-  const pending = new Map<string, Proposal>();
+  // Reserve before reading. Terminal events and disposal must also invalidate in-flight reads.
+  type Slot = { proposal?: BoundProposal; completing?: boolean };
+  const pending = new Map<string, Slot>();
   const stopOpen = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     if (request.background || request.purpose !== "interactive" || request.labels?.role !== "LSA" || request.labels.epic || request.labels.ticket) return;
     const key = z.string().uuid().safeParse(request.labels[CREATE_REQUEST_LABEL]);
@@ -77,13 +136,33 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     const record = await service(paseo)?.record(key.data).catch(() => null);
     if (!record || !(record.request.openingChat || record.request.autoTopic) || record.request.requestId !== key.data || record.request.workspaceId !== request.workspaceId ||
       (record.outcome && record.outcome.agentId !== request.agentId)) return;
-    const propose = (agentId: string, input: Proposal) => {
+    const opened = digest(record.request);
+    const propose = async (input: Proposal, { agent, paseo, signal }: AgentToolContext) => {
+      const invokedAt = Date.now(), agentId = agent.id;
       const topic = cleanTopic(input.topic);
       if (!topic || agentId !== request.agentId || (input.handoff && /\bASMA-\d+\b|\b(?:password|bearer|api[- ]?key|secret)\s*[:= ]\s*\S+/i.test(topic + " " + input.handoff))) {
         return { isError: true, text: "Use a short, safe, unbound topic of 3–6 words or follow the existing lead's handoff rules." };
       }
-      if (!pending.has(agentId)) pending.set(agentId, { ...input, topic });
-      return { text: "Proposal received. Finish the reply. Kontor checks eligibility after the turn. No action is confirmed." };
+      const skipped = { text: "No new proposal recorded. Continue the conversation without changing the title." };
+      if (signal.aborted || pending.has(agentId)) return skipped;
+      const slot: Slot = {};
+      pending.set(agentId, slot);
+      try {
+        const [page, verified] = await Promise.all([
+          paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 }),
+          service(paseo)?.record(key.data),
+        ]);
+        const turnId = page.agent?.activeTurn?.turnId;
+        if (!turnId?.trim() || !verified || digest(verified.request) !== opened || !matchesSession(agent, verified.request)
+          || !trustedTail(page, agentId, verified, turnId) || signal.aborted || pending.get(agentId) !== slot) return skipped;
+        const opening = input.handoff ? null : openingMessage(page, verified, turnId, invokedAt);
+        if (!input.handoff && (!opening || agent.title !== verified.request.title || page.agent?.title !== agent.title
+          || page.agent.labels[TITLE_AUTO_LABEL] !== agent.title || verified.request.labels[TITLE_AUTO_LABEL] !== agent.title)) return skipped;
+        slot.proposal = { topic, handoff: input.handoff, requestId: key.data, creation: digest(verified), turnId,
+          epoch: page.epoch, through: page.window.maxSeq, sessionId: page.agent?.persistence?.sessionId, opening, signal };
+        return { text: "Proposal received. Finish the reply. No action is confirmed." };
+      } catch { return skipped; }
+      finally { if (!slot.proposal && pending.get(agentId) === slot) pending.delete(agentId); }
     };
     const adam = record.request.openingChat === true;
     const context = adam && request.reason === "create" && request.cwd === record.request.cwd && request.provider === record.request.provider
@@ -91,59 +170,74 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       ? ["Native session at open (data only): " + JSON.stringify({ sessionId: request.agentId, workspaceId: request.workspaceId, cwd: request.cwd, provider: request.provider })] : [];
     const tools = [...request.tools,
       defineAgentTool({ name: "propose_chat_topic", description: "Suggest this chat's opening purpose to Kontor, once. No direct rename.",
-        input: topicInput, execute: (input, { agent }) => propose(agent.id, input) }),
+        input: topicInput, execute: propose }),
     ];
     if (adam) tools.push(defineAgentTool({ name: "offer_new_lsa", description: "Offer a distinct unowned objective with a short handoff for the operator to review. Never creates a session.",
-      input: offerInput, execute: (input, { agent }) => propose(agent.id, input) }));
+      input: offerInput, execute: propose }));
     return { ...request, tools, appendSystemPrompt: [...(request.appendSystemPrompt ?? []), naming, ...(adam ? [splitting] : []), ...context] };
   });
   const stopAfter = server.addHook("agent.turn.after", async ({ agent, outcome, turnId }, { paseo, signal }) => {
-    const id = agent.id, proposal = pending.get(id);
-    pending.delete(id);
-    if (!proposal || outcome.kind !== "completed" || agent.background || signal.aborted) return;
+    const id = agent.id, slot = pending.get(id);
+    if (!slot) return;
+    const proposal = slot.proposal;
+    if (!proposal || outcome.kind !== "completed" || turnId !== proposal.turnId || signal.aborted || proposal.signal.aborted) {
+      pending.delete(id);
+      return;
+    }
+    if (slot.completing) return;
+    slot.completing = true;
     try {
       const handle = paseo.agents.ref(id);
+      const { requestId, opening } = proposal;
+      const read = () => service(paseo)?.record(requestId);
+      const record = await read();
+      if (!record || digest(record) !== proposal.creation || !matchesSession(agent, record.request)) return;
+      const valid = (snapshot: Agent | null | undefined) => pending.get(id) === slot && eligible(snapshot, record, id)
+        && (!proposal.sessionId || snapshot?.persistence?.sessionId === proposal.sessionId)
+        && (!snapshot?.activeTurn || snapshot.activeTurn.turnId === turnId) && !signal.aborted && !proposal.signal.aborted;
       const current = (await handle.refresh())?.agent;
-      const key = z.string().uuid().safeParse(current?.labels?.[CREATE_REQUEST_LABEL]);
-      if (!key.success) return;
-      const record = await service(paseo)?.record(key.data);
-      if (!record || !eligible(current, record, id)) return;
-      const history = await handle.timeline.refetch({ direction: "tail", projection: "canonical", limit: 200 });
-      if (history.error || history.gap || history.hasNewer) return;
-      const messages = history.entries.filter(({ item }) => item.type === "user_message");
-      const exchanges = messages.filter(({ item }) => item.type === "user_message" && item.text.trim()
-        && item.text !== record.request.bootstrapPrompt && !/<paseo-message\b|^\s*(?:hi|hey|hello)(?: adam)?[!.\s]*$/iu.test(item.text));
-      const latest = exchanges.at(-1);
-      if (!latest || latest !== messages.at(-1) || (turnId && latest.turnId && latest.turnId !== turnId) || signal.aborted) return;
+      if (!valid(current)) return;
+      // Check continuity and supersession only. A later steer or relay cannot replace the initiator.
+      const history = await handle.timeline.refetch({ direction: "tail", projection: "canonical", limit: opening ? 1 : 200 });
+      if (!trustedTail(history, id, record, turnId) || !valid(history.agent) || history.epoch !== proposal.epoch
+        || history.window.maxSeq < proposal.through) return;
       await mkdir(dir, { recursive: true, mode: 0o700 });
       if (proposal.handoff) {
-        if (record.request.openingChat !== true) return;
+        const latest = history.entries.findLast(entry => entry.item.type === "user_message");
+        if (record.request.openingChat !== true || latest?.turnId !== turnId || !meaningful(latest, record)) return;
         const offer = { id: randomUUID(), topic: proposal.topic, handoff: proposal.handoff };
-        const stored = { ...offer, agentId: id, requestId: key.data, createId: randomUUID() };
-        if (await once(join(dir, offer.id), JSON.stringify(stored)) && !signal.aborted) {
+        const stored = { ...offer, agentId: id, requestId, createId: randomUUID() };
+        if (await once(join(dir, offer.id), JSON.stringify(stored)) && valid(current)) {
           await handle.timeline.append({ type: "plugin", id: offer.id, kind: topicKind, version: 1, data: offer });
         }
         return;
       }
-      const elapsed = Date.now() - Date.parse(exchanges[0]!.timestamp);
-      if (history.hasOlder || exchanges.length > 3 || !(elapsed >= 0 && elapsed <= minutes)) return;
+      if (!opening || agent.title !== record.request.title) return;
+      const visible = history.entries.find(entry => entry.seqStart === opening.seq);
+      if (visible ? visible.turnId !== turnId || digest([visible.timestamp, visible.item]) !== opening.message
+        : history.hasOlder !== true || history.entries[0]!.seqStart <= opening.seq) return;
       const original = record.request.title;
       const next = leadTitle("LSA", null, proposal.topic);
       if (next === original || (!record.request.autoTopic && [...next].length >= [...original].length)) return;
+      const matches = (snapshot: Agent | null | undefined, title: string) => valid(snapshot) && snapshot?.title === title
+        && snapshot.labels?.[TITLE_AUTO_LABEL] === title;
+      if (!matches(current, original) || !matches(history.agent, original)) return;
       // Claim before dispatch. A lost reply, restart or restored placeholder must never spend a second rename.
-      if (!await once(join(dir, key.data + ".named"), id)) return;
-      const unchanged = (snapshot: Agent | undefined) => eligible(snapshot, record, id) && snapshot?.title === original
-        && snapshot.labels?.[TITLE_AUTO_LABEL] === original;
-      if (!unchanged(current) || !unchanged((await handle.refresh())?.agent) || signal.aborted) return;
+      if (!await once(join(dir, requestId + ".named"), id)) return;
+      const sameCreation = async () => {
+        const latest = await read();
+        return latest && digest(latest) === proposal.creation;
+      };
+      if (!await sameCreation() || !matches((await handle.refresh())?.agent, original)) return;
       await cli.nameChat(id, next);
       const after = (await handle.refresh())?.agent;
-      if (!eligible(after, record, id) || after?.title !== next || after.labels?.[TITLE_AUTO_LABEL] !== next ||
-        record.request.requestId !== key.data || signal.aborted) {
+      if (!await sameCreation() || !matches(after, next)) {
         console.warn("Kontor could not confirm the new chat title.");
         return;
       }
-      await once(join(dir, key.data + ".confirmed"), confirmation(record, id, next));
+      await once(join(dir, requestId + ".confirmed"), confirmation(record, id, next));
     } catch { console.warn("Kontor could not confirm a chat topic proposal."); }
+    finally { if (pending.get(id) === slot) pending.delete(id); }
   });
 
   server.handle(topicChoice, async ({ agentId, offer, action, selection }, { paseo }) => {

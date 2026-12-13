@@ -1,7 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { confirmedTitleRequest, cleanTopic, contributeChatTitles } from "../server/chat-title";
 import { createPaseoPublicCli } from "../server/paseo-cli";
@@ -14,23 +15,43 @@ const topic = "test one-click chat";
 const next = "LSA • ADHOC • TEST ONE-CLICK CHAT";
 const handoff = "Keep existing permissions. Decide how to report stale PRs.";
 const selection = { projectId: "adam", provider: "codex", model: "test", effort: null, modeId: null };
-const message = (text: string, age = 1000) => ({
-  timestamp: new Date(Date.now() - age).toISOString(), turnId: "turn", item: { type: "user_message", text },
+const message = (text: string, age = 1000, turnId = "turn") => ({
+  timestamp: new Date(Date.now() - age).toISOString(), turnId, item: { type: "user_message", text } as AgentTimelineItem,
+});
+const tool = (seq: number, name = "read"): AgentTimelineItem => ({
+  type: "tool_call", callId: String(seq), name, detail: { type: "plain_text" }, status: "completed", error: null,
 });
 const dirs: string[] = [];
-afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
 
 async function setup(title = placeholder, provider = "codex") {
   const root = await mkdtemp(join(tmpdir(), "kontor-topic-"));
   dirs.push(root);
-  const agent = { id, title, workspaceId: "desk", provider, labels: { role: "LSA", "title.auto": title, "create.request": requestId } };
-  const record = { request: { requestId, title, labels: { ...agent.labels }, provider, cwd: "/fixture", workspaceId: "desk", openingChat: true, autoTopic: title === placeholder, bootstrapPrompt: "Bootstrap" },
+  const agent = { id, title, workspaceId: "desk", cwd: "/fixture", provider, background: false, archivedAt: null,
+    labels: { role: "LSA", "title.auto": title, "create.request": requestId } };
+  const record = { request: { requestId, title, labels: { ...agent.labels }, provider, cwd: "/fixture", workspaceId: "desk",
+    at: new Date(Date.now() - 600000).toISOString(), openingChat: true, autoTopic: title === placeholder, bootstrapPrompt: "Bootstrap" },
     outcome: { requestId, agentId: id, state: "verified" } };
   const read = vi.fn().mockImplementation(async key => key === requestId ? record : null);
   const create = vi.fn().mockResolvedValue({ state: "verified", agentId: "created" }), check = vi.fn();
-  const refresh = vi.fn(async () => ({ agent: structuredClone(agent) }));
-  const entries = [message("Bootstrap"), message("hi Adam"), message("Lest check if one click LSA"), message("Does New chat open with my defaults?")];
-  const refetch = vi.fn().mockResolvedValue({ entries }), append = vi.fn();
+  const native = { persistence: { provider, sessionId: "native" },
+    activeTurn: { turnId: "turn", startedAt: new Date(Date.now() - 1000).toISOString() } as { turnId: string; startedAt: string } | null };
+  const snapshot = () => structuredClone({ ...agent, ...native });
+  const refresh = vi.fn(async () => ({ agent: snapshot() }));
+  const entries = [message("Bootstrap", 4000, "boot"), message("hi Adam", 3000, "hello"),
+    message("Lest check if one click LSA", 2000, "clarify"), message("Does New chat open with my defaults?")];
+  function page(limit = 200) {
+    const rows = entries.map((entry, i) => ({ ...entry, provider, seqStart: i + 1, seqEnd: i + 1,
+      sourceSeqRanges: [{ startSeq: i + 1, endSeq: i + 1 }], collapsed: [] }));
+    return { agentId: id, agent: snapshot(), projection: "projected", epoch: "epoch", direction: "tail",
+      endCursor: { epoch: "epoch", seq: rows.length }, activeSegmentStartSeq: 0, retirements: [],
+      window: { minSeq: 1, maxSeq: rows.length, nextSeq: rows.length + 1 }, entries: rows.slice(-limit),
+      hasOlder: rows.length > limit, hasNewer: false, gap: false, reset: false, staleCursor: false, error: null };
+  }
+  const refetch = vi.fn().mockImplementation(async ({ limit }) => page(limit)), append = vi.fn();
   const ctx = { paseo: { agents: { ref: () => ({ refresh, timeline: { refetch, append } }) } }, signal: new AbortController().signal };
   const update = vi.fn(async (_command: string, args: string[]) => { agent.title = args[4]!; agent.labels["title.auto"] = agent.title; return "{}"; });
   const cleanup = vi.fn(), addHook = vi.fn((_name: string, _fn: Function) => cleanup), handle = vi.fn();
@@ -43,17 +64,23 @@ async function setup(title = placeholder, provider = "codex") {
   const dispose = install();
   const hook = (name: string) => addHook.mock.calls.find(([key]) => key === name)![1];
   const open = (changes = {}) => hook("agent.open.before")({ request: { ...agent, agentId: id, purpose: "interactive", tools: [], appendSystemPrompt: ["Earlier"], ...changes } }, ctx);
-  const propose = async (input = { topic } as { topic: string; handoff?: string }) => {
+  // Neither native hook agents nor the tool input carry the current turn or the creation labels.
+  const hookAgent = () => ({ id, provider, title: agent.title, background: false, cwd: "/fixture", workspaceId: "desk", parentAgentId: null, metadata: {} });
+  const propose = async (input = { topic } as { topic: string; handoff?: string }, changes = {}) => {
     const result = await open();
     const tool = result.tools[input.handoff ? 1 : 0];
     expect(tool.name).toBe(input.handoff ? "offer_new_lsa" : "propose_chat_topic");
-    return tool.execute(tool.input.parse(input), { agent, ...ctx });
+    return tool.execute(tool.input.parse(input), { agent: hookAgent(), ...ctx, ...changes });
   };
-  const fire = (kind = "completed") => hook("agent.turn.after")({ agent, turnId: "turn", outcome: { kind } }, ctx);
+  const terminalHook = () => hook("agent.turn.after");
+  const fire = (kind = "completed", turnId: string | null = "turn", changes = {}, after = terminalHook()) => {
+    if (native.activeTurn?.turnId === turnId) native.activeTurn = null;
+    return after({ agent: hookAgent(), turnId, outcome: { kind } }, { ...ctx, ...changes });
+  };
   const choose = (action: string, changes = {}) => handle.mock.calls[0]![1](topicChoice.input.parse({
     agentId: id, offer: append.mock.calls[0]![0].data, action, ...(action === "start" ? { selection } : {}), ...changes,
   }), ctx);
-  return { root, agent, open, propose, fire, choose, record, read, refresh, refetch, entries, append, update, create, check, dispose, install, cleanup };
+  return { root, agent, native, page, open, propose, fire, terminalHook, choose, record, read, refresh, refetch, entries, append, update, create, check, dispose, install, cleanup };
 }
 
 describe("opening topics", () => {
@@ -62,7 +89,7 @@ describe("opening topics", () => {
     const open = await s.open();
     expect(open.appendSystemPrompt[0]).toBe("Earlier");
     expect(open.appendSystemPrompt[1]).toContain("same conversation for refinements");
-    await s.fire();
+    await s.fire("completed", "earlier");
     expect(s.update).not.toHaveBeenCalled();
     await s.propose();
     await Promise.all([s.fire(), s.fire()]);
@@ -70,6 +97,7 @@ describe("opening topics", () => {
     s.dispose();
     expect(s.cleanup).toHaveBeenCalledTimes(2);
     s.install();
+    s.native.activeTurn = { turnId: "turn", startedAt: s.entries.at(-1)!.timestamp };
     s.agent.title = s.agent.labels["title.auto"] = placeholder;
     await s.propose();
     await s.fire();
@@ -80,26 +108,10 @@ describe("opening topics", () => {
     for (const [name, change, expected] of [["I WANT TO TEST THE NEW ONE CLICK LSA", false, 1], ["CHAT TEST", false, 0], [placeholder, true, 0]] as const) {
       const s = await setup(leadTitle("LSA", null, name === placeholder ? openingTopic(requestId) : name));
       await s.propose();
-      if (change) s.refetch.mockImplementationOnce(async () => { s.agent.title = "Manual"; return { entries: s.entries }; });
+      if (change) s.agent.title = "Manual";
       await s.fire();
       expect(s.update).toHaveBeenCalledTimes(expected);
     }
-  });
-
-  it("skips expired, incomplete, unrelated or late history, greetings, relays and failed turns", async () => {
-    const s = await setup();
-    for (const history of [{ entries: [message("something", 300001)] }, { entries: [message("hello")] },
-      { entries: [message("Bootstrap")] }, { entries: [message("hi there <paseo-message>")] },
-      { entries: [{ ...message("task"), turnId: "stale" }] }, { entries: Array(4).fill(message("task")) },
-      ...["error", "gap", "hasOlder", "hasNewer"].map(key => ({ entries: s.entries, [key]: true }))]) {
-      s.refetch.mockResolvedValueOnce(history);
-      await s.propose();
-      await s.fire();
-    }
-    await s.propose();
-    await s.fire("failed");
-    await s.fire();
-    expect(s.update).not.toHaveBeenCalled();
   });
 
   it("never attaches to unrelated sessions or renames an unverified or promoted lead", async () => {
@@ -115,6 +127,7 @@ describe("opening topics", () => {
     s.record.outcome.state = "unknown";
     await s.fire();
     s.record.outcome.state = "verified";
+    s.native.activeTurn = { turnId: "turn", startedAt: s.entries.at(-1)!.timestamp };
     await s.propose();
     Object.assign(s.agent.labels, { epic: "ASMA-100" });
     await s.fire();
@@ -128,7 +141,226 @@ describe("opening topics", () => {
   });
 });
 
+describe("opening evidence at tool invocation", () => {
+  const relay = 'forwarded <paseo-message kind="agent-message" />';
+  const now = Date.parse("2026-01-01T12:00:00.000Z");
+  async function opening(age = 18000) {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    const s = await setup();
+    s.entries.splice(0, s.entries.length, message("Plan a garden", age));
+    s.native.activeTurn!.startedAt = s.entries[0]!.timestamp;
+    return s;
+  }
+
+  it.each(["long", "busy", "relay", "same-turn steering", "all"])("retains the initiating message across %s", async scenario => {
+    const s = await opening();
+    await s.propose();
+    expect(s.refetch).toHaveBeenCalledOnce();
+    expect(s.update).not.toHaveBeenCalled();
+    if (scenario === "long" || scenario === "all") vi.setSystemTime(now + 850000);
+    if (scenario === "busy" || scenario === "all") {
+      for (let i = 0; i < 220; i++) s.entries.push({ ...message(""), item: tool(i) });
+    }
+    if (scenario === "same-turn steering" || scenario === "all") s.entries.push(message("Include the terrace"));
+    if (scenario === "relay" || scenario === "all") s.entries.push(message(relay));
+    await s.fire();
+    expect(s.update).toHaveBeenCalledOnce();
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toMatchObject({ title: next });
+  });
+
+  it("keeps a projected opening with a hidden prefix, overlapping spans and an invisible raw suffix", async () => {
+    const s = await opening(17944);
+    const first = s.page();
+    const row = (seqStart: number, seqEnd: number, age: number, item: AgentTimelineItem) => ({
+      ...message("", age), item, provider: "codex", seqStart, seqEnd, sourceSeqRanges: [{ startSeq: seqStart, endSeq: seqEnd }],
+      collapsed: seqStart === seqEnd ? [] : [item.type === "tool_call" ? "tool_lifecycle" : "assistant_merge"],
+    });
+    const reply = { type: "assistant_message", text: "Checking" } as const;
+    const rows = [row(14, 14, 17944, { type: "user_message", text: "Plan a garden" }), row(15, 17, 12000, reply),
+      row(18, 18, 9000, tool(18)), row(19, 22, 7000, reply), row(23, 24, 0, tool(23, "propose_chat_topic"))];
+    const projected = (maxSeq: number) => ({ ...first, entries: rows.slice(), window: { minSeq: 1, maxSeq, nextSeq: maxSeq + 1 },
+      startCursor: { epoch: "epoch", seq: 14 }, endCursor: { epoch: "epoch", seq: maxSeq } });
+    s.refetch.mockResolvedValueOnce(projected(26));
+    await s.propose();
+    for (let i = 0; i < 177; i++) rows.push(row(27 + 2 * i, 30 + 2 * i, -i * 1000, tool(27 + i)));
+    const elapsed = 1203234 - 17944;
+    rows.push(row(504, 565, -elapsed, reply));
+    expect(rows).toHaveLength(183);
+    vi.setSystemTime(now + elapsed);
+    s.refetch.mockImplementationOnce(async ({ limit }) => ({ ...projected(571), entries: rows.slice(-limit), hasOlder: limit < rows.length,
+      agent: s.page().agent, startCursor: { epoch: "epoch", seq: rows.at(-limit)!.seqStart } }));
+    await s.fire();
+    expect(s.update).toHaveBeenCalledOnce();
+  });
+
+  it("uses the third meaningful exchange at exactly five minutes, even if proof reads take time", async () => {
+    const s = await opening();
+    s.entries.unshift(message("hello", 350000, "hello"), message("One", 300000, "one"), message("Two", 220000, "two"));
+    s.refetch.mockImplementationOnce(async () => { vi.setSystemTime(now + 20000); return s.page(); });
+    await s.propose();
+    await s.fire();
+    expect(s.update).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["late", () => [message("ask", 300001)]], ["greeting", () => [message("hello")]], ["bootstrap", () => [message("Bootstrap")]],
+    ["relay", () => [message(relay)]], ["relay initiating steering", () => [message(relay), message("steer")]],
+    ["earlier human then relay", () => [message("ask", 5000, "other"), message(relay)]],
+    ["unrelated turn", () => [message("ask", 1000, "prior")]], ["missing native turn", () => [message("ask", 1000, "")]],
+    ["four exchanges", () => ["one", "two", "three", "turn"].map(turn => message("ask", 1000, turn))],
+    ["future", () => [message("ask", -1)]], ["older than creation", () => [message("ask", 700000)]],
+  ] as const)("rejects %s before completion", async (_, history) => {
+    const s = await opening();
+    s.entries.splice(0, s.entries.length, ...history());
+    await s.propose();
+    await s.fire();
+    expect(s.update).not.toHaveBeenCalled();
+  });
+
+  it.each(["error", "gap", "reset", "staleCursor", "hasOlder", "hasNewer", "agent", "active", "provider", "timestamp",
+    "projection", "turn", "sequence", "omission", "epoch", "agentId", "missing flags", "read failure", "retired", "segment", "truncated",
+    "cursor", "merged user", "unattributed user"])("requires trustworthy %s evidence", async problem => {
+    const s = await opening();
+    const page = s.page(), row = page.entries[0]!;
+    if (problem === "agent") page.agent.id = "another";
+    else if (problem === "active") page.agent.activeTurn = null;
+    else if (problem === "provider") row.provider = "other";
+    else if (problem === "timestamp") row.timestamp = "unreadable";
+    else if (problem === "projection") page.projection = "unknown";
+    else if (problem === "turn") page.agent.activeTurn!.turnId = "different";
+    else if (problem === "sequence") row.seqStart = 0;
+    else if (problem === "omission") page.window.maxSeq++;
+    else if (problem === "retired") Object.assign(page, { retirements: [{ seq: 3, retireFromSeq: 1 }] });
+    else if (problem === "segment") page.activeSegmentStartSeq = 2;
+    else if (problem === "truncated") page.window.minSeq = 2;
+    else if (problem === "cursor") page.endCursor.seq--;
+    else if (problem === "merged user") Object.assign(row, { collapsed: ["identity"] });
+    else if (problem === "unattributed user") row.sourceSeqRanges = [];
+    else if (problem === "epoch") page.epoch = "";
+    else if (problem === "agentId") page.agentId = "other";
+    else if (problem === "missing flags") Object.assign(page, { gap: undefined });
+    else Object.assign(page, { [problem]: true });
+    if (problem === "read failure") s.refetch.mockRejectedValueOnce(new Error("offline"));
+    else s.refetch.mockResolvedValueOnce(page);
+    await s.propose();
+    await s.fire();
+    expect(s.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects model-supplied timing and turn identity", async () => {
+    const s = await opening();
+    const tool = (await s.open()).tools[0];
+    expect(tool.input.safeParse({ topic, turnId: "turn", timestamp: now }).success).toBe(false);
+  });
+
+  it.each(["failed", "canceled", "null turn", "wrong turn", "new turn", "newer completed", "gap", "rewound", "abort", "tool abort",
+    "creation", "workspace", "session", "changed message", "cwd", "provider", "request label", "title label", "manual", "archived"])("does not spend a rename on %s", async problem => {
+    const s = await opening();
+    const controller = new AbortController();
+    await s.propose({ topic }, { signal: controller.signal });
+    if (problem === "new turn") s.native.activeTurn!.turnId = "new";
+    if (problem === "newer completed") s.entries.push(message("unrelated", 0, "new"));
+    if (problem === "gap") s.refetch.mockResolvedValueOnce({ ...s.page(), gap: true });
+    if (problem === "rewound") s.refetch.mockResolvedValueOnce({ ...s.page(), epoch: "new" });
+    const terminal = new AbortController();
+    if (problem === "abort") terminal.abort();
+    if (problem === "tool abort") controller.abort();
+    if (problem === "creation") s.record.request.at = new Date(now - 400000).toISOString();
+    if (problem === "workspace") s.agent.workspaceId = "other";
+    if (problem === "session") s.native.persistence.sessionId = "replaced";
+    if (problem === "changed message") s.entries[0]!.item = { type: "user_message", text: "Different message" };
+    if (problem === "cwd") s.agent.cwd = "/other";
+    if (problem === "provider") s.agent.provider = "other";
+    if (problem === "request label") s.agent.labels["create.request"] = "other";
+    if (problem === "title label") s.agent.labels["title.auto"] = "changed";
+    if (problem === "manual") s.agent.title = "manual";
+    if (problem === "archived") Object.assign(s.agent, { archivedAt: "today" });
+    await s.fire(["failed", "canceled"].includes(problem) ? problem : "completed",
+      problem === "null turn" ? null : problem === "wrong turn" ? "wrong" : "turn",
+      { signal: terminal.signal });
+    await s.fire();
+    expect(s.update).not.toHaveBeenCalled();
+  });
+
+  it("does not resurrect a canceled turn when a slow proposal finishes", async () => {
+    const s = await opening();
+    const page = s.page();
+    s.refetch.mockImplementationOnce(async () => { await s.fire("canceled"); return page; });
+    await s.propose();
+    await s.fire();
+    expect(s.update).not.toHaveBeenCalled();
+  });
+
+  it("invalidates a completion that is still reading when cancellation arrives", async () => {
+    const s = await opening();
+    await s.propose();
+    s.refetch.mockImplementationOnce(async () => { await s.fire("canceled"); return s.page(); });
+    await s.fire();
+    expect(s.update).not.toHaveBeenCalled();
+  });
+
+  it("cannot capture a replacement creation or use unverified evidence after it settles", async () => {
+    for (const change of ["replacement", "unknown", "manual"]) {
+      const s = await opening();
+      const { tools } = await s.open();
+      const hookAgent = { id, provider: "codex", title: placeholder, cwd: "/fixture", workspaceId: "desk", background: false };
+      if (change === "replacement") s.record.request.at = new Date(now - 20000).toISOString();
+      if (change === "unknown") s.record.outcome.state = "unknown";
+      if (change === "manual") s.agent.title = "manual";
+      await tools[0].execute({ topic }, { agent: hookAgent, signal: new AbortController().signal,
+        paseo: { agents: { ref: () => ({ timeline: { refetch: s.refetch } }) } } });
+      s.record.outcome.state = "verified";
+      s.agent.title = placeholder;
+      await s.fire();
+      expect(s.update).not.toHaveBeenCalled();
+    }
+  });
+
+  it("rechecks title and creation just before dispatch and before confirming", async () => {
+    for (const race of ["manual", "creation", "after", "label"]) {
+      const s = await opening();
+      await s.propose();
+      let reads = 0;
+      s.refresh.mockImplementation(async () => {
+        reads++;
+        if (race === "manual" && reads === 2) s.agent.title = "manual";
+        if (race === "creation" && reads === 1) s.record.request.at = new Date(now).toISOString();
+        if (race === "after" && s.update.mock.calls.length) s.record.request.at = new Date(now).toISOString();
+        if (race === "label" && s.update.mock.calls.length) s.agent.labels["title.auto"] = "other";
+        return { agent: s.page().agent };
+      });
+      await s.fire();
+      expect(s.update).toHaveBeenCalledTimes(["after", "label"].includes(race) ? 1 : 0);
+      expect(await readdir(join(s.root, "topics")).catch(() => [])).not.toContain(requestId + ".confirmed");
+    }
+  });
+
+  it("claims only one attempt across competing tool calls and completion deliveries", async () => {
+    const s = await opening();
+    await Promise.all([s.propose(), s.propose({ topic: "second proposed topic" })]);
+    const original = s.terminalHook();
+    s.install();
+    await s.propose();
+    await Promise.all([s.fire("completed", "turn", {}, original), s.fire(), s.fire()]);
+    expect(s.update).toHaveBeenCalledOnce();
+    expect((await readdir(join(s.root, "topics"))).sort()).toEqual([requestId + ".confirmed", requestId + ".named"]);
+  });
+});
+
 describe("separate objective", () => {
+  it("offers a separate topic after an expired name, even with a truncated opening", async () => {
+    const s = await setup();
+    s.entries.splice(0, s.entries.length, message("previous", 360000, "prior"), message("different objective"));
+    await s.propose();
+    s.entries.push(...Array.from({ length: 220 }, (_, index) => ({ ...message(""), item: tool(index) })));
+    s.entries.push(message("another objective"));
+    await s.propose({ topic: "Review stale PRs", handoff });
+    await s.fire();
+    expect(s.append).toHaveBeenCalledOnce();
+    expect(s.update).not.toHaveBeenCalled();
+  });
+
   async function offered() {
     const s = await setup();
     s.entries.push(...Array(5).fill(message("next discussion")));
