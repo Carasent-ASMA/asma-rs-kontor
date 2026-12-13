@@ -94,7 +94,22 @@ describe("existing workspace resolution", () => {
   it.each(["DESK • PR REVIEW", "DESK • TICKETS", "DESK • QSW", "DESK • OTHER", "ESW • TEST-1", "ESW • legacy"])
   ("never infers Adam from an ADHOC workspace inside %s", projectDisplayName => {
     expect(folderWorkspace([workspace({ projectDisplayName, title: "ADHOC" })], path)).toBeNull();
+  });
+
+  it.each(["DESK • PR REVIEW", "DESK • TICKETS", "DESK • QSW", "DESK • OTHER", "RSW • TEST-1", "TSW • TEST-1"])
+  ("keeps reserved project %s out of ordinary root placement", projectDisplayName => {
     expect(folderWorkspace([workspace({ projectDisplayName })], path)).toBeNull();
+  });
+
+  it("admits an ordinary root in an ESW project without treating its workspaces as ordinary by default", () => {
+    const root = workspace({ projectCustomName: "ESW • TEST-0001", title: "Plan the garden" });
+    expect(folderWorkspace([root], path)).toBe(root);
+    expect(folderWorkspace([root, workspace({ id: "other" })], path)).toBeNull();
+    for (const title of ["ADHOC", "LSA", "ESW • TEST-1", "ECP • TEST-1", "TSW • TEST-2", "RSW • TEST-3"])
+      expect(folderWorkspace([{ ...root, title }], path)).toBeNull();
+    for (const patch of [{ projectRootPath: "/fixture" }, { worktreeSlug: "worker" }, { parentWorkspaceId: "parent" },
+      { internal: true }, { background: true }, { setupStatus: "failed" }, { archivingAt: "now" }])
+      expect(folderWorkspace([{ ...root, ...patch } as PaseoWorkspace], path)).toBeNull();
   });
 
   it.each(["ADHOC", "LSA", "TPM", "ADAM", "QSW • TEST-1", "ECP • TEST-1", "TSW • TEST-2 • topic",

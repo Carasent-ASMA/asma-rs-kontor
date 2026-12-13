@@ -463,14 +463,31 @@ const byTestID = (tree: EditorElement[], testID: string) => walkTree(tree).find(
 
 describe("useSessionOperations title editor", () => {
   /** Opens the editor from the menu, then draws its captured element on a fresh renderer like the picker tests. */
-  const openEditor = (h: { render: () => Ops }) => {
-    action(h.render(), A, "rename").perform();
+  const openEditor = (h: { render: () => Ops }, source: DirectoryEntry = A) => {
+    action(h.render(), source, "rename").perform();
     const element = layer(h.render())!;
     expect((element.type as { name?: string }).name).toBe("TitleEditor");
-    expect(element.props.source).toBe(A);
+    expect(element.props.source).toBe(source);
     harness.fresh();
     return () => harness.current.render(() => (element.type as (props: unknown) => unknown)(element.props)) as unknown as EditorElement[];
   };
+
+  it.each(["LSA • ADHOC", "SWE • ASMA-123", "AUD • TEST-0001"])("shows %s outside the editable topic and preserves the exact identifiers", async identity => {
+    const rename = host.rpc["sessions.rename"] = vi.fn(async (input: { title: string }) => ({ ...input, serverId: "srv-1" }));
+    const source = { ...A, title: identity + " • Garden • Plans" };
+    const draw = openEditor(await mount(), source);
+    const tree = draw();
+    expect(byTestID(tree, "session-title-identity").props.children).toBe(identity);
+    const input = byTestID(tree, "session-title-input");
+    expect(input.props.value).toBe("Garden • Plans");
+    expect(input.props.maxLength).toBe(2000 - identity.length - 3);
+    input.props.onChangeText("  ");
+    expect(byTestID(draw(), "session-title-save").props.disabled).toBe(true);
+    input.props.onChangeText("  Spring • Hage  ");
+    byTestID(draw(), "session-title-save").props.onPress();
+    expect(rename).toHaveBeenCalledExactlyOnceWith({ agentId: A.id, expectedTitle: source.title, title: identity + " • Spring • Hage" });
+    await settle();
+  });
 
   it("opens prefilled and focused, saves through the host's verified rename, and confirms only the saved title", async () => {
     const rename = host.rpc["sessions.rename"] = vi.fn(async (input: { agentId: string; expectedTitle: string; title: string }) =>

@@ -5,8 +5,8 @@ import { useEffect, useRef, useState, type ComponentRef } from "react";
 import { Pressable, Text, View } from "react-native";
 import { Modal, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
-import { readCreateOptions, type CreateOptions } from "../shared/session-create";
-import { renameSession, titleProblem } from "../shared/session-rename";
+import { readCreateOptions, TITLE_SEPARATOR, type CreateOptions } from "../shared/session-create";
+import { manualTitleProblem, renameSession, titlePrefix, titleProblem } from "../shared/session-rename";
 import { readSwitchCapability, switchProvider } from "../shared/session-switch";
 import type { NavigatorCapability, SummaryRevision } from "../shared/session-navigator";
 import { ModelPicker, type PickedModel } from "./model-picker";
@@ -115,7 +115,9 @@ function SwitchSheet({ source, colors, compact, onDone, onSwitched }: { source: 
  */
 function TitleEditor({ source, colors, onDone, onSaved }: { source: DirectoryEntry; colors: Colors; onDone: () => void; onSaved: (title: string) => void }) {
   const rename = useRpc(renameSession);
-  const [draft, setDraft] = useState(source.title);
+  const prefix = titlePrefix(source.title);
+  const identity = prefix.slice(0, -TITLE_SEPARATOR.length);
+  const [draft, setDraft] = useState(source.title.slice(prefix.length));
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   // A ref guards the tick before state lands, so Enter and a tap in the same moment send one save, never two.
@@ -129,13 +131,14 @@ function TitleEditor({ source, colors, onDone, onSaved }: { source: DirectoryEnt
     const timer = setTimeout(() => inputRef.current?.focus(), 60);
     return () => clearTimeout(timer);
   }, []);
-  const problem = titleProblem(draft);
+  const title = prefix ? prefix + draft.trim() : draft;
+  const problem = titleProblem(draft) ?? manualTitleProblem(source.title, title);
   const save = () => {
     if (inFlight.current || closed.current) return;
     if (problem) { setError(problem); return; }
     inFlight.current = true;
     setSaving(true);
-    rename({ agentId: source.id, expectedTitle: source.title, title: draft }).then((verified) => { if (!closed.current) onSaved(verified.title); },
+    rename({ agentId: source.id, expectedTitle: source.title, title }).then((verified) => { if (!closed.current) onSaved(verified.title); },
       (cause: unknown) => { if (!closed.current) { inFlight.current = false; setSaving(false); setError(failure(cause)); } });
   };
   const button = (testID: string, label: string, spoken: string, onPress: () => void, disabled = false) => <Pressable key={testID} testID={testID}
@@ -146,7 +149,9 @@ function TitleEditor({ source, colors, onDone, onSaved }: { source: DirectoryEnt
   </Pressable>;
   return <Modal title="Change title" open onOpenChange={(open) => { if (!open) dismiss(); }}>
     <Modal.Content contentContainerStyle={{ padding: 8, gap: 8 }}>
-      <TextInput ref={inputRef} testID="session-title-input" accessibilityLabel={`Change the title of ${source.title}`} value={draft} autoFocus selectTextOnFocus maxLength={2000}
+      {identity ? <Text testID="session-title-identity" accessibilityLabel={`Read-only identifiers: ${identity}`}
+        style={{ color: colors.foregroundMuted, fontWeight: "600", fontSize: 13 }}>{identity}</Text> : null}
+      <TextInput ref={inputRef} testID="session-title-input" accessibilityLabel={`Change the title of ${source.title}`} value={draft} autoFocus selectTextOnFocus maxLength={Math.max(0, 2000 - prefix.length)}
         placeholder={source.title ? undefined : "Name this session"} placeholderTextColor={colors.foregroundMuted}
         onChangeText={(value: string) => { setDraft(value); setError(null); }}
         onSubmitEditing={problem || saving ? undefined : save} returnKeyType="done"

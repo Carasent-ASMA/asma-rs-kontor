@@ -8,7 +8,7 @@ import { z } from "zod";
 import type { PaseoAgentListOptions, PaseoAgentListResult, PaseoApi, PaseoWorkspace, PaseoWorkspaceCreateOptions, PaseoWorkspaceListOptions, PaseoWorkspaceListResult } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { isFolderProject } from "../shared/project-folders";
-import { folderToken, folderWorkspace, isAdamDesk, matchesFolder, verifySelection, type LibraryReader } from "./project-folders";
+import { folderPlacement, folderToken, isAdamDesk, matchesFolder, verifySelection, type LibraryReader } from "./project-folders";
 import { summaryPinSchema, UNSUPPORTED } from "../shared/session-navigator";
 import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
@@ -608,8 +608,8 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   async function resolveFolder(token: string, workspaces?: PaseoWorkspace[], opening = false) {
     const id = token.split(":").slice(0, 2).join(":");
     const folder = await verifySelection(library, id);
-    const workspace = folderWorkspace(workspaces ?? await listWorkspaces(), folder.path);
-    if (!workspace) throw new Error("Choose a folder with one existing project workspace or an unambiguous Adam ADHOC workspace. Check the folder in Paseo, then refresh.");
+    const { workspace, problem } = folderPlacement(workspaces ?? await listWorkspaces(), folder.path);
+    if (!workspace) throw new Error(problem);
     const name = (workspace.title ?? workspace.name).trim();
     const projectId = folderToken(id, workspace);
     if (token !== projectId && !(opening && token === id)) throw new Error("The project workspace changed. Refresh the project before starting.");

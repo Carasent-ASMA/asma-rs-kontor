@@ -4,8 +4,7 @@ import type { KontorPluginConfig } from "./config";
 import { primeInBackground, safeHostError, withPublicHostClient, type PublicHostClient } from "./host-connector";
 import { loadPublicHostConnector, type LoadPublicNodeConnector } from "./paseo-host";
 import { withAgentTitleLock } from "./title-locks";
-import { CREATE_SCOPE, JIRA_KEY_PATTERN, TITLE_SEPARATOR } from "../shared/session-create";
-import { renameSession, titleProblem } from "../shared/session-rename";
+import { manualTitleProblem, renameSession, titleProblem } from "../shared/session-rename";
 
 /** The connector methods a rename needs; each is verified at runtime before use. */
 type RenameClient = PublicHostClient & {
@@ -48,12 +47,8 @@ export function contributeSessionRename(server: PluginServerContext, config: Pic
       // A duplicate save whose first attempt already landed is answered from this readback, never sent twice.
       if (current === next) return { agentId, title: current, serverId: self };
       if (before.archivedAt) throw new Error("Archived sessions keep their recorded title.");
-      const [role, scope, topic] = current.split(TITLE_SEPARATOR, 3);
-      if (topic !== undefined && role && /^[A-Z][A-Z0-9_-]*$/.test(role) && scope && (scope === CREATE_SCOPE || JIRA_KEY_PATTERN.test(scope))) {
-        const prefix = role + TITLE_SEPARATOR + scope + TITLE_SEPARATOR;
-        if (!next.startsWith(prefix) || !next.slice(prefix.length).trim())
-          throw new Error(`Keep the "${role} • ${scope}" prefix and change the title after it.`);
-      }
+      const invalidEdit = manualTitleProblem(current, next);
+      if (invalidEdit) throw new Error(invalidEdit);
       const stale = (now: string) => new Error(now
         ? `The title changed while it was being edited; it now reads "${now}". Review it and save again.`
         : "The title changed while it was being edited. Review it and save again.");

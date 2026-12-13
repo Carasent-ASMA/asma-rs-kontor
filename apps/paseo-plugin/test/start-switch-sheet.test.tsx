@@ -966,7 +966,7 @@ describe("Start or switch sheet", () => {
     const s = sheet({ sidebar: true, initialScope: { workspaceId: "unrelated" } });
     await settle(); s.render();
     expect(read.mock.calls).toEqual([[{ projectId: folder.id }]]);
-    expect(s.tree.some(n => n.props.testID === "kontor-switch-new-chat")).toBe(false);
+    expect(byTestId(s.tree, "kontor-switch-new-chat")?.props).toMatchObject({ disabled: true, onPress: undefined });
     library.hostId = "host-b";
     s.render(); await settle(); s.render();
     expect(text(s.tree)).toContain("different host");
@@ -991,9 +991,25 @@ describe("Start or switch sheet", () => {
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
-  it("offers New lead only after the host's options say it is on, and opens the form in place", async () => {
+  it("shows New chat immediately without letting a slow options read start a session", async () => {
+    let finish!: (value: CreateOptions) => void;
+    model.rpc["sessions.create-options"] = vi.fn(() => new Promise<CreateOptions>(resolve => { finish = resolve; }));
+    const s = sheet({ sidebar: true });
+    for (const id of ["kontor-switch-new-chat", "kontor-switch-new-lead"]) {
+      expect(byTestId(s.tree, id)?.props).toMatchObject({ disabled: true, onPress: undefined, accessibilityState: { busy: true, disabled: true } });
+    }
+    expect(text(within(s.tree, "kontor-switch-new-chat"))).toBe("New chat");
+    await settle(); s.render();
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    finish(OPTIONS); await settle(); s.render();
+    expect(byTestId(s.tree, "kontor-switch-new-chat")?.props.disabled).toBe(false);
+    choose(s, "kontor-switch-new-chat");
+    expect(s.tree.find(n => n.type === NewLsaForm)?.props.quickChat).toBe(true);
+  });
+
+  it("enables New lead only after the host's options say it is on, and opens the form in place", async () => {
     const s = sheet();
-    expect(byTestId(s.tree, "kontor-switch-new-lead")).toBeUndefined();
+    expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(true);
     await settle(); s.render();
     expect(model.rpc["sessions.create-options"]).toHaveBeenCalledTimes(1);
     expect(text(within(s.tree, "kontor-switch-new-chat"))).toBe("New chat");
@@ -1064,11 +1080,12 @@ describe("Start or switch sheet", () => {
   it.each([
     ["the switch is off", async () => ({ ...OPTIONS, enabled: false, disabledReason: "New lead is off on this host. The operator turns it on at the host computer." }), "New lead is off on this host. The operator turns it on at the host computer."],
     ["the options read failed", async () => { throw new Error("handler crashed"); }, "New lead unavailable: Kontor could not read this host's options (handler crashed)."],
-  ])("states why New lead is absent when %s", async (_label, read, message) => {
+  ])("states why New chat is disabled when %s", async (_label, read, message) => {
     model.rpc["sessions.create-options"] = vi.fn(read);
     const s = sheet();
     await settle(); s.render();
-    expect(byTestId(s.tree, "kontor-switch-new-lead")).toBeUndefined();
+    expect(byTestId(s.tree, "kontor-switch-new-lead")?.props).toMatchObject({ disabled: true, onPress: undefined });
+    expect(byTestId(s.tree, "kontor-switch-new-chat")?.props).toMatchObject({ disabled: true, onPress: undefined });
     expect(byTestId(s.tree, "kontor-switch-create-status")?.props.children).toBe(message);
   });
 
@@ -1091,6 +1108,7 @@ describe("Start or switch sheet", () => {
 
   it("asks nothing of an offline host and shows the last known list", () => {
     const s = sheet({ hostStatus: "offline", directory: directory([prompted("agent-a", Date.now() - 60_000)], false) });
+    expect(byTestId(s.tree, "kontor-switch-new-chat")?.props).toMatchObject({ disabled: true, onPress: undefined });
     expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
     expect(byTestId(s.tree, "kontor-switch-create-status")?.props.children).toBe("New lead: host offline. Nothing can be created until it reconnects.");
     expect(byTestId(s.tree, "kontor-switch-freshness")).toBeDefined();
