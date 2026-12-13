@@ -130,3 +130,10 @@ it("bounds, sorts and allowlists chronology and verifies exact PR destinations i
   expect(JSON.stringify(result)).not.toContain("private");
   expect(() => projectDesk({ ...state, queue: [{ pr: "..#1" }] }, now)).toThrow();
 });
+
+it("excludes the sole open alert for a different round at an identical head", () => {
+  const record = { ...entry, stage: "reviewing", review_budget: { active: { id: "r2", head } } };
+  const alert = { pr: "api#1", head, round: "r1", state: "open" };
+  const result = projectDesk({ ...state, active: { "api#1": record }, attention: { one: alert } }, now);
+  expect(result.rows[0]?.alerts).toBe(0);
+});
