@@ -5,6 +5,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { confirmedTitleRequest, cleanTopic, contributeChatTitles } from "../server/chat-title";
+import { withAgentTitleLock } from "../server/title-locks";
 import { createPaseoPublicCli } from "../server/paseo-cli";
 import { leadTitle, openingTopic, topicChoice, topicKind } from "../shared/session-create";
 
@@ -194,7 +195,7 @@ describe("opening evidence at tool invocation", () => {
     expect(s.update).toHaveBeenCalledOnce();
   });
 
-  it("uses the third meaningful exchange at exactly five minutes, even if proof reads take time", async () => {
+  it("uses the third meaningful exchange when the opening spans far more than five minutes", async () => {
     const s = await opening();
     s.entries.unshift(message("hello", 350000, "hello"), message("One", 300000, "one"), message("Two", 220000, "two"));
     s.refetch.mockImplementationOnce(async () => { vi.setSystemTime(now + 20000); return s.page(); });
@@ -203,8 +204,17 @@ describe("opening evidence at tool invocation", () => {
     expect(s.update).toHaveBeenCalledOnce();
   });
 
+  it("names a late opening: the first meaningful exchange may be older than five minutes", async () => {
+    const s = await opening();
+    s.entries.splice(0, s.entries.length, message("ask", 300001));
+    await s.propose();
+    await s.fire();
+    expect(s.update).toHaveBeenCalledOnce();
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toMatchObject({ title: next });
+  });
+
   it.each([
-    ["late", () => [message("ask", 300001)]], ["greeting", () => [message("hello")]], ["bootstrap", () => [message("Bootstrap")]],
+    ["greeting", () => [message("hello")]], ["bootstrap", () => [message("Bootstrap")]],
     ["relay", () => [message(relay)]], ["relay initiating steering", () => [message(relay), message("steer")]],
     ["earlier human then relay", () => [message("ask", 5000, "other"), message(relay)]],
     ["unrelated turn", () => [message("ask", 1000, "prior")]], ["missing native turn", () => [message("ask", 1000, "")]],
@@ -336,6 +346,24 @@ describe("opening evidence at tool invocation", () => {
     }
   });
 
+  it("stands down inside the title queue when a manual rename lands while the automatic write waits", async () => {
+    const s = await opening();
+    await s.propose();
+    let release: () => void = () => {};
+    const manual = withAgentTitleLock(id, async () => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      s.agent.title = "Manual title";
+    });
+    const fired = s.fire();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(s.update).not.toHaveBeenCalled();
+    release();
+    await manual;
+    await fired;
+    expect(s.update).not.toHaveBeenCalled();
+    expect(s.agent.title).toBe("Manual title");
+  });
+
   it("claims only one attempt across competing tool calls and completion deliveries", async () => {
     const s = await opening();
     await Promise.all([s.propose(), s.propose({ topic: "second proposed topic" })]);
@@ -349,10 +377,9 @@ describe("opening evidence at tool invocation", () => {
 });
 
 describe("separate objective", () => {
-  it("offers a separate topic after an expired name, even with a truncated opening", async () => {
+  it("offers a separate topic even with a truncated opening", async () => {
     const s = await setup();
     s.entries.splice(0, s.entries.length, message("previous", 360000, "prior"), message("different objective"));
-    await s.propose();
     s.entries.push(...Array.from({ length: 220 }, (_, index) => ({ ...message(""), item: tool(index) })));
     s.entries.push(message("another objective"));
     await s.propose({ topic: "Review stale PRs", handoff });

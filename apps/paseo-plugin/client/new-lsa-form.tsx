@@ -538,7 +538,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
         onChangeText={(topic) => set({ topic })} onSubmitEditing={() => { if (!problem) submit(); }} returnKeyType="go"
         placeholderTextColor={colors.foregroundMuted} style={input} />
       {!source && (choice.desk?.kind === "adam" || isFolderProject(choice.desk?.projectId)) ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-        The LSA may refine this topic once in the first five minutes. Renaming the chat yourself keeps your title.
+        Renaming the chat yourself keeps your title.
       </Text> : null}
     </View>}
     <View style={{ gap: 4 }}>

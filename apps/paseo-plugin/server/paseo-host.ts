@@ -18,14 +18,21 @@ type HostConnector = { createHostClient(connection: string, config: Record<strin
 type LoadHostConnector = () => Promise<HostConnector | null>;
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+/**
+ * The connector surface other host-qualified effects share: each consumer narrows the returned client to the
+ * exact methods it verifies at runtime, and never a plugin-private object, credential store or RPC proxy.
+ */
+export type PublicNodeConnector = { createHostClient(connection: string, config: Record<string, unknown>): unknown };
+export type LoadPublicNodeConnector = () => Promise<PublicNodeConnector | null>;
+
 /** Only the supported public node connector; never a plugin-private object, credential store or arbitrary RPC proxy. */
-const loadPublicHostConnector: LoadHostConnector = async () => {
+export const loadPublicHostConnector: LoadPublicNodeConnector = async () => {
   // A variable specifier keeps the connector optional: if the installed host runtime does not provide the node
   // subpath, the reader returns the exact version/connector gap rather than a false clear.
   const specifier = "@getpaseo/client/node";
   try {
     const module = await import(specifier) as { createHostClient?: unknown };
-    return typeof module.createHostClient === "function" ? module as HostConnector : null;
+    return typeof module.createHostClient === "function" ? module as unknown as PublicNodeConnector : null;
   } catch { return null; }
 };
 
@@ -51,7 +58,7 @@ function exactSchedules(value: unknown): HostSchedule[] | null {
  */
 export function createCompleteScheduleReader(
   config: Pick<KontorPluginConfig, "paseoHost">,
-  load: LoadHostConnector = loadPublicHostConnector,
+  load: LoadPublicNodeConnector = loadPublicHostConnector,
 ): CompleteScheduleReader {
   return async () => {
     if (!config.paseoHost?.trim()) return { complete: false, gap: "No server-selected paired host is configured for a complete schedule inventory." };
@@ -59,7 +66,7 @@ export function createCompleteScheduleReader(
     if (!connector) return { complete: false, gap: "The installed @getpaseo/client/node does not export createHostClient. Complete schedule inventory requires the public node connector (0.13.2 or later); the installed host runtime does not provide its public node entry point." };
     let client: HostClient | null = null;
     try {
-      client = connector.createHostClient(config.paseoHost, { clientId: "kontor-paseo-plugin", connectTimeoutMs: 10_000 });
+      client = connector.createHostClient(config.paseoHost, { clientId: "kontor-paseo-plugin", connectTimeoutMs: 10_000 }) as HostClient;
       await client.connect();
       const before = client.getLastServerInfoMessage?.()?.serverId?.trim();
       if (!before) return { complete: false, gap: "The public host connector did not report the daemon server identity, so its schedule list is not host-qualified." };

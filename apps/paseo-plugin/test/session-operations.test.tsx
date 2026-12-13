@@ -27,7 +27,7 @@ const READING = "Reading what this host supports…", OFFLINE = "This host is of
 const ok = { supported: true } as const;
 const off = (reason: string) => ({ supported: false as const, reason });
 const SIMULATED = "SIMULATED: nothing leaves this page.";
-const SUPPORTED: NavigatorCapabilities = { usageTotals: ok, summaries: ok, draftAttach: ok, takeover: { supported: true, limits: [SIMULATED] }, takeoverBulk: ok, takeoverRoute: ok };
+const SUPPORTED: NavigatorCapabilities = { usageTotals: ok, summaries: ok, draftAttach: ok, takeover: { supported: true, limits: [SIMULATED] }, takeoverBulk: ok, takeoverRoute: ok, rename: ok, providerSwitch: ok };
 const A = sessionEntry("agent-a", { title: "Route review" }), B = sessionEntry("agent-b", { title: "Billing" });
 const SUMMARY: SummaryRevision = { summaryId: "00000000-0000-4000-8000-0000000000aa", revision: 3, sourceAgentId: "agent-a", sourceTitle: "Route review", cutoff: "2026-10-25T10:00:00Z",
   savedAt: "2026-10-25T10:05:00Z", sections: { task: "Fictional task", decisions: "", currentState: "", nextStep: "" }, text: "Fictional summary" };
@@ -38,6 +38,7 @@ beforeEach(() => {
   host.toast = { show: vi.fn() };
   host.rpc = {
     "sessions.navigator-capabilities": vi.fn(async () => SUPPORTED),
+    "sessions.provider-switch-capability": vi.fn(async () => ok),
     "sessions.takeover-review": vi.fn(async (input: { agentId: string }) => ({ reviewId: "00000000-0000-4000-8000-0000000000b1", revision: 1, agentId: input.agentId, checkedAt: "2026-10-26T09:00:00Z",
       state: "blocked", message: "No route has fresh evidence.", predecessor: null, ownership: null, association: { bindingKey: null, source: null, choices: [] }, route: null, successor: null, limits: [], digest: null })),
     "sessions.takeover-apply": vi.fn(), "sessions.takeover-check": vi.fn(),
@@ -54,7 +55,12 @@ async function mount(patch: Partial<Parameters<typeof useSessionOperations>[0]> 
   render(); await settle();
   return { props, render };
 }
-const action = (ops: Ops, entry: DirectoryEntry, key: string) => ops.actions(entry).find((one) => one.key === key)! as SessionAction & { option: NonNullable<SessionAction["option"]> };
+const action = (ops: Ops, entry: DirectoryEntry, key: string) => ops.actions(entry).find((one) => one.key === key)! as SessionAction;
+/** Opens the explicit replacement picker for one seat and confirms it in the picker, as the menu now requires. */
+const startReplacement = (h: { render: () => Ops }, entry: DirectoryEntry = A, route: unknown = null) => {
+  action(h.render(), entry, "replace").perform();
+  (layer(h.render())!.props.onUse as (picked: unknown) => void)(route);
+};
 const layer = (ops: Ops) => ops.layer as ReactElement<Record<string, unknown>> | null;
 const layerName = (ops: Ops) => (layer(ops)?.type as { name?: string } | undefined)?.name ?? null;
 
@@ -63,13 +69,15 @@ describe("useSessionOperations gating", () => {
     const ops = (await mount({}, "pending")).render();
     expect(action(ops, A, "summarize").unavailable).toBe(READING);
     expect(action(ops, A, "attach").unavailable).toBeNull();
-    expect(action(ops, A, "takeover").option.unavailable).toBe(READING);
+    expect(action(ops, A, "takeover").unavailable).toBe(READING);
+    expect(action(ops, A, "replace").unavailable).toBe(READING);
+    expect(action(ops, A, "rename").unavailable).toBe(READING);
     expect(ops.takeover([A, B])).toMatchObject({ unavailable: READING, auto: READING });
   });
 
   it("refuses every action on an offline host", async () => {
     const ops = (await mount({ online: false })).render();
-    expect(["takeover", "summarize", "attach"].map((key) => action(ops, A, key).unavailable)).toEqual([OFFLINE, OFFLINE, OFFLINE]);
+    expect(["takeover", "replace", "rename", "summarize", "attach"].map((key) => action(ops, A, key).unavailable)).toEqual([OFFLINE, OFFLINE, OFFLINE, OFFLINE, OFFLINE]);
     expect(ops.takeover([A]).unavailable).toBe(OFFLINE);
     expect(ops.takeover([A, B]).unavailable).toBe(OFFLINE);
   });
@@ -82,11 +90,12 @@ describe("useSessionOperations gating", () => {
     expect(action(ops, A, "takeover").unavailable).toBeNull();
   });
 
-  // R6: one seat's Take over asks the host as several seats do; no answer is not support.
-  it("gates taking over one seat on the host's takeover capability, and reads a missing answer as unsupported", async () => {
+  // R6: replacement asks the host as several seats do; no answer is not support. The native path keeps its own gate.
+  it("gates Replace session on the host's takeover capability, and reads a missing answer as unsupported", async () => {
     const reason = "Take over is not qualified on this host: no owner here creates and verifies the new session, so nothing would continue the task.";
     const ops = (await mount({}, { ...SUPPORTED, takeover: off(reason) })).render();
-    expect(action(ops, A, "takeover").unavailable).toBe(reason);
+    expect(action(ops, A, "takeover").unavailable).toBeNull();
+    expect(action(ops, A, "replace").unavailable).toBe(reason);
     expect(ops.takeover([A]).unavailable).toBe(reason);
     expect(ops.takeover([A, B]).unavailable).toBe(reason);
     harness.fresh();
@@ -96,13 +105,18 @@ describe("useSessionOperations gating", () => {
     expect(action(harness.current.render(() => useSessionOperations(failed)), A, "takeover").unavailable).toBe("Kontor could not read what this host supports (no such RPC).");
   });
 
-  // R5: the surface that starts one-tap Take over shows what it does and the host's stated limits, and claims nothing else.
-  it("shows what Take over does and the host's limits where it starts, never a blanket same-permissions claim", async () => {
+  // R5: the effects stay with the two surfaces that start a takeover at one tap — the bounded selection bar and the
+  // picker's info control — while the row menu itself stays compact: no fine print, no redundant captions.
+  it("keeps the takeover effects out of the row menu and with the selection bar and picker instead", async () => {
     const ops = (await mount()).render();
-    const footer = action(ops, A, "takeover").footer!;
-    expect(footer).toBe(`Saves a compact handoff, archives this session, then starts a new one that continues the task. ${SIMULATED}`);
-    expect(footer).not.toMatch(/Same (place|personality|permissions)/);
-    expect(ops.takeover([A, B]).disclosure).toBe(footer);
+    expect(action(ops, A, "takeover").footer).toBeUndefined();
+    expect(action(ops, A, "takeover").caption).toBeUndefined();
+    const effects = `Saves a compact handoff, archives this session, then starts a new one that continues the task. ${SIMULATED}`;
+    expect(ops.takeover([A, B]).disclosure).toBe(effects);
+    expect(ops.takeover([A, B]).disclosure).not.toMatch(/Same (place|personality|permissions)/);
+    // No detail paragraph on the native row either; the replacement row carries its one-line consequence.
+    expect(action(ops, A, "takeover").detail).toBeUndefined();
+    expect(action(ops, A, "replace").detail).toBe("Archive this session and start a new one");
   });
 
   it("confirms at once a review whose limits the surface showed, and holds one with any other", async () => {
@@ -113,13 +127,13 @@ describe("useSessionOperations gating", () => {
     host.rpc["sessions.takeover-review"] = ready([SIMULATED]);
     const onOpenTakeover = vi.fn(() => ({ ok: true as const }));
     const shown = await mount({ onOpenTakeover });
-    action(shown.render(), A, "takeover").perform(); await settle(); await settle();
+    startReplacement(shown); await settle(); await settle();
     expect(host.rpc["sessions.takeover-apply"]).toHaveBeenCalledTimes(1);
     expect(onOpenTakeover).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ state: "succeeded", agentId: A.id, successor: expect.objectContaining({ agentId: "replacement" }) }));
     harness.fresh();
     host.rpc["sessions.takeover-review"] = ready([SIMULATED, "The supervisor is not told."]);
     const extra = await mount();
-    action(extra.render(), A, "takeover").perform(); await settle(); await settle();
+    startReplacement(extra); await settle(); await settle();
     expect(host.rpc["sessions.takeover-apply"]).toHaveBeenCalledTimes(1);
     expect((layer(extra.render())!.props.run as { seats: { state: string }[] }).seats[0]!.state).toBe("review");
   });
@@ -128,8 +142,10 @@ describe("useSessionOperations gating", () => {
     const ops = (await mount()).render();
     for (const archivedAt of [null, "2026-10-20T09:00:00Z"]) {
       const entry = sessionEntry(`source-${status}`, { status, archivedAt });
-      expect(action(ops, entry, "takeover").unavailable).toBeNull();
+      expect(action(ops, entry, "takeover").unavailable).toBe(archivedAt ? "Archived sessions cannot switch models." : null);
+      expect(action(ops, entry, "replace").unavailable).toBeNull();
       expect(ops.takeover([entry]).unavailable).toBeNull();
+      expect(action(ops, entry, "rename").unavailable).toBe(archivedAt ? "Archived sessions keep their recorded title." : null);
       expect(ops.actions(entry).filter(a => a.key.includes("takeover")).map(a => a.key)).toEqual(["takeover"]);
     }
   });
@@ -139,14 +155,30 @@ describe("useSessionOperations gating", () => {
     for (const role of ["LSA", "TPM", "SWE", "QA", "JUDGE", "CUSTOM", ""]) {
       const entry = { ...sessionEntry("source"), provider, labels: { role } };
       expect(action(ops, entry, "takeover").unavailable).toBeNull();
-      expect(action(ops, entry, "takeover").option.unavailable).toBeNull();
+      expect(action(ops, entry, "replace").unavailable).toBeNull();
     }
+  });
+
+  it("gates the native Take over on the host's provider-switch capability and on the session's own state", async () => {
+    const reason = "This host cannot switch models in place. Use Replace session… to start a new session.";
+    const unsupported = (await mount({}, { ...SUPPORTED, providerSwitch: off(reason) })).render();
+    expect(action(unsupported, A, "takeover").unavailable).toBe(reason);
+    expect(action(unsupported, A, "replace").unavailable).toBeNull();
+    const ops = (await mount()).render();
+    expect(action(ops, sessionEntry("archived", { archivedAt: "2026-10-20T09:00:00Z" }), "takeover").unavailable).toBe("Archived sessions cannot switch models.");
+    expect(action(ops, sessionEntry("busy", { activeTurn: true }), "takeover").unavailable).toBe("Finish the running turn, then switch models.");
+    expect(action(ops, sessionEntry("waiting", { pendingPermissionCount: 1 }), "takeover").unavailable).toBe("Resolve the pending permission request, then switch models.");
+    expect(action(ops, sessionEntry("background", { backgroundWork: { count: 2, runningCount: 1 } }), "takeover").unavailable).toBe("Finish the session's background work, then switch models.");
+    expect(action(ops, A, "takeover")).toMatchObject({ label: "Take over", unavailable: null });
+    expect(action(ops, A, "takeover").detail).toBeUndefined();
+    expect(action(ops, A, "takeover").option).toBeUndefined();
   });
 
   it("gates the Auto model choice on the host's route capability", async () => {
     const reason = "This host takes over only on the seat's configured chain; choosing a model for one takeover is not supported.";
     const ops = (await mount({}, { ...SUPPORTED, takeoverRoute: off(reason) })).render();
-    expect(action(ops, A, "takeover")).toMatchObject({ unavailable: null, option: { unavailable: reason } });
+    expect(action(ops, A, "takeover")).toMatchObject({ unavailable: null });
+    expect(action(ops, A, "replace")).toMatchObject({ unavailable: null });
     expect(ops.takeover([A, B])).toMatchObject({ unavailable: null, auto: reason });
   });
 
@@ -162,12 +194,24 @@ describe("useSessionOperations gating", () => {
 });
 
 describe("useSessionOperations takeover start", () => {
-  it("reports a start when Auto runs at once and opens the results", async () => {
+  it("starts no replacement until the picker confirms, then reports the start and opens the results", async () => {
     const h = await mount();
-    action(h.render(), A, "takeover").perform();
+    action(h.render(), A, "replace").perform();
+    expect(layerName(h.render())).toBe("TakeoverPicker");
+    expect(h.props.onTakeoverStart).not.toHaveBeenCalled();
+    expect(host.rpc["sessions.takeover-review"]).not.toHaveBeenCalled();
+    (layer(h.render())!.props.onUse as (route: unknown) => void)(null);
     expect(h.props.onTakeoverStart).toHaveBeenCalledTimes(1);
     expect(layer(h.render())?.type).toBe(TakeoverResults);
     expect(host.rpc["sessions.takeover-review"]).toHaveBeenCalledWith({ agentId: "agent-a", bindingKey: null });
+  });
+
+  it("opens the native vendor picker from Take over without starting any replacement", async () => {
+    const h = await mount();
+    action(h.render(), A, "takeover").perform();
+    expect(layerName(h.render())).toBe("SwitchSheet");
+    expect(h.props.onTakeoverStart).not.toHaveBeenCalled();
+    expect(host.rpc["sessions.takeover-review"]).not.toHaveBeenCalled();
   });
 
   it("reports no start while the picker opens or is cancelled, and one once a model is used", async () => {
@@ -177,7 +221,7 @@ describe("useSessionOperations takeover start", () => {
     (layer(h.render())!.props.onCancel as () => void)();
     expect(layer(h.render())).toBeNull();
     expect(h.props.onTakeoverStart).not.toHaveBeenCalled();
-    action(h.render(), A, "takeover").option.perform();
+    action(h.render(), A, "replace").perform();
     const route = { provider: "codex", model: "gpt-6-sol", effort: "high", featureValues: {} };
     (layer(h.render())!.props.onUse as (picked: typeof route & { modeId: null }) => void)({ ...route, modeId: null });
     expect(h.props.onTakeoverStart).toHaveBeenCalledTimes(1);
@@ -199,10 +243,9 @@ describe("useSessionOperations takeover start", () => {
       draw(); await settle();
       const { props } = tree(draw()).find((node) => (node.type as { name?: string }).name === "ModelPicker")!;
       // ASMA-9127: the short line stays visible; the effects, then each host limit, are lines behind the info control.
-      expect(props.note).toBe("Only this takeover · Defaults stay unchanged.");
+      expect(props.note).toBe(seats.length === 1 ? "Archives this session and starts a new one." : "Only this takeover · Defaults stay unchanged.");
+      expect((props.action as (model: string | null) => string)(null)).toBe(seats.length === 1 ? "Replace session" : "Take over 2");
       expect(props.noteDetails).toEqual([TAKEOVER_EFFECTS, SIMULATED]);
-      // No sentence is lost: the note and its lines joined are exactly the paragraph the picker used to show.
-      expect([props.note, ...(props.noteDetails as string[])].join(" ")).toBe(`Only this takeover · Defaults stay unchanged. ${TAKEOVER_EFFECTS} ${SIMULATED}`);
       return props.permissions;
     };
     expect(await permissions([one])).toEqual({ inherited: "bypassPermissions", provider: "claude-b" });
@@ -214,8 +257,8 @@ describe("useSessionOperations takeover start", () => {
     const LIMITS = [SIMULATED, "The supervisor is not told.", "A governed seat waits for its authority writer."];
     const tree = (node: unknown): ReactElement<Record<string, unknown>>[] => !node || typeof node !== "object" || !("props" in node) ? [] : [node as ReactElement<Record<string, unknown>>, ...[(node as ReactElement<{ children?: unknown }>).props.children].flat().flatMap(tree)];
     const mounted = await mount({}, { ...SUPPORTED, takeover: { supported: true, limits: LIMITS } });
-    // The row footer and the selection bar keep the one joined disclosure they always had.
-    expect(action(mounted.render(), A, "takeover").footer).toBe([TAKEOVER_EFFECTS, ...LIMITS].join(" "));
+    // The row menu carries no fine print (ASMA-9386); the selection bar keeps the one joined disclosure it always had.
+    expect(action(mounted.render(), A, "takeover").footer).toBeUndefined();
     expect(mounted.render().takeover([A, B]).disclosure).toBe([TAKEOVER_EFFECTS, ...LIMITS].join(" "));
     mounted.render().takeover([A, B]).choose();
     const sheet = layer(mounted.render())!;
@@ -247,21 +290,21 @@ describe("useSessionOperations takeover start", () => {
 
   it("sends the picker's chosen mode as the review route's mode", async () => {
     const h = await mount();
-    action(h.render(), A, "takeover").option.perform();
+    action(h.render(), A, "replace").perform();
     (layer(h.render())!.props.onUse as (route: object) => void)({ provider: "codex", model: "gpt-6-sol", effort: "high", modeId: "full-access", featureValues: {} });
     await settle(); await settle();
     expect(host.rpc["sessions.takeover-review"]).toHaveBeenLastCalledWith({ agentId: "agent-a", bindingKey: null,
       route: { provider: "codex", model: "gpt-6-sol", effort: "high", mode: "full-access", featureValues: {} } });
   });
 
-  it("opens the mode menu from the row's Take over when the seat's own mode cannot be read", async () => {
+  it("opens the vendor picker from Take over when the seat's own mode cannot be read, requiring a destination mode there", async () => {
     const modeLess: DirectoryEntry = { ...sessionEntry("agent-c", { title: "Mode-less seat" }), provider: "deepseek-harness", mode: null };
     const h = await mount();
     const takeover = action(h.render(), modeLess, "takeover");
-    expect(takeover).toMatchObject({ unavailable: null, detail: "Choose a model and an operating mode",
-      option: { unavailable: "This session's permission mode cannot be read, so Auto cannot confirm a successor's permission boundary." } });
+    expect(takeover).toMatchObject({ unavailable: null });
+    expect(takeover.detail).toBeUndefined();
     takeover.perform();
-    expect(layerName(h.render())).toBe("TakeoverPicker");
+    expect(layerName(h.render())).toBe("SwitchSheet");
     expect(h.props.onTakeoverStart).not.toHaveBeenCalled();
     expect(host.rpc["sessions.takeover-review"]).not.toHaveBeenCalled();
   });
@@ -292,7 +335,7 @@ describe("useSessionOperations unfinished takeover", () => {
   it("offers Finish takeover on the archived predecessor after Close, and a notice that reopens the results", async () => {
     host2({ state: "partial", phase: "create", next: "review" });
     const h = await mount();
-    action(h.render(), A, "takeover").perform(); await settle(); await settle();
+    startReplacement(h); await settle(); await settle();
     close(h.render());
     expect(layer(h.render())).toBeNull();
     const finish = action(h.render(), archived, "takeover");
@@ -311,7 +354,7 @@ describe("useSessionOperations unfinished takeover", () => {
   it("offers Check takeover for an unconfirmed effect after Close, reading it by its earlier review with nothing resent", async () => {
     host2({ state: "uncertain", phase: "create", next: "check" });
     const h = await mount();
-    action(h.render(), A, "takeover").perform(); await settle(); await settle();
+    startReplacement(h); await settle(); await settle();
     close(h.render());
     const check = action(h.render(), A, "takeover");
     expect(check.label).toBe("Check takeover");
@@ -329,7 +372,7 @@ describe("useSessionOperations unfinished takeover", () => {
   it("refuses another seat's Take over and the selection bar's while one is unfinished, keeping its Finish", async () => {
     host2({ state: "partial", phase: "create", next: "review" });
     const h = await mount();
-    action(h.render(), A, "takeover").perform(); await settle(); await settle();
+    startReplacement(h); await settle(); await settle();
     close(h.render());
     expect([action(h.render(), B, "takeover").unavailable, h.render().takeover([B]).unavailable, h.render().takeover([A, B]).unavailable]).toEqual([BUSY, BUSY, BUSY]);
     h.render().takeover([B]).start();
@@ -342,9 +385,9 @@ describe("useSessionOperations unfinished takeover", () => {
   it("refuses a start from a picker opened before a seat became unfinished, saying why and reopening the results", async () => {
     host2({ state: "partial", phase: "create", next: "review" });
     const h = await mount();
-    action(h.render(), B, "takeover").option.perform();
+    action(h.render(), B, "replace").perform();
     const onUse = layer(h.render())!.props.onUse as (route: object) => void;
-    action(h.render(), A, "takeover").perform(); await settle(); await settle();
+    startReplacement(h); await settle(); await settle();
     close(h.render());
     vi.mocked(h.props.onTakeoverStart).mockClear();
     onUse({ provider: "codex", model: "gpt-6-sol", effort: "high", modeId: null, featureValues: {} }); await settle();
@@ -359,7 +402,7 @@ describe("useSessionOperations unfinished takeover", () => {
     const ready = host.rpc["sessions.takeover-review"]!.getMockImplementation() as (input: { agentId: string }) => Promise<object>;
     host.rpc["sessions.takeover-review"] = vi.fn(async (input: { agentId: string }) => ({ ...await ready(input), limits: [SIMULATED, "The supervisor is not told."] }));
     const h = await mount();
-    action(h.render(), A, "takeover").perform(); await settle(); await settle();
+    startReplacement(h); await settle(); await settle();
     close(h.render());
     const held = action(h.render(), A, "takeover");
     expect(held).toMatchObject({ label: "Review takeover", unavailable: null });
@@ -405,9 +448,199 @@ describe("the actions menu's keys", () => {
   });
 });
 
-it("offers an explicit provider continuation without starting one on render", async () => {
+it("keeps the same manual Take over action after a provider block", async () => {
   const h = await mount();
   const item = action(h.render(), { ...A, providerBlocked: true }, "takeover");
-  expect(item.label).toBe("Continue with next available model");
+  expect(item.label).toBe("Take over");
+  expect(host.rpc["sessions.provider-switch-capability"]).not.toHaveBeenCalled();
   expect(host.rpc["sessions.takeover-review"]).not.toHaveBeenCalled();
+});
+
+type EditorElement = { type: unknown; props: Record<string, any> };
+const walkTree = (value: unknown): EditorElement[] => !value || typeof value !== "object" ? [] : Array.isArray(value) ? value.flatMap(walkTree)
+  : [value as EditorElement, ...walkTree((value as EditorElement).props?.children)];
+const byTestID = (tree: EditorElement[], testID: string) => walkTree(tree).find((element) => element.props.testID === testID)!;
+
+describe("useSessionOperations title editor", () => {
+  /** Opens the editor from the menu, then draws its captured element on a fresh renderer like the picker tests. */
+  const openEditor = (h: { render: () => Ops }) => {
+    action(h.render(), A, "rename").perform();
+    const element = layer(h.render())!;
+    expect((element.type as { name?: string }).name).toBe("TitleEditor");
+    expect(element.props.source).toBe(A);
+    harness.fresh();
+    return () => harness.current.render(() => (element.type as (props: unknown) => unknown)(element.props)) as unknown as EditorElement[];
+  };
+
+  it("opens prefilled and focused, saves through the host's verified rename, and confirms only the saved title", async () => {
+    const rename = host.rpc["sessions.rename"] = vi.fn(async (input: { agentId: string; expectedTitle: string; title: string }) =>
+      ({ agentId: input.agentId, title: input.title.trim(), serverId: "srv-1" }));
+    const h = await mount();
+    const draw = openEditor(h);
+    const input = byTestID(draw(), "session-title-input");
+    expect(input.props.value).toBe("Route review");
+    expect(input.props.autoFocus).toBe(true);
+    expect(input.props.maxLength).toBe(2000);
+    expect(rename).not.toHaveBeenCalled();
+    input.props.onChangeText("  Manual route  ");
+    const redrawn = draw();
+    expect(byTestID(redrawn, "session-title-error")).toBeUndefined();
+    byTestID(redrawn, "session-title-save").props.onPress();
+    expect(rename).toHaveBeenCalledExactlyOnceWith({ agentId: "agent-a", expectedTitle: "Route review", title: "  Manual route  " });
+    await settle();
+    expect(host.toast.show).toHaveBeenCalledWith("Title saved: Manual route");
+  });
+
+  it("refuses a blank save locally, shows a server failure verbatim without closing, and ignores a duplicate save press", async () => {
+    const rename = host.rpc["sessions.rename"] = vi.fn(async () => { throw new Error("The title changed while it was being edited"); });
+    const h = await mount();
+    const draw = openEditor(h);
+    let tree = draw();
+    byTestID(tree, "session-title-input").props.onChangeText("   ");
+    tree = draw();
+    expect(byTestID(tree, "session-title-save").props.accessibilityState).toMatchObject({ disabled: true });
+    byTestID(tree, "session-title-save").props.onPress();
+    tree = draw();
+    expect(byTestID(tree, "session-title-error")!.props.children).toBe("The title needs at least one visible character.");
+    expect(rename).not.toHaveBeenCalled();
+    byTestID(tree, "session-title-input").props.onChangeText("Valid title");
+    tree = draw();
+    const save = byTestID(tree, "session-title-save");
+    save.props.onPress(); save.props.onPress();
+    expect(rename).toHaveBeenCalledOnce();
+    await settle();
+    tree = draw();
+    expect(byTestID(tree, "session-title-error")!.props.children).toBe("The title changed while it was being edited");
+    expect(host.toast.show).not.toHaveBeenCalled();
+  });
+
+  it("cancels without any rename and without toasting", async () => {
+    const rename = host.rpc["sessions.rename"] = vi.fn();
+    const h = await mount();
+    const draw = openEditor(h);
+    draw();
+    byTestID(draw(), "session-title-cancel").props.onPress();
+    await settle();
+    expect(rename).not.toHaveBeenCalled();
+    expect(host.toast.show).not.toHaveBeenCalled();
+  });
+
+  it("ignores a save reply that lands after Cancel instead of toasting a stale success", async () => {
+    let release: (value: { agentId: string; title: string; serverId: string }) => void = () => {};
+    const rename = host.rpc["sessions.rename"] = vi.fn(() => new Promise((resolve) => { release = resolve; }));
+    const h = await mount();
+    const draw = openEditor(h);
+    byTestID(draw(), "session-title-input").props.onChangeText("Late title");
+    byTestID(draw(), "session-title-save").props.onPress();
+    expect(rename).toHaveBeenCalledOnce();
+    byTestID(draw(), "session-title-cancel").props.onPress();
+    release({ agentId: "agent-a", title: "Late title", serverId: "srv-1" });
+    await settle();
+    expect(host.toast.show).not.toHaveBeenCalled();
+    expect(byTestID(draw(), "session-title-error")).toBeUndefined();
+  });
+});
+
+describe("useSessionOperations switch sheet", () => {
+  /** Opens Switch model from the menu, then draws its captured element on a fresh renderer. */
+  const openSwitch = (h: { render: () => Ops }) => {
+    action(h.render(), A, "takeover").perform();
+    const element = layer(h.render())!;
+    expect((element.type as { name?: string }).name).toBe("SwitchSheet");
+    expect(element.props.source).toBe(A);
+    harness.fresh();
+    return () => harness.current.render(() => (element.type as (props: unknown) => unknown)(element.props)) as unknown as EditorElement[];
+  };
+  const pick = (tree: EditorElement[]) => {
+    const picker = walkTree(tree).find((node) => (node.type as { name?: string }).name === "ModelPicker")!;
+    (picker.props.onUse as (choice: unknown) => void)({ provider: "claude", model: "opus-new", effort: "high", modeId: null, featureValues: {} });
+  };
+
+  it("shows an unsupported switch before the model picker or message field", async () => {
+    host.rpc["sessions.provider-switch-capability"] = vi.fn(async () => off("Switching unavailable"));
+    const options = host.rpc["sessions.create-options"] = vi.fn();
+    const send = host.rpc["sessions.provider-switch"] = vi.fn();
+    const draw = openSwitch(await mount());
+    draw(); await settle();
+    const tree = draw();
+    expect(walkTree(tree).some((node) => node.props?.children === "Switching unavailable")).toBe(true);
+    expect(byTestID(tree, "session-switch-text")).toBeUndefined();
+    expect(options).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("sends the operator's own message with the exact identity it opened with, and only Switch & send dispatches", async () => {
+    host.rpc["sessions.create-options"] = vi.fn(async () => ({ providers: [{ id: A.provider }, { id: "claude" }], catalogProjectId: null }));
+    const send = host.rpc["sessions.provider-switch"] = vi.fn(async () => ({ state: "switched", message: "Switched to opus-new in this session.", agentId: "agent-a", provider: "claude", model: "opus-new" }));
+    const h = await mount();
+    const draw = openSwitch(h);
+    draw(); await settle();
+    let tree = draw();
+    // Only other vendors are offered, and the destination mode is always an explicit choice (cross-vendor never inherits).
+    const picker = walkTree(tree).find((node) => (node.type as { name?: string }).name === "ModelPicker")!;
+    expect((picker.props.providers as Array<{ id: string }>).map((entry) => entry.id)).toEqual(["claude"]);
+    expect(picker.props.modeChoice).toEqual({ source: A.provider, mode: A.mode });
+    expect(byTestID(tree, "session-switch-text")).toBeUndefined();
+    pick(tree);
+    tree = draw();
+    const input = byTestID(tree, "session-switch-text");
+    expect(input.props.value).toBe("");
+    expect(byTestID(tree, "session-switch-send").props.accessibilityState).toMatchObject({ disabled: true });
+    expect(send).not.toHaveBeenCalled();
+    input.props.onChangeText("Carry the route review forward");
+    tree = draw();
+    const go = byTestID(tree, "session-switch-send");
+    go.props.onPress(); go.props.onPress();
+    expect(send).toHaveBeenCalledExactlyOnceWith({ agentId: "agent-a", expectedProvider: A.provider, expectedModel: A.model, expectedWorkspaceId: A.workspaceId,
+      provider: "claude", model: "opus-new", thinkingOptionId: "high", modeId: null, text: "Carry the route review forward" });
+    await settle();
+    expect(host.toast.show).toHaveBeenCalledWith("Switched to opus-new in this session.");
+  });
+
+  it("keeps a refusal and an uncertain result visible in the sheet and sends nothing twice on its own", async () => {
+    host.rpc["sessions.create-options"] = vi.fn(async () => ({ providers: [], catalogProjectId: null }));
+    const send = host.rpc["sessions.provider-switch"] = vi.fn(async () => ({ state: "uncertain", message: "Kontor could not confirm the switch.", agentId: "agent-a", provider: null, model: null }));
+    const h = await mount();
+    const draw = openSwitch(h);
+    draw(); await settle();
+    pick(draw());
+    const tree = draw();
+    byTestID(tree, "session-switch-text").props.onChangeText("go");
+    byTestID(draw(), "session-switch-send").props.onPress();
+    expect(send).toHaveBeenCalledOnce();
+    await settle();
+    expect(byTestID(draw(), "session-switch-status")!.props.children).toBe("Kontor could not confirm the switch.");
+    expect(host.toast.show).not.toHaveBeenCalled();
+  });
+
+  it("cancels from the message step without sending", async () => {
+    host.rpc["sessions.create-options"] = vi.fn(async () => ({ providers: [], catalogProjectId: null }));
+    const send = host.rpc["sessions.provider-switch"] = vi.fn();
+    const h = await mount();
+    const draw = openSwitch(h);
+    draw(); await settle();
+    pick(draw());
+    byTestID(draw(), "session-switch-cancel").props.onPress();
+    await settle();
+    expect(send).not.toHaveBeenCalled();
+    expect(host.toast.show).not.toHaveBeenCalled();
+  });
+
+  it("ignores a switch reply that lands after Cancel instead of toasting a stale success", async () => {
+    host.rpc["sessions.create-options"] = vi.fn(async () => ({ providers: [], catalogProjectId: null }));
+    let release: (value: { state: string; message: string; agentId: string; provider: string; model: string }) => void = () => {};
+    const send = host.rpc["sessions.provider-switch"] = vi.fn(() => new Promise((resolve) => { release = resolve; }));
+    const h = await mount();
+    const draw = openSwitch(h);
+    draw(); await settle();
+    pick(draw());
+    byTestID(draw(), "session-switch-text").props.onChangeText("go");
+    byTestID(draw(), "session-switch-send").props.onPress();
+    expect(send).toHaveBeenCalledOnce();
+    byTestID(draw(), "session-switch-cancel").props.onPress();
+    release({ state: "switched", message: "Switched.", agentId: "agent-a", provider: "claude", model: "opus-new" });
+    await settle();
+    expect(host.toast.show).not.toHaveBeenCalled();
+    expect(byTestID(draw(), "session-switch-status")).toBeUndefined();
+  });
 });

@@ -16,6 +16,9 @@ import { contributeSessionLifecycle } from "./server/session-lifecycle";
 import { contributeSessionQuestions } from "./server/session-questions";
 import { contributePinnedPermissionDisposition } from "./server/pinned-permission-disposition";
 import { contributeSessionCreate } from "./server/session-create";
+import { contributeSessionRename } from "./server/session-rename";
+import { contributeSessionSwitch } from "./server/session-switch";
+import { readConfig } from "./server/config";
 import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
 import { contributeKontorStatus } from "./server/kontor-status";
@@ -48,9 +51,12 @@ export default function plugin(server: PluginServerContext): () => void {
     return state.status === "ready" ? state.values.projectLibrary : undefined;
   });
   contributeSessionPromotion(server);
+  const sessionConfig = readConfig();
+  contributeSessionRename(server, sessionConfig);
+  const stopSwitch = contributeSessionSwitch(server, sessionConfig);
   contributeVendorUsage(server);
   const stopCapacity = contributeCapacity(server);
-  contributeSessionSummaries(server, { capabilities: readInstalledNavigatorCapabilities });
+  contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
   server.handle(readTeamsSource, (input) => {
     const catalog = sourceCatalog();
@@ -68,5 +74,5 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopHooks = floor.enabled ? contribute(server) : () => {};
   // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
   const stopPlacement = contributePlacement(server, floor.enabled);
-  return () => { stopChatTitles(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); };
+  return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); };
 }

@@ -7,11 +7,12 @@ import { z } from "zod";
 import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer } from "../shared/session-create";
 import { readConfig } from "./config";
 import { createPaseoPublicCli } from "./paseo-cli";
+import { withAgentTitleLock } from "./title-locks";
 import type { CreateRecord, createSessionCreateService } from "./session-create";
 
 const naming = [
   "For this conversation only, propose_chat_topic suggests a name to Kontor. Never rename the session directly.",
-  "During the first three meaningful exchanges or five minutes, whichever ends first, infer the intended outcome from the conversation. Correct speech errors. Wait if vague. Call propose_chat_topic once when clear, before finishing your reply. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name.",
+  "During the first three meaningful exchanges, infer the intended outcome from the conversation. Correct speech errors. Wait if vague. Call propose_chat_topic once when clear, before finishing your reply. Use 3–6 specific words, no prefix or sensitive details. Improve an operator's initial topic only if shorter, clearer and more informative. Respect a request to keep a name.",
   "Keep the same conversation for refinements of the same outcome. After the opening you may suggest a better name in prose only. A later rename requires the operator's explicit action.",
 ].join("\n");
 const splitting = [
@@ -27,7 +28,6 @@ type Agent = NonNullable<Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]
 type History = Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["timeline"]["refetch"]>>;
 type Entry = History["entries"][number];
 const offerRecord = topicOffer.extend({ agentId: z.string(), requestId: z.string().uuid(), createId: z.string().uuid() });
-const minutes = 5 * 60_000;
 
 export function cleanTopic(text: string): string | null {
   const topic = normalizeTopic(text).toUpperCase();
@@ -88,7 +88,6 @@ function openingMessage(page: History, record: CreateRecord, turnId: string, inv
   const first = users.find(entry => entry.turnId === turnId);
   const exchanges = users.filter(entry => meaningful(entry, record));
   if (!first || !meaningful(first, record) || users.at(-1) !== exchanges.at(-1) || exchanges.length > 3
-    || invokedAt - Date.parse(exchanges[0]!.timestamp) > minutes
     || page.entries.some(entry => entry.seqStart >= first.seqStart && (entry.turnId !== turnId || entry.provider !== first.provider))) return null;
   return { seq: first.seqStart, message: digest([first.timestamp, first.item]), invokedAt };
 }
@@ -222,20 +221,24 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       const matches = (snapshot: Agent | null | undefined, title: string) => valid(snapshot) && snapshot?.title === title
         && snapshot.labels?.[TITLE_AUTO_LABEL] === title;
       if (!matches(current, original) || !matches(history.agent, original)) return;
-      // Claim before dispatch. A lost reply, restart or restored placeholder must never spend a second rename.
-      if (!await once(join(dir, requestId + ".named"), id)) return;
-      const sameCreation = async () => {
-        const latest = await read();
-        return latest && digest(latest) === proposal.creation;
-      };
-      if (!await sameCreation() || !matches((await handle.refresh())?.agent, original)) return;
-      await cli.nameChat(id, next);
-      const after = (await handle.refresh())?.agent;
-      if (!await sameCreation() || !matches(after, next)) {
-        console.warn("Kontor could not confirm the new chat title.");
-        return;
-      }
-      await once(join(dir, requestId + ".confirmed"), confirmation(record, id, next));
+      // Serialize with manual renames on this agent, and revalidate inside the queue: a manual title that
+      // landed while this completion waited is seen fresh here, so the automatic write stands down.
+      await withAgentTitleLock(id, async () => {
+        // Claim before dispatch. A lost reply, restart or restored placeholder must never spend a second rename.
+        if (!await once(join(dir, requestId + ".named"), id)) return;
+        const sameCreation = async () => {
+          const latest = await read();
+          return latest && digest(latest) === proposal.creation;
+        };
+        if (!await sameCreation() || !matches((await handle.refresh())?.agent, original)) return;
+        await cli.nameChat(id, next);
+        const after = (await handle.refresh())?.agent;
+        if (!await sameCreation() || !matches(after, next)) {
+          console.warn("Kontor could not confirm the new chat title.");
+          return;
+        }
+        await once(join(dir, requestId + ".confirmed"), confirmation(record, id, next));
+      });
     } catch { console.warn("Kontor could not confirm a chat topic proposal."); }
     finally { if (pending.get(id) === slot) pending.delete(id); }
   });

@@ -341,13 +341,14 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "session-action-archive")).toBeUndefined();
     choose(s, "session-actions-agent-a");
     const items = within(s.tree, "session-row-agent-a").filter((node) => node.props.role === "menuitem");
-    expect(items.map((node) => node.props.testID)).toEqual(["session-action-takeover", "session-action-takeover-option", "session-action-favorite", "session-action-summarize",
+    expect(items.map((node) => node.props.testID)).toEqual(["session-action-takeover", "session-action-replace", "session-action-rename", "session-action-favorite", "session-action-summarize",
       "session-action-attach", "session-action-copy-id", "session-action-details", "session-action-select", "session-action-archive"]);
     expect(items.filter((node) => !node.props["aria-disabled"]).map((node) => node.props.accessibilityLabel)).toEqual(["Add to favorites",
       "Copy exact session ID", "Details", "Select sessions", "Archive"]);
     // This host's server qualifies no takeover and has no summary store: each stays listed, refused with its reason.
-    expect(items.filter((node) => node.props["aria-disabled"]).map((node) => node.props.accessibilityLabel)).toEqual([`Take over. ${UNSUPPORTED.takeover.reason}`,
-      `Choose a model for taking over LSA • ASMA-1 • Route. ${UNSUPPORTED.takeover.reason}`,
+    expect(items.filter((node) => node.props["aria-disabled"]).map((node) => node.props.accessibilityLabel)).toEqual([`Take over. ${UNSUPPORTED.providerSwitch.reason}`,
+      `Replace session…. ${UNSUPPORTED.takeover.reason}`,
+      `Change title. ${UNSUPPORTED.rename.reason}`,
       `Summarize & copy. ${UNSUPPORTED.summaries.reason}`, `Attach summary…. ${SUMMARY_ATTACHMENT_UNAVAILABLE}`]);
     press(byTestId(s.tree, "session-action-copy-id")); await settle(); s.render();
     expect(model.copyText).toHaveBeenCalledExactlyOnceWith("agent-a");
@@ -1186,7 +1187,7 @@ describe("Start or switch sheet", () => {
     // A host whose takeover states production-length limits, as the installed server answers.
     const hostLimit = `${TAKEOVER_EFFECTS} A wall of host limits long enough to wrap past two lines on a phone, `.repeat(4);
     model.rpc["sessions.navigator-capabilities"] = vi.fn(async () => ({ usageTotals: { supported: false, reason: "not read here" }, summaries: { supported: true }, draftAttach: { supported: true },
-      takeover: { supported: true, limits: [hostLimit] }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true } }));
+      takeover: { supported: true, limits: [hostLimit] }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true }, rename: { supported: true }, providerSwitch: { supported: true } }));
     recordVisit("host-a", "agent-a", Date.now() - 60_000);
     const all = { anchor: { current: null }, root: { current: null }, rootSize: { width: 1440, height: 900 }, frameHeight: 330, compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
       directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onOverview: vi.fn(), onShowView: vi.fn(), onClose: vi.fn() };
@@ -1249,7 +1250,7 @@ describe("Start or switch sheet", () => {
     // D1 / R38-D1-r1: "No limits: no control and no clamp". The operations factory derives hasLimits
     // from the disclosure ("limits: disclosed.length > 0"), not from a constant.
     model.rpc["sessions.navigator-capabilities"] = vi.fn(async () => ({ usageTotals: { supported: false, reason: "not read here" }, summaries: { supported: true }, draftAttach: { supported: true },
-      takeover: { supported: true }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true } }));
+      takeover: { supported: true }, takeoverBulk: { supported: true }, takeoverRoute: { supported: true }, rename: { supported: true }, providerSwitch: { supported: true } }));
     recordVisit("host-a", "agent-a", Date.now() - 60_000);
     const all = { anchor: { current: null }, root: { current: null }, rootSize: { width: 1440, height: 900 }, frameHeight: 330, compact: false, colors: COLORS, hostId: "host-a", hostStatus: "online" as const,
       directory: directory([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]), canOpen: true, onOpen: vi.fn(), onOpenCreated: vi.fn(() => ({ ok: true } as const)), onOverview: vi.fn(), onShowView: vi.fn(), onClose: vi.fn() };
