@@ -35,6 +35,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Sessions supports saved summaries, procedural takeover and background
   activity. New chat can start a separate advisory session (#535, #544,
   #565, #623, #625, #626).
+- In the Paseo plugin, **AI capacity** shows reported limits and reset times
+  for the host. Session details show reports linked to that session (#628).
+- Switch projects in the Paseo sidebar to filter sessions. New chat and
+  New lead check that the selected project has an unambiguous workspace
+  before starting a session (#629).
 - Native Tokenomics reports group usage by revision (#583, #613).
 - Added durable desks. A Team Definition may declare an epic-independent desk,
   a project-level native project and its one workspace, recorded in an
