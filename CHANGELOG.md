@@ -7,8 +7,40 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - Release candidate
+
+### Upgrade notes
+
+- **Choose a configuration folder before starting the daemon.** Pass
+  `--config-dir` or set `KONTOR_CONFIG_DIR`. The flag wins. Move legacy
+  editable state-root settings to the [selected YAML folder](docs/CONFIGURATION.md#daemon-startup)
+  before startup. Missing, invalid or conflicting sources stop startup
+  (#435, #624).
+- The store advances to schema 145. Use matching binary and snapshot
+  generations for recovery. Export checks the operational domain pin
+  boundary at database schema 141 and export format 18 (#435, #618).
+- The resolver version contributes to the orchestration manifest hash.
+  Resolving the same policy and roster can produce a different proposal.
+  Existing activations keep their original hashes until explicit activation.
+- The optional Paseo plugin requires Paseo `>=0.19.1` (#603).
+
 ### Added
 
+- The workflow pack provides project templates, reusable skills and a
+  selected-folder setup guide (#386, #387, #400, #404, #620). A composition
+  preview reads the selected configuration without placing a seat (#537).
+- Expand Sources and coverage in Overview to inspect the freshness and
+  conflicts of each source. The short ‘catalog live’ label can persist after
+  a failed or incomplete plan scan. (#510, #605, #608, UI test harness #627)
+- Sessions supports saved summaries, procedural takeover and background
+  activity. New chat can start a separate advisory session (#535, #544,
+  #565, #623, #625, #626).
+- In the Paseo plugin, **AI capacity** shows reported limits and reset times
+  for the host. Session details show reports linked to that session (#628).
+- Switch projects in the Paseo sidebar to filter sessions. New chat and
+  New lead check that the selected project has an unambiguous workspace
+  before starting a session (#629).
+- Native Tokenomics reports group usage by revision (#583, #613).
 - Added durable desks. A Team Definition may declare an epic-independent desk,
   a project-level native project and its one workspace, recorded in an
   immutable schema-v131 `desks` table. `topology:ensure`, `:materialize` and
@@ -55,7 +87,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     experiences within 32768 bytes.
   - A rebuildable memory projection with receipts (schemas v123–v124) is served
     by `kontor_memory_projection_preview`, `_rebuild` and `_get`.
-  - The optional Cognee adapter (`kontor-memory-cognee`, `memory-cognee.json`)
+  - The optional Cognee adapter (`kontor-memory-cognee`, `orchestration/memory.yml`)
     is disabled by default. `enabled: true` is refused at startup with
     `cognee_unavailable`.
 - Added the Core Team route succession ledger (schemas v120–v122, export
@@ -70,13 +102,11 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   credential into a stopped realm. It reads bounded stdin, writes a
   Realm/root-scoped Keychain address, and verifies compensation if the write
   fails (ASMA-8015).
-- Added live `fleet.yml` model routing. Every delivery, Committee and Advisor
-  placement reads the owner-only `<state_root>/fleet.yml` at placement time, so
-  an edit changes the next placement without a rebuild or restart. An invalid
-  edit keeps the last valid snapshot, and deleting the file restores template
-  routing. Committee reviewers stay on different vendors. Routes the fleet
-  lists are accepted as catalogued. See `config/examples/fleet.yml`
-  (ASMA-8255).
+- Added fleet model routing for delivery, Committee and Advisor placement.
+  The compatibility reader can reload a valid schema 1 edit while unpinned.
+  With an active pin, only a verified activation changes routing. See
+  [fleet configuration](docs/CONFIGURATION.md#fleet-configuration-fleetyml)
+  (#292, #435, #624).
 - Added Admin recovery off a disabled provider. Seat succession may retire a
   seat that already ran when an explicit Admin `model_route` names a different
   provider. Seat fill accepts one catalogued Admin `model_route` for an owed
@@ -166,7 +196,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `kontor_publication_preview`, `kontor_publication_attest` and
   `kontor_publication_get` tools and CLI commands. The ASMA CLI calls the
   attestation before every push and pull-request creation or reuse.
-- Added the GitHub App publication gateway (`config/github-app.json`): a
+- Added the GitHub App publication gateway (`forge/github-app.yml`): a
   poller that judges every open pull request of the governed repositories and
   posts the `asma/publication-identity` check run, and `publication:merge`
   (`kontor_publication_merge`), a squash merge through the App identity bound to
@@ -190,16 +220,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Sessions opens on Recent (ASMA-8539). Recent is the first state filter and
-  where a new app session and Reset view land, even when it is empty or was
-  just cleared; the empty list offers Current and All instead of falling back.
-  It lists every kept visit, up to the last 500 with no age limit, in open
-  order as one list, with the saved layout kept, and says how many are hidden
-  or not found on this host. Saved entries from the earlier format are listed
-  apart, with their visit time and host unknown, and opening one records a
-  real visit. On compact layouts Search moves first into the Select and layout
-  row. The Start or switch sheet still shows 8 and links to all of them.
-
+- Kontor opens on Overview, including on return. The Sessions sidebar
+  starts with Last activity. Last visited records the focused session
+  (#596, #599, #610, #614, #616).
+- The plugin reads workstreams from the YAML registry (#522).
 - Kontor's Paseo plugin now refreshes configured sources as metadata summaries
   (ASMA-8541, P2). One `sources.summaries` request per 30 seconds returns the
   catalog, registry, per-source status, revision, read time, frontmatter
@@ -303,34 +327,24 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Jira issue keys as the binding authority.
 - Advanced the immutable Operational topology opt-in to revision 4; revision 1
   remains unchanged.
-- Daemon black-box tests now replay the 96 schema generations once per test
-  process and clone the migrated database into each world, instead of
-  replaying them for every world: `loopback_api` finishes in about 40s instead
-  of about 17 minutes, with the same pass/fail set. The Realm identity is
-  shared by the clones because the schema refuses to re-identify a copied row,
-  so the tests that compare identities start from `World::open_created_realm()`
-  and pay the real migration (ASMA-7869).
-- Added contributor test lanes. `scripts/test-lanes.py` selects the fast,
-  heavy or full lane from `scripts/test-timings.json`; exit code 3 means the
-  heavy lane is required. The `verify-tree` lock check proves `--locked`
-  satisfiability instead of regenerating the lock. The store suite clones a
-  migrated template, so the `kontor-store` crate runs in about 12 minutes
-  instead of about 44.
+- Daemon and store tests clone a migrated template. Tests comparing
+  identities open independent realms (#231, #269).
+- Contributor verification checks the exact exported tree against an
+  explicit impact plan and records the selected commands and results (#495).
 - The dev profile builds with `debug = "line-tables-only"`.
 
 ### Fixed
 
-- Fixed personal Recently viewed for sessions opened through Kontor on the
-  selected host and this device: most recent first; A → B → A gives A, B.
-  Prompts and worker activity do not count as visits, and legacy saved history
-  is preserved without invented opening times. Source:
-  [3b16f79e](https://github.com/Carasent-ASMA/asma-rs-kontor/commit/3b16f79ec2cf1f81cd01e5fef5c63e87fc1ff2e3).
-  As of 2026-10-23, installed/readback **PASS**, recorded in
-  `2026-10-23-personal-mru-install-3b16f79e-r1/RECEIPT.json`
-  (SHA256 `656b5e840cea40f8ef5b0f8a3d9f9373100a6c9a42f7a6f89fb1276328ff4830`).
-  Physical acceptance remains pending. Cumulative prototype and TEST delivery
-  are separate and unscheduled (ASMA-8541).
-
+- The neutral example quotes the holiday country code `'NO'` (#620, #622).
+  On 2026-12-13, LSA tested PyYAML 6.0.3 and the fallback parser in four
+  fresh EXM projects at candidate `d7744146`. With either parser, the rendered
+  entry showed `| Holidays | NO |` for the quoted example and
+  `| Holidays | false |` for the unquoted control. All four passed
+  `pack check`. WP-09’s decision on [G-03](docs/SETUP-A-PROJECT.md) remains open.
+- Catalog reads are bounded and configuration migration is serialized
+  (#605, #608). Bulk archive stays within the plugin request budget (#611).
+- Session visit history keeps the latest visit per session on the selected
+  host and device (#463, #503, #610).
 - Desk seat MCP configuration is published, journaled, into the non-Git desk
   directory. A fresh desk reservation commits atomically with its two
   topology nodes (ASMA-8454).
@@ -481,6 +495,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checkout, leaving no partial `.mcp.json` or harness directory on preflight
   refusal.
 
+### Security
+
+- Updated the Rust and JavaScript lockfiles to address advisories in
+  application and build dependencies (#617, #621). The documented
+  `glib` exception in `deny.toml` remains unchanged.
+
 ## [0.2.1] - 2026-08-30
 
 ### Fixed
@@ -518,6 +538,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Marked calendar exposure, post-delivery profile packs, automatic stale-evidence
   rejection and the supervision engine as unfinished capabilities.
 
-[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/Carasent-ASMA/asma-rs-kontor/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Carasent-ASMA/asma-rs-kontor/releases/tag/v0.2.0

@@ -186,6 +186,40 @@ fn refused<T: std::fmt::Debug>(result: Result<T, FleetError>) -> &'static str {
 }
 
 #[test]
+fn version_only_retag_preserves_old_activation() {
+    let mut bundle = published_bundle();
+    bundle.manifest.resolver = "kontor 0.2.1".into();
+    let old = bundle.manifest.canonicalize().unwrap();
+    bundle.bundle_hash = old.hash().clone();
+    let old_path = manifest_path(bundle.path(), old.hash());
+    private(&old_path, old.json().as_bytes());
+    bundle.write_record(&bundle.record());
+
+    let mut proposal = bundle.manifest.clone();
+    proposal.resolver = concat!("kontor ", env!("CARGO_PKG_VERSION")).into();
+    let new = proposal.canonicalize().unwrap();
+    assert_ne!(new.hash(), old.hash());
+    assert_eq!(proposal.policy_hash, bundle.manifest.policy_hash);
+    assert_eq!(
+        proposal.core_team_revision_hash,
+        bundle.manifest.core_team_revision_hash
+    );
+    private(
+        &manifest_path(bundle.path(), new.hash()),
+        new.json().as_bytes(),
+    );
+    assert_eq!(
+        verify_manifest(bundle.path(), new.hash()).unwrap(),
+        proposal
+    );
+
+    let active = load(bundle.path()).unwrap();
+    assert_eq!(active.record, bundle.record());
+    assert_eq!(active.bundle.unwrap().manifest, bundle.manifest);
+    assert_eq!(std::fs::read_to_string(old_path).unwrap(), old.json());
+}
+
+#[test]
 fn pinned_route_sources_survive_current_edits_and_refuse_missing_or_tampered_bytes() {
     use crate::routes::{self, QualificationPin};
     let mut bundle = published_bundle();
