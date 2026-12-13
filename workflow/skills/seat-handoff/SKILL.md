@@ -67,6 +67,17 @@ record before advancing. **Observed** — what a supported runtime/API actually
 persisted or read back; absence of observed proof blocks claims of durable
 transition even when the procedure was followed in chat.
 
+## Admission gate-evidence dry-run
+
+Before claiming gate readiness or spending a review round, SWE runs a dry-run
+in its admitted checkout within its existing tool profile. SWE checks the exact
+verification commands, the required tools, and minimum credential availability
+without reading or showing secrets. SWE records each expected artifact, its
+storage path, and its reader so custody stays clear. On a real missing
+prerequisite, stop before handoff, record the missing prerequisite, its owner,
+and the needed remedy, and add no new mechanism, permission, grant, or unowned
+install. Gate measurement stays with its existing owner.
+
 ## Normal handoff procedure
 
 1. Verify source phase complete and required artifacts present (commit SHA or
@@ -121,6 +132,28 @@ SWE artifact R1 → QA rejects → TPM routes REWORK → same SWE fixes → R2
 New commits invalidate affected acceptance evidence; change-impact rules decide
 which tests/reviews repeat. Round limits come from the **selected workflow**, not
 a universal number in this skill.
+
+### Parked gate and bounded disposition
+
+When a gate rejection parks the work under the selected workflow's parking
+rule, apply [review and gates](../../../docs/WORKFLOW.md#35-review-and-gates).
+Do not hard-code a universal rejection threshold in this skill. Keep the parked
+gate, all failed findings, the same independent gate and reviewer, and all
+rejection and retry counters across sessions, takeovers, and replays.
+
+- Before any authorized send to an existing qualified bounded advisor route,
+  write one durable record tied to the parked decision and artifact revision.
+  Reconcile uncertain delivery before acting, and reuse that record on replay
+  so at most one disposition runs.
+- Advice grants nothing. Only fresh evidence addressing the rejected findings
+  on a verified revision can return the work to the same independent gate under
+  existing or explicit authority.
+- If that existing bounded route is unavailable, unqualified, or unauthorized,
+  routing stays procedural only and the original gate stays parked.
+- When escalating to a human, send one actionable brief naming the missing
+  evidence, the owner, the decision needed, and the resume trigger.
+- Add no new mechanism, profile, permission, or grant. Gate measurement stays
+  with its existing owner.
 
 ## Remediation procedure
 
