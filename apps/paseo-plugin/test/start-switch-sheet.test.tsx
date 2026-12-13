@@ -946,6 +946,32 @@ describe("Start or switch sheet", () => {
     expect(model.focusControl).toHaveBeenCalledTimes(2);
   });
 
+  it("blocks a sidebar tied to another installation before reading the new lead catalog", async () => {
+    model.hosts.push({ serverId: "host-b", status: "online", label: "B" });
+    model.rpc["projects.host"] = vi.fn(async () => "host-b");
+    const s = sheet({ sidebar: true });
+    await settle(); s.render();
+    expect(text(s.tree)).toContain("active host");
+    expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it("never substitutes the first desk for an explicit project and refuses stale host preferences", async () => {
+    const folder = { id: "folder:" + "b".repeat(64), name: "Build", path: "/work/build", icon: "House", color: "#75bb8b" };
+    const library = { hostId: "host-a", selected: folder.id, projects: [folder], roots: [], ignored: [] };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    const read = model.rpc["sessions.create-options"]!;
+    read.mockResolvedValue({ ...OPTIONS, catalogProjectId: null, providers: [] });
+    const s = sheet({ sidebar: true, initialScope: { workspaceId: "unrelated" } });
+    await settle(); s.render();
+    expect(read.mock.calls).toEqual([[{ projectId: folder.id }]]);
+    expect(s.tree.some(n => n.props.testID === "kontor-switch-new-chat")).toBe(false);
+    library.hostId = "host-b";
+    s.render(); await settle(); s.render();
+    expect(text(s.tree)).toContain("different host");
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it.each([{ workspaceId: "regular-workspace" }, { projectId: "regular-project" }])("loads the displayed desk's models when the initial context has no desk (%o)", async (initialScope) => {
     const read = model.rpc["sessions.create-options"]!;
     read.mockResolvedValueOnce({ ...OPTIONS, catalogProjectId: null, providers: [] });

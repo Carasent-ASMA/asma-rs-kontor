@@ -1,0 +1,116 @@
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, parse } from "node:path";
+import type { PaseoWorkspace } from "@getpaseo/client";
+import { afterEach, describe, expect, it } from "vitest";
+import { folderWorkspace, inspectFolder, verifySelection } from "../server/project-folders";
+import { emptyProjects, projectForPath, projectLibrarySchema, readProjectFolder } from "../shared/project-folders";
+
+const roots: string[] = [];
+afterEach(async () => {
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+async function directory() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "kontor-folders-")));
+  roots.push(root);
+  return root;
+}
+
+describe("host folder library", () => {
+  it("resolves nested folders by the longest path and never crosses a prefix boundary", () => {
+    const root = { id: "root", name: "Root", path: "/work", icon: "House", color: "#75bb8b" } as const;
+    const nested = { ...root, id: "nested", path: "/work/site" };
+    for (const projects of [[nested, root], [root, nested]]) {
+      expect(projectForPath(projects, "/work/site")).toBe(nested);
+      expect(projectForPath(projects, "/work/site/docs")).toBe(nested);
+      expect(projectForPath(projects, "/work/sites")).toBe(root);
+      expect(projectForPath(projects, "/worker")).toBeUndefined();
+    }
+  });
+
+  it("browses visible child folders only, verifies without listing, and never follows a discovery alias", async () => {
+    const root = await directory();
+    const child = join(root, "Garden"), alias = join(root, "shortcut");
+    await mkdir(join(child, "nested"), { recursive: true });
+    await mkdir(join(root, ".hidden"));
+    await symlink(child, alias);
+    await writeFile(join(root, "notes"), "fixture");
+    const listing = readProjectFolder.output.parse(await inspectFolder("host", root, "browse"));
+    expect(listing).toMatchObject({ path: root, children: [child], truncated: false });
+    expect(await inspectFolder("host", root, "discover")).toEqual(listing);
+    expect(await inspectFolder("host", root, "verify")).toMatchObject({ id: listing.id, children: [] });
+    expect(await inspectFolder("host", alias, "verify")).toMatchObject({ path: child, parent: root });
+    for (const path of [alias, "relative", join(root, "notes"), join(root, "missing"), parse(root).root])
+      await expect(inspectFolder("host", path, "discover")).rejects.toThrow("readable folder");
+  });
+
+  it("bounds a large list and marks partial discovery", async () => {
+    const root = await directory();
+    await Promise.all(Array.from({ length: 251 }, (_, i) => mkdir(join(root, String(i)))));
+    const listing = await inspectFolder("host", root, "discover");
+    expect(listing.truncated).toBe(true);
+    expect(listing.children).toHaveLength(250);
+  });
+
+  it("binds the canonical folder to one host and detects replacement at the same path", async () => {
+    const root = await directory(), path = join(root, "garden");
+    await mkdir(path);
+    const { id } = await inspectFolder("home", path, "verify");
+    const project = { id, path, name: "Garden", icon: "Leaf", color: "#75bb8b" };
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: id, projects: [project] });
+    expect(await verifySelection(async () => library, id)).toEqual(project);
+    await expect(verifySelection(async () => ({ ...library, hostId: "away" }), id)).rejects.toThrow("selection");
+    const alias = join(root, "alias");
+    await symlink(path, alias);
+    library.projects[0]!.path = alias;
+    await expect(verifySelection(async () => library, id)).rejects.toThrow("selection");
+    library.projects[0]!.path = path;
+    await rename(path, path + "-old");
+    await mkdir(path);
+    await expect(verifySelection(async () => library, id)).rejects.toThrow("selection");
+  });
+});
+
+const path = "/fixture/project";
+function workspace(patch: Partial<PaseoWorkspace> = {}): PaseoWorkspace {
+  return { id: "base", projectId: "native", projectDisplayName: "Garden", projectKind: "git", projectRootPath: path,
+    workspaceDirectory: path, workspaceKind: "local_checkout", name: "main", archivingAt: null, status: "done",
+    statusEnteredAt: null, activityAt: null, scripts: [], ...patch };
+}
+
+describe("existing workspace resolution", () => {
+  it("prefers the Adam desk's one ADHOC at the selected checkout, independent of list order and root", () => {
+    const adam = workspace({ id: "lead", projectId: "desk", projectRootPath: "/fixture/desk", projectCustomName: "DESK • ADAM", title: "ADHOC" });
+    const pr = { ...adam, id: "pr-w", projectId: "pr", projectCustomName: "DESK • PR REVIEW" };
+    const peer = { ...adam, id: "lsa", title: "LSA" };
+    expect(folderWorkspace([workspace(), pr, peer, adam], path)).toBe(adam);
+    expect(folderWorkspace([adam, pr, peer, workspace()], path)).toBe(adam);
+    expect(folderWorkspace([peer, workspace()], path)).toBeNull();
+    for (const extra of [{ ...adam, id: "other" }, { ...adam, id: "other", projectId: "second" },
+      { ...adam, id: "other", workspaceDirectory: "/fixture/elsewhere" }])
+      expect(folderWorkspace([adam, extra], path)).toBeNull();
+  });
+
+  it.each(["DESK • PR REVIEW", "DESK • TICKETS", "DESK • QSW", "DESK • OTHER", "ESW • TEST-1", "ESW • legacy"])
+  ("never infers Adam from an ADHOC workspace inside %s", projectDisplayName => {
+    expect(folderWorkspace([workspace({ projectDisplayName, title: "ADHOC" })], path)).toBeNull();
+    expect(folderWorkspace([workspace({ projectDisplayName })], path)).toBeNull();
+  });
+
+  it.each(["ADHOC", "LSA", "TPM", "ADAM", "QSW • TEST-1", "ECP • TEST-1", "TSW • TEST-2 • topic",
+    "ASW • TEST-1 • topic", "CSW • ADHOC • topic", "TSC • TEST-2", "RSW • TEST-2 • fixture#2"])
+  ("does not reinterpret a reserved or legacy workspace %s as an ordinary project", title => {
+    expect(folderWorkspace([workspace({ title })], path)).toBeNull();
+  });
+
+  it("requires one active, ready native workspace at the project root and excludes worker checkouts", () => {
+    const ordinary = workspace(), other = workspace({ id: "other" });
+    expect(folderWorkspace([ordinary, { ...other, archivingAt: "now" }], path)).toBe(ordinary);
+    expect(folderWorkspace([ordinary, other], path)).toBeNull();
+    const excluded: Partial<PaseoWorkspace>[] = [{ id: "" }, { projectId: "" }, { workspaceKind: "worktree" },
+      { projectRootPath: "/fixture" }, { workspaceDirectory: path + "-other" }, { worktreeSlug: "ticket" },
+      { gitRuntime: { isPaseoOwnedWorktree: true } }, { parentWorkspaceId: "parent" }, { archivingAt: "now" },
+      { background: true }, { internal: true }, { setupStatus: "failed" }, { projectCustomName: "TSW • TEST-9" }];
+    for (const patch of excluded) expect(folderWorkspace([workspace(patch)], path), JSON.stringify(patch)).toBeNull();
+  });
+});

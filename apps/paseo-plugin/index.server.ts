@@ -1,3 +1,5 @@
+import { readProjectFolder, readProjectHost } from "./shared/project-folders";
+import { inspectFolder } from "./server/project-folders";
 import { contributeProceduralTakeover } from "./server/procedural-takeover";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeVendorUsage } from "./server/vendor-usage";
@@ -32,10 +34,18 @@ export default function plugin(server: PluginServerContext): () => void {
   contributeProceduralTakeover(server);
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
   const settings = server.registerSettings(organizationSettings);
+  server.handle(readProjectHost, async (_, { paseo }) => (await paseo.hosts.list()).self.serverId);
+  server.handle(readProjectFolder, async (input, { paseo }) => {
+    if (input.hostId !== (await paseo.hosts.list()).self.serverId) throw new Error("Choose a folder on the current Paseo host.");
+    return inspectFolder(input.hostId, input.path, input.action);
+  });
   const stopChatTitles = contributeSessionCreate(server, async () => {
     const state = await settings.read();
     if (state.status !== "ready") throw new Error("New lead settings are unavailable.");
     return state.values.newLeadDefault ?? null;
+  }, async () => {
+    const state = await settings.read();
+    return state.status === "ready" ? state.values.projectLibrary : undefined;
   });
   contributeSessionPromotion(server);
   contributeVendorUsage(server);

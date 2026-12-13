@@ -499,6 +499,33 @@ chats show no pill. A row opens its native session while the view stays in
 place at desktop width. On a phone the drawer closes for the session, and
 reopening it shows Kontor again.
 
+**Projects on this host.** Open **All projects** above the sidebar filters,
+or use **Kontor → Settings → Organization and projects**. Add an existing folder
+by browsing the selected host or entering an absolute path or `~/` path.
+Choose a name, icon and color. Optionally add a discovery folder. Opening
+discovery or pressing **Scan now** suggests its immediate visible directories
+(up to 250 from 4,096 entries). It skips symlinks, never reads file contents
+and only adds folders you confirm. You can ignore suggestions and restore them.
+Removing a shortcut leaves the folder and its Paseo records intact.
+
+The host saves shortcuts and the selection with its organization settings.
+The most specific matching folder scopes the sidebar and Start or switch.
+All projects restores the complete list. Archive checks still use the full
+inventory. Project filters do not isolate credentials. Use separate Paseo
+hosts for separate organizations and accounts. Paseo offers a host picker
+in the main plugin screen when multiple installations contribute Kontor.
+A sidebar connected to the wrong installation blocks starts.
+
+With shortcuts saved, choose a project when starting from All projects.
+A selected folder needs an existing, unambiguous workspace for New chat
+or New lead. An adopted Adam desk uses its ADHOC workspace. An ordinary
+project uses its root workspace, a general prompt and a verified available
+model. Choose a model if the default is unavailable. Adding a shortcut
+never provisions a workspace. New chat waits briefly for a verified session
+to appear in the sidebar before offering manual open. For a separate desk
+start with uncertain workspace creation, check the original request and
+reconcile any late workspace with the operator before trying another start.
+
 - **Complete inventory, with honest partial reads.** The screen walks every
   page of the selected host's native agent directory (200 rows per page) before
   it reports the inventory as current. If live updates are unavailable while

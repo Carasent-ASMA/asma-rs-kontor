@@ -1,3 +1,4 @@
+import { fixtureFolder } from "./projects";
 import { tokenomicsRpc } from "../fixtures/tokenomics";
 import { capacityFixture } from "../fixtures/ai-capacity";
 import type { CapacityScope } from "../../../paseo-plugin/shared/ai-capacity";
@@ -25,8 +26,9 @@ import { logHostEvent } from "./event-log";
  * configured sources and plugin settings live in this page's memory. Nothing
  * here opens a network connection; a reload resets everything.
  */
-export const HOST_ID = "srv_prototype";
-export const HOST_LABEL = "Prototype host";
+const personal = new URLSearchParams(window.location.search).get("host") === "personal";
+export const HOST_ID = personal ? "srv_personal" : "srv_prototype";
+export const HOST_LABEL = personal ? "Personal host" : "Prototype host";
 
 const params = new URLSearchParams(window.location.search);
 export const scenario: Scenario = SCENARIOS.find((value) => value.id === params.get("scenario")) ?? SCENARIOS[0]!;
@@ -171,6 +173,8 @@ const createRpc = fixtureCreate(scenario.inventory === "integration" || scenario
 export async function invokeRpc(method: string, input: unknown): Promise<unknown> {
   await new Promise((resolve) => setTimeout(resolve, 60));
   if (hostStatus !== "online") throw new Error("Prototype host is offline (simulated).");
+  if (method === "projects.host") return params.get("mismatch") === "1" ? "srv_unrelated" : HOST_ID;
+  if (method === "projects.folder") return fixtureFolder(HOST_ID, input as Parameters<typeof fixtureFolder>[1]);
   if (method.startsWith("capacity.")) {
     const scope = input as CapacityScope;
     if (scope.hostId !== HOST_ID || scenario.id !== "integrated-review") return { ...scope, status: "unavailable" };

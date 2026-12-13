@@ -90,7 +90,12 @@ async function setup({ switchText = null as string | null, answerMs = 5_000, exi
     return { id: value.id } as Awaited<ReturnType<NativeCreate>>;
   });
   const workspacesCreate = vi.fn<NativeWorkspaceCreate>(async (input) => {
-    if (failWorkspaceCreate) throw new Error("host refused workspace creation");
+    if (failWorkspaceCreate) {
+      input.onEvent?.({ kind: "workspace", idempotencyKey: input.idempotencyKey!, revision: 1, phase: "failed",
+        workspaceId: "reserved", agentId: null, error: "Directory missing", errorCode: "directory_not_found",
+        failedStage: "workspace", outcomeUnknown: false });
+      throw new Error("host refused workspace creation");
+    }
     const source = input.source as { kind: "directory"; path: string; projectId?: string };
     const owner = live.find((entry) => entry.projectId === source.projectId);
     const created = workspace("wks-created", source.projectId!, owner?.projectDisplayName ?? "DESK • ADAM", String(input.title),
@@ -477,7 +482,8 @@ describe("new session create", () => {
     const s = await setup(), input = request();
     const outcome = await s.service.create(input);
     const title = "LSA • ADHOC • Route review";
-    expect(s.workspacesCreate).toHaveBeenCalledExactlyOnceWith({ source: { kind: "directory", path: "/fixtures/wks-adam-anchor", projectId: "prj-adam" }, title: "ADHOC" });
+    expect(s.workspacesCreate).toHaveBeenCalledExactlyOnceWith({ source: { kind: "directory", path: "/fixtures/wks-adam-anchor", projectId: "prj-adam" },
+      title: "ADHOC", idempotencyKey: `workspace:${input.requestId}`, onEvent: expect.any(Function) });
     expect(s.create).toHaveBeenCalledTimes(1);
     const sent = s.create.mock.calls[0]![0];
     expect(sent).toEqual({ idempotencyKey: input.requestId, title,
@@ -826,9 +832,55 @@ describe("new session create", () => {
     expect(s.create).not.toHaveBeenCalled();
   });
 
-  it("refuses when the workspace cannot be created and no matching workspace exists", async () => {
+  it("settles a correlated pre-provision workspace refusal even when the host reserved an ID", async () => {
     const s = await setup({ failWorkspaceCreate: true });
     expect(await s.service.create(request())).toMatchObject({ state: "refused", message: expect.stringContaining("Nothing was created") });
+    expect((await s.service.options()).pending).toBeNull();
+    expect(s.create).not.toHaveBeenCalled();
+  });
+
+  it.each(["exact", "other id", "other checkout", "duplicate"] as const)
+  ("recovers a correlated workspace after a lost reply only with unique exact placement (%s)", async state => {
+    const s = await setup();
+    s.workspacesCreate.mockImplementationOnce(async options => {
+      const placed = workspace(state === "other id" ? "other" : "new", "prj-adam", "DESK • ADAM", "ADHOC",
+        { workspaceDirectory: state === "other checkout" ? "/fixtures/other" : "/fixtures/wks-adam-anchor" });
+      s.live.push(placed);
+      if (state === "duplicate") s.live.push({ ...placed, id: "duplicate" });
+      options.onEvent?.({ kind: "workspace", idempotencyKey: options.idempotencyKey!, revision: 1, phase: "workspace_ready",
+        workspaceId: "new", agentId: null, error: null });
+      throw new Error("Connection closed");
+    });
+    const result = await s.service.create(request());
+    expect(result.state).toBe(state === "exact" ? "verified" : "unknown");
+    expect(s.workspacesCreate).toHaveBeenCalledOnce();
+    expect(s.create).toHaveBeenCalledTimes(state === "exact" ? 1 : 0);
+  });
+
+  it.each(["empty", "unreadable", "uncertain", "unrelated"] as const)
+  ("keeps an ambiguous workspace dispatch pending across %s readback and a late effect without another create", async state => {
+    const s = await setup(), input = request();
+    s.workspacesCreate.mockImplementationOnce(async options => {
+      if (state === "unreadable") vi.mocked(s.client.workspaces.list).mockRejectedValueOnce(new Error("list unavailable"));
+      if (state === "uncertain" || state === "unrelated") {
+        options.onEvent?.({ kind: "workspace", idempotencyKey: state === "unrelated" ? "other" : options.idempotencyKey!,
+          revision: 2, phase: "failed", workspaceId: "reserved", agentId: null, error: "Request failed",
+          failedStage: "workspace", outcomeUnknown: state === "uncertain" });
+      }
+      throw new Error("Workspace create timed out");
+    });
+    const result = await s.service.create(input);
+    expect(result).toMatchObject({ state: "unknown", agentId: null, message: expect.stringContaining("Do not retry") });
+    expect(result.message).not.toContain("Nothing was created");
+    const restarted = createSessionCreateService(s.client, s.stateRoot, s.switchFile, undefined, s.jira, s.summaryRoot, s.host);
+    expect((await restarted.options()).pending).toMatchObject({ requestId: input.requestId, state: "unknown" });
+    expect((await restarted.check(input.requestId)).state).toBe("unknown");
+    expect((await restarted.create(input)).state).toBe("unknown");
+    expect((await restarted.create(request())).state).toBe("refused");
+    s.live.push(workspace("late", "prj-adam", "DESK • ADAM", "ADHOC", { workspaceDirectory: "/fixtures/wks-adam-anchor" }));
+    expect((await restarted.check(input.requestId)).state).toBe("unknown");
+    expect((await restarted.create(request())).state).toBe("refused");
+    expect(s.workspacesCreate).toHaveBeenCalledOnce();
     expect(s.create).not.toHaveBeenCalled();
   });
 

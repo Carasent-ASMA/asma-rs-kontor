@@ -113,6 +113,7 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
       if (!result.ok) toast.error(result.message);
     },
     onOpenTakeover: (outcome) => openTakeoverSuccessor({ outcome, serverId: hostId, navigation: open }),
+    isListed: id => refs.agents.get(id)?.hostId === hostId,
     onOpenCreated: (outcome) => openCreatedSession({ outcome, serverId: hostId, navigation: open }),
     onOverview: () => openPage({ kind: "overview" }),
     onShowView: (view) => openPage({ kind: "view", ...view }),

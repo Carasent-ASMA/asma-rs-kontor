@@ -1,3 +1,4 @@
+import { isFolderProject } from "../shared/project-folders";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
@@ -136,9 +137,10 @@ function leadName(providers: readonly CreateProvider[], choice: LeadModel | null
   return model ? `${model.label}${effort ? ` · ${effort.label}` : ""}` : null;
 }
 
-export function NewLsaForm({ quickChat = false, hostId, colors, compact, options, onRefresh, canOpen, isActive = () => true, onOpenCreated, onCancel, sources, opened, header, initialSource = null, hostScrolls = false, pickerHeight }: {
+export function NewLsaForm({ quickChat = false, hostId, colors, compact, options, onRefresh, canOpen, isActive = () => true, isListed, onOpenCreated, onCancel, sources, opened, header, initialSource = null, hostScrolls = false, pickerHeight }: {
   quickChat?: boolean;
   hostId: string; colors: Colors; compact: boolean; options: CreateOptionsState; onRefresh: (scope?: CreateScope) => void; canOpen: boolean;
+  isListed?: (agentId: string) => boolean;
   onOpenCreated: (outcome: CreateOutcome) => OpenSessionResult; onCancel: () => void;
   /** A sheet close invalidates pending continuations immediately, before React's unmount cleanup. */
   isActive?: () => boolean;
@@ -216,6 +218,23 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
     // `handed` is another screen's hand-off: nothing has opened yet, so the open action stays spent.
     if (isCurrent()) setOpenState(result.ok ? { requestId: outcome.requestId, status: result.handoff ? "handed" : "opened" } : { requestId: outcome.requestId, status: "failed", message: result.message });
   };
+  // The sidebar navigates with host-issued refs. Creation can finish before useAgents
+  // publishes the new ref. Wait for that exact id and use the current render's navigation.
+  const [pendingOpen, setPendingOpen] = useState<CreateOutcome | null>(null);
+  const createdListed = !!pendingOpen?.agentId && !!isListed?.(pendingOpen.agentId);
+  useEffect(() => {
+    if (!pendingOpen) return;
+    if (createdListed || options.status === "offline" || !canOpen) {
+      setPendingOpen(null);
+      if (createdListed) openCreated(pendingOpen);
+      return;
+    }
+    const timeout = setTimeout(() => {
+      setPendingOpen(null);
+      setOpenState({ requestId: pendingOpen.requestId, status: "failed", message: "Paseo has not listed this session yet." });
+    }, 4000);
+    return () => clearTimeout(timeout);
+  }, [pendingOpen, createdListed, options.status === "offline", canOpen]);
   const finish = (outcome: CreateOutcome, requestId: string, title: string) => {
     if (!isCurrent()) return;
     if (outcome.requestId !== requestId) {
@@ -235,7 +254,8 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
     const created = outcome.state === "verified" || outcome.state === "differences";
     let openNote: string | null = null;
     if (created && !canOpen) openNote = "This Paseo app cannot open it from Kontor. Use Sessions to find this exact ID.";
-    const opened = openState?.requestId === outcome.requestId ? openState : null;
+    const opened = pendingOpen?.requestId === outcome.requestId ? { status: "opening" as const, message: "" }
+      : openState?.requestId === outcome.requestId ? openState : null;
     return wrap(<View testID={`kontor-new-lsa-${outcome.state}`} accessibilityLiveRegion="polite" aria-live="polite" style={{ gap: 8 }}>
       <Text accessibilityRole="header" style={{ color: outcome.state === "verified" ? colors.statusSuccess : outcome.state === "differences" || outcome.state === "unknown" ? colors.statusWarning : colors.foreground, fontSize: 14, fontWeight: "600" }}>{HEADINGS[outcome.state]}</Text>
       <Text selectable style={{ color: colors.foreground, fontSize: 13 }}>{outcome.title}</Text>
@@ -294,7 +314,10 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
         return;
       }
       finish(outcome, requestId, title);
-      if (input.quickChat && outcome.requestId === requestId && outcome.state === "verified" && outcome.agentId) openCreated(outcome);
+      if (input.quickChat && outcome.requestId === requestId && outcome.state === "verified" && outcome.agentId) {
+        if (isListed) setPendingOpen(outcome);
+        else openCreated(outcome);
+      }
     }, (error: unknown) => {
       if (isCurrent()) setPhase({ kind: "lost", requestId, title, message: `The Kontor server did not answer (${error instanceof Error ? error.message : String(error)}).` });
     });
@@ -332,7 +355,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
   };
   const startChat = (profile?: ChatProfile) => {
     if (!isCurrent() || currentOptions.current.status !== "ready" || submitted.current || !choice?.desk || !ready || !canOpen ||
-      ready.pending || !ready.enabled || !choice.autoTopic || choice.desk.kind !== "adam" || choice.desk.projectId !== ready.catalogProjectId) return;
+      ready.pending || !ready.enabled || !choice.autoTopic || (choice.desk.kind !== "adam" && !isFolderProject(choice.desk.projectId)) || choice.desk.projectId !== ready.catalogProjectId) return;
     setQuick(false);
     const wanted = saved ?? choice.codex;
     const provider = ready.providers.find(p => p.id === wanted?.provider);
@@ -347,7 +370,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
   // Only this fresh form owns the one tap. Check/retry, edits and returning from the picker never auto-submit.
   useEffect(() => {
     if (!quick || submitted.current || !isCurrent() || options.status === "loading") return;
-    if (!choice || !ready || options.status !== "ready" || ready.pending || !ready.enabled || !canOpen || choice.desk?.kind !== "adam") {
+    if (!choice || !ready || options.status !== "ready" || ready.pending || !ready.enabled || !canOpen || !choice.desk || (choice.desk.kind !== "adam" && !isFolderProject(choice.desk.projectId))) {
       setQuick(false);
       return;
     }
@@ -449,6 +472,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
   const clearSource = () => { setSource(null); setSourceProblem(null); set({ sourceAgentId: undefined }); };
   const line = { flexDirection: "row", alignItems: "center", gap: 8, minHeight: tall ? 44 : 32 } as const;
   const value = { flexShrink: 1, color: colors.foreground, fontSize: 12 } as const;
+  const inFolder = isFolderProject(choice.desk?.projectId);
   const deskName = choice.desk?.project ?? null;
   const deskRule = choice.issue && choice.desk ? `Desk: ${choice.desk.project}, because ${choice.issue.key} is ${choice.issue.epic ? "an epic" : `a ${choice.issue.type} without an active parent epic`}.`
     : "Desk: follows the issue. An epic starts on DESK • ADAM; another open issue without an active parent epic starts on DESK • TICKETS.";
@@ -459,7 +483,10 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
   if (ready.desks.length > 1 || !choice.desk && ready.desks.length) deskChoosable.current = true;
   const refreshDesks = <IconButton label={choice.desk || fromJira ? "Refresh choices" : "Refresh desks"} icon="RefreshCw" colors={colors} onPress={() => refresh({})} />;
   const deskChoice = !fromJira && deskChoosable.current && ready.desks.length > 0;
-  const desk = fromJira ? <View style={line}>
+  const desk = inFolder ? <View style={{ gap: 2 }}>
+      <Text style={heading}>Project · {deskName}</Text>
+      <Text style={muted}>{choice.desk?.cwd}</Text>
+    </View> : fromJira ? <View style={line}>
       <Text style={{ ...heading, flex: 1 }}>Desk</Text>
       <Text testID="kontor-new-session-desk" accessibilityLabel={deskRule} numberOfLines={1} style={value}>{choice.issue && deskName ? deskName : "Follows the issue"}</Text>
     </View>
@@ -472,23 +499,23 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
       <Text style={{ ...heading, flex: 1 }}>Desk</Text>
       <Text numberOfLines={1} style={value}>{deskName ?? "No desk on this host has lead workspaces."}</Text>
     </View>;
-  const binding = `${fromJira ? `The lead is bound to ${choice.issue?.key ?? "the chosen issue"}.` : "The lead starts ad hoc; when an epic key is confirmed it is promoted in place if no epic lead exists, otherwise it hands off to that exact existing lead."}${choice.workspaceMissing ? ` The ${choice.workspaceName} workspace is created on this desk.` : ""}`;
+  const binding = inFolder ? "Start an ad hoc LSA in this project’s existing workspace." : `${fromJira ? `The lead is bound to ${choice.issue?.key ?? "the chosen issue"}.` : "The lead starts ad hoc; when an epic key is confirmed it is promoted in place if no epic lead exists, otherwise it hands off to that exact existing lead."}${choice.workspaceMissing ? ` The ${choice.workspaceName} workspace is created on this desk.` : ""}`;
   return wrap(<>
     {settingsLine ? <Text testID="kontor-new-lead-settings" style={muted}>{settingsLine}</Text> : null}
-    <Choices label="Role" layout="segmented" caption={ROLE_NAMES[choice.role]} colors={colors} tall={tall} selected={choice.role} onSelect={(role) => {
+    {inFolder ? null : <Choices label="Role" layout="segmented" caption={ROLE_NAMES[choice.role]} colors={colors} tall={tall} selected={choice.role} onSelect={(role) => {
       const nextStart: CreateStart = role === "TPM" && choice.start === AD_HOC ? FROM_JIRA : choice.start;
       set({ role: role as CreateRole, start: nextStart }); refresh({ role: role as CreateRole, start: nextStart }); }}
-      options={[{ id: "LSA", label: "LSA", note: ROLE_NAMES.LSA }, { id: "TPM", label: "TPM", note: ROLE_NAMES.TPM }]} />
+      options={[{ id: "LSA", label: "LSA", note: ROLE_NAMES.LSA }, { id: "TPM", label: "TPM", note: ROLE_NAMES.TPM }]} />}
     {deskChoice ? desk : <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
       <View style={{ flex: 1, minWidth: 0 }}>{desk}</View>
       {refreshDesks}
     </View>}
-    <Choices label="Start" layout="segmented" caption="TPM is key-bound: it starts from a Jira ticket." captionShown={choice.role === "TPM"} colors={colors} tall={tall} selected={choice.start}
+    {inFolder ? null : <Choices label="Start" layout="segmented" caption="TPM is key-bound: it starts from a Jira ticket." captionShown={choice.role === "TPM"} colors={colors} tall={tall} selected={choice.start}
       onSelect={(start) => { set({ start: start as CreateStart }); refresh({ start: start as CreateStart }); if (start === FROM_JIRA) setPicker("jira"); }}
       options={[
         { id: AD_HOC, label: "Ad hoc", disabled: choice.role === "TPM", note: choice.role === "TPM" ? "TPM is key-bound; choose From Jira." : null },
         { id: FROM_JIRA, label: "From Jira", note: "The issue chooses the desk." },
-      ]} />
+      ]} />}
     {fromJira ? <View style={{ gap: 4 }}>
       <Text style={heading}>Jira issue</Text>
       {choice.issue ? <Text selectable numberOfLines={2} style={{ color: colors.foreground, fontSize: 13 }}>{choice.issue.key} · {choice.issue.summary}</Text> : null}
@@ -510,7 +537,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
       <TextInput testID="kontor-new-lsa-topic" accessibilityLabel="Topic" placeholder={source ? "What this lead is about" : "Named from your conversation"} autoFocus={!compact} maxLength={TOPIC_MAX} value={draft.topic}
         onChangeText={(topic) => set({ topic })} onSubmitEditing={() => { if (!problem) submit(); }} returnKeyType="go"
         placeholderTextColor={colors.foregroundMuted} style={input} />
-      {!source && choice.desk?.kind === "adam" ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
+      {!source && (choice.desk?.kind === "adam" || isFolderProject(choice.desk?.projectId)) ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
         The LSA may refine this topic once in the first five minutes. Renaming the chat yourself keeps your title.
       </Text> : null}
     </View>}

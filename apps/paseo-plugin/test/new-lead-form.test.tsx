@@ -979,6 +979,20 @@ describe("New chat", () => {
     expect(props.onOpenCreated).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: "agent-new" }));
   });
 
+  it("waits for the exact sidebar ref and opens with the latest navigation only once", async () => {
+    model.settings = ready({ provider: "codex", model: "gpt-6.1-sol", effort: "xhigh" });
+    const first = vi.fn(() => ({ ok: true as const })), current = vi.fn(() => ({ ok: true as const }));
+    const f = mount(NewLsaForm, formProps({ quickChat: true, onOpenCreated: first, isListed: id => id === "other" }));
+    await settle(); f.render(); f.render(); await settle(); f.render();
+    expect(first).not.toHaveBeenCalled();
+    f.props.isListed = id => id === "agent-new";
+    f.props.onOpenCreated = current;
+    f.render(); f.render(); await settle(); f.render();
+    expect(first).not.toHaveBeenCalled();
+    expect(current).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: "agent-new" }));
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledTimes(1);
+  });
+
   it("opens model settings instead of silently changing an unavailable provider", async () => {
     model.settings = ready({ provider: "missing", model: "gone", effort: null });
     const f = mount(NewLsaForm, formProps({ quickChat: true }));

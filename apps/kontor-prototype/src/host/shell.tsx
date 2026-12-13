@@ -106,6 +106,7 @@ export function HostShell() {
       <Text style={{ color: colors.foreground, fontSize: 11, textDecorationLine: "underline" }}>Host log ({events})</Text>
     </Pressable>
   </View>;
+  // Simulate the native screen contribution picker, never a second plugin-owned host dropdown.
   const hostHeader = <View testID="host-header" style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, paddingHorizontal: 6, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
     {compact ? <Pressable testID="host-menu" accessibilityRole="button" accessibilityLabel="Open sidebar (host)" accessibilityState={{ expanded: drawer }} onPress={() => setDrawer(true)} style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
       <Icon name="Menu" size={18} color={colors.foreground} />
@@ -114,6 +115,12 @@ export function HostShell() {
       <Icon name="ArrowLeft" size={18} color={colors.foreground} />
     </Pressable> : null}
     <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{title}</Text>
+    {route.kind === "screen" && new URLSearchParams(window.location.search).get("hosts") === "2" ?
+      <Pressable accessibilityRole="button" accessibilityLabel="Switch Paseo host" testID="fixture-host-switch" onPress={() => {
+        const next = new URL(window.location.href);
+        next.searchParams.set("host", HOST_ID === "srv_personal" ? "work" : "personal");
+        window.location.assign(next.href);
+      }} style={{ minHeight: 44, justifyContent: "center" }}><Text style={{ color: colors.foreground }}>{HOST_LABEL} ▾</Text></Pressable> : null}
   </View>;
 
   // Paseo keeps its own header, header items and footer around the chosen view; only the middle is the plugin's.

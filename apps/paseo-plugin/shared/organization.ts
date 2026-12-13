@@ -1,3 +1,4 @@
+import { projectLibrarySchema } from "./project-folders";
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { featureValuesSchema } from "./session-create";
@@ -26,6 +27,7 @@ const mappingKeySchema = z
   .regex(/^(session|workspace):.+$/);
 
 export const organizationSettingsSchema = z.object({
+  projectLibrary: projectLibrarySchema.optional(),
   grouping: z.enum(["hierarchy", "role", "flat"]).default("hierarchy"),
   layout: z.enum(["grouped", "flat"]).optional(),
   appearance: z.enum(["system", "light", "dark"]).default("system"),
