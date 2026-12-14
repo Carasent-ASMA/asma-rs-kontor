@@ -70,6 +70,26 @@ describe("host folder library", () => {
     await expect(verifySelection(async () => library, aliasId!)).rejects.toThrow("selection");
   });
 
+  it("matches a saved alias from the canonical path and a second alias on the same host only", async () => {
+    const root = await directory(), target = join(root, "real"), one = join(root, "one"), two = join(root, "two");
+    await mkdir(target);
+    await symlink(target, one);
+    await symlink(target, two);
+    const { id, aliasId } = await inspectFolder("home", one, "verify");
+    const project = { id: aliasId, path: one, name: "One", icon: "House", color: "#75bb8b" };
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), projects: [project] });
+    for (const path of [target, two]) {
+      const result = readProjectFolder.output.parse(await inspectFolder("home", path, "verify", library));
+      expect(result.matchingIds).toEqual([aliasId]);
+    }
+    expect((await inspectFolder("away", target, "verify", library)).matchingIds).toBeUndefined();
+    library.projects[0] = { ...library.projects[0]!, path: target, id };
+    expect((await inspectFolder("home", two, "verify", library)).matchingIds).toEqual([id]);
+    await rename(target, target + "-old");
+    await mkdir(target);
+    expect((await inspectFolder("home", two, "verify", library)).matchingIds).toEqual([]);
+  });
+
   it("binds the canonical folder to one host and detects replacement at the same path", async () => {
     const root = await directory(), path = join(root, "garden");
     await mkdir(path);

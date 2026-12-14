@@ -171,15 +171,15 @@ describe("project root editor", () => {
     const onClose = vi.fn();
     const verify = model.rpc["projects.folder"] = vi.fn(async () => ({ id: folder("c"), path: "/new" }));
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
-    const render = () => {
+    const render = (online = true) => {
       model.cursor = model.effect = 0;
-      return elements(ProjectPanel({ colors: COLORS, hostId: "host-a", online: true, initial, onClose,
+      return elements(ProjectPanel({ colors: COLORS, hostId: "host-a", online, initial, onClose,
         state: model.settings as unknown as Parameters<typeof ProjectPanel>[0]["state"] }));
     };
     const input = () => render().find(n => n.props.accessibilityLabel === "Project root folder")!;
     const change = (path: string) => (input().props.onChangeText as (path: string) => void)(path);
     const edit = (name: string) => press(render().find(n => n.type === IconButton && n.props.label === "Edit " + name));
-    const save = () => (action(render(), "Save project")!.props.onPress as () => Promise<void>)();
+    const save = (label = "Save project") => (action(render(), label)!.props.onPress as () => Promise<void>)();
     return { render, input, edit, change, verify, save, onClose };
   }
 
@@ -194,10 +194,49 @@ describe("project root editor", () => {
     p.verify.mockResolvedValue(alias);
     await p.save();
     expect(p.verify).toHaveBeenCalledExactlyOnceWith({ hostId: "host-a", path: selected.path, action: "verify" });
+    expect(model.settings.save).not.toHaveBeenCalled();
+    expect(p.render().some(n => [n.props.children].flat().includes(alias.path))).toBe(true);
+    await p.save("Use new root and save");
+    expect(p.verify).toHaveBeenCalledTimes(2);
     expect(model.settings.save).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_ORGANIZATION_SETTINGS,
       projectLibrary: { ...library, selected: alias.aliasId, projects: [{ ...selected, id: alias.aliasId }, other] } }, "rev-1");
     expect(p.onClose).toHaveBeenCalledExactlyOnceWith(undefined);
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it("requires new confirmation if the resolved target changes again", async () => {
+    const p = panel();
+    p.edit("ASMA");
+    await p.save();
+    p.verify.mockResolvedValue({ id: folder("e"), path: "/new" });
+    await p.save("Use new root and save");
+    expect(model.settings.save).not.toHaveBeenCalled();
+    expect(action(p.render(), "Use new root and save")).toBeDefined();
+    p.change("/another");
+    expect(action(p.render(), "Use new root and save")).toBeUndefined();
+  });
+
+  it("rejects an existing alias of the requested root", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change("/new");
+    const alias = { id: folder("d"), path: "/new", matchingIds: [other.id] };
+    p.verify.mockResolvedValue(alias);
+    await p.save();
+    expect(text(p.render())).toContain("already saved as Garden");
+    expect(model.settings.save).not.toHaveBeenCalled();
+  });
+
+  it("keeps the draft and allows retry after disconnect during verification", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change("/new");
+    const late = p.save();
+    p.render(false);
+    await late;
+    expect(model.settings.save).not.toHaveBeenCalled();
+    p.render();
+    expect(p.input().props).toMatchObject({ value: "/new", editable: true });
+    await p.save();
+    expect(model.settings.save).toHaveBeenCalledTimes(1);
   });
 
   it("moves only the unselected shortcut after verification", async () => {

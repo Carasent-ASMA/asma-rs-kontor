@@ -51,6 +51,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
   const [root, setRoot] = useState<string>();
   const [edit, setEdit] = useState<FolderProject>();
   const [original, setOriginal] = useState<FolderProject>();
+  const [replacement, setReplacement] = useState<FolderListing>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const generation = useRef(0);
@@ -60,6 +61,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
   const disabled = !available || busy || state.saving;
   const navigate = (next: ProjectMode) => {
     generation.current++;
+    setReplacement(undefined);
     setBusy(false); setError(""); setMode(next); setListing(undefined); setPath("~");
   };
   const save = async (next: Partial<ProjectLibrary>, done: () => void) => {
@@ -93,9 +95,15 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
       if (generation.current !== id) return;
       const value = { ...edit, name: edit.name.trim(), id: checked.aliasId ?? checked.id,
         path: checked.aliasId ? requested : checked.path };
-      const duplicate = projects.find(p => p.id !== original?.id && (p.id === value.id || p.id === checked.id ||
+      const duplicate = projects.find(p => p.id !== original?.id && (checked.matchingIds?.includes(p.id) || p.id === value.id || p.id === checked.id ||
         p.path === value.path || p.path === checked.path));
       if (duplicate) return setError("This folder is already saved as " + duplicate.name + ".");
+      // A name or colour change must not silently approve a replaced folder.
+      if (original && original.path === requested && original.id !== value.id &&
+          (replacement?.id !== checked.id || replacement.aliasId !== checked.aliasId || replacement.path !== checked.path)) {
+        setReplacement(checked);
+        return;
+      }
       await save({
         projects: original ? projects.map(p => p.id === original.id ? value : p) : [...projects, value],
         selected: !original || original.id === selected ? value.id : selected,
@@ -126,7 +134,11 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
     } catch (e) { if (id === generation.current) setError(message(e)); }
     finally { if (id === generation.current) setBusy(false); }
   };
-  useEffect(() => () => { generation.current++; }, [hostId, available]);
+  useEffect(() => {
+    setBusy(false);
+    setReplacement(undefined);
+    return () => { generation.current++; };
+  }, [hostId, available]);
   const scan = roots.find(r => r === root) ?? roots[0];
   useEffect(() => {
     if (mode !== "discover" || !scan || !available) return;
@@ -210,7 +222,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
       <TextInput accessibilityLabel="Project name" style={field} editable={!disabled} value={edit.name} maxLength={64} onChangeText={name => setEdit({ ...edit, name })} />
       <Copy colors={colors} small>Root folder</Copy>
       <TextInput accessibilityLabel="Project root folder" style={field} editable={!disabled} value={edit.path}
-        autoCapitalize="none" autoCorrect={false} onChangeText={path => setEdit({ ...edit, path })} />
+        autoCapitalize="none" autoCorrect={false} onChangeText={path => { setReplacement(undefined); setEdit({ ...edit, path }); }} />
       <Copy colors={colors} muted small>This changes the shortcut on this host. Your files stay where they are.</Copy>
       <View style={row}>{PROJECT_ICONS.map(icon => <Action key={icon} iconOnly icon={icon} label={icon} small colors={colors}
         disabled={disabled} selected={edit.icon === icon} onPress={() => setEdit({ ...edit, icon })} />)}</View>
@@ -220,7 +232,8 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
           {edit.color === color ? <Icon name="Check" color="#162025" size={17} /> : null}
         </View>
       </Pressable>)}</View>
-      <Action colors={colors} label={original ? "Save project" : "Add and switch"}
+      {replacement ? <Copy colors={colors}>The folder at this path has changed. Use {replacement.path} as the new root?</Copy> : null}
+      <Action colors={colors} label={replacement ? "Use new root and save" : original ? "Save project" : "Add and switch"}
         disabled={disabled || !current || !edit.name.trim() || !edit.path.trim()} onPress={saveProject} />
       {original ? <Action label="Remove shortcut…" colors={colors} disabled={disabled} onPress={() => navigate("remove")} /> : null}
     </> : null}

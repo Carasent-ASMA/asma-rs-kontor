@@ -40,7 +40,10 @@ export default function plugin(server: PluginServerContext): () => void {
   server.handle(readProjectHost, async (_, { paseo }) => (await paseo.hosts.list()).self.serverId);
   server.handle(readProjectFolder, async (input, { paseo }) => {
     if (input.hostId !== (await paseo.hosts.list()).self.serverId) throw new Error("Choose a folder on the current Paseo host.");
-    return inspectFolder(input.hostId, input.path, input.action);
+    if (input.action !== "verify") return inspectFolder(input.hostId, input.path, input.action);
+    const state = await settings.read();
+    if (state.status !== "ready") throw new Error("Project settings are unavailable. Reopen the project picker.");
+    return inspectFolder(input.hostId, input.path, input.action, state.values.projectLibrary);
   });
   const stopChatTitles = contributeSessionCreate(server, async () => {
     const state = await settings.read();
