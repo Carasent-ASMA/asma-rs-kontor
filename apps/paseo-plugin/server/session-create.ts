@@ -8,7 +8,7 @@ import { z } from "zod";
 import type { PaseoAgentListOptions, PaseoAgentListResult, PaseoApi, PaseoWorkspace, PaseoWorkspaceCreateOptions, PaseoWorkspaceListOptions, PaseoWorkspaceListResult } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { isFolderProject } from "../shared/project-folders";
-import { folderPlacement, folderToken, isAdamDesk, matchesFolder, verifySelection, type LibraryReader } from "./project-folders";
+import { folderIdentity, folderPlacement, folderToken, isAdamDesk, matchesFolder, verifySelection, type LibraryReader } from "./project-folders";
 import { summaryPinSchema, UNSUPPORTED } from "../shared/session-navigator";
 import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
@@ -536,10 +536,14 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     let names: string[];
     try { names = (await readdir(root)).filter((name) => /^[0-9a-f-]{36}\.json$/i.test(name)).sort(); }
     catch (error) { if (error instanceof Error && "code" in error && error.code === "ENOENT") return null; throw error; }
-    for (const name of names) {
-      const record = await readRecord(name.slice(0, -5)).catch(() => null);
-      if (!record) throw new Error("A creation record on the host cannot be read, so no new creation is allowed. The operator inspects Kontor's session-create state on the host.");
-      if (!record.outcome || record.outcome.state === "unknown") return record.outcome ?? outcome(record, "unknown", null, "This creation was dispatched and its effect is not settled. Do not retry; Check reads the host for it.");
+    // Overlap disk reads without caching a clean result or changing the first blocking record.
+    const batch = 8;
+    for (let i = 0; i < names.length; i += batch) {
+      const records = await Promise.all(names.slice(i, i + batch).map(name => readRecord(name.slice(0, -5)).catch(() => null)));
+      for (const record of records) {
+        if (!record) throw new Error("A creation record on the host cannot be read, so no new creation is allowed. The operator inspects Kontor's session-create state on the host.");
+        if (!record.outcome || record.outcome.state === "unknown") return record.outcome ?? outcome(record, "unknown", null, "This creation was dispatched and its effect is not settled. Do not retry; Check reads the host for it.");
+      }
     }
     return null;
   }
@@ -561,7 +565,12 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     if (typeof record.request.folderToken === "string") {
       const workspace = await client.workspaces.ref(record.request.workspaceId).refresh().catch(() => null);
       if (!workspace) return outcome(record, "unknown", agentId, "The project workspace could not be verified. Check again.", differences);
-      if (!matchesFolder(record.request.folderToken, workspace, record.request.cwd))
+      // The operator can change the sidebar selection after dispatch. Check the recorded
+      // destination on this host, even when the workspace still reports the same path.
+      const hostId = (await library?.().catch(() => undefined))?.hostId;
+      const current = hostId && await folderIdentity(hostId, record.request.cwd).catch(() => null);
+      if (!current) return outcome(record, "unknown", agentId, "The project folder could not be verified. Check again.", differences);
+      if (current !== folderId(record.request.folderToken) || !matchesFolder(record.request.folderToken, workspace, record.request.cwd))
         differences.push("The project or workspace differs from the selected placement.");
     }
     const pin = summaryPinSchema.safeParse(record.request.sourceSummary);
@@ -605,10 +614,14 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   // A folder shortcut is a filter, never a native project ID or a request to provision a workspace.
   // Pin the exact native placement offered by the catalog even if it is replaced before the click.
   const listWorkspaces = () => allPages((cursor) => client.workspaces.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) } }));
+  const folderId = (token: string) => token.split(":").slice(0, 2).join(":");
   async function resolveFolder(token: string, workspaces?: PaseoWorkspace[], opening = false) {
-    const id = token.split(":").slice(0, 2).join(":");
+    const id = folderId(token);
     const folder = await verifySelection(library, id);
-    const { workspace, problem } = folderPlacement(workspaces ?? await listWorkspaces(), folder.path);
+    const inventory = workspaces ?? await listWorkspaces();
+    // A slow page walk during final dispatch must not outlive the selected folder binding.
+    if (!workspaces) await verifySelection(library, id);
+    const { workspace, problem } = folderPlacement(inventory, folder.path);
     if (!workspace) throw new Error(problem);
     const name = (workspace.title ?? workspace.name).trim();
     const projectId = folderToken(id, workspace);
@@ -621,10 +634,32 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   async function options(scope: CreateScope = {}): Promise<CreateOptions> {
     const notes: string[] = [];
     const disabledReason = createSwitchProblem(switchFile);
-    const [workspaces, config] = await Promise.all([
+    const unavailable = (error: unknown): CreateOptions => ({ enabled: false, disabledReason: errorText(error), desks: [],
+      catalogProjectId: null, providers: [], profile: null, issues: [], jiraProblem: null, pending: null, notes });
+    // A selected shortcut supplies an independently verifiable cwd. Don't make the host's
+    // paged workspace scan and the fresh provider read spend the RPC deadline in series.
+    let selectedPath: string | undefined;
+    if (scope.projectId && isFolderProject(scope.projectId)) {
+      try { selectedPath = (await verifySelection(library, folderId(scope.projectId))).path; }
+      catch (error) {
+        try { return { ...unavailable(error), pending: await unsettled() }; }
+        catch (recordError) { return unavailable(recordError); }
+      }
+    }
+    const profiles = client.config.get().catch((error: unknown) => { notes.push(`Agent profiles unavailable: ${errorText(error)}.`); return null; });
+    const catalogFor = async (cwd: string) => {
+      const config = await profiles;
+      return readProviderCatalog(client, cwd, { fresh: scope.freshCatalog !== false, config: hostConfig,
+        overrides: config?.config.providers ?? null, overridesProblem: config ? null : UNCONFIRMED_HARNESS });
+    };
+    const [workspaces, config, preview, receipt] = await Promise.all([
       listWorkspaces(),
-      client.config.get().catch((error: unknown) => { notes.push(`Agent profiles unavailable: ${errorText(error)}.`); return null; }),
+      profiles,
+      selectedPath ? catalogFor(selectedPath) : null,
+      unsettled().then(pending => ({ pending }), error => ({ error })),
     ]);
+    if ("error" in receipt) return unavailable(receipt.error);
+    const { pending } = receipt;
     const projectId = scope.projectId ?? (scope.workspaceId ? workspaces.find((entry) => entry.id === scope.workspaceId)?.projectId : undefined);
     let desks = deskProjects(workspaces), folderProblem: string | null = null;
     if (projectId && isFolderProject(projectId)) {
@@ -639,13 +674,10 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     // Every surface that shows a model list reads the catalogue through this one rule: the harness's own list,
     // filtered by the harness's own configuration, with vendor exclusivity on top. Without the daemon's provider
     // overrides a configured account's harness is unconfirmed, so it is withheld instead of read as a base harness.
-    const catalog = desk?.cwd ? await readProviderCatalog(client, desk.cwd, { fresh: scope.freshCatalog !== false, config: hostConfig,
-      overrides: config?.config.providers ?? null, overridesProblem: config ? null : UNCONFIRMED_HARNESS }) : null;
+    const catalog = desk?.cwd ? preview ?? await catalogFor(desk.cwd) : null;
     if (catalog) notes.push(...catalog.problems);
     const providers = catalog ? createProviders(catalog) : [];
     const profile = isFolderProject(projectId) ? null : config?.config.agentProfiles?.find((entry) => [entry.name, entry.id].some((value) => value.trim().toUpperCase() === role));
-    let pending: CreateOutcome | null = null;
-    try { pending = await unsettled(); } catch (error) { return { enabled: false, disabledReason: errorText(error), desks: [], catalogProjectId: null, providers: [], profile: null, issues: [], jiraProblem: null, pending: null, notes }; }
     // The issue chooses its desk, so the search spans every type; an ineligible issue stays listed with its reason.
     let issues: JiraIssue[] = [], jiraProblem: string | null = null;
     if (desk && !isFolderProject(projectId) && start === "from-jira") {
@@ -781,6 +813,10 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       }
       const placement = await expectedPlacementProblem(client, spec);
       if (placement) return settle(record, outcome(record, "refused", null, placement));
+      if (spec.folder) {
+        try { await verifySelection(library, folderId(spec.folder.token)); }
+        catch (error) { return settle(record, outcome(record, "refused", null, errorText(error))); }
+      }
       if ((spec.quick && Date.now() > spec.quick.validUntil) || ((spec.quick || spec.folder) && createSwitchProblem(switchFile)))
         return settle(record, outcome(record, "refused", null, "Creation is disabled or route health expired. Check settings."));
       const expired = effectValidityProblem(spec);
@@ -970,6 +1006,6 @@ export function contributeSessionCreate(server: PluginServerContext, defaults?: 
   server.handle(readCreateOptions, (input, { paseo }) => service(paseo).options(input));
   server.handle(executeCreate, (input, { paseo }) => service(paseo).create(input));
   server.handle(readCreateFeatures, (input, { paseo }) => service(paseo).features(input));
-  server.handle(checkCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file).check(input.requestId));
+  server.handle(checkCreate, (input, { paseo }) => service(paseo).check(input.requestId));
   return contributeChatTitles(server, root, (paseo) => createSwitchProblem(file) ? null : createSessionCreateService(paseo, root, file));
 }

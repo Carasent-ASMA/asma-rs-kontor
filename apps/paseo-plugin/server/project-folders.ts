@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { opendir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { PaseoWorkspace } from "@getpaseo/client";
 import { deskKind, deskName, isAdamWorkspace, isLeadWorkspace } from "../shared/session-create";
 import { selectedProject, type FolderListing, type ProjectLibrary } from "../shared/project-folders";
@@ -19,7 +19,13 @@ export async function inspectFolder(hostId: string, requested: string, action: "
     if (dirname(path) === path && action !== "browse") throw new Error(problem);
     const info = await stat(path, { bigint: true });
     if (!info.isDirectory() || (action === "discover" && requested !== path)) throw new Error(problem);
-    const id = "folder:" + createHash("sha256").update(JSON.stringify([hostId, path, String(info.dev), String(info.ino)])).digest("hex");
+    const identity = [hostId, path, String(info.dev), String(info.ino)];
+    const digest = (parts: string[]) => "folder:" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+    const id = digest(identity);
+    // A native workspace may retain a logical path after a move. Pin both ends explicitly.
+    // A canonical ID alone must never authorize an alias, even to the same directory.
+    const aliasId = action === "verify" && requested !== path && resolve(absolute) === requested
+      ? digest([...identity, requested]) : undefined;
     const children: string[] = [];
     let truncated = false, visits = 0;
     const directory = await opendir(path);
@@ -30,17 +36,21 @@ export async function inspectFolder(hostId: string, requested: string, action: "
       if (children.length >= MAX_CHILDREN) { truncated = true; break; }
       children.push(join(path, entry.name));
     }
-    return { id, path, parent: dirname(path) === path ? null : dirname(path), children: children.sort(), truncated };
+    return { id, ...(aliasId ? { aliasId } : {}), path, parent: dirname(path) === path ? null : dirname(path), children: children.sort(), truncated };
   } catch { throw new Error(problem); }
 }
 
 export type LibraryReader = () => Promise<ProjectLibrary | undefined>;
 
+export async function folderIdentity(hostId: string, path: string) {
+  const verified = await inspectFolder(hostId, path, "verify");
+  return verified.path === path ? verified.id : verified.aliasId;
+}
+
 export async function verifySelection(read: LibraryReader | undefined, id: string) {
   const library = await read?.();
   const project = selectedProject(library);
-  const verified = library && project?.id === id ? await inspectFolder(library.hostId, project.path, "verify") : null;
-  if (!project || !verified || verified.id !== id || verified.path !== project.path)
+  if (!library || !project || project.id !== id || await folderIdentity(library.hostId, project.path) !== id)
     throw new Error("The project selection or its folder changed. Select it again before starting a chat.");
   return project;
 }
