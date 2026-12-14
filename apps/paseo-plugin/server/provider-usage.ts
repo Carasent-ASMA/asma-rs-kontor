@@ -81,12 +81,13 @@ export function projectProviders(value: unknown, remaining: Map<string, Provider
   if (Array.isArray(value)) for (const input of value.slice(0, 100)) {
     const id = z.object({ id: identifier }).safeParse(input).data?.id;
     if (!id) { partial = true; continue; }
-    rows.set(id, { label: providerLabel(id), connected: true, balance: remaining.get(id) ?? null });
+    const balance: Provider["balance"] = remaining.get(id) ?? { status: id === "zai-coding-plan" ? "quota" : "unsupported" };
+    rows.set(id, { label: providerLabel(id), connected: true, balance });
   }
   for (const [id, balance] of remaining) {
-    if (!rows.has(id)) rows.set(id, { label: providerLabel(id), connected: false, balance });
+    if (!rows.has(id) && balance.status !== "disabled") rows.set(id, { label: providerLabel(id), connected: false, balance });
   }
-  return { rows: [...rows.values()], partial, asOf: new Date().toISOString() };
+  return { rows: [...rows.values()], partial };
 }
 
 export function runOpenCode(days: Period | null): Promise<unknown> {

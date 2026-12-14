@@ -16,7 +16,7 @@ const secrets = { KONTOR_PLUGIN_DEEPSEEK_BALANCE: "1", KONTOR_PLUGIN_DEEPSEEK_BA
   KONTOR_PLUGIN_OPENROUTER_BALANCE: "1", KONTOR_PLUGIN_OPENROUTER_BALANCE_KEY: "example-b" };
 const deep = { is_available: false, balance_infos: [{ currency: "CNY", total_balance: "0.00" }, { currency: "USD", total_balance: "0.001" }] };
 const credit = { data: { total_credits: 20, total_usage: 3 } };
-afterEach(() => { vi.clearAllMocks(); vi.unstubAllEnvs(); });
+afterEach(() => { vi.clearAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 describe("provider usage", () => {
   it("rejects caller settings, session scope and unsupported periods", () => {
@@ -54,7 +54,7 @@ describe("provider usage", () => {
 
   it("joins opaque names across discovery and history without forwarding aliases, methods, tools or settings", () => {
     const result = projectProviders([{ id: hidden, name: hidden, methods: [{ id: hidden }] }, { id: "deepseek" },
-      { id: hidden }, { name: "ignored" }], new Map([["openrouter", null]]));
+      { id: hidden }, { name: "ignored" }], new Map([["openrouter", { status: "unavailable" }]]));
     expect(result.partial).toBe(true);
     expect(result.rows).toMatchObject([{ connected: true }, { label: "DeepSeek", connected: true }, { label: "OpenRouter", connected: false }]);
     expect(readProviders.output.parse({ ...scope, status: "ok", data: result }).status).toBe("ok");
@@ -92,7 +92,28 @@ describe("provider usage", () => {
 });
 
 describe("optional balances", () => {
+  it("separates disabled, missing setup, plan quota and unsupported providers without touching credentials", async () => {
+    const request = vi.fn();
+    const result = await balances({ KONTOR_PLUGIN_DEEPSEEK_BALANCE: "true", KONTOR_PLUGIN_DEEPSEEK_BALANCE_KEY: hidden,
+      KONTOR_PLUGIN_OPENROUTER_BALANCE: "1", OPENROUTER_API_KEY: hidden, OPENROUTER_MANAGEMENT_KEY: hidden }, request);
+    const data = projectProviders(["deepseek", "openrouter", "zai-coding-plan", "opencode", hidden].map(id => ({ id })), result);
+    expect(data.rows.map(p => p.balance)).toEqual([
+      { status: "disabled" }, { status: "not_configured" }, { status: "quota" }, { status: "unsupported" }, { status: "unsupported" },
+    ]);
+    expect(data).not.toHaveProperty("asOf");
+    expect(JSON.stringify(data)).not.toContain(hidden);
+    expect(projectProviders([], result).rows).toEqual([{ label: "OpenRouter", connected: false, balance: { status: "not_configured" } }]);
+    expect(request).not.toHaveBeenCalled();
+    const invalid = await balances({ ...secrets, KONTOR_PLUGIN_DEEPSEEK_BALANCE_KEY: " ",
+      KONTOR_PLUGIN_OPENROUTER_BALANCE_KEY: "invalid\n" }, request);
+    expect([...invalid.values()]).toEqual([{ status: "not_configured" }, { status: "not_configured" }]);
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("requires separate host opt-ins, uses only the fixed origins and preserves currency and real zeroes", async () => {
+    vi.useFakeTimers();
+    const asOf = "2026-12-01T01:23:45.000Z";
+    vi.setSystemTime(new Date(asOf));
     const request = vi.fn(async (url: string) => Response.json(url.includes("deepseek") ? deep : credit));
     await balances({ OPENROUTER_API_KEY: hidden, KONTOR_PLUGIN_DEEPSEEK_BALANCE_KEY: hidden }, request as typeof fetch);
     expect(request).not.toHaveBeenCalled();
@@ -101,16 +122,63 @@ describe("optional balances", () => {
       method: "GET", redirect: "error", headers: { Authorization: "Bearer example-a" } }));
     expect(request).toHaveBeenCalledWith("https://openrouter.ai/api/v1/credits", expect.objectContaining({
       redirect: "error", headers: { Authorization: "Bearer example-b" } }));
-    expect(result.get("deepseek")).toEqual({ available: false, amounts: [{ currency: "CNY", value: 0 }, { currency: "USD", value: 0.001 }] });
-    expect(result.get("openrouter")?.amounts).toEqual([{ currency: "USD", value: 17 }]);
+    expect(result.get("deepseek")).toEqual({ status: "measured", asOf, available: false, amounts: [{ currency: "CNY", value: 0 }, { currency: "USD", value: 0.001 }] });
+    expect(result.get("openrouter")).toEqual({ status: "measured", asOf, available: null, amounts: [{ currency: "USD", value: 17 }] });
+    const data = projectProviders(null, result);
+    expect(data).toMatchObject({ partial: true, rows: [{ connected: false }, { connected: false }] });
+    expect(readProviders.output.parse({ ...scope, status: "ok", data })).toMatchObject({ data });
+    expect(JSON.stringify(data)).not.toContain("example-");
+  });
+
+  it("keeps a successful reading's own time while a sibling hangs and the listing fails", async () => {
+    vi.useFakeTimers();
+    const asOf = "2026-12-01T01:23:45.000Z";
+    vi.setSystemTime(new Date(asOf));
+    const aborted = vi.fn();
+    const reader = providerReader(async () => { throw new Error(hidden); }, () => balances(secrets, async (url, init) => {
+      if (String(url).includes("deepseek")) return Response.json(deep);
+      init?.signal?.addEventListener("abort", aborted);
+      return new Promise<Response>(() => {});
+    }));
+    const pending = reader.providers();
+    await vi.advanceTimersByTimeAsync(3999);
+    expect(aborted).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(aborted).toHaveBeenCalledOnce();
+    const data = await pending;
+    expect(data.rows.find(row => row.label === "DeepSeek")?.balance).toMatchObject({ status: "measured", asOf });
+    expect(data.rows.find(row => row.label === "OpenRouter")?.balance).toEqual({ status: "unavailable" });
+    expect(data.partial).toBe(true);
+    expect(JSON.stringify(data)).not.toContain(hidden);
+  });
+  it("preserves a zero credit balance and clears it after a failed refresh", async () => {
+    const request = vi.fn().mockResolvedValueOnce(Response.json({ data: { total_credits: 7, total_usage: 7 } }))
+      .mockRejectedValueOnce(new Error(hidden));
+    const reader = providerReader(async () => [{ id: "openrouter" }], () => balances({
+      KONTOR_PLUGIN_OPENROUTER_BALANCE: "1", KONTOR_PLUGIN_OPENROUTER_BALANCE_KEY: "example-b",
+    }, request));
+    expect((await reader.providers()).rows[0]?.balance).toMatchObject({
+      status: "measured", amounts: [{ currency: "USD", value: 0 }], available: null,
+    });
+    expect((await reader.providers()).rows[0]?.balance).toEqual({ status: "unavailable" });
+    expect(request).toHaveBeenCalledTimes(2);
   });
   it("fails closed independently for missing permissions, oversized or malformed responses and private errors", async () => {
     for (const response of [() => Response.json(credit, { status: 403 }), () => Response.json({ ...credit, more: "x".repeat(16384) }),
       () => Response.json({ data: { total_credits: "1", total_usage: null } }), () => { throw new Error(hidden); }]) {
       const result = await balances(secrets, async url => String(url).includes("deepseek") ? Response.json(deep) : response());
-      expect(result.get("openrouter")).toBeNull();
-      expect(result.get("deepseek")?.available).toBe(false);
+      expect(result.get("openrouter")).toEqual({ status: "unavailable" });
+      expect(result.get("deepseek")).toMatchObject({ status: "measured", available: false });
     }
-    expect((await balances(secrets, async () => Response.json({ ...deep, balance_infos: [{ currency: "USD", total_balance: "" }] }))).get("deepseek")).toBeNull();
+    for (const balance_infos of [[{ currency: "USD", total_balance: "" }], [deep.balance_infos[0], deep.balance_infos[0]]]) {
+      expect((await balances(secrets, async () => Response.json({ ...deep, balance_infos }))).get("deepseek")).toEqual({ status: "unavailable" });
+    }
+  });
+  it("rejects measured rows without observation times and setup states carrying a timestamp or amount", () => {
+    for (const balance of [{ status: "measured", amounts: [{ currency: "USD", value: 0 }], available: true },
+      { status: "disabled", asOf: new Date().toISOString() }, { status: "unavailable", amounts: [] }]) {
+      const data = { rows: [{ label: "DeepSeek", connected: true, balance }], partial: false };
+      expect(readProviders.output.safeParse({ ...scope, status: "ok", data }).success).toBe(false);
+    }
   });
 });

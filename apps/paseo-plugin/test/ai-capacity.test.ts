@@ -103,7 +103,7 @@ function harness() {
   type Handler = (scope: CapacityScope, context: { paseo: unknown }) => Promise<unknown>;
   const handlers = new Map<string, Handler>();
   const open = vi.fn(() => client);
-  const usage = { providers: vi.fn(async () => ({ asOf: new Date().toISOString(), rows: [], partial: false })), stats: vi.fn(async () => null) };
+  const usage = { providers: vi.fn(async () => ({ rows: [], partial: false })), stats: vi.fn(async () => null) };
   const empty = { from: date, to: date, series: [], coverage: [], limits: [], partial: false, truncated: false, reduced: false, sampleIntervalMs: 600000 };
   const history = {
     identity, sampleIntervalMs: 600000, isAvailable: () => true,

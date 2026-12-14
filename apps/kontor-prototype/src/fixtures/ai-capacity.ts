@@ -77,10 +77,14 @@ export function capacityFixture(method: string, input: CapacityScope & { days?: 
   if (mode === "unavailable") return { ...input, status: "unavailable" };
   if (method === "capacity.timeline") return historyFixture(input as CapacityHistoryInput, mode);
   if (method === "capacity.providers") {
-    const data: Providers = { asOf: at(-1), partial: mode === "partial", rows: mode === "empty" ? [] : [
-      { label: "DeepSeek", connected: true, balance: { amounts: [{ currency: "USD", value: 27.25 }], available: true } },
-      { label: "OpenRouter", connected: true, balance: null },
-      { label: "Provider 3", connected: true, balance: null },
+    const data: Providers = { partial: mode === "partial", rows: mode === "empty" ? [] : [
+      { label: "DeepSeek", connected: true, balance: mode === "setup" ? { status: "not_configured" } :
+        { status: "measured", asOf: at(mode === "stale" ? -16 : -1), amounts: [{ currency: "USD", value: 27.25 }], available: true } },
+      { label: "OpenRouter", connected: true, balance: mode === "setup" ? { status: "unavailable" } :
+        mode === "zero" || mode === "stale" ? { status: "measured", asOf: at(mode === "stale" ? -16 : -1),
+          amounts: [{ currency: "USD", value: 0 }], available: null } : { status: "disabled" } },
+      { label: "Provider 3", connected: true, balance: { status: "unsupported" } },
+      { label: "Z.ai Coding Plan", connected: true, balance: { status: "quota" } },
     ] };
     return { ...input, status: "ok", data };
   }

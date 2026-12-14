@@ -43,33 +43,33 @@ function PriceNote({ unpriced, partial, colors }: { unpriced: number; partial: b
 type UsageProps = { colors: Colors; hostId: string; now: number; revision: number };
 export function useProviders(hostId: string, revision: number) {
   const read = useRpc(readProviders);
-  const [value, show] = useState<Reading<Providers>>("loading");
+  const [result, show] = useState<{ hostId: string; revision: number; value: Reading<Providers> }>();
   useEffect(() => {
-    show("loading");
-    return observeCapacity({ hostId, agentId: null }, read, show, 12500);
+    show(undefined);
+    return observeCapacity({ hostId, agentId: null }, read, value => show({ hostId, revision, value }), 12500);
   }, [hostId, revision, read]);
-  return value;
+  return result?.hostId === hostId && result.revision === revision ? result.value : "loading";
 }
 
 export function OpenCode({ colors, hostId, now, revision, providers, detail, days, setDays }: UsageProps & {
   providers: Reading<Providers>; detail: boolean; days: Period; setDays(value: Period): void;
 }) {
   const read = useRpc(readStats);
-  const [result, show] = useState<{ days: Period; value: Reading<Stats> }>();
+  const [result, show] = useState<{ hostId: string; revision: number; days: Period; value: Reading<Stats> }>();
   useEffect(() => {
     show(undefined);
-    return observeCapacity({ hostId, agentId: null, days }, read, value => show({ days, value }), 12500);
+    return observeCapacity({ hostId, agentId: null, days }, read, value => show({ hostId, revision, days, value }), 12500);
   }, [hostId, days, revision, read]);
-  const stats = result?.days === days ? result.value : "loading";
+  const stats = result?.hostId === hostId && result.revision === revision && result.days === days ? result.value : "loading";
   const [exact, setExact] = useState(false);
   const [expanded, setExpanded] = useState<string[]>([]);
   const [width, setWidth] = useState(0);
   const wide = detail && width >= 535;
+  const narrow = width > 0 && width < 320;
   const rows = comparison(providers, stats);
   const [metric, setMetric] = useState<Metric>("Input");
   const peak = Math.max(...rows.map(row => measure(row.total, metric) ?? 0), 0);
   const cachePct = typeof stats !== "string" && measure(stats.total, "Input") ? 100 * stats.total.read / measure(stats.total, "Input")! : null;
-  const asOf = typeof providers === "string" ? undefined : providers.asOf;
   const partial = typeof stats !== "string" && stats.partial;
   const price = (c: Counters | null) => c ? money(c.cost) : "—";
   const labelStyle = { color: colors.foreground, fontSize: 13, fontWeight: "600" } as const;
@@ -107,7 +107,7 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
       </View>
       <View style={{ ...panel, flexGrow: 1.6, flexBasis: detail ? 470 : "100%" }} onLayout={event => setWidth(event.nativeEvent.layout.width)}>
         {typeof providers === "string" || providers.partial ?
-          <Copy small colors={colors}>Connections · {typeof providers === "string" ? gap[providers] : "Partial"}</Copy> : null}
+          <Copy small colors={colors}>{typeof providers === "string" ? "Connections and balances · " + gap[providers] : "Connections · Partial"}</Copy> : null}
         {detail ? <>
           <View style={wrap}>{metrics.map(name => <Action key={name} label={name} colors={colors} selected={metric === name} onPress={() => setMetric(name)} />)}</View>
           <Copy small muted colors={colors}>{metric === "Cache" ? "Cache read tokens" : metric === "Cost" ? "API-equivalent cost" : metric + " tokens"} · Relative to highest</Copy>
@@ -116,21 +116,21 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
           <Text style={[right, brand, { textAlign: "left" }]}>Provider</Text>
           {wide ? ["Input", "Output", "Cached"].map(name => <Text key={name} style={[right, cell]}>{name}</Text>) : null}
           <Text style={[right, cell]}>Estimate</Text>
-          <Text style={[right, column]}>Remaining</Text>
+          {narrow ? null : <Text style={[right, column]}>Remaining</Text>}
           <View style={{ width: 14 }} />
         </View>
         {rows.map(({ provider, total, models, unpriced }) => {
           const { label, connected } = provider;
           const value = measure(total, metric);
           const open = expanded.includes(label);
-          const balance = remaining(provider, asOf, now);
+          const balance = remaining(provider, now);
           const incomplete = !!total && (unpriced > 0 || partial);
-          const state = connected ? "Connected" : models.length ? "History" : "Balance only";
+          const state = connected ? "Connected" : models.length ? "History" : "Host only";
           return <View key={label} style={{ borderTopWidth: 1, borderColor: colors.border }}>
-            <Pressable accessibilityRole="button" accessibilityLabel={`${label} · ${state} · Estimate ${price(total)}${incomplete ? " partial" : ""} · Remaining ${balance}`}
+            <Pressable accessibilityRole="button" accessibilityLabel={`${label} · ${state} · Estimate ${price(total)}${incomplete ? " partial" : ""} · Remaining ${balance.text}`}
               accessibilityState={{ expanded: open }} aria-expanded={open}
               onPress={() => setExpanded(old => open ? old.filter(x => x !== label) : [...old, label])}
-              style={({ pressed }) => ({ ...rowStyle, ...pressFeedback(colors, pressed), minHeight: 46, paddingVertical: 5 })}>
+              style={({ pressed }) => ({ ...(narrow ? wrap : rowStyle), ...pressFeedback(colors, pressed), minHeight: 46, paddingVertical: 5 })}>
               <View style={brand}>
                 <Text style={labelStyle}>{label}</Text>
                 <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{state}</Text>
@@ -140,15 +140,16 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
                 <Text style={numeric}>{price(total)}</Text>
                 {incomplete || !total ? <Text style={right}>{incomplete ? "Partial" : typeof stats === "string" || partial ? "Unknown" : "No usage"}</Text> : null}
               </View>
-              <Text style={[numeric, column]}>{balance}</Text>
+              {narrow ? null : <Text style={[numeric, column]}>{balance.text}</Text>}
               <DisclosureChevron open={open} colors={colors} />
+              {narrow ? <Text style={[labelStyle, { width: "100%", fontWeight: "400" }]}>Remaining · {balance.text}</Text> : null}
             </Pressable>
             {detail && total ? <View style={{ paddingBottom: 6, gap: 4 }}>
               <Copy small colors={colors}>{metric} · {metric === "Cost" ? money(value) : value === null ? "Unknown" : compactCount(value)}</Copy>
               {peak && value !== null ? <Bar colors={colors} value={100 * value / peak} /> : null}
             </View> : null}
             {open ? <View style={{ padding: 8, backgroundColor: colors.surface2, gap: 6 }}>
-              <Copy colors={colors} small>Remaining · {balance}{asOf && provider.balance ? " · " + new Date(asOf).toLocaleString() : ""}</Copy>
+              <Copy colors={colors} small>{balance.detail}</Copy>
               {total ? <><PriceNote partial={partial} unpriced={unpriced} colors={colors} /><Fields exact={exact} counters={total} colors={colors} /></> :
                 <Copy colors={colors}>{typeof stats === "string" || partial || models.length ? "Usage unknown" : "No usage this period"}</Copy>}
               {models.map(m => <View key={m.model} style={{ borderTopWidth: 1, borderColor: colors.border, paddingTop: 6 }}>
@@ -159,7 +160,8 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
           </View>;
         })}
         {!rows.length && typeof providers !== "string" && !providers.partial ? <Copy colors={colors}>No connected providers reported</Copy> : null}
-        {asOf ? <Copy colors={colors} muted small>Remaining · {new Date(asOf).toLocaleString()} · Host balances</Copy> : null}
+        {rows.some(row => row.provider.balance?.status === "measured") ?
+          <Copy colors={colors} muted small>Balances use host keys. Session funding is unverified.</Copy> : null}
       </View>
     </View>
   </View>;
