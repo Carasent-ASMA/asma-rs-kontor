@@ -52,6 +52,24 @@ describe("host folder library", () => {
     expect(listing.children).toHaveLength(250);
   });
 
+  it("pins a logical path separately from another alias and detects target replacement", async () => {
+    const root = await directory(), path = join(root, "one"), other = join(root, "two"), target = join(root, "target");
+    await mkdir(target);
+    await symlink(target, path);
+    await symlink(target, other);
+    const { aliasId } = await inspectFolder("home", path, "verify");
+    expect(aliasId).toBeDefined();
+    expect((await inspectFolder("home", other, "verify")).aliasId).not.toBe(aliasId);
+    expect((await inspectFolder("home", target, "verify")).aliasId).toBeUndefined();
+    expect((await inspectFolder("home", path, "browse")).aliasId).toBeUndefined();
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: aliasId,
+      projects: [{ path, id: aliasId, name: "One", icon: "House", color: "#75bb8b" }] });
+    await expect(verifySelection(async () => ({ ...library, hostId: "away" }), aliasId!)).rejects.toThrow("selection");
+    await rename(target, target + "-old");
+    await mkdir(target);
+    await expect(verifySelection(async () => library, aliasId!)).rejects.toThrow("selection");
+  });
+
   it("binds the canonical folder to one host and detects replacement at the same path", async () => {
     const root = await directory(), path = join(root, "garden");
     await mkdir(path);

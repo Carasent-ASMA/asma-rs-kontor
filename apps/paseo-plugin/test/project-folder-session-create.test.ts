@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoWorkspace } from "@getpaseo/client";
@@ -10,7 +10,7 @@ import { contributeChatTitles } from "../server/chat-title";
 import { createPaseoPublicCli } from "../server/paseo-cli";
 import { inspectFolder } from "../server/project-folders";
 import { contributeSessionCreate, createSessionCreateService, type CreateClient } from "../server/session-create";
-import { emptyProjects, type ProjectLibrary } from "../shared/project-folders";
+import { emptyProjects, readProjectFolder, type ProjectLibrary } from "../shared/project-folders";
 import { createOptionsSchema, createRequestSchema, readCreateOptions, type CreateRequest } from "../shared/session-create";
 
 const roots: string[] = [];
@@ -86,6 +86,71 @@ async function fixture(adam = false) {
 }
 
 describe("project chat routing", () => {
+  it("keeps the native workspace path only after explicitly binding the moved folder", async () => {
+    const s = await fixture(true);
+    const destination = join(s.root, "moved");
+    await rename(s.cwd, destination);
+    await symlink(destination, s.cwd);
+    expect((await s.service.options({ projectId: s.id })).enabled).toBe(false);
+    const verified = readProjectFolder.output.parse(await inspectFolder("host", s.cwd, "verify"));
+    expect(verified.path).toBe(destination);
+    expect(verified.aliasId).toMatch(/^folder:[a-f0-9]{64}$/);
+    expect(verified.aliasId).not.toBe(verified.id);
+    const id = verified.aliasId!;
+    s.library.selected = s.library.projects[0]!.id = id;
+    const options = await s.service.options({ projectId: id });
+    expect(options).toMatchObject({ enabled: true, desks: [{ cwd: s.cwd, lead: { ADHOC: "workspace" } }] });
+    const request = () => s.request({ ...quick, projectId: options.catalogProjectId! });
+    expect((await s.service.create(request())).state).toBe("verified");
+    await rm(s.cwd);
+    await symlink(s.root, s.cwd);
+    expect((await s.service.options({ projectId: id })).enabled).toBe(false);
+    expect((await s.service.create(request())).state).toBe("refused");
+    expect(s.create).toHaveBeenCalledOnce();
+    expect(s.provision).not.toHaveBeenCalled();
+  });
+
+  it("overlaps the verified catalog with slow workspace pages and checks selection again", async () => {
+    const s = await fixture();
+    let resume!: () => void;
+    const slow = new Promise<void>(resolve => { resume = resolve; });
+    vi.mocked(s.client.workspaces.list).mockImplementationOnce(async () => {
+      await slow;
+      return { requestId: "workspaces", entries: s.entries, pageInfo: { ...pageInfo, nextCursor: null, prevCursor: null } };
+    });
+    s.snapshot.mockClear();
+    const reply = s.service.options({ projectId: s.id });
+    try {
+      await vi.waitFor(() => expect(s.snapshot).toHaveBeenCalledWith({ cwd: s.cwd }), { timeout: 4000 });
+      s.library.selected = null;
+    } finally { resume(); }
+    expect(await reply).toMatchObject({ enabled: false, desks: [], providers: [] });
+    expect(s.create).not.toHaveBeenCalled();
+  });
+
+  it("skips expensive host inventory and catalog reads for an invalid selection", async () => {
+    const s = await fixture();
+    s.library.selected = null;
+    vi.mocked(s.client.workspaces.list).mockClear();
+    s.snapshot.mockClear();
+    expect(await s.service.options({ projectId: s.id })).toMatchObject({ enabled: false, desks: [], providers: [] });
+    expect(s.client.workspaces.list).not.toHaveBeenCalled();
+    expect(s.snapshot).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unreadable receipt beyond the first batch blocking even after a clean read", async () => {
+    const s = await fixture();
+    const request = s.request();
+    expect((await s.service.create(request)).state).toBe("verified");
+    const data = await readFile(join(s.state, request.requestId + ".json"));
+    for (let i = 0; i < 8; i++) await writeFile(join(s.state, `00000000-0000-4000-8000-00000000000${i}.json`), data);
+    expect((await s.service.options({ projectId: s.id })).enabled).toBe(true);
+    await writeFile(join(s.state, "ffffffff-ffff-4fff-8fff-ffffffffffff.json"), "{");
+    expect(await s.service.options({ projectId: s.id })).toMatchObject({ enabled: false, disabledReason: expect.stringContaining("record") });
+    expect((await s.service.create(s.request())).state).toBe("refused");
+    expect(s.create).toHaveBeenCalledOnce();
+  });
+
   it.each(["chat", "lead"])("starts a project %s in the sole ordinary root of an ESW project", async form => {
     const s = await fixture();
     Object.assign(s.workspace, { projectKind: "git", workspaceKind: "local_checkout", projectCustomName: "ESW • TEST-0001",
