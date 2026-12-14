@@ -1099,12 +1099,12 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   Kontor checks the window when the tool is called. It covers the first three
   meaningful user messages, however long they take. A complete
   opening history must identify the human message that began the active turn.
-  A relay cannot start a rename. Long replies, later tools and later relays
-  in that turn do not expire a timely proposal. The proof stays in memory
-  until the matching turn ends. Missing evidence or a restart leaves the name
-  alone. Only successful completion permits a rename. Kontor rechecks the
-  session, creation receipt and original name, then records one attempt
-  before sending the name and label together.
+  A relay cannot start a rename. Kontor applies an eligible proposal during
+  the tool call so the topic is visible while the reply is still in progress.
+  It rechecks the active turn, session, creation receipt and original name,
+  then records one attempt before sending the name and label together.
+  Cancellation before dispatch stops the write. Later messages, cancellation
+  after dispatch and the end of the turn never trigger a retry or undo a name.
   Only a separate confirmation after exact title and label readback lets
   takeover recognize that automatic change. Earlier attempts without
   confirmation still need reconciliation. Later manual titles take precedence. Paseo has no atomic conditional rename,
@@ -2082,9 +2082,10 @@ off with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
 The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
-to eligible chats and `offer_new_lsa` to fresh Adam chats. After a successful
-turn, `agent.turn.after` can apply a name with the configured Paseo CLI or
-append an offer to the timeline. Neither tool creates a session. Only an
+to eligible chats and `offer_new_lsa` to fresh Adam chats. The topic tool
+can apply a name through the configured Paseo CLI while the turn is active.
+Only an offer waits for `agent.turn.after` to report a successful turn
+before appearing on the timeline. Neither tool creates a session. Only an
 operator choosing **Start new LSA** sends the offer to the creation service.
 
 The navigator adds the
