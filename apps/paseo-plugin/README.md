@@ -134,8 +134,9 @@ of that total served by reads. Reasoning appears separately from output.
 does not establish billed spend. Missing and zero rates remain unpriced.
 Incomplete model coverage or unpriced rows make the estimate partial. Global
 token counters come directly from the report. Provider totals cover only the
-listed rows. **Remaining** is an independent, current host balance. Changing
-the period does not query it again or subtract historical estimates from it.
+listed rows. **Remaining** shows each provider’s current host balance or
+its setup state. Changing the period leaves balances and their observation
+times alone. Historical estimates never reduce a displayed balance.
 
 The server uses OpenCode 2.4.5 public CLI metadata from
 `auth list --format json` (only top-level integration IDs) and
@@ -163,13 +164,25 @@ appropriate dedicated secret is already available.
 | [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/) | `KONTOR_PLUGIN_DEEPSEEK_BALANCE=1` | `KONTOR_PLUGIN_DEEPSEEK_BALANCE_KEY` | Reported USD or CNY total by currency and API availability |
 | [OpenRouter](https://openrouter.ai/docs/api/api-reference/credits/get-credits) | `KONTOR_PLUGIN_OPENROUTER_BALANCE=1` | `KONTOR_PLUGIN_OPENROUTER_BALANCE_KEY` | Management key only. USD credits less usage |
 
+Expand a provider for setup help or its individual read time. **Disabled**
+means the host has not opted in. **Not configured** means the opt-in lacks
+a usable dedicated key. **Unavailable** covers denied access, timeouts,
+invalid responses and a clock ahead of the client. **Unsupported** means
+there is no balance reader. **Quota only** points to Accounts for any
+reported Z.ai Coding Plan windows or credits. A history-only row has a
+dash when there is no independent balance evidence.
+
+Each successful balance read preserves zero and the reported currencies.
+At 15 minutes it becomes **Stale**. Only current readings can show an
+insufficient balance warning. Choose **Refresh** to read again. The balance
+belongs to the configured host key. A provider match cannot establish which
+account funded a session.
+
 The plugin issues only fixed HTTPS GET requests to the documented endpoints.
 Redirects are rejected. Each read has a four-second deadline and 16 KiB
-response limit. Missing permission, malformed data or a failed read leaves
-the corresponding balance unknown. The balance belongs to the configured
-host key. A provider match cannot establish which account funded a session.
-No credentials, raw responses or errors are returned to the client or passed
-to OpenCode. The plugin makes no account, purchase, sign-in or routing changes.
+response limit. No credentials, raw responses or service errors are returned
+to the client or passed to OpenCode. The plugin makes no account, purchase,
+sign-in or routing changes.
 
 ## Native Tokenomics reports
 

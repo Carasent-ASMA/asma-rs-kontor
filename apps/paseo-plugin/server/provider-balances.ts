@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { Provider } from "../shared/ai-capacity";
+import { bounded } from "./capacity-host";
 
 const origins = {
   deepseek: "https://api.deepseek.com/user/balance",
@@ -15,44 +16,47 @@ const deepseek = z.object({
 });
 const openrouter = z.object({ data: z.object({ total_credits: z.number().nonnegative(), total_usage: z.number().nonnegative() }) });
 
-async function balance(source: Source, key: string, request: typeof fetch): Promise<Provider["balance"]> {
+async function readBalance(source: Source, key: string, request: typeof fetch, signal: AbortSignal): Promise<Provider["balance"]> {
+  const response = await request(origins[source], {
+    method: "GET", redirect: "error", credentials: "omit", cache: "no-store",
+    headers: { Authorization: "Bearer " + key }, signal,
+  });
+  if (response.status !== 200 || !response.body) return { status: "unavailable" };
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 16384) return { status: "unavailable" };
+    chunks.push(value);
+  }
+  const json: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (source === "openrouter") {
+    const { data } = openrouter.parse(json);
+    return { status: "measured", asOf: new Date().toISOString(),
+      amounts: [{ currency: "USD", value: data.total_credits - data.total_usage }], available: null };
+  }
+  const { is_available, balance_infos } = deepseek.parse(json);
+  if (new Set(balance_infos.map(row => row.currency)).size !== balance_infos.length) return { status: "unavailable" };
+  return { status: "measured", asOf: new Date().toISOString(),
+    amounts: balance_infos.map(row => ({ currency: row.currency, value: Number(row.total_balance) })), available: is_available };
+}
+
+async function balance(source: Source, env: NodeJS.ProcessEnv, request: typeof fetch): Promise<Provider["balance"]> {
+  const prefix = "KONTOR_PLUGIN_" + source.toUpperCase() + "_BALANCE";
+  if (env[prefix] !== "1") return { status: "disabled" };
+  const key = env[prefix + "_KEY"];
+  if (!key || !/^[!-~]{1,1024}$/.test(key)) return { status: "not_configured" };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
   try {
-    const response = await request(origins[source], {
-      method: "GET", redirect: "error", credentials: "omit", cache: "no-store",
-      headers: { Authorization: "Bearer " + key }, signal: controller.signal,
-    });
-    if (response.status !== 200 || !response.body) return null;
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > 16384) return null;
-      chunks.push(value);
-    }
-    const json: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (source === "openrouter") {
-      const { data } = openrouter.parse(json);
-      return { amounts: [{ currency: "USD", value: data.total_credits - data.total_usage }], available: null };
-    }
-    const { is_available, balance_infos } = deepseek.parse(json);
-    if (new Set(balance_infos.map(row => row.currency)).size !== balance_infos.length) return null;
-    return { amounts: balance_infos.map(row => ({ currency: row.currency, value: Number(row.total_balance) })), available: is_available };
-  } catch { return null; }
-  finally { clearTimeout(timer); controller.abort(); }
+    return await bounded(4000, () => readBalance(source, key, request, controller.signal));
+  } catch { return { status: "unavailable" }; }
+  finally { controller.abort(); }
 }
 
 export async function balances(env: NodeJS.ProcessEnv = process.env, request: typeof fetch = globalThis.fetch) {
-  const result = new Map<string, Provider["balance"]>();
-  await Promise.all((["deepseek", "openrouter"] as const).map(async source => {
-    const prefix = "KONTOR_PLUGIN_" + source.toUpperCase() + "_BALANCE";
-    if (env[prefix] !== "1") return;
-    const key = env[prefix + "_KEY"];
-    result.set(source, key && /^[!-~]{1,1024}$/.test(key) ? await balance(source, key, request) : null);
-  }));
-  return result;
+  return new Map<string, Provider["balance"]>(await Promise.all((["deepseek", "openrouter"] as const)
+    .map(async source => [source, await balance(source, env, request)] as const)));
 }

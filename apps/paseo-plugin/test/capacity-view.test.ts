@@ -80,23 +80,56 @@ describe("capacity read lifetime", () => {
 
 describe("host comparison", () => {
   const usage = { input: 70, read: 25, write: 5, output: 20, reasoning: 2, cost: 0.25, steps: 1 };
-  const provider = { label: "Example", connected: true, balance: { amounts: [{ currency: "USD" as const, value: 0.0001 }], available: true } };
+  const provider = { label: "Example", connected: true, balance: { status: "measured" as const, asOf: at(0),
+    amounts: [{ currency: "USD" as const, value: 0.0001 }], available: true } };
   it("keeps unpriced, history-only and zero-history rows separate from live balances", () => {
-    const rows = comparison({ asOf: at(0), partial: false, rows: [provider, { ...provider, label: "Other" }] },
+    const rows = comparison({ partial: false, rows: [provider, { ...provider, label: "Other" }] },
       { asOf: at(0), partial: false, range: null, sessions: 3, unpriced: 1, total: usage, models: [
         { ...usage, provider: "Example", model: "A" }, { ...usage, cost: null, provider: "Example", model: "B" },
         { ...usage, provider: "History", model: "C" },
       ] });
     expect(rows).toMatchObject([{ total: { cost: 0.25, input: 140, read: 50, write: 10, output: 40, reasoning: 4 }, unpriced: 1 },
       { total: null }, { provider: { connected: false, balance: null } }]);
-    expect(remaining(provider, at(0), now)).toBe("<$0.001");
-    expect(remaining(provider, at(1), now)).toBe("Stale");
-    expect(remaining(provider, at(-900000), now)).toBe("Stale");
+    expect(remaining(provider, now).text).toBe("<$0.001");
+    expect(remaining(rows[2]!.provider, now)).toMatchObject({ text: "—", depleted: false });
     expect(money(null)).toBe("Unknown");
     expect(money(0)).toBe("$0.00");
     expect(cached(usage)).toBe("25%");
     expect(cached({ ...usage, input: 0, read: 0, write: 0 })).toBe("Unknown");
     expect(metrics.map(m => measure(usage, m))).toEqual([100, 20, 0.25, 25]);
+  });
+  it("shows setup and quota states without an amount, observation time or depletion warning", () => {
+    for (const [status, text, help] of [
+      ["disabled", "Disabled", "management key"], ["not_configured", "Not configured", "management key"],
+      ["unavailable", "Unavailable", "permissions"], ["unsupported", "Unsupported", "no supported"],
+      ["quota", "Quota only", "Accounts"],
+    ] as const) {
+      const result = remaining({ ...provider, label: "OpenRouter", balance: { status } }, now);
+      expect(result).toMatchObject({ text, depleted: false, detail: expect.stringContaining(help) });
+      expect(result.detail).not.toMatch(/As of|Last read|\$/);
+    }
+    expect(remaining({ ...provider, label: "DeepSeek", balance: { status: "disabled" } }, now).detail).toContain("DeepSeek");
+  });
+  it("expires each measured balance and its warning together, independent of the stats period", () => {
+    const empty = { ...provider, label: "OpenRouter", balance: { ...provider.balance, available: null, amounts: [{ currency: "USD" as const, value: 0 }] } };
+    expect(remaining(empty, now + 899999)).toMatchObject({ text: "$0.00", depleted: true });
+    expect(remaining(empty, now + 900000)).toMatchObject({ text: "Stale", depleted: false });
+    for (const asOf of [at(1), "invalid"]) {
+      const result = remaining({ ...empty, balance: { ...empty.balance, asOf } }, now);
+      expect(result).toEqual({ text: "Unavailable", detail: expect.not.stringContaining("As of"), depleted: false });
+    }
+    const multi = { ...provider, label: "DeepSeek", balance: { ...provider.balance, available: false,
+      amounts: [{ currency: "CNY" as const, value: 0 }, ...provider.balance.amounts] } };
+    expect(remaining(multi, now)).toMatchObject({ text: "CNY 0.00 · <$0.001 · Insufficient", depleted: true });
+    expect(remaining({ ...multi, balance: { ...multi.balance, available: true } }, now).depleted).toBe(false);
+    const live = { partial: false, rows: [multi] };
+    for (const cost of [0.01, 120]) {
+      const stats = { asOf: at(0), partial: false, range: null, sessions: 1, unpriced: 0, total: { ...usage, cost },
+        models: [{ ...usage, cost, provider: "DeepSeek", model: "A" }] };
+      expect(remaining(comparison(live, stats)[0]!.provider, now)).toEqual(remaining(multi, now));
+      expect(remaining(comparison(live, stats)[0]!.provider, now + 900000).depleted).toBe(false);
+      expect(remaining(comparison("timeout", stats)[0]!.provider, now)).toMatchObject({ text: "—", depleted: false });
+    }
   });
   it("shows low warnings only while current and only links confirmed restrictions", () => {
     const low = { ...row, windows: [{ key: null, label: "Weekly", left: 10, reset: at(1000) }] };

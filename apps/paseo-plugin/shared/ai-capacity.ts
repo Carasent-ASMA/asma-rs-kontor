@@ -67,14 +67,23 @@ const host = scope.extend({ agentId: z.null() });
 const period = host.extend({ days: z.union([z.literal(0), z.literal(7), z.literal(30)]) });
 export type Period = z.infer<typeof period>["days"];
 const amount = z.object({ currency: z.enum(["USD", "CNY"]), value: z.number() }).strict();
+// Only a validated host-key measurement has an observation time. A successful
+// connection listing says nothing about when either provider was read.
+const balance = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("measured"), asOf: z.iso.datetime(),
+    amounts: z.array(amount).min(1).max(2), available: z.boolean().nullable(),
+  }).strict(),
+  z.object({ status: z.enum(["disabled", "not_configured", "unsupported", "unavailable", "quota"]) }).strict(),
+]);
 const provider = z.object({
   label: z.string().min(1).max(48),
   connected: z.boolean(),
-  balance: z.object({ amounts: z.array(amount).min(1).max(2), available: z.boolean().nullable() }).strict().nullable(),
+  balance,
 }).strict();
 export type Provider = z.infer<typeof provider>;
 const providers = z.object({
-  asOf: z.iso.datetime(), rows: z.array(provider).max(102), partial: z.boolean(),
+  rows: z.array(provider).max(102), partial: z.boolean(),
 }).strict();
 export type Providers = z.infer<typeof providers>;
 const count = z.int().nonnegative();

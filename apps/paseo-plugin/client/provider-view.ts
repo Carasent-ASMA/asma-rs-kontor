@@ -25,15 +25,35 @@ export function recent(at: string | undefined, now: number) {
   return age >= 0 && age < 900000;
 }
 
-export function remaining(provider: Provider, asOf: string | undefined, now: number) {
-  if (!provider.balance) return "Unknown";
-  if (!recent(asOf, now)) return "Stale";
-  return provider.balance.amounts.map(a => money(a.value, a.currency)).join(" · ") +
-    (provider.balance.available === false ? " · Insufficient" : "");
+// A row supplied solely by historical usage carries no live provider evidence.
+type ComparedProvider = Omit<Provider, "balance"> & { balance: Provider["balance"] | null };
+
+export function remaining({ label, balance }: ComparedProvider, now: number) {
+  const gap = (text: string, detail: string) => ({ text, detail, depleted: false });
+  if (!balance) return gap("—", "Usage history alone cannot establish a current balance.");
+  if (balance.status === "measured") {
+    const observed = Date.parse(balance.asOf);
+    if (!Number.isFinite(observed) || observed > now) return gap("Unavailable", "Check the host clock and refresh.");
+    const date = new Date(observed).toLocaleString();
+    if (!recent(balance.asOf, now)) return gap("Stale", "Last read " + date + ". Refresh AI capacity.");
+    const text = balance.amounts.map(a => money(a.value, a.currency)).join(" · ") +
+      (balance.available === false ? " · Insufficient" : "");
+    const depleted = balance.available === false || (balance.available === null && balance.amounts.every(a => a.value <= 0));
+    return { text, detail: "Host key · As of " + date, depleted };
+  }
+  const key = label === "OpenRouter" ? "dedicated OpenRouter management key" :
+    label === "DeepSeek" ? "dedicated DeepSeek balance key" : "dedicated balance key";
+  switch (balance.status) {
+    case "disabled": return gap("Disabled", "Enable host balance reads with a " + key + ".");
+    case "not_configured": return gap("Not configured", "Configure a " + key + " on the host.");
+    case "unavailable": return gap("Unavailable", "Check the host’s " + key + " and permissions, then refresh.");
+    case "unsupported": return gap("Unsupported", "This provider has no supported host balance reader.");
+    case "quota": return gap("Quota only", "See Accounts for any reported plan quotas or credits.");
+  }
 }
 
 export function comparison(providers: Reading<Providers>, stats: Reading<Stats>) {
-  const entries = new Map<string, { provider: Provider; models: Stats["models"] }>();
+  const entries = new Map<string, { provider: ComparedProvider; models: Stats["models"] }>();
   if (typeof providers !== "string") for (const provider of providers.rows) entries.set(provider.label, { provider, models: [] });
   if (typeof stats !== "string") for (const row of stats.models) {
     const label = row.provider;

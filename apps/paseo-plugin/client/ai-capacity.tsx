@@ -10,7 +10,7 @@ import { isArchivedSession, type DirectoryEntry } from "./session-directory";
 import { OperationSheet, SheetFooter } from "./operation-sheet";
 import { SessionUsageLines } from "./session-usage-view";
 import { Bar, OpenCode, useProviders } from "./provider-usage";
-import { affected, money, percent, recent, warning } from "./provider-view";
+import { affected, money, percent, recent, remaining, warning } from "./provider-view";
 import { readableInk } from "./session-status-ink";
 import { CapacityHistory } from "./capacity-history";
 
@@ -247,9 +247,7 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
   const linked = directory.filter(entry => restricted.has(entry.id) && !entry.catalogCopyAt &&
     !isArchivedSession(entry) && freshAvailability(entry)?.state !== "missing");
   const entry = linked.find(item => item.id === selected);
-  const depleted = typeof providers !== "string" && recent(providers.asOf, now) ?
-    providers.rows.filter(p => p.balance && (p.balance.available === false ||
-      (p.balance.available === null && p.balance.amounts.every(a => a.value <= 0)))) : [];
+  const depleted = typeof providers === "string" ? [] : providers.rows.filter(p => remaining(p, now).depleted);
   const reportRows = reportsForDisplay.map((row, i) => <Account key={native[i]!.label} row={row} colors={colors} now={now} />);
   const note = summary(reports, now);
   const heading = { color: colors.foreground, fontWeight: "600", fontSize: 15 } as const;
@@ -274,7 +272,7 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
     {warnings.length > 1 && open ? <Disclosure label={"Other warnings · " + (warnings.length - 1)} colors={colors}>
       {warnings.slice(1).map(item => <Copy key={item.label} colors={colors} small>{item.label} · {item.text} · {item.reset ? (item.level === 0 ? "Until " : "Resets ") + date(item.reset) : "Reset unknown"}</Copy>)}
     </Disclosure> : null}
-    {depleted.map(p => <Copy colors={colors} key={p.label}>{p.label} · Insufficient balance</Copy>)}
+    {depleted.map(p => <Copy colors={colors} key={p.label}>{p.label} · Insufficient host balance</Copy>)}
     {linked.length ? <AffectedSessions entries={linked} colors={colors} select={select} /> : null}
     {open ? <View testID="capacity-breakdown" style={{ gap: 8, paddingBottom: 10 }}>
       <View style={wrap}>
