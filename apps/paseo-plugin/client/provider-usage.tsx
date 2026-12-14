@@ -65,6 +65,7 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
   const [expanded, setExpanded] = useState<string[]>([]);
   const [width, setWidth] = useState(0);
   const wide = detail && width >= 535;
+  const narrow = width > 0 && width < 320;
   const rows = comparison(providers, stats);
   const [metric, setMetric] = useState<Metric>("Input");
   const peak = Math.max(...rows.map(row => measure(row.total, metric) ?? 0), 0);
@@ -115,7 +116,7 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
           <Text style={[right, brand, { textAlign: "left" }]}>Provider</Text>
           {wide ? ["Input", "Output", "Cached"].map(name => <Text key={name} style={[right, cell]}>{name}</Text>) : null}
           <Text style={[right, cell]}>Estimate</Text>
-          <Text style={[right, column]}>Remaining</Text>
+          {narrow ? null : <Text style={[right, column]}>Remaining</Text>}
           <View style={{ width: 14 }} />
         </View>
         {rows.map(({ provider, total, models, unpriced }) => {
@@ -129,7 +130,7 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
             <Pressable accessibilityRole="button" accessibilityLabel={`${label} · ${state} · Estimate ${price(total)}${incomplete ? " partial" : ""} · Remaining ${balance.text}`}
               accessibilityState={{ expanded: open }} aria-expanded={open}
               onPress={() => setExpanded(old => open ? old.filter(x => x !== label) : [...old, label])}
-              style={({ pressed }) => ({ ...rowStyle, ...pressFeedback(colors, pressed), minHeight: 46, paddingVertical: 5 })}>
+              style={({ pressed }) => ({ ...(narrow ? wrap : rowStyle), ...pressFeedback(colors, pressed), minHeight: 46, paddingVertical: 5 })}>
               <View style={brand}>
                 <Text style={labelStyle}>{label}</Text>
                 <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{state}</Text>
@@ -139,8 +140,9 @@ export function OpenCode({ colors, hostId, now, revision, providers, detail, day
                 <Text style={numeric}>{price(total)}</Text>
                 {incomplete || !total ? <Text style={right}>{incomplete ? "Partial" : typeof stats === "string" || partial ? "Unknown" : "No usage"}</Text> : null}
               </View>
-              <Text style={[numeric, column]}>{balance.text}</Text>
+              {narrow ? null : <Text style={[numeric, column]}>{balance.text}</Text>}
               <DisclosureChevron open={open} colors={colors} />
+              {narrow ? <Text style={[labelStyle, { width: "100%", fontWeight: "400" }]}>Remaining · {balance.text}</Text> : null}
             </Pressable>
             {detail && total ? <View style={{ paddingBottom: 6, gap: 4 }}>
               <Copy small colors={colors}>{metric} · {metric === "Cost" ? money(value) : value === null ? "Unknown" : compactCount(value)}</Copy>
