@@ -42,11 +42,15 @@ export async function inspectFolder(hostId: string, requested: string, action: "
 
 export type LibraryReader = () => Promise<ProjectLibrary | undefined>;
 
+export async function folderIdentity(hostId: string, path: string) {
+  const verified = await inspectFolder(hostId, path, "verify");
+  return verified.path === path ? verified.id : verified.aliasId;
+}
+
 export async function verifySelection(read: LibraryReader | undefined, id: string) {
   const library = await read?.();
   const project = selectedProject(library);
-  const verified = library && project?.id === id ? await inspectFolder(library.hostId, project.path, "verify") : null;
-  if (!project || !verified || (verified.path === project.path ? verified.id : verified.aliasId) !== id)
+  if (!library || !project || project.id !== id || await folderIdentity(library.hostId, project.path) !== id)
     throw new Error("The project selection or its folder changed. Select it again before starting a chat.");
   return project;
 }

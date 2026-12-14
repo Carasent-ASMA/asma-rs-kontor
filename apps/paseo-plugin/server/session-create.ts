@@ -8,7 +8,7 @@ import { z } from "zod";
 import type { PaseoAgentListOptions, PaseoAgentListResult, PaseoApi, PaseoWorkspace, PaseoWorkspaceCreateOptions, PaseoWorkspaceListOptions, PaseoWorkspaceListResult } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { isFolderProject } from "../shared/project-folders";
-import { folderPlacement, folderToken, isAdamDesk, matchesFolder, verifySelection, type LibraryReader } from "./project-folders";
+import { folderIdentity, folderPlacement, folderToken, isAdamDesk, matchesFolder, verifySelection, type LibraryReader } from "./project-folders";
 import { summaryPinSchema, UNSUPPORTED } from "../shared/session-navigator";
 import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
@@ -565,7 +565,12 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     if (typeof record.request.folderToken === "string") {
       const workspace = await client.workspaces.ref(record.request.workspaceId).refresh().catch(() => null);
       if (!workspace) return outcome(record, "unknown", agentId, "The project workspace could not be verified. Check again.", differences);
-      if (!matchesFolder(record.request.folderToken, workspace, record.request.cwd))
+      // The operator can change the sidebar selection after dispatch. Check the recorded
+      // destination on this host, even when the workspace still reports the same path.
+      const hostId = (await library?.().catch(() => undefined))?.hostId;
+      const current = hostId && await folderIdentity(hostId, record.request.cwd).catch(() => null);
+      if (!current) return outcome(record, "unknown", agentId, "The project folder could not be verified. Check again.", differences);
+      if (current !== folderId(record.request.folderToken) || !matchesFolder(record.request.folderToken, workspace, record.request.cwd))
         differences.push("The project or workspace differs from the selected placement.");
     }
     const pin = summaryPinSchema.safeParse(record.request.sourceSummary);
@@ -808,6 +813,10 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       }
       const placement = await expectedPlacementProblem(client, spec);
       if (placement) return settle(record, outcome(record, "refused", null, placement));
+      if (spec.folder) {
+        try { await verifySelection(library, folderId(spec.folder.token)); }
+        catch (error) { return settle(record, outcome(record, "refused", null, errorText(error))); }
+      }
       if ((spec.quick && Date.now() > spec.quick.validUntil) || ((spec.quick || spec.folder) && createSwitchProblem(switchFile)))
         return settle(record, outcome(record, "refused", null, "Creation is disabled or route health expired. Check settings."));
       const expired = effectValidityProblem(spec);

@@ -110,6 +110,39 @@ describe("project chat routing", () => {
     expect(s.provision).not.toHaveBeenCalled();
   });
 
+  it.each(["before dispatch", "after dispatch", "different selection", "missing folder"] as const)
+  ("checks the pinned directory during final native refresh (%s)", async stage => {
+    const s = await fixture(true);
+    const target = join(s.root, "target");
+    await rename(s.cwd, target);
+    await symlink(target, s.cwd);
+    const { aliasId } = await inspectFolder("host", s.cwd, "verify");
+    s.library.selected = s.library.projects[0]!.id = aliasId!;
+    const options = await s.service.options({ projectId: aliasId! });
+    s.refresh.mockResolvedValueOnce(s.workspace);
+    if (stage !== "before dispatch") s.refresh.mockResolvedValueOnce(s.workspace);
+    s.refresh.mockImplementationOnce(async () => {
+      if (stage === "different selection") s.library.selected = null;
+      else {
+        await rm(s.cwd);
+        if (stage !== "missing folder") await symlink(s.root, s.cwd);
+      }
+      return s.workspace;
+    });
+    const input = s.request({ ...quick, projectId: options.catalogProjectId! });
+    if (stage === "missing folder") {
+      expect((await s.service.create(input)).state).toBe("unknown");
+      await symlink(target, s.cwd);
+      expect((await s.service.check(input.requestId)).state).toBe("verified");
+      expect(s.create).toHaveBeenCalledOnce();
+      return;
+    }
+    const state = stage === "before dispatch" ? "refused" : stage === "after dispatch" ? "differences" : "verified";
+    expect((await s.service.create(input)).state).toBe(state);
+    expect((await s.service.check(input.requestId)).state).toBe(state);
+    expect(s.create).toHaveBeenCalledTimes(stage === "before dispatch" ? 0 : 1);
+  });
+
   it("overlaps the verified catalog with slow workspace pages and checks selection again", async () => {
     const s = await fixture();
     let resume!: () => void;
