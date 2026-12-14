@@ -79,7 +79,8 @@ import { configureRecentStorage, recentRows, recordVisit, readRecent } from "../
 import { QUICK_FILTER_MEANINGS } from "../client/mobile-quick-filter-options";
 import { startSwitchCounts, type SwitchView } from "../client/session-state-shortcuts";
 import { matchesMembership, matchesQuery, matchesStatus } from "../client/session-view";
-import { Action } from "../client/page-controls";
+import { Action, IconButton } from "../client/page-controls";
+import { ProjectPanel } from "../client/project-panel";
 import { sessionEntry } from "./session-fixtures";
 import { DEFAULT_RECOVERY_TARGET, type LifecycleRow } from "../shared/session-lifecycle";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
@@ -159,6 +160,107 @@ beforeEach(async () => {
   model.rpc = { "sessions.create-options": vi.fn(async () => OPTIONS), "sessions.create": vi.fn(), "sessions.create-check": vi.fn(),
     "sessions.navigator-capabilities": vi.fn(async () => UNSUPPORTED), "sessions.usage-totals": vi.fn(async () => ({})) };
   configureRecentStorage(null);
+});
+
+describe("project root editor", () => {
+  const folder = (key: string) => "folder:" + key.repeat(64);
+  const selected = { id: folder("a"), name: "ASMA", path: "/work/catalog", icon: "Building2", color: "#75bb8b" };
+  const other = { ...selected, id: folder("b"), name: "Garden", path: "/work/garden" };
+  const library = { hostId: "host-a", selected: selected.id, projects: [selected, other], roots: ["/work"], ignored: ["/skip"] };
+  function panel(initial: "choose" | "chat" | "lead" = "choose") {
+    const onClose = vi.fn();
+    const verify = model.rpc["projects.folder"] = vi.fn(async () => ({ id: folder("c"), path: "/new" }));
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    const render = () => {
+      model.cursor = model.effect = 0;
+      return elements(ProjectPanel({ colors: COLORS, hostId: "host-a", online: true, initial, onClose,
+        state: model.settings as unknown as Parameters<typeof ProjectPanel>[0]["state"] }));
+    };
+    const input = () => render().find(n => n.props.accessibilityLabel === "Project root folder")!;
+    const change = (path: string) => (input().props.onChangeText as (path: string) => void)(path);
+    const edit = (name: string) => press(render().find(n => n.type === IconButton && n.props.label === "Edit " + name));
+    const save = () => (action(render(), "Save project")!.props.onPress as () => Promise<void>)();
+    return { render, input, edit, change, verify, save, onClose };
+  }
+
+  it.each(["choose", "chat", "lead"] as const)("shows a pencil per project in %s and keeps an alias on the selected project", async initial => {
+    const p = panel(initial);
+    expect(p.render().filter(n => n.props.icon === "Pencil").map(n => n.props.label)).toEqual(["Edit ASMA", "Edit Garden"]);
+    expect(action(p.render(), "Manage projects")).toBeUndefined();
+    p.edit("ASMA");
+    expect(p.input().props).toMatchObject({ editable: true, value: selected.path });
+    expect(model.settings.save).not.toHaveBeenCalled();
+    const alias = { id: folder("c"), aliasId: folder("d"), path: "/physical/catalog" };
+    p.verify.mockResolvedValue(alias);
+    await p.save();
+    expect(p.verify).toHaveBeenCalledExactlyOnceWith({ hostId: "host-a", path: selected.path, action: "verify" });
+    expect(model.settings.save).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_ORGANIZATION_SETTINGS,
+      projectLibrary: { ...library, selected: alias.aliasId, projects: [{ ...selected, id: alias.aliasId }, other] } }, "rev-1");
+    expect(p.onClose).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it("moves only the unselected shortcut after verification", async () => {
+    const p = panel();
+    p.edit("Garden"); p.change("~/new");
+    await p.save();
+    expect(p.verify).toHaveBeenCalledExactlyOnceWith({ hostId: "host-a", path: "~/new", action: "verify" });
+    expect(model.settings.save).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary:
+      { ...library, projects: [selected, { ...other, id: folder("c"), path: "/new" }] } }, "rev-1");
+  });
+
+  it("blocks blank paths, unreadable folders and collisions without closing", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change(" ");
+    expect(action(p.render(), "Save project")?.props.disabled).toBe(true);
+    p.change("/missing");
+    p.verify.mockRejectedValueOnce(new Error("Folder was not found"));
+    await p.save();
+    expect(text(p.render())).toContain("Folder was not found");
+    p.change("/alias");
+    p.verify.mockResolvedValue({ id: other.id, path: other.path });
+    await p.save();
+    expect(text(p.render())).toContain("already saved as Garden");
+    expect(model.settings.save).not.toHaveBeenCalled();
+    expect(p.onClose).not.toHaveBeenCalled();
+  });
+
+  it("discards late verification after Back", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change("/new");
+    const saving = p.save();
+    press(action(p.render(), "Back"));
+    await saving;
+    expect(model.settings.save).not.toHaveBeenCalled();
+    expect(p.onClose).not.toHaveBeenCalled();
+  });
+
+  it("refuses a stale edit and keeps a failed save open", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change("/new");
+    model.settings.save.mockResolvedValueOnce(false);
+    await p.save();
+    expect(text(p.render())).toContain("could not be saved");
+    expect(p.onClose).not.toHaveBeenCalled();
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: { ...library, projects: [other] } };
+    expect(action(p.render(), "Save project")?.props.disabled).toBe(true);
+    await p.save();
+    expect(model.settings.save).toHaveBeenCalledTimes(1);
+  });
+
+  it("removes a shortcut only after confirmation and clears its selection", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change("/new");
+    press(action(p.render(), "Remove shortcut…"));
+    expect(model.settings.save).not.toHaveBeenCalled();
+    press(action(p.render(), "Back"));
+    expect(p.input().props.value).toBe("/new");
+    press(action(p.render(), "Remove shortcut…"));
+    press(action(p.render(), "Remove shortcut"));
+    await settle();
+    expect(model.settings.save).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_ORGANIZATION_SETTINGS,
+      projectLibrary: { ...library, projects: [other], selected: null } }, "rev-1");
+  });
 });
 
 describe("Start or switch rows", () => {
