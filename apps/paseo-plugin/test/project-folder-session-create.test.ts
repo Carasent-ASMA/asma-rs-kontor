@@ -11,7 +11,7 @@ import { createPaseoPublicCli } from "../server/paseo-cli";
 import { inspectFolder } from "../server/project-folders";
 import { contributeSessionCreate, createSessionCreateService, type CreateClient } from "../server/session-create";
 import { emptyProjects, readProjectFolder, type ProjectLibrary } from "../shared/project-folders";
-import { createOptionsSchema, createRequestSchema, readCreateOptions, type CreateRequest } from "../shared/session-create";
+import { checkCreate, createOptionsSchema, createRequestSchema, readCreateOptions, type CreateRequest } from "../shared/session-create";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -133,7 +133,19 @@ describe("project chat routing", () => {
     if (stage === "missing folder") {
       expect((await s.service.create(input)).state).toBe("unknown");
       await symlink(target, s.cwd);
-      expect((await s.service.check(input.requestId)).state).toBe("verified");
+      // Exercise Check as installed, with the durable receipt under a synthetic host home.
+      vi.stubEnv("PASEO_HOME", s.root);
+      const state = join(s.root, "plugin-state", "kontor");
+      await mkdir(state, { recursive: true });
+      await rename(s.state, join(state, "session-create-v1"));
+      const handle = vi.fn((_rpc: unknown, _callback: Function) => undefined);
+      const stop = contributeSessionCreate({ handle, addHook: () => vi.fn() } as unknown as PluginServerContext, undefined, s.readLibrary);
+      const check = handle.mock.calls.find(([rpc]) => rpc === checkCreate)![1];
+      const paseo = { ...s.client, hosts: { list: async () => ({ self: { serverId: "host" } }) } };
+      s.library.selected = null;
+      try {
+        expect(await check({ requestId: input.requestId }, { paseo })).toMatchObject({ state: "verified", agentId: s.created.id });
+      } finally { stop(); }
       expect(s.create).toHaveBeenCalledOnce();
       return;
     }

@@ -1006,6 +1006,6 @@ export function contributeSessionCreate(server: PluginServerContext, defaults?: 
   server.handle(readCreateOptions, (input, { paseo }) => service(paseo).options(input));
   server.handle(executeCreate, (input, { paseo }) => service(paseo).create(input));
   server.handle(readCreateFeatures, (input, { paseo }) => service(paseo).features(input));
-  server.handle(checkCreate, (input, { paseo }) => createSessionCreateService(paseo, root, file).check(input.requestId));
+  server.handle(checkCreate, (input, { paseo }) => service(paseo).check(input.requestId));
   return contributeChatTitles(server, root, (paseo) => createSwitchProblem(file) ? null : createSessionCreateService(paseo, root, file));
 }
