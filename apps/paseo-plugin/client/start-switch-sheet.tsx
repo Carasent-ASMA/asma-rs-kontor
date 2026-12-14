@@ -284,14 +284,17 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const creation = useRef({ hostId, open: !!initialSource });
   const scope = creation.current;
   // The source New lead opens with; each start gets a fresh form, so a pinned source never leaks into the next one.
-  const [lead, setLead] = useState({ key: 0, source: initialSource, quick: false, quickProjectId: undefined as string | undefined });
+  const [lead, setLead] = useState({ key: 0, source: initialSource, quick: false,
+    quickTarget: undefined as { projectId: string; workspaceId: string | null } | undefined });
   const startNew = (source: LeadSource | null = null, quick = false) => {
     cancelDelayedOpen();
     creation.current = { hostId, open: true };
     // Pin the workspace token the user actually clicked, even across a loading render.
-    const token = quick && create.state.status === "ready" ? create.state.options.catalogProjectId : null;
-    const quickProjectId = token && isFolderProject(token) ? token : undefined;
-    setLead((current) => ({ key: current.key + 1, source, quick, quickProjectId }));
+    const options = quick && create.state.status === "ready" ? create.state.options : undefined;
+    const desk = options?.desks.find(d => isFolderProject(options.catalogProjectId)
+      ? d.projectId === options.catalogProjectId : d.kind === "adam");
+    const quickTarget = quick ? { projectId: desk?.projectId ?? "", workspaceId: desk?.lead.ADHOC ?? null } : undefined;
+    setLead((current) => ({ key: current.key + 1, source, quick, quickTarget }));
     setMode("new");
   };
   const leaveNew = () => { creation.current.open = false; setMode("switch"); };
@@ -562,7 +565,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const list = { testID: "kontor-switch-list", role: "list", accessibilityLabel: `${quickFilterLabel(status)} sessions${query.trim() ? ` matching ${query.trim()}` : ""}` } as const;
   const offered = project && create.state.status === "ready" ? create.state.options.desks[0] : null;
   const body = mode === "new"
-    ? <NewLsaForm key={lead.key} quickChat={lead.quick} quickProjectId={lead.quickProjectId} initialSource={lead.source}
+    ? <NewLsaForm key={lead.key} quickChat={lead.quick} quickTarget={lead.quickTarget} initialSource={lead.source}
       hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}
       isActive={() => scope === creation.current && scope.open && scope.hostId === hostId}
       isListed={isListed} onOpenCreated={(outcome) => {

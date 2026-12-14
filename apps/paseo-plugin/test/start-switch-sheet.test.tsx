@@ -1173,11 +1173,11 @@ describe("Start or switch sheet", () => {
     await settle(); s.render();
     choose(s, "kontor-switch-new-chat");
     const chat = s.tree.find(n => n.type === NewLsaForm)!;
-    expect(chat.props).toMatchObject({ quickChat: true, quickProjectId: projectId });
+    expect(chat.props).toMatchObject({ quickChat: true, quickTarget: { projectId, workspaceId: "wks-adhoc" } });
     expect(s.tree[0]!.props.label).toBe("New chat");
     (chat.props.onCancel as () => void)(); s.render();
     choose(s, "kontor-switch-new-lead");
-    expect(s.tree.find(n => n.type === NewLsaForm)?.props).toMatchObject({ quickChat: false, quickProjectId: undefined });
+    expect(s.tree.find(n => n.type === NewLsaForm)?.props).toMatchObject({ quickChat: false, quickTarget: undefined });
     expect(s.tree[0]!.props.label).toBe("New lead");
   });
 
@@ -1189,7 +1189,7 @@ describe("Start or switch sheet", () => {
     expect(text(within(s.tree, "kontor-switch-new-chat"))).toBe("New chat");
     choose(s, "kontor-switch-new-chat");
     const quick = s.tree.find((node) => node.type === NewLsaForm)!;
-    expect(quick.props.quickChat).toBe(true);
+    expect(quick.props).toMatchObject({ quickChat: true, quickTarget: { projectId: "prj-adam", workspaceId: "wks-adhoc" } });
     expect(s.tree[0]!.props.label).toBe("New chat");
     (quick.props.onCancel as () => void)(); s.render();
     choose(s, "kontor-switch-new-lead");

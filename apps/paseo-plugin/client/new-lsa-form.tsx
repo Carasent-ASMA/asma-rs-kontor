@@ -138,9 +138,9 @@ function leadName(providers: readonly CreateProvider[], choice: LeadModel | null
   return model ? `${model.label}${effort ? ` · ${effort.label}` : ""}` : null;
 }
 
-export function NewLsaForm({ quickChat = false, quickProjectId, hostId, colors, compact, options, onRefresh, canOpen, isActive = () => true, isListed, onOpenCreated, onCancel, sources, opened, header, initialSource = null, hostScrolls = false, pickerHeight }: {
+export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, compact, options, onRefresh, canOpen, isActive = () => true, isListed, onOpenCreated, onCancel, sources, opened, header, initialSource = null, hostScrolls = false, pickerHeight }: {
   quickChat?: boolean;
-  quickProjectId?: string;
+  quickTarget?: { projectId: string; workspaceId: string | null };
   hostId: string; colors: Colors; compact: boolean; options: CreateOptionsState; onRefresh: (scope?: CreateScope) => void; canOpen: boolean;
   isListed?: (agentId: string) => boolean;
   onOpenCreated: (outcome: CreateOutcome) => OpenSessionResult; onCancel: () => void;
@@ -357,13 +357,14 @@ export function NewLsaForm({ quickChat = false, quickProjectId, hostId, colors, 
       provider: choice.provider.id, model: choice.model.id, effort: choice.effort?.id ?? null, modeId: choice.mode?.id ?? null,
       ...(Object.keys(choice.featureValues).length ? { featureValues: choice.featureValues } : {}) }, title);
   };
+  const targetChanged = quickTarget && (!quickTarget.workspaceId || quickTarget.projectId !== choice?.desk?.projectId ||
+    quickTarget.workspaceId !== choice.desk.lead.ADHOC ||
+    (isFolderProject(quickTarget.projectId) && quickTarget.projectId !== ready?.catalogProjectId));
+  const stopChangedChat = () => setPhase({ kind: "chatStopped", reason: "The project workspace changed." });
   const startChat = (profile?: ChatProfile) => {
+    if (targetChanged) return stopChangedChat();
     if (!isCurrent() || currentOptions.current.status !== "ready" || submitted.current || !choice?.desk || !ready || !canOpen ||
       ready.pending || !ready.enabled || !choice.autoTopic || (choice.desk.kind !== "adam" && !isFolderProject(choice.desk.projectId)) || choice.desk.projectId !== ready.catalogProjectId) return;
-    if (quickProjectId && quickProjectId !== ready.catalogProjectId) {
-      setPhase({ kind: "chatStopped", reason: "The project workspace changed." });
-      return;
-    }
     const wanted = saved ?? choice.codex;
     const provider = ready.providers.find(p => p.id === wanted?.provider);
     const mode = provider?.modes.find(m => m.id === provider.defaultMode);
@@ -376,16 +377,19 @@ export function NewLsaForm({ quickChat = false, quickProjectId, hostId, colors, 
   };
   // Only this fresh form owns the one tap. Check/retry, edits and returning from the picker never auto-submit.
   useEffect(() => {
-    if (!quick || phase.kind !== "draft" || submitted.current || !isCurrent() || options.status === "loading") return;
-    if (!choice || !ready || options.status !== "ready" || ready.pending || !ready.enabled || !canOpen || !choice.desk || (choice.desk.kind !== "adam" && !isFolderProject(choice.desk.projectId))) {
+    if (!quick || phase.kind !== "draft" || submitted.current || !isCurrent()) return;
+    if (!canOpen) return setPhase({ kind: "chatStopped", reason: "This view cannot open chats." });
+    if (options.status === "loading") return;
+    if (options.status === "ready" && targetChanged) return stopChangedChat();
+    if (!choice || !ready || options.status !== "ready" || ready.pending || !ready.enabled || !choice.desk || (choice.desk.kind !== "adam" && !isFolderProject(choice.desk.projectId))) {
       // A transient interruption must not turn New chat into a manual lead or send a deferred request.
       setPhase({ kind: "chatStopped", reason: options.status !== "ready" ? "The host connection was interrupted."
-        : !canOpen ? "This view cannot open chats." : ready?.disabledReason || "The chat workspace is unavailable." });
+        : ready?.disabledReason || "The chat workspace is unavailable." });
       return;
     }
     if (ready.catalogProjectId !== choice.desk.projectId) {
       if (switchingDesk.current !== ready) {
-        if (switchingDesk.current || quickProjectId) return setPhase({ kind: "chatStopped", reason: "The project workspace changed." });
+        if (switchingDesk.current) return stopChangedChat();
         switchingDesk.current = ready;
         onRefresh(scopeOf(draft));
       }

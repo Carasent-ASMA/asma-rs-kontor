@@ -971,8 +971,9 @@ describe("New chat", () => {
   const folderOptions = (id = folderToken): CreateOptions => ({ ...OPTIONS, catalogProjectId: id,
     desks: [{ ...OPTIONS.desks[0]!, kind: "other", projectId: id, project: "Garden" }] });
 
+  const quickTarget = { projectId: folderToken, workspaceId: "wks-adhoc" };
   it("keeps a folder click across loading and opens its exact chat once", async () => {
-    const props = formProps({ quickChat: true, quickProjectId: folderToken, options: { status: "loading" } });
+    const props = formProps({ quickChat: true, quickTarget, options: { status: "loading" } });
     const f = mount(NewLsaForm, props);
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
     f.props.options = { status: "ready", options: folderOptions() };
@@ -983,9 +984,24 @@ describe("New chat", () => {
     expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeUndefined();
   });
 
+  it.each(["navigation", "workspace"])("cancels while waiting if %s changes even briefly", async reason => {
+    model.settings = { status: "loading", save: vi.fn() };
+    const f = mount(NewLsaForm, formProps({ quickChat: true, quickTarget, options: { status: "loading" } }));
+    if (reason === "navigation") f.props.canOpen = false;
+    else f.props.options = { status: "ready", options: folderOptions(folderToken + "c") };
+    f.render();
+    f.props.canOpen = true;
+    f.props.options = { status: "ready", options: folderOptions() };
+    model.settings = ready();
+    f.render(); await settle(); f.render();
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    expect(byTestId(f.tree, "kontor-chat-stopped")).toBeDefined();
+    expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeUndefined();
+  });
+
   it("does not submit against a replaced folder token or switch to manual lead", async () => {
     const options = folderOptions(folderToken + "c");
-    const f = mount(NewLsaForm, formProps({ quickChat: true, quickProjectId: folderToken, options: { status: "ready", options } }));
+    const f = mount(NewLsaForm, formProps({ quickChat: true, quickTarget, options: { status: "ready", options } }));
     await settle(); f.render();
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
     expect(byTestId(f.tree, "kontor-chat-stopped")).toBeDefined();
@@ -995,7 +1011,7 @@ describe("New chat", () => {
   it.each(["offline", "disabled", "missing", "navigation"] as const)("prevents a lead or delayed submission after interruption (%s)", async reason => {
     const options = folderOptions();
     model.settings = { status: "loading", save: vi.fn() };
-    const f = mount(NewLsaForm, formProps({ quickChat: true, quickProjectId: folderToken, options: { status: "ready", options } }));
+    const f = mount(NewLsaForm, formProps({ quickChat: true, quickTarget, options: { status: "ready", options } }));
     f.props.canOpen = reason !== "navigation";
     f.props.options = reason === "offline" ? { status: "offline" } : { status: "ready", options: {
       ...options, enabled: reason !== "disabled", desks: reason === "missing" ? [] : options.desks } };
@@ -1005,6 +1021,27 @@ describe("New chat", () => {
     expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeUndefined();
     expect(byTestId(f.tree, "kontor-chat-stopped")).toBeDefined();
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it.each(["workspace", "project"])("rejects a replaced Adam %s on refresh", async change => {
+    const projectId = change === "project" ? "prj-next" : "prj-adam";
+    const desk = { ...OPTIONS.desks[0]!, projectId, lead: { ...OPTIONS.desks[0]!.lead,
+      ADHOC: change === "workspace" ? "other" : "wks-adhoc" } };
+    const f = mount(NewLsaForm, formProps({ quickChat: true, quickTarget: { projectId: "prj-adam", workspaceId: "wks-adhoc" },
+      options: { status: "loading" } }));
+    f.props.options = { status: "ready", options: { ...OPTIONS, catalogProjectId: projectId, desks: [desk] } };
+    f.render(); await settle(); f.render();
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    expect(byTestId(f.tree, "kontor-chat-stopped")).toBeDefined();
+  });
+
+  it("refreshes the catalog once for an unchanged Adam destination", async () => {
+    const f = mount(NewLsaForm, formProps({ quickChat: true, quickTarget: { projectId: "prj-adam", workspaceId: "wks-adhoc" },
+      options: { status: "ready", options: { ...OPTIONS, catalogProjectId: "prj-other" } } }));
+    expect(f.props.onRefresh).toHaveBeenCalledOnce();
+    f.props.options = { status: "ready", options: OPTIONS };
+    f.render(); await settle(); f.render();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: "prj-adam", quickChat: {} }));
   });
 
   it("waits for saved settings, uses the same defaults and opens the verified result once", async () => {
