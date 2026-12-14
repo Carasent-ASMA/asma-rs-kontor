@@ -11,7 +11,8 @@ const MAX_VISITS = 4096;
 const problem = "Choose an existing, readable folder on this host. Use its full path or ~/.";
 
 /** This only enumerates names of direct child directories on an explicit folder request. No file contents. */
-export async function inspectFolder(hostId: string, requested: string, action: "browse" | "verify" | "discover"): Promise<FolderListing> {
+export async function inspectFolder(hostId: string, requested: string, action: "browse" | "verify" | "discover",
+  library?: ProjectLibrary): Promise<FolderListing> {
   const absolute = requested === "~" ? homedir() : requested.startsWith("~/") ? join(homedir(), requested.slice(2)) : requested;
   if (!isAbsolute(absolute)) throw new Error(problem);
   try {
@@ -26,6 +27,10 @@ export async function inspectFolder(hostId: string, requested: string, action: "
     // A canonical ID alone must never authorize an alias, even to the same directory.
     const aliasId = action === "verify" && requested !== path && resolve(absolute) === requested
       ? digest([...identity, requested]) : undefined;
+    // Compare saved bindings with this exact target without reading other projects' directories.
+    const matchingIds = action === "verify" && library?.hostId === hostId
+      ? library.projects.filter(p => p.id === id || p.id === digest([...identity, p.path])).map(p => p.id)
+      : undefined;
     const children: string[] = [];
     let truncated = false, visits = 0;
     const directory = await opendir(path);
@@ -36,7 +41,8 @@ export async function inspectFolder(hostId: string, requested: string, action: "
       if (children.length >= MAX_CHILDREN) { truncated = true; break; }
       children.push(join(path, entry.name));
     }
-    return { id, ...(aliasId ? { aliasId } : {}), path, parent: dirname(path) === path ? null : dirname(path), children: children.sort(), truncated };
+    return { id, ...(aliasId ? { aliasId } : {}), ...(matchingIds ? { matchingIds } : {}),
+      path, parent: dirname(path) === path ? null : dirname(path), children: children.sort(), truncated };
   } catch { throw new Error(problem); }
 }
 

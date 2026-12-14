@@ -38,7 +38,8 @@ export const readProjectFolder = defineRpc({
   name: "projects.folder",
   input: z.object({ hostId: host, path, action: z.enum(["browse", "verify", "discover"]) }).strict(),
   output: z.object({
-    id: identifier, aliasId: identifier.optional(), path, parent: path.nullable(), children: z.array(path), truncated: z.boolean(),
+    id: identifier, aliasId: identifier.optional(), matchingIds: z.array(identifier).max(100).optional(),
+    path, parent: path.nullable(), children: z.array(path), truncated: z.boolean(),
   }).strict(),
 });
 export type FolderListing = z.infer<typeof readProjectFolder.output>;
