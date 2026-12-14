@@ -1162,6 +1162,49 @@ describe("Start or switch sheet", () => {
     expect(s.tree.find(n => n.type === NewLsaForm)?.props.quickChat).toBe(true);
   });
 
+  it.each([true, false])("handles navigation loss (%s) during a New chat project pick", async loseNavigation => {
+    const project = { id: "folder:" + "d".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+    const projectId = project.id + ":" + "e".repeat(64);
+    const library = { hostId: "host-a", selected: null as string | null, projects: [project], roots: [], ignored: [] };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    const s = sheet({ sidebar: true });
+    await settle(); s.render();
+    choose(s, "kontor-switch-new-chat");
+    const panel = s.tree.find(n => n.type === ProjectPanel)!;
+    expect(panel.props.initial).toBe("chat");
+    let finish!: (options: CreateOptions) => void;
+    model.rpc["sessions.create-options"]!.mockReturnValue(new Promise<CreateOptions>(resolve => { finish = resolve; }));
+    library.selected = project.id;
+    (panel.props.onClose as (id: string) => void)(project.id);
+    s.render(); s.render();
+    s.props.canOpen = !loseNavigation; s.render();
+    s.props.canOpen = true; s.render();
+    finish({ ...OPTIONS, catalogProjectId: projectId, desks: [{ ...OPTIONS.desks[0]!, projectId, kind: "other" }] });
+    await settle(); s.render(); s.render();
+    const form = s.tree.find(n => n.type === NewLsaForm);
+    if (loseNavigation) expect(form).toBeUndefined();
+    else expect(form?.props).toMatchObject({ quickChat: true, quickTarget: { projectId, workspaceId: "wks-adhoc" } });
+  });
+
+  it("pins New chat to the selected folder and leaves the arrow on New lead", async () => {
+    const project = { id: "folder:" + "b".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+    const projectId = project.id + ":" + "c".repeat(64);
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: {
+      hostId: "host-a", selected: project.id, projects: [project], roots: [], ignored: [] } };
+    model.rpc["sessions.create-options"]!.mockResolvedValue({ ...OPTIONS, catalogProjectId: projectId,
+      desks: [{ ...OPTIONS.desks[0], kind: "other", projectId, cwd: project.path }] });
+    const s = sheet({ sidebar: true });
+    await settle(); s.render();
+    choose(s, "kontor-switch-new-chat");
+    const chat = s.tree.find(n => n.type === NewLsaForm)!;
+    expect(chat.props).toMatchObject({ quickChat: true, quickTarget: { projectId, workspaceId: "wks-adhoc" } });
+    expect(s.tree[0]!.props.label).toBe("New chat");
+    (chat.props.onCancel as () => void)(); s.render();
+    choose(s, "kontor-switch-new-lead");
+    expect(s.tree.find(n => n.type === NewLsaForm)?.props).toMatchObject({ quickChat: false, quickTarget: undefined });
+    expect(s.tree[0]!.props.label).toBe("New lead");
+  });
+
   it("enables New lead only after the host's options say it is on, and opens the form in place", async () => {
     const s = sheet();
     expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(true);
@@ -1170,11 +1213,13 @@ describe("Start or switch sheet", () => {
     expect(text(within(s.tree, "kontor-switch-new-chat"))).toBe("New chat");
     choose(s, "kontor-switch-new-chat");
     const quick = s.tree.find((node) => node.type === NewLsaForm)!;
-    expect(quick.props.quickChat).toBe(true);
+    expect(quick.props).toMatchObject({ quickChat: true, quickTarget: { projectId: "prj-adam", workspaceId: "wks-adhoc" } });
+    expect(s.tree[0]!.props.label).toBe("New chat");
     (quick.props.onCancel as () => void)(); s.render();
     choose(s, "kontor-switch-new-lead");
     expect(s.tree[0]!.props.label).toBe("New lead");
     const form = s.tree.find((node) => node.type === NewLsaForm)!;
+    expect(form.props.quickChat).toBe(false);
     expect(form.props).toMatchObject({ options: { status: "ready", options: OPTIONS }, canOpen: true, hostId: "host-a", hostScrolls: false, pickerHeight: undefined });
     expect(form.props.onOpenCreated).toBeDefined();
     (form.props.onCancel as () => void)(); s.render();
