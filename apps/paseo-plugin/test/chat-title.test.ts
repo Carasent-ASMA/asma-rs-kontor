@@ -108,8 +108,8 @@ describe("opening topics", () => {
   it("can shorten the initial typed name, never lengthen it or override a later edit", async () => {
     for (const [name, change, expected] of [["I WANT TO TEST THE NEW ONE CLICK LSA", false, 1], ["CHAT TEST", false, 0], [placeholder, true, 0]] as const) {
       const s = await setup(leadTitle("LSA", null, name === placeholder ? openingTopic(requestId) : name));
-      await s.propose();
       if (change) s.agent.title = "Manual";
+      await s.propose();
       await s.fire();
       expect(s.update).toHaveBeenCalledTimes(expected);
     }
@@ -124,13 +124,13 @@ describe("opening topics", () => {
     s.record.request.autoTopic = false;
     expect(await s.open()).toBeUndefined();
     s.record.request.openingChat = true;
-    await s.propose();
     s.record.outcome.state = "unknown";
+    await s.propose();
     await s.fire();
     s.record.outcome.state = "verified";
     s.native.activeTurn = { turnId: "turn", startedAt: s.entries.at(-1)!.timestamp };
-    await s.propose();
     Object.assign(s.agent.labels, { epic: "ASMA-100" });
+    expect(await s.open()).toBeUndefined();
     await s.fire();
     expect(s.update).not.toHaveBeenCalled();
   });
@@ -157,8 +157,10 @@ describe("opening evidence at tool invocation", () => {
   it.each(["long", "busy", "relay", "same-turn steering", "all"])("retains the initiating message across %s", async scenario => {
     const s = await opening();
     await s.propose();
-    expect(s.refetch).toHaveBeenCalledOnce();
-    expect(s.update).not.toHaveBeenCalled();
+    expect(s.update).toHaveBeenCalledOnce();
+    expect(s.agent.title).toBe(next);
+    expect(s.agent.labels["title.auto"]).toBe(next);
+    expect(s.native.activeTurn?.turnId).toBe("turn");
     if (scenario === "long" || scenario === "all") vi.setSystemTime(now + 850000);
     if (scenario === "busy" || scenario === "all") {
       for (let i = 0; i < 220; i++) s.entries.push({ ...message(""), item: tool(i) });
@@ -168,6 +170,48 @@ describe("opening evidence at tool invocation", () => {
     await s.fire();
     expect(s.update).toHaveBeenCalledOnce();
     expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toMatchObject({ title: next });
+  });
+
+  it("confirms while active and leaves a later manual title alone at completion", async () => {
+    const s = await opening();
+    const result = await s.propose();
+    expect(result.text).toContain("Title confirmed");
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toMatchObject({ title: next });
+    vi.setSystemTime(now + 3600000);
+    s.entries.push(message("Add a separate terraced area"));
+    s.agent.title = "Kept by operator";
+    await s.fire();
+    expect(s.agent.title).toBe("Kept by operator");
+    expect(s.update).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the original human initiator when a relay arrives before the proposal", async () => {
+    const s = await opening();
+    s.entries.push(message(relay));
+    await s.propose();
+    expect(s.update).toHaveBeenCalledOnce();
+  });
+
+  it("names a steered opening before its turn ends, even if the user subsequently cancels", async () => {
+    const s = await opening();
+    s.entries.push(message("Include the terrace"));
+    const result = await s.propose();
+    expect(result.text).toContain("Title confirmed");
+    expect(s.agent.title).toBe(next);
+    await s.fire("canceled");
+    expect(s.agent.title).toBe(next);
+    expect(s.update).toHaveBeenCalledOnce();
+  });
+
+  it("rechecks the active turn after waiting to dispatch", async () => {
+    const s = await opening();
+    s.refresh.mockResolvedValueOnce({ agent: s.page().agent }).mockImplementationOnce(async () => {
+      s.native.activeTurn = null;
+      return { agent: s.page().agent };
+    });
+    const reply = await s.propose();
+    expect(reply.text).not.toContain("Title confirmed");
+    expect(s.update).not.toHaveBeenCalled();
   });
 
   it("keeps a projected opening with a hidden prefix, overlapping spans and an invisible raw suffix", async () => {
@@ -183,7 +227,6 @@ describe("opening evidence at tool invocation", () => {
     const projected = (maxSeq: number) => ({ ...first, entries: rows.slice(), window: { minSeq: 1, maxSeq, nextSeq: maxSeq + 1 },
       startCursor: { epoch: "epoch", seq: 14 }, endCursor: { epoch: "epoch", seq: maxSeq } });
     s.refetch.mockResolvedValueOnce(projected(26));
-    await s.propose();
     for (let i = 0; i < 177; i++) rows.push(row(27 + 2 * i, 30 + 2 * i, -i * 1000, tool(27 + i)));
     const elapsed = 1203234 - 17944;
     rows.push(row(504, 565, -elapsed, reply));
@@ -191,6 +234,8 @@ describe("opening evidence at tool invocation", () => {
     vi.setSystemTime(now + elapsed);
     s.refetch.mockImplementationOnce(async ({ limit }) => ({ ...projected(571), entries: rows.slice(-limit), hasOlder: limit < rows.length,
       agent: s.page().agent, startCursor: { epoch: "epoch", seq: rows.at(-limit)!.seqStart } }));
+    await s.propose();
+    expect(s.update).toHaveBeenCalledOnce();
     await s.fire();
     expect(s.update).toHaveBeenCalledOnce();
   });
@@ -264,31 +309,45 @@ describe("opening evidence at tool invocation", () => {
     expect(tool.input.safeParse({ topic, turnId: "turn", timestamp: now }).success).toBe(false);
   });
 
-  it.each(["failed", "canceled", "null turn", "wrong turn", "new turn", "newer completed", "gap", "rewound", "abort", "tool abort",
-    "creation", "workspace", "session", "changed message", "cwd", "provider", "request label", "title label", "manual", "archived"])("does not spend a rename on %s", async problem => {
+  it.each(["failed", "canceled", "null turn", "wrong turn", "new turn", "newer completed", "gap", "rewound", "abort", "tool abort", "ended", "dispose",
+    "creation", "workspace", "session", "changed message", "cwd", "provider", "request label", "title label", "manual", "archived", "promotion"])("does not spend a rename on %s", async problem => {
     const s = await opening();
     const controller = new AbortController();
+    // Change state between binding the proposal and checking it for dispatch.
+    s.refetch.mockImplementationOnce(async () => {
+      const initial = s.page();
+      if (problem === "new turn") s.native.activeTurn!.turnId = "new";
+      if (problem === "newer completed") s.entries.push(message("unrelated", 0, "new"));
+      if (problem === "gap") s.refetch.mockResolvedValueOnce({ ...s.page(), gap: true });
+      if (problem === "rewound") {
+        // A replacement timeline can be internally consistent at the same sequence number.
+        const tail = s.page(1);
+        s.refetch.mockResolvedValueOnce({ ...tail, epoch: "new", endCursor: { ...tail.endCursor, epoch: "new" } });
+      }
+      if (problem === "tool abort") controller.abort();
+      if (problem === "creation") s.record.request.at = new Date(now - 400000).toISOString();
+      if (problem === "workspace") s.agent.workspaceId = "other";
+      if (problem === "session") s.native.persistence.sessionId = "replaced";
+      if (problem === "changed message") s.entries[0]!.item = { type: "user_message", text: "Different message" };
+      if (problem === "cwd") s.agent.cwd = "/other";
+      if (problem === "provider") s.agent.provider = "other";
+      if (problem === "request label") s.agent.labels["create.request"] = "other";
+      if (problem === "title label") s.agent.labels["title.auto"] = "changed";
+      if (problem === "manual") s.agent.title = "manual";
+      if (problem === "archived") Object.assign(s.agent, { archivedAt: "today" });
+      if (problem === "promotion") Object.assign(s.agent.labels, { epic: "ASMA-100" });
+      if (problem === "ended") s.native.activeTurn = null;
+      if (problem === "dispose") s.dispose();
+      if (["failed", "canceled", "null turn", "wrong turn", "abort"].includes(problem)) {
+        const terminal = new AbortController();
+        if (problem === "abort") terminal.abort();
+        await s.fire(["failed", "canceled"].includes(problem) ? problem : "completed",
+          problem === "null turn" ? null : problem === "wrong turn" ? "wrong" : "turn",
+          { signal: terminal.signal });
+      }
+      return initial;
+    });
     await s.propose({ topic }, { signal: controller.signal });
-    if (problem === "new turn") s.native.activeTurn!.turnId = "new";
-    if (problem === "newer completed") s.entries.push(message("unrelated", 0, "new"));
-    if (problem === "gap") s.refetch.mockResolvedValueOnce({ ...s.page(), gap: true });
-    if (problem === "rewound") s.refetch.mockResolvedValueOnce({ ...s.page(), epoch: "new" });
-    const terminal = new AbortController();
-    if (problem === "abort") terminal.abort();
-    if (problem === "tool abort") controller.abort();
-    if (problem === "creation") s.record.request.at = new Date(now - 400000).toISOString();
-    if (problem === "workspace") s.agent.workspaceId = "other";
-    if (problem === "session") s.native.persistence.sessionId = "replaced";
-    if (problem === "changed message") s.entries[0]!.item = { type: "user_message", text: "Different message" };
-    if (problem === "cwd") s.agent.cwd = "/other";
-    if (problem === "provider") s.agent.provider = "other";
-    if (problem === "request label") s.agent.labels["create.request"] = "other";
-    if (problem === "title label") s.agent.labels["title.auto"] = "changed";
-    if (problem === "manual") s.agent.title = "manual";
-    if (problem === "archived") Object.assign(s.agent, { archivedAt: "today" });
-    await s.fire(["failed", "canceled"].includes(problem) ? problem : "completed",
-      problem === "null turn" ? null : problem === "wrong turn" ? "wrong" : "turn",
-      { signal: terminal.signal });
     await s.fire();
     expect(s.update).not.toHaveBeenCalled();
   });
@@ -302,10 +361,14 @@ describe("opening evidence at tool invocation", () => {
     expect(s.update).not.toHaveBeenCalled();
   });
 
-  it("invalidates a completion that is still reading when cancellation arrives", async () => {
+  it("invalidates a bound proposal when cancellation arrives during its final history read", async () => {
     const s = await opening();
+    s.refetch.mockResolvedValueOnce(s.page()).mockImplementationOnce(async () => {
+      const current = s.page();
+      await s.fire("canceled");
+      return current;
+    });
     await s.propose();
-    s.refetch.mockImplementationOnce(async () => { await s.fire("canceled"); return s.page(); });
     await s.fire();
     expect(s.update).not.toHaveBeenCalled();
   });
@@ -330,7 +393,6 @@ describe("opening evidence at tool invocation", () => {
   it("rechecks title and creation just before dispatch and before confirming", async () => {
     for (const race of ["manual", "creation", "after", "label"]) {
       const s = await opening();
-      await s.propose();
       let reads = 0;
       s.refresh.mockImplementation(async () => {
         reads++;
@@ -340,6 +402,8 @@ describe("opening evidence at tool invocation", () => {
         if (race === "label" && s.update.mock.calls.length) s.agent.labels["title.auto"] = "other";
         return { agent: s.page().agent };
       });
+      const result = await s.propose();
+      expect(result.text).not.toContain("Title confirmed");
       await s.fire();
       expect(s.update).toHaveBeenCalledTimes(["after", "label"].includes(race) ? 1 : 0);
       expect(await readdir(join(s.root, "topics")).catch(() => [])).not.toContain(requestId + ".confirmed");
@@ -348,18 +412,18 @@ describe("opening evidence at tool invocation", () => {
 
   it("stands down inside the title queue when a manual rename lands while the automatic write waits", async () => {
     const s = await opening();
-    await s.propose();
     let release: () => void = () => {};
     const manual = withAgentTitleLock(id, async () => {
       await new Promise<void>((resolve) => { release = resolve; });
       s.agent.title = "Manual title";
     });
-    const fired = s.fire();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    const proposed = s.propose();
+    await vi.waitFor(() => expect(s.refetch).toHaveBeenCalledTimes(2));
     expect(s.update).not.toHaveBeenCalled();
     release();
     await manual;
-    await fired;
+    await proposed;
+    await s.fire();
     expect(s.update).not.toHaveBeenCalled();
     expect(s.agent.title).toBe("Manual title");
   });
@@ -377,12 +441,38 @@ describe("opening evidence at tool invocation", () => {
 });
 
 describe("separate objective", () => {
+  it.each(["first", "concurrent"])("keeps a %s offer independent of the opening title", async order => {
+    const s = await setup();
+    const offer = s.propose({ topic: "Review stale PRs", handoff });
+    if (order === "first") await offer;
+    const [, result] = await Promise.all([offer, s.propose()]);
+    expect(result.text).toContain("Title confirmed");
+    expect(s.agent.title).toBe(next);
+    expect(s.append).not.toHaveBeenCalled();
+    await s.fire();
+    expect(s.append).toHaveBeenCalledOnce();
+    expect(s.update).toHaveBeenCalledOnce();
+  });
+
+  it("withholds an offer on a failed turn even after naming the chat", async () => {
+    const s = await setup();
+    await s.propose();
+    expect(s.update).toHaveBeenCalledOnce();
+    const reply = await s.propose({ topic: "Review stale PRs", handoff });
+    expect(reply.text).toContain("Proposal received");
+    expect(s.append).not.toHaveBeenCalled();
+    await s.fire("failed");
+    expect(s.append).not.toHaveBeenCalled();
+    expect(s.update).toHaveBeenCalledOnce();
+  });
+
   it("offers a separate topic even with a truncated opening", async () => {
     const s = await setup();
     s.entries.splice(0, s.entries.length, message("previous", 360000, "prior"), message("different objective"));
     s.entries.push(...Array.from({ length: 220 }, (_, index) => ({ ...message(""), item: tool(index) })));
     s.entries.push(message("another objective"));
     await s.propose({ topic: "Review stale PRs", handoff });
+    expect(s.append).not.toHaveBeenCalled();
     await s.fire();
     expect(s.append).toHaveBeenCalledOnce();
     expect(s.update).not.toHaveBeenCalled();
@@ -454,8 +544,11 @@ it("appends exact native identity at creation and accepts only a confirmed renam
 
 it("a dispatched but unconfirmed rename leaves no title exception", async () => {
   const s = await setup();
-  await s.propose();
   s.update.mockRejectedValueOnce(new Error("lost"));
+  const result = await s.propose();
+  expect(result.text).toContain("not confirmed");
+  await s.propose();
+  expect(s.update).toHaveBeenCalledOnce();
   await s.fire();
   s.agent.title = s.agent.labels["title.auto"] = next;
   expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toEqual(s.record.request);

@@ -180,11 +180,14 @@ describe("project chat routing", () => {
       window: { minSeq: 1, maxSeq: 1, nextSeq: 2 }, hasOlder: false, hasNewer: false, error: null, gap: false, reset: false, staleCursor: false,
       entries: [{ provider: agent.provider, turnId: "turn", timestamp: activeTurn.startedAt, seqStart: 1, seqEnd: 1,
         sourceSeqRanges: [{ startSeq: 1, endSeq: 1 }], collapsed: [], item: { type: "user_message", text: "Plan the garden" } }] };
+    Object.assign(agent, { activeTurn });
     history.mockResolvedValueOnce({ ...page, agent: { ...agent, activeTurn } } as never)
-      .mockResolvedValueOnce({ ...page, agent: { ...agent, activeTurn: null } } as never);
+      .mockResolvedValueOnce({ ...page, agent: { ...agent, activeTurn } } as never);
     await open.tools[0].execute({ topic: "design garden layout" }, { agent, ...context });
-    await turn();
     expect(agent.title).toBe("LSA • ADHOC • DESIGN GARDEN LAYOUT");
+    Object.assign(agent, { activeTurn: null });
+    await turn();
+    expect(update).toHaveBeenCalledOnce();
     stop();
   });
 
