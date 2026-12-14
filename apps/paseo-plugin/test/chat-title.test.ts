@@ -319,7 +319,11 @@ describe("opening evidence at tool invocation", () => {
       if (problem === "new turn") s.native.activeTurn!.turnId = "new";
       if (problem === "newer completed") s.entries.push(message("unrelated", 0, "new"));
       if (problem === "gap") s.refetch.mockResolvedValueOnce({ ...s.page(), gap: true });
-      if (problem === "rewound") s.refetch.mockResolvedValueOnce({ ...s.page(), epoch: "new" });
+      if (problem === "rewound") {
+        // A replacement timeline can be internally consistent at the same sequence number.
+        const tail = s.page(1);
+        s.refetch.mockResolvedValueOnce({ ...tail, epoch: "new", endCursor: { ...tail.endCursor, epoch: "new" } });
+      }
       if (problem === "tool abort") controller.abort();
       if (problem === "creation") s.record.request.at = new Date(now - 400000).toISOString();
       if (problem === "workspace") s.agent.workspaceId = "other";
