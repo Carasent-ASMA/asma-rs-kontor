@@ -164,8 +164,9 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
   const [routeIssue, setRouteIssue] = useState<{ reason: string; profile?: ChatProfile } | null>(null);
   const [quick, setQuick] = useState(quickChat && !initialSource);
   const switchingDesk = useRef<CreateOptions | null>(null);
-  const [draft, setDraft] = useState<CreateDraft>(() => ({ topic: "", role: "LSA", start: AD_HOC, projectId: options.status === "ready"
-    ? (quick ? options.options.desks.find((desk) => desk.kind === "adam")?.projectId : undefined) ?? options.options.catalogProjectId ?? undefined : undefined,
+  const [draft, setDraft] = useState<CreateDraft>(() => ({ topic: "", role: "LSA", start: AD_HOC,
+    projectId: quick && quickTarget ? quickTarget.projectId : options.status === "ready"
+      ? (quick ? options.options.desks.find((desk) => desk.kind === "adam")?.projectId : undefined) ?? options.options.catalogProjectId ?? undefined : undefined,
     ...(initialSource ? { sourceAgentId: initialSource.entry.id } : {}) }));
   const [phase, setPhase] = useState<Phase>({ kind: "draft" });
   const [picker, setPicker] = useState<Picker | null>(null);
@@ -358,7 +359,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
       ...(Object.keys(choice.featureValues).length ? { featureValues: choice.featureValues } : {}) }, title);
   };
   const targetChanged = quickTarget && (!quickTarget.workspaceId || quickTarget.projectId !== choice?.desk?.projectId ||
-    quickTarget.workspaceId !== choice.desk.lead.ADHOC ||
+    quickTarget.workspaceId !== choice?.desk?.lead.ADHOC ||
     (isFolderProject(quickTarget.projectId) && quickTarget.projectId !== ready?.catalogProjectId));
   const stopChangedChat = () => setPhase({ kind: "chatStopped", reason: "The project workspace changed." });
   const startChat = (profile?: ChatProfile) => {

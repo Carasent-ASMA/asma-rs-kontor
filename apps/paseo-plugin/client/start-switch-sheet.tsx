@@ -342,12 +342,12 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   };
   useEffect(() => {
     if (!requested) return;
-    if (!connected || requested.id !== project?.id) { setRequested(null); return; }
+    if (!connected || (requested.quick && !canOpen) || requested.id !== project?.id) { setRequested(null); return; }
     if (create.state.status === "loading") return;
     setRequested(null);
     if (create.state.status === "ready" && create.state.options.enabled && create.state.options.catalogProjectId?.startsWith(requested.id + ":"))
       startNew(null, requested.quick);
-  }, [requested, project?.id, create.state, connected]);
+  }, [requested, project?.id, create.state, connected, canOpen]);
   const archive = useStartSwitchArchive(hostId, directory, hostStatus === "online" && sameHost);
   const clock = useClock();
   // Native scroll bodies give running marks no viewport observer, so measured row bounds gate their motion

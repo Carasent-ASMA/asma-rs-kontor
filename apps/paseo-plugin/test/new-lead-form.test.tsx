@@ -1037,8 +1037,11 @@ describe("New chat", () => {
 
   it("refreshes the catalog once for an unchanged Adam destination", async () => {
     const f = mount(NewLsaForm, formProps({ quickChat: true, quickTarget: { projectId: "prj-adam", workspaceId: "wks-adhoc" },
-      options: { status: "ready", options: { ...OPTIONS, catalogProjectId: "prj-other" } } }));
-    expect(f.props.onRefresh).toHaveBeenCalledOnce();
+      options: { status: "loading" } }));
+    const other = { ...OPTIONS.desks[0]!, projectId: "prj-other", kind: "other" as const };
+    f.props.options = { status: "ready", options: { ...OPTIONS, desks: [other, ...OPTIONS.desks], catalogProjectId: "prj-other" } };
+    f.render();
+    expect(f.props.onRefresh).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: "prj-adam" }));
     f.props.options = { status: "ready", options: OPTIONS };
     f.render(); await settle(); f.render();
     expect(model.rpc["sessions.create"]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: "prj-adam", quickChat: {} }));

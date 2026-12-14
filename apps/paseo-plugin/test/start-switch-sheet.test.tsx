@@ -1162,6 +1162,30 @@ describe("Start or switch sheet", () => {
     expect(s.tree.find(n => n.type === NewLsaForm)?.props.quickChat).toBe(true);
   });
 
+  it.each([true, false])("handles navigation loss (%s) during a New chat project pick", async loseNavigation => {
+    const project = { id: "folder:" + "d".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+    const projectId = project.id + ":" + "e".repeat(64);
+    const library = { hostId: "host-a", selected: null as string | null, projects: [project], roots: [], ignored: [] };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    const s = sheet({ sidebar: true });
+    await settle(); s.render();
+    choose(s, "kontor-switch-new-chat");
+    const panel = s.tree.find(n => n.type === ProjectPanel)!;
+    expect(panel.props.initial).toBe("chat");
+    let finish!: (options: CreateOptions) => void;
+    model.rpc["sessions.create-options"]!.mockReturnValue(new Promise<CreateOptions>(resolve => { finish = resolve; }));
+    library.selected = project.id;
+    (panel.props.onClose as (id: string) => void)(project.id);
+    s.render(); s.render();
+    s.props.canOpen = !loseNavigation; s.render();
+    s.props.canOpen = true; s.render();
+    finish({ ...OPTIONS, catalogProjectId: projectId, desks: [{ ...OPTIONS.desks[0]!, projectId, kind: "other" }] });
+    await settle(); s.render(); s.render();
+    const form = s.tree.find(n => n.type === NewLsaForm);
+    if (loseNavigation) expect(form).toBeUndefined();
+    else expect(form?.props).toMatchObject({ quickChat: true, quickTarget: { projectId, workspaceId: "wks-adhoc" } });
+  });
+
   it("pins New chat to the selected folder and leaves the arrow on New lead", async () => {
     const project = { id: "folder:" + "b".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
     const projectId = project.id + ":" + "c".repeat(64);
