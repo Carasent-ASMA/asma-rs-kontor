@@ -1162,6 +1162,25 @@ describe("Start or switch sheet", () => {
     expect(s.tree.find(n => n.type === NewLsaForm)?.props.quickChat).toBe(true);
   });
 
+  it("pins New chat to the selected folder and leaves the arrow on New lead", async () => {
+    const project = { id: "folder:" + "b".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+    const projectId = project.id + ":" + "c".repeat(64);
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: {
+      hostId: "host-a", selected: project.id, projects: [project], roots: [], ignored: [] } };
+    model.rpc["sessions.create-options"]!.mockResolvedValue({ ...OPTIONS, catalogProjectId: projectId,
+      desks: [{ ...OPTIONS.desks[0], kind: "other", projectId, cwd: project.path }] });
+    const s = sheet({ sidebar: true });
+    await settle(); s.render();
+    choose(s, "kontor-switch-new-chat");
+    const chat = s.tree.find(n => n.type === NewLsaForm)!;
+    expect(chat.props).toMatchObject({ quickChat: true, quickProjectId: projectId });
+    expect(s.tree[0]!.props.label).toBe("New chat");
+    (chat.props.onCancel as () => void)(); s.render();
+    choose(s, "kontor-switch-new-lead");
+    expect(s.tree.find(n => n.type === NewLsaForm)?.props).toMatchObject({ quickChat: false, quickProjectId: undefined });
+    expect(s.tree[0]!.props.label).toBe("New lead");
+  });
+
   it("enables New lead only after the host's options say it is on, and opens the form in place", async () => {
     const s = sheet();
     expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(true);
@@ -1171,10 +1190,12 @@ describe("Start or switch sheet", () => {
     choose(s, "kontor-switch-new-chat");
     const quick = s.tree.find((node) => node.type === NewLsaForm)!;
     expect(quick.props.quickChat).toBe(true);
+    expect(s.tree[0]!.props.label).toBe("New chat");
     (quick.props.onCancel as () => void)(); s.render();
     choose(s, "kontor-switch-new-lead");
     expect(s.tree[0]!.props.label).toBe("New lead");
     const form = s.tree.find((node) => node.type === NewLsaForm)!;
+    expect(form.props.quickChat).toBe(false);
     expect(form.props).toMatchObject({ options: { status: "ready", options: OPTIONS }, canOpen: true, hostId: "host-a", hostScrolls: false, pickerHeight: undefined });
     expect(form.props.onOpenCreated).toBeDefined();
     (form.props.onCancel as () => void)(); s.render();

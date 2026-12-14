@@ -284,11 +284,14 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const creation = useRef({ hostId, open: !!initialSource });
   const scope = creation.current;
   // The source New lead opens with; each start gets a fresh form, so a pinned source never leaks into the next one.
-  const [lead, setLead] = useState({ key: 0, source: initialSource, quick: false });
+  const [lead, setLead] = useState({ key: 0, source: initialSource, quick: false, quickProjectId: undefined as string | undefined });
   const startNew = (source: LeadSource | null = null, quick = false) => {
     cancelDelayedOpen();
     creation.current = { hostId, open: true };
-    setLead((current) => ({ key: current.key + 1, source, quick }));
+    // Pin the workspace token the user actually clicked, even across a loading render.
+    const token = quick && create.state.status === "ready" ? create.state.options.catalogProjectId : null;
+    const quickProjectId = token && isFolderProject(token) ? token : undefined;
+    setLead((current) => ({ key: current.key + 1, source, quick, quickProjectId }));
     setMode("new");
   };
   const leaveNew = () => { creation.current.open = false; setMode("switch"); };
@@ -454,7 +457,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   };
   const current = currentId === null ? null : directory.entries.find((entry) => entry.id === currentId && (currentWorkspaceId === undefined || entry.workspaceId === currentWorkspaceId));
   const sessionTitle = project && !entries.some(entry => entry.id === currentId) ? project.name : currentId === null ? "Start or switch session" : current?.title.trim() || "Untitled session";
-  const headingTitle = mode === "new" ? "New lead" : sessionTitle;
+  const headingTitle = mode === "new" ? (lead.quick ? "New chat" : "New lead") : sessionTitle;
   const heading = <View style={{ flex: 1, minWidth: 0 }}>
     {/* The compact host sheet already shows this title, so there the body keeps only its scope; the desktop host popover shows none. */}
     {popover && compact && mode !== "new" ? null : <Text testID="kontor-switch-heading" accessibilityRole="header" accessibilityLabel={headingTitle} numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600", flexShrink: 1 }}>{headingTitle}</Text>}
@@ -559,7 +562,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const list = { testID: "kontor-switch-list", role: "list", accessibilityLabel: `${quickFilterLabel(status)} sessions${query.trim() ? ` matching ${query.trim()}` : ""}` } as const;
   const offered = project && create.state.status === "ready" ? create.state.options.desks[0] : null;
   const body = mode === "new"
-    ? <NewLsaForm key={lead.key} quickChat={lead.quick} initialSource={lead.source} hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}
+    ? <NewLsaForm key={lead.key} quickChat={lead.quick} quickProjectId={lead.quickProjectId} initialSource={lead.source}
+      hostId={hostId} colors={colors} compact={compact} hostScrolls={popover} options={create.state} onRefresh={create.refresh} canOpen={canOpen}
       isActive={() => scope === creation.current && scope.open && scope.hostId === hostId}
       isListed={isListed} onOpenCreated={(outcome) => {
         if (outcome.routeNotice) toast.show(outcome.routeNotice);
@@ -624,7 +628,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 5, paddingBottom: 20 }}>{content}</ScrollView>,
       footer: null, dismiss: () => setPanel(null) };
   }
-  return { label: mode === "new" ? "New lead" : selection.selecting ? "Select sessions" : sessionTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{body}{layers}</SessionPulseContext.Provider>, footer, dismiss };
+  return { label: mode === "switch" && selection.selecting ? "Select sessions" : headingTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{body}{layers}</SessionPulseContext.Provider>, footer, dismiss };
 }
 
 /** Board C1's Details for a switcher row: its full values, read-only. Kontor's own Details adds placement, plan and retirement. */

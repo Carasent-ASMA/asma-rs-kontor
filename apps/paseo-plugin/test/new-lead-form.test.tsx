@@ -967,6 +967,46 @@ describe("Choose source", () => {
 });
 
 describe("New chat", () => {
+  const folderToken = "folder:" + "a".repeat(64) + ":" + "b".repeat(64);
+  const folderOptions = (id = folderToken): CreateOptions => ({ ...OPTIONS, catalogProjectId: id,
+    desks: [{ ...OPTIONS.desks[0]!, kind: "other", projectId: id, project: "Garden" }] });
+
+  it("keeps a folder click across loading and opens its exact chat once", async () => {
+    const props = formProps({ quickChat: true, quickProjectId: folderToken, options: { status: "loading" } });
+    const f = mount(NewLsaForm, props);
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    f.props.options = { status: "ready", options: folderOptions() };
+    f.render(); await settle(); f.render(); f.render(); await settle(); f.render();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      projectId: folderToken, autoTopic: true, quickChat: {}, start: "ad-hoc" }));
+    expect(props.onOpenCreated).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: "agent-new" }));
+    expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeUndefined();
+  });
+
+  it("does not submit against a replaced folder token or switch to manual lead", async () => {
+    const options = folderOptions(folderToken + "c");
+    const f = mount(NewLsaForm, formProps({ quickChat: true, quickProjectId: folderToken, options: { status: "ready", options } }));
+    await settle(); f.render();
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    expect(byTestId(f.tree, "kontor-chat-stopped")).toBeDefined();
+    expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeUndefined();
+  });
+
+  it.each(["offline", "disabled", "missing", "navigation"] as const)("prevents a lead or delayed submission after interruption (%s)", async reason => {
+    const options = folderOptions();
+    model.settings = { status: "loading", save: vi.fn() };
+    const f = mount(NewLsaForm, formProps({ quickChat: true, quickProjectId: folderToken, options: { status: "ready", options } }));
+    f.props.canOpen = reason !== "navigation";
+    f.props.options = reason === "offline" ? { status: "offline" } : { status: "ready", options: {
+      ...options, enabled: reason !== "disabled", desks: reason === "missing" ? [] : options.desks } };
+    f.render();
+    f.props.canOpen = true; f.props.options = { status: "ready", options }; model.settings = ready();
+    f.render(); await settle(); f.render();
+    expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeUndefined();
+    expect(byTestId(f.tree, "kontor-chat-stopped")).toBeDefined();
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
   it("waits for saved settings, uses the same defaults and opens the verified result once", async () => {
     model.settings = ready({ provider: "codex", model: "gpt-6.1-sol", effort: "xhigh", featureValues: { plan_mode: false } });
     const props = formProps({ quickChat: true });
@@ -1009,14 +1049,15 @@ describe("New chat", () => {
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
-  it("requests Adam once and falls back to setup if the refreshed catalog is still for another desk", async () => {
+  it("requests Adam once and stops if the refreshed catalog is still for another desk", async () => {
     const options = { ...OPTIONS, catalogProjectId: "prj-other" };
     const f = mount(NewLsaForm, formProps({ quickChat: true, options: { status: "ready", options } }));
     await settle(); f.render();
     f.props.options = { status: "ready", options: { ...options } };
     f.render(); f.render();
     expect(f.props.onRefresh).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: "prj-adam" }));
-    expect(byTestId(f.tree, "kontor-new-lsa-create")?.props.disabled).toBe(true);
+    expect(byTestId(f.tree, "kontor-chat-stopped")).toBeDefined();
+    expect(byTestId(f.tree, "kontor-new-lsa-create")).toBeUndefined();
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 

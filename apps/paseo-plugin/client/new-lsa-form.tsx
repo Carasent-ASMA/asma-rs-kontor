@@ -121,6 +121,7 @@ export function personaLine(persona: CreateOutcome["persona"], providerLabel: st
 
 type Phase =
   | { readonly kind: "draft" }
+  | { readonly kind: "chatStopped"; readonly reason: string }
   | { readonly kind: "busy"; readonly requestId: string; readonly label: string }
   | { readonly kind: "result"; readonly outcome: CreateOutcome }
   /** The plugin server's reply was lost: the request may or may not have been dispatched. */
@@ -137,8 +138,9 @@ function leadName(providers: readonly CreateProvider[], choice: LeadModel | null
   return model ? `${model.label}${effort ? ` · ${effort.label}` : ""}` : null;
 }
 
-export function NewLsaForm({ quickChat = false, hostId, colors, compact, options, onRefresh, canOpen, isActive = () => true, isListed, onOpenCreated, onCancel, sources, opened, header, initialSource = null, hostScrolls = false, pickerHeight }: {
+export function NewLsaForm({ quickChat = false, quickProjectId, hostId, colors, compact, options, onRefresh, canOpen, isActive = () => true, isListed, onOpenCreated, onCancel, sources, opened, header, initialSource = null, hostScrolls = false, pickerHeight }: {
   quickChat?: boolean;
+  quickProjectId?: string;
   hostId: string; colors: Colors; compact: boolean; options: CreateOptionsState; onRefresh: (scope?: CreateScope) => void; canOpen: boolean;
   isListed?: (agentId: string) => boolean;
   onOpenCreated: (outcome: CreateOutcome) => OpenSessionResult; onCancel: () => void;
@@ -247,6 +249,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
   const runCheck = (requestId: string, title: string) => {
     if (!isCurrent()) return;
     setPhase({ kind: "busy", requestId, label: "Checking the host…" });
+    setQuick(false);
     check({ requestId }).then((outcome) => finish(outcome, requestId, title),
       (error: unknown) => { if (isCurrent()) setPhase({ kind: "lost", requestId, title, message: `Check did not complete: ${error instanceof Error ? error.message : String(error)}` }); });
   };
@@ -307,6 +310,7 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
     const { requestId } = input;
     setPicker(null);
     setPhase({ kind: "busy", requestId, label: `Creating “${title}”…` });
+    setQuick(false);
     execute(input).then(outcome => {
       if (!isCurrent()) return;
       if (input.quickChat && outcome.requestId === requestId && outcome.state === "refused") {
@@ -356,7 +360,10 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
   const startChat = (profile?: ChatProfile) => {
     if (!isCurrent() || currentOptions.current.status !== "ready" || submitted.current || !choice?.desk || !ready || !canOpen ||
       ready.pending || !ready.enabled || !choice.autoTopic || (choice.desk.kind !== "adam" && !isFolderProject(choice.desk.projectId)) || choice.desk.projectId !== ready.catalogProjectId) return;
-    setQuick(false);
+    if (quickProjectId && quickProjectId !== ready.catalogProjectId) {
+      setPhase({ kind: "chatStopped", reason: "The project workspace changed." });
+      return;
+    }
     const wanted = saved ?? choice.codex;
     const provider = ready.providers.find(p => p.id === wanted?.provider);
     const mode = provider?.modes.find(m => m.id === provider.defaultMode);
@@ -369,14 +376,16 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
   };
   // Only this fresh form owns the one tap. Check/retry, edits and returning from the picker never auto-submit.
   useEffect(() => {
-    if (!quick || submitted.current || !isCurrent() || options.status === "loading") return;
+    if (!quick || phase.kind !== "draft" || submitted.current || !isCurrent() || options.status === "loading") return;
     if (!choice || !ready || options.status !== "ready" || ready.pending || !ready.enabled || !canOpen || !choice.desk || (choice.desk.kind !== "adam" && !isFolderProject(choice.desk.projectId))) {
-      setQuick(false);
+      // A transient interruption must not turn New chat into a manual lead or send a deferred request.
+      setPhase({ kind: "chatStopped", reason: options.status !== "ready" ? "The host connection was interrupted."
+        : !canOpen ? "This view cannot open chats." : ready?.disabledReason || "The chat workspace is unavailable." });
       return;
     }
     if (ready.catalogProjectId !== choice.desk.projectId) {
       if (switchingDesk.current !== ready) {
-        if (switchingDesk.current) return setQuick(false);
+        if (switchingDesk.current || quickProjectId) return setPhase({ kind: "chatStopped", reason: "The project workspace changed." });
         switchingDesk.current = ready;
         onRefresh(scopeOf(draft));
       }
@@ -394,6 +403,10 @@ export function NewLsaForm({ quickChat = false, hostId, colors, compact, options
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
       <Action small label="Check" accessibilityLabel="Check the host for this creation" colors={colors} onPress={() => runCheck(phase.requestId, phase.title)} />
     </View>
+  </View>);
+  if (phase.kind === "chatStopped" && !ready?.pending) return wrap(<View testID="kontor-chat-stopped" accessibilityRole="alert" style={{ gap: 8 }}>
+    <Copy colors={colors}>{phase.reason} No chat was started.</Copy>
+    <Action label="Back to sessions" colors={colors} onPress={onCancel} />
   </View>);
   if (!choice || !ready) {
     const text = options.status === "error" ? `Kontor could not read this host's options (${options.message}).` : options.status === "offline" ? "Host offline. Nothing can be created until it reconnects." : "Reading this host's desks and providers…";
