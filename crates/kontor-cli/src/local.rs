@@ -23,6 +23,7 @@ use kontor_mcp::{CallerTier, Envelope, Gate, LocalOperation, ToolSpec};
 
 use crate::output::{self, ExitClass};
 
+mod named_chain;
 mod prestart;
 
 /// The refusals that mean "nothing the activation names answers this", rather
@@ -90,6 +91,9 @@ fn fleet_policy_resolve(
     arguments: &serde_json::Value,
 ) -> ExitClass {
     let present = |name: &str| arguments.get(name).is_some_and(|value| !value.is_null());
+    if present("named_chain") {
+        return named_chain::resolve(tool, arguments);
+    }
     if present("route_health") && (present("planning_pair") || present("allocation")) {
         return output::emit_local(
             tool.name,
