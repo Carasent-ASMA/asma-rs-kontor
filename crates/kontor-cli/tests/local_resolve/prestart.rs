@@ -506,3 +506,277 @@ fn other_modes_and_other_evidence_sources_are_refused() {
     assert_refused_by(&answer, "prestart_mode");
     assert_refused_by(&run(realm.path(), "file", &[], &document), "prestart_mode");
 }
+
+// The free fallback: the delivery key walks `chain` over the realm's two
+// models and a free and a paid `openrouter/` model on `opencode-a`, all
+// synthetic; leadership keeps the realm's own chain.
+const ZETA: (&str, &str) = ("opencode-a", "openrouter/zeta:free");
+const PAID: (&str, &str) = ("opencode-a", "openrouter/zeta");
+const ORDINARY: (&str, &str) = ("opencode-a", "other/ordinary");
+const FALLBACK: &str = "    - [sol@xhigh]\n    - [opus@xhigh]\n    - [free@xhigh]\n";
+
+/// The realm's policy, with the delivery key on `chain` and `unavailable`
+/// appended.
+fn fallback_policy(roster: &str, chain: &str, unavailable: &str) -> String {
+    format!(
+        "schema_version: 2\n\
+         domains:\n  codex: {{ provider: codex, accounts: [codex-b] }}\n  claude: {{ provider: claude, accounts: [claude-a] }}\n  openrouter: {{ provider: opencode, accounts: [opencode-a] }}\n\
+         models:\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [xhigh], vision: true, calibrated: true }}\n  opus: {{ domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [xhigh], vision: true, calibrated: true }}\n  free: {{ domain: openrouter, id: 'openrouter/zeta:free', vendor: zeta, efforts: [xhigh], vision: true, calibrated: true }}\n  paid: {{ domain: openrouter, id: 'openrouter/zeta', vendor: zeta, efforts: [xhigh], vision: true, calibrated: true }}\n  ordinary: {{ domain: openrouter, id: 'other/ordinary', vendor: zeta, efforts: [xhigh], vision: true, calibrated: true }}\n\
+         chains:\n  codex-first:\n    - [sol@xhigh]\n    - [opus@xhigh]\n  fallback:\n{chain}\
+         bindings:\n  leadership/{roster}/lsa: codex-first\n  leadership/{roster}/tpm: codex-first\n  {TEAM}: fallback\n{unavailable}"
+    )
+}
+
+/// An activated realm under [`fallback_policy`].
+fn fallback_realm(chain: &str, unavailable: &str) -> Realm {
+    Realm::aligned_with(|roster| fallback_policy(roster, chain, unavailable))
+}
+
+/// Explicit exhaustion of `route` read at `at`: `unavailable` and `exhausted`.
+fn spent(route: (&str, &str), at: &str, revision: &str) -> Value {
+    let mut observation = seen(route, at, "exhausted", revision);
+    observation["state"] = json!("unavailable");
+    observation
+}
+
+/// `value` as the canonical instant, whatever its rendering.
+fn instant(value: &Value) -> kontor_core::id::Timestamp {
+    serde_json::from_value(value.clone())
+        .unwrap_or_else(|error| panic!("an instant, got {value}: {error}"))
+}
+
+#[test]
+fn a_free_fallback_waits_for_every_earlier_route_proved_exhausted() {
+    let realm = fallback_realm(FALLBACK, "");
+    let hash = policy_hash(&realm);
+    let with = |mut observation: Value, field: &str, value: &str| {
+        observation[field] = json!(value);
+        observation
+    };
+    let cases = [
+        ("missing", vec![]),
+        (
+            "unknown",
+            vec![with(
+                seen(OPUS, FRESH, "unknown", "read-2"),
+                "state",
+                "unknown",
+            )],
+        ),
+        ("stale", vec![spent(OPUS, STALE, "read-2")]),
+        (
+            "future",
+            vec![spent(OPUS, "2026-12-15T10:00:30Z", "read-2")],
+        ),
+        (
+            "ambiguous",
+            vec![spent(OPUS, FRESH, "read-2"), spent(OPUS, FRESH, "read-4")],
+        ),
+        (
+            "unavailable alone",
+            vec![with(spent(OPUS, FRESH, "read-2"), "coverage", "included")],
+        ),
+        (
+            "exhausted alone",
+            vec![seen(OPUS, FRESH, "exhausted", "read-2")],
+        ),
+        (
+            "metered",
+            vec![with(spent(OPUS, FRESH, "read-2"), "coverage", "metered")],
+        ),
+        (
+            "another account",
+            vec![with(spent(OPUS, FRESH, "read-2"), "account", "claude-b")],
+        ),
+    ];
+    for (case, opus) in cases {
+        let observations = [
+            vec![spent(SOL, FRESH, "read-1")],
+            opus,
+            vec![seen(ZETA, FRESH, "included", "read-3")],
+        ]
+        .concat();
+        let (status, document) = prestart(realm.path(), &[], &intent(&hash, &observations));
+        assert_ne!(status, 0, "{case}: {document}");
+        let proposal = &document["body"]["proposal"];
+        assert!(proposal["selection"]["selected"].is_null(), "{case}");
+        assert_eq!(proposal["native_actuation_authorized"], false, "{case}");
+        let held = &proposal["checks"][2];
+        assert_eq!(held["fallback"], "prestart_exhaustion_unproven", "{case}");
+        assert!(held.get("prerequisites_valid_until").is_none(), "{case}");
+        assert_eq!(
+            reasons(&proposal["selection"])[2],
+            "route_unavailable_now",
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_proved_free_fallback_holds_only_until_the_earliest_proof() {
+    let realm = fallback_realm(FALLBACK, "");
+    let hash = policy_hash(&realm);
+    let observations = [
+        spent(SOL, "2026-12-15T09:59:10Z", "read-1"),
+        spent(OPUS, FRESH, "read-2"),
+        seen(ZETA, "2026-12-15T09:59:40Z", "included", "read-3"),
+    ];
+    let (status, document) = prestart(realm.path(), &[], &intent(&hash, &observations));
+    assert_eq!(status, 0, "{document}");
+    let body = &document["body"];
+    assert_eq!(body["native_actuation_authorized"], false);
+    assert_eq!(body["selection"]["selected"]["step"], 3);
+    assert_eq!(body["evidence"]["revision"], "read-3");
+    assert!(body["evidence"].get("fallback").is_none());
+    // Its own read holds until 10:00:40; the first route's proof only until
+    // 10:00:10.
+    let earliest = instant(&json!("2026-12-15T10:00:10Z"));
+    assert_eq!(
+        instant(&body["evidence"]["prerequisites_valid_until"]),
+        earliest
+    );
+    let validity = &body["selection"]["selected_validity"];
+    assert_eq!(instant(&validity["valid_until"]), earliest);
+    assert_eq!(
+        instant(&validity["observed_at"]),
+        instant(&json!("2026-12-15T09:59:40Z"))
+    );
+    assert_eq!(
+        reasons(&body["selection"]),
+        [
+            json!("route_unavailable_now"),
+            json!("route_unavailable_now"),
+            Value::Null
+        ]
+    );
+
+    // A reset: the first route is offered again and wins in chain order, and
+    // the fallback is unproven.
+    let mut reset = observations;
+    reset[0] = seen(SOL, FRESH, "included", "read-1");
+    let (status, document) = prestart(realm.path(), &[], &intent(&hash, &reset));
+    assert_eq!(status, 0, "{document}");
+    let body = &document["body"];
+    assert_eq!(body["selection"]["selected"]["step"], 1);
+    assert_eq!(
+        body["checks"][2]["fallback"],
+        "prestart_exhaustion_unproven"
+    );
+}
+
+#[test]
+fn excluded_or_policy_removed_earlier_routes_never_prove_exhaustion() {
+    let observations = [
+        spent(SOL, FRESH, "read-1"),
+        spent(OPUS, FRESH, "read-2"),
+        seen(ZETA, FRESH, "included", "read-3"),
+    ];
+    let realm = fallback_realm(FALLBACK, "");
+    let hash = policy_hash(&realm);
+    // An excluded route never reaches the intent's checks, so the fallback's
+    // check is the second.
+    for extra in [
+        ["--unavailable-accounts", r#"["claude-a"]"#],
+        ["--excluded-vendors", r#"["anthropic"]"#],
+    ] {
+        let (status, document) = prestart(realm.path(), &extra, &intent(&hash, &observations));
+        assert_eq!(
+            (status, document["body"]["code"].as_str()),
+            (3, Some("placement_blocked")),
+            "{extra:?}: {document}"
+        );
+        let held = &document["body"]["proposal"]["checks"][1];
+        assert_eq!(held["step"], 3, "{extra:?}");
+        assert_eq!(
+            held["fallback"], "prestart_exhaustion_unproven",
+            "{extra:?}"
+        );
+    }
+    let removed = fallback_realm(
+        FALLBACK,
+        "unavailable:\n  domains: [claude]\n  accounts: []\n",
+    );
+    let hash = policy_hash(&removed);
+    let (status, document) = prestart(removed.path(), &[], &intent(&hash, &observations));
+    assert_ne!(status, 0, "{document}");
+    let proposal = &document["body"]["proposal"];
+    assert_eq!(
+        proposal["selection"]["excluded_by_policy"][0]["reason"],
+        "unavailable_domain"
+    );
+    assert_eq!(proposal["checks"][1]["step"], 3);
+    assert_eq!(
+        proposal["checks"][1]["fallback"],
+        "prestart_exhaustion_unproven"
+    );
+}
+
+#[test]
+fn a_misplaced_mixed_or_paid_group_is_held_while_ordinary_routes_still_walk() {
+    type Case<'a> = (&'a str, &'a [Value], Option<(u64, u64)>, usize, &'a str);
+    let first = "    - [free@xhigh]\n    - [sol@xhigh]\n    - [opus@xhigh]\n";
+    let middle = "    - [sol@xhigh]\n    - [free@xhigh]\n    - [opus@xhigh]\n";
+    let mixed = "    - [sol@xhigh]\n    - [free@xhigh, ordinary@xhigh]\n";
+    let paid = "    - [sol@xhigh]\n    - [opus@xhigh]\n    - [free@xhigh, paid@xhigh]\n";
+    let offered = [
+        spent(SOL, FRESH, "read-1"),
+        seen(ZETA, FRESH, "included", "read-3"),
+        seen(OPUS, FRESH, "included", "read-2"),
+        seen(ORDINARY, FRESH, "included", "read-5"),
+    ];
+    let walked = [
+        spent(SOL, FRESH, "read-1"),
+        spent(OPUS, FRESH, "read-2"),
+        seen(ZETA, FRESH, "metered", "read-3"),
+        seen(PAID, FRESH, "included", "read-4"),
+    ];
+    // Each chain, its evidence, the route chosen, and the held check's index
+    // and rule.
+    let cases: [Case<'_>; 4] = [
+        (first, &offered, Some((3, 1)), 0, "prestart_fallback_order"),
+        (middle, &offered, Some((3, 1)), 1, "prestart_fallback_order"),
+        (mixed, &offered, Some((2, 2)), 1, "prestart_fallback_order"),
+        (paid, &walked, None, 3, "prestart_fallback_paid"),
+    ];
+    for (chain, observations, chosen, held, rule) in cases {
+        let realm = fallback_realm(chain, "");
+        let hash = policy_hash(&realm);
+        let (status, document) = prestart(realm.path(), &[], &intent(&hash, observations));
+        assert_eq!(status == 0, chosen.is_some(), "{chain}: {document}");
+        let proposal = if status == 0 {
+            &document["body"]
+        } else {
+            &document["body"]["proposal"]
+        };
+        let selected = &proposal["selection"]["selected"];
+        let at = selected["step"].as_u64().zip(selected["sub_step"].as_u64());
+        assert_eq!(at, chosen, "{chain}: {document}");
+        assert_eq!(proposal["checks"][held]["fallback"], rule, "{chain}");
+    }
+}
+
+#[test]
+fn a_reordered_or_rolled_back_policy_is_drift_and_a_reordered_prefix_still_proves() {
+    let observations = [
+        spent(SOL, FRESH, "read-1"),
+        spent(OPUS, FRESH, "read-2"),
+        seen(ZETA, FRESH, "included", "read-3"),
+    ];
+    let named = fallback_realm(FALLBACK, "");
+    let reordered = fallback_realm(
+        "    - [opus@xhigh]\n    - [sol@xhigh]\n    - [free@xhigh]\n",
+        "",
+    );
+    let rolled_back = Realm::aligned();
+    let stale_intent = intent(&policy_hash(&named), &observations);
+    for other in [&reordered, &rolled_back] {
+        assert_refused_by(
+            &prestart(other.path(), &[], &stale_intent),
+            "prestart_policy_drift",
+        );
+    }
+    let own = intent(&policy_hash(&reordered), &observations);
+    let (status, document) = prestart(reordered.path(), &[], &own);
+    assert_eq!(status, 0, "{document}");
+    assert_eq!(document["body"]["selection"]["selected"]["step"], 3);
+}

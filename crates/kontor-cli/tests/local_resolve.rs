@@ -45,6 +45,12 @@ struct Realm {
 
 impl Realm {
     fn aligned() -> Self {
+        Self::aligned_with(policy)
+    }
+
+    /// Like [`Self::aligned`], under the fleet policy `policy` writes for a
+    /// roster hash; inside, `policy` is that builder.
+    fn aligned_with(policy: impl Fn(&str) -> String) -> Self {
         let root = tempfile::tempdir().expect("state root");
         let catalog = kontor_profiles::bundled_operational_domain()
             .expect("the bundled domain")

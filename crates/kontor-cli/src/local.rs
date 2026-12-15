@@ -23,6 +23,7 @@ use kontor_mcp::{CallerTier, Envelope, Gate, LocalOperation, ToolSpec};
 
 use crate::output::{self, ExitClass};
 
+mod fallback;
 mod named_chain;
 mod prestart;
 

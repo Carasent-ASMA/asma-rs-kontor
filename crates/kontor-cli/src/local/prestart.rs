@@ -7,6 +7,13 @@
 //! chain's order is the only order; nothing in the intent names or reorders a
 //! route.
 //!
+//! A free `openrouter/` model id is the policy's final fallback. Its routes
+//! are proposed only from a complete final step after at least one earlier
+//! step, counting what the policy removed, and only while every earlier route
+//! is proved exhausted by its own exact, fresh observation saying
+//! `unavailable` with `exhausted` coverage; the proposal then holds only until
+//! the earliest such proof. A paid `openrouter/` id is never proposed.
+//!
 //! Every check that needs no policy runs first, so an intent that cannot
 //! start reads nothing. The activated resolution is then read, matched against
 //! the intent's binding and policy hash, selected through the one selector and
@@ -19,6 +26,7 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
+use kontor_core::id::Timestamp;
 use kontor_fleet::{
     Eligibility, ExclusionReason, FleetError, FleetResolution, FleetRoute, FleetSelection,
     MAX_ROUTE_HEALTH_AGE_SECONDS, RouteHealth, RouteHealthState, RouteObservation,
@@ -30,6 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::output::{self, ExitClass};
 
+use super::fallback::{Fallback, earlier, earliest, final_group};
 use super::{answer, refuse};
 
 /// The largest intent this path reads from standard input, in bytes.
@@ -73,6 +82,16 @@ const DRIFT: Refusal = (
     "prestart_policy_drift",
     "re-read the activated policy and send an intent naming its binding and policy hash",
 );
+/// A paid `openrouter/` route: never proposed.
+const FALLBACK_PAID: &str = "prestart_fallback_paid";
+/// The `openrouter/` entries, counting those the policy removed, are not
+/// exactly the chain's final step after at least one earlier step.
+const FALLBACK_ORDER: &str = "prestart_fallback_order";
+/// Some earlier entry of the chain is not proved exhausted.
+const EXHAUSTION_UNPROVEN: &str = "prestart_exhaustion_unproven";
+
+/// Until when a free fallback route may be proposed, or why it may not.
+type Standing = Result<Timestamp, &'static str>;
 
 /// One pending role intent, exactly as stated; nothing in it defaults to a
 /// grant.
@@ -236,18 +255,32 @@ struct RouteCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<ExclusionReason>,
     beyond_verdict_step_limit: bool,
+    /// Why the free fallback restriction holds an `openrouter/` route back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<&'static str>,
+    /// For a free fallback route, the last instant every earlier exhaustion
+    /// proof holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prerequisites_valid_until: Option<Timestamp>,
 }
 
 impl RouteCheck {
     /// The check of `route`, through the canonical observation lookup and the
-    /// canonical health verdict.
+    /// canonical health verdict, with the free fallback `standing` judged
+    /// before the selection when `route` is an `openrouter/` one.
     fn of(
         route: &FleetRoute,
         health: &RouteHealth,
         coverage: &[Coverage],
         produces: Produces,
+        standing: Standing,
     ) -> Self {
         let single = health.observation_of(&route.rung).ok();
+        let fallback = match Fallback::of(&route.rung.model.0) {
+            Fallback::Ordinary => Ok(None),
+            Fallback::Free => standing.map(Some),
+            Fallback::Paid => Err(FALLBACK_PAID),
+        };
         Self {
             step: route.step,
             sub_step: route.sub_step,
@@ -255,15 +288,21 @@ impl RouteCheck {
             coverage: single.and_then(|(index, _)| coverage.get(index).copied()),
             evidence: health.verdict(&route.rung),
             beyond_verdict_step_limit: beyond_verdict_step_limit(produces, route.step),
+            fallback: fallback.err(),
+            prerequisites_valid_until: fallback.ok().flatten(),
         }
     }
 
-    /// The first reason, in the order evidence, coverage, step limit.
+    /// The first reason, in the order evidence, coverage, step limit, free
+    /// fallback.
     fn reason(&self) -> Option<ExclusionReason> {
         [
             self.evidence,
             self.coverage.and_then(Coverage::exclusion),
             self.beyond_verdict_step_limit
+                .then_some(ExclusionReason::RouteUnavailableNow),
+            self.fallback
+                .is_some()
                 .then_some(ExclusionReason::RouteUnavailableNow),
         ]
         .into_iter()
@@ -314,9 +353,10 @@ pub(super) fn resolve(
     {
         return deny(tool, DRIFT);
     }
+    let standing = fallback_standing(&resolution, &eligibility, &health, &coverage);
     let mut checks = Vec::new();
-    let selection = resolution.select_with_guard(&eligibility, Some(&health), |route| {
-        let check = RouteCheck::of(route, &health, &coverage, intent.produces);
+    let mut selection = resolution.select_with_guard(&eligibility, Some(&health), |route| {
+        let check = RouteCheck::of(route, &health, &coverage, intent.produces, standing);
         let reason = check.reason();
         checks.push(check);
         reason.map_or(Ok(()), Err)
@@ -333,6 +373,14 @@ pub(super) fn resolve(
     let evidence = checks
         .iter()
         .find(|check| Some((check.step, check.sub_step)) == chosen);
+    // A free fallback route holds only while every earlier exhaustion proof
+    // does: its validity ends at the earliest of them and its own.
+    if let (Some(until), Some(validity)) = (
+        evidence.and_then(|check| check.prerequisites_valid_until),
+        selection.selected_validity.as_mut(),
+    ) {
+        validity.valid_until = earlier(validity.valid_until, until);
+    }
     let proposal = Proposal {
         native_actuation_authorized: false,
         intent_id: &intent.intent_id,
@@ -410,6 +458,81 @@ fn intake(arguments: &serde_json::Value) -> Result<Request, Refusal> {
         health,
         coverage,
     })
+}
+
+/// Until when a free fallback route may be proposed, or why it may not,
+/// judged once before the selection from the resolution and the intent alone.
+///
+/// The `openrouter/` entries, counting those the policy removed, must be
+/// exactly the chain's final step after at least one earlier step. Every
+/// earlier entry must then be a resolved route, outside the stated
+/// eligibility's exclusions, proved exhausted; a policy removal is never
+/// proof. The standing ends at the earliest proof.
+fn fallback_standing(
+    resolution: &FleetResolution,
+    eligibility: &Eligibility,
+    health: &RouteHealth,
+    coverage: &[Coverage],
+) -> Standing {
+    let restricted = |model: &str| Fallback::of(model) != Fallback::Ordinary;
+    let mut entries: Vec<(u16, bool)> = resolution
+        .routes
+        .iter()
+        .map(|route| (route.step, restricted(route.rung.model.0.as_str())))
+        .chain(
+            resolution
+                .excluded
+                .iter()
+                .map(|removed| (removed.step, restricted(removed.model.as_str()))),
+        )
+        .collect();
+    // A policy removal has no position inside its step, and the group check
+    // answers the same under any order inside a step, so sorting by step is
+    // enough.
+    entries.sort_by_key(|&(step, _)| step);
+    let group = final_group(&entries)
+        .filter(|&(_, final_step)| final_step)
+        .and_then(|(start, _)| entries.get(start))
+        .map(|&(step, _)| step)
+        .ok_or(FALLBACK_ORDER)?;
+    if resolution
+        .excluded
+        .iter()
+        .any(|removed| removed.step < group)
+    {
+        return Err(EXHAUSTION_UNPROVEN);
+    }
+    earliest(
+        resolution
+            .routes
+            .iter()
+            .filter(|route| route.step < group)
+            .map(|route| exhausted_until(route, eligibility, health, coverage)),
+    )
+    .ok_or(EXHAUSTION_UNPROVEN)
+}
+
+/// Until when `route` is proved exhausted: outside the stated eligibility's
+/// exclusions, with one exact, fresh observation that says `unavailable` and
+/// whose coverage is `exhausted`. Either flag alone, and a missing, ambiguous,
+/// future, stale or metered observation, proves nothing.
+fn exhausted_until(
+    route: &FleetRoute,
+    eligibility: &Eligibility,
+    health: &RouteHealth,
+    coverage: &[Coverage],
+) -> Option<Timestamp> {
+    let (index, _) = health.observation_of(&route.rung).ok()?;
+    let excluded = eligibility
+        .unavailable_accounts
+        .contains(&route.rung.provider.0)
+        || eligibility.excluded_vendors.contains(&route.vendor);
+    if excluded || !matches!(coverage.get(index), Some(Coverage::Exhausted)) {
+        return None;
+    }
+    health
+        .unavailable_until(&route.rung)
+        .map(|validity| validity.valid_until)
 }
 
 /// The activated resolution of `key`, through the shared verified reader.
