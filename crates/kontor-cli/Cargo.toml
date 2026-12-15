@@ -35,6 +35,9 @@ kontor-fleet-activation = { path = "../kontor-fleet-activation", version = "=0.3
 # kontor-policy. Like the other modes, it reads only the activated bundle.
 serde = { workspace = true, features = ["derive"] }
 kontor-policy = { path = "../kontor-policy", version = "=0.3.0" }
+# ASMA-9240: the named chain preview reads its typed request (instants,
+# efforts and content hashes) through kontor-core's canonical serde types.
+kontor-core = { path = "../kontor-core", version = "=0.3.0" }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
@@ -42,7 +45,6 @@ predicates = { workspace = true }
 serde_json = { workspace = true }
 axum = { workspace = true }
 kontor-api = { path = "../kontor-api", version = "=0.3.0" }
-kontor-core = { path = "../kontor-core", version = "=0.3.0" }
 kontor-daemon = { path = "../kontor-daemon", version = "=0.3.0" }
 kontor-profiles = { path = "../kontor-profiles", version = "=0.3.0" }
 kontor-runtime = { path = "../kontor-runtime", version = "=0.3.0" }

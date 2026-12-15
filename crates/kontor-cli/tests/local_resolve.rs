@@ -18,6 +18,8 @@ use kontor_daemon::orchestration::{
 use kontor_fleet::Eligibility;
 use kontor_fleet_activation::rule;
 
+#[path = "local_resolve/named_chain.rs"]
+mod named_chain;
 #[path = "local_resolve/prestart.rs"]
 mod prestart;
 

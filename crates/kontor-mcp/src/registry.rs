@@ -7079,6 +7079,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 "Pre-start mode, opt-in, with binding_key: the value stdin reads one pending role intent (at most 128 KiB of JSON, carrying its own positive route evidence) from standard input and answers a proposal that never authorizes a start. Refuses allocation, planning_pair and route_health.",
             ),
             opt(
+                "named_chain",
+                Place::Body,
+                ArgType::Text,
+                "Named chain preview, opt-in and alone: the value stdin reads one request from standard input (at most 2 MiB of JSON: the base policy, overlay, durable seat declaration, host and runtime matrix, each as its own exact YAML beside its lowercase SHA-256 pin, and first-step route evidence) and answers a first-step proposal for one declared durable LSA seat that never authorizes a start. Refuses every other argument and reads no activation.",
+            ),
+            opt(
                 "unavailable_accounts",
                 Place::Body,
                 ArgType::TextArray,
