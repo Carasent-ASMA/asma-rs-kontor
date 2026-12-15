@@ -768,6 +768,253 @@ fn fleet_order_needs_the_value_and_a_marked_row_together() {
     }
 }
 
+/// Model ids the typed reader would coerce into text, and a blank one.
+const MALFORMED_IDS: [&str; 5] = ["null", "17", "true", "~", "'   '"];
+
+/// Answer `ask` on the fleet order walk, or on the stdin walk.
+fn walk(root: &Path, fleet_order: bool, ask: &Value) -> (i32, Value) {
+    if fleet_order {
+        ordered(root, ask)
+    } else {
+        named(root, "operator", ask)
+    }
+}
+
+/// `ask` with the pin of document `name` altered.
+fn repinned(ask: &Value, name: &str) -> Value {
+    with(
+        ask,
+        &["documents", name, "sha256"],
+        json!(ContentHash::of(b"other").to_string()),
+    )
+}
+
+/// A whole-request refusal: exit 2 as an invalid request under one of
+/// `rules`, nothing dispatched, and no preview, slot, proposal or selection.
+fn assert_refused((status, out): (i32, Value), rules: &[&str], case: &str) {
+    assert_eq!(status, 2, "{case}: {out}");
+    assert!(
+        out["rule"]
+            .as_str()
+            .is_some_and(|refused| rules.contains(&refused)),
+        "{case}: {out}"
+    );
+    let text = out.to_string();
+    assert!(text.contains("\"invalid_request\""), "{case}: {out}");
+    for answer in [
+        "\"dispatched\":true",
+        "\"preview\"",
+        "\"slots\"",
+        "\"proposal\"",
+        "\"selection\"",
+    ] {
+        assert!(!text.contains(answer), "{case}: {answer} in {out}");
+    }
+}
+
+/// The `lsa-a` stdin request on `base` and `host`, with `observations`.
+fn based(base: &str, host: &str, observations: &[Value]) -> Value {
+    with(
+        &request("lsa-a", host, observations),
+        &["documents", "base"],
+        document(base),
+    )
+}
+
+/// The blocked preview of `base` on `host`, then the answer to the same
+/// request with fresh, included evidence for every slot it derived.
+fn preview_then_select(root: &Path, base: &str, host: &str) -> (Value, (i32, Value)) {
+    let (status, out) = named(root, "operator", &based(base, host, &[]));
+    assert_eq!((status, out["status"].as_u64()), (3, Some(409)), "{out}");
+    let preview = out["body"]["preview"].clone();
+    let observed: Vec<Value> = (0..slots(&preview).len())
+        .map(|index| seen(&preview, index, FRESH, "included"))
+        .collect();
+    let selected = named(root, "operator", &based(base, host, &observed));
+    (preview, selected)
+}
+
+/// The keys of an answer's body, for comparing what two answers carry.
+fn body_keys(answer: &Value) -> Vec<String> {
+    answer["body"]
+        .as_object()
+        .map(|body| body.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// A base model id the document did not write as a string with text in it is
+/// refused on both walks before anything is derived, at a first or a later
+/// step, while a wrong pin keeps its precedence. A plain `~` is coerced to a
+/// text the publication rule may refuse first as a home path; either refusal
+/// is a whole-request refusal.
+#[test]
+fn base_model_ids_not_written_as_text_are_refused_on_both_walks() {
+    let root = tempfile::tempdir().expect("state root");
+    let host = host(&["codex-a", "codex-b"]);
+    let order = ordered_declaration(&ROUTES);
+    for written in MALFORMED_IDS {
+        let id = format!("id: {written},");
+        let rules: &[&str] = if written == "~" {
+            &[rule::V10, rule::V33]
+        } else {
+            &[rule::V10]
+        };
+        let positions = [
+            ("stdin step 1", false, BASE.replace("id: sol,", &id)),
+            (
+                "stdin step 2",
+                false,
+                BASE.replace("id: claude-opus-5,", &id),
+            ),
+            (
+                "fleet order step 3",
+                true,
+                ORDER_BASE.replace("id: kimi,", &id),
+            ),
+            (
+                "fleet order step 4",
+                true,
+                ORDER_BASE.replace("id: 'openrouter/zeta:free',", &id),
+            ),
+        ];
+        for (position, fleet_order, base) in positions {
+            let case = format!("{written} at {position}");
+            assert!(base.contains(&id), "{case}: the id was rewritten");
+            let ask = if fleet_order {
+                order_request(&order, &[])
+            } else {
+                request("lsa-a", &host, &[])
+            };
+            let ask = with(&ask, &["documents", "base"], document(&base));
+            assert_refused(walk(root.path(), fleet_order, &ask), rules, &case);
+            assert_refused(
+                walk(root.path(), fleet_order, &repinned(&ask, "base")),
+                &["named_chain_pin"],
+                &format!("{case} under a wrong pin"),
+            );
+        }
+    }
+}
+
+/// An overlay model entry whose `id` is missing or not written as text is
+/// malformed under N02 on both walks, while a wrong pin keeps its precedence.
+/// A quoted lookalike id is kept, and the overlay's other model fields stay
+/// its own: no base model shape is imposed on them.
+#[test]
+fn overlay_model_entries_need_an_id_written_as_text() {
+    let root = tempfile::tempdir().expect("state root");
+    let host = host(&["codex-a", "codex-b"]);
+    let order = ordered_declaration(&ROUTES);
+    for fleet_order in [false, true] {
+        let good = if fleet_order {
+            order_request(&order, &[])
+        } else {
+            request("lsa-a", &host, &[])
+        };
+        let overlaid = |entry: &str| {
+            with(
+                &good,
+                &["documents", "overlay"],
+                document(&format!("models:\n  sol-mini: {entry}\n")),
+            )
+        };
+        let malformed = std::iter::once("{ domain: codex, vendor: openai }".to_owned()).chain(
+            MALFORMED_IDS
+                .iter()
+                .map(|written| format!("{{ domain: codex, id: {written}, vendor: openai }}")),
+        );
+        for entry in malformed {
+            let case = format!("fleet order {fleet_order}: {entry}");
+            let ask = overlaid(&entry);
+            assert_refused(walk(root.path(), fleet_order, &ask), &[rule::N02], &case);
+            assert_refused(
+                walk(root.path(), fleet_order, &repinned(&ask, "overlay")),
+                &["named_chain_pin"],
+                &format!("{case} under a wrong pin"),
+            );
+        }
+        for entry in [
+            "{ domain: codex, id: '17', vendor: openai }",
+            "{ domain: codex, id: 'null', vendor: openai }",
+            "{ id: sol-desk, desk_lane: review }",
+        ] {
+            let (status, out) = walk(root.path(), fleet_order, &overlaid(entry));
+            assert_eq!(
+                (status, out["status"].as_u64()),
+                (3, Some(409)),
+                "fleet order {fleet_order}: {entry}: {out}"
+            );
+        }
+    }
+}
+
+/// Quoted ids that only look like a number, a null or a boolean are actual
+/// strings: each is kept exactly as written, at a first step and at a later
+/// one, and the chain is previewed and selected as it is with an ordinary id.
+#[test]
+fn quoted_lookalike_model_ids_are_kept_as_written() {
+    let root = tempfile::tempdir().expect("state root");
+    let host = host(&["codex-a", "codex-b"]);
+    let (ordinary, (status, selected)) = preview_then_select(root.path(), BASE, &host);
+    assert_ne!(status, 2, "the ordinary chain is not refused: {selected}");
+    let order = ordered_declaration(&ROUTES);
+    let ordinary_order = order_discover(root.path(), &order);
+    for (written, id) in [("'17'", "17"), ("'null'", "null"), ("\"true\"", "true")] {
+        let text = format!("\"{id}\"");
+        let base = BASE.replace("id: sol,", &format!("id: {written},"));
+        let served = host.replace("{ sol: sol }", &format!("{{ sol: {written} }}"));
+        let (preview, (quoted_status, quoted)) = preview_then_select(root.path(), &base, &served);
+        assert_eq!(
+            slots(&preview).iter().map(ordinals).collect::<Vec<_>>(),
+            slots(&ordinary).iter().map(ordinals).collect::<Vec<_>>(),
+            "{id}: the same slots"
+        );
+        let first = &preview["slots"][0];
+        assert_eq!(first["alias"], json!("sol"), "{id}: {first}");
+        assert!(
+            first.to_string().contains(&text),
+            "{id} kept as written: {first}"
+        );
+        assert_eq!(
+            quoted_status, status,
+            "{id}: selected as the ordinary id is: {quoted}"
+        );
+        assert_eq!(body_keys(&quoted), body_keys(&selected), "{id}: {quoted}");
+
+        let base = ORDER_BASE.replace("id: kimi,", &format!("id: {written},"));
+        let served = order_host().replace("kimi: 'kimi'", &format!("kimi: {written}"));
+        let ask = with(
+            &order_request(&order, &[]),
+            &["documents", "base"],
+            document(&base),
+        );
+        let ask = with(&ask, &["documents", "host"], document(&served));
+        let (order_status, out) = ordered(root.path(), &ask);
+        assert_eq!(
+            (order_status, out["status"].as_u64()),
+            (3, Some(409)),
+            "{id}: {out}"
+        );
+        let preview = &out["body"]["preview"];
+        assert_eq!(
+            slots(preview).iter().map(ordinals).collect::<Vec<_>>(),
+            slots(&ordinary_order)
+                .iter()
+                .map(ordinals)
+                .collect::<Vec<_>>(),
+            "{id}: the same fleet order slots"
+        );
+        let later: Vec<&Value> = slots(preview)
+            .iter()
+            .filter(|slot| slot["alias"] == "kimi")
+            .collect();
+        assert!(
+            !later.is_empty() && later.iter().all(|slot| slot.to_string().contains(&text)),
+            "{id} kept at a later step: {preview}"
+        );
+    }
+}
+
 #[test]
 fn fleet_order_walks_past_an_exhausted_step_and_a_conflicting_harness_to_another_mode() {
     let root = tempfile::tempdir().expect("state root");
