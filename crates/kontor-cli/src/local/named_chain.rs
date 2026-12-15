@@ -6,16 +6,24 @@
 //! is read, and no runtime, credential or network is touched. The answer is a
 //! first-step proposal that authorizes nothing: the effective placement is read
 //! back elsewhere.
+//!
+//! `--named-chain fleet-order-v1` is the successor preview, opted into twice:
+//! by that value, and by the seat's declaration row selecting
+//! `fleet-order-v1`. It walks every step of the chain in policy order under
+//! the row's per-domain rules, with evidence under each route's own mode. It
+//! too authorizes nothing and verifies no effective placement or safeguard.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 
 use kontor_core::id::{ContentHash, Timestamp};
 use kontor_core::spec::EffortLevel;
 use kontor_fleet::host_routes::{HostRoutes, RuntimeMatrix};
 use kontor_fleet::{
-    ChainSlot, DurableSeatRequest, Eligibility, ExclusionReason, FleetError, FleetSnapshot,
-    MAX_ROUTE_HEALTH_AGE_SECONDS, NamedChainResolution, NamedChainSelection, PinnedDocument,
-    RouteHealth, RouteHealthState, RouteObservation,
+    ChainSlot, DurableSeatRequest, Eligibility, ExclusionReason, FLEET_ORDER_V1, FleetError,
+    FleetOrder, FleetSnapshot, MAX_ROUTE_HEALTH_AGE_SECONDS, NamedChainResolution,
+    NamedChainSelection, PinnedDocument, RouteCondition, RouteHealth, RouteHealthState,
+    RouteObservation, RouteRule, RouteValidity,
 };
 use kontor_mcp::ToolSpec;
 use serde::{Deserialize, Serialize};
@@ -47,6 +55,34 @@ const MODE_HARNESS: &str = "paseo";
 /// A served slot whose provider, logical account or harness cannot keep the
 /// role's mode.
 const MODE_UNSUPPORTED: &str = "named_chain_mode_unsupported";
+/// The value that opts into the original first-step preview.
+const FIRST_STEP_PREVIEW: &str = "stdin";
+/// The evidence marker of a fleet order preview: every observation states its
+/// route's actual mode, which the seat's declared rule names.
+const PER_ROUTE: &str = "per-route";
+/// The canonical model id prefix of a route through openrouter, in any ASCII
+/// case.
+const OPENROUTER: &str = "openrouter/";
+/// The suffix of the only `openrouter/` model ids a fleet order may walk.
+const FREE: &str = ":free";
+/// The slot's exact domain has no rule in the seat's fleet order.
+const ROUTE_UNRULED: &str = "named_chain_route_unruled";
+/// The rule's provider is not the slot's canonical provider.
+const ROUTE_PROVIDER: &str = "named_chain_route_provider";
+/// The rule's mode is the evidence marker, never a route's mode.
+const ROUTE_MODE: &str = "named_chain_route_mode";
+/// An `openrouter/` model id that is not free: never walked.
+const ROUTE_PAID: &str = "named_chain_route_paid";
+/// A free `openrouter/` route declared other than after exhaustion: such a
+/// route is walked only after exhaustion.
+const ROUTE_CONDITION: &str = "named_chain_route_condition";
+/// The resolved host route's provider or harness is not the rule's.
+const ROUTE_UNSUPPORTED: &str = "named_chain_route_unsupported";
+/// The conditional slots are not exactly the chain's final step, after at
+/// least one earlier step.
+const CONDITION_ORDER: &str = "named_chain_condition_order";
+/// Some earlier slot has no fresh, explicit, proved exhaustion.
+const EXHAUSTION_UNPROVEN: &str = "named_chain_exhaustion_unproven";
 
 /// A refusal of this path: its rule, and what the caller can do about it.
 type Refusal = (&'static str, &'static str);
@@ -86,6 +122,31 @@ const PIN: Refusal = (
     "named_chain_pin",
     "pin every document by the lowercase hexadecimal SHA-256 of its exact bytes",
 );
+/// The fleet order value is named with another argument.
+const ALONE_ORDER: Refusal = (
+    "named_chain_mode",
+    "send --named-chain fleet-order-v1 and no other argument; state eligibility and evidence inside the request",
+);
+/// The fleet order evidence lacks the per-route marker, or its age is out of
+/// range.
+const EVIDENCE_ORDER: Refusal = (
+    "named_chain_evidence",
+    "state per-route evidence, each observation under its route's actual mode, with a maximum age of 1 to MAX_ROUTE_HEALTH_AGE_SECONDS seconds and every observation text non-blank and without surrounding whitespace",
+);
+/// The value and the seat's declaration row name different previews.
+const VERSION: Refusal = (
+    "named_chain_version",
+    "send --named-chain fleet-order-v1 only for a seat whose declaration row selects fleet-order-v1, and --named-chain stdin only for a seat whose row selects nothing",
+);
+
+/// Which preview the caller opted into, by the `named_chain` value alone.
+#[derive(Clone, Copy)]
+enum Walk {
+    /// `stdin`: the first step only, under the role's one mode.
+    FirstStep,
+    /// `fleet-order-v1`: every step, under the seat row's declared rules.
+    FleetOrder,
+}
 
 /// One named chain preview request. Nothing else is read.
 #[derive(Deserialize)]
@@ -216,6 +277,21 @@ struct Observation {
     coverage: Coverage,
 }
 
+impl Observation {
+    /// This observation as the canonical route health reads it.
+    fn canonical(&self) -> RouteObservation {
+        RouteObservation {
+            account: self.account.clone(),
+            model: self.model.clone(),
+            effort: self.effort,
+            mode: Some(self.mode.clone()),
+            state: self.state,
+            observed_at: self.observed_at,
+            revision: self.revision.clone(),
+        }
+    }
+}
+
 impl Evidence {
     /// The canonical route health of these observations, in the same order.
     fn health(&self) -> RouteHealth {
@@ -226,20 +302,61 @@ impl Evidence {
             observations: self
                 .observations
                 .iter()
-                .map(|observation| RouteObservation {
-                    account: observation.account.clone(),
-                    model: observation.model.clone(),
-                    effort: observation.effort,
-                    mode: Some(observation.mode.clone()),
-                    state: observation.state,
-                    observed_at: observation.observed_at,
-                    revision: observation.revision.clone(),
-                })
+                .map(Observation::canonical)
                 .collect(),
         }
     }
 }
 
+/// One canonical route health, and each of its observations' place in the
+/// request, so a route's one observation is always read back as stated.
+struct ModeHealth {
+    health: RouteHealth,
+    places: Vec<usize>,
+}
+
+impl ModeHealth {
+    /// Every observation, judged under the role's one first-step mode.
+    fn first_step(evidence: &Evidence) -> Self {
+        Self {
+            health: evidence.health(),
+            places: (0..evidence.observations.len()).collect(),
+        }
+    }
+
+    /// Only the observations made under `mode`, judged under it: one health
+    /// per declared mode, never one per slot.
+    fn of(evidence: &Evidence, mode: &str) -> Self {
+        let places: Vec<usize> = evidence
+            .observations
+            .iter()
+            .enumerate()
+            .filter(|(_, observation)| observation.mode == mode)
+            .map(|(place, _)| place)
+            .collect();
+        let observations = places
+            .iter()
+            .filter_map(|place| evidence.observations.get(*place))
+            .map(Observation::canonical)
+            .collect();
+        Self {
+            health: RouteHealth {
+                as_of: evidence.as_of,
+                max_age_seconds: evidence.max_age_seconds,
+                mode: Some(mode.to_owned()),
+                observations,
+            },
+            places,
+        }
+    }
+
+    /// The one observation this health holds for `slot`, as the request
+    /// stated it, or `None` for none or several.
+    fn observation<'a>(&self, evidence: &'a Evidence, slot: &ChainSlot) -> Option<&'a Observation> {
+        let (index, _) = self.health.observation_of(&slot.route.rung).ok()?;
+        evidence.observations.get(*self.places.get(index)?)
+    }
+}
 /// Everything a preview is a function of. Its compact JSON, in this field
 /// order, hashes to the source identity every counted observation names.
 #[derive(Serialize)]
@@ -278,24 +395,36 @@ enum Unproven {
     EchoedAccount,
 }
 
-/// This path's own facts about one slot. A later step has no host.
-struct Check {
+/// This path's own facts about one slot. A slot the walk does not resolve has
+/// no host. Only a fleet order states a rule, a skip, the canonical health
+/// under the rule's mode, an exhaustion proof and prerequisites.
+struct Check<'a> {
     host: Option<Host>,
     coverage: Option<Coverage>,
     unproven: Option<Unproven>,
+    /// The declared rule for the slot's exact domain.
+    rule: Option<&'a RouteRule>,
+    /// Why the fleet order does not walk the slot, before any evidence.
+    skipped: Option<&'static str>,
+    /// The canonical health's admission under the rule's mode.
+    health: Option<Result<RouteValidity, ExclusionReason>>,
+    /// The last instant the slot's explicit, fresh exhaustion is proved.
+    exhausted_until: Option<Timestamp>,
+    /// For a conditional slot, the last instant every earlier slot's
+    /// exhaustion stays proved.
+    prerequisites_until: Option<Timestamp>,
 }
 
-impl Check {
+impl Check<'_> {
     fn of(
         slot: &ChainSlot,
         host: Option<Host>,
-        health: &RouteHealth,
-        observations: &[Observation],
+        observation: Option<&Observation>,
         identity: &ContentHash,
     ) -> Self {
         let (coverage, unproven) = match &host {
             Some(Host::Served { host_route_hash }) => {
-                proof(slot, host_route_hash, health, observations, identity)
+                proof(slot, host_route_hash, observation, identity)
             }
             _ => (None, None),
         };
@@ -303,19 +432,35 @@ impl Check {
             host,
             coverage,
             unproven,
+            rule: None,
+            skipped: None,
+            health: None,
+            exhausted_until: None,
+            prerequisites_until: None,
         }
     }
 
-    /// The canonical reason the shared walk passes this slot over: a later
-    /// step or unserved slot, a failed proof, or coverage not included.
-    /// Freshness and state stay the canonical health's.
+    /// Whether a fleet order walks the slot only after exhaustion.
+    fn conditional(&self) -> bool {
+        self.rule
+            .is_some_and(|rule| rule.condition == RouteCondition::AfterExhaustion)
+    }
+
+    /// The canonical reason the shared walk passes this slot over: a skip, an
+    /// unresolved or unserved slot, a failed proof, coverage not included, or,
+    /// under a fleet order, the canonical health under the rule's mode. On the
+    /// first step alone, freshness and state stay the selection's.
     fn exclusion(&self) -> Option<ExclusionReason> {
-        if !matches!(self.host, Some(Host::Served { .. })) {
+        if self.skipped.is_some() || !matches!(self.host, Some(Host::Served { .. })) {
             Some(ExclusionReason::RouteUnavailableNow)
         } else if self.unproven.is_some() {
             Some(ExclusionReason::RouteHealthUnknown)
         } else {
-            self.coverage.and_then(Coverage::exclusion)
+            self.coverage.and_then(Coverage::exclusion).or_else(|| {
+                self.health
+                    .as_ref()
+                    .and_then(|health| health.as_ref().err().copied())
+            })
         }
     }
 }
@@ -341,10 +486,24 @@ struct Row<'a> {
     coverage: Option<Coverage>,
     unproven: Option<Unproven>,
     excluded: Option<ExclusionReason>,
+    /// Fleet order only: what the slot's domain requires, as declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requires: Option<&'a RouteRule>,
+    /// Fleet order only: why the slot is not walked, before any evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Option<&'static str>,
+    /// Fleet order only: the last instant its explicit exhaustion is proved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exhausted_until: Option<Timestamp>,
 }
 
 impl<'a> Row<'a> {
-    fn of(slot: &'a ChainSlot, check: &'a Check, excluded: Option<ExclusionReason>) -> Self {
+    fn of(
+        slot: &'a ChainSlot,
+        check: &'a Check<'a>,
+        excluded: Option<ExclusionReason>,
+        walk: Walk,
+    ) -> Self {
         let route = &slot.route;
         Self {
             step: route.step,
@@ -358,11 +517,14 @@ impl<'a> Row<'a> {
             effort: route.rung.effort,
             vendor: &route.vendor,
             blocked: slot.blocked,
-            later_step: route.step != FIRST_STEP,
+            later_step: matches!(walk, Walk::FirstStep) && route.step != FIRST_STEP,
             host: check.host.as_ref(),
             coverage: check.coverage,
             unproven: check.unproven,
             excluded,
+            requires: check.rule,
+            skipped: check.skipped,
+            exhausted_until: check.exhausted_until,
         }
     }
 }
@@ -379,6 +541,23 @@ struct Bound<'a> {
     account_revision: &'a str,
     observed_at: Timestamp,
     valid_until: Timestamp,
+    /// Fleet order only: the mode the admitting observation was made under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<&'a str>,
+    /// Fleet order only: the admitting observation's own last instant;
+    /// `valid_until` is the earlier of it and every prerequisite's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observation_valid_until: Option<Timestamp>,
+}
+
+/// What a fleet order preview does not verify. Its input is untrusted and it
+/// is a projection only: native compatibility, effective identity,
+/// authorization and revalidation stay downstream.
+#[derive(Serialize)]
+struct Unverified {
+    version: &'static str,
+    effective_placement_verified: bool,
+    safeguards_verified: bool,
 }
 
 /// The answer: a typed proposal only.
@@ -393,13 +572,17 @@ struct Preview<'a> {
     slots: Vec<Row<'a>>,
     bound: Option<Bound<'a>>,
     selection: &'a NamedChainSelection,
+    /// Fleet order only: what this preview does not verify.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fleet_order: Option<Unverified>,
 }
 
-/// Answer one named chain preview: intake, pins, each document alone, then the
-/// one shared walk over the derived projection.
+/// Answer one named chain preview: intake, pins, each document alone, the
+/// version both the value and the seat's row name, then the one shared walk
+/// over the derived projection.
 pub(super) fn resolve(tool: &'static ToolSpec, arguments: &serde_json::Value) -> ExitClass {
-    let request = match intake(arguments) {
-        Ok(request) => request,
+    let (request, walk) = match intake(arguments) {
+        Ok(admitted) => admitted,
         Err(refusal) => return deny(tool, refusal),
     };
     let documents = &request.documents;
@@ -416,6 +599,11 @@ pub(super) fn resolve(tool: &'static ToolSpec, arguments: &serde_json::Value) ->
     let (base, resolution, routes, matrix) = match admit(&request) {
         Ok(admitted) => admitted,
         Err(error) => return fail(tool, &error),
+    };
+    let order = match (walk, resolution.provenance().seat.selection.as_ref()) {
+        (Walk::FirstStep, None) => None,
+        (Walk::FleetOrder, Some(order)) => Some(order),
+        _ => return deny(tool, VERSION),
     };
     let source = Source {
         base: &documents.base.sha256,
@@ -434,18 +622,43 @@ pub(super) fn resolve(tool: &'static ToolSpec, arguments: &serde_json::Value) ->
     };
     let identity = ContentHash::of(&source_bytes);
     let evidence = &request.evidence;
-    let health = evidence.health();
-    let policy_hash = &resolution.provenance().policy_hash;
+    let first_step = ModeHealth::first_step(evidence);
+    let modes = order
+        .map(|order| mode_healths(order, evidence))
+        .unwrap_or_default();
+    let hosts = Hosts {
+        routes: &routes,
+        base: &base,
+        matrix: &matrix,
+        policy_hash: &resolution.provenance().policy_hash,
+        as_of: evidence.as_of,
+    };
     let slots = resolution.projection();
-    let checks: Vec<Check> = slots
-        .iter()
-        .map(|slot| {
-            let host = (slot.route.step == FIRST_STEP)
-                .then(|| served(&routes, &base, &matrix, slot, policy_hash, evidence.as_of));
-            Check::of(slot, host, &health, &evidence.observations, &identity)
-        })
-        .collect();
-    let selection = resolution.select_with_guard(&request.eligibility, Some(&health), |route| {
+    let checks: Vec<Check<'_>> = match order {
+        None => slots
+            .iter()
+            .map(|slot| {
+                let host = (slot.route.step == FIRST_STEP).then(|| served(&hosts, slot, None));
+                Check::of(
+                    slot,
+                    host,
+                    first_step.observation(evidence, slot),
+                    &identity,
+                )
+            })
+            .collect(),
+        Some(order) => order_checks(
+            slots,
+            order,
+            &modes,
+            &hosts,
+            evidence,
+            &request.eligibility,
+            &identity,
+        ),
+    };
+    let health = order.is_none().then_some(&first_step.health);
+    let selection = resolution.select_with_guard(&request.eligibility, health, |route| {
         slots
             .iter()
             .position(|slot| slot.route == *route)
@@ -454,13 +667,16 @@ pub(super) fn resolve(tool: &'static ToolSpec, arguments: &serde_json::Value) ->
                 check.exclusion().map_or(Ok(()), Err)
             })
     });
-    let bound = bind(&selection, &health, evidence);
+    let bound = match order {
+        None => bind(&selection, &first_step, evidence),
+        Some(_) => bind_order(&selection, slots, &checks, &modes, evidence),
+    };
     let placed = bound.is_some();
     let rows = slots
         .iter()
         .zip(&checks)
         .zip(selection.considered())
-        .map(|((slot, check), considered)| Row::of(slot, check, considered.excluded))
+        .map(|((slot, check), considered)| Row::of(slot, check, considered.excluded, walk))
         .collect();
     let preview = Preview {
         native_actuation_authorized: false,
@@ -470,34 +686,47 @@ pub(super) fn resolve(tool: &'static ToolSpec, arguments: &serde_json::Value) ->
         slots: rows,
         bound,
         selection: &selection,
+        fleet_order: order.is_some().then_some(Unverified {
+            version: FLEET_ORDER_V1,
+            effective_placement_verified: false,
+            safeguards_verified: false,
+        }),
     };
     let Ok(document) = serde_json::to_value(&preview) else {
         return unrendered();
     };
-    answer(
-        tool,
-        placed,
-        document,
-        "preview",
-        "no first-step slot of the named chain is eligible now",
-    )
+    let message = match walk {
+        Walk::FirstStep => "no first-step slot of the named chain is eligible now",
+        Walk::FleetOrder => {
+            "no slot of the named chain is eligible now under the seat's fleet order"
+        }
+    };
+    answer(tool, placed, document, "preview", message)
 }
 
-/// The request, refused before any document is read unless it is this mode
-/// alone, typed, exact, startable, for the LSA role and its mode.
-fn intake(arguments: &serde_json::Value) -> Result<Request, Refusal> {
+/// The request and the preview it opts into. Refused before any document is
+/// read unless the value names one preview alone, and the request is typed,
+/// exact, startable, for the LSA role, and carries that preview's evidence
+/// marker.
+fn intake(arguments: &serde_json::Value) -> Result<(Request, Walk), Refusal> {
+    let walk = match arguments
+        .get("named_chain")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some(FIRST_STEP_PREVIEW) => Walk::FirstStep,
+        Some(FLEET_ORDER_V1) => Walk::FleetOrder,
+        _ => return Err(ALONE),
+    };
     let alone = arguments.as_object().is_some_and(|fields| {
         fields
             .iter()
             .all(|(name, value)| name == "named_chain" || value.is_null())
     });
-    if !alone
-        || arguments
-            .get("named_chain")
-            .and_then(serde_json::Value::as_str)
-            != Some("stdin")
-    {
-        return Err(ALONE);
+    if !alone {
+        return Err(match walk {
+            Walk::FirstStep => ALONE,
+            Walk::FleetOrder => ALONE_ORDER,
+        });
     }
     let request = read_request().ok_or(INPUT)?;
     let seat = &request.seat;
@@ -536,13 +765,17 @@ fn intake(arguments: &serde_json::Value) -> Result<Request, Refusal> {
         .into_iter()
         .all(|text| exact(text))
     });
-    if evidence.mode != MODE
+    let (marker, refusal) = match walk {
+        Walk::FirstStep => (MODE, EVIDENCE),
+        Walk::FleetOrder => (PER_ROUTE, EVIDENCE_ORDER),
+    };
+    if evidence.mode != marker
         || !(1..=MAX_ROUTE_HEALTH_AGE_SECONDS).contains(&evidence.max_age_seconds)
         || !stated
     {
-        return Err(EVIDENCE);
+        return Err(refusal);
     }
-    Ok(request)
+    Ok((request, walk))
 }
 
 /// The verified base, the seat's named chain, and the host inputs, each
@@ -571,34 +804,47 @@ fn admit(
     Ok((base, resolution, routes, matrix))
 }
 
-/// What the host says of one first-step slot, through the one host resolver
-/// with no qualification set: anything but this exact slot cannot qualify,
-/// and a slot that cannot keep the role's mode is refused by name.
-fn served(
-    routes: &HostRoutes,
-    base: &FleetSnapshot,
-    matrix: &RuntimeMatrix,
-    slot: &ChainSlot,
-    policy_hash: &ContentHash,
+/// The verified inputs a slot's host route is resolved against.
+struct Hosts<'a> {
+    routes: &'a HostRoutes,
+    base: &'a FleetSnapshot,
+    matrix: &'a RuntimeMatrix,
+    policy_hash: &'a ContentHash,
     as_of: Timestamp,
-) -> Host {
+}
+
+/// What the host says of one slot, through the one host resolver with no
+/// qualification set: anything but this exact slot cannot qualify. On the
+/// first step alone, a slot that cannot keep the role's mode is refused by
+/// name; under a fleet order, so is one whose resolved provider or harness is
+/// not the rule's.
+fn served(hosts: &Hosts<'_>, slot: &ChainSlot, rule: Option<&RouteRule>) -> Host {
     let rung = &slot.route.rung;
-    match routes.resolve(base, rung, matrix, None, as_of) {
+    match hosts
+        .routes
+        .resolve(hosts.base, rung, hosts.matrix, None, hosts.as_of)
+    {
         Ok(route)
             if route.slot == rung.provider.0
                 && route.canonical_model == rung.model.0
                 && route.canonical_effort == rung.effort
                 && route.canonical_vendor == slot.route.vendor
-                && route.policy_hash == *policy_hash =>
+                && route.policy_hash == *hosts.policy_hash =>
         {
-            if keeps_mode(slot, &route.route_provider, &route.route_harness) {
-                Host::Served {
+            let keeps = rule.map_or_else(
+                || keeps_mode(slot, &route.route_provider, &route.route_harness),
+                |rule| rule.provider == route.route_provider && rule.harness == route.route_harness,
+            );
+            match (keeps, rule) {
+                (true, _) => Host::Served {
                     host_route_hash: route.host_route_hash,
-                }
-            } else {
-                Host::Refused {
+                },
+                (false, None) => Host::Refused {
                     rule: MODE_UNSUPPORTED,
-                }
+                },
+                (false, Some(_)) => Host::Refused {
+                    rule: ROUTE_UNSUPPORTED,
+                },
             }
         }
         Ok(_) => Host::Refused {
@@ -622,21 +868,16 @@ fn keeps_mode(slot: &ChainSlot, route_provider: &str, route_harness: &str) -> bo
         && route_harness == MODE_HARNESS
 }
 
-/// The coverage of the one observation of a served slot, and the first way
-/// its proof fails, if any. No observation, or several, is left to the
-/// canonical health to name.
+/// The coverage of `observation`, the one observation of a served slot, and
+/// the first way its proof fails, if any. No observation, or several, is left
+/// to the canonical health to name.
 fn proof(
     slot: &ChainSlot,
     host_route_hash: &ContentHash,
-    health: &RouteHealth,
-    observations: &[Observation],
+    observation: Option<&Observation>,
     identity: &ContentHash,
 ) -> (Option<Coverage>, Option<Unproven>) {
-    let Some(observation) = health
-        .observation_of(&slot.route.rung)
-        .ok()
-        .and_then(|(index, _)| observations.get(index))
-    else {
+    let Some(observation) = observation else {
         return (None, None);
     };
     let ordinals = (slot.route.step, slot.route.sub_step, slot.account_ordinal);
@@ -658,17 +899,15 @@ fn proof(
     };
     (Some(observation.coverage), unproven)
 }
-
 /// The selected slot bound to the one observation that admitted it.
 fn bind<'a>(
     selection: &NamedChainSelection,
-    health: &RouteHealth,
+    health: &ModeHealth,
     evidence: &'a Evidence,
 ) -> Option<Bound<'a>> {
     let slot = selection.selected()?;
     let validity = selection.selected_validity()?;
-    let (index, _) = health.observation_of(&slot.route.rung).ok()?;
-    let observation = evidence.observations.get(index)?;
+    let observation = health.observation(evidence, slot)?;
     Some(Bound {
         step: slot.route.step,
         sub_step: slot.route.sub_step,
@@ -678,7 +917,193 @@ fn bind<'a>(
         account_revision: &observation.account_revision,
         observed_at: validity.observed_at,
         valid_until: validity.valid_until,
+        mode: None,
+        observation_valid_until: None,
     })
+}
+
+/// Under a fleet order, the selected slot bound to the one observation that
+/// admitted it under its rule's mode. It is valid until the earlier of that
+/// observation's last instant and every prerequisite's.
+fn bind_order<'a>(
+    selection: &NamedChainSelection,
+    slots: &[ChainSlot],
+    checks: &[Check<'a>],
+    modes: &BTreeMap<&str, ModeHealth>,
+    evidence: &'a Evidence,
+) -> Option<Bound<'a>> {
+    let slot = selection.selected()?;
+    let check = slots
+        .iter()
+        .position(|candidate| candidate == slot)
+        .and_then(|index| checks.get(index))?;
+    let rule = check.rule?;
+    let validity = check.health.as_ref()?.as_ref().ok()?;
+    let observation = modes.get(rule.mode.as_str())?.observation(evidence, slot)?;
+    Some(Bound {
+        step: slot.route.step,
+        sub_step: slot.route.sub_step,
+        account_ordinal: slot.account_ordinal,
+        host_route_hash: &observation.host_route_hash,
+        revision: &observation.revision,
+        account_revision: &observation.account_revision,
+        observed_at: validity.observed_at,
+        valid_until: check
+            .prerequisites_until
+            .map_or(validity.valid_until, |until| {
+                earlier(until, validity.valid_until)
+            }),
+        mode: Some(&rule.mode),
+        observation_valid_until: Some(validity.valid_until),
+    })
+}
+
+/// Every slot's facts under the seat's fleet order, in chain order. Each slot
+/// is checked against its own domain's rule, host route, proof, and the
+/// canonical health under the rule's mode. A slot the rule does not support
+/// is skipped where it stands, so no ordinal moves and no later slot waits on
+/// it. The conditional slots must be exactly the chain's final step, after at
+/// least one earlier step, and are walked only while every earlier slot's
+/// explicit, fresh exhaustion
+/// is proved; a hard block, doubt or absence is never exhaustion.
+fn order_checks<'a>(
+    slots: &[ChainSlot],
+    order: &'a FleetOrder,
+    modes: &BTreeMap<&str, ModeHealth>,
+    hosts: &Hosts<'_>,
+    evidence: &Evidence,
+    eligibility: &Eligibility,
+    identity: &ContentHash,
+) -> Vec<Check<'a>> {
+    let mut checks: Vec<Check<'a>> = slots
+        .iter()
+        .map(|slot| {
+            let rule = order.rule_for(&slot.domain);
+            let skipped = unsupported(slot, rule);
+            let Some(rule) = rule else {
+                let mut check = Check::of(slot, None, None, identity);
+                check.skipped = skipped;
+                return check;
+            };
+            let mode = modes.get(rule.mode.as_str());
+            let observation = mode.and_then(|mode| mode.observation(evidence, slot));
+            let mut check = Check::of(
+                slot,
+                Some(served(hosts, slot, Some(rule))),
+                observation,
+                identity,
+            );
+            let hard_blocked = slot.blocked.is_some()
+                || eligibility
+                    .unavailable_accounts
+                    .contains(&slot.route.rung.provider.0)
+                || eligibility.excluded_vendors.contains(&slot.route.vendor);
+            let exhaustible = !hard_blocked
+                && skipped.is_none()
+                && matches!(check.host, Some(Host::Served { .. }))
+                && check.unproven.is_none()
+                && matches!(check.coverage, Some(Coverage::Exhausted));
+            check.rule = Some(rule);
+            check.skipped = skipped;
+            check.health = mode.map(|mode| mode.health.admit(&slot.route.rung));
+            check.exhausted_until = mode
+                .filter(|_| exhaustible)
+                .and_then(|mode| mode.health.unavailable_until(&slot.route.rung))
+                .map(|validity| validity.valid_until);
+            check
+        })
+        .collect();
+    let Some(start) = checks.iter().position(Check::conditional) else {
+        return checks;
+    };
+    let group_step = slots.get(start).map(|slot| slot.route.step);
+    let opens_step = start
+        .checked_sub(1)
+        .and_then(|before| slots.get(before))
+        .zip(group_step)
+        .is_some_and(|(before, step)| step > before.route.step);
+    // The group is the whole final step: every slot from its first one on is
+    // conditional and in that one step.
+    let final_step = checks
+        .iter()
+        .zip(slots)
+        .skip(start)
+        .all(|(check, slot)| check.conditional() && Some(slot.route.step) == group_step);
+    let standing = if opens_step && final_step {
+        checks
+            .iter()
+            .take(start)
+            .try_fold(None, |earliest: Option<Timestamp>, check| {
+                check
+                    .exhausted_until
+                    .map(|until| Some(earliest.map_or(until, |before| earlier(before, until))))
+            })
+            .flatten()
+            .ok_or(EXHAUSTION_UNPROVEN)
+    } else {
+        Err(CONDITION_ORDER)
+    };
+    for check in checks
+        .iter_mut()
+        .skip(start)
+        .filter(|check| check.conditional())
+    {
+        match standing {
+            Ok(until) => check.prerequisites_until = Some(until),
+            Err(reason) => {
+                check.skipped.get_or_insert(reason);
+            }
+        }
+    }
+    checks
+}
+
+/// Why the fleet order does not walk `slot`, before any host or evidence is
+/// read: no rule for its exact domain, a provider other than its canonical
+/// one, the evidence marker as a mode, a paid `openrouter/` model, or a free
+/// one declared other than after exhaustion. The harness is the rule's, held
+/// only to the resolved host route and the runtime matrix, never to a fixed
+/// list. A condition is declared, never inferred from a provider, an alias or
+/// an ordinal, and any declared group may be after exhaustion.
+fn unsupported(slot: &ChainSlot, rule: Option<&RouteRule>) -> Option<&'static str> {
+    let Some(rule) = rule else {
+        return Some(ROUTE_UNRULED);
+    };
+    let model = slot.route.rung.model.0.as_str();
+    let openrouter = model
+        .get(..OPENROUTER.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(OPENROUTER));
+    if rule.provider != slot.provider {
+        Some(ROUTE_PROVIDER)
+    } else if rule.mode == PER_ROUTE {
+        Some(ROUTE_MODE)
+    } else if openrouter && !model.ends_with(FREE) {
+        Some(ROUTE_PAID)
+    } else if openrouter && rule.condition != RouteCondition::AfterExhaustion {
+        Some(ROUTE_CONDITION)
+    } else {
+        None
+    }
+}
+
+/// One canonical health per mode the fleet order declares, never one per slot.
+fn mode_healths<'a>(order: &'a FleetOrder, evidence: &Evidence) -> BTreeMap<&'a str, ModeHealth> {
+    let mut modes = BTreeMap::new();
+    for rule in &order.routes {
+        modes
+            .entry(rule.mode.as_str())
+            .or_insert_with(|| ModeHealth::of(evidence, &rule.mode));
+    }
+    modes
+}
+
+/// The earlier of two instants.
+fn earlier(left: Timestamp, right: Timestamp) -> Timestamp {
+    if left.duration_since(right).is_negative() {
+        left
+    } else {
+        right
+    }
 }
 
 /// One request from standard input, refused past [`MAX_REQUEST_BYTES`].

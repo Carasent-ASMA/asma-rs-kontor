@@ -58,7 +58,7 @@ pub const MAX_ROUTES: usize = 64;
 ///
 /// `F04` and `V01`–`V30` are Appendix B of the live-fleet plan, verbatim. `V31`
 /// and `V32` are the schema_version 2 successor's; `L01`–`L03` refuse a
-/// leadership key whose pinned Core Team seat cannot be proved; `N01`–`N08`
+/// leadership key whose pinned Core Team seat cannot be proved; `N01`–`N09`
 /// refuse a named chain opportunity for a durable seat.
 #[allow(
     missing_docs,
@@ -135,6 +135,7 @@ pub mod rule {
     pub const N06: &str = "N06 exactly one durable seat row matches the requested name, workspace, role and model_chain";
     pub const N07: &str = "N07 a named chain is exactly one base chain, even in ASCII case, and no overlay binding names it";
     pub const N08: &str = "N08 every slot of a named chain resolves to one model, domain, account and effort, once, at ordinals that fit";
+    pub const N09: &str = "N09 a durable seat row's selection is one fleet-order-v1 mapping of nonempty routes, each an exactly stated domain, provider, harness and mode with an included or after_exhaustion condition, one per domain even in ASCII case";
 }
 
 use rule::{
@@ -468,7 +469,40 @@ impl RouteHealth {
         }
     }
 
-    fn admit(&self, rung: &ModelRung) -> Result<RouteValidity, ExclusionReason> {
+    /// The validity of the one observation that covers `rung` when it says
+    /// `available`, is not dated after `as_of` and is at most
+    /// `max_age_seconds` old there: the admission every selection shares.
+    ///
+    /// # Errors
+    ///
+    /// Why the route is not admitted: no observation, several, a future or
+    /// stale one, or one that says `unavailable` or `unknown`.
+    pub fn admit(&self, rung: &ModelRung) -> Result<RouteValidity, ExclusionReason> {
+        let observation = self.fresh(rung)?;
+        match observation.state {
+            RouteHealthState::Available => self.validity(observation),
+            RouteHealthState::Unavailable => Err(ExclusionReason::RouteUnavailableNow),
+            RouteHealthState::Unknown => Err(ExclusionReason::RouteHealthUnknown),
+        }
+    }
+
+    /// The validity of the one fresh observation that covers `rung` and says
+    /// `unavailable`: explicit evidence that the route cannot take a seat now.
+    /// No observation, several, a future, stale, `available` or `unknown` one
+    /// is never that evidence.
+    #[must_use]
+    pub fn unavailable_until(&self, rung: &ModelRung) -> Option<RouteValidity> {
+        let observation = self.fresh(rung).ok()?;
+        if observation.state == RouteHealthState::Unavailable {
+            self.validity(observation).ok()
+        } else {
+            None
+        }
+    }
+
+    /// The one observation that covers `rung`, when it is not dated after
+    /// `as_of` and is at most `max_age_seconds` old there.
+    fn fresh(&self, rung: &ModelRung) -> Result<&RouteObservation, ExclusionReason> {
         let (_, observation) = self.observation_of(rung)?;
         let age = self.as_of.duration_since(observation.observed_at);
         if age.is_negative() {
@@ -476,18 +510,19 @@ impl RouteHealth {
         } else if age > SignedDuration::from_secs(i64::from(self.max_age_seconds)) {
             Err(ExclusionReason::RouteHealthStale)
         } else {
-            match observation.state {
-                RouteHealthState::Available => Ok(RouteValidity {
-                    observed_at: observation.observed_at,
-                    valid_until: observation
-                        .observed_at
-                        .checked_add(SignedDuration::from_secs(i64::from(self.max_age_seconds)))
-                        .map_err(|_| ExclusionReason::RouteHealthUnknown)?,
-                }),
-                RouteHealthState::Unavailable => Err(ExclusionReason::RouteUnavailableNow),
-                RouteHealthState::Unknown => Err(ExclusionReason::RouteHealthUnknown),
-            }
+            Ok(observation)
         }
+    }
+
+    /// From `observation`'s instant to `max_age_seconds` after it.
+    fn validity(&self, observation: &RouteObservation) -> Result<RouteValidity, ExclusionReason> {
+        Ok(RouteValidity {
+            observed_at: observation.observed_at,
+            valid_until: observation
+                .observed_at
+                .checked_add(SignedDuration::from_secs(i64::from(self.max_age_seconds)))
+                .map_err(|_| ExclusionReason::RouteHealthUnknown)?,
+        })
     }
 }
 
@@ -592,6 +627,11 @@ pub struct DurableSeat {
     pub decided_by: String,
     /// When that was decided, as declared.
     pub date: String,
+    /// The fleet order this seat opts into, when its row selects one. A row
+    /// without it keeps the original grammar. A requested constraint only, it
+    /// grants nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<FleetOrder>,
 }
 
 impl DurableSeat {
@@ -618,6 +658,76 @@ impl DurableSeat {
     }
 }
 
+/// The only fleet order grammar version.
+pub const FLEET_ORDER_V1: &str = "fleet-order-v1";
+
+/// A durable seat's opt-in to walking its whole named chain under one rule
+/// per exact domain. It is a requested constraint, never authority: every
+/// slot still needs its host route, evidence and every check, and nothing
+/// here launches, funds or authorizes anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct FleetOrder {
+    /// The grammar version, exactly [`FLEET_ORDER_V1`].
+    pub version: String,
+    /// One rule per exact domain, in any order; the chain keeps its own.
+    pub routes: Vec<RouteRule>,
+}
+
+/// What every slot of one exact domain requires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct RouteRule {
+    /// The exact policy domain the rule applies to.
+    pub domain: String,
+    /// The provider that both the slot's canonical domain and its resolved
+    /// host route must name.
+    pub provider: String,
+    /// The working harness the resolved host route must name.
+    pub harness: String,
+    /// The actual permission mode the route's evidence must be observed under.
+    pub mode: String,
+    /// When a slot of the domain may be walked.
+    pub condition: RouteCondition,
+}
+
+/// When a fleet order walks a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteCondition {
+    /// In chain order, on included coverage.
+    Included,
+    /// Only once every earlier slot's exhaustion is explicitly proved.
+    AfterExhaustion,
+}
+
+impl FleetOrder {
+    /// The rule for exactly `domain`, if the order states one.
+    #[must_use]
+    pub fn rule_for(&self, domain: &str) -> Option<&RouteRule> {
+        self.routes.iter().find(|rule| rule.domain == domain)
+    }
+
+    /// Version v1, at least one route, every text stated exactly, and one rule
+    /// per domain even in ASCII case.
+    fn is_well_formed(&self) -> bool {
+        self.version == FLEET_ORDER_V1
+            && !self.routes.is_empty()
+            && self.routes.iter().enumerate().all(|(index, rule)| {
+                [&rule.domain, &rule.provider, &rule.harness, &rule.mode]
+                    .into_iter()
+                    .map(String::as_str)
+                    .all(is_stated_text)
+                    && !self
+                        .routes
+                        .iter()
+                        .take(index)
+                        .any(|earlier| earlier.domain.eq_ignore_ascii_case(&rule.domain))
+            })
+    }
+}
 /// One slot of a named chain: every account of every model entry, blocked
 /// ones included, at its original ordinals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -860,8 +970,10 @@ impl FleetSnapshot {
     /// # Errors
     ///
     /// [`FleetError::Invalid`] naming the first failed rule, checked in the
-    /// order `N01`–`N03` and `N07` for the overlay, `N04`–`N06` for the
-    /// declaration, `N07` for the chain and `N08` for its slots.
+    /// order `N01`–`N03` and `N07` for the overlay; `N04`, then `N09` and
+    /// `N05` row by row, then `N06` for the declaration; `N07` for the chain
+    /// and `N08` for its slots. A row's `selection`, when present, is one
+    /// requested fleet order; it grants nothing.
     pub fn named_chain(
         &self,
         overlay: PinnedDocument<'_>,
@@ -1009,6 +1121,15 @@ fn durable_seat(
         .ok_or_else(malformed)?;
     let mut seats: Vec<DurableSeat> = Vec::with_capacity(rows.len());
     for row in rows {
+        // A selection is checked on its own: an explicit null, an unknown
+        // field, another version, a blank text or an ambiguous domain is
+        // refused by its own rule. A row without one keeps the original grammar.
+        if let Some(selection) = row.get("selection") {
+            let order: Option<FleetOrder> = serde_yaml_ng::from_value(selection.clone()).ok();
+            if !order.as_ref().is_some_and(FleetOrder::is_well_formed) {
+                return Err(invalid(rule::N09));
+            }
+        }
         let seat: DurableSeat = serde_yaml_ng::from_value(row.clone()).map_err(|_| malformed())?;
         // A name is a seat's identity across the whole roster, whatever its
         // workspace or role, and a repeat is refused before any row is matched.

@@ -606,3 +606,347 @@ fn an_unsupported_harness_is_passed_over_for_the_next_paseo_account() {
     );
     assert_eq!(ordinals(&body["bound"]), json!([1, 2, 2]));
 }
+
+// Fleet order chain, all synthetic: `sol` on `codex-a` (paseo), `opus` on
+// `claude-a` (paseo), `kimi` on `opencode-a` then `opencode-b` (opencode), and
+// a free `openrouter/` model on `opencode-c` as the final step.
+const ORDER_BASE: &str = "schema_version: 2\n\
+    domains:\n  codex: { provider: codex, accounts: [codex-a] }\n  claude: { provider: claude, accounts: [claude-a] }\n  opencode: { provider: opencode, accounts: [opencode-a, opencode-b] }\n  openrouter: { provider: opencode, accounts: [opencode-c] }\n\
+    models:\n  sol: { domain: codex, id: sol, vendor: openai, efforts: [xhigh], vision: true, calibrated: true }\n  opus: { domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [xhigh], vision: true, calibrated: true }\n  kimi: { domain: opencode, id: kimi, vendor: moonshot, efforts: [xhigh], vision: true, calibrated: true }\n  free: { domain: openrouter, id: 'openrouter/zeta:free', vendor: zeta, efforts: [xhigh], vision: true, calibrated: true }\n\
+    chains:\n  lsa-direct:\n    - [sol@xhigh]\n    - [opus@xhigh]\n    - [kimi@xhigh]\n    - [free@xhigh]\n\
+    bindings:\n  team/01936f5a-0000-7000-8000-000000000102/implement: lsa-direct\n";
+const RULE_CODEX: &str =
+    "domain: codex, provider: codex, harness: paseo, mode: auto-review, condition: included";
+const RULE_CLAUDE: &str =
+    "domain: claude, provider: claude, harness: paseo, mode: auto, condition: included";
+const RULE_OPENCODE: &str =
+    "domain: opencode, provider: opencode, harness: opencode, mode: build, condition: included";
+const RULE_FREE: &str = "domain: openrouter, provider: opencode, harness: opencode, mode: build, condition: after_exhaustion";
+const ROUTES: [&str; 4] = [RULE_CODEX, RULE_CLAUDE, RULE_OPENCODE, RULE_FREE];
+
+/// A declaration whose `lsa-a` row selects `routes` under fleet-order-v1 and
+/// whose `lsa-b` row selects nothing.
+fn ordered_declaration(routes: &[&str]) -> String {
+    let routes: String = routes
+        .iter()
+        .map(|rule| format!("        - {{ {rule} }}\n"))
+        .collect();
+    format!(
+        "owner: synthetic\ndurable_seats:\n  - name: lsa-a\n    workspace: LSA\n    role: LSA\n    model_chain: lsa-direct\n    skill: delivery\n    decided_by: operator\n    date: '2026-12-01'\n    selection:\n      version: fleet-order-v1\n      routes:\n{routes}  - {{ name: lsa-b, workspace: LSA, role: LSA, model_chain: lsa-direct, skill: delivery, decided_by: operator, date: '2026-12-01' }}\n"
+    )
+}
+
+/// A synthetic offline host for the fleet order chain: every account on its
+/// domain's provider and harness, serving its domain's one model.
+fn order_host() -> String {
+    let accounts = [
+        ("codex-a", "codex", "paseo", "sol", "sol"),
+        ("claude-a", "claude", "paseo", "opus", "claude-opus-5"),
+        ("opencode-a", "opencode", "opencode", "kimi", "kimi"),
+        ("opencode-b", "opencode", "opencode", "kimi", "kimi"),
+        (
+            "opencode-c",
+            "opencode",
+            "opencode",
+            "free",
+            "openrouter/zeta:free",
+        ),
+    ];
+    let mut yaml = String::from("schema_version: 1\nprovider_accounts:\n");
+    for (slot, provider, harness, alias, id) in accounts {
+        yaml.push_str(&format!(
+            "  {slot}:\n    provider: {provider}\n    harness: {harness}\n    native_alias: placeholder-{slot}\n    credential: keychain:placeholder-{slot}\n    serves:\n      {alias}: '{id}'\n"
+        ));
+    }
+    yaml.push_str("routes:\n  codex: [codex-a]\n  claude: [claude-a]\n  opencode: [opencode-a, opencode-b]\n  openrouter: [opencode-c]\n");
+    yaml
+}
+
+/// The `lsa-a` fleet order request against the chain above, with per-route
+/// evidence.
+fn order_request(declaration: &str, observations: &[Value]) -> Value {
+    let pairs = matrix(&[
+        ("paseo", "codex"),
+        ("paseo", "claude"),
+        ("opencode", "opencode"),
+    ]);
+    let ask = request("lsa-a", &order_host(), observations);
+    let ask = with(&ask, &["documents", "base"], document(ORDER_BASE));
+    let ask = with(&ask, &["documents", "declaration"], document(declaration));
+    let ask = with(&ask, &["documents", "runtime_matrix"], document(&pairs));
+    with(&ask, &["evidence", "mode"], json!("per-route"))
+}
+
+fn ordered(root: &Path, request: &Value) -> (i32, Value) {
+    let arguments = [
+        "--tier",
+        "operator",
+        "fleet-policy-resolve",
+        "--named-chain",
+        "fleet-order-v1",
+    ];
+    run(root, &arguments, request)
+}
+
+/// The blocked fleet order preview with no evidence.
+fn order_discover(root: &Path, declaration: &str) -> Value {
+    let (status, out) = ordered(root, &order_request(declaration, &[]));
+    assert_eq!((status, out["status"].as_u64()), (3, Some(409)), "{out}");
+    out["body"]["preview"].clone()
+}
+
+/// An observation of slot `index` under `mode`, bound to `preview`.
+fn noted(
+    preview: &Value,
+    index: usize,
+    mode: &str,
+    at: &str,
+    state: &str,
+    coverage: &str,
+) -> Value {
+    let observed = with(&seen(preview, index, at, coverage), &["mode"], json!(mode));
+    with(&observed, &["state"], json!(state))
+}
+
+/// Fresh, explicit exhaustion of slot `index` under `mode`.
+fn exhausted(preview: &Value, index: usize, mode: &str, at: &str) -> Value {
+    noted(preview, index, mode, at, "unavailable", "exhausted")
+}
+
+#[test]
+fn fleet_order_needs_the_value_and_a_marked_row_together() {
+    let root = tempfile::tempdir().expect("state root");
+    let declaration = ordered_declaration(&ROUTES);
+    let preview = order_discover(root.path(), &declaration);
+    assert_eq!(
+        json!([
+            preview["fleet_order"]["version"],
+            preview["native_actuation_authorized"]
+        ]),
+        json!(["fleet-order-v1", false])
+    );
+    let marked = order_request(&declaration, &[]);
+    let first_step_marker = with(&marked, &["evidence", "mode"], json!("auto-review"));
+    let nulled = document(
+        "owner: synthetic\ndurable_seats:\n  - { name: lsa-a, workspace: LSA, role: LSA, model_chain: lsa-direct, skill: delivery, decided_by: operator, date: '2026-12-01', selection: null }\n",
+    );
+    let order = [
+        "--tier",
+        "operator",
+        "fleet-policy-resolve",
+        "--named-chain",
+        "fleet-order-v1",
+    ];
+    let stdin = [
+        "--tier",
+        "operator",
+        "fleet-policy-resolve",
+        "--named-chain",
+        "stdin",
+    ];
+    let cases: [(&[&str], Value, &str); 4] = [
+        (
+            &order,
+            with(&marked, &["seat", "name"], json!("lsa-b")),
+            "named_chain_version",
+        ),
+        (&stdin, first_step_marker.clone(), "named_chain_version"),
+        (&order, first_step_marker, "named_chain_evidence"),
+        (
+            &order,
+            with(&marked, &["documents", "declaration"], nulled),
+            rule::N09,
+        ),
+    ];
+    for (arguments, ask, expected) in cases {
+        let (status, out) = run(root.path(), arguments, &ask);
+        assert_eq!(
+            (status, out["rule"].as_str()),
+            (2, Some(expected)),
+            "{arguments:?}: {out}"
+        );
+    }
+}
+
+#[test]
+fn fleet_order_walks_past_an_exhausted_step_and_a_conflicting_harness_to_another_mode() {
+    let root = tempfile::tempdir().expect("state root");
+    let conflicting = RULE_CLAUDE.replace("harness: paseo", "harness: opencode");
+    let declaration = ordered_declaration(&[RULE_CODEX, &conflicting, RULE_OPENCODE, RULE_FREE]);
+    let preview = order_discover(root.path(), &declaration);
+    let derived: Vec<Value> = slots(&preview).iter().map(ordinals).collect();
+    assert_eq!(
+        Value::from(derived),
+        json!([[1, 1, 1], [2, 1, 1], [3, 1, 1], [3, 2, 2], [4, 1, 1]])
+    );
+    assert_eq!(
+        preview["slots"][1]["host"]["refused"]["rule"],
+        "named_chain_route_unsupported"
+    );
+    let third = &preview["slots"][2];
+    assert_eq!(
+        json!([
+            third["requires"]["harness"],
+            third["requires"]["mode"],
+            third["later_step"]
+        ]),
+        json!(["opencode", "build", false])
+    );
+    let observed = [
+        exhausted(&preview, 0, "auto-review", FRESH),
+        noted(&preview, 2, "build", FRESH, "available", "included"),
+    ];
+    let (status, out) = ordered(root.path(), &order_request(&declaration, &observed));
+    assert_eq!(status, 0, "{out}");
+    let body = &out["body"];
+    assert_eq!(ordinals(&body["bound"]), json!([3, 1, 1]));
+    let unverified = &body["fleet_order"];
+    assert_eq!(
+        json!([
+            body["bound"]["mode"],
+            body["native_actuation_authorized"],
+            unverified["effective_placement_verified"],
+            unverified["safeguards_verified"],
+        ]),
+        json!(["build", false, false, false])
+    );
+    assert_eq!(
+        json!([body["slots"][0]["excluded"], body["slots"][1]["excluded"]]),
+        json!([
+            reason(ExclusionReason::AccountUnavailableNow),
+            reason(ExclusionReason::RouteUnavailableNow),
+        ])
+    );
+    assert!(
+        !out.to_string().contains("placeholder-"),
+        "no host alias or reference"
+    );
+}
+
+#[test]
+fn fleet_order_counts_only_included_exact_evidence_under_the_declared_mode() {
+    let root = tempfile::tempdir().expect("state root");
+    let declaration = ordered_declaration(&ROUTES);
+    let preview = order_discover(root.path(), &declaration);
+    let first = |mode, coverage| noted(&preview, 2, mode, FRESH, "available", coverage);
+    let included = first("build", "included");
+    let cases = [
+        (
+            "metered",
+            first("build", "metered"),
+            ExclusionReason::RouteUnavailableNow,
+        ),
+        (
+            "unknown coverage",
+            first("build", "unknown"),
+            ExclusionReason::RouteHealthUnknown,
+        ),
+        (
+            "another mode",
+            first("auto-review", "included"),
+            ExclusionReason::RouteUnobserved,
+        ),
+        (
+            "moved ordinals",
+            with(&included, &["sub_step"], json!(2)),
+            ExclusionReason::RouteHealthUnknown,
+        ),
+        (
+            "another source",
+            with(&included, &["source_identity"], json!("0".repeat(64))),
+            ExclusionReason::RouteHealthUnknown,
+        ),
+    ];
+    for (case, observation, excluded) in cases {
+        let observed = [
+            observation,
+            noted(&preview, 3, "build", FRESH, "available", "included"),
+        ];
+        let (status, out) = ordered(root.path(), &order_request(&declaration, &observed));
+        assert_eq!(status, 0, "{case}: {out}");
+        assert_eq!(ordinals(&out["body"]["bound"]), json!([3, 2, 2]), "{case}");
+        assert_eq!(
+            out["body"]["slots"][2]["excluded"],
+            reason(excluded),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn a_free_final_step_walks_only_after_fresh_explicit_exhaustion() {
+    let root = tempfile::tempdir().expect("state root");
+    let declaration = ordered_declaration(&ROUTES);
+    let preview = order_discover(root.path(), &declaration);
+    let prerequisites = [
+        exhausted(&preview, 0, "auto-review", "2026-12-15T09:59:10Z"),
+        exhausted(&preview, 1, "auto", FRESH),
+        exhausted(&preview, 2, "build", FRESH),
+        exhausted(&preview, 3, "build", FRESH),
+    ];
+    let free = noted(
+        &preview,
+        4,
+        "build",
+        "2026-12-15T09:59:40Z",
+        "available",
+        "included",
+    );
+    let observe = |second: &[Value]| {
+        [
+            &prerequisites[..1],
+            second,
+            &prerequisites[2..],
+            std::slice::from_ref(&free),
+        ]
+        .concat()
+    };
+    let ask = order_request(&declaration, &observe(&prerequisites[1..2]));
+    let (status, out) = ordered(root.path(), &ask);
+    assert_eq!(status, 0, "{out}");
+    let body = &out["body"];
+    assert_eq!(ordinals(&body["bound"]), json!([4, 1, 1]));
+    assert_eq!(
+        body["slots"][4]["requires"]["condition"],
+        "after_exhaustion"
+    );
+    // The earliest prerequisite bounds the proposal, before the free route's
+    // own evidence would expire.
+    assert_eq!(
+        body["bound"]["valid_until"],
+        body["slots"][0]["exhausted_until"]
+    );
+    assert_ne!(
+        body["bound"]["valid_until"],
+        body["bound"]["observation_valid_until"]
+    );
+    let stale = [with(&prerequisites[1], &["observed_at"], json!(STALE))];
+    let metered = [with(&prerequisites[1], &["coverage"], json!("metered"))];
+    for (case, second) in [
+        ("stale", &stale[..]),
+        ("omitted", &[][..]),
+        ("metered", &metered[..]),
+    ] {
+        let (status, out) = ordered(root.path(), &order_request(&declaration, &observe(second)));
+        assert_eq!(
+            (status, out["body"]["code"].as_str()),
+            (3, Some("placement_blocked")),
+            "{case}: {out}"
+        );
+        let skipped = &out["body"]["preview"]["slots"][4]["skipped"];
+        assert_eq!(skipped, "named_chain_exhaustion_unproven", "{case}");
+    }
+    // An after-exhaustion group spread over two steps never walks.
+    let spread_rule = RULE_OPENCODE.replace("included", "after_exhaustion");
+    let spread = ordered_declaration(&[RULE_CODEX, RULE_CLAUDE, &spread_rule, RULE_FREE]);
+    let preview = order_discover(root.path(), &spread);
+    let skipped: Vec<Value> = slots(&preview)
+        .iter()
+        .map(|slot| slot["skipped"].clone())
+        .collect();
+    let order = "named_chain_condition_order";
+    assert_eq!(
+        Value::from(skipped),
+        json!([null, null, order, order, order])
+    );
+}
