@@ -421,6 +421,82 @@ fn an_observer_is_forbidden_on_the_pre_start_path() {
 }
 
 #[test]
+fn an_impossible_binding_key_is_refused_under_v32_before_any_read() {
+    let empty = tempfile::tempdir().expect("state root");
+    let observations = [seen(SOL, FRESH, "included", "read-1")];
+    let roster = "0".repeat(64);
+    let short = format!("leadership/{}/lsa", "0".repeat(63));
+    let nonhex = format!("leadership/{}/lsa", "z".repeat(64));
+    let no_slot = format!("leadership/{roster}/");
+    let bad_slot = format!("leadership/{roster}/lsa!");
+    let four_parts = format!("leadership/{roster}/lsa/x");
+    for key in [
+        "bad-family",
+        "bad-family/x/y",
+        "team",
+        "team/x",
+        "team//verify",
+        "team/x/",
+        "team/x/y/z",
+        "team/x y/slot",
+        "committee/x",
+        "committee//seat",
+        "committee/x/y/z",
+        "advisor",
+        "advisor/",
+        "advisor/x/y",
+        "leadership",
+        "leadership/lsa",
+        short.as_str(),
+        nonhex.as_str(),
+        no_slot.as_str(),
+        bad_slot.as_str(),
+        four_parts.as_str(),
+    ] {
+        let mut document = intent("unread", &observations);
+        document["binding_key"] = json!(key);
+        let answer = run_as(empty.path(), "admin", key, "stdin", &[], &document);
+        assert_refused_by(&answer, kontor_fleet::rule::V32);
+    }
+    let entries = std::fs::read_dir(empty.path())
+        .expect("the state root")
+        .count();
+    assert_eq!(entries, 0, "nothing was written");
+}
+
+#[test]
+fn a_well_formed_binding_key_passes_the_shape_check() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [seen(SOL, FRESH, "included", "read-1")];
+    let at = |key: &str| {
+        let mut document = intent(&hash, &observations);
+        document["binding_key"] = json!(key);
+        run_as(realm.path(), "admin", key, "stdin", &[], &document)
+    };
+    let leadership = realm.leadership("lsa");
+    for key in [leadership.as_str(), TEAM] {
+        let (status, document) = at(key);
+        assert_eq!(status, 0, "{document}");
+        assert_eq!(
+            document["body"]["selection"]["provenance"]["binding_key"],
+            key
+        );
+        assert_eq!(document["body"]["selection"]["selected"]["step"], 1);
+    }
+    for key in [
+        "team/unbound/slot",
+        "committee/unbound/seat",
+        "advisor/unbound",
+    ] {
+        let (status, document) = at(key);
+        assert_ne!(status, 0, "{document}");
+        assert_eq!(document["code"], "not_found", "{document}");
+        assert_ne!(document["rule"], kontor_fleet::rule::V32, "{document}");
+    }
+}
+
+#[test]
 fn other_modes_and_other_evidence_sources_are_refused() {
     let realm = Realm::aligned();
     let document = intent("unread", &[]);

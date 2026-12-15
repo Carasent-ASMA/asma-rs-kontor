@@ -48,6 +48,11 @@ const INPUT: Refusal = (
     "prestart_input",
     "send one JSON pending role intent of at most 128 KiB on standard input, naming the --binding-key, with every id, revision and mode non-blank and without surrounding whitespace, and every time stated",
 );
+/// The binding key has a shape no policy can bind; the rule is the fleet's.
+const KEY: Refusal = (
+    kontor_fleet::rule::V32,
+    "name a binding key shaped team/<template>/<slot>, committee/<template>/<seat>, advisor/<profile> or leadership/<core-team-revision-hash>/<role-slot-id>",
+);
 /// The intent's boundary does not allow a start.
 const BOUNDARY: Refusal = (
     "prestart_boundary",
@@ -376,6 +381,9 @@ fn intake(arguments: &serde_json::Value) -> Result<Request, Refusal> {
         || !exact(&intent.policy_hash)
     {
         return Err(INPUT);
+    }
+    if !kontor_fleet::is_binding_key_shape(&intent.binding_key) {
+        return Err(KEY);
     }
     if !intent.boundary.startable() {
         return Err(BOUNDARY);

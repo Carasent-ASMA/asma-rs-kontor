@@ -192,6 +192,17 @@ impl Schema {
     }
 }
 
+/// Whether `key` has a shape a schema version 2 policy accepts as a binding
+/// key: `team/<template>/<slot>`, `committee/<template>/<seat>`,
+/// `advisor/<profile>` or `leadership/<core-team-revision-hash>/<role-slot-id>`.
+///
+/// Pure: it reads no policy and says nothing about whether any policy binds
+/// `key`. No schema version 1 or 2 policy can bind a key it refuses.
+#[must_use]
+pub fn is_binding_key_shape(key: &str) -> bool {
+    Schema::V2.accepts_key(key)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FleetDocument {
