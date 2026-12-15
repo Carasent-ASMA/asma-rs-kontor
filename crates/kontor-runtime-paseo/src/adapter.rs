@@ -4823,12 +4823,18 @@ impl PaseoAdapter {
     /// Separate from [`RuntimeAdapter::launch`] so one place decides what a
     /// failure costs: every `?` here happens after the seat was claimed, and all
     /// of them are answered by the single release at the call site.
+    ///
+    /// `frame_effect` is raised while a frame delivery seat this launch may own
+    /// exists unbound: from a proved earlier seat or a returned create until it
+    /// is bound and occupied. Only a compensation read back terminal lowers it
+    /// again. The call site holds the claim while it is raised.
     async fn launch_admitted(
         &self,
         request: &LaunchRequest,
         declared: &RuntimeCapabilities,
         generation: u64,
         posture: &crate::posture::SeatPosture,
+        frame_effect: &mut bool,
     ) -> RuntimeResult<LaunchOutcome> {
         let expected_existing_native_id = request.expected_existing_native_id();
         let adoption_only = expected_existing_native_id.is_some();
@@ -4989,6 +4995,9 @@ impl PaseoAdapter {
         if let (Some(agent), Some(delivery)) = (recovered.as_ref(), delivery.as_ref()) {
             self.prove_prior_delivery(delivery, agent, &live_slot)
                 .await?;
+            // This launch's own seat now exists unbound: every refusal until it
+            // is bound and occupied holds the claim.
+            *frame_effect = true;
         }
 
         // Capacity means processes executing now, not persistent seat
@@ -5075,8 +5084,13 @@ impl PaseoAdapter {
             // and every placement rule is decided from a session readback.
             (Some(agent), None) => self.fetch_agent(&agent.id).await?,
             // One create carrying permission, MCP, prompt and message id, and the
-            // snapshot it answers with is what the seat is judged from.
-            (None, Some(delivery)) => self.create_frame_seat(delivery).await?,
+            // snapshot it answers with is what the seat is judged from. Once it
+            // returns, the seat exists unbound until it is bound and occupied.
+            (None, Some(delivery)) => {
+                let agent = self.create_frame_seat(delivery).await?;
+                *frame_effect = true;
+                agent
+            }
             (None, None) => {
                 let native_id = match self.transport.run(&command).await {
                     Ok(output) => {
@@ -5127,6 +5141,9 @@ impl PaseoAdapter {
         if let Err(invalid) = verdict {
             if delivery.is_some() {
                 self.compensate_invalid_seat(&agent.id).await?;
+                // Read back terminal: no seat of this launch is left, so its
+                // refusal releases the claim.
+                *frame_effect = false;
             }
             return Err(invalid);
         }
@@ -9087,24 +9104,29 @@ impl RuntimeAdapter for PaseoAdapter {
             state.generation
         };
 
+        let mut frame_effect = false;
         let outcome = self
-            .launch_admitted(request, &declared, generation, &posture)
+            .launch_admitted(request, &declared, generation, &posture, &mut frame_effect)
             .await;
         // A failed launch gives the seat back — except when it is not known
         // whether a native seat exists. Releasing there would let the next
         // attempt claim the slot and create a *second* agent for the same run,
         // which is the one outcome the reconciliation claim exists to prevent.
-        // The claim is held until a census can settle it.
-        if matches!(
-            outcome,
-            Err(RuntimeError::DeliveryConfirmationUnknown { .. })
-        ) {
-            return outcome;
+        // The claim is held until a census can settle it. A frame delivery seat
+        // this launch may own that is not yet bound is exactly that, whichever
+        // later step refused, so that refusal is held as unknown; a precise
+        // unknown is kept as it came.
+        match outcome {
+            Ok(outcome) => Ok(outcome),
+            Err(unknown @ RuntimeError::DeliveryConfirmationUnknown { .. }) => Err(unknown),
+            Err(_) if frame_effect => Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "a frame delivery seat this launch may own exists unbound and a later step refused; the claim is held until a census settles it",
+            }),
+            Err(error) => {
+                self.lock().admissions.release(request);
+                Err(error)
+            }
         }
-        if outcome.is_err() {
-            self.lock().admissions.release(request);
-        }
-        outcome
     }
 
     async fn resume(&self, request: &ResumeRequest) -> RuntimeResult<ControlPlaneObservation> {
