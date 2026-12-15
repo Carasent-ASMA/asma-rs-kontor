@@ -7082,7 +7082,7 @@ pub static REGISTRY: &[ToolSpec] = &[
                 "named_chain",
                 Place::Body,
                 ArgType::Text,
-                "Named chain preview, opt-in and alone: the value stdin reads one request from standard input (at most 2 MiB of JSON: the base policy, overlay, durable seat declaration, host and runtime matrix, each as its own exact YAML beside its lowercase SHA-256 pin, and first-step route evidence) and answers a first-step proposal for one declared durable LSA seat that never authorizes a start. Refuses every other argument and reads no activation.",
+                "Named chain preview, opt-in and alone. The value stdin reads one request from standard input (at most 2 MiB of JSON: the base policy, overlay, durable seat declaration, host and runtime matrix, each as its own exact YAML beside its lowercase SHA-256 pin, and route evidence) and answers a first-step proposal for one declared durable LSA seat. The value fleet-order-v1 reads the same request with per-route evidence, and walks the whole chain in policy order under the per-domain rules the seat's declaration row selects. Either answer is a proposal that never authorizes a start and verifies no effective placement. Refuses every other argument and reads no activation.",
             ),
             opt(
                 "unavailable_accounts",
