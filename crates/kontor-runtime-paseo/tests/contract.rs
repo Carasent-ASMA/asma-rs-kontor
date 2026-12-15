@@ -1472,6 +1472,114 @@ fn created_answer(agent: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "status": "agent_created", "agent": agent["agent"] })
 }
 
+/// The slot census answer listing exactly `agents`.
+fn listing(agents: &[&serde_json::Value]) -> serde_json::Value {
+    let mut listed = v(AGENT_LIST_IMPLEMENT);
+    listed["entries"] = agents
+        .iter()
+        .map(|agent| serde_json::json!({ "agent": agent["agent"] }))
+        .collect();
+    listed
+}
+
+/// A second admission for the standard slot, for another run: whether it is
+/// granted an authority, or the refusal itself.
+async fn readmission(plane: &Plane) -> Result<bool, RuntimeError> {
+    let outcome = plane
+        .adapter
+        .admit_launch(&AdmissionRequest {
+            slot: RoleSlotKey::new(team_run(), slot("implement-a")),
+            agent_run_id: run(RUN_QA),
+            binding_id: RuntimeBindingId::generate(),
+            replaces: None,
+            requested_at: at("2026-08-10T09:05:00Z"),
+        })
+        .await?;
+    Ok(outcome.into_authority().is_ok())
+}
+
+/// Whether a second admission for the standard slot is refused because a
+/// launch into it is still in flight, so the claim of an unresolved launch is
+/// still held. Any other answer, an unrelated refusal included, is not.
+async fn slot_is_held(plane: &Plane) -> bool {
+    matches!(
+        readmission(plane).await,
+        Err(RuntimeError::SlotAlreadyAdmitted { rule }) if rule.contains("already in flight")
+    )
+}
+
+/// A launch whose own frame seat may exist unbound held exactly its claim: it
+/// refused with that unknown, the checkpoint keeps only this launch's claim by
+/// slot, run and binding with nothing bound or occupied for it, and only then
+/// is a second admission refused as in flight.
+async fn assert_unbound_claim_held(
+    plane: &Plane,
+    error: &RuntimeError,
+    agent_run_id: AgentRunId,
+    binding_id: RuntimeBindingId,
+    case: &str,
+) {
+    assert!(
+        matches!(error, RuntimeError::DeliveryConfirmationUnknown { rule }
+            if rule.contains("exists unbound")),
+        "{case}: held as unknown: {error:?}"
+    );
+    let checkpoint = plane.adapter.checkpoint();
+    assert!(
+        matches!(checkpoint.claims.as_slice(), [claim]
+            if claim.slot == RoleSlotKey::new(team_run(), slot("implement-a"))
+                && claim.agent_run_id == agent_run_id
+                && claim.binding_id == binding_id),
+        "{case}: exactly this launch's claim: {:?}",
+        checkpoint.claims
+    );
+    assert!(
+        !checkpoint
+            .bindings
+            .iter()
+            .any(|snapshot| snapshot.agent_run_id() == agent_run_id),
+        "{case}: nothing was bound"
+    );
+    assert!(checkpoint.seats.is_empty(), "{case}: no seat was occupied");
+    assert!(
+        slot_is_held(plane).await,
+        "{case}: a second admission is refused as in flight"
+    );
+}
+
+/// The launch's claim became its bound seat.
+fn assert_claim_bound(plane: &Plane, agent_run_id: AgentRunId, case: &str) {
+    let checkpoint = plane.adapter.checkpoint();
+    assert!(
+        checkpoint.claims.is_empty(),
+        "{case}: no claim is left in flight"
+    );
+    assert!(
+        checkpoint
+            .bindings
+            .iter()
+            .any(|snapshot| snapshot.agent_run_id() == agent_run_id),
+        "{case}: the run is bound"
+    );
+}
+
+/// No create, prompt or compensation reached the daemon.
+fn assert_no_effect(plane: &Plane, case: &str) {
+    for rpc in [
+        "rpc create_agent_request",
+        "rpc agent.create.request",
+        "rpc send_agent_message_request",
+        "rpc archive_agent_request",
+    ] {
+        assert_eq!(
+            plane.daemon.count(rpc),
+            0,
+            "{case}: {rpc} after {:?}",
+            plane.daemon.calls()
+        );
+    }
+}
+
 /// Build one OpenCode launch request against a plane.
 async fn opencode_launch_in_slot(
     plane: &Plane,
@@ -2254,6 +2362,465 @@ async fn a_matching_agent_without_its_first_turn_is_not_adopted() {
         0,
         "nor is a seat we cannot account for archived"
     );
+}
+
+/// An exact-intent seat an earlier attempt left is not adopted on labels. Each
+/// observation that does not prove its original first turn holds the claim
+/// with no create, prompt or compensation: an absent turn, a non-user echo, an
+/// empty history, a changed epoch label without the turn, a truncated history,
+/// a declared gap, reset or stale cursor, a page for another agent or in
+/// another projection beside the matching turn, and a failed read.
+#[tokio::test]
+async fn an_earlier_exact_seat_without_its_proved_first_turn_holds_the_claim() {
+    type Page = fn(&str) -> Option<serde_json::Value>;
+    /// The matching turn on a page that declares `flag`.
+    fn flagged(id: &str, flag: &str) -> Option<serde_json::Value> {
+        let mut page = first_turn_page(Some(id));
+        page[flag] = serde_json::json!(true);
+        Some(page)
+    }
+    const DECLARED: &str = "declares a reset, a stale cursor or dropped entries";
+    let cases: [(&str, Page, &str); 11] = [
+        (
+            "absent",
+            |_| Some(first_turn_page(None)),
+            "never told anything",
+        ),
+        (
+            "non-user echo",
+            |id| {
+                let mut page = first_turn_page(Some(id));
+                page["entries"][0]["item"]["type"] = serde_json::json!("assistant_message");
+                Some(page)
+            },
+            "never told anything",
+        ),
+        (
+            "empty",
+            |_| {
+                let mut page = first_turn_page(None);
+                page["entries"] = serde_json::json!([]);
+                Some(page)
+            },
+            "never told anything",
+        ),
+        (
+            "changed epoch label alone, without the turn",
+            |_| {
+                let mut page = first_turn_page(None);
+                page["epoch"] = serde_json::json!("another-epoch");
+                Some(page)
+            },
+            "never told anything",
+        ),
+        (
+            "truncated",
+            |_| {
+                let mut page = first_turn_page(None);
+                page["hasOlder"] = serde_json::json!(true);
+                page["startCursor"] = serde_json::Value::Null;
+                Some(page)
+            },
+            "no cursor onward",
+        ),
+        ("gap beside the turn", |id| flagged(id, "gap"), DECLARED),
+        ("reset beside the turn", |id| flagged(id, "reset"), DECLARED),
+        (
+            "stale cursor beside the turn",
+            |id| flagged(id, "staleCursor"),
+            DECLARED,
+        ),
+        (
+            "another agent beside the turn",
+            |id| {
+                let mut page = first_turn_page(Some(id));
+                page["agentId"] = serde_json::json!("another-agent");
+                Some(page)
+            },
+            "answered for another agent",
+        ),
+        (
+            "another projection beside the turn",
+            |id| {
+                let mut page = first_turn_page(Some(id));
+                page["projection"] = serde_json::json!("projected");
+                Some(page)
+            },
+            "canonical projection",
+        ),
+        ("unreadable", |_| None, "could not be read"),
+    ];
+    for (case, page, rule_part) in cases {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let agent = opencode_agent(&intent, Some(true), false);
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+        match page(&first_turn_id(agent_run_id, binding_id)) {
+            Some(page) => {
+                plane
+                    .daemon
+                    .set_answer_rpc("fetch_agent_timeline_request", page);
+            }
+            None => {
+                plane.daemon.lose_next_rpc("fetch_agent_timeline_request");
+            }
+        }
+
+        let error = plane.adapter.launch(&request).await.expect_err(case);
+        assert!(
+            matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
+                if rule.contains(rule_part)),
+            "{case}: held as unknown: {error:?}"
+        );
+        assert_no_effect(&plane, case);
+        assert!(slot_is_held(&plane).await, "{case}: the claim is kept");
+    }
+}
+
+/// The lost-acknowledgement positive: an earlier exact-intent seat carrying its
+/// original first turn is adopted from this attempt's census, only after that
+/// turn was read, with no create, prompt or compensation.
+#[tokio::test]
+async fn an_earlier_exact_seat_with_its_original_first_turn_is_adopted_without_an_effect() {
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+    let intent = standard_intent(binding_id, agent_run_id);
+    let agent = opencode_agent(&intent, Some(true), false);
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+    plane.daemon.set_answer_rpc(
+        "fetch_agent_timeline_request",
+        first_turn_page(Some(&first_turn_id(agent_run_id, binding_id))),
+    );
+
+    let outcome = plane.adapter.launch(&request).await;
+    let ledger = plane.daemon.calls();
+    outcome.unwrap_or_else(|error| {
+        panic!("the proved earlier seat is adopted: {error:?} after {ledger:?}")
+    });
+    assert_no_effect(&plane, "adopted");
+    assert!(
+        plane.daemon.count("rpc fetch_agent_timeline_request") >= 1,
+        "adopted only after its first turn was read"
+    );
+}
+
+/// An earlier exact-intent seat that is ambiguous, or shares the slot with
+/// another live agent, holds the claim even with its first turn on the
+/// timeline: neither is provably this launch's own.
+#[tokio::test]
+async fn an_ambiguous_or_contested_earlier_seat_holds_the_claim() {
+    for (case, contested) in [("ambiguous", false), ("contested", true)] {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let agent = opencode_agent(&intent, Some(true), false);
+        let other_intent = if contested {
+            "another-launch-intent"
+        } else {
+            intent.as_str()
+        };
+        let mut second = opencode_agent(other_intent, Some(true), false);
+        second["agent"]["id"] = serde_json::json!("agent-second");
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agents_request", listing(&[&agent, &second]));
+        plane.daemon.set_answer_rpc(
+            "fetch_agent_timeline_request",
+            first_turn_page(Some(&first_turn_id(agent_run_id, binding_id))),
+        );
+
+        let error = plane.adapter.launch(&request).await.expect_err(case);
+        let expected = if contested {
+            "only live agent"
+        } else {
+            "several agents"
+        };
+        assert!(
+            matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
+                if rule.contains(expected)),
+            "{case}: {error:?}"
+        );
+        assert_no_effect(&plane, case);
+        assert!(slot_is_held(&plane).await, "{case}: the claim is kept");
+    }
+}
+
+/// A legacy non-created answer is settled after an attempt like any other: a
+/// settling read that does not decode keeps the claim, with the one create and
+/// no compensation.
+#[tokio::test]
+async fn a_reported_create_failure_whose_settling_read_fails_keeps_the_claim() {
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+    let intent = standard_intent(binding_id, agent_run_id);
+    let agent = opencode_agent(&intent, Some(true), false);
+    plane.daemon.set_answer_rpc(
+        "create_agent_request",
+        serde_json::json!({
+            "status": "agent_create_failed",
+            "error": "initial prompt failed after the agent was created",
+        }),
+    );
+    for _ in 0..2 {
+        plane
+            .daemon
+            .queue_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+    }
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+    plane.daemon.set_answer_rpc(
+        "fetch_agent_timeline_request",
+        serde_json::json!({ "entries": "not-a-page" }),
+    );
+
+    let error = plane
+        .adapter
+        .launch(&request)
+        .await
+        .expect_err("an undecodable settling read proves nothing");
+    assert!(
+        matches!(error, RuntimeError::DeliveryConfirmationUnknown { .. }),
+        "held as unknown: {error:?}"
+    );
+    assert_eq!(plane.daemon.count("rpc create_agent_request"), 1);
+    assert_eq!(plane.daemon.count("rpc send_agent_message_request"), 0);
+    assert_eq!(plane.daemon.count("rpc archive_agent_request"), 0);
+    assert!(slot_is_held(&plane).await, "the claim is kept");
+}
+
+/// Before any effect, a failed census is still a plain refusal: holding is only
+/// for effects that may exist.
+#[tokio::test]
+async fn a_census_failure_before_any_effect_is_still_a_plain_refusal() {
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, _, _) = opencode_launch(&plane, &workspace).await;
+    plane.daemon.lose_next_rpc("fetch_agents_request");
+
+    let error = plane
+        .adapter
+        .launch(&request)
+        .await
+        .expect_err("an unread census admits nothing");
+    assert!(
+        !matches!(error, RuntimeError::DeliveryConfirmationUnknown { .. }),
+        "a plain refusal before any attempt: {error:?}"
+    );
+    assert_no_effect(&plane, "pre-effect");
+    assert!(
+        plane.adapter.checkpoint().claims.is_empty(),
+        "the pre-effect refusal released its claim"
+    );
+    assert!(
+        matches!(readmission(&plane).await, Ok(true)),
+        "the released slot admits another launch"
+    );
+}
+
+/// A proved earlier seat stays this launch's claim until it is bound and
+/// occupied. The proved positive binds it with no effect; a capacity census
+/// that fails after the proof, or a proved seat whose provider session id is
+/// empty, holds exactly this launch's claim as unknown, again with no create,
+/// prompt or archive.
+#[tokio::test]
+async fn a_proved_earlier_seat_keeps_its_claim_until_it_is_bound() {
+    type Variant = fn(&Plane, &mut serde_json::Value);
+    let cases: [(&str, Variant, bool); 3] = [
+        ("proved", |_, _| {}, true),
+        (
+            "capacity census lost after the proof",
+            |plane, agent| {
+                plane
+                    .daemon
+                    .queue_answer_rpc("fetch_agents_request", listing(&[&*agent]));
+                plane.daemon.lose_next_rpc("fetch_agents_request");
+            },
+            false,
+        ),
+        (
+            "empty provider session id",
+            |_, agent| {
+                agent["agent"]["persistence"]["sessionId"] = serde_json::json!("");
+            },
+            false,
+        ),
+    ];
+    for (case, variant, bound) in cases {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let mut agent = opencode_agent(&intent, Some(true), false);
+        variant(&plane, &mut agent);
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+        plane.daemon.set_answer_rpc(
+            "fetch_agent_timeline_request",
+            first_turn_page(Some(&first_turn_id(agent_run_id, binding_id))),
+        );
+
+        let outcome = plane.adapter.launch(&request).await;
+        assert_no_effect(&plane, case);
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agents_request"),
+            2,
+            "{case}: both censuses"
+        );
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agent_timeline_request"),
+            1,
+            "{case}: the first turn was proved first"
+        );
+        if bound {
+            outcome.unwrap_or_else(|error| panic!("{case}: the proved seat is bound: {error:?}"));
+            assert_claim_bound(&plane, agent_run_id, case);
+        } else {
+            let error = outcome.expect_err(case);
+            assert_unbound_claim_held(&plane, &error, agent_run_id, binding_id, case).await;
+        }
+    }
+}
+
+/// A returned create is this launch's seat until it is bound and occupied. The
+/// whole positive binds it; the same create answering an empty provider
+/// session id holds exactly this launch's claim as unknown after its one
+/// create, with no prompt, archive, CLI create or second create.
+#[tokio::test]
+async fn a_created_seat_keeps_its_claim_until_it_is_bound() {
+    for (case, empty_session) in [("created", false), ("empty provider session id", true)] {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let mut agent = opencode_agent(&intent, Some(true), false);
+        if empty_session {
+            agent["agent"]["persistence"]["sessionId"] = serde_json::json!("");
+        }
+        plane
+            .daemon
+            .set_answer_rpc("create_agent_request", created_answer(&agent));
+
+        let outcome = plane.adapter.launch(&request).await;
+        assert_eq!(
+            plane.daemon.count("rpc create_agent_request"),
+            1,
+            "{case}: one create"
+        );
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agents_request"),
+            2,
+            "{case}: both censuses ran before the create"
+        );
+        for rpc in [
+            "agent run",
+            "rpc agent.create.request",
+            "rpc fetch_agent_timeline_request",
+            "rpc send_agent_message_request",
+            "rpc archive_agent_request",
+        ] {
+            assert_eq!(plane.daemon.count(rpc), 0, "{case}: {rpc}");
+        }
+        if empty_session {
+            let error = outcome.expect_err(case);
+            assert_unbound_claim_held(&plane, &error, agent_run_id, binding_id, case).await;
+        } else {
+            outcome.unwrap_or_else(|error| panic!("{case}: the created seat is bound: {error:?}"));
+            assert_claim_bound(&plane, agent_run_id, case);
+        }
+    }
+}
+
+/// A legacy create whose answer comes back refused, misrouted, of another type
+/// or invalid, or claims success beside an error, keeps the claim with the
+/// lost-reply evidence available and reads nothing further: neither the label
+/// census nor the first turn that would adopt the agent is consulted.
+#[tokio::test]
+async fn a_contradicted_legacy_create_answer_keeps_the_claim_without_a_census() {
+    type Setup = fn(&Plane, &serde_json::Value);
+    const FRAME: &str = "not a valid frame";
+    let cases: [(&str, Setup, &str); 5] = [
+        (
+            "refused",
+            |plane, _| plane.daemon.refuse_next_rpc("create_agent_request"),
+            FRAME,
+        ),
+        (
+            "misrouted",
+            |plane, _| plane.daemon.misroute_next_rpc("create_agent_request"),
+            FRAME,
+        ),
+        (
+            "wrong response type",
+            |plane, _| {
+                plane
+                    .daemon
+                    .wrong_response_type_next_rpc("create_agent_request");
+            },
+            FRAME,
+        ),
+        (
+            "malformed",
+            |plane, _| {
+                plane.daemon.set_answer_rpc(
+                    "create_agent_request",
+                    serde_json::json!({ "agent": "not-an-agent" }),
+                );
+            },
+            FRAME,
+        ),
+        (
+            "success beside an error",
+            |plane, agent| {
+                let mut answer = created_answer(agent);
+                answer["error"] = serde_json::json!("synthetic refusal");
+                plane.daemon.set_answer_rpc("create_agent_request", answer);
+            },
+            "alongside an error",
+        ),
+    ];
+    for (case, setup, rule_part) in cases {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let agent = opencode_agent(&intent, Some(true), false);
+        for _ in 0..2 {
+            plane
+                .daemon
+                .queue_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+        }
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+        plane.daemon.set_answer_rpc(
+            "fetch_agent_timeline_request",
+            first_turn_page(Some(&first_turn_id(agent_run_id, binding_id))),
+        );
+        setup(&plane, &agent);
+
+        let error = plane.adapter.launch(&request).await.expect_err(case);
+        assert!(
+            matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
+                if rule.contains(rule_part)),
+            "{case}: held as unknown: {error:?}"
+        );
+        assert_eq!(plane.daemon.count("rpc create_agent_request"), 1, "{case}");
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agent_timeline_request"),
+            0,
+            "{case}: nothing was adopted on a later read"
+        );
+        for rpc in [
+            "rpc send_agent_message_request",
+            "rpc archive_agent_request",
+        ] {
+            assert_eq!(plane.daemon.count(rpc), 0, "{case}: {rpc}");
+        }
+        assert!(slot_is_held(&plane).await, "{case}: the claim is kept");
+    }
 }
 
 /// A timeline renumbered mid-scan is two transcripts, not one.
