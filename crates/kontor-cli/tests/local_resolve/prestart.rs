@@ -21,16 +21,28 @@ const OPUS: (&str, &str) = ("claude-a", "claude-opus-5");
 /// Run `fleet-policy-resolve --binding-key TEAM --pending-role <role>` with
 /// `intent` on standard input.
 fn run(root: &Path, role: &str, extra: &[&str], intent: &Value) -> (i32, Value) {
+    run_as(root, "admin", TEAM, role, extra, intent)
+}
+
+/// Like `run`, at `tier` and with `key` as `--binding-key`.
+fn run_as(
+    root: &Path,
+    tier: &str,
+    key: &str,
+    role: &str,
+    extra: &[&str],
+    intent: &Value,
+) -> (i32, Value) {
     let output = Command::cargo_bin("kontor")
         .expect("the kontor binary")
         .arg("--state-root")
         .arg(root)
         .args([
             "--tier",
-            "admin",
+            tier,
             "fleet-policy-resolve",
             "--binding-key",
-            TEAM,
+            key,
             "--pending-role",
             role,
         ])
@@ -371,6 +383,41 @@ fn blank_or_untrimmed_text_is_refused_before_any_read() {
         *document.pointer_mut(pointer).expect("a stated field") = json!(value);
         assert_refused_by(&prestart(empty.path(), &[], &document), "prestart_input");
     }
+}
+
+#[test]
+fn a_blank_or_padded_binding_key_is_refused_before_any_read() {
+    let empty = tempfile::tempdir().expect("state root");
+    let observations = [seen(SOL, FRESH, "included", "read-1")];
+    let padded = format!("{TEAM} ");
+    for key in ["   ", padded.as_str()] {
+        let mut document = intent("unread", &observations);
+        document["binding_key"] = json!(key);
+        let answer = run_as(empty.path(), "admin", key, "stdin", &[], &document);
+        assert_refused_by(&answer, "prestart_input");
+    }
+    let entries = std::fs::read_dir(empty.path())
+        .expect("the state root")
+        .count();
+    assert_eq!(entries, 0, "nothing was written");
+}
+
+#[test]
+fn an_observer_is_forbidden_on_the_pre_start_path() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [seen(SOL, FRESH, "included", "read-1")];
+    let (exit, document) = run_as(
+        realm.path(),
+        "observer",
+        TEAM,
+        "stdin",
+        &[],
+        &intent(&hash, &observations),
+    );
+    assert_eq!(exit, 3, "{document}");
+    assert_eq!(document["code"], "forbidden", "{document}");
+    assert_eq!(document["dispatched"], false);
 }
 
 #[test]

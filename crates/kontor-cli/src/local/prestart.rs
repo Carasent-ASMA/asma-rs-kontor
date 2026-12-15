@@ -370,6 +370,7 @@ fn intake(arguments: &serde_json::Value) -> Result<Request, Refusal> {
     let mut excluded_vendors = set(arguments, "excluded_vendors").ok_or(MODE)?;
     let intent = read_intent().ok_or(INPUT)?;
     if text("binding_key") != Some(intent.binding_key.as_str())
+        || !exact(&intent.binding_key)
         || !exact(&intent.intent_id)
         || !exact(&intent.material_source_revision)
         || !exact(&intent.policy_hash)
@@ -474,5 +475,8 @@ mod tests {
             Produces::Verdict,
             VERDICT_RUNG_LIMIT + 1
         ));
+        assert_eq!(VERDICT_RUNG_LIMIT, 2);
+        assert!(!beyond_verdict_step_limit(Produces::Verdict, 2));
+        assert!(beyond_verdict_step_limit(Produces::Verdict, 3));
     }
 }
