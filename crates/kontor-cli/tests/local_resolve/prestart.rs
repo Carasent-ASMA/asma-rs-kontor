@@ -1,0 +1,368 @@
+//! ASMA-9240: `fleet-policy-resolve --pending-role stdin`, the opt-in
+//! pre-start path. Every case runs the binary against a real activated bundle
+//! with the intent on standard input. The realm's chain is `sol` on `codex-b`
+//! (openai) at step 1, then `opus` on `claude-a` (anthropic) at step 2.
+
+use std::path::Path;
+
+use assert_cmd::Command;
+use kontor_fleet::VERDICT_RUNG_LIMIT;
+use kontor_policy::VerdictRung;
+use serde_json::{Value, json};
+
+use super::{Realm, TEAM, resolve};
+
+const AS_OF: &str = "2026-12-15T10:00:00Z";
+const FRESH: &str = "2026-12-15T09:59:30Z";
+const STALE: &str = "2026-12-15T09:00:00Z";
+const SOL: (&str, &str) = ("codex-b", "gpt-5.6-sol");
+const OPUS: (&str, &str) = ("claude-a", "claude-opus-5");
+
+/// Run `fleet-policy-resolve --binding-key TEAM --pending-role <role>` with
+/// `intent` on standard input.
+fn run(root: &Path, role: &str, extra: &[&str], intent: &Value) -> (i32, Value) {
+    let output = Command::cargo_bin("kontor")
+        .expect("the kontor binary")
+        .arg("--state-root")
+        .arg(root)
+        .args([
+            "--tier",
+            "admin",
+            "fleet-policy-resolve",
+            "--binding-key",
+            TEAM,
+            "--pending-role",
+            role,
+        ])
+        .args(extra)
+        .write_stdin(intent.to_string())
+        .output()
+        .expect("kontor runs");
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+    let document = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("one JSON document, got {stdout:?}: {error}"));
+    (output.status.code().expect("an exit code"), document)
+}
+
+fn prestart(root: &Path, extra: &[&str], intent: &Value) -> (i32, Value) {
+    run(root, "stdin", extra, intent)
+}
+
+/// One `standard`-mode observation of `route` at `xhigh`, read at `at`.
+fn seen((account, model): (&str, &str), at: &str, coverage: &str, revision: &str) -> Value {
+    json!({
+        "account": account,
+        "model": model,
+        "effort": "xhigh",
+        "mode": "standard",
+        "state": "available",
+        "observed_at": at,
+        "revision": revision,
+        "coverage": coverage,
+    })
+}
+
+/// A startable work intent naming `policy_hash`, with `observations`.
+fn intent(policy_hash: &str, observations: &[Value]) -> Value {
+    json!({
+        "intent_id": "intent-1",
+        "binding_key": TEAM,
+        "authority_generation": 7,
+        "material_source_revision": "source-1",
+        "policy_hash": policy_hash,
+        "boundary": "pending",
+        "attempts_remaining": 1,
+        "budget_remaining": 1,
+        "produces": "work",
+        "evidence": {
+            "as_of": AS_OF,
+            "max_age_seconds": 60,
+            "mode": "standard",
+            "observations": observations,
+        },
+    })
+}
+
+/// The activated policy hash, read through the unchanged single mode.
+fn policy_hash(realm: &Realm) -> String {
+    let (status, document) = resolve(realm.path(), TEAM, &[]);
+    assert_eq!(status, 0, "{document}");
+    document["body"]["provenance"]["policy_hash"]
+        .as_str()
+        .expect("the policy hash")
+        .to_owned()
+}
+
+/// The canonical reason each considered route was passed over, in order.
+fn reasons(selection: &Value) -> Vec<Value> {
+    selection["considered"]
+        .as_array()
+        .expect("the considered routes")
+        .iter()
+        .map(|route| route["excluded"].clone())
+        .collect()
+}
+
+/// A refusal of the pre-start path itself, under `rule`.
+fn assert_refused_by((status, document): &(i32, Value), rule: &str) {
+    assert_ne!(*status, 0, "{document}");
+    assert_eq!(
+        document["tool"], "kontor_fleet_policy_resolve",
+        "{document}"
+    );
+    assert_eq!(document["code"], "invalid_request", "{document}");
+    assert_eq!(document["rule"], rule, "{document}");
+}
+
+#[test]
+fn falls_back_in_chain_order_and_authorizes_nothing() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [
+        seen(OPUS, FRESH, "included", "read-2"),
+        seen(SOL, FRESH, "metered", "read-1"),
+    ];
+    let (status, document) = prestart(realm.path(), &[], &intent(&hash, &observations));
+    assert_eq!(status, 0, "{document}");
+    let body = &document["body"];
+    assert_eq!(body["native_actuation_authorized"], false);
+    assert_eq!(body["intent_id"], "intent-1");
+    assert_eq!(body["authority_generation"], 7);
+    assert_eq!(body["material_source_revision"], "source-1");
+    assert_eq!(body["policy_hash"], hash.as_str());
+    assert_eq!(body["selection"]["selected"]["step"], 2);
+    assert_eq!(body["selection"]["selected"]["sub_step"], 1);
+    assert_eq!(body["evidence"]["revision"], "read-2");
+    assert_eq!(body["checks"][0]["coverage"], "metered");
+    assert_eq!(
+        reasons(&body["selection"]),
+        [json!("route_unavailable_now"), Value::Null]
+    );
+}
+
+#[test]
+fn no_included_credit_is_blocked_with_every_reason() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [
+        seen(SOL, FRESH, "exhausted", "read-1"),
+        seen(OPUS, FRESH, "unknown", "read-2"),
+    ];
+    let (status, document) = prestart(realm.path(), &[], &intent(&hash, &observations));
+    assert_ne!(status, 0, "{document}");
+    assert_eq!(document["status"], 409);
+    assert_eq!(document["body"]["code"], "placement_blocked");
+    let proposal = &document["body"]["proposal"];
+    assert_eq!(proposal["native_actuation_authorized"], false);
+    assert!(proposal["selection"]["selected"].is_null());
+    assert!(proposal.get("evidence").is_none());
+    assert_eq!(
+        reasons(&proposal["selection"]),
+        [
+            json!("account_unavailable_now"),
+            json!("route_health_unknown")
+        ]
+    );
+    assert_eq!(proposal["checks"][0]["coverage"], "exhausted");
+    assert_eq!(proposal["checks"][1]["coverage"], "unknown");
+}
+
+#[test]
+fn stale_duplicate_and_unmatched_evidence_each_keep_their_reason() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [
+        seen(SOL, STALE, "included", "read-1"),
+        seen(OPUS, FRESH, "included", "read-2"),
+        seen(OPUS, FRESH, "included", "read-3"),
+    ];
+    let (status, document) = prestart(realm.path(), &[], &intent(&hash, &observations));
+    assert_ne!(status, 0, "{document}");
+    let proposal = &document["body"]["proposal"];
+    assert_eq!(
+        reasons(&proposal["selection"]),
+        [json!("route_health_stale"), json!("route_health_unknown")]
+    );
+    assert_eq!(proposal["checks"][0]["revision"], "read-1");
+    assert_eq!(proposal["checks"][0]["evidence"], "route_health_stale");
+    assert!(proposal["checks"][1]["revision"].is_null());
+
+    let mut other_mode = seen(SOL, FRESH, "included", "read-4");
+    other_mode["mode"] = json!("other");
+    let (_, document) = prestart(realm.path(), &[], &intent(&hash, &[other_mode]));
+    assert_eq!(
+        reasons(&document["body"]["proposal"]["selection"]),
+        [json!("route_unobserved"), json!("route_unobserved")]
+    );
+}
+
+#[test]
+fn a_stale_first_step_falls_back_to_a_fresh_runner_up() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [
+        seen(SOL, STALE, "included", "read-1"),
+        seen(OPUS, FRESH, "included", "read-2"),
+    ];
+    let (status, document) = prestart(realm.path(), &[], &intent(&hash, &observations));
+    assert_eq!(status, 0, "{document}");
+    let body = &document["body"];
+    assert_eq!(body["selection"]["selected"]["step"], 2);
+    assert_eq!(body["evidence"]["revision"], "read-2");
+    assert_eq!(body["checks"][0]["evidence"], "route_health_stale");
+    assert_eq!(
+        reasons(&body["selection"]),
+        [json!("route_health_stale"), Value::Null]
+    );
+}
+
+#[test]
+fn policy_drift_and_another_binding_are_refused() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [seen(SOL, FRESH, "included", "read-1")];
+    let drifted = format!("{hash}-drifted");
+    let answer = prestart(realm.path(), &[], &intent(&drifted, &observations));
+    assert_refused_by(&answer, "prestart_policy_drift");
+    let mut elsewhere = intent(&hash, &observations);
+    elsewhere["binding_key"] = json!("advisor/elsewhere");
+    assert_refused_by(&prestart(realm.path(), &[], &elsewhere), "prestart_input");
+}
+
+#[test]
+fn a_verdict_excludes_its_author_and_needs_the_floor_and_the_step_limit() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [
+        seen(SOL, FRESH, "included", "read-1"),
+        seen(OPUS, FRESH, "included", "read-2"),
+    ];
+    let verdict = |author: Option<&str>, rung: u32| {
+        let mut document = intent(&hash, &observations);
+        document["produces"] = json!("verdict");
+        document["actor_rung"] = json!(rung);
+        if let Some(author) = author {
+            document["author_vendor"] = json!(author);
+        }
+        prestart(realm.path(), &[], &document)
+    };
+    let floor = VerdictRung::VERDICT_THRESHOLD.get();
+    let below = VerdictRung::parse(floor - 1).expect("a rung");
+    assert!(!below.may_write_verdict());
+    assert_refused_by(&verdict(Some("openai"), floor - 1), "prestart_verdict");
+    assert_refused_by(&verdict(None, floor), "prestart_verdict");
+    for malformed in ["OpenAI", "openai ", " ", ""] {
+        assert_refused_by(&verdict(Some(malformed), 2), "prestart_verdict");
+    }
+    let (status, document) = verdict(Some("anthropic"), 2);
+    let body = &document["body"];
+    assert_eq!(status, 0, "{document}");
+    assert_eq!(body["selection"]["selected"]["step"], 1);
+    assert_eq!(
+        reasons(&body["selection"]),
+        [Value::Null, json!("vendor_excluded")]
+    );
+    assert_eq!(body["checks"][0]["beyond_verdict_step_limit"], false);
+
+    let (status, document) = verdict(Some("openai"), floor);
+    let within = VERDICT_RUNG_LIMIT >= 2;
+    let body = if within {
+        &document["body"]
+    } else {
+        &document["body"]["proposal"]
+    };
+    assert_eq!(status == 0, within, "{document}");
+    assert_eq!(reasons(&body["selection"])[0], "vendor_excluded");
+    assert_eq!(body["checks"][0]["step"], 2);
+    assert_eq!(body["checks"][0]["beyond_verdict_step_limit"], !within);
+    assert_eq!(
+        body["selection"]["eligibility"]["excluded_vendors"],
+        json!(["openai"])
+    );
+}
+
+#[test]
+fn hard_exclusions_hold_against_fresh_included_evidence() {
+    let realm = Realm::aligned();
+    let hash = policy_hash(&realm);
+    let observations = [
+        seen(SOL, FRESH, "included", "read-1"),
+        seen(OPUS, FRESH, "included", "read-2"),
+    ];
+    let exclusions = [
+        "--unavailable-accounts",
+        r#"["codex-b"]"#,
+        "--excluded-vendors",
+        r#"["anthropic"]"#,
+    ];
+    let (status, document) = prestart(realm.path(), &exclusions, &intent(&hash, &observations));
+    assert_ne!(status, 0, "{document}");
+    let proposal = &document["body"]["proposal"];
+    assert_eq!(
+        reasons(&proposal["selection"]),
+        [json!("account_unavailable_now"), json!("vendor_excluded")]
+    );
+    assert_eq!(proposal["checks"], json!([]));
+    assert_eq!(
+        proposal["selection"]["eligibility"],
+        json!({"unavailable_accounts": ["codex-b"], "excluded_vendors": ["anthropic"]})
+    );
+}
+
+#[test]
+fn an_unsettled_or_exhausted_intent_is_refused_before_any_read_or_effect() {
+    let empty = tempfile::tempdir().expect("state root");
+    let observations = [seen(SOL, FRESH, "included", "read-1")];
+    for boundary in [
+        "uncertain",
+        "running",
+        "stopped",
+        "denied",
+        "already_attempted",
+    ] {
+        let mut document = intent("unread", &observations);
+        document["boundary"] = json!(boundary);
+        assert_refused_by(&prestart(empty.path(), &[], &document), "prestart_boundary");
+    }
+    for spent in ["attempts_remaining", "budget_remaining"] {
+        let mut document = intent("unread", &observations);
+        document[spent] = json!(0);
+        assert_refused_by(
+            &prestart(empty.path(), &[], &document),
+            "prestart_exhausted",
+        );
+    }
+    let entries = std::fs::read_dir(empty.path())
+        .expect("the state root")
+        .count();
+    assert_eq!(entries, 0, "nothing was written");
+}
+
+#[test]
+fn blank_or_untrimmed_text_is_refused_before_any_read() {
+    let empty = tempfile::tempdir().expect("state root");
+    let observations = [seen(SOL, FRESH, "included", "read-1")];
+    for (pointer, value) in [
+        ("/intent_id", "   "),
+        ("/intent_id", " intent-1"),
+        ("/material_source_revision", "source-1 "),
+        ("/evidence/mode", "standard\t"),
+        ("/evidence/observations/0/mode", " standard"),
+        ("/evidence/observations/0/revision", "read-1\n"),
+    ] {
+        let mut document = intent("unread", &observations);
+        *document.pointer_mut(pointer).expect("a stated field") = json!(value);
+        assert_refused_by(&prestart(empty.path(), &[], &document), "prestart_input");
+    }
+}
+
+#[test]
+fn other_modes_and_other_evidence_sources_are_refused() {
+    let realm = Realm::aligned();
+    let document = intent("unread", &[]);
+    let health = json!({"as_of": AS_OF, "max_age_seconds": 60, "observations": []});
+    let health = health.to_string();
+    let answer = prestart(realm.path(), &["--route-health", &health], &document);
+    assert_refused_by(&answer, "prestart_mode");
+    assert_refused_by(&run(realm.path(), "file", &[], &document), "prestart_mode");
+}

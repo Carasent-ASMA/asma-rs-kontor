@@ -421,24 +421,32 @@ impl RouteHealth {
         self.admit(rung).err()
     }
 
-    fn admit(&self, rung: &ModelRung) -> Result<RouteValidity, ExclusionReason> {
-        let matching: Vec<&RouteObservation> = self
+    /// The one observation that covers `rung` exactly — its account, model
+    /// and effort, under this health's mode — with its index, or why there is
+    /// not exactly one. Every lookup of a route's evidence goes through here.
+    pub fn observation_of(
+        &self,
+        rung: &ModelRung,
+    ) -> Result<(usize, &RouteObservation), ExclusionReason> {
+        let mut covering = self
             .observations
             .iter()
-            .filter(|observation| {
+            .enumerate()
+            .filter(|(_, observation)| {
                 observation.account == rung.provider.0
                     && observation.model == rung.model.0
                     && observation.effort == rung.effort
                     && observation.mode == self.mode
-            })
-            .collect();
-        let [observation] = matching.as_slice() else {
-            return Err(if matching.is_empty() {
-                ExclusionReason::RouteUnobserved
-            } else {
-                ExclusionReason::RouteHealthUnknown
             });
-        };
+        match (covering.next(), covering.next()) {
+            (Some(found), None) => Ok(found),
+            (None, _) => Err(ExclusionReason::RouteUnobserved),
+            (Some(_), Some(_)) => Err(ExclusionReason::RouteHealthUnknown),
+        }
+    }
+
+    fn admit(&self, rung: &ModelRung) -> Result<RouteValidity, ExclusionReason> {
+        let (_, observation) = self.observation_of(rung)?;
         let age = self.as_of.duration_since(observation.observed_at);
         if age.is_negative() {
             Err(ExclusionReason::RouteHealthUnknown)
@@ -527,6 +535,24 @@ impl FleetResolution {
         eligibility: &Eligibility,
         health: Option<&RouteHealth>,
     ) -> FleetSelection {
+        self.select_with_guard(eligibility, health, |_| Ok(()))
+    }
+
+    /// [`Self::select_observed`], where a route the eligibility admits must
+    /// also pass `guard` before `health` is consulted.
+    ///
+    /// The guard can only exclude, with the reason it returns: a route the
+    /// eligibility excludes never reaches it, and a route it passes must still
+    /// pass `health`. It sees every other route once, in chain order, also
+    /// after a route is selected, so the considered list stays complete.
+    /// Deterministic when the guard is: nothing else is read.
+    #[must_use]
+    pub fn select_with_guard(
+        &self,
+        eligibility: &Eligibility,
+        health: Option<&RouteHealth>,
+        mut guard: impl FnMut(&FleetRoute) -> Result<(), ExclusionReason>,
+    ) -> FleetSelection {
         let mut selected = None;
         let mut selected_validity = None;
         let considered = self
@@ -540,6 +566,8 @@ impl FleetResolution {
                     Err(ExclusionReason::AccountUnavailableNow)
                 } else if eligibility.excluded_vendors.contains(&route.vendor) {
                     Err(ExclusionReason::VendorExcluded)
+                } else if let Err(reason) = guard(route) {
+                    Err(reason)
                 } else {
                     health.map(|health| health.admit(&route.rung)).transpose()
                 };
@@ -1471,5 +1499,7 @@ fn same_team_template(first: &str, second: &str) -> bool {
     )
 }
 
+#[cfg(test)]
+mod prestart_tests;
 #[cfg(test)]
 mod tests;

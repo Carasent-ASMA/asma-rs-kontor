@@ -7073,6 +7073,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 "Single mode: the canonical binding team/<template>/<slot>, committee/<template>/<seat>, advisor/<profile> or leadership/<core-team-revision-hash>/<role-slot-id>. Exactly one of binding_key, allocation and planning_pair.",
             ),
             opt(
+                "pending_role",
+                Place::Body,
+                ArgType::Text,
+                "Pre-start mode, opt-in, with binding_key: the value stdin reads one pending role intent (at most 128 KiB of JSON, carrying its own positive route evidence) from standard input and answers a proposal that never authorizes a start. Refuses allocation, planning_pair and route_health.",
+            ),
+            opt(
                 "unavailable_accounts",
                 Place::Body,
                 ArgType::TextArray,
