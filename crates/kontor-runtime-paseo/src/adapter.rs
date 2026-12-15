@@ -1030,6 +1030,85 @@ const PROVIDER_ORIGIN_ITEM_TYPES: &[&str] = &["assistant_message"];
 /// The native item type that ends one turn and begins the next.
 const TURN_BOUNDARY_ITEM_TYPE: &str = "user_message";
 
+/// The resource kind a delivery creation is journaled as.
+const CREATION_KIND: &str = "agent";
+
+/// The refusal of a create whose answer came back but did not resolve.
+const UNUSABLE_CREATE_ANSWER: &str = "the create was sent and its answer was refused, misrouted, of another type or not a valid frame; it is held, never settled by another read or a second create";
+
+/// Whether a keyed create's answer states something that contradicts binding
+/// this launch: an error, a failed or unconfirmable outcome, or a key, kind or
+/// native that is not this launch's. Such an answer is held as it stands; no
+/// later read may override it.
+fn keyed_answer_conflicts(
+    answer: &crate::wire::PaseoAgentCreateAnswer,
+    delivery: &crate::client::DeliveryCreateRequest,
+) -> bool {
+    let key = delivery.idempotency_key.as_deref();
+    let foreign_agent = answer
+        .agent
+        .as_ref()
+        .is_some_and(|agent| !is_keyed_native(delivery, agent));
+    let conflicting_creation = answer.creation.as_ref().is_some_and(|creation| {
+        let named = creation.agent_id.as_deref();
+        creation.error.is_some()
+            || creation.outcome_unknown
+            || creation.phase == crate::wire::PaseoCreationSnapshot::FAILED
+            || key.is_some_and(|key| {
+                creation.kind != CREATION_KIND
+                    || creation.idempotency_key != key
+                    || named.is_some_and(|named| named != key)
+            })
+            || named
+                .zip(answer.agent.as_ref())
+                .is_some_and(|(named, agent)| named != agent.id)
+    });
+    answer.error.is_some() || foreign_agent || conflicting_creation
+}
+
+/// The native a durable creation snapshot proves for `key`: a completed,
+/// error-free record of this key and resource kind that names the native the
+/// key claims. Anything else proves nothing.
+fn trusted_creation<'a>(
+    snapshot: &'a crate::wire::PaseoCreationSnapshot,
+    key: &str,
+) -> Option<&'a str> {
+    snapshot.completed_agent_id().filter(|agent_id| {
+        snapshot.error.is_none()
+            && snapshot.kind == CREATION_KIND
+            && snapshot.idempotency_key == key
+            && *agent_id == key
+    })
+}
+
+/// Whether `agent` can be the native a delivery create claims.
+///
+/// A keyed create supplies the native id it journals under its launch key
+/// (the 0.11.2 contract pins the two as one value), so an agent under any
+/// other id is not its effect, whatever labels it carries. An unkeyed create
+/// names no native in advance.
+fn is_keyed_native(delivery: &crate::client::DeliveryCreateRequest, agent: &PaseoAgent) -> bool {
+    delivery
+        .idempotency_key
+        .as_ref()
+        .is_none_or(|key| agent.id == *key)
+}
+
+/// A failure to settle a delivery effect that may already exist.
+///
+/// It keeps the seat claim as an unknown outcome, and a precise unknown
+/// refusal is kept as it is. Used only where an effect may exist, never to
+/// mask a refusal before an attempt.
+fn unsettled(error: RuntimeError, rule: &'static str) -> RuntimeError {
+    match error {
+        unknown @ RuntimeError::DeliveryConfirmationUnknown { .. } => unknown,
+        other => {
+            tracing::warn!(error = %other, rule, "a read that would settle a delivery did not prove it");
+            RuntimeError::DeliveryConfirmationUnknown { rule }
+        }
+    }
+}
+
 /// The most timeline items one refusal probe reads.
 ///
 /// A transport bound, not a content bound. It caps the page; it never truncates
@@ -4881,6 +4960,14 @@ impl PaseoAdapter {
             match exact.as_slice() {
                 [agent] if !agent.is_archived() => Some((*agent).clone()),
                 [] => None,
+                // Several agents carry one frame delivery's exact intent: its
+                // earlier effect is ambiguous, and releasing would license
+                // another. A CLI launch keeps its plain refusal.
+                [_, _, ..] if delivery.is_some() => {
+                    return Err(RuntimeError::DeliveryConfirmationUnknown {
+                        rule: "several agents carry this launch intent; the plane has diverged",
+                    });
+                }
                 _ => return Err(RuntimeError::CorrelationFailed),
             }
         };
@@ -4893,6 +4980,15 @@ impl PaseoAdapter {
             return Err(RuntimeError::SlotAlreadyAdmitted {
                 rule: "a live Paseo agent already carries this role slot's labels",
             });
+        }
+        // An exact-intent seat in this attempt's census, before any effect of
+        // this attempt, is an earlier attempt's effect. Labels prove a create
+        // happened, not that it is this launch's or that its turn arrived, so it
+        // is proved before capacity, composition, binding or compensation can
+        // touch it. Anything unproved holds the claim.
+        if let (Some(agent), Some(delivery)) = (recovered.as_ref(), delivery.as_ref()) {
+            self.prove_prior_delivery(delivery, agent, &live_slot)
+                .await?;
         }
 
         // Capacity means processes executing now, not persistent seat
@@ -4967,9 +5063,9 @@ impl PaseoAdapter {
         )?;
 
         let agent = match (recovered, delivery.as_ref()) {
-            // A frame-delivered seat this launch already made, found by its
-            // exact launch intent. The census snapshot is this attempt's own
-            // read.
+            // A frame-delivered seat an earlier attempt made, found by its exact
+            // launch intent and proved this launch's own before anything above
+            // could touch it. The census snapshot is this attempt's own read.
             (Some(agent), Some(_)) => agent,
             // An adoption-only recovery binds the complete census snapshot. It
             // never starts or prompts another native and does not need a second
@@ -5208,8 +5304,10 @@ impl PaseoAdapter {
     /// * the daemon says `agent_create_failed` — historical implementations
     ///   disagree about whether an effect could remain, so reconciliation
     ///   settles it like every other non-created answer;
-    /// * the answer is lost or unrecognised, and reconciliation decides, never a
-    ///   second create.
+    /// * the answer is lost or carries an unrecognised status, and
+    ///   reconciliation decides, never a second create; a frame that does not
+    ///   resolve, or a keyed answer that contradicts this launch, is held as
+    ///   unknown and never re-read.
     async fn create_frame_seat(
         &self,
         delivery: &crate::client::DeliveryCreateRequest,
@@ -5224,38 +5322,55 @@ impl PaseoAdapter {
             Err(other) => return Err(other),
         };
         if delivery.rpc.response_type == "agent.create.response" {
-            let answer: crate::wire::PaseoAgentCreateAnswer =
-                frame.resolve(&delivery.rpc, "PaseoAgentCreateAnswer")?;
-            // A keyed answer may carry a partially provisioned agent alongside
-            // a failed or unresolved creation. Only a completed, provable
-            // creation is a bind target; everything else is reconciled.
-            let completed = answer.creation.as_ref().is_none_or(|creation| {
-                creation.phase == crate::wire::PaseoCreationSnapshot::COMPLETED
-                    && !creation.outcome_unknown
-            });
+            // The create was sent and a frame came back. One that does not
+            // resolve is contradictory or unusable rather than lost, so it is
+            // held as unknown and never settled by another read.
+            let answer: crate::wire::PaseoAgentCreateAnswer = frame
+                .resolve(&delivery.rpc, "PaseoAgentCreateAnswer")
+                .map_err(|_| RuntimeError::DeliveryConfirmationUnknown {
+                    rule: UNUSABLE_CREATE_ANSWER,
+                })?;
+            // A stated conflict is held as it stands; no later read may
+            // override it.
+            if keyed_answer_conflicts(&answer, delivery) {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the keyed create's answer states an error, a failed or unconfirmable outcome, or another key, kind or native; it is held, never re-read or replayed",
+                });
+            }
+            // With nothing contradicting it, a completed answer binds: its
+            // agent alone, or beside a completed snapshot that names it. An
+            // answer that is merely incomplete is settled from the durable
+            // journal as before.
             if let Some(agent) = answer.agent
-                && completed
+                && answer
+                    .creation
+                    .as_ref()
+                    .is_none_or(|creation| creation.completed_agent_id().is_some())
             {
                 return Ok(agent);
             }
             tracing::warn!(
-                error = answer.error.as_deref().unwrap_or("none"),
                 phase = answer
                     .creation
                     .as_ref()
                     .map(|creation| creation.phase.as_str())
                     .unwrap_or("none"),
-                outcome_unknown = answer
-                    .creation
-                    .as_ref()
-                    .is_some_and(|creation| creation.outcome_unknown),
-                "keyed delivery create did not return an agent; consulting its durable snapshot"
+                "keyed delivery create did not return a completed agent; consulting its durable snapshot"
             );
             return self.reconcile_delivery_create_after_attempt(delivery).await;
         }
-        let answer: crate::wire::PaseoAgentCreated =
-            frame.resolve(&delivery.rpc, "PaseoAgentCreated")?;
+        let answer: crate::wire::PaseoAgentCreated = frame
+            .resolve(&delivery.rpc, "PaseoAgentCreated")
+            .map_err(|_| RuntimeError::DeliveryConfirmationUnknown {
+                rule: UNUSABLE_CREATE_ANSWER,
+            })?;
         if let Some(agent) = answer.created() {
+            // Success beside an error is a contradiction, never a bind target.
+            if answer.error.is_some() {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the create answered agent_created alongside an error; a contradictory success is held, never bound",
+                });
+            }
             return Ok(agent.clone());
         }
         // Everything that is not a correlated `agent_created` goes to the census,
@@ -5292,7 +5407,55 @@ impl PaseoAdapter {
             unconfirmed_compensation = answer.status == crate::wire::PaseoAgentCreated::UNRESOLVED,
             "delivery create did not return a correlated agent; reconciling"
         );
-        self.reconcile_delivery_create(delivery).await
+        self.reconcile_delivery_create_after_attempt(delivery).await
+    }
+
+    /// Prove that the exact-intent agent this attempt's census found is this
+    /// launch's own earlier delivery, before anything is done with it.
+    ///
+    /// It must be the role slot's only live agent, the native a keyed create
+    /// claims, unbound, and carry this launch's original first turn. Every
+    /// check is about an effect that already exists, so a read that fails holds
+    /// the claim like any other unproved answer: a seat this launch cannot
+    /// account for licenses neither a fresh create nor compensation. Nothing
+    /// here is a create, a send, an archive or a journal subscription.
+    async fn prove_prior_delivery(
+        &self,
+        delivery: &crate::client::DeliveryCreateRequest,
+        agent: &PaseoAgent,
+        live_slot: &[&PaseoAgent],
+    ) -> RuntimeResult<()> {
+        if !matches!(live_slot, [only] if only.id == agent.id) {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "an earlier delivery seat is not this role slot's only live agent, so it cannot be proved this launch's own",
+            });
+        }
+        if !is_keyed_native(delivery, agent) {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "an earlier delivery seat is not the native its keyed create claims under its launch key",
+            });
+        }
+        if self.is_bound_native(&agent.id) {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "an agent carrying this launch intent is already bound to a run",
+            });
+        }
+        self.first_turn_proved(&agent.id, &delivery.client_message_id)
+            .await
+            .map_err(|error| match error {
+                RuntimeError::TimelineRefetchRequired { .. } => {
+                    RuntimeError::DeliveryConfirmationUnknown {
+                        rule: "the earlier delivery seat's timeline declares a reset, a stale cursor or dropped entries, so its first turn cannot be proved",
+                    }
+                }
+                RuntimeError::CorrelationFailed => RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the earlier delivery seat's timeline answered for another agent or direction, so its first turn cannot be proved",
+                },
+                other => unsettled(
+                    other,
+                    "the earlier delivery seat's first turn could not be read, so it cannot be proved this launch's own",
+                ),
+            })
     }
 
     /// Read the durable creation journal for one launch key.
@@ -5307,15 +5470,23 @@ impl PaseoAdapter {
         let frame = self.transport.request(&rpc).await?;
         let answer: crate::wire::PaseoCreationSubscription =
             frame.resolve(&rpc, "PaseoCreationSubscription")?;
+        // An error-bearing answer is never evidence, whatever snapshot rides
+        // beside it.
+        if answer.error.is_some() {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "the durable creation journal answered with an error, so it settles nothing",
+            });
+        }
         Ok(answer.snapshot)
     }
 
     /// Reconcile a create whose attempt may already have landed.
     ///
     /// A read failure here is not a channel fact about an untouched runtime; it
-    /// is a failure to settle an effect that may exist. It must keep the seat
-    /// claim, so it is typed as an unknown outcome rather than a plain
-    /// transport error.
+    /// is a failure to settle an effect that may exist, and so is a read that
+    /// does not decode or a snapshot that does not answer for this launch. Each
+    /// must keep the seat claim, so it is typed as an unknown outcome; a precise
+    /// unknown refusal from reconciliation is kept as it is.
     async fn reconcile_delivery_create_after_attempt(
         &self,
         delivery: &crate::client::DeliveryCreateRequest,
@@ -5326,7 +5497,10 @@ impl PaseoAdapter {
                 RuntimeError::Transport { .. } => RuntimeError::DeliveryConfirmationUnknown {
                     rule: "the create was attempted and the read that would settle it did not answer; a second create would duplicate the seat",
                 },
-                other => other,
+                other => unsettled(
+                    other,
+                    "the create was attempted and what would settle it did not prove its outcome; a second create would duplicate the seat",
+                ),
             })
     }
 
@@ -5360,12 +5534,6 @@ impl PaseoAdapter {
         if let Some(key) = &delivery.idempotency_key {
             match self.creation_snapshot(key).await {
                 Ok(Some(snapshot)) => {
-                    if let Some(agent_id) = snapshot.completed_agent_id() {
-                        let agent = self.fetch_agent(agent_id).await?;
-                        self.first_turn_proved(agent_id, &delivery.client_message_id)
-                            .await?;
-                        return Ok(agent);
-                    }
                     if snapshot.outcome_unknown
                         || snapshot.phase == crate::wire::PaseoCreationSnapshot::FAILED
                     {
@@ -5373,6 +5541,28 @@ impl PaseoAdapter {
                             rule: "the keyed create reports an outcome the daemon could not confirm; it is never replayed as a second create",
                         });
                     }
+                    // Only a completed, error-free record of this key and kind,
+                    // naming the native the key claims, is evidence. It is
+                    // checked before the agent is fetched, and anything else is
+                    // held: never re-read, never settled by labels.
+                    let Some(agent_id) = trusted_creation(&snapshot, key) else {
+                        return Err(RuntimeError::DeliveryConfirmationUnknown {
+                            rule: "the durable creation snapshot is not a completed, error-free record of this launch key's own native, so it settles nothing",
+                        });
+                    };
+                    // The fetch itself refuses an answer for another native.
+                    let agent = self.fetch_agent(agent_id).await?;
+                    if agent.is_archived()
+                        || !agent.matches_labels(&delivery.labels)
+                        || self.is_bound_native(agent_id)
+                    {
+                        return Err(RuntimeError::DeliveryConfirmationUnknown {
+                            rule: "the agent the durable creation journal names is not this launch's unbound live seat, so it is never bound",
+                        });
+                    }
+                    self.first_turn_proved(agent_id, &delivery.client_message_id)
+                        .await?;
+                    return Ok(agent);
                 }
                 Ok(None) => {}
                 // The durable read is the settling evidence. If it cannot be
@@ -5400,6 +5590,11 @@ impl PaseoAdapter {
         match matches.len() {
             1 => {
                 let agent = matches.remove(0);
+                if !is_keyed_native(delivery, &agent) {
+                    return Err(RuntimeError::DeliveryConfirmationUnknown {
+                        rule: "an agent carrying this launch intent is not the native its keyed create claims under its launch key",
+                    });
+                }
                 if self.is_bound_native(&agent.id) {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
                         rule: "an agent carrying this launch intent is already bound to a run",
@@ -5424,7 +5619,8 @@ impl PaseoAdapter {
         }
     }
 
-    /// Prove the launch's first turn is on this agent's canonical timeline.
+    /// Prove the launch's first turn is on this agent's canonical timeline: the
+    /// original `user_message` carrying its deterministic client message id.
     ///
     /// Recovery adopts an agent it did not watch being created, so "the labels
     /// match" is only half the question. The create sends the prompt after the
@@ -5469,6 +5665,13 @@ impl PaseoAdapter {
                     PaseoProjection::Canonical,
                 )
                 .await?;
+            // A display projection may collapse entries, so a turn found there
+            // proves nothing; only the canonical projection itself is read.
+            if page.projection != PaseoProjection::Canonical {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the timeline did not answer in the canonical projection, so this first turn cannot be proved",
+                });
+            }
             if page.gap {
                 return Err(RuntimeError::DeliveryConfirmationUnknown {
                     rule: "the daemon reports dropped timeline entries, so this first turn cannot be proved",
@@ -5483,11 +5686,12 @@ impl PaseoAdapter {
                     });
                 }
             }
-            if page
-                .entries
-                .iter()
-                .any(|entry| entry.item.client_message_id.as_deref() == Some(client_message_id))
-            {
+            // Only the original user message is the turn. The same id copied
+            // onto another item type is an echo, not a delivery.
+            if page.entries.iter().any(|entry| {
+                entry.item.item_type == TURN_BOUNDARY_ITEM_TYPE
+                    && entry.item.client_message_id.as_deref() == Some(client_message_id)
+            }) {
                 return Ok(());
             }
             match (page.has_older, page.start_cursor) {

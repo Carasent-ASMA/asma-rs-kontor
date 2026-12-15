@@ -102,6 +102,322 @@ fn completed_subscription(native_id: &str) -> serde_json::Value {
     answer
 }
 
+/// The launch's original first turn, journaled on `native_id`.
+fn journal_first_turn(plane: &Plane, native_id: &str) {
+    plane.daemon.append_journal_item(
+        native_id,
+        serde_json::json!({
+            "type": "user_message",
+            "text": "bootstrap the role",
+            "clientMessageId": native_id,
+        }),
+    );
+}
+
+/// A keyed delivery's earlier seat is adopted only as the native its keyed
+/// create claims, on its original first turn, with no further journal read; an
+/// exact-intent seat under another native id holds the claim with no effect.
+#[tokio::test]
+async fn an_earlier_keyed_seat_is_adopted_only_as_its_keyed_native() {
+    for keyed_native in [true, false] {
+        let binding_id = RuntimeBindingId::generate();
+        let native_id = binding_id.to_string();
+        let recorded = paseo_0_11_2_daemon().journaling(&native_id, EPOCH_RAW, Vec::new());
+        let (plane, workspace) = Plane::prepared(recorded).await;
+        let request = keyed_opencode_launch(&plane, &workspace, binding_id).await;
+        let intent = standard_intent(binding_id, run(RUN_IMPLEMENT));
+        let found = if keyed_native {
+            native_id.clone()
+        } else {
+            "another-native".to_owned()
+        };
+        plane.daemon.set_answer_rpc(
+            "fetch_agents_request",
+            listing(&[&agent_for(&intent, &found)]),
+        );
+        journal_first_turn(&plane, &native_id);
+
+        let outcome = plane.adapter.launch(&request).await;
+        if keyed_native {
+            outcome.expect("the keyed earlier seat with its first turn is adopted");
+        } else {
+            let error = outcome
+                .expect_err("an exact-intent seat under another native is not this create's");
+            assert!(
+                matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
+                    if rule.contains("keyed create claims")),
+                "held as unknown: {error:?}"
+            );
+            assert!(slot_is_held(&plane).await, "the claim is kept");
+        }
+        assert_no_effect(&plane, &found);
+        assert_eq!(
+            plane.daemon.count("rpc creation.subscribe.request"),
+            0,
+            "no further journal read"
+        );
+    }
+}
+
+/// Lose the create's reply and let the durable journal answer `journal`.
+fn lost_with_journal(plane: &Plane, journal: serde_json::Value) {
+    plane.daemon.lose_next_rpc("agent.create.request");
+    plane
+        .daemon
+        .set_answer_rpc("creation.subscribe.request", journal);
+}
+
+/// The keyed lost-reply evidence: the journaled agent and its completed
+/// durable record, its original first turn, and a label census that lists it
+/// once the two censuses before the create have run.
+fn lost_reply_evidence(plane: &Plane, native_id: &str, intent: &str) {
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agent_request", agent_for(intent, native_id));
+    plane.daemon.set_answer_rpc(
+        "creation.subscribe.request",
+        completed_subscription(native_id),
+    );
+    for _ in 0..2 {
+        plane
+            .daemon
+            .queue_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+    }
+    plane.daemon.set_answer_rpc(
+        "fetch_agents_request",
+        listing(&[&agent_for(intent, native_id)]),
+    );
+    journal_first_turn(plane, native_id);
+}
+
+/// A keyed create keeps its claim whenever its answer or durable record
+/// contradicts binding this launch, with the whole lost-reply evidence still
+/// available to any read that would override it. A frame that is refused,
+/// misrouted, of another type or invalid, and an answer that states an error or
+/// another key, is held with no further read. A durable record that carries an
+/// error, is incomplete, or names another key, kind or native is held without
+/// fetching the agent or falling through to labels; a fetch that fails or
+/// answers for another native is held too. One create, no prompt, no archive;
+/// the lost reply itself is still adopted.
+#[tokio::test]
+async fn a_contradicted_keyed_create_keeps_the_claim_without_an_overriding_read() {
+    type Setup = fn(&Plane, &str, &str);
+    type Case = (&'static str, Setup, Option<&'static str>, usize, usize);
+    const FRAME: &str = "not a valid frame";
+    const CONFLICT: &str = "states an error";
+    const RECORD: &str = "error-free record";
+    const SETTLE: &str = "did not prove its outcome";
+    let cases: [Case; 15] = [
+        (
+            "lost reply",
+            |plane, native_id, _| lost_with_journal(plane, completed_subscription(native_id)),
+            None,
+            1,
+            1,
+        ),
+        (
+            "refused",
+            |plane, _, _| plane.daemon.refuse_next_rpc("agent.create.request"),
+            Some(FRAME),
+            0,
+            0,
+        ),
+        (
+            "misrouted",
+            |plane, _, _| plane.daemon.misroute_next_rpc("agent.create.request"),
+            Some(FRAME),
+            0,
+            0,
+        ),
+        (
+            "wrong response type",
+            |plane, _, _| {
+                plane
+                    .daemon
+                    .wrong_response_type_next_rpc("agent.create.request");
+            },
+            Some(FRAME),
+            0,
+            0,
+        ),
+        (
+            "malformed",
+            |plane, _, _| {
+                plane.daemon.set_answer_rpc(
+                    "agent.create.request",
+                    serde_json::json!({ "agent": "not-an-agent" }),
+                );
+            },
+            Some(FRAME),
+            0,
+            0,
+        ),
+        (
+            "error beside success",
+            |plane, native_id, intent| {
+                let mut answer = completed_answer(intent, native_id);
+                answer["error"] = serde_json::json!("synthetic refusal");
+                plane.daemon.set_answer_rpc("agent.create.request", answer);
+            },
+            Some(CONFLICT),
+            0,
+            0,
+        ),
+        (
+            "foreign answer key",
+            |plane, native_id, intent| {
+                let mut answer = completed_answer(intent, native_id);
+                answer["creation"]["idempotencyKey"] = serde_json::json!("another-key");
+                plane.daemon.set_answer_rpc("agent.create.request", answer);
+            },
+            Some(CONFLICT),
+            0,
+            0,
+        ),
+        (
+            "journal error",
+            |plane, native_id, _| {
+                let mut journal = completed_subscription(native_id);
+                journal["error"] = serde_json::json!("synthetic refusal");
+                lost_with_journal(plane, journal);
+            },
+            Some("answered with an error"),
+            1,
+            0,
+        ),
+        (
+            "journal snapshot error",
+            |plane, native_id, _| {
+                let mut journal = completed_subscription(native_id);
+                journal["snapshot"]["error"] = serde_json::json!("synthetic failure");
+                lost_with_journal(plane, journal);
+            },
+            Some(RECORD),
+            1,
+            0,
+        ),
+        (
+            "foreign journal agent",
+            |plane, native_id, _| {
+                let mut journal = completed_subscription(native_id);
+                journal["snapshot"]["agentId"] = serde_json::json!("another-native");
+                lost_with_journal(plane, journal);
+            },
+            Some(RECORD),
+            1,
+            0,
+        ),
+        (
+            "wrong journal kind",
+            |plane, native_id, _| {
+                let mut journal = completed_subscription(native_id);
+                journal["snapshot"]["kind"] = serde_json::json!("worktree");
+                lost_with_journal(plane, journal);
+            },
+            Some(RECORD),
+            1,
+            0,
+        ),
+        (
+            "wrong journal key",
+            |plane, native_id, _| {
+                let mut journal = completed_subscription(native_id);
+                journal["snapshot"]["idempotencyKey"] = serde_json::json!("another-key");
+                lost_with_journal(plane, journal);
+            },
+            Some(RECORD),
+            1,
+            0,
+        ),
+        (
+            "incomplete journal",
+            |plane, native_id, _| {
+                let mut journal = completed_subscription(native_id);
+                journal["snapshot"]["phase"] = serde_json::json!("provisioning");
+                lost_with_journal(plane, journal);
+            },
+            Some(RECORD),
+            1,
+            0,
+        ),
+        (
+            "undecodable read",
+            |plane, native_id, _| {
+                lost_with_journal(plane, completed_subscription(native_id));
+                plane.daemon.set_answer_rpc(
+                    "fetch_agent_request",
+                    serde_json::json!({ "agent": "not-an-agent" }),
+                );
+            },
+            Some(SETTLE),
+            1,
+            1,
+        ),
+        (
+            "moved native",
+            |plane, native_id, intent| {
+                lost_with_journal(plane, completed_subscription(native_id));
+                plane
+                    .daemon
+                    .set_answer_rpc("fetch_agent_request", agent_for(intent, "another-native"));
+            },
+            Some(SETTLE),
+            1,
+            1,
+        ),
+    ];
+    for (case, setup, rule_part, subscriptions, fetches) in cases {
+        let binding_id = RuntimeBindingId::generate();
+        let native_id = binding_id.to_string();
+        let recorded = paseo_0_11_2_daemon().journaling(&native_id, EPOCH_RAW, Vec::new());
+        let (plane, workspace) = Plane::prepared(recorded).await;
+        let request = keyed_opencode_launch(&plane, &workspace, binding_id).await;
+        let intent = standard_intent(binding_id, run(RUN_IMPLEMENT));
+        lost_reply_evidence(&plane, &native_id, &intent);
+        setup(&plane, &native_id, &intent);
+
+        let outcome = plane.adapter.launch(&request).await;
+        match rule_part {
+            None => {
+                outcome
+                    .unwrap_or_else(|error| panic!("{case}: the lost reply is adopted: {error:?}"));
+            }
+            Some(rule_part) => {
+                let error = outcome.expect_err(case);
+                assert!(
+                    matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
+                        if rule.contains(rule_part)),
+                    "{case}: held as unknown: {error:?}"
+                );
+                assert_eq!(
+                    plane.daemon.count("rpc fetch_agent_timeline_request"),
+                    0,
+                    "{case}: nothing was adopted on a later read"
+                );
+                assert!(slot_is_held(&plane).await, "{case}: the claim is kept");
+            }
+        }
+        assert_eq!(plane.daemon.count("rpc agent.create.request"), 1, "{case}");
+        assert_eq!(
+            plane.daemon.count("rpc creation.subscribe.request"),
+            subscriptions,
+            "{case}: journal reads"
+        );
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agent_request"),
+            fetches,
+            "{case}: agent fetches"
+        );
+        for rpc in [
+            "rpc create_agent_request",
+            "rpc send_agent_message_request",
+            "rpc archive_agent_request",
+        ] {
+            assert_eq!(plane.daemon.count(rpc), 0, "{case}: {rpc}");
+        }
+    }
+}
+
 /// A1: the create carries the launch key and a caller-supplied native id, and
 /// the prompt still rides on that one effect.
 #[tokio::test]
