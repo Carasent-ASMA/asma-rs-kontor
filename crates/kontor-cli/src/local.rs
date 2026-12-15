@@ -23,6 +23,8 @@ use kontor_mcp::{CallerTier, Envelope, Gate, LocalOperation, ToolSpec};
 
 use crate::output::{self, ExitClass};
 
+mod prestart;
+
 /// The refusals that mean "nothing the activation names answers this", rather
 /// than an activation or artifact that failed a check.
 const ABSENT: &[&str] = &[
@@ -95,6 +97,9 @@ fn fleet_policy_resolve(
             rule::H01,
             "state route health with --binding-key only",
         );
+    }
+    if present("pending_role") {
+        return prestart::resolve(tool, state_root, arguments);
     }
     if present("planning_pair") {
         if present("allocation") || present("binding_key") {

@@ -18,6 +18,9 @@ use kontor_daemon::orchestration::{
 use kontor_fleet::Eligibility;
 use kontor_fleet_activation::rule;
 
+#[path = "local_resolve/prestart.rs"]
+mod prestart;
+
 const TEAM: &str = "team/01936f5a-0000-7000-8000-000000000102/implement";
 
 /// A v2 policy: both leadership slots of `roster`, and one delivery key.

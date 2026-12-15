@@ -30,6 +30,11 @@ kontor-mcp = { path = "../kontor-mcp", version = "=0.3.0" }
 # Neither crate reaches the daemon, the store, a runtime or the network.
 kontor-fleet = { path = "../kontor-fleet", version = "=0.3.0" }
 kontor-fleet-activation = { path = "../kontor-fleet-activation", version = "=0.3.0" }
+# ASMA-9240: the opt-in pre-start path parses its standard-input intent with
+# serde and applies the actor's verdict floor through the one VerdictRung in
+# kontor-policy. Like the other modes, it reads only the activated bundle.
+serde = { workspace = true, features = ["derive"] }
+kontor-policy = { path = "../kontor-policy", version = "=0.3.0" }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
