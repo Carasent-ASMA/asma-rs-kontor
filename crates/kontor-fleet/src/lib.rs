@@ -1088,7 +1088,7 @@ impl FleetDocument {
             }
         }
         for model in self.models.values() {
-            if !is_generic_slug(&model.vendor) {
+            if !is_vendor_id(&model.vendor) {
                 return Err(invalid(V11));
             }
         }
@@ -1417,6 +1417,15 @@ fn effort_matches(effort: Option<&str>, model_efforts: &[String]) -> bool {
         (Some(entry), false) => model_efforts.iter().any(|listed| listed == entry),
         _ => false,
     }
+}
+
+/// Whether `vendor` is a canonical vendor id, the form rule V11 requires of
+/// every model's `vendor`: a lowercase ASCII letter, then lowercase ASCII
+/// letters, digits and hyphens, 32 bytes at most. A caller naming a vendor to
+/// exclude checks it here, so no other spelling can evade the exclusion.
+#[must_use]
+pub fn is_vendor_id(vendor: &str) -> bool {
+    is_generic_slug(vendor)
 }
 
 fn is_generic_slug(name: &str) -> bool {

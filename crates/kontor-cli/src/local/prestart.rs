@@ -385,7 +385,7 @@ fn intake(arguments: &serde_json::Value) -> Result<Request, Refusal> {
     match (intent.produces, &intent.author_vendor, intent.actor_rung) {
         (Produces::Work, None, None) => {}
         (Produces::Verdict, Some(vendor), Some(rung))
-            if canonical_vendor(vendor) && rung.may_write_verdict() =>
+            if kontor_fleet::is_vendor_id(vendor) && rung.may_write_verdict() =>
         {
             excluded_vendors.insert(vendor.clone());
         }
@@ -444,15 +444,6 @@ fn deny(tool: &'static ToolSpec, (rule, action): Refusal) -> ExitClass {
 /// whitespace.
 fn exact(text: &str) -> bool {
     !text.is_empty() && text.trim() == text
-}
-
-/// Whether `vendor` is a canonical vendor id: lowercase ASCII letters,
-/// digits and hyphens, so no spelling of a vendor can evade its exclusion.
-fn canonical_vendor(vendor: &str) -> bool {
-    !vendor.is_empty()
-        && vendor
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 /// Whether a route at chain `step` is past the verdict step ceiling for a

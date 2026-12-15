@@ -251,9 +251,26 @@ fn a_verdict_excludes_its_author_and_needs_the_floor_and_the_step_limit() {
     assert!(!below.may_write_verdict());
     assert_refused_by(&verdict(Some("openai"), floor - 1), "prestart_verdict");
     assert_refused_by(&verdict(None, floor), "prestart_verdict");
-    for malformed in ["OpenAI", "openai ", " ", ""] {
+    let longest = "abcdefghijklmnopqrstuvwxyz012345";
+    assert_eq!(longest.len(), 32);
+    let too_long = format!("{longest}6");
+    for malformed in [
+        "OpenAI",
+        "openai ",
+        " ",
+        "",
+        "1openai",
+        "-openai",
+        too_long.as_str(),
+    ] {
         assert_refused_by(&verdict(Some(malformed), 2), "prestart_verdict");
     }
+    let (status, document) = verdict(Some(longest), 2);
+    assert_eq!(status, 0, "{document}");
+    assert_eq!(
+        document["body"]["selection"]["eligibility"]["excluded_vendors"],
+        json!([longest])
+    );
     let (status, document) = verdict(Some("anthropic"), 2);
     let body = &document["body"];
     assert_eq!(status, 0, "{document}");
