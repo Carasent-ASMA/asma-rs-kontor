@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::output::{self, ExitClass};
 
 use super::answer;
+use super::fallback::{Fallback, earlier, earliest, final_group};
 
 /// The largest request this path reads from standard input, in bytes: five
 /// documents of at most 256 KiB each, escaped as JSON, and the evidence.
@@ -60,11 +61,6 @@ const FIRST_STEP_PREVIEW: &str = "stdin";
 /// The evidence marker of a fleet order preview: every observation states its
 /// route's actual mode, which the seat's declared rule names.
 const PER_ROUTE: &str = "per-route";
-/// The canonical model id prefix of a route through openrouter, in any ASCII
-/// case.
-const OPENROUTER: &str = "openrouter/";
-/// The suffix of the only `openrouter/` model ids a fleet order may walk.
-const FREE: &str = ":free";
 /// The slot's exact domain has no rule in the seat's fleet order.
 const ROUTE_UNRULED: &str = "named_chain_route_unruled";
 /// The rule's provider is not the slot's canonical provider.
@@ -1013,32 +1009,18 @@ fn order_checks<'a>(
             check
         })
         .collect();
-    let Some(start) = checks.iter().position(Check::conditional) else {
-        return checks;
-    };
-    let group_step = slots.get(start).map(|slot| slot.route.step);
-    let opens_step = start
-        .checked_sub(1)
-        .and_then(|before| slots.get(before))
-        .zip(group_step)
-        .is_some_and(|(before, step)| step > before.route.step);
     // The group is the whole final step: every slot from its first one on is
-    // conditional and in that one step.
-    let final_step = checks
+    // conditional and in that one step, after at least one earlier step.
+    let entries: Vec<(u16, bool)> = checks
         .iter()
         .zip(slots)
-        .skip(start)
-        .all(|(check, slot)| check.conditional() && Some(slot.route.step) == group_step);
-    let standing = if opens_step && final_step {
-        checks
-            .iter()
-            .take(start)
-            .try_fold(None, |earliest: Option<Timestamp>, check| {
-                check
-                    .exhausted_until
-                    .map(|until| Some(earliest.map_or(until, |before| earlier(before, until))))
-            })
-            .flatten()
+        .map(|(check, slot)| (slot.route.step, check.conditional()))
+        .collect();
+    let Some((start, final_step)) = final_group(&entries) else {
+        return checks;
+    };
+    let standing = if final_step {
+        earliest(checks.iter().take(start).map(|check| check.exhausted_until))
             .ok_or(EXHAUSTION_UNPROVEN)
     } else {
         Err(CONDITION_ORDER)
@@ -1069,17 +1051,14 @@ fn unsupported(slot: &ChainSlot, rule: Option<&RouteRule>) -> Option<&'static st
     let Some(rule) = rule else {
         return Some(ROUTE_UNRULED);
     };
-    let model = slot.route.rung.model.0.as_str();
-    let openrouter = model
-        .get(..OPENROUTER.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(OPENROUTER));
+    let fallback = Fallback::of(&slot.route.rung.model.0);
     if rule.provider != slot.provider {
         Some(ROUTE_PROVIDER)
     } else if rule.mode == PER_ROUTE {
         Some(ROUTE_MODE)
-    } else if openrouter && !model.ends_with(FREE) {
+    } else if fallback == Fallback::Paid {
         Some(ROUTE_PAID)
-    } else if openrouter && rule.condition != RouteCondition::AfterExhaustion {
+    } else if fallback == Fallback::Free && rule.condition != RouteCondition::AfterExhaustion {
         Some(ROUTE_CONDITION)
     } else {
         None
@@ -1095,15 +1074,6 @@ fn mode_healths<'a>(order: &'a FleetOrder, evidence: &Evidence) -> BTreeMap<&'a 
             .or_insert_with(|| ModeHealth::of(evidence, &rule.mode));
     }
     modes
-}
-
-/// The earlier of two instants.
-fn earlier(left: Timestamp, right: Timestamp) -> Timestamp {
-    if left.duration_since(right).is_negative() {
-        left
-    } else {
-        right
-    }
 }
 
 /// One request from standard input, refused past [`MAX_REQUEST_BYTES`].
