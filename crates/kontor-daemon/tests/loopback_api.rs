@@ -35933,6 +35933,8 @@ struct SeatFillWorld {
     task: TaskId,
     team: TeamRunId,
     node: TopologyNodeId,
+    /// The epic revision the fixture applied, which its scheduler resumes name.
+    applied_revision: serde_json::Value,
 }
 
 impl SeatFillWorld {
@@ -36160,6 +36162,7 @@ async fn seat_fill_world_with_recovery(
         task,
         team,
         node,
+        applied_revision: applied.json()["revision"].clone(),
     };
     let members = fixture.members();
     assert_eq!(members.len(), 3, "audit was never reached by seating");
@@ -36476,6 +36479,635 @@ async fn admission_adoption_fill_rechecks_the_recorded_run_before_any_effect() {
     assert!(refused.body.contains("moved"), "{}", refused.body);
     assert_eq!(fixture.world.fake.calls(), calls);
     assert_eq!(adoption_rows(&fixture, "fill-stale-adoption"), (1, 0, 0));
+}
+
+/// The fixture's owed audit hand-offs not yet delivered.
+fn owed_audit_handoffs(fixture: &SeatFillWorld) -> usize {
+    fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(fixture.project))
+        .expect("the turn dispatches read")
+        .into_iter()
+        .filter(|row| {
+            row.team_run_id == fixture.team
+                && row.to_role_slot_id.as_str() == "audit"
+                && !row.dispatched
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn an_owed_follow_up_whose_reply_was_lost_is_not_created_again_after_a_cold_restart() {
+    let mut fixture = seat_fill_world(true).await;
+    let revision = fixture.task_revision();
+    let key = "owed-audit-lost-reply";
+    let scope = delivery_member(&fixture, "scope")
+        .binding
+        .expect("the root is bound")
+        .id;
+    assert_eq!(
+        owed_audit_handoffs(&fixture),
+        1,
+        "the audit hand-off is owed"
+    );
+
+    // One frame delivery: its attempt is recorded, its session is made, and
+    // its reply is lost.
+    fixture.world.fake.delivering_frames();
+    fixture.world.fake.losing_next_frame_reply();
+    let lost = fixture.fill("audit", revision, key).await;
+    assert_ne!(lost.status, 200, "{}", lost.body);
+    let run = delivery_member(&fixture, "audit");
+    assert!(
+        run.binding.is_none(),
+        "an unconfirmed delivery binds nothing"
+    );
+    assert_eq!(
+        fixture.world.fake.sessions_for(run.id),
+        1,
+        "the one native effect"
+    );
+    assert_eq!(owed_audit_handoffs(&fixture), 1);
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{}", run.id)).expect("the leaf's launch key");
+    let receipt = |fixture: &SeatFillWorld| {
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .expect("the launch receipt reads")
+            .expect("the leaf's own launch receipt")
+    };
+    let claimed = receipt(&fixture);
+    let intent: serde_json::Value = claimed
+        .intent
+        .deserialize()
+        .expect("the launch intent reads");
+    assert_eq!(
+        intent["launch_attempt_version"], 1,
+        "a new follow-up intent records its attempts: {intent}"
+    );
+    assert_eq!(
+        claimed.state,
+        CommandReceiptState::DispatchPending,
+        "the attempt was claimed before its create"
+    );
+    let correlation = claimed.correlation.clone().expect("the recorded attempt");
+
+    // A fresh runtime and a restarted daemon on the same store, before the
+    // first session is visible to the new process.
+    let (cold, native, reveal) = fixture.world.fake.restarted_withholding(run.id);
+    fixture.world.fake = Arc::new(cold);
+    fixture.world = restarted(fixture.world).await;
+    assert_eq!(fixture.task_revision(), revision);
+    assert_eq!(
+        fixture.world.fake.sessions_for(run.id),
+        0,
+        "the first native is not yet visible"
+    );
+
+    let mut reveal = Some(reveal);
+    for (case, visible) in [
+        ("cold", false),
+        ("cold repeat", false),
+        ("visible", true),
+        ("visible repeat", true),
+    ] {
+        if visible && let Some(reveal) = reveal.take() {
+            reveal(&fixture.world.fake);
+        }
+        let held = fixture.fill("audit", revision, key).await;
+        assert_ne!(held.status, 200, "{case}: {}", held.body);
+        assert!(
+            held.body.contains("delivery_unconfirmed"),
+            "{case}: held as an unconfirmed delivery: {}",
+            held.body
+        );
+        let leaf = delivery_member(&fixture, "audit");
+        assert_eq!(leaf.id, run.id, "{case}: the same leaf");
+        assert!(leaf.binding.is_none(), "{case}: nothing is bound");
+        assert_eq!(
+            leaf.account_profile_id, run.account_profile_id,
+            "{case}: no account is selected again"
+        );
+        assert_eq!(
+            fixture.world.fake.sessions_for(run.id),
+            if visible { 1 } else { 0 },
+            "{case}: nothing is created again"
+        );
+        assert_eq!(
+            owed_audit_handoffs(&fixture),
+            1,
+            "{case}: the hand-off stays owed"
+        );
+        assert_eq!(
+            delivery_member(&fixture, "scope")
+                .binding
+                .expect("the root stays bound")
+                .id,
+            scope,
+            "{case}: the root is untouched"
+        );
+        let after = receipt(&fixture);
+        assert_eq!(after.id, claimed.id, "{case}: the same launch receipt");
+        assert_eq!(
+            after.correlation.as_ref(),
+            Some(&correlation),
+            "{case}: the original attempt"
+        );
+        if visible {
+            assert_eq!(
+                after.state,
+                CommandReceiptState::Dispatched,
+                "{case}: the proved send is recorded, not confirmed"
+            );
+            assert_eq!(
+                after
+                    .native_identity
+                    .as_ref()
+                    .map(|identity| identity.native_id.as_str()),
+                Some(native.as_str()),
+                "{case}: the first native"
+            );
+            assert_eq!(
+                after.attempts,
+                claimed.attempts + 1,
+                "{case}: recorded once"
+            );
+        } else {
+            assert_eq!(
+                after.state,
+                CommandReceiptState::DispatchPending,
+                "{case}: unproved stays claimed"
+            );
+            assert!(
+                after.native_identity.is_none(),
+                "{case}: no native is inferred"
+            );
+            assert_eq!(after.attempts, claimed.attempts, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_owed_follow_up_claimed_by_another_attempt_is_held_under_changed_inputs() {
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let fixture = seat_fill_world(true).await;
+    let revision = fixture.task_revision();
+    let audit = RoleSlotId::parse("audit").expect("audit slot");
+    // An ordinary verified pre-send refusal: the leaf and its intent exist,
+    // unclaimed.
+    fixture.world.fake.refusing_launch_of(&audit);
+    let refused = fixture
+        .fill("audit", revision, "owed-audit-contended")
+        .await;
+    assert_ne!(refused.status, 200, "{}", refused.body);
+    let run = delivery_member(&fixture, "audit");
+    assert!(run.binding.is_none());
+    assert_eq!(
+        fixture.world.fake.sessions_for(run.id),
+        0,
+        "a refused launch makes no native"
+    );
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{}", run.id)).expect("the leaf's launch key");
+    let receipt = |fixture: &SeatFillWorld| {
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .expect("the launch receipt reads")
+            .expect("the leaf's own launch receipt")
+    };
+    let unclaimed = receipt(&fixture);
+    assert_eq!(
+        unclaimed.state,
+        CommandReceiptState::IntentPersisted,
+        "an ordinary refusal leaves the intent unclaimed"
+    );
+
+    // Another attempt wins the single claim first.
+    let rival = LaunchAttempt {
+        binding_id: RuntimeBindingId::generate(),
+        keyed: false,
+        generation: 1,
+        intent_digest: ContentHash::of(b"rival launch intent"),
+        prompt_digest: ContentHash::of(b"rival first prompt"),
+        context_digest: ContentHash::of(b"rival placement context"),
+    };
+    let correlation = rival.to_correlation().expect("the rival attempt encodes");
+    fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| {
+            store.claim_receipt_for_dispatch(
+                fixture.project,
+                unclaimed.id,
+                &correlation,
+                kontor_api::now(),
+            )
+        })
+        .expect("the rival claim wins");
+
+    // Today's inputs change: the runtime would now deliver this slot's frame.
+    fixture.world.fake.allowing_launch_of(&audit);
+    fixture.world.fake.delivering_frames();
+    for key in ["owed-audit-contended", "owed-audit-contended-changed"] {
+        let held = fixture.fill("audit", revision, key).await;
+        assert_ne!(held.status, 200, "{key}: {}", held.body);
+        assert!(
+            held.body.contains("delivery_unconfirmed"),
+            "{key}: {}",
+            held.body
+        );
+        assert_eq!(
+            fixture.world.fake.sessions_for(run.id),
+            0,
+            "{key}: nothing is created"
+        );
+        assert!(
+            delivery_member(&fixture, "audit").binding.is_none(),
+            "{key}: nothing is bound"
+        );
+        let after = receipt(&fixture);
+        assert_eq!(after.state, CommandReceiptState::DispatchPending, "{key}");
+        assert_eq!(
+            after.correlation.as_ref(),
+            Some(&correlation),
+            "{key}: the winner's attempt"
+        );
+        assert_eq!(
+            after.attempts, unclaimed.attempts,
+            "{key}: no dispatch is counted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_frame_delivered_follow_up_claims_its_own_receipt_before_its_one_create() {
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let fixture = seat_fill_world(true).await;
+    let revision = fixture.task_revision();
+    fixture.world.fake.delivering_frames();
+    let filled = fixture.fill("audit", revision, "owed-audit-framed").await;
+    assert_eq!(filled.status, 200, "{}", filled.body);
+    let run = delivery_member(&fixture, "audit");
+    let binding = run.binding.expect("the follow-up is bound");
+    assert_eq!(fixture.world.fake.sessions_for(run.id), 1);
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{}", run.id)).expect("the leaf's launch key");
+    let receipt = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_receipt_by_key(&launch_key))
+        .expect("the launch receipt reads")
+        .expect("the leaf's own launch receipt");
+    assert_eq!(
+        receipt.state,
+        CommandReceiptState::DispatchPending,
+        "the gate claimed it before the create"
+    );
+    let attempt = receipt
+        .correlation
+        .as_ref()
+        .and_then(LaunchAttempt::from_correlation)
+        .expect("the exact recorded attempt");
+    assert_eq!(
+        attempt.binding_id, binding.id,
+        "the recorded attempt is the bound launch's own"
+    );
+    let again = fixture.fill("audit", revision, "owed-audit-framed").await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.json()["binding_id"], binding.id.to_string());
+    assert_eq!(
+        fixture.world.fake.sessions_for(run.id),
+        1,
+        "an already bound seat sends nothing"
+    );
+}
+
+/// Seeds the fixture's owed audit hole, through the store as a daemon writes
+/// it, with an audit leaf that asks to run under a launch record an older or
+/// foreign writer left: `legacy` is the run's own launch intent from before
+/// attempts were versioned, `missing` files it under another key so the run
+/// has no launch receipt of its own, and `contradictory` is a version-1 intent
+/// naming another role slot. No receipt is changed after it is written.
+fn seed_owed_audit_leaf(fixture: &SeatFillWorld, history: &str) -> AgentRunId {
+    use kontor_core::realm::ReceiptEnvelope;
+    use kontor_core::repository::NewCommandIntent;
+    let now = kontor_api::now();
+    let id = AgentRunId::generate();
+    let key = if history == "missing" {
+        format!("historical-order-{id}")
+    } else {
+        format!("launch-run-{id}")
+    };
+    let mut intent = serde_json::json!({
+        "schema_version": 1,
+        "operation": "launch_run",
+        "agent_run_id": id.to_string(),
+        "team_run_id": fixture.team.to_string(),
+        "role_slot": "audit",
+    });
+    if history == "contradictory" {
+        intent["role_slot"] = "unrelated".into();
+        intent["launch_attempt_version"] = 1.into();
+    }
+    let intent =
+        CanonicalDocument::from_value(&intent).expect("the historical intent canonicalizes");
+    let realm = fixture.world.realm_id();
+    fixture.world.daemon.state().with_store(|store| {
+        store
+            .create_agent_run(&NewAgentRun {
+                id,
+                project_id: fixture.project,
+                team_run_id: fixture.team,
+                parent_agent_run_id: None,
+                role: RoleSlotId::parse("audit")
+                    .expect("the audit slot")
+                    .into_role_key(),
+                account_profile_id: None,
+                binding: None,
+                created_at: now,
+            })
+            .expect("the audit leaf is created");
+        let run = store
+            .get_agent_run(fixture.project, id)
+            .expect("the audit leaf reads")
+            .expect("the audit leaf exists");
+        store
+            .record_intent_in_realm(&ReceiptEnvelope::new(
+                realm,
+                NewCommandIntent {
+                    project_id: fixture.project,
+                    receipt_id: CommandReceiptId::generate(),
+                    idempotency_key: IdempotencyKey::parse(&key).expect("the record's key"),
+                    kind: CommandKind::LaunchRun,
+                    target: AggregateRef::AgentRun { agent_run_id: id },
+                    target_revision: run.revision,
+                    intent: intent.clone(),
+                    payload: intent,
+                    desired: Some(kontor_core::state::DesiredRunState::RunRequested),
+                    not_before: now,
+                    created_at: now,
+                },
+            ))
+            .expect("the historical launch record is written");
+    });
+    let leaf = delivery_member(fixture, "audit");
+    assert_eq!(
+        leaf.id, id,
+        "{history}: the seeded leaf is the slot's delivery leaf"
+    );
+    assert!(leaf.binding.is_none(), "{history}");
+    assert!(
+        leaf.projection.desired == kontor_core::state::DesiredRunState::RunRequested,
+        "{history}: the seeded leaf asks to run"
+    );
+    id
+}
+
+/// Every provider quota of the fixture's project, drained by an operator.
+fn drain_seat_fill_quota(fixture: &SeatFillWorld) {
+    fixture.world.daemon.state().with_store(|store| {
+        for state in store.list_provider_quota_states(fixture.project).unwrap() {
+            store
+                .set_provider_quota_state(&NewProviderQuotaState {
+                    project_id: fixture.project,
+                    account_profile_id: state.account_profile_id,
+                    provider: state.provider.clone(),
+                    state: ProviderQuotaKind::Drained,
+                    resets_at: None,
+                    windows: Vec::new(),
+                    credit: None,
+                    evidence_hash: ContentHash::of(b"scripted exhausted test quota"),
+                    provenance: None,
+                    source: kontor_core::spec::ProviderQuotaSource::Operator,
+                    observed_at: kontor_api::now(),
+                    expected_revision: state.revision,
+                    updated_at: kontor_api::now(),
+                })
+                .unwrap();
+        }
+    });
+}
+
+/// Resumes the fixture's admitted address with the exact partial recovery of
+/// `run`, its audit leaf, by a scripted native correlated to that run.
+async fn resume_owed_audit(fixture: &SeatFillWorld, run: AgentRunId, key: &str) -> Answer {
+    let root = delivery_member(fixture, "scope");
+    let leaf = delivery_member(fixture, "audit");
+    assert_eq!(leaf.id, run);
+    fixture
+        .world
+        .fake
+        .load_script(
+            &RuntimeScript {
+                sessions: vec![SessionScript {
+                    native_id: "native-existing-audit".to_owned(),
+                    generation_delta: 0,
+                    correlation_slot: Some(0),
+                    correlation_text: None,
+                    state: ObservedRunState::WaitingInput,
+                    observed_at: kontor_api::now().to_string(),
+                }],
+                ..RuntimeScript::default()
+            },
+            &[CorrelationLabel::for_run(run)],
+        )
+        .expect("the audit native is visible");
+    Call::post(format!("/v1/projects/{}/epics/{}/scheduler:resume", fixture.project, fixture.epic), &serde_json::json!({
+        "expected_revision": fixture.applied_revision,
+        "admissions": [{"team_run_id": fixture.team, "agent_run_id": root.id,
+            "downstream": {"agent_run_id": run, "expected_revision": leaf.revision, "expected_native_id": "native-existing-audit"}}],
+    })).signed_as(&fixture.world, "operator").with_key(key).send(&fixture.world).await
+}
+
+#[tokio::test]
+async fn an_owed_follow_up_with_a_legacy_missing_or_contradictory_launch_record_is_held_before_any_selection()
+ {
+    for history in ["legacy", "missing", "contradictory"] {
+        let fixture = seat_fill_world(true).await;
+        let run = seed_owed_audit_leaf(&fixture, history);
+        let revision = fixture.task_revision();
+        let seeded = delivery_member(&fixture, "audit").revision;
+        let launch_key =
+            IdempotencyKey::parse(&format!("launch-run-{run}")).expect("the leaf's launch key");
+        let record = |fixture: &SeatFillWorld, key: &IdempotencyKey| {
+            fixture
+                .world
+                .daemon
+                .state()
+                .with_store(|store| store.get_receipt_by_key(key))
+                .expect("the receipt reads")
+                .map(|receipt| (receipt.id, receipt.state, receipt.attempts))
+        };
+        let before = record(&fixture, &launch_key);
+        assert_eq!(before.is_none(), history == "missing", "{history}");
+        // Today's inputs differ from whatever the record was written under.
+        fixture.world.fake.delivering_frames();
+        drain_seat_fill_quota(&fixture);
+        for key in [
+            "historical-audit",
+            "historical-audit",
+            "historical-audit-changed",
+        ] {
+            let calls = fixture.world.fake.calls().len();
+            let held = fixture.fill("audit", revision, key).await;
+            assert_ne!(held.status, 200, "{history}/{key}: {}", held.body);
+            assert!(
+                held.body.contains("delivery_unconfirmed"),
+                "{history}/{key}: held before route, quota or setup, not refused by them: {}",
+                held.body
+            );
+            assert!(
+                fixture.world.fake.calls()[calls..]
+                    .iter()
+                    .all(|call| matches!(call, AdapterCall::DiscoverCapabilities)),
+                "{history}/{key}: no placement, reservation, setup or launch call"
+            );
+            assert_eq!(
+                record(
+                    &fixture,
+                    &IdempotencyKey::parse(key).expect("the request key")
+                ),
+                None,
+                "{history}/{key}: the request records no command"
+            );
+            assert_eq!(
+                record(&fixture, &launch_key),
+                before,
+                "{history}/{key}: the launch record is untouched"
+            );
+            let leaf = delivery_member(&fixture, "audit");
+            assert_eq!(leaf.id, run, "{history}/{key}: the same leaf");
+            assert_eq!(
+                leaf.revision, seeded,
+                "{history}/{key}: the leaf is unchanged"
+            );
+            assert!(leaf.binding.is_none(), "{history}/{key}: nothing is bound");
+            assert_eq!(
+                fixture.world.fake.sessions_for(run),
+                0,
+                "{history}/{key}: nothing is created"
+            );
+            assert_eq!(
+                owed_audit_handoffs(&fixture),
+                1,
+                "{history}/{key}: the hand-off stays owed"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn exact_partial_recovery_still_adopts_a_legacy_owed_follow_up_by_its_expected_native() {
+    let fixture = seat_fill_world(true).await;
+    let run = seed_owed_audit_leaf(&fixture, "legacy");
+    assert!(
+        delivery_member(&fixture, "audit").projection.lifecycle
+            == kontor_core::state::RunLifecycle::Queued,
+        "the seeded leaf is queued"
+    );
+    // An ordinary role request is not an expected-native recovery.
+    let ordinary = fixture
+        .fill("audit", fixture.task_revision(), "legacy-audit-ordinary")
+        .await;
+    assert!(
+        ordinary.body.contains("delivery_unconfirmed"),
+        "{}",
+        ordinary.body
+    );
+    let resumed = resume_owed_audit(&fixture, run, "legacy-audit-resume").await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    assert!(
+        resumed.json()["blocked"]
+            .as_array()
+            .expect("blocked")
+            .is_empty(),
+        "{}",
+        resumed.body
+    );
+    let leaf = delivery_member(&fixture, "audit");
+    assert_eq!(leaf.id, run, "the seeded leaf itself is adopted");
+    assert_eq!(
+        leaf.binding
+            .expect("the audit leaf is adopted")
+            .identity
+            .native_id
+            .as_str(),
+        "native-existing-audit",
+        "its expected native, not a new one"
+    );
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{run}")).expect("the leaf's launch key");
+    let intent: serde_json::Value = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_receipt_by_key(&launch_key))
+        .expect("the launch receipt reads")
+        .expect("the historical launch receipt")
+        .intent
+        .deserialize()
+        .expect("the launch intent reads");
+    assert!(
+        intent.get("launch_attempt_version").is_none(),
+        "the historical record is only read: {intent}"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_address_holds_a_contradictory_record_its_exact_recovery_names() {
+    let fixture = seat_fill_world(true).await;
+    let run = seed_owed_audit_leaf(&fixture, "contradictory");
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{run}")).expect("the leaf's launch key");
+    let record = |fixture: &SeatFillWorld| {
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .expect("the receipt reads")
+            .map(|receipt| (receipt.id, receipt.state, receipt.attempts))
+    };
+    let inspected = |fixture: &SeatFillWorld| {
+        fixture
+            .world
+            .fake
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, AdapterCall::InspectContainer(_)))
+            .count()
+    };
+    let before = record(&fixture);
+    let inspected_before = inspected(&fixture);
+    let resumed = resume_owed_audit(&fixture, run, "contradictory-audit-resume").await;
+    assert!(
+        resumed.body.contains("delivery_unconfirmed"),
+        "{}",
+        resumed.body
+    );
+    assert!(
+        delivery_member(&fixture, "audit").binding.is_none(),
+        "an exact recovery does not adopt under a contradictory record"
+    );
+    assert_eq!(record(&fixture), before, "the record is untouched");
+    assert_eq!(
+        inspected(&fixture),
+        inspected_before,
+        "the resumed address is held before placement inspects the container"
+    );
+    assert_eq!(owed_audit_handoffs(&fixture), 1, "the hand-off stays owed");
 }
 
 #[tokio::test]

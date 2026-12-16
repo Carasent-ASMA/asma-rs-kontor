@@ -7460,6 +7460,19 @@ impl Services {
         project_id: ProjectId,
         agent_run_id: AgentRunId,
     ) -> Result<kontor_core::repository::AgentRun, ApiError> {
+        self.ensure_launch_intent_as(project_id, agent_run_id, false)
+    }
+
+    /// [`Self::ensure_launch_intent`] for a delivery seat whose launch records
+    /// each attempt: an intent this writes for the first time, under a key no
+    /// receipt holds yet, is marked `launch_attempt_version: 1`. An intent
+    /// already recorded is never rewritten or re-marked.
+    fn ensure_launch_intent_as(
+        &self,
+        project_id: ProjectId,
+        agent_run_id: AgentRunId,
+        attempt_versioned: bool,
+    ) -> Result<kontor_core::repository::AgentRun, ApiError> {
         let state = self.state()?;
         let run = state
             .with_store(|store| store.get_agent_run(project_id, agent_run_id))
@@ -7494,13 +7507,24 @@ impl Services {
 
         let key = IdempotencyKey::parse(&format!("launch-run-{agent_run_id}"))
             .map_err(|error| self.refuse_domain(&error))?;
-        let document = self.intent(&serde_json::json!({
+        let mut launch_intent = serde_json::json!({
             "schema_version": 1,
             "operation": "launch_run",
             "agent_run_id": agent_run_id.to_string(),
             "team_run_id": run.team_run_id.to_string(),
             "role_slot": run.role.as_str(),
-        }))?;
+        });
+        // Only a genuinely new intent is versioned: one already recorded under
+        // this key may have been sent without a record, and replays as written.
+        if attempt_versioned
+            && state
+                .with_store(|store| store.get_receipt_by_key(&key))
+                .map_err(|error| self.refuse(&error))?
+                .is_none()
+        {
+            launch_intent["launch_attempt_version"] = 1.into();
+        }
+        let document = self.intent(&launch_intent)?;
         let now = kontor_api::now();
         let envelope = ReceiptEnvelope::new(
             state.realm_id(),
@@ -37053,6 +37077,13 @@ impl ApplicationOperations for Services {
         }
         let intent = self.intent(&intent_document)?;
         self.replayed(key, &intent, Some(&target))?;
+        // A launch attempt the slot's current leaf recorded, or may have sent
+        // without a record, is settled from that record alone, before today's
+        // placement, route, quota, charge or binding is read. An administrative
+        // adoption witness is not an expected-native recovery, so it releases
+        // no ambiguity here.
+        self.hold_recorded_follow_up(project_id, team_run_id, &slot.id, None)
+            .await?;
         let bound = self
             .current_delivery_role_leaf(project_id, team_run_id, slot.id.as_role_key())?
             .is_some_and(|run| run.binding.is_some());
@@ -45259,6 +45290,213 @@ impl Services {
         ))
     }
 
+    /// Whether the current delivery leaf of `slot` in `team_run_id` may go on
+    /// to be seated. It may when the slot has no leaf, the leaf is bound or is
+    /// the team's admitted root (its own admission receipt governs it), the
+    /// leaf has never asked to run and has no launch receipt, or its own launch
+    /// receipt is exactly this run's version-1 intent and still unclaimed. The
+    /// exact expected-native partial recovery of this queued leaf may also
+    /// adopt it while its receipt is missing or unversioned, provided nothing
+    /// claimed it. Every other unbound leaf is held here, before today's route,
+    /// account, placement, quota, reservation, setup or command: a leaf asking
+    /// to run under a missing or unversioned receipt may already have been
+    /// sent, an unknown version, a terminal or outbox-less receipt and a
+    /// contradictory record prove nothing, and a claimed attempt is only read
+    /// back passively. A verified send is recorded on the receipt as it stands
+    /// and the leaf stays unbound: nothing is sent, granted, charged or bound.
+    async fn hold_recorded_follow_up(
+        &self,
+        project_id: ProjectId,
+        team_run_id: TeamRunId,
+        slot: &RoleSlotId,
+        partial_recovery: Option<&PartialAdmissionSeatDto>,
+    ) -> Result<(), ApiError> {
+        use kontor_core::receipt::CommandReceiptState;
+        use kontor_runtime::adapter::{LaunchAttempt, RuntimeError};
+        use kontor_store::{CommandRecovery, CommandTransition};
+        let state = self.state()?;
+        let hold = |rule: &'static str| {
+            ApiError::from_runtime(
+                state.realm_id(),
+                &RuntimeError::DeliveryConfirmationUnknown { rule },
+            )
+        };
+        let Some(run) =
+            self.current_delivery_role_leaf(project_id, team_run_id, slot.as_role_key())?
+        else {
+            return Ok(());
+        };
+        if run.binding.is_some() {
+            return Ok(());
+        }
+        // The team's admitted root is governed by its own admission receipt.
+        if state
+            .with_store(|store| store.recoverable_admission(project_id, team_run_id, run.id))
+            .map_err(|error| self.refuse(&error))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        // Only an exact adoption of this queued leaf's expected native, never a
+        // create, may pass an ambiguity nothing has claimed.
+        let adoption = partial_recovery.is_some_and(|recovery| {
+            recovery.agent_run_id == run.id
+                && recovery.expected_revision == run.revision
+                && run.terminal.is_none()
+                && run.projection.lifecycle == kontor_core::state::RunLifecycle::Queued
+                && run.projection.desired == kontor_core::state::DesiredRunState::RunRequested
+        });
+        let launch_key = IdempotencyKey::parse(&format!("launch-run-{}", run.id))
+            .map_err(|error| self.refuse_domain(&error))?;
+        let Some(receipt) = state
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .map_err(|error| self.refuse(&error))?
+        else {
+            // A leaf that never asked to run is new. One that asks to run with
+            // no launch receipt of its own may already have been sent.
+            if adoption
+                || run.projection.desired != kontor_core::state::DesiredRunState::RunRequested
+            {
+                return Ok(());
+            }
+            return Err(hold(
+                "the unbound seat asks to run but has no launch receipt of its own, so whether it was sent is unknown and it is held",
+            ));
+        };
+        let intent: serde_json::Value = receipt
+            .intent
+            .deserialize()
+            .map_err(|error| self.refuse_domain(&error))?;
+        let one = serde_json::Value::from(1);
+        let version = intent.get("launch_attempt_version");
+        let text = |key: &str| intent.get(key).and_then(serde_json::Value::as_str);
+        let (run_id, team_id) = (run.id.to_string(), team_run_id.to_string());
+        // Exactly this run's own launch intent, whatever its version.
+        let exact_receipt = receipt.kind == CommandKind::LaunchRun
+            && receipt.project_id == project_id
+            && matches!(receipt.target, AggregateRef::AgentRun { agent_run_id } if agent_run_id == run.id)
+            && intent.get("schema_version") == Some(&one)
+            && text("operation") == Some("launch_run")
+            && text("agent_run_id") == Some(run_id.as_str())
+            && text("team_run_id") == Some(team_id.as_str())
+            && text("role_slot") == Some(slot.as_role_key().as_str())
+            && run.project_id == project_id
+            && run.team_run_id == team_run_id
+            && run.role == *slot.as_role_key()
+            && run.terminal.is_none();
+        let (claimed, correlation, prior) = match state
+            .with_store(|store| store.classify_command_recovery(project_id, receipt.id))
+            .map_err(|error| self.refuse(&error))?
+        {
+            CommandRecovery::Undispatched { receipt_id, .. }
+                if receipt_id == receipt.id
+                    && exact_receipt
+                    && (version == Some(&one) || (version.is_none() && adoption)) =>
+            {
+                return Ok(());
+            }
+            CommandRecovery::AmbiguousOrLaunched {
+                receipt_id,
+                state: claimed,
+                correlation,
+                native_identity,
+                ..
+            } if receipt_id == receipt.id && version == Some(&one) => {
+                (claimed, correlation, native_identity)
+            }
+            _ => {
+                return Err(hold(
+                    "the unbound seat's launch receipt is not its own exact unclaimed version-1 intent, so whether it was sent is unknown and it is held",
+                ));
+            }
+        };
+        // The team's one immutable admission names its task and its runtime.
+        let team = state
+            .with_store(|store| store.get_team_run(project_id, team_run_id))
+            .map_err(|error| self.refuse(&error))?;
+        let mut admissions = Vec::new();
+        for member in self.team_members(project_id, team_run_id)? {
+            if member.parent_agent_run_id.is_some() {
+                continue;
+            }
+            if let Some(recovered) = state
+                .with_store(|store| store.recoverable_admission(project_id, team_run_id, member.id))
+                .map_err(|error| self.refuse(&error))?
+            {
+                admissions.push(recovered.admitted);
+            }
+        }
+        let (Some(team), [admitted]) = (team, admissions.as_slice()) else {
+            return Err(hold(
+                "the seat's team run has no single immutable admission, so its recorded launch attempt is held",
+            ));
+        };
+        let exact = exact_receipt
+            && team.id == team_run_id
+            && team.task_id == admitted.task_id
+            && !team.lifecycle.is_terminal();
+        let Some(attempt) = correlation
+            .as_ref()
+            .and_then(LaunchAttempt::from_correlation)
+            .filter(|_| exact)
+        else {
+            return Err(hold(
+                "the claimed launch attempt does not match this seat's run, role, team and task exactly, so it is held",
+            ));
+        };
+        let adapter = state
+            .runtimes()
+            .get(&admitted.runtime_kind)
+            .ok_or_else(|| {
+                self.deny(
+                    ApiErrorCode::Unavailable,
+                    "the admitted runtime is not configured",
+                )
+            })?;
+        let identity = adapter
+            .lookup_launch_attempt(team_run_id, run.id, slot, &attempt)
+            .await
+            .map_err(|error| ApiError::from_runtime(state.realm_id(), &error))?;
+        let binding = attempt.binding_id.to_string();
+        if identity.runtime_kind != admitted.runtime_kind
+            || identity.generation != attempt.generation
+            || (attempt.keyed && identity.native_id.as_str() != binding)
+            || prior.as_ref().is_some_and(|prior| *prior != identity)
+        {
+            return Err(hold(
+                "the native read back for the recorded launch attempt contradicts its record, so it is held",
+            ));
+        }
+        if claimed == CommandReceiptState::DispatchPending {
+            let recorded = state
+                .with_store(|store| {
+                    store.apply_command_transition(&CommandTransition {
+                        project_id,
+                        receipt_id: receipt.id,
+                        to: CommandReceiptState::Dispatched,
+                        correlation: correlation.clone(),
+                        native_identity: Some(identity.clone()),
+                        evidence_ref: None,
+                        no_effect: None,
+                        occurred_at: kontor_api::now(),
+                    })
+                })
+                .map_err(|error| self.refuse(&error))?;
+            if recorded.receipt.native_identity.as_ref() != Some(&identity) {
+                return Err(hold(
+                    "the launch receipt already records another native for this attempt, so it is held",
+                ));
+            }
+        } else if claimed != CommandReceiptState::Dispatched || prior.is_none() {
+            return Err(hold(
+                "the launch receipt's claim is in a state a passive read cannot record, so it is held",
+            ));
+        }
+        Err(hold(
+            "the recorded launch attempt is verified on the plane and its send is recorded; the seat stays unbound until its account and settlement of record are proved",
+        ))
+    }
+
     /// Re-enter the admission path at one immutable launch address.
     ///
     /// Ordinary scheduler starts derive that address from their command key.
@@ -45531,6 +45769,40 @@ impl Services {
                 ApiErrorCode::RevisionConflict,
                 "the task's live TeamRun set no longer equals the exact recovery address",
             ));
+        }
+        // The root of this resumed address is seated, so only its other slots
+        // can need work. Their recorded or possibly sent launches are settled
+        // from their records first; when a held one is all the address would
+        // do, the call ends here, before any placement, workspace read or
+        // setup. A slot that legitimately needs seating keeps its progress, and
+        // a held leaf is then held again in its own `fill_slot`.
+        if recorded_run
+            .as_ref()
+            .is_some_and(|run| run.binding.is_some())
+        {
+            let (mut held, mut pending) = (None, false);
+            for role in ordered.iter().skip(1) {
+                let leaf =
+                    self.current_delivery_role_leaf(project_id, team_run_id, role.as_role_key())?;
+                match self
+                    .hold_recorded_follow_up(project_id, team_run_id, role, partial_recovery)
+                    .await
+                {
+                    Err(error) => {
+                        if held.is_none() {
+                            held = Some(error);
+                        }
+                    }
+                    Ok(()) => {
+                        pending |= leaf
+                            .as_ref()
+                            .map_or(partial_recovery.is_none(), |run| run.binding.is_none());
+                    }
+                }
+            }
+            if let (Some(error), false) = (held, pending) {
+                return Err(error);
+            }
         }
         let binding_id = kontor_core::id::RuntimeBindingId::generate();
         let adapter = state
@@ -49373,6 +49645,12 @@ impl Services {
         } = *seating;
         let state = self.state()?;
         let realm_id = state.realm_id();
+        // A claimed attempt never reaches selection, partial recovery or a new
+        // create; it is only read back passively. A leaf that may have been
+        // sent without a record is held too, unless this is the exact
+        // expected-native recovery of it.
+        self.hold_recorded_follow_up(project_id, team_run_id, slot, partial_recovery)
+            .await?;
         let existing =
             self.current_delivery_role_leaf(project_id, team_run_id, slot.as_role_key())?;
         if let Some(seat) = existing.as_ref()
@@ -49427,7 +49705,27 @@ impl Services {
                 })
                 .map_err(|error| self.refuse(&error))?;
         }
-        self.ensure_launch_intent(project_id, agent_run_id)?;
+        self.ensure_launch_intent_as(project_id, agent_run_id, true)?;
+        // This seat's own launch receipt, when its intent records attempts.
+        let launch_key = IdempotencyKey::parse(&format!("launch-run-{agent_run_id}"))
+            .map_err(|error| self.refuse_domain(&error))?;
+        let attempt_receipt_id = match state
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .map_err(|error| self.refuse(&error))?
+        {
+            Some(receipt)
+                if receipt.kind == CommandKind::LaunchRun
+                    && matches!(receipt.target, AggregateRef::AgentRun { agent_run_id: id } if id == agent_run_id) =>
+            {
+                let intent: serde_json::Value = receipt
+                    .intent
+                    .deserialize()
+                    .map_err(|error| self.refuse_domain(&error))?;
+                (intent.get("launch_attempt_version") == Some(&serde_json::Value::from(1)))
+                    .then_some(receipt.id)
+            }
+            _ => None,
+        };
 
         // The seat resolves its context window against the team run's own frozen
         // inputs, read back from storage rather than recomposed from whatever
@@ -49571,10 +49869,55 @@ impl Services {
         }
         .with_fleet_provenance(fleet_provenance)
         .with_resolved_route(launch_route.frozen().cloned());
-        let outcome = adapter
-            .launch(&request)
-            .await
-            .map_err(|error| ApiError::from_runtime(realm_id, &error))?;
+        let outcome = {
+            use kontor_runtime::adapter::{
+                LaunchAttempt, LaunchAttemptGate, RuntimeError, RuntimeResult,
+            };
+            // As at the root: a frame-delivering runtime records this attempt by
+            // the single-winner claim on the seat's own launch receipt,
+            // immediately before its create could send it. An intent written
+            // before attempts were recorded, or none, may already have been
+            // sent, so a frame of it is never sent again. A runtime without
+            // frames launches exactly as before and leaves the receipt unclaimed.
+            let gate = |attempt: &LaunchAttempt| -> RuntimeResult<()> {
+                let refused = |rule: &'static str| -> RuntimeResult<()> {
+                    Err(RuntimeError::DeliveryConfirmationUnknown { rule })
+                };
+                let Some(receipt_id) = attempt_receipt_id else {
+                    return refused(
+                        "this seat's launch intent predates recorded launch attempts and may already have been sent, so it is never sent again",
+                    );
+                };
+                if attempt.binding_id != binding_id {
+                    return refused(
+                        "this launch attempt is not this request's own, so it is not sent",
+                    );
+                }
+                let Ok(correlation) = attempt.to_correlation() else {
+                    return refused(
+                        "this launch attempt cannot be recorded exactly, so it is not sent",
+                    );
+                };
+                match state.with_store(|store| {
+                    store.claim_receipt_for_dispatch(
+                        project_id,
+                        receipt_id,
+                        &correlation,
+                        kontor_api::now(),
+                    )
+                }) {
+                    Ok(_) => Ok(()),
+                    Err(_) => refused(
+                        "this launch attempt is not its launch receipt's single recorded dispatch claim, so it is not sent",
+                    ),
+                }
+            };
+            let gate: &LaunchAttemptGate<'_> = &gate;
+            adapter
+                .launch_attempt(&request, Some(gate))
+                .await
+                .map_err(|error| ApiError::from_runtime(realm_id, &error))?
+        };
         self.record_launch_provenance(
             "delivery",
             agent_run_id.to_string(),
