@@ -1060,6 +1060,81 @@ fn in_native_order(page: &PaseoTimelinePage, before: Option<&PaseoTimelineCursor
         && before.is_none_or(|before| last.seq_end.checked_add(1) == Some(before.seq))
 }
 
+/// Why a first-turn walk refuses a page numbered apart from the walk's first.
+const FIRST_TURN_RENUMBERED: &str =
+    "the timeline was renumbered mid-scan, so these pages are not one transcript";
+
+/// Why a first-turn walk refuses pages that do not read as one ordered history.
+const FIRST_TURN_OUT_OF_ORDER: &str = "the timeline does not read as one contiguous, ordered history back from its tail, so this first turn cannot be proved";
+
+/// Why a first-turn walk refuses a page that claims older content but names
+/// no start, the only cursor onward to it.
+const FIRST_TURN_NO_ONWARD: &str =
+    "the timeline offers no cursor onward, so this first turn cannot be proved";
+
+/// Whether one raw page of a first-turn walk, exactly as the daemon sent it,
+/// agrees with the native window its own cursors name. Reconstruction replaces
+/// a folded page's cursors with computed ones, so this runs on every page a
+/// read is built from, its hole fills included, before a contradiction can be
+/// erased.
+///
+/// The window is Paseo's own. A tail ends at the last sequence any entry
+/// reaches, which may be an earlier anchor's; a page read before `before` ends
+/// one sequence short of it, even where that position is a hole an older
+/// anchor fills. Entries are anchored at their first sequence in strictly
+/// ascending order, the first anchor is where the page starts, and no anchor
+/// lies past where it ends, although an anchored entry may reach beyond it.
+/// Either cursor may be absent, except the start of a page claiming older
+/// content, which is the only way onward. `epoch` is the numbering the walk
+/// has fixed, if any. An empty page is never rebuilt, so the walk judges it as
+/// sent.
+///
+/// # Errors
+/// [`RuntimeError::DeliveryConfirmationUnknown`] when the page is renumbered,
+/// a cursor is in another epoch or off the window, the anchors are out of
+/// order or past its end, or a page claiming older content names no start.
+fn first_turn_window(
+    page: &PaseoTimelinePage,
+    before: Option<&PaseoTimelineCursor>,
+    epoch: Option<&str>,
+) -> RuntimeResult<()> {
+    if epoch.is_some_and(|epoch| epoch != page.epoch) {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_RENUMBERED,
+        });
+    }
+    let entries = &page.entries;
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return Ok(());
+    };
+    let end = match before {
+        None => entries.iter().map(|entry| entry.seq_end).max(),
+        Some(before) => before.seq.checked_sub(1),
+    };
+    let at = |cursor: Option<&PaseoTimelineCursor>, seq: Option<u64>| {
+        cursor.is_none_or(|cursor| cursor.epoch == page.epoch && Some(cursor.seq) == seq)
+    };
+    let anchored = entries.iter().all(|entry| entry.seq_start <= entry.seq_end)
+        && entries
+            .windows(2)
+            .all(|pair| pair[0].seq_start < pair[1].seq_start)
+        && end.is_some_and(|end| last.seq_start <= end);
+    if !anchored
+        || !at(page.start_cursor.as_ref(), Some(first.seq_start))
+        || !at(page.end_cursor.as_ref(), end)
+    {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_OUT_OF_ORDER,
+        });
+    }
+    if page.has_older && page.start_cursor.is_none() {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_NO_ONWARD,
+        });
+    }
+    Ok(())
+}
+
 /// What a canonical walk that reached the origin says about a launch's first
 /// turn. `turns` are the timeline's user turns newest first, each as whether it
 /// carries the launch's message id and whether it carries the exact prompt the
@@ -3996,12 +4071,42 @@ impl PaseoAdapter {
         limit: u32,
         projection: PaseoProjection,
     ) -> RuntimeResult<PaseoTimelinePage> {
+        self.fetch_canonical_checked(
+            agent_id,
+            direction,
+            cursor,
+            limit,
+            projection,
+            |_, _| Ok(()),
+        )
+        .await
+    }
+
+    /// [`Self::fetch_canonical`], with `raw` judging every page the read is
+    /// built from exactly as the daemon sent it, together with the cursor that
+    /// page was read from, before reconstruction can replace its cursors. The
+    /// hole-filling pages are judged too, once their epoch is matched. There is
+    /// one expansion: a caller that must hold the daemon to its own windows
+    /// passes a check, and every other caller passes none.
+    ///
+    /// # Errors
+    /// Everything [`Self::fetch_canonical`] refuses, and whatever `raw` does.
+    async fn fetch_canonical_checked(
+        &self,
+        agent_id: &str,
+        direction: PaseoDirection,
+        cursor: Option<&PaseoTimelineCursor>,
+        limit: u32,
+        projection: PaseoProjection,
+        raw: impl Fn(&PaseoTimelinePage, Option<&PaseoTimelineCursor>) -> RuntimeResult<()>,
+    ) -> RuntimeResult<PaseoTimelinePage> {
         let gap = || RuntimeError::TimelineRefetchRequired {
             reason: TimelineBreak::SequenceGap,
         };
         let page = self
             .fetch_timeline_page(agent_id, direction, cursor, limit, projection)
             .await?;
+        raw(&page, cursor)?;
         let collapsed = page.entries.iter().any(|entry| !entry.is_single_sequence());
         if !collapsed && direction != PaseoDirection::Before {
             return Ok(page);
@@ -4053,6 +4158,7 @@ impl PaseoAdapter {
                     reason: TimelineBreak::EpochChanged,
                 });
             }
+            raw(&older, Some(&older_cursor))?;
             let older_lo = older
                 .entries
                 .iter()
@@ -5717,14 +5823,18 @@ impl PaseoAdapter {
     /// The walk runs to the origin even after the turn is found: only the whole
     /// bounded history shows that no older page contradicts it. Array position
     /// stands for chronology only on pages whose native sequence says so, as
-    /// `in_native_order` checks before any turn on a page is read.
+    /// `in_native_order` checks before any turn on a page is read. Before that,
+    /// every raw page a read is built from, its hole fills included, is held to
+    /// the window its own cursors name, as `first_turn_window` checks, because
+    /// reconstruction replaces a folded page's cursors with computed ones.
     ///
     /// # Errors
     /// [`RuntimeError::DeliveryConfirmationUnknown`] when the turn is absent,
-    /// carries another or no body, repeats, or follows another user turn, the
-    /// pages do not run in contiguous native order, the enumeration does not
-    /// finish, the epoch changes mid-scan, or the daemon reports a gap. Every
-    /// one of them means "do not bind, do not create".
+    /// carries another or no body, repeats, or follows another user turn, a raw
+    /// page disagrees with its own window, the pages do not run in contiguous
+    /// native order, the enumeration does not finish, the epoch changes
+    /// mid-scan, or the daemon reports a gap. Every one of them means "do not
+    /// bind, do not create".
     async fn first_turn_proved(
         &self,
         native_id: &str,
@@ -5750,8 +5860,11 @@ impl PaseoAdapter {
         let mut before: Option<crate::wire::PaseoTimelineCursor> = None;
         let mut epoch: Option<String> = None;
         for _ in 0..RECONCILE_PAGE_BUDGET {
+            // Every page a read is built from, its hole fills included, is first
+            // held to the window the daemon itself sent: reconstruction would
+            // otherwise replace a contradictory cursor with a computed one.
             let page = self
-                .fetch_canonical(
+                .fetch_canonical_checked(
                     native_id,
                     if before.is_some() {
                         PaseoDirection::Before
@@ -5761,6 +5874,7 @@ impl PaseoAdapter {
                     before.as_ref(),
                     MAX_HISTORY_PAGE,
                     PaseoProjection::Canonical,
+                    |raw, cursor| first_turn_window(raw, cursor, epoch.as_deref()),
                 )
                 .await?;
             // A display projection may collapse entries, so a turn found there
@@ -5780,7 +5894,7 @@ impl PaseoAdapter {
                 Some(fixed) if *fixed == page.epoch => {}
                 Some(_) => {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "the timeline was renumbered mid-scan, so these pages are not one transcript",
+                        rule: FIRST_TURN_RENUMBERED,
                     });
                 }
             }
@@ -5788,7 +5902,7 @@ impl PaseoAdapter {
             // sequence says so, on this page and where it meets the last one.
             if !in_native_order(&page, before.as_ref()) {
                 return Err(RuntimeError::DeliveryConfirmationUnknown {
-                    rule: "the timeline does not read as one contiguous, ordered history back from its tail, so this first turn cannot be proved",
+                    rule: FIRST_TURN_OUT_OF_ORDER,
                 });
             }
             // Only a user message is a turn. The same id copied onto another
@@ -5817,7 +5931,7 @@ impl PaseoAdapter {
                 (false, _) => return first_turn_verdict(&turns),
                 (true, None) => {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "the timeline offers no cursor onward, so this first turn cannot be proved",
+                        rule: FIRST_TURN_NO_ONWARD,
                     });
                 }
             }

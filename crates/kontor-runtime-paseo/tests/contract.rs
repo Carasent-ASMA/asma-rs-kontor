@@ -2994,6 +2994,198 @@ async fn a_first_turn_is_judged_by_native_sequence_not_array_position() {
     }
 }
 
+/// A first turn is judged on the windows Paseo itself sent, before canonical
+/// reconstruction can replace a folded page's cursors with computed ones. The
+/// legitimate history, from the first sequence or a later one, is a folded
+/// tail that ends where an earlier anchor completes and carries ordinary later
+/// work, an older page whose window runs past its last entry to a hole, and
+/// the innermost page whose anchor fills that hole from beyond its own window.
+/// On a lost, an unresolved and an earlier recovery alike, either cursor of
+/// any of those pages one sequence off its window or stamped in another epoch,
+/// a missing start on any of them while it claims older content, anchors out
+/// of order or past a window, and a rebuilt original under an end past its
+/// reply all hold exactly the claim at the read that carried the
+/// contradiction, with no further effect. The history as sent, the history
+/// without its optional cursors, and a rebuilt original inside its window
+/// adopt the seat.
+#[tokio::test]
+async fn a_first_turn_judges_every_raw_window_before_reconstruction() {
+    type Timeline = Box<dyn Fn(u64, &str) -> Vec<serde_json::Value>>;
+    const ORDER: &str = "contiguous, ordered history";
+    const ONWARD: &str = "no cursor onward";
+    const PAGES: [&str; 3] = ["folded tail", "older page", "innermost page"];
+    const SKEWS: [(bool, &str); 2] = [(true, "one past its window"), (false, "in another epoch")];
+    /// A tool call anchored at `seq` and completing at `end`, folded into one
+    /// entry as Paseo projects it.
+    fn folded_tool(seq: u64, end: u64) -> serde_json::Value {
+        let range = |at: u64| serde_json::json!({ "startSeq": at, "endSeq": at });
+        let mut tool = canonical_entry(seq, "tool_call", None, None);
+        tool["seqEnd"] = serde_json::json!(end);
+        tool["sourceSeqRanges"] = serde_json::json!([range(seq), range(end)]);
+        tool["collapsed"] = serde_json::json!(["tool_lifecycle"]);
+        tool
+    }
+    /// `page` with its native window at `start..=end`.
+    fn windowed(mut page: serde_json::Value, start: u64, end: u64) -> serde_json::Value {
+        page["startCursor"]["seq"] = serde_json::json!(start);
+        page["endCursor"]["seq"] = serde_json::json!(end);
+        page
+    }
+    /// The legitimate history after `base`, in read order: the tail, the page
+    /// read before it, and the page read to fill that page's hole.
+    fn history(base: u64, id: &str) -> Vec<serde_json::Value> {
+        let tail = [
+            user_turn(base + 6, "a-later-turn", Some("more work")),
+            folded_tool(base + 7, base + 9),
+            reply(base + 8),
+        ];
+        let older = [reply(base + 3), reply(base + 4)];
+        let innermost = [
+            user_turn(base + 1, id, Some(FIRST_TURN_PROMPT)),
+            folded_tool(base + 2, base + 5),
+        ];
+        vec![
+            windowed(canonical_page("tail", &tail, true), base + 6, base + 9),
+            windowed(canonical_page("before", &older, true), base + 3, base + 5),
+            windowed(
+                canonical_page("before", &innermost, false),
+                base + 1,
+                base + 2,
+            ),
+        ]
+    }
+    /// The original turn without source ranges, so the tail is rebuilt, and a
+    /// reply after it, under a tail window ending `end` past `base`.
+    fn unranged(base: u64, id: &str, end: u64) -> Vec<serde_json::Value> {
+        let mut original = user_turn(base + 1, id, Some(FIRST_TURN_PROMPT));
+        original["sourceSeqRanges"] = serde_json::json!([]);
+        let tail = canonical_page("tail", &[original, reply(base + 2)], false);
+        vec![windowed(tail, base + 1, base + end)]
+    }
+    let mut cases: Vec<(String, Timeline, Option<&str>, usize)> = Vec::new();
+    for (index, page) in PAGES.into_iter().enumerate() {
+        for (past, skew) in SKEWS {
+            for cursor in ["startCursor", "endCursor"] {
+                cases.push((
+                    format!("the {page}'s {cursor} {skew}"),
+                    Box::new(move |base: u64, id: &str| {
+                        let mut pages = history(base, id);
+                        let at = &mut pages[index][cursor];
+                        if past {
+                            let seq = at["seq"].as_u64().expect("a numbered cursor");
+                            at["seq"] = serde_json::json!(seq + 1);
+                        } else {
+                            at["epoch"] = serde_json::json!("another-epoch");
+                        }
+                        pages
+                    }),
+                    Some(ORDER),
+                    index + 1,
+                ));
+            }
+        }
+        cases.push((
+            format!("the {page} claiming older content without a start"),
+            Box::new(move |base: u64, id: &str| {
+                let mut pages = history(base, id);
+                pages[index]["startCursor"] = serde_json::Value::Null;
+                pages[index]["hasOlder"] = serde_json::json!(true);
+                pages
+            }),
+            Some(ONWARD),
+            index + 1,
+        ));
+    }
+    cases.push(("the history as sent".to_owned(), Box::new(history), None, 3));
+    cases.push((
+        "the history without its optional cursors".to_owned(),
+        Box::new(|base: u64, id: &str| {
+            let mut pages = history(base, id);
+            for page in &mut pages {
+                page["endCursor"] = serde_json::Value::Null;
+            }
+            pages[2]["startCursor"] = serde_json::Value::Null;
+            pages
+        }),
+        None,
+        3,
+    ));
+    cases.push((
+        "a rebuilt original inside its window".to_owned(),
+        Box::new(|base: u64, id: &str| unranged(base, id, 2)),
+        None,
+        1,
+    ));
+    cases.push((
+        "a rebuilt original under an end past its reply".to_owned(),
+        Box::new(|base: u64, id: &str| unranged(base, id, 3)),
+        Some(ORDER),
+        1,
+    ));
+    cases.push((
+        "the folded tail listing its anchors out of order".to_owned(),
+        Box::new(|base: u64, id: &str| {
+            let mut pages = history(base, id);
+            pages[0]["entries"]
+                .as_array_mut()
+                .expect("entries")
+                .swap(1, 2);
+            pages
+        }),
+        Some(ORDER),
+        1,
+    ));
+    cases.push((
+        "the older page anchoring an entry past its window".to_owned(),
+        Box::new(|base: u64, id: &str| {
+            let mut pages = history(base, id);
+            pages[1]["entries"]
+                .as_array_mut()
+                .expect("entries")
+                .push(reply(base + 6));
+            pages
+        }),
+        Some(ORDER),
+        2,
+    ));
+    for (path, base) in RECOVERIES
+        .into_iter()
+        .flat_map(|path| [(path, 0), (path, 40)])
+    {
+        for (case, timeline, outcome, reads) in &cases {
+            let case = format!("{path} from {}: {case}", base + 1);
+            let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+            let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+            let intent = standard_intent(binding_id, agent_run_id);
+            let agent = opencode_agent(&intent, Some(true), false);
+            recovering(&plane, path, &agent);
+            serve_timeline(
+                &plane,
+                &timeline(base, &first_turn_id(agent_run_id, binding_id)),
+            );
+
+            let launched = plane.adapter.launch(&request).await;
+            match outcome {
+                Some(rule_part) => {
+                    let error = launched.expect_err(&case);
+                    assert_claim_held(&plane, &error, rule_part, agent_run_id, binding_id, &case)
+                        .await;
+                }
+                None => {
+                    launched.unwrap_or_else(|error| panic!("{case}: adopted: {error:?}"));
+                    assert_claim_bound(&plane, agent_run_id, &case);
+                }
+            }
+            assert_eq!(
+                plane.daemon.count("rpc fetch_agent_timeline_request"),
+                *reads,
+                "{case}: reads"
+            );
+            assert_recovery_effects(&plane, path, &case);
+        }
+    }
+}
+
 /// An earlier exact-intent seat that is ambiguous, or shares the slot with
 /// another live agent, holds the claim even with its first turn on the
 /// timeline: neither is provably this launch's own.
