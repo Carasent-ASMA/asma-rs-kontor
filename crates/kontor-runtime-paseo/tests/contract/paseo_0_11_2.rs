@@ -28,6 +28,96 @@ fn paseo_0_11_2_daemon() -> RecordedPaseo {
     opencode_capable_daemon().announcing(&v(SERVER_INFO_0_11_2))
 }
 
+#[tokio::test]
+async fn a_cold_adapter_proves_a_recorded_keyed_attempt_by_its_caller_supplied_id() {
+    use kontor_core::id::ContentHash;
+
+    let binding_id = RuntimeBindingId::generate();
+    let native_id = binding_id.to_string();
+    let recorded = paseo_0_11_2_daemon().journaling(&native_id, EPOCH_RAW, Vec::new());
+    let (plane, workspace) = Plane::prepared(recorded).await;
+    let request = keyed_opencode_launch(&plane, &workspace, binding_id).await;
+    let intent = standard_intent(binding_id, run(RUN_IMPLEMENT));
+    plane.daemon.set_answer_rpc(
+        "agent.create.request",
+        completed_answer(&intent, &native_id),
+    );
+
+    let (outcome, seen) = launch_recording(&plane, &request, false).await;
+    outcome.expect("a recorded keyed attempt launches and binds exactly as before");
+    assert_claim_bound(&plane, run(RUN_IMPLEMENT), "a recorded keyed launch");
+    assert_eq!(plane.daemon.count("rpc agent.create.request"), 1);
+    let [(attempt, true)] = seen.as_slice() else {
+        panic!("one attempt, recorded before its keyed create: {seen:?}");
+    };
+    assert!(attempt.keyed, "a keyed create is recorded as keyed");
+    assert_eq!(attempt.binding_id, binding_id);
+    assert_eq!(attempt.intent_digest.to_string(), intent);
+    assert_eq!(
+        attempt.prompt_digest,
+        ContentHash::of(b"bootstrap the role")
+    );
+    let attempt = attempt.clone();
+
+    // The process dies: a cold adapter over the same recorded plane, with an
+    // empty checkpoint of another generation and no binding restored.
+    plane.daemon.set_answer_rpc(
+        "fetch_agents_request",
+        listing(&[&agent_for(&intent, &native_id)]),
+    );
+    journal_first_turn(&plane, &native_id);
+    let Plane { daemon, adapter } = plane;
+    drop(adapter);
+    let cold = PaseoAdapter::new(
+        config(),
+        Box::new(Arc::clone(&daemon)),
+        PaseoCheckpoint::fresh(2, name(HOST_KEY)),
+    )
+    .expect("an empty checkpoint restores");
+    let before = RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc));
+    let identity = cold
+        .lookup_launch_attempt(
+            team_run(),
+            run(RUN_IMPLEMENT),
+            &slot("implement-a"),
+            &attempt,
+        )
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "the keyed native is proved: {error:?} after {:?}",
+                daemon.calls()
+            )
+        });
+    assert_eq!(
+        identity.native_id.as_str(),
+        native_id,
+        "the caller-supplied native id"
+    );
+    assert_eq!(
+        identity.generation, attempt.generation,
+        "the original generation, not the cold one"
+    );
+    assert_eq!(
+        RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc)),
+        before,
+        "a passive read creates, archives, messages and subscribes nothing"
+    );
+
+    daemon.set_answer_rpc(
+        "fetch_agents_request",
+        listing(&[&agent_for(&intent, "agent-same-labels")]),
+    );
+    assert_recovery_held(
+        &cold,
+        &daemon,
+        &attempt,
+        run(RUN_IMPLEMENT),
+        "another native under the same labels",
+    )
+    .await;
+}
+
 /// The 0.11.2 identity advertises the features this suite depends on.
 #[test]
 fn the_0_11_2_baseline_advertises_keyed_creation_and_delivery_receipts() {

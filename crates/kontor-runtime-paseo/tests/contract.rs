@@ -1732,6 +1732,400 @@ async fn opencode_launch(
     .await
 }
 
+/// Every RPC a passive read of a recorded attempt must never send.
+const RECOVERY_EFFECTS: [&str; 6] = [
+    "rpc create_agent_request",
+    "rpc agent.create.request",
+    "rpc send_agent_message_request",
+    "rpc archive_agent_request",
+    "rpc agent.timeline.set_subscription.request",
+    "rpc creation.subscribe.request",
+];
+
+/// `request` launched through a recording gate that refuses when `refuse`,
+/// with every attempt the gate was handed and whether no create had been sent
+/// when it was.
+async fn launch_recording(
+    plane: &Plane,
+    request: &LaunchRequest,
+    refuse: bool,
+) -> (
+    RuntimeResult<LaunchOutcome>,
+    Vec<(kontor_runtime::adapter::LaunchAttempt, bool)>,
+) {
+    use kontor_runtime::adapter::{LaunchAttempt, LaunchAttemptGate};
+    let daemon = Arc::clone(&plane.daemon);
+    let seen = std::sync::Mutex::new(Vec::new());
+    let outcome = {
+        let gate = |attempt: &LaunchAttempt| -> RuntimeResult<()> {
+            let unsent = daemon.count("rpc create_agent_request") == 0
+                && daemon.count("rpc agent.create.request") == 0;
+            seen.lock()
+                .expect("the gate record")
+                .push((attempt.clone(), unsent));
+            if refuse {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the test gate refuses this attempt",
+                });
+            }
+            Ok(())
+        };
+        let gate: &LaunchAttemptGate<'_> = &gate;
+        plane.adapter.launch_attempt(request, Some(gate)).await
+    };
+    (outcome, seen.into_inner().expect("the gate record"))
+}
+
+/// A recorded attempt that `cold` reads back stays unresolved, with no effect.
+async fn assert_recovery_held(
+    cold: &PaseoAdapter,
+    daemon: &RecordedPaseo,
+    attempt: &kontor_runtime::adapter::LaunchAttempt,
+    agent_run_id: AgentRunId,
+    case: &str,
+) {
+    let before = RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc));
+    let read = cold
+        .lookup_launch_attempt(team_run(), agent_run_id, &slot("implement-a"), attempt)
+        .await;
+    assert!(
+        read.is_err(),
+        "{case}: an unproved attempt stays unresolved, not {read:?}"
+    );
+    assert_eq!(
+        RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc)),
+        before,
+        "{case}: a passive read makes no effect"
+    );
+}
+
+/// Every grant a server identity carries, withdrawn: each list of names is
+/// emptied and each flag cleared.
+fn withdraw_grants(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) if items.iter().all(serde_json::Value::is_string) => {
+            items.clear();
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(withdraw_grants),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(withdraw_grants),
+        serde_json::Value::Bool(flag) => *flag = false,
+        _ => {}
+    }
+}
+
+#[test]
+fn a_launch_attempt_correlation_round_trips_only_in_canonical_form() {
+    use kontor_core::id::ContentHash;
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let longest = LaunchAttempt {
+        binding_id: RuntimeBindingId::generate(),
+        keyed: true,
+        generation: u64::MAX,
+        intent_digest: ContentHash::of(b"intent"),
+        prompt_digest: ContentHash::of(b"prompt"),
+        context_digest: ContentHash::of(b"context"),
+    };
+    let shortest = LaunchAttempt {
+        keyed: false,
+        generation: 0,
+        ..longest.clone()
+    };
+    for attempt in [&longest, &shortest] {
+        let correlation = attempt.to_correlation().expect("every attempt encodes");
+        assert!(
+            correlation.as_str().len() <= 256,
+            "{}",
+            correlation.as_str()
+        );
+        assert_eq!(
+            LaunchAttempt::from_correlation(&correlation).as_ref(),
+            Some(attempt)
+        );
+    }
+    let encoded = longest
+        .to_correlation()
+        .expect("the longest attempt encodes");
+    let parts: Vec<String> = encoded.as_str().split('.').map(str::to_owned).collect();
+    let replaced = |index: usize, with: &str| {
+        let mut changed = parts.clone();
+        changed[index] = with.to_owned();
+        changed.join(".")
+    };
+    let mut malformed = vec![
+        replaced(0, "la2"),
+        replaced(1, "not-a-binding"),
+        replaced(2, "2"),
+        replaced(2, ""),
+        replaced(3, "0ffffffffffffffff"),
+        replaced(3, "+ffffffffffffffff"),
+        replaced(3, "FFFFFFFFFFFFFFFF"),
+        replaced(3, "10000000000000000"),
+        replaced(3, ""),
+        replaced(4, &"a".repeat(63)),
+        replaced(5, &"A".repeat(64)),
+        replaced(6, ""),
+        format!("{}.0", encoded.as_str()),
+        parts[..6].join("."),
+    ];
+    let upper = parts[1].to_uppercase();
+    if upper != parts[1] {
+        malformed.push(replaced(1, &upper));
+    }
+    for (case, text) in malformed.iter().enumerate() {
+        if let Ok(correlation) = ExternalId::parse(text) {
+            assert_eq!(
+                LaunchAttempt::from_correlation(&correlation),
+                None,
+                "case {case}: {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_recording_gate_fixes_the_exact_attempt_before_its_one_create() {
+    use kontor_core::id::ContentHash;
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+    let intent = standard_intent(binding_id, agent_run_id);
+    let agent = opencode_agent(&intent, Some(true), false);
+    plane
+        .daemon
+        .set_answer_rpc("create_agent_request", created_answer(&agent));
+
+    let (outcome, seen) = launch_recording(&plane, &request, false).await;
+    outcome.expect("a recorded healthy attempt launches and binds exactly as before");
+    assert_eq!(plane.daemon.count("rpc create_agent_request"), 1);
+    let [(attempt, true)] = seen.as_slice() else {
+        panic!("one attempt, recorded before its create: {seen:?}");
+    };
+    assert_eq!(attempt.binding_id, binding_id);
+    assert!(!attempt.keyed, "an unkeyed create is recorded as unkeyed");
+    assert_eq!(attempt.intent_digest.to_string(), intent);
+    assert_eq!(
+        attempt.prompt_digest,
+        ContentHash::of(FIRST_TURN_PROMPT.as_bytes())
+    );
+    let correlation = attempt.to_correlation().expect("the attempt encodes");
+    assert_eq!(
+        LaunchAttempt::from_correlation(&correlation).as_ref(),
+        Some(attempt)
+    );
+}
+
+#[tokio::test]
+async fn a_refusing_gate_sends_nothing_and_keeps_the_claim() {
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+
+    let (outcome, seen) = launch_recording(&plane, &request, true).await;
+    let error = outcome.expect_err("a refused attempt is not sent");
+    assert_eq!(seen.len(), 1);
+    assert_no_effect(&plane, "a refused attempt");
+    // Any hold wording will do; the claim itself must be exactly this launch's.
+    assert_claim_held(
+        &plane,
+        &error,
+        "",
+        agent_run_id,
+        binding_id,
+        "a refused attempt",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cold_adapter_proves_a_recorded_attempt_passively_or_holds_it() {
+    use kontor_core::id::ContentHash;
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+    plane.daemon.lose_next_rpc("create_agent_request");
+    let (outcome, seen) = launch_recording(&plane, &request, false).await;
+    let error = outcome.expect_err("a recorded attempt whose create answer was lost is unresolved");
+    assert_eq!(plane.daemon.count("rpc create_agent_request"), 1);
+    assert_claim_held(
+        &plane,
+        &error,
+        "",
+        agent_run_id,
+        binding_id,
+        "a lost create answer",
+    )
+    .await;
+    let [(attempt, true)] = seen.as_slice() else {
+        panic!("one attempt, recorded before its create: {seen:?}");
+    };
+    let attempt = attempt.clone();
+
+    // The process dies: a cold adapter over the same recorded plane, with an
+    // empty checkpoint of another generation and no binding restored.
+    let Plane { daemon, adapter } = plane;
+    drop(adapter);
+    let cold = PaseoAdapter::new(
+        config(),
+        Box::new(Arc::clone(&daemon)),
+        PaseoCheckpoint::fresh(2, name(HOST_KEY)),
+    )
+    .expect("an empty checkpoint restores");
+    let intent = standard_intent(binding_id, agent_run_id);
+    let agent = opencode_agent(&intent, Some(true), false);
+    let turn = first_turn_page(Some(&first_turn_id(agent_run_id, binding_id)));
+    daemon.set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+    daemon.set_answer_rpc("fetch_agent_timeline_request", turn.clone());
+    let role = slot("implement-a");
+
+    let before = RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc));
+    let identity = cold
+        .lookup_launch_attempt(team_run(), agent_run_id, &role, &attempt)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "the exact recorded native is proved: {error:?} after {:?}",
+                daemon.calls()
+            )
+        });
+    assert_eq!(identity.native_id.as_str(), AGENT_ID);
+    assert_eq!(
+        identity.generation, attempt.generation,
+        "the original generation, not the cold one"
+    );
+    assert_eq!(
+        RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc)),
+        before,
+        "a passive read makes no effect"
+    );
+
+    daemon.set_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+    assert_recovery_held(
+        &cold,
+        &daemon,
+        &attempt,
+        agent_run_id,
+        "no native on the plane",
+    )
+    .await;
+    let archived = opencode_agent(&intent, Some(true), true);
+    let mut twin = agent.clone();
+    twin["agent"]["id"] = serde_json::json!("agent-recorded-twin");
+    let mut moved = agent.clone();
+    moved["agent"]["cwd"] = serde_json::json!("/elsewhere/kontor-worktree");
+    for (case, listed) in [
+        ("an archived native", listing(&[&archived])),
+        ("an extra native in the slot", listing(&[&agent, &twin])),
+        ("a native outside the pinned worktree", listing(&[&moved])),
+    ] {
+        daemon.set_answer_rpc("fetch_agents_request", listed);
+        assert_recovery_held(&cold, &daemon, &attempt, agent_run_id, case).await;
+    }
+    daemon.set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+
+    let mut changed = turn.clone();
+    changed["entries"][0]["item"]["text"] = serde_json::json!("a different first prompt");
+    daemon.set_answer_rpc("fetch_agent_timeline_request", changed);
+    assert_recovery_held(
+        &cold,
+        &daemon,
+        &attempt,
+        agent_run_id,
+        "a changed first-turn body",
+    )
+    .await;
+    daemon.set_answer_rpc("fetch_agent_timeline_request", turn.clone());
+
+    for (case, placed) in [
+        ("a workspace in another folder", WORKSPACE_OTHER_CWD),
+        ("a root or plain local workspace", WORKSPACE_ROOT_LOCAL),
+        ("a workspace of another project", WORKSPACE_OTHER_PROJECT),
+        ("a worktree Paseo provisioned itself", WORKSPACE_PASEO_OWNED),
+    ] {
+        daemon.set_answer_rpc("fetch_workspaces_request", v(placed));
+        assert_recovery_held(&cold, &daemon, &attempt, agent_run_id, case).await;
+    }
+    daemon.set_answer_rpc("fetch_workspaces_request", v(WORKSPACE_LIST_ONE));
+
+    for (case, recorded) in [
+        (
+            "a keyed record of an unkeyed native",
+            LaunchAttempt {
+                keyed: true,
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another launch intent",
+            LaunchAttempt {
+                intent_digest: ContentHash::of(b"another intent"),
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another first prompt",
+            LaunchAttempt {
+                prompt_digest: ContentHash::of(b"another prompt"),
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another generation",
+            LaunchAttempt {
+                generation: attempt.generation + 1,
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another placement context",
+            LaunchAttempt {
+                context_digest: ContentHash::of(b"another context"),
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another binding",
+            LaunchAttempt {
+                binding_id: RuntimeBindingId::generate(),
+                ..attempt.clone()
+            },
+        ),
+    ] {
+        assert_recovery_held(&cold, &daemon, &recorded, agent_run_id, case).await;
+    }
+
+    // Nothing was bound or learned: the exact record still proves the same native.
+    let again = cold
+        .lookup_launch_attempt(team_run(), agent_run_id, &role, &attempt)
+        .await
+        .expect("a passive read leaves nothing behind");
+    assert_eq!(again, identity);
+
+    let mut withdrawn = v(SERVER_INFO);
+    withdraw_grants(&mut withdrawn);
+    let unread = Plane::build(
+        opencode_capable_daemon().announcing(&withdrawn),
+        PaseoCheckpoint::fresh(2, name(HOST_KEY)),
+    );
+    unread
+        .daemon
+        .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+    unread
+        .daemon
+        .set_answer_rpc("fetch_agent_timeline_request", turn);
+    let refused = unread
+        .adapter
+        .lookup_launch_attempt(team_run(), agent_run_id, &role, &attempt)
+        .await;
+    assert!(refused.is_err(), "no read grant, no proof: {refused:?}");
+    assert_eq!(
+        unread.daemon.count("rpc fetch_agents_request"),
+        0,
+        "no native is asked about without a read grant"
+    );
+}
+
 /// An OpenCode delivery launch on a daemon that does not advertise
 /// `providerOptionsApplied` is refused before **any** native call.
 ///

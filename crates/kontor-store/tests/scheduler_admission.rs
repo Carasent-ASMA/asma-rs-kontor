@@ -476,6 +476,217 @@ fn count(connection: &Connection, sql: &str) -> i64 {
 }
 
 #[test]
+fn a_launch_receipt_is_claimed_once_across_reopen_and_replay() {
+    use kontor_core::receipt::CommandReceiptState;
+    use kontor_store::CommandRecovery;
+
+    let harness = Harness::new();
+    let scope = harness.scope("claimed");
+    let task = harness.task(&scope, "Claimed task", TaskState::Ready);
+    let admitted = harness.admitted(&scope, task, None, None);
+    let peers = BTreeSet::new();
+    let parts = Parts::new("claimed");
+    let admit = |harness: &Harness, at: Timestamp| {
+        harness.store.admit_candidate(&commit(
+            &scope,
+            &admitted,
+            &peers,
+            &parts,
+            &scope.template,
+            at,
+        ))
+    };
+    assert!(
+        !admit(&harness, now())
+            .expect("the admission commits")
+            .replayed
+    );
+
+    // A crash before the claim: reopened, the intent is still provably unsent.
+    let harness = harness.reopen();
+    let unsent = harness
+        .store
+        .classify_command_recovery(scope.project, parts.receipt)
+        .expect("the receipt classifies");
+    assert!(
+        matches!(unsent, CommandRecovery::Undispatched { receipt_id, .. } if receipt_id == parts.receipt),
+        "an unclaimed intent is undispatched"
+    );
+
+    let first = ExternalId::parse("attempt-first").expect("a correlation");
+    harness
+        .store
+        .claim_receipt_for_dispatch(scope.project, parts.receipt, &first, later(1))
+        .expect("the one claim wins");
+    let claimed = harness
+        .store
+        .get_receipt_by_key(&parts.launch_key)
+        .expect("the receipt reads")
+        .expect("the receipt exists");
+    assert_eq!(claimed.state, CommandReceiptState::DispatchPending);
+
+    // A crash after the claim, before any evidence: the attempt may be out.
+    let harness = harness.reopen();
+    let pending = harness
+        .store
+        .classify_command_recovery(scope.project, parts.receipt)
+        .expect("the receipt classifies");
+    assert!(
+        matches!(
+            &pending,
+            CommandRecovery::AmbiguousOrLaunched {
+                correlation: Some(correlation),
+                native_identity: None,
+                ..
+            } if *correlation == first
+        ),
+        "a claimed attempt is ambiguous, exactly as recorded"
+    );
+    for correlation in [
+        first.clone(),
+        ExternalId::parse("attempt-second").expect("a correlation"),
+    ] {
+        assert!(
+            harness
+                .store
+                .claim_receipt_for_dispatch(scope.project, parts.receipt, &correlation, later(2))
+                .is_err(),
+            "no second claim after reopen"
+        );
+    }
+    let replay = admit(&harness, later(3)).expect("the admission replays");
+    assert!(replay.replayed);
+    assert_eq!(replay.receipt.state, CommandReceiptState::DispatchPending);
+    assert_eq!(replay.receipt.correlation.as_ref(), Some(&first));
+    assert_eq!(
+        replay.receipt.attempts, claimed.attempts,
+        "a replay is not another dispatch"
+    );
+
+    // The one write a positive passive readback makes, at the store layer
+    // only: the proved native on the claimed receipt as dispatched, under its
+    // own correlation, exactly once. Nothing confirms it or grants anything.
+    let native = kontor_core::state::NativeRuntimeIdentity {
+        runtime_kind: runtime_kind(),
+        host: name("recorded-host"),
+        generation: 1,
+        native_id: ExternalId::parse("native-recorded").expect("a native id"),
+    };
+    let dispatch = |harness: &Harness, occurred_at: Timestamp| {
+        harness
+            .store
+            .apply_command_transition(&kontor_store::CommandTransition {
+                project_id: scope.project,
+                receipt_id: parts.receipt,
+                to: CommandReceiptState::Dispatched,
+                correlation: Some(first.clone()),
+                native_identity: Some(native.clone()),
+                evidence_ref: None,
+                no_effect: None,
+                occurred_at,
+            })
+            .expect("the proved send is recorded")
+            .receipt
+    };
+    let dispatched = dispatch(&harness, later(4));
+    let repeated = dispatch(&harness, later(5));
+    let harness = harness.reopen();
+    let reopened = dispatch(&harness, later(6));
+    for (case, receipt) in [
+        ("recorded", &dispatched),
+        ("repeated", &repeated),
+        ("after reopen", &reopened),
+    ] {
+        assert_eq!(
+            receipt.state,
+            CommandReceiptState::Dispatched,
+            "{case}: not confirmed"
+        );
+        assert_eq!(receipt.correlation.as_ref(), Some(&first), "{case}");
+        assert_eq!(receipt.native_identity.as_ref(), Some(&native), "{case}");
+        assert_eq!(
+            receipt.attempts,
+            claimed.attempts + 1,
+            "{case}: dispatched exactly once"
+        );
+    }
+    let replay = admit(&harness, later(7)).expect("the admission replays");
+    assert!(replay.replayed);
+    assert_eq!(replay.receipt.state, CommandReceiptState::Dispatched);
+    assert_eq!(
+        replay.receipt.attempts, dispatched.attempts,
+        "a replay is not another send"
+    );
+    assert!(
+        harness
+            .store
+            .claim_receipt_for_dispatch(scope.project, parts.receipt, &first, later(8))
+            .is_err(),
+        "a recorded send is never claimed again"
+    );
+}
+
+#[test]
+fn concurrent_claims_of_one_launch_receipt_have_exactly_one_winner() {
+    let harness = Harness::new();
+    let scope = harness.scope("contended");
+    let task = harness.task(&scope, "Contended task", TaskState::Ready);
+    let admitted = harness.admitted(&scope, task, None, None);
+    let peers = BTreeSet::new();
+    let parts = Parts::new("contended");
+    harness
+        .store
+        .admit_candidate(&commit(
+            &scope,
+            &admitted,
+            &peers,
+            &parts,
+            &scope.template,
+            now(),
+        ))
+        .expect("the admission commits");
+    let path = harness._directory.path().join("kontor.db");
+    let barrier = std::sync::Barrier::new(2);
+    let (project, receipt) = (scope.project, parts.receipt);
+    let wins = std::thread::scope(|threads| {
+        let contenders: Vec<_> = ["attempt-left", "attempt-right"]
+            .into_iter()
+            .map(|text| {
+                let (path, barrier) = (&path, &barrier);
+                threads.spawn(move || {
+                    let store = SqliteStore::open(path).expect("a second connection opens");
+                    let correlation = ExternalId::parse(text).expect("a correlation");
+                    barrier.wait();
+                    store
+                        .claim_receipt_for_dispatch(project, receipt, &correlation, later(1))
+                        .is_ok()
+                })
+            })
+            .collect();
+        contenders
+            .into_iter()
+            .map(|contender| contender.join().expect("a contender finishes"))
+            .filter(|won| *won)
+            .count()
+    });
+    assert_eq!(
+        wins, 1,
+        "exactly one concurrent callback claims the receipt"
+    );
+    let claimed = harness
+        .store
+        .get_receipt_by_key(&parts.launch_key)
+        .expect("the receipt reads")
+        .expect("the receipt exists");
+    assert!(
+        claimed.correlation.as_ref().is_some_and(
+            |correlation| ["attempt-left", "attempt-right"].contains(&correlation.as_str())
+        ),
+        "the winner's correlation is the one recorded"
+    );
+}
+
+#[test]
 fn only_versioned_original_omission_permits_an_unmetered_budget() {
     use serde_json::json;
 
