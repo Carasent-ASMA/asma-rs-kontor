@@ -519,6 +519,126 @@ async fn a_lost_keyed_create_acknowledgement_adopts_the_journaled_agent() {
     );
 }
 
+/// A keyed lost reply proves the original prompt on its journaled native, not
+/// only the id. A first turn under the launch's id with another body or no
+/// text, or one after an earlier different user turn, holds exactly the claim
+/// after the one create and one journal read, with no prompt, archive or legacy
+/// create; ordinary later work after the original turn is still adopted.
+#[tokio::test]
+async fn a_keyed_recovery_proves_the_original_prompt_not_only_its_id() {
+    type Journal = fn(&Plane, &str);
+    let cases: [(&str, Journal, Option<&str>); 4] = [
+        (
+            "another body",
+            |plane, id| {
+                plane.daemon.append_journal_item(
+                    id,
+                    serde_json::json!({
+                        "type": "user_message",
+                        "text": "another prompt",
+                        "clientMessageId": id,
+                    }),
+                );
+            },
+            Some("exact prompt"),
+        ),
+        (
+            "no text",
+            |plane, id| {
+                plane.daemon.append_journal_item(
+                    id,
+                    serde_json::json!({ "type": "user_message", "clientMessageId": id }),
+                );
+            },
+            Some("exact prompt"),
+        ),
+        (
+            "an earlier different user turn",
+            |plane, id| {
+                plane.daemon.append_journal_item(
+                    id,
+                    serde_json::json!({
+                        "type": "user_message",
+                        "text": "earlier work",
+                        "clientMessageId": "an-earlier-turn",
+                    }),
+                );
+                journal_first_turn(plane, id);
+            },
+            Some("precedes this launch's message"),
+        ),
+        (
+            "ordinary later work",
+            |plane, id| {
+                journal_first_turn(plane, id);
+                plane.daemon.append_journal_item(
+                    id,
+                    serde_json::json!({ "type": "assistant_message", "text": "synthetic reply" }),
+                );
+                plane.daemon.append_journal_item(
+                    id,
+                    serde_json::json!({
+                        "type": "user_message",
+                        "text": "more work",
+                        "clientMessageId": "a-later-turn",
+                    }),
+                );
+            },
+            None,
+        ),
+    ];
+    for (case, journal, rule_part) in cases {
+        let binding_id = RuntimeBindingId::generate();
+        let native_id = binding_id.to_string();
+        let recorded = paseo_0_11_2_daemon().journaling(&native_id, EPOCH_RAW, Vec::new());
+        let (plane, workspace) = Plane::prepared(recorded).await;
+        let request = keyed_opencode_launch(&plane, &workspace, binding_id).await;
+        let intent = standard_intent(binding_id, run(RUN_IMPLEMENT));
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agent_request", agent_for(&intent, &native_id));
+        plane.daemon.set_answer_rpc(
+            "creation.subscribe.request",
+            completed_subscription(&native_id),
+        );
+        journal(&plane, &native_id);
+        plane.daemon.lose_next_rpc("agent.create.request");
+
+        let outcome = plane.adapter.launch(&request).await;
+        match rule_part {
+            None => {
+                outcome.unwrap_or_else(|error| panic!("{case}: adopted: {error:?}"));
+                assert_claim_bound(&plane, run(RUN_IMPLEMENT), case);
+            }
+            Some(rule_part) => {
+                let error = outcome.expect_err(case);
+                assert_claim_held(
+                    &plane,
+                    &error,
+                    rule_part,
+                    run(RUN_IMPLEMENT),
+                    binding_id,
+                    case,
+                )
+                .await;
+            }
+        }
+        assert_eq!(plane.daemon.count("rpc agent.create.request"), 1, "{case}");
+        assert_eq!(
+            plane.daemon.count("rpc creation.subscribe.request"),
+            1,
+            "{case}: one journal read"
+        );
+        for rpc in [
+            "rpc create_agent_request",
+            "rpc send_agent_message_request",
+            "rpc archive_agent_request",
+        ] {
+            assert_eq!(plane.daemon.count(rpc), 0, "{case}: {rpc}");
+        }
+    }
+}
+
 /// A1/A2: a keyed create the daemon cannot settle is a typed unknown, not a
 /// second create and not a plain channel refusal.
 #[tokio::test]

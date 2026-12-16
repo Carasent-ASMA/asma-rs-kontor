@@ -1452,19 +1452,92 @@ fn opencode_agent(intent: &str, applied: Option<bool>, archived: bool) -> serde_
     agent
 }
 
+/// The prompt the standard launch's create sends as its first turn.
+const FIRST_TURN_PROMPT: &str = "bootstrap the role";
+
 /// A canonical timeline page for the recovery scan.
 ///
-/// `client_message_id` present means the first turn is provably on the agent;
-/// `None` means the page carries somebody else's turn instead.
+/// `client_message_id` present means the launch's original first turn, with
+/// the exact prompt its create sent, is provably on the agent; `None` means
+/// the page carries somebody else's turn instead.
 fn first_turn_page(client_message_id: Option<&str>) -> serde_json::Value {
     let mut page = v(TIMELINE_MESSAGE_LANDED);
-    page["entries"][0]["item"]["clientMessageId"] = match client_message_id {
-        Some(id) => serde_json::json!(id),
-        None => serde_json::json!("some-other-turn"),
-    };
+    let item = &mut page["entries"][0]["item"];
+    match client_message_id {
+        Some(id) => {
+            item["clientMessageId"] = serde_json::json!(id);
+            item["text"] = serde_json::json!(FIRST_TURN_PROMPT);
+        }
+        None => item["clientMessageId"] = serde_json::json!("some-other-turn"),
+    }
     page["hasOlder"] = serde_json::json!(false);
     page["gap"] = serde_json::json!(false);
     page
+}
+
+/// One canonical entry at native sequence `seq`: an item of `item_type`
+/// carrying `id` and `text` when given.
+fn canonical_entry(
+    seq: u64,
+    item_type: &str,
+    id: Option<&str>,
+    text: Option<&str>,
+) -> serde_json::Value {
+    let mut entry = v(TIMELINE_MESSAGE_LANDED)["entries"][0].clone();
+    entry["item"] = serde_json::json!({ "type": item_type });
+    if let Some(id) = id {
+        entry["item"]["clientMessageId"] = serde_json::json!(id);
+    }
+    if let Some(text) = text {
+        entry["item"]["text"] = serde_json::json!(text);
+    }
+    entry["seqStart"] = serde_json::json!(seq);
+    entry["seqEnd"] = serde_json::json!(seq);
+    entry["sourceSeqRanges"] = serde_json::json!([{ "startSeq": seq, "endSeq": seq }]);
+    entry
+}
+
+/// A user turn at `seq` under `id`, with `text` when given.
+fn user_turn(seq: u64, id: &str, text: Option<&str>) -> serde_json::Value {
+    canonical_entry(seq, "user_message", Some(id), text)
+}
+
+/// An assistant reply at `seq`: a non-user item, never a turn.
+fn reply(seq: u64) -> serde_json::Value {
+    canonical_entry(seq, "assistant_message", None, Some("synthetic reply"))
+}
+
+/// A canonical page read `direction` holding `entries`, ascending and
+/// nonempty, its cursors at their first and last sequence, with older content
+/// before it when `has_older`.
+fn canonical_page(
+    direction: &str,
+    entries: &[serde_json::Value],
+    has_older: bool,
+) -> serde_json::Value {
+    let mut page = first_turn_page(None);
+    let epoch = page["epoch"].clone();
+    let at = |entry: Option<&serde_json::Value>| serde_json::json!({ "epoch": epoch, "seq": entry.map(|entry| entry["seqStart"].clone()) });
+    page["direction"] = serde_json::json!(direction);
+    page["startCursor"] = at(entries.first());
+    page["endCursor"] = at(entries.last());
+    page["entries"] = serde_json::json!(entries);
+    page["hasOlder"] = serde_json::json!(has_older);
+    page
+}
+
+/// Serve `pages` to the recovery walk in read order, the last one standing.
+fn serve_timeline(plane: &Plane, pages: &[serde_json::Value]) {
+    if let Some((last, earlier)) = pages.split_last() {
+        for page in earlier {
+            plane
+                .daemon
+                .queue_answer_rpc("fetch_agent_timeline_request", page.clone());
+        }
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agent_timeline_request", last.clone());
+    }
 }
 
 /// The `create_agent_request` answer for a created seat.
@@ -1519,9 +1592,32 @@ async fn assert_unbound_claim_held(
     binding_id: RuntimeBindingId,
     case: &str,
 ) {
+    assert_claim_held(
+        plane,
+        error,
+        "exists unbound",
+        agent_run_id,
+        binding_id,
+        case,
+    )
+    .await;
+}
+
+/// A launch held exactly its claim under the unknown naming `rule_part`: the
+/// checkpoint keeps only this launch's claim by slot, run and binding with
+/// nothing bound or occupied for it, and only then is a second admission
+/// refused as in flight.
+async fn assert_claim_held(
+    plane: &Plane,
+    error: &RuntimeError,
+    rule_part: &str,
+    agent_run_id: AgentRunId,
+    binding_id: RuntimeBindingId,
+    case: &str,
+) {
     assert!(
         matches!(error, RuntimeError::DeliveryConfirmationUnknown { rule }
-            if rule.contains("exists unbound")),
+            if rule.contains(rule_part)),
         "{case}: held as unknown: {error:?}"
     );
     let checkpoint = plane.adapter.checkpoint();
@@ -2507,6 +2603,223 @@ async fn an_earlier_exact_seat_with_its_original_first_turn_is_adopted_without_a
         plane.daemon.count("rpc fetch_agent_timeline_request") >= 1,
         "adopted only after its first turn was read"
     );
+}
+
+/// The ways the standard OpenCode launch reaches the first-turn proof: a lost
+/// create answer and an unresolved create, each settled by the census after
+/// its one create, and an earlier seat already in this attempt's census.
+const RECOVERIES: [&str; 3] = ["lost", "unresolved", "earlier"];
+
+/// Script recovery `path` up to the first-turn proof of `agent`.
+fn recovering(plane: &Plane, path: &str, agent: &serde_json::Value) {
+    match path {
+        "lost" => plane.daemon.lose_next_rpc("create_agent_request"),
+        "unresolved" => plane.daemon.set_answer_rpc(
+            "create_agent_request",
+            serde_json::json!({
+                "status": "agent_create_unresolved",
+                "requestId": "req-1",
+                "agentId": AGENT_ID,
+                "error": "compensation could not be confirmed",
+            }),
+        ),
+        _ => {}
+    }
+    if path != "earlier" {
+        for _ in 0..2 {
+            plane
+                .daemon
+                .queue_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+        }
+    }
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agents_request", listing(&[agent]));
+}
+
+/// Recovery `path` made only the create it began with, if any: no second
+/// create, no prompt and no archive.
+fn assert_recovery_effects(plane: &Plane, path: &str, case: &str) {
+    assert_eq!(
+        plane.daemon.count("rpc create_agent_request"),
+        usize::from(path != "earlier"),
+        "{case}: creates"
+    );
+    for rpc in [
+        "rpc agent.create.request",
+        "rpc send_agent_message_request",
+        "rpc archive_agent_request",
+    ] {
+        assert_eq!(plane.daemon.count(rpc), 0, "{case}: {rpc}");
+    }
+}
+
+/// A recovery proves the original prompt, not only its message id, and walks
+/// to the origin so an older page can still contradict a turn found on a newer
+/// one. On a lost, an unresolved and an earlier recovery alike, the original id
+/// with another body or no text, a later repeat of that id, an original
+/// contradicted on an older page, an earlier different user turn on the same
+/// or an older page, and a found turn whose walk then has no cursor, no end or
+/// a declared gap all hold exactly the claim with no further effect.
+#[tokio::test]
+async fn a_recovery_without_its_exact_original_prompt_holds_the_claim() {
+    type Timeline = fn(&str) -> Vec<serde_json::Value>;
+    const BODY: &str = "exact prompt";
+    const REPEATED: &str = "more than one user turn";
+    const PRECEDED: &str = "precedes this launch's message";
+    let cases: [(&str, Timeline, Option<&str>); 9] = [
+        (
+            "the original id with another body",
+            |id| {
+                let turn = user_turn(1, id, Some("another prompt"));
+                vec![canonical_page("tail", &[turn], false)]
+            },
+            Some(BODY),
+        ),
+        (
+            "the original id without text",
+            |id| vec![canonical_page("tail", &[user_turn(1, id, None)], false)],
+            Some(BODY),
+        ),
+        (
+            "a later repeat of the original id",
+            |id| {
+                let turns = [
+                    user_turn(1, id, Some(FIRST_TURN_PROMPT)),
+                    reply(2),
+                    user_turn(3, id, Some(FIRST_TURN_PROMPT)),
+                ];
+                vec![canonical_page("tail", &turns, false)]
+            },
+            Some(REPEATED),
+        ),
+        (
+            "an original contradicted on an older page",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                let older = user_turn(1, id, Some("another prompt"));
+                vec![
+                    canonical_page("tail", &[found], true),
+                    canonical_page("before", &[older], false),
+                ]
+            },
+            Some(REPEATED),
+        ),
+        (
+            "an earlier different user turn",
+            |id| {
+                let turns = [
+                    user_turn(1, "an-earlier-turn", Some("earlier work")),
+                    user_turn(2, id, Some(FIRST_TURN_PROMPT)),
+                ];
+                vec![canonical_page("tail", &turns, false)]
+            },
+            Some(PRECEDED),
+        ),
+        (
+            "an earlier different user turn on an older page",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                let older = user_turn(1, "an-earlier-turn", Some("earlier work"));
+                vec![
+                    canonical_page("tail", &[found], true),
+                    canonical_page("before", &[older], false),
+                ]
+            },
+            Some(PRECEDED),
+        ),
+        (
+            "a found turn with no cursor onward",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                let mut tail = canonical_page("tail", &[found], true);
+                tail["startCursor"] = serde_json::Value::Null;
+                vec![tail]
+            },
+            Some("no cursor onward"),
+        ),
+        (
+            "a found turn whose older pages never end",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                vec![
+                    canonical_page("tail", &[found], true),
+                    canonical_page("before", &[reply(1)], true),
+                ]
+            },
+            Some("page budget"),
+        ),
+        (
+            "a found turn with a gap on an older page",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                let mut older = canonical_page("before", &[reply(1)], false);
+                older["gap"] = serde_json::json!(true);
+                vec![canonical_page("tail", &[found], true), older]
+            },
+            None,
+        ),
+    ];
+    for path in RECOVERIES {
+        for (case, timeline, rule_part) in cases {
+            let case = format!("{path}: {case}");
+            let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+            let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+            let intent = standard_intent(binding_id, agent_run_id);
+            let agent = opencode_agent(&intent, Some(true), false);
+            recovering(&plane, path, &agent);
+            serve_timeline(&plane, &timeline(&first_turn_id(agent_run_id, binding_id)));
+
+            let error = plane.adapter.launch(&request).await.expect_err(&case);
+            // A declared gap reaches each caller as that caller's own unknown.
+            let expected = rule_part.unwrap_or(if path == "earlier" {
+                "dropped entries"
+            } else {
+                "did not prove its outcome"
+            });
+            assert_claim_held(&plane, &error, expected, agent_run_id, binding_id, &case).await;
+            assert_recovery_effects(&plane, path, &case);
+        }
+    }
+}
+
+/// Ordinary later work changes nothing: with the original turn and its exact
+/// prompt at the origin, and a reply and a later user turn under another id on
+/// a newer page, every recovery path adopts the seat after reading both pages,
+/// with no second create, prompt or archive.
+#[tokio::test]
+async fn a_recovery_with_ordinary_later_work_adopts_its_original_seat() {
+    for path in RECOVERIES {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let agent = opencode_agent(&intent, Some(true), false);
+        recovering(&plane, path, &agent);
+        let id = first_turn_id(agent_run_id, binding_id);
+        let later = [
+            reply(3),
+            user_turn(4, "a-later-turn", Some("more work")),
+            reply(5),
+        ];
+        let origin = [user_turn(1, &id, Some(FIRST_TURN_PROMPT)), reply(2)];
+        serve_timeline(
+            &plane,
+            &[
+                canonical_page("tail", &later, true),
+                canonical_page("before", &origin, false),
+            ],
+        );
+
+        let outcome = plane.adapter.launch(&request).await;
+        outcome.unwrap_or_else(|error| panic!("{path}: the original seat is adopted: {error:?}"));
+        assert_claim_bound(&plane, agent_run_id, path);
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agent_timeline_request"),
+            2,
+            "{path}: walked to the origin"
+        );
+        assert_recovery_effects(&plane, path, path);
+    }
 }
 
 /// An earlier exact-intent seat that is ambiguous, or shares the slot with

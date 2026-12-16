@@ -1030,6 +1030,31 @@ const PROVIDER_ORIGIN_ITEM_TYPES: &[&str] = &["assistant_message"];
 /// The native item type that ends one turn and begins the next.
 const TURN_BOUNDARY_ITEM_TYPE: &str = "user_message";
 
+/// What a canonical walk that reached the origin says about a launch's first
+/// turn. `turns` are the timeline's user turns newest first, each as whether it
+/// carries the launch's message id and whether it carries the exact prompt the
+/// create sent. Only a single original turn that is also the oldest user turn
+/// and carries that prompt proves it; later ordinary turns change nothing.
+fn first_turn_verdict(turns: &[(bool, bool)]) -> RuntimeResult<()> {
+    let originals = turns.iter().filter(|(original, _)| *original).count();
+    let rule = match (originals, turns.last()) {
+        (1, Some((true, true))) => return Ok(()),
+        (0, _) => {
+            "this launch's first turn is not on the agent's timeline; it was created but never told anything"
+        }
+        (1, Some((true, false))) => {
+            "the user turn carrying this launch's message id does not carry its exact prompt, so it cannot be proved this launch's own"
+        }
+        (1, _) => {
+            "another user turn precedes this launch's message on the agent's timeline, so it was not this agent's first turn"
+        }
+        _ => {
+            "this launch's message id is on more than one user turn, so its first turn is ambiguous"
+        }
+    };
+    Err(RuntimeError::DeliveryConfirmationUnknown { rule })
+}
+
 /// The resource kind a delivery creation is journaled as.
 const CREATION_KIND: &str = "agent";
 
@@ -5457,7 +5482,7 @@ impl PaseoAdapter {
                 rule: "an agent carrying this launch intent is already bound to a run",
             });
         }
-        self.first_turn_proved(&agent.id, &delivery.client_message_id)
+        self.first_turn_proved(&agent.id, delivery)
             .await
             .map_err(|error| match error {
                 RuntimeError::TimelineRefetchRequired { .. } => {
@@ -5577,8 +5602,7 @@ impl PaseoAdapter {
                             rule: "the agent the durable creation journal names is not this launch's unbound live seat, so it is never bound",
                         });
                     }
-                    self.first_turn_proved(agent_id, &delivery.client_message_id)
-                        .await?;
+                    self.first_turn_proved(agent_id, delivery).await?;
                     return Ok(agent);
                 }
                 Ok(None) => {}
@@ -5623,8 +5647,7 @@ impl PaseoAdapter {
                 // never have been told anything. Binding it would seat a run on a
                 // session that will sit idle forever, and the launch would report
                 // success. The turn has to be found on the agent's own timeline.
-                self.first_turn_proved(&agent.id, &delivery.client_message_id)
-                    .await?;
+                self.first_turn_proved(&agent.id, delivery).await?;
                 Ok(agent)
             }
             0 => Err(RuntimeError::DeliveryConfirmationUnknown {
@@ -5637,7 +5660,11 @@ impl PaseoAdapter {
     }
 
     /// Prove the launch's first turn is on this agent's canonical timeline: the
-    /// original `user_message` carrying its deterministic client message id.
+    /// original `user_message` carrying its deterministic client message id and
+    /// the exact prompt the delivery's create sent, as the agent's first user
+    /// turn and the only one under that id. Later ordinary turns change nothing;
+    /// an earlier user turn, a repeat of the id, or another or no body is not
+    /// this launch's delivery.
     ///
     /// Recovery adopts an agent it did not watch being created, so "the labels
     /// match" is only half the question. The create sends the prompt after the
@@ -5657,15 +5684,36 @@ impl PaseoAdapter {
     /// first page fixes it and any later page that disagrees refuses, so two
     /// halves of two different transcripts are never read as one.
     ///
+    /// The walk runs to the origin even after the turn is found: only the whole
+    /// bounded history shows that no older page contradicts it.
+    ///
     /// # Errors
-    /// [`RuntimeError::DeliveryConfirmationUnknown`] when the id is absent, the
+    /// [`RuntimeError::DeliveryConfirmationUnknown`] when the turn is absent,
+    /// carries another or no body, repeats, or follows another user turn, the
     /// enumeration does not finish, the epoch changes mid-scan, or the daemon
     /// reports a gap. Every one of them means "do not bind, do not create".
     async fn first_turn_proved(
         &self,
         native_id: &str,
-        client_message_id: &str,
+        delivery: &crate::client::DeliveryCreateRequest,
     ) -> RuntimeResult<()> {
+        // The exact body this create sent, compared as the delivery ledger
+        // compares retries: by digest, never by keeping transcript text.
+        let Some(prompt) = delivery
+            .rpc
+            .message
+            .get("initialPrompt")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "the delivery carries no first-turn prompt, so its first turn cannot be proved",
+            });
+        };
+        let prompt = crate::wire::body_digest(prompt);
+        let client_message_id = delivery.client_message_id.as_str();
+        // The user turns the walk meets, newest first: whether each carries the
+        // original id, and whether it carries the original body.
+        let mut turns: Vec<(bool, bool)> = Vec::new();
         let mut before: Option<crate::wire::PaseoTimelineCursor> = None;
         let mut epoch: Option<String> = None;
         for _ in 0..RECONCILE_PAGE_BUDGET {
@@ -5703,21 +5751,30 @@ impl PaseoAdapter {
                     });
                 }
             }
-            // Only the original user message is the turn. The same id copied
-            // onto another item type is an echo, not a delivery.
-            if page.entries.iter().any(|entry| {
-                entry.item.item_type == TURN_BOUNDARY_ITEM_TYPE
-                    && entry.item.client_message_id.as_deref() == Some(client_message_id)
-            }) {
-                return Ok(());
-            }
+            // Only a user message is a turn. The same id copied onto another
+            // item type is an echo, not a delivery, and a non-user item neither
+            // proves nor contradicts one.
+            turns.extend(
+                page.entries
+                    .iter()
+                    .rev()
+                    .filter(|entry| entry.item.item_type == TURN_BOUNDARY_ITEM_TYPE)
+                    .map(|entry| {
+                        let original =
+                            entry.item.client_message_id.as_deref() == Some(client_message_id);
+                        let prompted = entry
+                            .item
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| crate::wire::body_digest(text) == prompt);
+                        (original, prompted)
+                    }),
+            );
+            // A found turn does not end the walk: an older page may still hold
+            // an earlier user turn or another copy of the id.
             match (page.has_older, page.start_cursor) {
                 (true, Some(start)) => before = Some(start),
-                (false, _) => {
-                    return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "this launch's first turn is not on the agent's timeline; it was created but never told anything",
-                    });
-                }
+                (false, _) => return first_turn_verdict(&turns),
                 (true, None) => {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
                         rule: "the timeline offers no cursor onward, so this first turn cannot be proved",
