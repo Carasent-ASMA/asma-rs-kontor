@@ -2994,26 +2994,31 @@ async fn a_first_turn_is_judged_by_native_sequence_not_array_position() {
     }
 }
 
-/// A first turn is judged on the windows Paseo itself sent, before canonical
-/// reconstruction can replace a folded page's cursors with computed ones. The
-/// legitimate history, from the first sequence or a later one, is a folded
-/// tail that ends where an earlier anchor completes and carries ordinary later
-/// work, an older page whose window runs past its last entry to a hole, and
-/// the innermost page whose anchor fills that hole from beyond its own window.
-/// On a lost, an unresolved and an earlier recovery alike, either cursor of
-/// any of those pages one sequence off its window or stamped in another epoch,
+/// A first turn is judged on the responses Paseo itself sent, before canonical
+/// reconstruction can replace a folded page's cursors with computed ones or
+/// keep only the first page's projection. The legitimate history, from the
+/// first sequence or a later one, is a folded tail that ends where an earlier
+/// anchor completes and carries ordinary later work, an older page whose
+/// window runs past its last entry to a hole, and the innermost page whose
+/// anchor fills that hole from beyond its own window. A second history closes
+/// its older page's hole only on the second of two successive fills. On a
+/// lost, an unresolved and an earlier recovery alike, either cursor of any
+/// page of the first one sequence off its window or stamped in another epoch,
 /// a missing start on any of them while it claims older content, anchors out
-/// of order or past a window, and a rebuilt original under an end past its
-/// reply all hold exactly the claim at the read that carried the
-/// contradiction, with no further effect. The history as sent, the history
-/// without its optional cursors, and a rebuilt original inside its window
-/// adopt the seat.
+/// of order or past a window, a rebuilt original under an end past its reply,
+/// and any response of the second in another projection, an empty fill
+/// included, all hold exactly the claim at the read that carried the
+/// contradiction, before any further fill, with no further effect. Both
+/// histories as sent, the first without its optional cursors, and a rebuilt
+/// original inside its window adopt the seat.
 #[tokio::test]
 async fn a_first_turn_judges_every_raw_window_before_reconstruction() {
     type Timeline = Box<dyn Fn(u64, &str) -> Vec<serde_json::Value>>;
     const ORDER: &str = "contiguous, ordered history";
     const ONWARD: &str = "no cursor onward";
+    const CANONICAL: &str = "canonical projection";
     const PAGES: [&str; 3] = ["folded tail", "older page", "innermost page"];
+    const RESPONSES: [&str; 4] = ["tail", "older page", "first fill", "second fill"];
     const SKEWS: [(bool, &str); 2] = [(true, "one past its window"), (false, "in another epoch")];
     /// A tool call anchored at `seq` and completing at `end`, folded into one
     /// entry as Paseo projects it.
@@ -3061,6 +3066,27 @@ async fn a_first_turn_judges_every_raw_window_before_reconstruction() {
         original["sourceSeqRanges"] = serde_json::json!([]);
         let tail = canonical_page("tail", &[original, reply(base + 2)], false);
         vec![windowed(tail, base + 1, base + end)]
+    }
+    /// A history whose older page has a hole only the second page read to fill
+    /// it closes, in read order: the tail, that older page, the first fill,
+    /// and the second fill, whose tool call completes in the hole.
+    fn twice_filled(base: u64, id: &str) -> Vec<serde_json::Value> {
+        let tail = [
+            user_turn(base + 8, "a-later-turn", Some("more work")),
+            reply(base + 9),
+        ];
+        let older = [reply(base + 5), reply(base + 6)];
+        let first_fill = [reply(base + 3), reply(base + 4)];
+        let second_fill = [
+            user_turn(base + 1, id, Some(FIRST_TURN_PROMPT)),
+            folded_tool(base + 2, base + 7),
+        ];
+        vec![
+            canonical_page("tail", &tail, true),
+            windowed(canonical_page("before", &older, true), base + 5, base + 7),
+            canonical_page("before", &first_fill, true),
+            canonical_page("before", &second_fill, false),
+        ]
     }
     let mut cases: Vec<(String, Timeline, Option<&str>, usize)> = Vec::new();
     for (index, page) in PAGES.into_iter().enumerate() {
@@ -3147,6 +3173,38 @@ async fn a_first_turn_judges_every_raw_window_before_reconstruction() {
         }),
         Some(ORDER),
         2,
+    ));
+    cases.push((
+        "the twice-filled history as sent".to_owned(),
+        Box::new(twice_filled),
+        None,
+        4,
+    ));
+    for (index, response) in RESPONSES.into_iter().enumerate() {
+        cases.push((
+            format!("the twice-filled {response} answering in another projection"),
+            Box::new(move |base: u64, id: &str| {
+                let mut pages = twice_filled(base, id);
+                pages[index]["projection"] = serde_json::json!("projected");
+                pages
+            }),
+            Some(CANONICAL),
+            index + 1,
+        ));
+    }
+    cases.push((
+        "the twice-filled second fill answering empty in another projection".to_owned(),
+        Box::new(|base: u64, id: &str| {
+            let mut pages = twice_filled(base, id);
+            let fill = &mut pages[3];
+            fill["projection"] = serde_json::json!("projected");
+            fill["entries"] = serde_json::json!([]);
+            fill["startCursor"] = serde_json::Value::Null;
+            fill["endCursor"] = serde_json::Value::Null;
+            pages
+        }),
+        Some(CANONICAL),
+        4,
     ));
     for (path, base) in RECOVERIES
         .into_iter()

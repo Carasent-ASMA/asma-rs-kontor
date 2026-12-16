@@ -1060,6 +1060,11 @@ fn in_native_order(page: &PaseoTimelinePage, before: Option<&PaseoTimelineCursor
         && before.is_none_or(|before| last.seq_end.checked_add(1) == Some(before.seq))
 }
 
+/// Why a first-turn walk refuses a response that is not the canonical
+/// projection.
+const FIRST_TURN_NOT_CANONICAL: &str =
+    "the timeline did not answer in the canonical projection, so this first turn cannot be proved";
+
 /// Why a first-turn walk refuses a page numbered apart from the walk's first.
 const FIRST_TURN_RENUMBERED: &str =
     "the timeline was renumbered mid-scan, so these pages are not one transcript";
@@ -1073,10 +1078,11 @@ const FIRST_TURN_NO_ONWARD: &str =
     "the timeline offers no cursor onward, so this first turn cannot be proved";
 
 /// Whether one raw page of a first-turn walk, exactly as the daemon sent it,
-/// agrees with the native window its own cursors name. Reconstruction replaces
-/// a folded page's cursors with computed ones, so this runs on every page a
-/// read is built from, its hole fills included, before a contradiction can be
-/// erased.
+/// is the canonical projection and agrees with the native window its own
+/// cursors name. Reconstruction keeps only the first page's projection and
+/// replaces a folded page's cursors with computed ones, so this runs on every
+/// page a read is built from, its hole fills included, before either can
+/// erase a contradiction.
 ///
 /// The window is Paseo's own. A tail ends at the last sequence any entry
 /// reaches, which may be an earlier anchor's; a page read before `before` ends
@@ -1090,14 +1096,22 @@ const FIRST_TURN_NO_ONWARD: &str =
 /// sent.
 ///
 /// # Errors
-/// [`RuntimeError::DeliveryConfirmationUnknown`] when the page is renumbered,
-/// a cursor is in another epoch or off the window, the anchors are out of
-/// order or past its end, or a page claiming older content names no start.
+/// [`RuntimeError::DeliveryConfirmationUnknown`] when the page is not the
+/// canonical projection or is renumbered, a cursor is in another epoch or off
+/// the window, the anchors are out of order or past its end, or a page
+/// claiming older content names no start.
 fn first_turn_window(
     page: &PaseoTimelinePage,
     before: Option<&PaseoTimelineCursor>,
     epoch: Option<&str>,
 ) -> RuntimeResult<()> {
+    // Merging a fill keeps only the first page's projection, so each response
+    // is held to canonical as sent, before an empty page returns early.
+    if page.projection != PaseoProjection::Canonical {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_NOT_CANONICAL,
+        });
+    }
     if epoch.is_some_and(|epoch| epoch != page.epoch) {
         return Err(RuntimeError::DeliveryConfirmationUnknown {
             rule: FIRST_TURN_RENUMBERED,
@@ -4084,10 +4098,11 @@ impl PaseoAdapter {
 
     /// [`Self::fetch_canonical`], with `raw` judging every page the read is
     /// built from exactly as the daemon sent it, together with the cursor that
-    /// page was read from, before reconstruction can replace its cursors. The
-    /// hole-filling pages are judged too, once their epoch is matched. There is
-    /// one expansion: a caller that must hold the daemon to its own windows
-    /// passes a check, and every other caller passes none.
+    /// page was read from, before reconstruction can replace its cursors or
+    /// keep only the first page's projection. The hole-filling pages are judged
+    /// too, once their epoch is matched. There is one expansion: a caller that
+    /// must hold the daemon to its own responses passes a check, and every
+    /// other caller passes none.
     ///
     /// # Errors
     /// Everything [`Self::fetch_canonical`] refuses, and whatever `raw` does.
@@ -5825,16 +5840,18 @@ impl PaseoAdapter {
     /// stands for chronology only on pages whose native sequence says so, as
     /// `in_native_order` checks before any turn on a page is read. Before that,
     /// every raw page a read is built from, its hole fills included, is held to
-    /// the window its own cursors name, as `first_turn_window` checks, because
-    /// reconstruction replaces a folded page's cursors with computed ones.
+    /// the canonical projection and to the window its own cursors name, as
+    /// `first_turn_window` checks, because reconstruction keeps only the first
+    /// page's projection and replaces a folded page's cursors with computed
+    /// ones.
     ///
     /// # Errors
     /// [`RuntimeError::DeliveryConfirmationUnknown`] when the turn is absent,
     /// carries another or no body, repeats, or follows another user turn, a raw
-    /// page disagrees with its own window, the pages do not run in contiguous
-    /// native order, the enumeration does not finish, the epoch changes
-    /// mid-scan, or the daemon reports a gap. Every one of them means "do not
-    /// bind, do not create".
+    /// page is not the canonical projection or disagrees with its own window,
+    /// the pages do not run in contiguous native order, the enumeration does
+    /// not finish, the epoch changes mid-scan, or the daemon reports a gap.
+    /// Every one of them means "do not bind, do not create".
     async fn first_turn_proved(
         &self,
         native_id: &str,
@@ -5861,8 +5878,9 @@ impl PaseoAdapter {
         let mut epoch: Option<String> = None;
         for _ in 0..RECONCILE_PAGE_BUDGET {
             // Every page a read is built from, its hole fills included, is first
-            // held to the window the daemon itself sent: reconstruction would
-            // otherwise replace a contradictory cursor with a computed one.
+            // held to the canonical projection and the window the daemon itself
+            // sent: reconstruction keeps only the first page's projection and
+            // would replace a contradictory cursor with a computed one.
             let page = self
                 .fetch_canonical_checked(
                     native_id,
@@ -5881,7 +5899,7 @@ impl PaseoAdapter {
             // proves nothing; only the canonical projection itself is read.
             if page.projection != PaseoProjection::Canonical {
                 return Err(RuntimeError::DeliveryConfirmationUnknown {
-                    rule: "the timeline did not answer in the canonical projection, so this first turn cannot be proved",
+                    rule: FIRST_TURN_NOT_CANONICAL,
                 });
             }
             if page.gap {
