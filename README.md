@@ -4,7 +4,7 @@
 
 Kontor is a workflow for delivering software with AI agents. **The human team sets direction and supervises.** You choose the outcome, the risks you’ll accept and the authority you’ll delegate. The Kontor AI team handles planning, implementation, verification and corrections.
 
-[Set up a project](docs/SETUP-A-PROJECT.md#01-executable-order) · [Try the interface](apps/kontor-prototype/README.md#run) · [Workflow](docs/WORKFLOW.md) · [Architecture](ARCHITECTURE.md)
+[Prepare Kontor for work](_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md) · [Try the interface](apps/kontor-prototype/README.md#run) · [Workflow](docs/WORKFLOW.md) · [Architecture](ARCHITECTURE.md)
 
 ![A human lead chooses a path on the plan while the Kontor AI team presents test results for supervision.](docs/images/kontor-team.webp)
 
@@ -60,14 +60,11 @@ The [adoption guide](docs/SETUP-A-PROJECT.md#12-add-kontord-later-by-level-9) de
 
 ## Get started
 
-### Adopt the workflow
+### [Prepare Kontor for work](_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md)
 
-You need Git, Python 3.11 or later, a project repository, a tracker, a source host and the agent tools you plan to use. The plugin and daemon are optional on Paseo-direct.
+Connect Jira and GitHub, set up provider accounts and verify a first delivery. The guide shows how to balance premium and workhorse models, order fallbacks, calibrate reviewers and use Tokenomics to compare cost per accepted ticket.
 
-1. **Choose a revision.** Follow the [setup sequence](docs/SETUP-A-PROJECT.md#01-executable-order) to pin the workflow pack, the collection of skills, templates and checks in this repository.
-2. **Configure the project.** [Copy the project settings](docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly) to one selected folder. Replace the placeholders. Keep credentials in a secret store and reference them from configuration.
-3. **Check your setup.** [Render and check the skills](docs/SETUP-A-PROJECT.md#9-render-adapt-and-check), then [verify that each agent tool loads them](docs/SETUP-A-PROJECT.md#15-harness-checks-repeatable).
-4. **Choose a first outcome.** Write a [standalone ticket](workflow/skills/tracker-linked-creation/SKILL.md#task-content-contract) with acceptance checks or [plan a first epic](docs/SETUP-A-PROJECT.md#10-the-first-paseo-direct-epic) for work spanning several tickets.
+Start with Git, Python 3.11+, a project checkout and Paseo. The plugin and daemon are optional on Paseo-direct. See the [workflow pack reference](docs/SETUP-A-PROJECT.md#01-executable-order) for the complete project layout and commands.
 
 ### Choose who coordinates each plan
 
