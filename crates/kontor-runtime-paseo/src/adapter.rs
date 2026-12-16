@@ -1030,6 +1030,150 @@ const PROVIDER_ORIGIN_ITEM_TYPES: &[&str] = &["assistant_message"];
 /// The native item type that ends one turn and begins the next.
 const TURN_BOUNDARY_ITEM_TYPE: &str = "user_message";
 
+/// Whether one page of a first-turn walk runs in native order, so that its
+/// array position may stand for chronology. Every entry counts, user or not:
+/// each spans an ordered range and meets the next with neither a hole nor an
+/// overlap, the page's cursors sit at its first and last sequence in its own
+/// epoch, and a page read before `before` ends exactly where that newer page
+/// began. The tail read must leave nothing newer unread, and only a whole
+/// history may be empty: an empty older page, or an empty tail that claims
+/// older content, could hide the very turns it stands for.
+fn in_native_order(page: &PaseoTimelinePage, before: Option<&PaseoTimelineCursor>) -> bool {
+    if before.is_none() && page.has_newer {
+        return false;
+    }
+    let (Some(first), Some(last)) = (page.entries.first(), page.entries.last()) else {
+        return before.is_none() && !page.has_older;
+    };
+    let at = |cursor: Option<&PaseoTimelineCursor>, seq: u64| {
+        cursor.is_none_or(|cursor| cursor.epoch == page.epoch && cursor.seq == seq)
+    };
+    page.entries
+        .iter()
+        .all(|entry| entry.seq_start <= entry.seq_end)
+        && page
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].seq_end.checked_add(1) == Some(pair[1].seq_start))
+        && at(page.start_cursor.as_ref(), first.seq_start)
+        && at(page.end_cursor.as_ref(), last.seq_end)
+        && before.is_none_or(|before| last.seq_end.checked_add(1) == Some(before.seq))
+}
+
+/// Why a first-turn walk refuses a response that is not the canonical
+/// projection.
+const FIRST_TURN_NOT_CANONICAL: &str =
+    "the timeline did not answer in the canonical projection, so this first turn cannot be proved";
+
+/// Why a first-turn walk refuses a page numbered apart from the walk's first.
+const FIRST_TURN_RENUMBERED: &str =
+    "the timeline was renumbered mid-scan, so these pages are not one transcript";
+
+/// Why a first-turn walk refuses pages that do not read as one ordered history.
+const FIRST_TURN_OUT_OF_ORDER: &str = "the timeline does not read as one contiguous, ordered history back from its tail, so this first turn cannot be proved";
+
+/// Why a first-turn walk refuses a page that claims older content but names
+/// no start, the only cursor onward to it.
+const FIRST_TURN_NO_ONWARD: &str =
+    "the timeline offers no cursor onward, so this first turn cannot be proved";
+
+/// Whether one raw page of a first-turn walk, exactly as the daemon sent it,
+/// is the canonical projection and agrees with the native window its own
+/// cursors name. Reconstruction keeps only the first page's projection and
+/// replaces a folded page's cursors with computed ones, so this runs on every
+/// page a read is built from, its hole fills included, before either can
+/// erase a contradiction.
+///
+/// The window is Paseo's own. A tail ends at the last sequence any entry
+/// reaches, which may be an earlier anchor's; a page read before `before` ends
+/// one sequence short of it, even where that position is a hole an older
+/// anchor fills. Entries are anchored at their first sequence in strictly
+/// ascending order, the first anchor is where the page starts, and no anchor
+/// lies past where it ends, although an anchored entry may reach beyond it.
+/// Either cursor may be absent, except the start of a page claiming older
+/// content, which is the only way onward. `epoch` is the numbering the walk
+/// has fixed, if any. An empty page is never rebuilt, so the walk judges it as
+/// sent.
+///
+/// # Errors
+/// [`RuntimeError::DeliveryConfirmationUnknown`] when the page is not the
+/// canonical projection or is renumbered, a cursor is in another epoch or off
+/// the window, the anchors are out of order or past its end, or a page
+/// claiming older content names no start.
+fn first_turn_window(
+    page: &PaseoTimelinePage,
+    before: Option<&PaseoTimelineCursor>,
+    epoch: Option<&str>,
+) -> RuntimeResult<()> {
+    // Merging a fill keeps only the first page's projection, so each response
+    // is held to canonical as sent, before an empty page returns early.
+    if page.projection != PaseoProjection::Canonical {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_NOT_CANONICAL,
+        });
+    }
+    if epoch.is_some_and(|epoch| epoch != page.epoch) {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_RENUMBERED,
+        });
+    }
+    let entries = &page.entries;
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return Ok(());
+    };
+    let end = match before {
+        None => entries.iter().map(|entry| entry.seq_end).max(),
+        Some(before) => before.seq.checked_sub(1),
+    };
+    let at = |cursor: Option<&PaseoTimelineCursor>, seq: Option<u64>| {
+        cursor.is_none_or(|cursor| cursor.epoch == page.epoch && Some(cursor.seq) == seq)
+    };
+    let anchored = entries.iter().all(|entry| entry.seq_start <= entry.seq_end)
+        && entries
+            .windows(2)
+            .all(|pair| pair[0].seq_start < pair[1].seq_start)
+        && end.is_some_and(|end| last.seq_start <= end);
+    if !anchored
+        || !at(page.start_cursor.as_ref(), Some(first.seq_start))
+        || !at(page.end_cursor.as_ref(), end)
+    {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_OUT_OF_ORDER,
+        });
+    }
+    if page.has_older && page.start_cursor.is_none() {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_NO_ONWARD,
+        });
+    }
+    Ok(())
+}
+
+/// What a canonical walk that reached the origin says about a launch's first
+/// turn. `turns` are the timeline's user turns newest first, each as whether it
+/// carries the launch's message id and whether it carries the exact prompt the
+/// create sent. Only a single original turn that is also the oldest user turn
+/// and carries that prompt proves it; later ordinary turns change nothing.
+fn first_turn_verdict(turns: &[(bool, bool)]) -> RuntimeResult<()> {
+    let originals = turns.iter().filter(|(original, _)| *original).count();
+    let rule = match (originals, turns.last()) {
+        (1, Some((true, true))) => return Ok(()),
+        (0, _) => {
+            "this launch's first turn is not on the agent's timeline; it was created but never told anything"
+        }
+        (1, Some((true, false))) => {
+            "the user turn carrying this launch's message id does not carry its exact prompt, so it cannot be proved this launch's own"
+        }
+        (1, _) => {
+            "another user turn precedes this launch's message on the agent's timeline, so it was not this agent's first turn"
+        }
+        _ => {
+            "this launch's message id is on more than one user turn, so its first turn is ambiguous"
+        }
+    };
+    Err(RuntimeError::DeliveryConfirmationUnknown { rule })
+}
+
 /// The resource kind a delivery creation is journaled as.
 const CREATION_KIND: &str = "agent";
 
@@ -3941,12 +4085,43 @@ impl PaseoAdapter {
         limit: u32,
         projection: PaseoProjection,
     ) -> RuntimeResult<PaseoTimelinePage> {
+        self.fetch_canonical_checked(
+            agent_id,
+            direction,
+            cursor,
+            limit,
+            projection,
+            |_, _| Ok(()),
+        )
+        .await
+    }
+
+    /// [`Self::fetch_canonical`], with `raw` judging every page the read is
+    /// built from exactly as the daemon sent it, together with the cursor that
+    /// page was read from, before reconstruction can replace its cursors or
+    /// keep only the first page's projection. The hole-filling pages are judged
+    /// too, once their epoch is matched. There is one expansion: a caller that
+    /// must hold the daemon to its own responses passes a check, and every
+    /// other caller passes none.
+    ///
+    /// # Errors
+    /// Everything [`Self::fetch_canonical`] refuses, and whatever `raw` does.
+    async fn fetch_canonical_checked(
+        &self,
+        agent_id: &str,
+        direction: PaseoDirection,
+        cursor: Option<&PaseoTimelineCursor>,
+        limit: u32,
+        projection: PaseoProjection,
+        raw: impl Fn(&PaseoTimelinePage, Option<&PaseoTimelineCursor>) -> RuntimeResult<()>,
+    ) -> RuntimeResult<PaseoTimelinePage> {
         let gap = || RuntimeError::TimelineRefetchRequired {
             reason: TimelineBreak::SequenceGap,
         };
         let page = self
             .fetch_timeline_page(agent_id, direction, cursor, limit, projection)
             .await?;
+        raw(&page, cursor)?;
         let collapsed = page.entries.iter().any(|entry| !entry.is_single_sequence());
         if !collapsed && direction != PaseoDirection::Before {
             return Ok(page);
@@ -3998,6 +4173,7 @@ impl PaseoAdapter {
                     reason: TimelineBreak::EpochChanged,
                 });
             }
+            raw(&older, Some(&older_cursor))?;
             let older_lo = older
                 .entries
                 .iter()
@@ -5457,7 +5633,7 @@ impl PaseoAdapter {
                 rule: "an agent carrying this launch intent is already bound to a run",
             });
         }
-        self.first_turn_proved(&agent.id, &delivery.client_message_id)
+        self.first_turn_proved(&agent.id, delivery)
             .await
             .map_err(|error| match error {
                 RuntimeError::TimelineRefetchRequired { .. } => {
@@ -5577,8 +5753,7 @@ impl PaseoAdapter {
                             rule: "the agent the durable creation journal names is not this launch's unbound live seat, so it is never bound",
                         });
                     }
-                    self.first_turn_proved(agent_id, &delivery.client_message_id)
-                        .await?;
+                    self.first_turn_proved(agent_id, delivery).await?;
                     return Ok(agent);
                 }
                 Ok(None) => {}
@@ -5623,8 +5798,7 @@ impl PaseoAdapter {
                 // never have been told anything. Binding it would seat a run on a
                 // session that will sit idle forever, and the launch would report
                 // success. The turn has to be found on the agent's own timeline.
-                self.first_turn_proved(&agent.id, &delivery.client_message_id)
-                    .await?;
+                self.first_turn_proved(&agent.id, delivery).await?;
                 Ok(agent)
             }
             0 => Err(RuntimeError::DeliveryConfirmationUnknown {
@@ -5637,7 +5811,11 @@ impl PaseoAdapter {
     }
 
     /// Prove the launch's first turn is on this agent's canonical timeline: the
-    /// original `user_message` carrying its deterministic client message id.
+    /// original `user_message` carrying its deterministic client message id and
+    /// the exact prompt the delivery's create sent, as the agent's first user
+    /// turn and the only one under that id. Later ordinary turns change nothing;
+    /// an earlier user turn, a repeat of the id, or another or no body is not
+    /// this launch's delivery.
     ///
     /// Recovery adopts an agent it did not watch being created, so "the labels
     /// match" is only half the question. The create sends the prompt after the
@@ -5657,20 +5835,54 @@ impl PaseoAdapter {
     /// first page fixes it and any later page that disagrees refuses, so two
     /// halves of two different transcripts are never read as one.
     ///
+    /// The walk runs to the origin even after the turn is found: only the whole
+    /// bounded history shows that no older page contradicts it. Array position
+    /// stands for chronology only on pages whose native sequence says so, as
+    /// `in_native_order` checks before any turn on a page is read. Before that,
+    /// every raw page a read is built from, its hole fills included, is held to
+    /// the canonical projection and to the window its own cursors name, as
+    /// `first_turn_window` checks, because reconstruction keeps only the first
+    /// page's projection and replaces a folded page's cursors with computed
+    /// ones.
+    ///
     /// # Errors
-    /// [`RuntimeError::DeliveryConfirmationUnknown`] when the id is absent, the
-    /// enumeration does not finish, the epoch changes mid-scan, or the daemon
-    /// reports a gap. Every one of them means "do not bind, do not create".
+    /// [`RuntimeError::DeliveryConfirmationUnknown`] when the turn is absent,
+    /// carries another or no body, repeats, or follows another user turn, a raw
+    /// page is not the canonical projection or disagrees with its own window,
+    /// the pages do not run in contiguous native order, the enumeration does
+    /// not finish, the epoch changes mid-scan, or the daemon reports a gap.
+    /// Every one of them means "do not bind, do not create".
     async fn first_turn_proved(
         &self,
         native_id: &str,
-        client_message_id: &str,
+        delivery: &crate::client::DeliveryCreateRequest,
     ) -> RuntimeResult<()> {
+        // The exact body this create sent, compared as the delivery ledger
+        // compares retries: by digest, never by keeping transcript text.
+        let Some(prompt) = delivery
+            .rpc
+            .message
+            .get("initialPrompt")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "the delivery carries no first-turn prompt, so its first turn cannot be proved",
+            });
+        };
+        let prompt = crate::wire::body_digest(prompt);
+        let client_message_id = delivery.client_message_id.as_str();
+        // The user turns the walk meets, newest first: whether each carries the
+        // original id, and whether it carries the original body.
+        let mut turns: Vec<(bool, bool)> = Vec::new();
         let mut before: Option<crate::wire::PaseoTimelineCursor> = None;
         let mut epoch: Option<String> = None;
         for _ in 0..RECONCILE_PAGE_BUDGET {
+            // Every page a read is built from, its hole fills included, is first
+            // held to the canonical projection and the window the daemon itself
+            // sent: reconstruction keeps only the first page's projection and
+            // would replace a contradictory cursor with a computed one.
             let page = self
-                .fetch_canonical(
+                .fetch_canonical_checked(
                     native_id,
                     if before.is_some() {
                         PaseoDirection::Before
@@ -5680,13 +5892,14 @@ impl PaseoAdapter {
                     before.as_ref(),
                     MAX_HISTORY_PAGE,
                     PaseoProjection::Canonical,
+                    |raw, cursor| first_turn_window(raw, cursor, epoch.as_deref()),
                 )
                 .await?;
             // A display projection may collapse entries, so a turn found there
             // proves nothing; only the canonical projection itself is read.
             if page.projection != PaseoProjection::Canonical {
                 return Err(RuntimeError::DeliveryConfirmationUnknown {
-                    rule: "the timeline did not answer in the canonical projection, so this first turn cannot be proved",
+                    rule: FIRST_TURN_NOT_CANONICAL,
                 });
             }
             if page.gap {
@@ -5699,28 +5912,44 @@ impl PaseoAdapter {
                 Some(fixed) if *fixed == page.epoch => {}
                 Some(_) => {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "the timeline was renumbered mid-scan, so these pages are not one transcript",
+                        rule: FIRST_TURN_RENUMBERED,
                     });
                 }
             }
-            // Only the original user message is the turn. The same id copied
-            // onto another item type is an echo, not a delivery.
-            if page.entries.iter().any(|entry| {
-                entry.item.item_type == TURN_BOUNDARY_ITEM_TYPE
-                    && entry.item.client_message_id.as_deref() == Some(client_message_id)
-            }) {
-                return Ok(());
+            // Array position stands for chronology only once the native
+            // sequence says so, on this page and where it meets the last one.
+            if !in_native_order(&page, before.as_ref()) {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: FIRST_TURN_OUT_OF_ORDER,
+                });
             }
+            // Only a user message is a turn. The same id copied onto another
+            // item type is an echo, not a delivery, and a non-user item neither
+            // proves nor contradicts one.
+            turns.extend(
+                page.entries
+                    .iter()
+                    .rev()
+                    .filter(|entry| entry.item.item_type == TURN_BOUNDARY_ITEM_TYPE)
+                    .map(|entry| {
+                        let original =
+                            entry.item.client_message_id.as_deref() == Some(client_message_id);
+                        let prompted = entry
+                            .item
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| crate::wire::body_digest(text) == prompt);
+                        (original, prompted)
+                    }),
+            );
+            // A found turn does not end the walk: an older page may still hold
+            // an earlier user turn or another copy of the id.
             match (page.has_older, page.start_cursor) {
                 (true, Some(start)) => before = Some(start),
-                (false, _) => {
-                    return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "this launch's first turn is not on the agent's timeline; it was created but never told anything",
-                    });
-                }
+                (false, _) => return first_turn_verdict(&turns),
                 (true, None) => {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "the timeline offers no cursor onward, so this first turn cannot be proved",
+                        rule: FIRST_TURN_NO_ONWARD,
                     });
                 }
             }
