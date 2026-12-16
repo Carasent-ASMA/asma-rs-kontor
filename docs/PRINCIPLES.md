@@ -8,26 +8,40 @@ team, guardrail and configuration decision. The procedure that applies them is
 
 ### Autonomy
 
-Kontor runs the work without the operator driving each step, and runs it the way
-that operator would. Both halves are required:
+**Autonomous delivery** lets the human team set direction once and leave
+routine decisions to the Kontor AI team. The human team sets the limits,
+can narrow or pause the work and decides exceptions involving scope, risk,
+spending or authority. The Kontor AI team brings back a specific decision
+with evidence and options when it reaches a limit.
 
-- **Deterministic rails.** Phases, gates, roles, teams, topology, completion and
-  consultation are versioned data the kernel executes, not behaviour a model
-  improvises per session. The same inputs produce the same admission decision,
-  the same gate authority and the same refusal, on every restart and from every
-  client.
-- **Captured personality.** What the operator decided, prefers and keeps
-  correcting becomes durable, approved, versioned memory and configuration,
-  injected into every seat's context deterministically. It is not re-explained
-  each session and not inferred from a transcript.
+**Ask once for the decision.** The human team sets the goal. The Kontor AI
+team identifies what it needs and proceeds under the agreement. Routine
+continuation, authorized recovery and handoffs should require no further
+prompt. Keep the evidence available for inspection. Notify the human team
+when it must decide, when safe progress runs out or when a result is ready.
 
-Autonomy is never "the model decides". It is "the operator's decisions, made
-once, become the system's behaviour, always".
+Two things make this repeatable across sessions.
+
+- **Consistent rules.** Both [orchestration surfaces](WORKFLOW.md#10-the-two-surfaces-in-practice)
+  apply the workflow. On Paseo-direct the coordinator runs project checks.
+  For governed work the kernel evaluates versioned rules for supported
+  decisions. The same pinned inputs must yield the same decision.
+- **Continuity of intent.** Carry the human team's approved decisions in
+  the ticket, plan and applicable policy. Where approved memory is available,
+  preserve its version and scope when supplying it to a new role. A passing
+  remark in a transcript cannot authorize future actions.
+
+As [delegation](GLOSSARY.md#delegation-levels) grows, verify the controls for
+the next responsibility. Before entrusting recovery, demonstrate that a
+replacement can identify the last confirmed effect and stop safely when
+the outcome is unknown.
 
 ### Delivery quality
 
-The unit of value is a completed epic or ticket, and completion is defined,
-checked and independently verified rather than asserted.
+**Trusted delivery** means the human team can verify what changed, who
+checked it and what reached users. One ticket deserves the same care with
+evidence as a large epic. A gate can require a result. An independent
+reviewer must still judge whether the check addressed the actual risk.
 
 Delivered means production-ready: implemented, tested, reviewed by an authority
 that did not do the work, integrated, released, evidenced and inventoried, with

@@ -6,7 +6,7 @@
 
 This documentation covers implementation-local knowledge for the `asma-rs-kontor` workspace. The public workflow method, vocabulary, principles and Kontor decisions are in [`docs/WORKFLOW.md`](../docs/WORKFLOW.md), [`docs/GLOSSARY.md`](../docs/GLOSSARY.md), [`docs/PRINCIPLES.md`](../docs/PRINCIPLES.md) and [`docs/decisions/`](../docs/decisions/README.md). This router contains audits, contracts and other documents whose scope is the Kontor repository implementation itself.
 
-**Start here for *why*:** [Kontor governing principles](../docs/PRINCIPLES.md) — Autonomy and Delivery Quality, and the fourteen principles every rule in this repository serves. They define thin as a narrow authority boundary, require a rich mission-control projection, prefer reuse over duplication and make human escalation a prepared last resort. The repository-local restatement is [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+**Start here for *why*:** [Kontor governing principles](../docs/PRINCIPLES.md) — autonomous delivery, trusted delivery and the fourteen principles every rule in this repository serves. They define thin as a narrow authority boundary, require a rich mission-control projection, prefer reuse over duplication and make human escalation a prepared last resort. The repository-local restatement is [`ARCHITECTURE.md`](../ARCHITECTURE.md).
 
 **Merged is not deployed.** Statuses below say *merged* for source on `master`; qualification and deployment are claimed only where a dated report records them.
 
@@ -74,7 +74,8 @@ Reports are dated, point-in-time records; their bodies are not rewritten. The St
 
 | Document | Summary | Status | When to Load |
 | --- | --- | --- | --- |
-| [Prepare Kontor for work](operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md) | Project setup, accounts, model selection, fallback order, calibration, Tokenomics and first delivery | In review | Setting up a project or qualifying a new host, account or model |
+| [Adopting Kontor, one conversation at a time](operations/2026-12-16-21-29-runbook-adopt-kontor.md) | Six fictional conversations, small requests for advice and examples of human decisions | In review | Choosing how much to delegate, from a single question to ongoing ownership |
+| [Prepare Kontor for work](operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md) | Conversational delivery, project setup, fleet selection, calibration, fallback order and Tokenomics | In review | Setting up a project or qualifying a new host, account or model |
 | [Publication identity Actions event policy runbook](operations/2026-12-06-12-10-runbook-publication-identity-actions-policy.md) | ASMA-9263: the one repository- and workflow-path-scoped Actions event policy that admits `pull_request_target` for the publication identity workflow, with its read-back, run verification and rollback | 🟡 In Review (ASMA-9263); policy `24719` active and verified on run 2037 (PR #607) | The publication check is missing or the run fails at `startup_failure`; reading back, changing or rolling back the repository's Actions policy |
 | [Claude Stop handoff check runbook](operations/2026-12-06-02-41-runbook-claude-stop-handoff-hook.md) | Where the one Kontor Claude `Stop` entry goes, what a caller must provide the entry point, how to preserve and roll back the Claude settings file by content hash, and how to verify one block, the second Stop, a settled completion and a non-Kontor control on a disposable direct seat | Candidate (ASMA-9249), not installed; candidate behavior tested in isolation only | Installing, qualifying or rolling back the Stop handoff check for a Claude seat |
 | [Leaked-secret runbook](operations/2026-10-17-18-57-runbook-leaked-secret.md) | Contain, revoke and rotate, prove the revocation, assess, remove from the tree, record. A history rewrite comes last and is the product owner's decision | Added by PR #328 (ASMA-8511) | Responding to a secret found in this repository, its history or its Actions logs, or rerunning the full-history scan |
@@ -116,10 +117,10 @@ Reports are dated, point-in-time records; their bodies are not rewritten. The St
 
 ## Related authoritative documentation
 
-- [`docs/WORKFLOW.md`](../docs/WORKFLOW.md) — the delivery method on both orchestration surfaces, from kickoff to closeout.
-- [`docs/GLOSSARY.md`](../docs/GLOSSARY.md) — codes, roles, records, evidence and status.
-- [`docs/PRINCIPLES.md`](../docs/PRINCIPLES.md) — Autonomy and Delivery Quality, and the fourteen governing principles.
-- [`docs/SETUP-A-PROJECT.md`](../docs/SETUP-A-PROJECT.md) — from an empty repository to a first Paseo-direct epic; the governed option is gated at L3.
+- [`docs/WORKFLOW.md`](../docs/WORKFLOW.md) — from conversation to ticket, epic coordination and delivery checks on both surfaces.
+- [`docs/GLOSSARY.md`](../docs/GLOSSARY.md) — delegation levels, roles, records, evidence and status.
+- [`docs/PRINCIPLES.md`](../docs/PRINCIPLES.md) — autonomous delivery, trusted delivery and the fourteen governing principles.
+- [`docs/SETUP-A-PROJECT.md`](../docs/SETUP-A-PROJECT.md) — setting up a checked workflow on Paseo-direct and qualifying a governed pilot.
 - [`docs/decisions/`](../docs/decisions/README.md) — the reviewed decisions that govern this repository and the workflow pack.
-- [`ARCHITECTURE.md`](../ARCHITECTURE.md) — repository-local architecture and authority boundaries.
+- [`ARCHITECTURE.md`](../ARCHITECTURE.md) — delegation, machine enforcement, recovery and authority boundaries.
 - [`README.md`](../README.md) — build, usage and the current repository overview.

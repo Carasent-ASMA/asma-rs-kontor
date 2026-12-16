@@ -841,7 +841,7 @@ workshop HTML or depend on DOM, SVG, WebView or canvas imports.
 ### Model lists follow each harness
 
 Every Kontor surface that shows a model list (the composer's model sheet, New
-session/New LSA and session operations) reads it through one server rule,
+chat, New lead and session operations) reads it through one server rule,
 `readProviderCatalog`, instead of Paseo's snapshot as-is:
 
 - **The harness's own list.** Codex is re-read through the daemon's provider
@@ -869,6 +869,14 @@ has no TTL; Kontor applies the rule at its own boundary and reports a withheld
 route in the form's notes and where its rows would be.
 
 ### Start or switch and Recent
+
+**New chat** on the Adam desk opens an ad hoc AI lead architect (LSA).
+Start with a question or describe an outcome. The same conversation can
+lead to a ticket through the project's normal handoff. The
+[adoption examples](../../_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md) show when to use advice,
+when to involve delivery roles and which decisions stay with you.
+**New lead** offers explicit setup, including a lead for a Jira issue.
+For an ordinary project shortcut, see the [workspace rules](#sessions-navigator).
 
 - **One sheet.** **Start or switch** in the Kontor context row (an icon button
   on compact layouts), the global Command Center item **Start or switch
