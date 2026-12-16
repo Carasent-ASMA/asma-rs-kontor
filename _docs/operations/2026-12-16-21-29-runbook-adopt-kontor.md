@@ -1,6 +1,6 @@
 # Adopting Kontor, one conversation at a time
 
-> **Date** 2026-12-16 21:29 · **Status** In review · **Category** Runbook
+> **Date** 2026-12-16 21:29 · **Status** Approved · **Category** Runbook
 >
 > **Scope** · Choosing how much responsibility to delegate
 >
