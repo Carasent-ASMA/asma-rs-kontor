@@ -969,17 +969,22 @@ impl FleetSnapshot {
     ///
     /// # Errors
     ///
-    /// [`FleetError::Invalid`] naming the first failed rule, checked in the
-    /// order `N01`–`N03` and `N07` for the overlay; `N04`, then `N09` and
-    /// `N05` row by row, then `N06` for the declaration; `N07` for the chain
-    /// and `N08` for its slots. A row's `selection`, when present, is one
-    /// requested fleet order; it grants nothing.
+    /// [`FleetError::Invalid`] naming the first failed rule: `V10` first, for a
+    /// base model whose `id` the document did not write as a string with text
+    /// in it, at whatever step a chain names the model; then, in the order
+    /// `N01`–`N03` and `N07` for the overlay, where a model entry needs such an
+    /// `id` too; `N04`, then `N09` and `N05` row by row, then `N06` for the
+    /// declaration; `N07` for the chain and `N08` for its slots. A row's
+    /// `selection`, when present, is one requested fleet order; it grants
+    /// nothing. [`FleetError::PolicyDocument`] when the base bytes are not one
+    /// YAML value without duplicate keys.
     pub fn named_chain(
         &self,
         overlay: PinnedDocument<'_>,
         declaration: PinnedDocument<'_>,
         request: &DurableSeatRequest,
     ) -> Result<NamedChainResolution, FleetError> {
+        self.verify_model_ids()?;
         let (overlay, overlay_hash) = overlay.verified().ok_or_else(|| invalid(rule::N01))?;
         self.verify_overlay(overlay, &request.model_chain)?;
         let (declaration, declaration_hash) =
@@ -999,6 +1004,24 @@ impl FleetSnapshot {
         })
     }
 
+    /// Hold every base model's `id` to how the document wrote it: an actual
+    /// YAML string with text in it. The typed reader coerces a plain `17`,
+    /// `true`, `null` or `~` into text, so the written value is read here,
+    /// before the overlay or any slot, whichever step names the model.
+    fn verify_model_ids(&self) -> Result<(), FleetError> {
+        let root: YamlValue =
+            serde_yaml_ng::from_str(&self.raw).map_err(|_| FleetError::PolicyDocument)?;
+        let written = root
+            .get("models")
+            .and_then(YamlValue::as_mapping)
+            .is_some_and(|models| {
+                models
+                    .values()
+                    .all(|model| model.get("id").is_some_and(is_model_id))
+            });
+        if written { Ok(()) } else { Err(invalid(V10)) }
+    }
+
     fn verify_overlay(&self, overlay: &str, chain: &str) -> Result<(), FleetError> {
         let malformed = || invalid(rule::N02);
         let root: YamlValue = serde_yaml_ng::from_str(overlay).map_err(|_| malformed())?;
@@ -1010,7 +1033,7 @@ impl FleetSnapshot {
         for (section, entries) in sections {
             match section.as_str() {
                 Some("domains") => overlay_section(entries, &base.domains, is_entry_mapping)?,
-                Some("models") => overlay_section(entries, &base.models, is_entry_mapping)?,
+                Some("models") => overlay_section(entries, &base.models, is_entry_model)?,
                 Some("chains") => overlay_section(entries, &base.chains, is_entry_chain)?,
                 Some("bindings") => {
                     overlay_section(entries, &base.bindings, is_entry_text)?;
@@ -1170,9 +1193,21 @@ fn overlay_section<V>(
     Ok(())
 }
 
-/// A nonempty mapping entry, such as a domain or a model.
+/// A nonempty mapping entry, such as a domain.
 fn is_entry_mapping(entry: &YamlValue) -> bool {
     entry.as_mapping().is_some_and(|fields| !fields.is_empty())
+}
+
+/// A model entry: a nonempty mapping whose `id` is written as text. Its other
+/// fields are the overlay's own and are not read here.
+fn is_entry_model(entry: &YamlValue) -> bool {
+    is_entry_mapping(entry) && entry.get("id").is_some_and(is_model_id)
+}
+
+/// A model id as YAML wrote it: an actual string, never a number, boolean or
+/// null the typed reader would coerce into text, and not only whitespace.
+fn is_model_id(id: &YamlValue) -> bool {
+    id.as_str().is_some_and(|id| !id.trim().is_empty())
 }
 
 /// An exact text entry, such as a binding's chain or a seat it is independent of.
