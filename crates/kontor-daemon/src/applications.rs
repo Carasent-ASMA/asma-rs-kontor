@@ -45083,6 +45083,182 @@ impl Services {
         Ok(Some(decision))
     }
 
+    /// Whether the root launch `launch_key` names may go on to its ordinary
+    /// path. It may when its receipt is missing, belongs to another command,
+    /// predates recorded launch attempts (the gate then refuses to send it),
+    /// names a run already bound, or is a genuine prospective version-1 intent
+    /// nothing has claimed. Every other receipt of an unbound run is held here,
+    /// before today's workflow, budget, placement or selection is read: an
+    /// unknown version, a terminal or outbox-less receipt and a contradictory
+    /// record prove nothing, and a claimed attempt is only read back passively.
+    /// A verified send is recorded on the receipt as it stands and the run stays
+    /// unbound: nothing is sent, prompted, compensated, granted or bound.
+    async fn hold_recorded_launch(
+        &self,
+        project_id: ProjectId,
+        admitted: &AdmittedCandidate,
+        launch_key: &IdempotencyKey,
+        expected_team_run_id: Option<TeamRunId>,
+        expected_agent_run_id: Option<AgentRunId>,
+    ) -> Result<(), ApiError> {
+        use kontor_core::receipt::CommandReceiptState;
+        use kontor_runtime::adapter::{LaunchAttempt, RuntimeError};
+        use kontor_store::{CommandRecovery, CommandTransition};
+        let state = self.state()?;
+        let hold = |rule: &'static str| {
+            ApiError::from_runtime(
+                state.realm_id(),
+                &RuntimeError::DeliveryConfirmationUnknown { rule },
+            )
+        };
+        let Some(receipt) = state
+            .with_store(|store| store.get_receipt_by_key(launch_key))
+            .map_err(|error| self.refuse(&error))?
+        else {
+            return Ok(());
+        };
+        if receipt.kind != CommandKind::LaunchRun {
+            return Ok(());
+        }
+        let intent: serde_json::Value = receipt
+            .intent
+            .deserialize()
+            .map_err(|error| self.refuse_domain(&error))?;
+        let Some(version) = intent.get("launch_attempt_version") else {
+            return Ok(());
+        };
+        let AggregateRef::AgentRun { agent_run_id } = receipt.target else {
+            return Err(hold(
+                "the launch receipt does not name an agent run, so it is held",
+            ));
+        };
+        let run = state
+            .with_store(|store| store.get_agent_run(project_id, agent_run_id))
+            .map_err(|error| self.refuse(&error))?
+            .ok_or_else(|| hold("the launch attempt's run is missing, so it is held"))?;
+        if run.binding.is_some() {
+            return Ok(());
+        }
+        let one = serde_json::Value::from(1);
+        let (claimed, correlation, prior) = match state
+            .with_store(|store| store.classify_command_recovery(project_id, receipt.id))
+            .map_err(|error| self.refuse(&error))?
+        {
+            CommandRecovery::Undispatched { receipt_id, .. }
+                if receipt_id == receipt.id && *version == one =>
+            {
+                return Ok(());
+            }
+            CommandRecovery::AmbiguousOrLaunched {
+                receipt_id,
+                state: claimed,
+                correlation,
+                native_identity,
+                ..
+            } if receipt_id == receipt.id => (claimed, correlation, native_identity),
+            _ => {
+                return Err(hold(
+                    "the unbound run's launch receipt is terminal, has no outbox or carries an unknown version, so it is held",
+                ));
+            }
+        };
+        let team_run_id = run.team_run_id;
+        let team = state
+            .with_store(|store| store.get_team_run(project_id, team_run_id))
+            .map_err(|error| self.refuse(&error))?;
+        let admission = state
+            .with_store(|store| store.recoverable_admission(project_id, team_run_id, agent_run_id))
+            .map_err(|error| self.refuse(&error))?;
+        let task = admitted.task_id.to_string();
+        let text = |key: &str| intent.get(key).and_then(serde_json::Value::as_str);
+        let exact = *version == one
+            && intent.get("schema_version") == Some(&one)
+            && intent.get("budget_scope_version") == Some(&one)
+            && text("operation") == Some("scheduler_start")
+            && text("task_id") == Some(task.as_str())
+            && intent.get("execution_authorization_id")
+                == Some(&serde_json::json!(admitted.authorization_id))
+            && receipt.project_id == project_id
+            && expected_agent_run_id.is_none_or(|id| id == agent_run_id)
+            && expected_team_run_id.is_none_or(|id| id == team_run_id)
+            && run.project_id == project_id
+            && run.parent_agent_run_id.is_none()
+            && run.terminal.is_none()
+            && team.is_some_and(|team| {
+                team.id == team_run_id
+                    && team.task_id == admitted.task_id
+                    && !team.lifecycle.is_terminal()
+            })
+            && admission.is_some_and(|admission| {
+                admission.launch_key == *launch_key && admission.admitted == *admitted
+            });
+        let Some(attempt) = correlation
+            .as_ref()
+            .and_then(LaunchAttempt::from_correlation)
+            .filter(|_| exact)
+        else {
+            return Err(hold(
+                "the claimed launch attempt does not match this admission, run and team exactly, so it is held",
+            ));
+        };
+        let adapter = state
+            .runtimes()
+            .get(&admitted.runtime_kind)
+            .ok_or_else(|| {
+                self.deny(
+                    ApiErrorCode::Unavailable,
+                    "this daemon is not configured with the runtime the plan admitted",
+                )
+            })?;
+        let identity = adapter
+            .lookup_launch_attempt(
+                team_run_id,
+                agent_run_id,
+                &kontor_core::id::RoleSlotId::new(run.role.clone()),
+                &attempt,
+            )
+            .await
+            .map_err(|error| ApiError::from_runtime(state.realm_id(), &error))?;
+        let binding = attempt.binding_id.to_string();
+        if identity.runtime_kind != admitted.runtime_kind
+            || identity.generation != attempt.generation
+            || (attempt.keyed && identity.native_id.as_str() != binding)
+            || prior.as_ref().is_some_and(|prior| *prior != identity)
+        {
+            return Err(hold(
+                "the native read back for the recorded launch attempt contradicts its record, so it is held",
+            ));
+        }
+        if claimed == CommandReceiptState::DispatchPending {
+            let recorded = state
+                .with_store(|store| {
+                    store.apply_command_transition(&CommandTransition {
+                        project_id,
+                        receipt_id: receipt.id,
+                        to: CommandReceiptState::Dispatched,
+                        correlation: correlation.clone(),
+                        native_identity: Some(identity.clone()),
+                        evidence_ref: None,
+                        no_effect: None,
+                        occurred_at: kontor_api::now(),
+                    })
+                })
+                .map_err(|error| self.refuse(&error))?;
+            if recorded.receipt.native_identity.as_ref() != Some(&identity) {
+                return Err(hold(
+                    "the launch receipt already records another native for this attempt, so it is held",
+                ));
+            }
+        } else if claimed != CommandReceiptState::Dispatched || prior.is_none() {
+            return Err(hold(
+                "the launch receipt's claim is in a state a passive read cannot record, so it is held",
+            ));
+        }
+        Err(hold(
+            "the recorded launch attempt is verified on the plane and its send is recorded; the run stays unbound until its account and settlement of record are proved",
+        ))
+    }
+
     /// Re-enter the admission path at one immutable launch address.
     ///
     /// Ordinary scheduler starts derive that address from their command key.
@@ -45098,6 +45274,16 @@ impl Services {
         partial_recovery: Option<&PartialAdmissionSeatDto>,
     ) -> Result<Vec<StartedSeatDto>, ApiError> {
         let _native_activity = self.native_activity()?;
+        // A claimed launch attempt is recognised from its own receipt before
+        // today's workflow, budget, placement or selection is read.
+        self.hold_recorded_launch(
+            project_id,
+            admitted,
+            launch_key,
+            expected_team_run_id,
+            expected_agent_run_id,
+        )
+        .await?;
         let state = self.state()?;
         let now = kontor_api::now();
         if admitted.placement_attestation_digest.is_none() {
@@ -45256,19 +45442,28 @@ impl Services {
             "operation": "scheduler_start",
             "task_id": admitted.task_id.to_string(),
         });
-        let versioned = if let Some(receipt) = &launch_receipt {
+        let (versioned, attempt_versioned) = if let Some(receipt) = &launch_receipt {
             let original: serde_json::Value = receipt
                 .intent
                 .deserialize()
                 .map_err(|error| self.refuse_domain(&error))?;
-            original.get("budget_scope_version").is_some()
+            (
+                original.get("budget_scope_version").is_some(),
+                original.get("launch_attempt_version") == Some(&serde_json::Value::from(1)),
+            )
         } else {
-            true
+            (true, true)
         };
         if versioned {
             launch_intent["budget_scope_version"] = 1.into();
             launch_intent["execution_authorization_id"] =
                 serde_json::json!(admitted.authorization_id);
+        }
+        // An admission written since launch attempts are recorded says so in
+        // its immutable intent. One written before may already have been
+        // submitted without a record, so it is never submitted again.
+        if attempt_versioned {
+            launch_intent["launch_attempt_version"] = 1.into();
         }
         let budget = if launch_receipt.is_some() {
             state.with_store(|store| {
@@ -45624,6 +45819,25 @@ impl Services {
                 autonomy,
                 requested_at: now,
             };
+            use kontor_runtime::adapter::{
+                LaunchAttempt, LaunchAttemptGate, RuntimeError, RuntimeResult,
+            };
+            // Only this run's own launch receipt can carry its attempt.
+            let launch_receipt_id = state
+                .with_store(|store| store.get_receipt_by_key(launch_key))
+                .map_err(|error| self.refuse(&error))?
+                .filter(|receipt| {
+                    receipt.project_id == project_id
+                        && receipt.kind == CommandKind::LaunchRun
+                        && receipt.target == AggregateRef::AgentRun { agent_run_id }
+                })
+                .map(|receipt| receipt.id)
+                .ok_or_else(|| {
+                    self.deny(
+                        ApiErrorCode::NotFound,
+                        "the admission's launch receipt is missing",
+                    )
+                })?;
             let authority = adapter
                 .admit_launch(&AdmissionRequest {
                     slot: RoleSlotKey::new(team_run_id, slot.clone()),
@@ -45640,8 +45854,45 @@ impl Services {
                 .into_request(parts)
                 .with_fleet_provenance(fleet_provenance)
                 .with_resolved_route(launch_route.frozen().cloned());
+            // The adapter hands over the exact digest-only identity it is about
+            // to send. Only the single winner of this receipt's dispatch claim
+            // records it and may send; a claim is a record, never a grant.
+            let gate = |attempt: &LaunchAttempt| -> RuntimeResult<()> {
+                let refused = |rule: &'static str| -> RuntimeResult<()> {
+                    Err(RuntimeError::DeliveryConfirmationUnknown { rule })
+                };
+                if !attempt_versioned {
+                    return refused(
+                        "this admission predates recorded launch attempts and may already have been sent, so it is never sent again",
+                    );
+                }
+                if attempt.binding_id != binding_id {
+                    return refused(
+                        "this launch attempt is not this request's own, so it is not sent",
+                    );
+                }
+                let Ok(correlation) = attempt.to_correlation() else {
+                    return refused(
+                        "this launch attempt cannot be recorded exactly, so it is not sent",
+                    );
+                };
+                match state.with_store(|store| {
+                    store.claim_receipt_for_dispatch(
+                        project_id,
+                        launch_receipt_id,
+                        &correlation,
+                        kontor_api::now(),
+                    )
+                }) {
+                    Ok(_) => Ok(()),
+                    Err(_) => refused(
+                        "this launch attempt is not its launch receipt's single recorded dispatch claim, so it is not sent",
+                    ),
+                }
+            };
+            let gate: &LaunchAttemptGate<'_> = &gate;
             let outcome = adapter
-                .launch(&request)
+                .launch_attempt(&request, Some(gate))
                 .await
                 .map_err(|error| ApiError::from_runtime(state.realm_id(), &error))?;
             self.record_launch_provenance(

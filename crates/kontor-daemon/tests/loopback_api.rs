@@ -9495,6 +9495,395 @@ fn collect_property_names(schemas: &serde_json::Value, into: &mut Vec<String>) {
     }
 }
 
+/// A one-task epic armed with `budget` and planned, then started once with
+/// its root's launch refused at the runtime: an admission the start makes
+/// stays unconfirmed and visible to the scan, and a launch attempt that
+/// reaches the runtime shows as `unavailable`. With no budget, the arming
+/// records its own omission proof (OP-REQ-043), which lets the task run.
+struct StartedEpic {
+    project: String,
+    epic_url: String,
+    epic_revision: u64,
+    task: String,
+    plan: serde_json::Value,
+    start: serde_json::Value,
+}
+
+async fn started_single_task_epic(world: &World, budget: Option<serde_json::Value>) -> StartedEpic {
+    world.script(HISTORY_LIVE);
+    world.daemon.reconcile().await;
+
+    let created = ensure_project(world, "claimed-1", "Kontor", "/tmp/kontor-claimed").await;
+    let project = created.json()["project_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let revision = created.json()["revision"].as_u64().expect("revision");
+    let category = first_category(world).await;
+    let account = Call::post(
+        format!("/v1/projects/{project}/provider-account-profiles:ensure"),
+        &serde_json::json!({
+            "label": "Lead", "harness": "fake.runtime",
+            "credential_alias": "lead", "enabled": true
+        }),
+    )
+    .signed_as(world, "admin")
+    .with_key("claimed-account")
+    .send(world)
+    .await;
+    let account_id = account.json()["account_profile_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let applied = Call::post(
+        format!("/v1/projects/{project}/epics:apply"),
+        &epic_body(
+            revision,
+            "Claimed epic",
+            &category,
+            serde_json::json!([{"title": "Only task"}]),
+        ),
+    )
+    .signed_as(world, "admin")
+    .with_key("claimed-epic")
+    .send(world)
+    .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    let epic = applied.json()["epic_id"].as_str().expect("id").to_owned();
+    let epic_revision = applied.json()["revision"].as_u64().expect("revision");
+    let task = applied.json()["tasks"][0]["task_id"]
+        .as_str()
+        .expect("task id")
+        .to_owned();
+    confirm_test_epic_identity(world, &project, &epic);
+    materialize_execution_topology(world, &project, revision, &epic, &task, "claimed-1").await;
+    let epic_url = format!("/v1/projects/{project}/epics/{epic}");
+    let mut arming = serde_json::json!({
+        "expected_revision": epic_revision,
+        "tasks": [],
+        "allowed_start": "2020-01-01T00:00:00Z",
+        "allowed_end": "2099-01-01T00:00:00Z",
+        "max_concurrency": 1,
+        "granted_by": account_id,
+        "reason": "Start the epic"
+    });
+    if let Some(budget) = budget {
+        arming["budget"] = budget;
+    }
+    let armed = Call::post(format!("{epic_url}/execution:arm"), &arming)
+        .signed_as(world, "admin")
+        .with_key("claimed-arm")
+        .send(world)
+        .await;
+    assert_eq!(armed.status, 200, "{}", armed.body);
+    let plan = Call::post(format!("{epic_url}/scheduler:plan"), &serde_json::json!({}))
+        .signed_as(world, "operator")
+        .send(world)
+        .await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let plan = plan.json();
+    let plan_hash = plan["plan_hash"].as_str().expect("a hash").to_owned();
+    world
+        .fake
+        .refusing_launch_of(&RoleSlotId::parse("architect").expect("architect slot"));
+    let start = Call::post(
+        format!("{epic_url}/scheduler:start"),
+        &serde_json::json!({"plan_hash": plan_hash}),
+    )
+    .signed_as(world, "operator")
+    .with_key("claimed-start")
+    .send(world)
+    .await;
+    assert_eq!(start.status, 200, "{}", start.body);
+    StartedEpic {
+        project,
+        epic_url,
+        epic_revision,
+        task,
+        plan,
+        start: start.json(),
+    }
+}
+
+/// `world` restarted in process on its own state root, as
+/// `a_session_bound_before_a_restart_is_operable_after_it` restarts: the
+/// daemon stopped and dropped with its router, the fake adapter's in-memory
+/// state rebuilt, and a fresh daemon over the same store and fake runtime.
+async fn restarted(world: World) -> World {
+    let World {
+        historical_epics,
+        directory,
+        daemon,
+        router,
+        fake,
+        project,
+        task,
+        team_run,
+    } = world;
+    daemon.state().signals().stop();
+    drop(router);
+    drop(daemon);
+    fake.rebuild_adapter_state();
+    let daemon = Daemon::start(
+        DaemonConfig::at(directory.path())
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
+        RuntimeRegistry::new().with(
+            fake_family(),
+            Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
+        ),
+    )
+    .expect("the same state root reopens");
+    assert_eq!(
+        daemon.reconcile().await,
+        BarrierState::Open,
+        "the restart's census completes"
+    );
+    let router = daemon.router();
+    World {
+        historical_epics,
+        directory,
+        daemon,
+        router,
+        fake,
+        project,
+        task,
+        team_run,
+    }
+}
+
+#[tokio::test]
+async fn a_claimed_root_launch_is_held_by_resume_and_never_sent_again() {
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let mut world = World::open_empty().await;
+    let epic = started_single_task_epic(&world, None).await;
+    assert_eq!(
+        epic.plan["ready"].as_array().map(Vec::len),
+        Some(1),
+        "the arming's own omission proof leaves the one task ready: {}",
+        epic.plan
+    );
+    assert_eq!(
+        epic.start["blocked"][0]["code"], "unavailable",
+        "the root is admitted and only its launch is refused: {}",
+        epic.start
+    );
+
+    // The root, as the real recovery scan selects it from its original admission.
+    let project_id = project_id_of(&epic.project);
+    let scanned = |world: &World| {
+        world
+            .daemon
+            .state()
+            .with_store(|store| store.unconfirmed_admissions(None, None, None, 100))
+            .expect("the unconfirmed-admission scan reads")
+            .into_iter()
+            .filter(|admission| admission.recovery.admitted.project_id == project_id)
+            .map(|admission| {
+                (
+                    admission.team_run_id,
+                    admission.agent_run_id,
+                    admission.recovery.launch_key,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let roots = scanned(&world);
+    let [(team_run_id, agent_run_id, launch_key)] = roots.as_slice() else {
+        panic!("the scan finds the one admitted root: {roots:?}");
+    };
+    let (team_run_id, agent_run_id) = (*team_run_id, *agent_run_id);
+    let read = |world: &World| {
+        let (run, receipt) = world
+            .daemon
+            .state()
+            .with_store(|store| {
+                Ok::<_, RepositoryError>((
+                    store.get_agent_run(project_id, agent_run_id)?,
+                    store.get_receipt_by_key(launch_key)?,
+                ))
+            })
+            .expect("the store reads");
+        (
+            run.expect("the root run"),
+            receipt.expect("the root launch receipt"),
+        )
+    };
+    let (root, receipt) = read(&world);
+    assert!(root.binding.is_none(), "the refused root is unbound");
+    assert_eq!(
+        receipt.state,
+        CommandReceiptState::IntentPersisted,
+        "its launch was never claimed"
+    );
+    let intent: serde_json::Value = receipt
+        .intent
+        .deserialize()
+        .expect("the launch intent reads");
+    assert_eq!(
+        intent["launch_attempt_version"], 1,
+        "the root's launch is prospective: {intent}"
+    );
+
+    // A crash after the single-winner claim and before any evidence.
+    let attempt = LaunchAttempt {
+        binding_id: RuntimeBindingId::generate(),
+        keyed: false,
+        generation: 1,
+        intent_digest: ContentHash::of(b"recorded launch intent"),
+        prompt_digest: ContentHash::of(b"recorded first prompt"),
+        context_digest: ContentHash::of(b"recorded placement context"),
+    };
+    let correlation = attempt.to_correlation().expect("the attempt encodes");
+    let claim = |world: &World| {
+        world.daemon.state().with_store(|store| {
+            store.claim_receipt_for_dispatch(
+                project_id,
+                receipt.id,
+                &correlation,
+                kontor_api::now(),
+            )
+        })
+    };
+    claim(&world).expect("the one claim wins");
+    let (_, claimed) = read(&world);
+    assert_eq!(claimed.state, CommandReceiptState::DispatchPending);
+    assert_eq!(
+        scanned(&world),
+        roots,
+        "a claimed root is still found by its original admission"
+    );
+
+    let architect = RoleSlotId::parse("architect").expect("architect slot");
+    world.fake.allowing_launch_of(&architect);
+    for (key, restart) in [
+        ("claimed-resume-warm", false),
+        ("claimed-resume-cold-1", true),
+        ("claimed-resume-cold-2", false),
+    ] {
+        if restart {
+            world = restarted(world).await;
+            // Today's inputs differ: the rebuilt runtime would launch the seat.
+            world.fake.allowing_launch_of(&architect);
+        }
+        let resumed = Call::post(
+            format!("{}/scheduler:resume", epic.epic_url),
+            &serde_json::json!({
+                "expected_revision": epic.epic_revision,
+                "admissions": [{
+                    "team_run_id": team_run_id.to_string(),
+                    "agent_run_id": agent_run_id.to_string(),
+                }],
+            }),
+        )
+        .signed_as(&world, "operator")
+        .with_key(key)
+        .send(&world)
+        .await;
+        assert_eq!(resumed.status, 200, "{key}: {}", resumed.body);
+        let body = resumed.json();
+        assert!(
+            body["started"].as_array().is_some_and(Vec::is_empty),
+            "{key}: nothing starts: {body}"
+        );
+        let blocked = body["blocked"].as_array().expect("blocked");
+        assert_eq!(blocked.len(), 1, "{key}: {body}");
+        assert_eq!(blocked[0]["task_id"], epic.task.as_str(), "{key}: {body}");
+        assert_eq!(
+            blocked[0]["code"], "delivery_unconfirmed",
+            "{key}: held as an unconfirmed delivery, not refused for another reason: {body}"
+        );
+        let (run, held) = read(&world);
+        assert!(run.binding.is_none(), "{key}: no native is bound");
+        assert!(run.terminal.is_none(), "{key}: the run is not settled");
+        assert_eq!(
+            run.account_profile_id, root.account_profile_id,
+            "{key}: no account is selected for it"
+        );
+        assert_eq!(
+            held.state,
+            CommandReceiptState::DispatchPending,
+            "{key}: neither sent again nor confirmed"
+        );
+        assert_eq!(held.correlation.as_ref(), Some(&correlation), "{key}");
+        assert!(
+            held.native_identity.is_none(),
+            "{key}: no native is inferred"
+        );
+        assert_eq!(
+            held.attempts, claimed.attempts,
+            "{key}: no further dispatch is counted"
+        );
+        assert!(
+            claim(&world).is_err(),
+            "{key}: the original correlation claims nothing again"
+        );
+        assert_eq!(
+            scanned(&world),
+            roots,
+            "{key}: the root is still found by its original admission"
+        );
+    }
+    let after = Call::get(epic.epic_url.clone())
+        .signed_as(&world, "observer")
+        .send(&world)
+        .await
+        .json();
+    let team_runs = after["tasks"][0]["team_runs"].as_array().expect("runs");
+    assert_eq!(team_runs.len(), 1, "no replacement admission: {after}");
+    assert_eq!(
+        team_runs[0]["team_run_id"],
+        team_run_id.to_string(),
+        "{after}"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_budget_without_proven_use_admits_and_launches_nothing() {
+    let world = World::open_empty().await;
+    let epic = started_single_task_epic(
+        &world,
+        Some(serde_json::json!({
+            "max_tokens": 1000, "max_commands": 10, "max_duration_seconds": 600,
+            "max_cost_minor_units": 100, "cost_currency": "NOK"
+        })),
+    )
+    .await;
+    assert!(
+        epic.plan["ready"].as_array().is_some_and(Vec::is_empty),
+        "an explicit budget without proven use leaves nothing ready: {}",
+        epic.plan
+    );
+    assert!(
+        epic.plan.to_string().contains("budget_evidence_missing"),
+        "the plan names the missing budget evidence: {}",
+        epic.plan
+    );
+    assert!(
+        epic.start["started"].as_array().is_none_or(Vec::is_empty),
+        "nothing starts: {}",
+        epic.start
+    );
+    assert_eq!(
+        epic.start["blocked"][0]["code"], "budget_evidence_missing",
+        "refused before admission, not by the runtime: {}",
+        epic.start
+    );
+    let project_id = project_id_of(&epic.project);
+    let admissions = world
+        .daemon
+        .state()
+        .with_store(|store| store.unconfirmed_admissions(None, None, None, 100))
+        .expect("the unconfirmed-admission scan reads");
+    assert!(
+        admissions
+            .iter()
+            .all(|admission| admission.recovery.admitted.project_id != project_id),
+        "no admission is recorded, so nothing reaches the runtime"
+    );
+}
+
 #[tokio::test]
 async fn exact_resume_recovers_one_durable_admission_without_the_scheduler_key() {
     let world = World::open_empty().await;
@@ -9556,8 +9945,6 @@ async fn exact_resume_recovers_one_durable_admission_without_the_scheduler_key()
             "allowed_start": "2020-01-01T00:00:00Z",
             "allowed_end": "2099-01-01T00:00:00Z",
             "max_concurrency": 1,
-            "budget": {"max_tokens": 1000, "max_commands": 10, "max_duration_seconds": 600,
-                       "max_cost_minor_units": 100, "cost_currency": "NOK"},
             "granted_by": account_id,
             "reason": "Start the epic"
         }),

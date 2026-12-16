@@ -1754,6 +1754,146 @@ impl PaseoAdapter {
         }
     }
 
+    /// The identity labels a launch attempt's context digest covers, exactly as
+    /// `labels` carries them; every one is required.
+    fn attempt_labels(
+        labels: &BTreeMap<String, String>,
+    ) -> RuntimeResult<BTreeMap<String, String>> {
+        const KEYS: [&str; 9] = [
+            label::AGENT_RUN,
+            label::TEAM_RUN,
+            label::ROLE,
+            label::ROLE_SLOT,
+            label::PROJECT_ID,
+            label::TICKET,
+            label::WORKSPACE_ID,
+            label::WORKTREE,
+            label::LAUNCH_INTENT,
+        ];
+        KEYS.iter()
+            .map(|key| {
+                let value = labels.get(*key).ok_or(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "a launch attempt's identity labels are incomplete, so it is not proved",
+                })?;
+                Ok(((*key).to_owned(), value.clone()))
+            })
+            .collect()
+    }
+
+    /// The digest of the host, runtime, generation, native project, workspace
+    /// and identity labels one launch attempt is placed under.
+    fn attempt_context(
+        &self,
+        generation: u64,
+        project_id: &str,
+        workspace_id: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> ContentHash {
+        let context = serde_json::json!({
+            "host": self.config.host_key,
+            "runtime_kind": self.config.runtime_kind.as_str(),
+            "generation": generation,
+            "project": project_id,
+            "workspace": workspace_id,
+            "labels": labels,
+        });
+        ContentHash::of(context.to_string().as_bytes())
+    }
+
+    /// The digest-only identity of the frame `delivery` is about to send for
+    /// `request`, once that frame is proved to carry exactly this launch's
+    /// binding, message id, key, workspace and identity labels.
+    fn launch_attempt_of(
+        &self,
+        request: &LaunchRequest,
+        delivery: &crate::client::DeliveryCreateRequest,
+        generation: u64,
+        project_id: &str,
+        workspace_id: &str,
+    ) -> RuntimeResult<kontor_runtime::adapter::LaunchAttempt> {
+        let binding = request.binding_id().to_string();
+        let message = &delivery.rpc.message;
+        let text = |key: &str| message.get(key).and_then(serde_json::Value::as_str);
+        let keyed = delivery.idempotency_key.is_some();
+        let mut wanted = self.slot_labels(request.team_run_id(), request.role_slot_id());
+        wanted.insert(
+            label::AGENT_RUN.to_owned(),
+            CorrelationLabel::for_run(request.agent_run_id()).to_string(),
+        );
+        wanted.insert(label::WORKSPACE_ID.to_owned(), workspace_id.to_owned());
+        wanted.insert(
+            label::LAUNCH_INTENT.to_owned(),
+            delivery.intent_digest.clone(),
+        );
+        let exact = delivery.client_message_id == binding
+            && text("clientMessageId") == Some(binding.as_str())
+            && text("workspaceId") == Some(workspace_id)
+            && message.get("labels") == Some(&serde_json::json!(delivery.labels))
+            && wanted
+                .iter()
+                .all(|(key, value)| delivery.labels.get(key) == Some(value))
+            && (!keyed
+                || (delivery.idempotency_key.as_deref() == Some(binding.as_str())
+                    && text("idempotencyKey") == Some(binding.as_str())
+                    && text("agentId") == Some(binding.as_str())));
+        let (true, Some(prompt)) = (exact, text("initialPrompt")) else {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "the frame about to be sent does not carry exactly this launch's identity, so it is not sent",
+            });
+        };
+        Ok(kontor_runtime::adapter::LaunchAttempt {
+            binding_id: request.binding_id(),
+            keyed,
+            generation,
+            intent_digest: ContentHash::parse(&delivery.intent_digest)?,
+            prompt_digest: crate::wire::body_digest(prompt),
+            context_digest: self.attempt_context(
+                generation,
+                project_id,
+                workspace_id,
+                &Self::attempt_labels(&delivery.labels)?,
+            ),
+        })
+    }
+
+    /// The native project of the one workspace `workspace_id` names, read
+    /// passively and held to the placement rules a launch is held to: exactly
+    /// one row across every project, in its own project, at the pinned
+    /// worktree, a registered worktree and not one Paseo provisioned itself.
+    /// The project binding it is judged against is ephemeral: nothing is
+    /// settled into this adapter, and no account or quota is read.
+    async fn verified_workspace_project(
+        &self,
+        workspace_id: &str,
+        sent: &BTreeMap<String, String>,
+    ) -> RuntimeResult<ExternalId> {
+        let mut found = Vec::new();
+        for project in self.fetch_projects().await? {
+            for workspace in self.fetch_workspaces(&project.id).await? {
+                if workspace.id == workspace_id && workspace.project_id == project.id {
+                    found.push((project.id.clone(), project.display_name.clone(), workspace));
+                }
+            }
+        }
+        let mut found = found.into_iter();
+        let (Some((project_id, observed_name, workspace)), None) = (found.next(), found.next())
+        else {
+            return Err(RuntimeError::WorkspaceMismatch {
+                rule: "the recorded attempt's workspace is not exactly one native workspace",
+            });
+        };
+        let pinned = |key: &str| sent.get(key).ok_or(RuntimeError::CorrelationFailed);
+        let binding = PaseoProjectBinding {
+            mini_project_id: ExternalId::parse(pinned(label::PROJECT_ID)?)?,
+            host_key: self.config.host_key.clone(),
+            project_id: ExternalId::parse(&project_id)?,
+            observed_name,
+        };
+        let expected_root = WorkspaceRoot::parse(pinned(label::WORKTREE)?)?;
+        self.verify_workspace_placement(&workspace, &binding, &expected_root)?;
+        Ok(binding.project_id)
+    }
+
     /// Refuse an operation this plane cannot perform, before anything is
     /// dispatched.
     fn refuse(
@@ -5010,6 +5150,7 @@ impl PaseoAdapter {
         declared: &RuntimeCapabilities,
         generation: u64,
         posture: &crate::posture::SeatPosture,
+        gate: Option<&kontor_runtime::adapter::LaunchAttemptGate<'_>>,
         frame_effect: &mut bool,
     ) -> RuntimeResult<LaunchOutcome> {
         let expected_existing_native_id = request.expected_existing_native_id();
@@ -5247,6 +5388,9 @@ impl PaseoAdapter {
             request.prompt().as_str(),
         )?;
 
+        // Whether this launch recorded its attempt before the create: the
+        // durable claim then outlives any later refusal.
+        let mut recorded = false;
         let agent = match (recovered, delivery.as_ref()) {
             // A frame-delivered seat an earlier attempt made, found by its exact
             // launch intent and proved this launch's own before anything above
@@ -5263,6 +5407,21 @@ impl PaseoAdapter {
             // snapshot it answers with is what the seat is judged from. Once it
             // returns, the seat exists unbound until it is bound and occupied.
             (None, Some(delivery)) => {
+                // A recording caller fixes this attempt's digest-only identity
+                // before the create can send it. Once it is recorded, no later
+                // failure of this launch releases the claim.
+                if let Some(gate) = gate {
+                    let attempt = self.launch_attempt_of(
+                        request,
+                        delivery,
+                        generation,
+                        project.project_id.as_str(),
+                        &workspace_id,
+                    )?;
+                    gate(&attempt)?;
+                    recorded = true;
+                    *frame_effect = true;
+                }
                 let agent = self.create_frame_seat(delivery).await?;
                 *frame_effect = true;
                 agent
@@ -5317,6 +5476,14 @@ impl PaseoAdapter {
         if let Err(invalid) = verdict {
             if delivery.is_some() {
                 self.compensate_invalid_seat(&agent.id).await?;
+                // A recorded attempt's durable claim outlives the archived
+                // seat, so the in-memory claim stays held with it and nothing
+                // of this launch is sent again.
+                if recorded {
+                    return Err(RuntimeError::DeliveryConfirmationUnknown {
+                        rule: "the recorded launch attempt's invalid seat was archived and its claim stays held",
+                    });
+                }
                 // Read back terminal: no seat of this launch is left, so its
                 // refusal releases the claim.
                 *frame_effect = false;
@@ -5869,8 +6036,23 @@ impl PaseoAdapter {
                 rule: "the delivery carries no first-turn prompt, so its first turn cannot be proved",
             });
         };
-        let prompt = crate::wire::body_digest(prompt);
-        let client_message_id = delivery.client_message_id.as_str();
+        self.first_turn_proved_by(
+            native_id,
+            delivery.client_message_id.as_str(),
+            &crate::wire::body_digest(prompt),
+        )
+        .await
+    }
+
+    /// [`Self::first_turn_proved`] by the message id and the digest of the exact
+    /// prompt the create sent, so a recorded attempt is proved by the same
+    /// canonical readback without its prompt ever being kept.
+    async fn first_turn_proved_by(
+        &self,
+        native_id: &str,
+        client_message_id: &str,
+        prompt: &ContentHash,
+    ) -> RuntimeResult<()> {
         // The user turns the walk meets, newest first: whether each carries the
         // original id, and whether it carries the original body.
         let mut turns: Vec<(bool, bool)> = Vec::new();
@@ -5938,7 +6120,7 @@ impl PaseoAdapter {
                             .item
                             .text
                             .as_deref()
-                            .is_some_and(|text| crate::wire::body_digest(text) == prompt);
+                            .is_some_and(|text| crate::wire::body_digest(text) == *prompt);
                         (original, prompted)
                     }),
             );
@@ -9286,6 +9468,91 @@ impl RuntimeAdapter for PaseoAdapter {
     }
 
     async fn launch(&self, request: &LaunchRequest) -> RuntimeResult<LaunchOutcome> {
+        self.launch_attempt(request, None).await
+    }
+
+    async fn lookup_launch_attempt(
+        &self,
+        team_run_id: TeamRunId,
+        agent_run_id: AgentRunId,
+        role_slot_id: &RoleSlotId,
+        attempt: &kontor_runtime::adapter::LaunchAttempt,
+    ) -> RuntimeResult<NativeRuntimeIdentity> {
+        // Strictly passive: these reads never create, prompt, archive, relabel,
+        // subscribe, claim, settle a project or bind, and nothing they find is
+        // adopted. Anything not proved exactly as recorded stays unresolved.
+        let unproved = |rule| RuntimeError::DeliveryConfirmationUnknown { rule };
+        // A positive passive read grant comes before any native is asked about:
+        // an identity that cannot be read, or that grants no workspace reads,
+        // proves nothing.
+        self.require_session_permissions(
+            &[crate::wire::PASEO_PERMISSION_WORKSPACE_READ],
+            RuntimeCapability::Inspect,
+        )
+        .await?;
+        let mut wanted = self.slot_labels(team_run_id, role_slot_id);
+        let slot = self.fetch_agents(&wanted, true).await?;
+        wanted.insert(
+            label::AGENT_RUN.to_owned(),
+            CorrelationLabel::for_run(agent_run_id).to_string(),
+        );
+        wanted.insert(
+            label::LAUNCH_INTENT.to_owned(),
+            attempt.intent_digest.to_string(),
+        );
+        let binding = attempt.binding_id.to_string();
+        let agent = match slot.as_slice() {
+            [] => {
+                return Err(unproved(
+                    "no seat of the recorded launch attempt is on the plane, which does not prove it was never sent",
+                ));
+            }
+            [agent]
+                if agent.matches_labels(&wanted)
+                    && !agent.is_archived()
+                    && (!attempt.keyed || agent.id == binding) =>
+            {
+                agent
+            }
+            _ => {
+                return Err(unproved(
+                    "the recorded launch attempt is not provably its slot's sole live seat",
+                ));
+            }
+        };
+        let bound = self.lock().bindings.snapshots().any(|snapshot| {
+            snapshot.agent_run_id() == agent_run_id
+                || snapshot.identity().native_id.as_str() == agent.id
+        });
+        if bound {
+            return Err(unproved(
+                "the recorded launch attempt's run or native is already bound here",
+            ));
+        }
+        let workspace_id = agent
+            .workspace_id
+            .as_deref()
+            .ok_or(RuntimeError::WorkspaceBindingRequired)?;
+        let sent = Self::attempt_labels(&agent.labels)?;
+        let project_id = self.verified_workspace_project(workspace_id, &sent).await?;
+        if self.attempt_context(attempt.generation, project_id.as_str(), workspace_id, &sent)
+            != attempt.context_digest
+        {
+            return Err(unproved(
+                "the native's host, project, workspace or identity labels are not the recorded attempt's",
+            ));
+        }
+        self.verify_agent_placement(agent, workspace_id, &sent)?;
+        self.first_turn_proved_by(&agent.id, &binding, &attempt.prompt_digest)
+            .await?;
+        Ok(self.identity(ExternalId::parse(&agent.id)?, attempt.generation))
+    }
+
+    async fn launch_attempt(
+        &self,
+        request: &LaunchRequest,
+        gate: Option<&kontor_runtime::adapter::LaunchAttemptGate<'_>>,
+    ) -> RuntimeResult<LaunchOutcome> {
         // First of all, and deliberately: before the transport is touched and
         // before the seat is claimed. `declared()` below asks the transport for
         // its gated server identity, which can establish a connection, and the
@@ -9335,7 +9602,14 @@ impl RuntimeAdapter for PaseoAdapter {
 
         let mut frame_effect = false;
         let outcome = self
-            .launch_admitted(request, &declared, generation, &posture, &mut frame_effect)
+            .launch_admitted(
+                request,
+                &declared,
+                generation,
+                &posture,
+                gate,
+                &mut frame_effect,
+            )
             .await;
         // A failed launch gives the seat back — except when it is not known
         // whether a native seat exists. Releasing there would let the next

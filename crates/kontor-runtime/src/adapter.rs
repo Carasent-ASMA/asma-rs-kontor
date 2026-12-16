@@ -46,6 +46,83 @@ use crate::scope::ExecutionScope;
 use crate::timeline::{HistoryPage, LiveSubscription, TimelineBreak, TimelinePosition};
 use crate::workspace::{WorkspaceOutcome, WorkspacePrepareRequest, WorkspaceRoot};
 
+/// The digest-only identity of one launch attempt, fixed at the frame boundary
+/// before its native create can be sent: the binding the create carries, which
+/// is its message id and, when the create is keyed, its native id; the adapter
+/// generation it is sent under; and the digests of its launch intent, its exact
+/// first prompt and its placement context. It never carries a prompt, a route,
+/// a secret or an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchAttempt {
+    /// The binding the attempt is sent under.
+    pub binding_id: RuntimeBindingId,
+    /// Whether the create is keyed on the binding, so the native id is the
+    /// binding id.
+    pub keyed: bool,
+    /// The adapter generation the attempt is sent under.
+    pub generation: u64,
+    /// The launch-intent digest the native carries.
+    pub intent_digest: ContentHash,
+    /// The digest of the exact first-turn prompt the create sends.
+    pub prompt_digest: ContentHash,
+    /// The digest of the host, runtime, generation, native project, workspace
+    /// and identity labels the attempt is placed under.
+    pub context_digest: ContentHash,
+}
+
+/// A caller's record of a launch attempt, called once immediately before the
+/// first native effect that could send it. `Ok` means the attempt is recorded
+/// and may be sent once; an error refuses it before that effect.
+pub type LaunchAttemptGate<'a> = dyn Fn(&LaunchAttempt) -> RuntimeResult<()> + Send + Sync + 'a;
+
+impl LaunchAttempt {
+    /// The tag that opens this encoding.
+    const TAG: &'static str = "la1";
+
+    /// This attempt as the correlation its dispatch claim records, at most 254
+    /// characters and holding no prompt, route or account.
+    ///
+    /// # Errors
+    /// [`DomainError`] when the encoding is not a valid external id.
+    pub fn to_correlation(&self) -> Result<ExternalId, DomainError> {
+        ExternalId::parse(&format!(
+            "{}.{}.{}.{:x}.{}.{}.{}",
+            Self::TAG,
+            self.binding_id,
+            u8::from(self.keyed),
+            self.generation,
+            self.intent_digest,
+            self.prompt_digest,
+            self.context_digest,
+        ))
+    }
+
+    /// The attempt `correlation` records, or `None` unless it is exactly this
+    /// encoding of one.
+    #[must_use]
+    pub fn from_correlation(correlation: &ExternalId) -> Option<Self> {
+        let parts: Vec<&str> = correlation.as_str().split('.').collect();
+        let [tag, binding, keyed, generation, intent, prompt, context] = parts.as_slice() else {
+            return None;
+        };
+        let keyed = match *keyed {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        let attempt = Self {
+            binding_id: RuntimeBindingId::parse(binding).ok()?,
+            keyed,
+            generation: u64::from_str_radix(generation, 16).ok()?,
+            intent_digest: ContentHash::parse(intent).ok()?,
+            prompt_digest: ContentHash::parse(prompt).ok()?,
+            context_digest: ContentHash::parse(context).ok()?,
+        };
+        let exact = attempt.to_correlation().ok()?;
+        (*tag == Self::TAG && exact.as_str() == correlation.as_str()).then_some(attempt)
+    }
+}
+
 /// Everything an adapter operation can refuse.
 ///
 /// The payload is structural: static rules, capability names, positions and
@@ -1965,6 +2042,40 @@ pub trait RuntimeAdapter: Send + Sync {
     /// directory other than the bound root, is refused before the session
     /// exists.
     async fn launch(&self, request: &LaunchRequest) -> RuntimeResult<LaunchOutcome>;
+
+    /// [`Self::launch`] for a caller that records each attempt before its native
+    /// effect. Given a `gate`, an adapter that can fix an attempt's digest-only
+    /// identity calls it once, immediately before the first native effect that
+    /// could send it, and makes no effect when it refuses; once it has accepted,
+    /// no later failure of this launch releases the seat it claimed. An adapter
+    /// that cannot launches exactly as [`Self::launch`] does, and the caller's
+    /// record stays unclaimed.
+    async fn launch_attempt(
+        &self,
+        request: &LaunchRequest,
+        _gate: Option<&LaunchAttemptGate<'_>>,
+    ) -> RuntimeResult<LaunchOutcome> {
+        self.launch(request).await
+    }
+
+    /// Reads back, strictly passively, the native a recorded launch attempt made
+    /// for the root `agent_run_id` in `role_slot_id` of `team_run_id`: with no
+    /// request, authority, claim or grant, and never creating, prompting,
+    /// compensating, relabelling, subscribing, adopting or binding. The identity
+    /// is returned only when the native is proved the slot's sole seat exactly as
+    /// recorded, its first turn included; anything less stays unresolved. By
+    /// default nothing can be read back, so the attempt stays unresolved.
+    async fn lookup_launch_attempt(
+        &self,
+        _team_run_id: kontor_core::id::TeamRunId,
+        _agent_run_id: kontor_core::id::AgentRunId,
+        _role_slot_id: &RoleSlotId,
+        _attempt: &LaunchAttempt,
+    ) -> RuntimeResult<NativeRuntimeIdentity> {
+        Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: "this runtime cannot read a recorded launch attempt back passively, so it stays unresolved",
+        })
+    }
 
     /// Continue an existing native session in place.
     ///
