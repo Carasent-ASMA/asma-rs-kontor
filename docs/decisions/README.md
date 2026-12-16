@@ -76,10 +76,6 @@ The exact revisions, commands, reports or readbacks that support the decision.
 A decision id is qualified by its file: `<file-slug>#DEC-<nn>`. A later record
 may supersede an earlier one; it never edits the earlier decision in place.
 
-## Proposals
-
-- [Describe delegation separately from governance](2026-12-16-21-31-decision-delegation-and-governance.md) — Public adoption terminology and how to read older setup records. Proposed for the configured platform owner.
-
 ## Index
 
 Add one row per accepted, superseded or rejected decision. Proposed decisions
@@ -89,3 +85,4 @@ may be listed as proposed, but they do not govern until accepted.
 | --- | --- | --- | --- | --- |
 | [2026-11-05-20-34-decision-proportional-pr-review#DEC-01](2026-11-05-20-34-decision-proportional-pr-review.md#DEC-01) | Proportional PR review and bounded corrections | Accepted | Configured platform owner | none |
 | [2026-11-14-07-20-decision-milestone-scoped-launch-check#DEC-01](2026-11-14-07-20-decision-milestone-scoped-launch-check.md#DEC-01) | Admit a milestone on a launch-ready check scoped to its rows | Accepted | Configured platform owner | none |
+| [2026-12-16-21-31-decision-delegation-and-governance#DEC-01](2026-12-16-21-31-decision-delegation-and-governance.md#DEC-01) | Describe delegation separately from governance | Accepted | Configured platform owner | none |

@@ -1,6 +1,8 @@
 # Describe delegation separately from governance
 
-> **Status** · Proposed
+> **Status** · Accepted
+>
+> **Approved by** · Configured platform owner on 2026-12-16 22:05 CET
 >
 > **Date** · 2026-12-16 21:31 CET
 >
@@ -19,6 +21,8 @@ used a single scale for several questions. A project could run a tightly
 supervised pilot with the daemon, while another delegated routine decisions
 on Paseo-direct. Neither project's rollout stage told a reader who chose
 the next step. A single ticket planned in conversation was hard to place.
+
+<a id="DEC-01"></a>
 
 ## Decision
 

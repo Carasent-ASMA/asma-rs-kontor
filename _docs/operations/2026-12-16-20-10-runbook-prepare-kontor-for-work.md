@@ -1,6 +1,6 @@
 # Prepare Kontor for work
 
-> **Date** 2026-12-16 20:10 · **Status** In review · **Category** Runbook
+> **Date** 2026-12-16 20:10 · **Status** Approved · **Category** Runbook
 >
 > **Scope** · Project setup, fleet selection and first delivery on Paseo-direct
 >
