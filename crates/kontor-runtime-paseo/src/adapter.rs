@@ -1030,6 +1030,36 @@ const PROVIDER_ORIGIN_ITEM_TYPES: &[&str] = &["assistant_message"];
 /// The native item type that ends one turn and begins the next.
 const TURN_BOUNDARY_ITEM_TYPE: &str = "user_message";
 
+/// Whether one page of a first-turn walk runs in native order, so that its
+/// array position may stand for chronology. Every entry counts, user or not:
+/// each spans an ordered range and meets the next with neither a hole nor an
+/// overlap, the page's cursors sit at its first and last sequence in its own
+/// epoch, and a page read before `before` ends exactly where that newer page
+/// began. The tail read must leave nothing newer unread, and only a whole
+/// history may be empty: an empty older page, or an empty tail that claims
+/// older content, could hide the very turns it stands for.
+fn in_native_order(page: &PaseoTimelinePage, before: Option<&PaseoTimelineCursor>) -> bool {
+    if before.is_none() && page.has_newer {
+        return false;
+    }
+    let (Some(first), Some(last)) = (page.entries.first(), page.entries.last()) else {
+        return before.is_none() && !page.has_older;
+    };
+    let at = |cursor: Option<&PaseoTimelineCursor>, seq: u64| {
+        cursor.is_none_or(|cursor| cursor.epoch == page.epoch && cursor.seq == seq)
+    };
+    page.entries
+        .iter()
+        .all(|entry| entry.seq_start <= entry.seq_end)
+        && page
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].seq_end.checked_add(1) == Some(pair[1].seq_start))
+        && at(page.start_cursor.as_ref(), first.seq_start)
+        && at(page.end_cursor.as_ref(), last.seq_end)
+        && before.is_none_or(|before| last.seq_end.checked_add(1) == Some(before.seq))
+}
+
 /// What a canonical walk that reached the origin says about a launch's first
 /// turn. `turns` are the timeline's user turns newest first, each as whether it
 /// carries the launch's message id and whether it carries the exact prompt the
@@ -5685,13 +5715,16 @@ impl PaseoAdapter {
     /// halves of two different transcripts are never read as one.
     ///
     /// The walk runs to the origin even after the turn is found: only the whole
-    /// bounded history shows that no older page contradicts it.
+    /// bounded history shows that no older page contradicts it. Array position
+    /// stands for chronology only on pages whose native sequence says so, as
+    /// `in_native_order` checks before any turn on a page is read.
     ///
     /// # Errors
     /// [`RuntimeError::DeliveryConfirmationUnknown`] when the turn is absent,
     /// carries another or no body, repeats, or follows another user turn, the
-    /// enumeration does not finish, the epoch changes mid-scan, or the daemon
-    /// reports a gap. Every one of them means "do not bind, do not create".
+    /// pages do not run in contiguous native order, the enumeration does not
+    /// finish, the epoch changes mid-scan, or the daemon reports a gap. Every
+    /// one of them means "do not bind, do not create".
     async fn first_turn_proved(
         &self,
         native_id: &str,
@@ -5750,6 +5783,13 @@ impl PaseoAdapter {
                         rule: "the timeline was renumbered mid-scan, so these pages are not one transcript",
                     });
                 }
+            }
+            // Array position stands for chronology only once the native
+            // sequence says so, on this page and where it meets the last one.
+            if !in_native_order(&page, before.as_ref()) {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the timeline does not read as one contiguous, ordered history back from its tail, so this first turn cannot be proved",
+                });
             }
             // Only a user message is a turn. The same id copied onto another
             // item type is an echo, not a delivery, and a non-user item neither

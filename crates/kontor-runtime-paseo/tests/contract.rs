@@ -2505,6 +2505,8 @@ async fn an_earlier_exact_seat_without_its_proved_first_turn_holds_the_claim() {
             |_| {
                 let mut page = first_turn_page(None);
                 page["epoch"] = serde_json::json!("another-epoch");
+                page["startCursor"]["epoch"] = serde_json::json!("another-epoch");
+                page["endCursor"]["epoch"] = serde_json::json!("another-epoch");
                 Some(page)
             },
             "never told anything",
@@ -2739,13 +2741,16 @@ async fn a_recovery_without_its_exact_original_prompt_holds_the_claim() {
             Some("no cursor onward"),
         ),
         (
-            "a found turn whose older pages never end",
+            "a found turn whose contiguous history outruns the page budget",
             |id| {
-                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
-                vec![
-                    canonical_page("tail", &[found], true),
-                    canonical_page("before", &[reply(1)], true),
-                ]
+                let found = user_turn(5, id, Some(FIRST_TURN_PROMPT));
+                let mut pages = vec![canonical_page("tail", &[found], true)];
+                pages.extend(
+                    (1..=4)
+                        .rev()
+                        .map(|seq| canonical_page("before", &[reply(seq)], seq > 1)),
+                );
+                pages
             },
             Some("page budget"),
         ),
@@ -2819,6 +2824,173 @@ async fn a_recovery_with_ordinary_later_work_adopts_its_original_seat() {
             "{path}: walked to the origin"
         );
         assert_recovery_effects(&plane, path, path);
+    }
+}
+
+/// A first turn is judged by native sequence, never by array position. On a
+/// lost, an unresolved and an earlier recovery alike, a later original listed
+/// before an earlier user turn, two entries at one sequence, a hole inside the
+/// tail, cursors beyond the entries or in another epoch, a tail that leaves
+/// newer content unread, an empty tail claiming older content, an older page
+/// listed in reverse or overlapping the newer one, and an empty older page all
+/// hold exactly the claim with no further effect. Ascending pages, alone or
+/// meeting at their boundary, still adopt the seat.
+#[tokio::test]
+async fn a_first_turn_is_judged_by_native_sequence_not_array_position() {
+    type Timeline = fn(&str) -> Vec<serde_json::Value>;
+    const ORDER: &str = "contiguous, ordered history";
+    fn original(seq: u64, id: &str) -> serde_json::Value {
+        user_turn(seq, id, Some(FIRST_TURN_PROMPT))
+    }
+    fn other(seq: u64) -> serde_json::Value {
+        user_turn(seq, "another-turn", Some("other work"))
+    }
+    fn with_cursors(mut page: serde_json::Value, start: u64, end: u64) -> serde_json::Value {
+        page["startCursor"]["seq"] = serde_json::json!(start);
+        page["endCursor"]["seq"] = serde_json::json!(end);
+        page
+    }
+    let cases: [(&str, Timeline, Option<&str>); 12] = [
+        (
+            "a later original listed before an earlier user turn",
+            |id| {
+                let tail = canonical_page("tail", &[original(2, id), other(1)], false);
+                vec![with_cursors(tail, 1, 2)]
+            },
+            Some(ORDER),
+        ),
+        (
+            "two entries at one sequence",
+            |id| {
+                let tail = canonical_page("tail", &[original(1, id), other(1)], false);
+                vec![with_cursors(tail, 1, 1)]
+            },
+            Some(ORDER),
+        ),
+        (
+            "a hole inside the tail",
+            |id| {
+                let tail = canonical_page("tail", &[original(1, id), other(3)], false);
+                vec![with_cursors(tail, 1, 3)]
+            },
+            Some(ORDER),
+        ),
+        (
+            "cursors beyond the entries",
+            |id| {
+                let tail = canonical_page("tail", &[original(1, id), reply(2)], false);
+                vec![with_cursors(tail, 1, 3)]
+            },
+            Some(ORDER),
+        ),
+        (
+            "a cursor in another epoch",
+            |id| {
+                let mut tail = canonical_page("tail", &[original(1, id)], false);
+                tail["startCursor"]["epoch"] = serde_json::json!("another-epoch");
+                vec![tail]
+            },
+            Some(ORDER),
+        ),
+        (
+            "a tail that leaves newer content unread",
+            |id| {
+                let mut tail = canonical_page("tail", &[original(1, id)], false);
+                tail["hasNewer"] = serde_json::json!(true);
+                vec![tail]
+            },
+            Some(ORDER),
+        ),
+        (
+            "an empty tail claiming older content",
+            |_| {
+                let mut tail = canonical_page("tail", &[], true);
+                tail["startCursor"] = serde_json::Value::Null;
+                tail["endCursor"] = serde_json::Value::Null;
+                vec![tail]
+            },
+            Some(ORDER),
+        ),
+        (
+            "an older page listed in reverse",
+            |id| {
+                let older = canonical_page("before", &[original(2, id), other(1)], false);
+                vec![
+                    canonical_page("tail", &[reply(3)], true),
+                    with_cursors(older, 1, 2),
+                ]
+            },
+            Some(ORDER),
+        ),
+        (
+            "an older page overlapping the newer one",
+            |id| {
+                vec![
+                    canonical_page("tail", &[other(2)], true),
+                    canonical_page("before", &[original(1, id), reply(2)], false),
+                ]
+            },
+            Some(ORDER),
+        ),
+        (
+            "an empty older page",
+            |id| {
+                let mut older = canonical_page("before", &[], false);
+                older["startCursor"] = serde_json::Value::Null;
+                older["endCursor"] = serde_json::Value::Null;
+                vec![canonical_page("tail", &[original(2, id)], true), older]
+            },
+            Some(ORDER),
+        ),
+        (
+            "ascending, the original first",
+            |id| {
+                let turns = [original(1, id), reply(2), other(3)];
+                vec![canonical_page("tail", &turns, false)]
+            },
+            None,
+        ),
+        (
+            "ascending pages that meet at their boundary",
+            |id| {
+                vec![
+                    canonical_page("tail", &[other(2)], true),
+                    canonical_page("before", &[original(1, id)], false),
+                ]
+            },
+            None,
+        ),
+    ];
+    for path in RECOVERIES {
+        for (case, timeline, rule_part) in cases {
+            let case = format!("{path}: {case}");
+            let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+            let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+            let intent = standard_intent(binding_id, agent_run_id);
+            let agent = opencode_agent(&intent, Some(true), false);
+            recovering(&plane, path, &agent);
+            let pages = timeline(&first_turn_id(agent_run_id, binding_id));
+            serve_timeline(&plane, &pages);
+
+            let outcome = plane.adapter.launch(&request).await;
+            match rule_part {
+                Some(rule_part) => {
+                    let error = outcome.expect_err(&case);
+                    assert_claim_held(&plane, &error, rule_part, agent_run_id, binding_id, &case)
+                        .await;
+                }
+                None => {
+                    outcome.unwrap_or_else(|error| panic!("{case}: adopted: {error:?}"));
+                    assert_claim_bound(&plane, agent_run_id, &case);
+                }
+            }
+            assert_eq!(
+                plane.daemon.count("rpc fetch_agent_timeline_request"),
+                pages.len(),
+                "{case}: pages read"
+            );
+            assert_recovery_effects(&plane, path, &case);
+        }
     }
 }
 
@@ -3203,20 +3375,21 @@ async fn an_unfinished_timeline_scan_refuses_rather_than_concluding() {
     }
     plane.daemon.set_answer_rpc("fetch_agents_request", listed);
 
-    // Every page says an older one follows, so the walk never reaches the origin.
-    let mut endless = first_turn_page(None);
-    endless["hasOlder"] = serde_json::json!(true);
-    endless["startCursor"] =
-        serde_json::json!({ "epoch": "8f2b1c34-0000-4000-8000-000000000001", "seq": 1 });
-    let mut endless_tail = endless.clone();
-    endless_tail["direction"] = serde_json::json!("tail");
-    endless["direction"] = serde_json::json!("before");
-    plane
-        .daemon
-        .queue_answer_rpc("fetch_agent_timeline_request", endless_tail);
-    plane
-        .daemon
-        .set_answer_rpc("fetch_agent_timeline_request", endless);
+    // A contiguous history one page longer than the walk may read, whose origin
+    // would prove the turn: only the page budget stops the walk.
+    let id = first_turn_id(agent_run_id, binding_id);
+    let pages: Vec<serde_json::Value> = (1..=5)
+        .rev()
+        .map(|seq| {
+            let entry = if seq == 1 {
+                user_turn(seq, &id, Some(FIRST_TURN_PROMPT))
+            } else {
+                reply(seq)
+            };
+            canonical_page(if seq == 5 { "tail" } else { "before" }, &[entry], seq > 1)
+        })
+        .collect();
+    serve_timeline(&plane, &pages);
 
     let error = plane
         .adapter
@@ -3227,6 +3400,11 @@ async fn an_unfinished_timeline_scan_refuses_rather_than_concluding() {
         matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
             if rule.contains("page budget")),
         "refused for the budget, not for an absent id: {error:?}"
+    );
+    assert_eq!(
+        plane.daemon.count("rpc fetch_agent_timeline_request"),
+        4,
+        "the walk read exactly its page budget"
     );
     assert_eq!(plane.daemon.count("rpc create_agent_request"), 1);
 }
