@@ -76,6 +76,10 @@ The exact revisions, commands, reports or readbacks that support the decision.
 A decision id is qualified by its file: `<file-slug>#DEC-<nn>`. A later record
 may supersede an earlier one; it never edits the earlier decision in place.
 
+## Proposals
+
+- [Describe delegation separately from governance](2026-12-16-21-31-decision-delegation-and-governance.md) — Public adoption terminology and how to read older setup records. Proposed for the configured platform owner.
+
 ## Index
 
 Add one row per accepted, superseded or rejected decision. Proposed decisions

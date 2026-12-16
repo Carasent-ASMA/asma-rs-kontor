@@ -19,6 +19,35 @@ documents link to them instead of restating them.
 | **Safety floor** | The rules that hold in every workflow and are never switched off: the tracker stays in the project's configured tracker project; never overwrite another person's work, one writer per branch; no force-push and no ruleset bypass; every check the repository defines must pass; merge only on the configured owner's command, the pull request author's configured merge order, or the owner's explicit configured automatic-merge grant, always through the shared merge gate; no secrets in files; every pull request is reviewed. Secrets stay references and the public tree carries only public material. | optional guardrails |
 | **Workflow piece** | A named procedure used on its own — a review, a committee, a takeover, a handoff, a plan hardening, a decision record. It brings its own rules only while it runs. | workflow stage; mandatory step |
 
+### Delegation levels
+
+A **delegation level** describes the responsibility the human team asks the
+Kontor AI team to take on. Levels have no hard boundaries. One conversation
+can move between them, and different parts of the work can use different
+levels. The same LSA can answer a question and then arrange delivery under
+the authority already granted. Neither headcount nor the number of open
+chats defines the level.
+
+| Level | Responsibility entrusted to the Kontor AI team | Decision retained by the human team |
+| --- | --- | --- |
+| **L0 · Manual assistance** | Assist with human-directed steps, including analysis, advice and focused checks. | What to do next. |
+| **L1 · Conversational delivery** | Coordinate one agreed outcome through a ticket, delivery roles and independent checks. | Whether to proceed and whether to widen the scope. |
+| **L2 · Planned delivery** | Coordinate related tasks under an agreed plan and prove the integrated result. | Scope, milestones and changes to commitments. |
+| **L3 · Autonomous delivery** | Choose and adjust the approach, staffing, sequence and recovery within explicit limits. | Objectives, risk tolerance, budget, exceptions and when to stop. |
+| **L4 · Continuous ownership** | Watch an operating service over time, triage incidents and make permitted repairs. | Service commitments and authority for interventions. |
+| **L5 · Self-improving organization** | Measure repeated outcomes, evaluate changes to practices and propose improvements across deliveries. | Which changes become shared policy and how to reverse them. |
+
+These labels explain intent. They grant no authority, change no checks and
+have no configuration field. Treat L3 as a qualification target requiring
+proven controls for the particular work. L4 and L5 describe goals for continuing operations and learning.
+[The workflow](WORKFLOW.md#from-conversation-to-ticket) describes how a
+conversation becomes delivery.
+
+The **orchestration surface** determines who coordinates and enforces the
+workflow for an epic. Either surface can support work at different levels of
+delegation. A level alone tells you nothing about deployment, permissions or
+whether a particular operation is automated.
+
 ### Orchestration surface spellings
 
 The surface vocabulary is defined once in the consuming project's

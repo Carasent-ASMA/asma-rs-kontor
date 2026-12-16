@@ -4,13 +4,13 @@
 > **Status:** Current — the setup runbook for the public workflow pack
 > **Category:** runbook
 > **Scope:** An empty repository to a first Paseo-direct epic, with ASMA as the
-> worked example. The Kontor-governed option is described to its L3 boundary.
+> worked example. The governed path stops at the pilot prerequisites.
 > **Summary:** The executable sequence in §0.1: layout, selected config,
 > project records, render, adapter links, entry files, first plan, then the
 > check and harness proof. The sections below are the reference. The selected
 > config folder is explicit and recorded. JSON authoring sources migrate to
-> YAML, and credentials stay references. The governed option is gated on its
-> config-folder reader, which is not installed by this pack revision.
+> YAML, and credentials stay references. A governed pilot requires separate activation,
+> deployment and permission checks. The workflow pack alone cannot provide them.
 
 ## When to Load
 
@@ -29,6 +29,17 @@ word list ([`GLOSSARY.md`](GLOSSARY.md)), the principles
 ([`decisions/`](decisions/README.md)).
 
 ## 0. Before you start
+
+**Choose a first outcome.** For examples of what to ask for, see
+[one idea in six conversations](../_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md).
+If you know the outcome but are unsure what is missing, ask the LSA for a
+[readiness check](../_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md#check-what-you-can-delegate).
+For one small change, begin with
+[conversational delivery](WORKFLOW.md#from-conversation-to-ticket).
+The [first-ticket runbook](../_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md)
+covers accounts, fleet calibration and an example delivery. This guide
+takes a project further, through its first planned epic. Both paths work
+on Paseo-direct.
 
 You need:
 
@@ -904,54 +915,89 @@ launch authority.
 `kontord` selects the folder with `--config-dir` first, then
 `KONTOR_CONFIG_DIR`, and validates it at startup. The plan checks above
 exercise neither activation nor deployment. Keep the plan on hold until the
-L3 prerequisites are verified and a pilot is authorized. Do not start
+[pilot prerequisites](#12-qualify-governed-orchestration) are verified and a pilot is authorized. Do not start
 `kontord` to fill an evidence gap (G-01).
 
-## 12. Add `kontord` later, by level (§9)
+<a id="12-add-kontord-later-by-level-9"></a>
 
-Autonomy grows in levels. Each level keeps everything below it and produces the
-evidence the next level needs. The levels are capabilities, not a ladder every
-project must climb: L2 on Paseo-direct is a permanent, valid place to stop.
+## 12. Qualify governed orchestration
 
-The Paseo plugin is optional. The direct option works without it. If you
-choose it, follow the [installation, readback and removal instructions](../apps/paseo-plugin/README.md#install-and-uninstall).
+Choose [how much to delegate](GLOSSARY.md#delegation-levels) separately
+from how to run the workflow. A conversation can move between levels as
+those needs change, without a setup change or a level selector. A project
+can permanently use **Paseo-direct**
+with pre-launch checks, independent review and recorded evidence. You can
+also keep the first governed pilot small and closely supervised.
 
-| Level | You are here when | What it adds |
+Earlier versions numbered the rollout steps L0–L5. Those labels now describe
+delegation only. When reading an older setup record, use the milestone it
+names. For example, an old “L3 pilot” meant a governed epic. It says nothing
+about how much discretion the human team delegated.
+
+### Where additional enforcement helps
+
+Use this comparison to decide what to verify before delegating more.
+The governed column applies only to work an authorized governed epic owns.
+
+| Delegation | With Paseo-direct | Where `kontord` can help |
 | --- | --- | --- |
-| **L0 Manual** | One agent, a human drives each step | The entry file and the skills as context |
-| **L1 Workflow on Paseo-direct** | Plans follow the contract; tracker keys, naming, checkout discipline, independent review and committees are used | The full method, checked by procedure and evidence |
-| **L2 Checked workflow** | The pack checks run before each launch; holds carry four fields; one gap ledger; statuses follow the evidence ladder | `pack.py check` and the project's checks in the launch path |
-| **L3 One governed epic** | `kontord` is deployed with readback, least-privilege tiers, correct seat profiles and checked adapters; one governed pilot closes without a new gap | Deterministic admission, evidence and tracker projection |
-| **L4 Kontor by default** | The retirement condition is met and the operator makes a dated switch | Governed orchestration as the default |
-| **L5 Self-improving** | Scorecard, gap collector, skill evals, post-release watch and a bounded learner | A measured learning loop |
+| L0 · Manual assistance | Ask for advice, a test case or a focused review and choose the next step. | A conversation alone needs no scheduler. |
+| L1 · Conversational delivery | Let a lead coordinate one ticket. Overlap independent work where allowed and retain separate QA. | A ticket inside a governed epic follows that epic’s admission rules. A standalone ticket stays on its own path. |
+| L2 · Planned delivery | Validate the plan and check dependencies before starting each task. | The scheduler can enforce dependencies across the epic. |
+| L3 · Autonomous delivery | Prove that coordination survives handoffs, respects limits and stops on uncertainty. | Pinned policy, action receipts and bounded recovery can keep these checks consistent across restarts. |
+| L4 · Continuous ownership | Supply monitoring, a continuing supervisor and an authorized responder. | Durable state can support recovery. Ongoing service coverage still needs operational proof. |
+| L5 · Self-improving organization | Evaluate lessons against measured outcomes and seek approval for changes. | Recorded evidence can support evaluation. A safe learning process still needs trials, human approval and rollback. |
 
-The short path for a new project:
+For example, if a provider loses capacity overnight, demonstrate that an
+eligible backup can continue within budget, that an independent reviewer
+remains available and that a spending exception waits for the human team.
+Use the [architecture example](../ARCHITECTURE.md#delegation-and-enforcement)
+to compare enforcement at each step. L4 and L5 remain design goals.
 
-1. Copy the pack and fill the `project:` parameters.
-2. Write the entry files and router; render, adapt and check.
-3. Run one epic on Paseo-direct. Many projects can stop at L2.
-4. Optional: install `kontord`, select the same config folder, import the Team
-   Definition and fleet, then qualify and deploy with a receipt.
-5. Run one governed pilot and repair each gap with the repair rule.
-6. Switch the default by a dated decision.
-7. Turn on the learning loop.
+### Establish a checked workflow on Paseo-direct
 
-The L3 entry conditions are evidence, not a checklist of intentions:
+1. Configure the project, render the pack, link adapters and verify that
+   each harness loads the instructions. The Paseo plugin is optional. See
+   [installation, readback and removal](../apps/paseo-plugin/README.md#install-and-uninstall).
+2. Use confirmed tracker keys, naming rules, isolated checkouts and the
+   required independent reviews and committees. For an epic, validate its
+   plan and dependencies.
+3. Include `pack.py check` and the project's checks before each launch.
+   Record holds with all four fields, maintain one gap ledger and report
+   only the [evidence reached](GLOSSARY.md#the-evidence-ladder).
 
-- the `kontord` release is deployed and read back;
-- the config-folder reader accepts `--config-dir` / `KONTOR_CONFIG_DIR`, and a
-  missing folder, an invalid file and an unactivated edit each behave as §7
-  says;
-- the Team Definition, tracker specs, fleet, Core Team roster and team/profile
-  packs are installed in the project's own realm;
-- the adapters pass their check before a seat starts;
-- least-privilege tiers are read back: no admin tier outside the coordinator,
-  and a denied-tool test fails as expected;
-- one small governed pilot closes with no new gap.
+### Before a governed pilot
 
-The executable plan checks stop at §11. The daemon reader exists, but
-governed activation, deployment with readback and a completed pilot remain
-open. A validated plan alone establishes none of those results.
+**[G-01](#13-known-gaps-and-stop-points) remains open in this guide.** Keep
+the proposed governed plan on hold. The public pack demonstrates plan
+validation. A deployment owner must separately verify the following in the
+target environment before an authorized pilot can start.
+
+- Read back the deployed `kontord` release and the selected config folder.
+  Test `--config-dir` and `KONTOR_CONFIG_DIR`, missing folders, invalid files
+  and the effect of an unactivated edit on pinned placement.
+- Install and verify the Team Definition, tracker specs, fleet, Core Team
+  roster and team/profile packs in the project's realm. Confirm the active
+  policy hash against the reviewed revision.
+- Check adapters before a seat starts. Read back least-privilege tiers,
+  confirm that only the coordinator may have admin access and demonstrate
+  refusal of a denied tool.
+- Validate the governed plan, its matching marker and tracker label.
+  Confirm pilot authority and the conditions for lifting the hold.
+
+### Pilot, default and ongoing improvement
+
+Run one approved governed epic. Record its actual results and repair gaps.
+Before switching the default, resolve all recorded daemon gaps, complete
+a governed pilot without a new gap and obtain the platform authority’s
+dated decision under the [transition policy](../workflow/skills/epic-orchestration/references/orchestration-surface-transition.md).
+Keep the choice explicit on each new or amended epic plan.
+
+Treat ongoing ownership and learning as separate capabilities to prove.
+Check that service monitoring has a responder and a safe recovery path.
+For learning, collect gaps and post-release observations, measure outcomes
+on a scorecard, evaluate proposed changes to skills and keep a rollback
+path. A human decision governs changes to shared policy.
 
 ## 13. Known gaps and stop points
 
@@ -978,8 +1024,8 @@ For G-03, see the YAML 1.1 country-code warning under
 [§7.3, Fill the project block](#73-fill-the-project-block).
 
 WP-09 owns G-02, G-03 and G-04 through its fresh-project proof: that proof must
-either close each row or mark it `carried` with its evidence. G-01 remains the
-L3 stop. A gap is not closed by silence; a new gap gets a row here, not a
+either close each row or mark it `carried` with its evidence. G-01 still blocks
+the governed pilot. A gap is not closed by silence; a new gap gets a row here, not a
 second ledger.
 
 ## 14. Done checklist
@@ -1005,7 +1051,7 @@ The setup is complete when all of these are true:
       entry row, the project skill catalog and the router row.
 - [ ] The first Paseo-direct epic has a plan, tracker bindings, an independent
       review and a named evidence rung.
-- [ ] The gap ledger has no silent item; G-01 remains the L3 stop.
+- [ ] The gap ledger accounts for every item. G-01 still blocks the governed pilot.
 
 ## 15. Harness checks (repeatable)
 

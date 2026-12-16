@@ -16,6 +16,21 @@ what lets Kontor run research, architecture, UX, QA and operations work without 
 core-code branch per work type, and what lets an operator's own conventions become
 system behaviour instead of instructions somebody has to remember.
 
+## Delegation and configuration
+
+The [six delegation levels](GLOSSARY.md#delegation-levels) are a guide for
+the human team. There is no level selector in the configuration. Record
+scope, spending limits, escalation decisions and required evidence in the
+owning ticket or plan. Verify which limits the actual tools enforce.
+
+For an epic, [select the orchestration surface](GLOSSARY.md#orchestration-surface-spellings)
+in the plan. Using a [local fleet resolver](../ARCHITECTURE.md#deterministic-scheduling-and-policy)
+or installing the plugin leaves that choice unchanged. For governed work,
+verify [policy activation](#activated-fleet-policy-asma-8280) and
+[supervision settings](#seat-supervision) separately. The
+[qualification steps](SETUP-A-PROJECT.md#12-qualify-governed-orchestration)
+cover the pilot and the decision to change the default.
+
 ## The selected config folder (YAML-only)
 
 > **Status:** the folder contract, `host.yml` schema and `project:` block are

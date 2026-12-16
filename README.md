@@ -2,9 +2,9 @@
 
 **Autonomous delivery. Trusted delivery.**
 
-Kontor is a workflow for delivering software with AI agents. **The human team sets direction and supervises.** You choose the outcome, the risks you’ll accept and the authority you’ll delegate. The Kontor AI team handles planning, implementation, verification and corrections.
+Kontor is a workflow for delivering software with AI agents. **If you can describe what you want, you can start using Kontor.** The human team sets direction and supervises. The Kontor AI team handles the details within the limits you set.
 
-[Prepare Kontor for work](_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md) · [Try the interface](apps/kontor-prototype/README.md#run) · [Workflow](docs/WORKFLOW.md) · [Architecture](ARCHITECTURE.md)
+[Explore six conversations](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md) · [Prepare Kontor for work](_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md) · [Try the interface](apps/kontor-prototype/README.md#run) · [Workflow](docs/WORKFLOW.md) · [Architecture](ARCHITECTURE.md)
 
 ![A human lead chooses a path on the plan while the Kontor AI team presents test results for supervision.](docs/images/kontor-team.webp)
 
@@ -16,7 +16,19 @@ Our goal is **trusted autonomous delivery** from the first idea through release 
 | --- | --- |
 | **You lead without managing every step.** The Kontor AI team carries your decisions across sessions, checks permissions and handles routine setbacks within the limits you set. | **You can verify the outcome.** An independent agent checks the exact changes. Tests, release records and evidence from the running system show what works and what reached users. |
 
-You can start with one review, develop a standalone ticket or coordinate an epic across repositories. Kontor is pre-1.0 and uses Paseo-direct by default.
+### Set the goal. Say go.
+
+Open [New chat](apps/paseo-plugin/README.md#start-or-switch-and-recent) on the Adam desk. Start with the result you want.
+
+> **You** — “Keep the forecast visible on older phones when the connection drops.”
+>
+> **AI lead architect** — “We can reuse the last valid forecast for the same location. I’ll have it tested on both phone versions. We can stay within the current budget and bring you the reviewed change before release.”
+>
+> **You** — “Go.”
+
+From there, the goal is **delivery on autopilot within your limits**. The Kontor AI team handles planning, staffing, fixes and independent verification. With qualified supervision it can [recover from interruptions and continue](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#l3-autonomous-delivery) without another “go.” You can inspect progress, redirect or pause at any time.
+
+[See how a conversation becomes a ticket](docs/WORKFLOW.md#from-conversation-to-ticket) · [What if something is missing?](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#what-do-we-need-to-go-further)
 
 ## Why Kontor?
 
@@ -47,16 +59,30 @@ For an epic, [completion](docs/WORKFLOW.md#36-completion) requires integration c
 
 ## How much can you delegate?
 
-The [adoption guide](docs/SETUP-A-PROJECT.md#12-add-kontord-later-by-level-9) describes six levels. Choose the level that fits your project. A checked workflow on Paseo-direct can be a permanent choice.
+**The levels are flexible.** Start with a question. Once you ask for a fix and the scope is clear, the AI lead architect (LSA) can arrange delivery without asking you to pick a level. If your first request already says to proceed, it counts as your “go.”
 
-| Level | What it means |
-| --- | --- |
-| **L0 · Manual** | You direct one agent step by step. |
-| **L1 · Workflow on Paseo-direct** | The Kontor AI team follows a shared plan, works in isolated checkouts and uses independent review. |
-| **L2 · Checked workflow** | The project checks plans before launch and records blockers, gaps and evidence. |
-| **L3 · One governed epic** | A verified installation of `kontord` coordinates a pilot. [G-01](docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points) currently blocks this step in the public guide. |
-| **L4 · Kontor by default** | After the pilot and required fixes, the project can formally adopt daemon governance as its default. |
-| **L5 · Self-improving** | The long-term goal is to use measured results and post-release observations to improve future work under human oversight. |
+> **[“I have an idea…” — Six conversations about adopting Kontor](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md)**
+>
+> Follow a weather app from a question on a morning train to a production incident. Start with [a second opinion](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#l0-manual-assistance) or [your first ticket](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md#l1-conversational-delivery).
+
+| Level | What you might say | What you delegate |
+| --- | --- | --- |
+| **L0 · Manual assistance** | “Ask an advisor to challenge my idea.” | Advice, a test design or a focused check. You direct each step. |
+| **L1 · Conversational delivery** | “Let’s work out the fix. Go ahead and implement it.” | One outcome. The lead coordinates the ticket, implementation, corrections and independent QA. |
+| **L2 · Planned delivery** | “Deliver the forecast upgrade across the API and app.” | Coordinated work against an agreed plan, with dependencies and integration checks. |
+| **L3 · Autonomous delivery** | “Keep older phones working. Stay within this budget.” | Choices about sequencing, staffing and recovery within agreed limits. |
+| **L4 · Continuous ownership** | “Keep forecasts reliable after release.” | Ongoing monitoring, triage and authorized maintenance. |
+| **L5 · Self-improving organization** | “Learn from incidents and prevent repeats.” | Measuring results, testing improvements and proposing changes to shared practices. |
+
+**Where we are today.** Start with L0–L2. L3 is a target to qualify in your environment. L4 and L5 describe longer-term goals. You retain decisions about purpose, risk, spending and release authority. [See the human decisions at each level](docs/GLOSSARY.md#delegation-levels).
+
+### What does `kontord` add?
+
+Delegation and enforcement are separate choices. **Paseo-direct** runs the Kontor workflow without a daemon. The Kontor AI team uses your tools, checks and independent reviews. You can keep this arrangement permanently.
+
+**Kontor-governed** adds machine enforcement for an explicitly selected epic. For example, `kontord` can block a task until its dependencies are satisfied and keep a record of an interrupted action for recovery. [Compare the two paths at each level](docs/SETUP-A-PROJECT.md#where-additional-enforcement-helps) or [see how enforcement works](ARCHITECTURE.md#delegation-and-enforcement).
+
+Kontor is pre-1.0. Paseo-direct is the default. The public setup guide still has an [open prerequisite for a governed pilot](docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points).
 
 ## Get started
 
@@ -180,7 +206,7 @@ The CLI defaults to [observer](crates/kontor-mcp/seats/README.md). If startup fa
 <summary>What’s left to deliver</summary>
 
 - Make setup repeatable on a fresh project, including agent instructions, tool connections and routing checks. The [setup guide](docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points) tracks the open issues.
-- Verify that `kontord` applies only activated settings, confirm the deployed version and permissions, then complete an authorized [governed pilot](docs/SETUP-A-PROJECT.md#12-add-kontord-later-by-level-9).
+- Verify that `kontord` applies only activated settings, confirm the deployed version and permissions, then complete an authorized [governed pilot](docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration).
 - Build and test the [work profiles](crates/kontor-profiles/fixtures/mvp-profile-pack.json) for release management, operations, incident response and maintenance in a real deployment.
 - Automatically flag [review evidence](ARCHITECTURE.md#completion-is-a-machine-not-a-claim) that needs to be collected again after a code change. Reviewers check this manually today.
 

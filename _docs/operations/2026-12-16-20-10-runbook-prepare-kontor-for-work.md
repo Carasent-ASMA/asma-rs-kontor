@@ -12,6 +12,23 @@ Use this guide for a new project, a new machine or a change of models or account
 
 **Before the first ticket**, confirm that the intended project loads, each account can run its assigned model and an independent reviewer can catch a known defect. Agree on which decisions go back to the human team.
 
+### Check what you can delegate
+
+**Start with your goal.** For example, “Fix the forecast refresh and bring me the reviewed result. Use our existing budget.” The lead should check the setup and raise only decisions that need you. A request like this already gives direction to proceed.
+
+The following checks are for the people and roles preparing the project. The person asking for a fix should be able to skip them. Record the evidence once and repeat affected checks when conditions change.
+
+| If the LSA reports… | Who can help and what to try |
+| --- | --- |
+| The project or ticket is unclear | The human team confirms the intended scope. The authorized lead checks access and ownership in steps 1–2. |
+| A model or account is unavailable | The account owner confirms access in step 3. Test an eligible route in step 4 before relying on it. Keep credentials in the secret store. |
+| No independent reviewer is eligible | The fleet owner tests a different approved vendor in step 4. Keep the verdict pending until a qualified reviewer is available. |
+| A budget, release or access decision is missing | The human team records the boundary in steps 5–6. Continue only work already permitted. |
+| The requested automation is unproven | Run the checks in steps 7–8 and a separate recovery exercise if needed. Use supervised delivery while the capability remains unverified. |
+| The product lacks a required capability | Record the gap and agree on a narrower outcome or a human step. Configuration alone cannot supply a missing feature. |
+
+This is a guided conversation. The pack checks cover only part of readiness. See [an example of asking for overnight delivery](2026-12-16-21-29-runbook-adopt-kontor.md#what-do-we-need-to-go-further).
+
 ## 1. Select one configuration folder
 
 You need Git, Python 3.11+, a pinned checkout of this repository (the workflow pack), a separate project checkout, Paseo, access to your tracker and source host, and a secret store. The examples use Jira and GitHub. The project supplies its own CLI and credentials.
@@ -229,7 +246,27 @@ The [team configuration](../../docs/SETUP-A-PROJECT.md#6-teams-and-fleet-86) ide
 
 ## 6. Choose governance and the first task
 
-Start on **Paseo-direct**, the current default. You can stay at [level 2](../../docs/SETUP-A-PROJECT.md#12-add-kontord-later-by-level-9) with plan checks, independent review and recorded evidence. A small [standalone ticket](../../workflow/skills/epic-orchestration/references/tickets-desk.md#routing) with no active parent epic can hold its own scope, acceptance checks and evidence. For a change across several tickets, create a [first epic](../../docs/SETUP-A-PROJECT.md#10-the-first-paseo-direct-epic).
+### Start with one conversation
+
+With the plugin, open **Start or switch → New chat** on the Adam desk. This starts an ad hoc LSA. **New lead** is available for custom setup or a confirmed Jira issue. [Check where the chat starts](../../apps/paseo-plugin/README.md#start-or-switch-and-recent). Without the plugin, use your project's normal Paseo entry point.
+
+For a quick second opinion, try one of the [manual requests](2026-12-16-21-29-runbook-adopt-kontor.md#small-requests-with-a-high-return). Ask for the riskiest assumption or the smallest failing test. You can stop there and decide what to do next.
+
+Try [L1 conversational delivery](../../docs/WORKFLOW.md#from-conversation-to-ticket) on **Paseo-direct**, the current default. Give the AI lead architect (LSA) an outcome and the limits that matter.
+
+> **You** — “Older phones sometimes show a blank forecast. Can we reproduce it?”
+>
+> **LSA** — “We can replay a response from the new API against the old client. Should the ticket cover the fix too?”
+>
+> **You** — “Yes. Fix the client and add a regression test. Ask me before changing the API or paying for extra capacity.”
+
+Once the request and limits are clear, the LSA can initiate the delivery handoff without asking you to select a level. The authorized lead checks for existing work. Use a [standalone ticket](../../workflow/skills/epic-orchestration/references/tickets-desk.md#routing) when no active parent owns the outcome. Its description can be the planning record. For work in an active epic, coordinate with its lead and reference the current plan. If several outcomes need separate acceptance, discuss splitting them or planning a [first epic](../../docs/SETUP-A-PROJECT.md#10-the-first-paseo-direct-epic).
+
+Agree on what the Kontor AI team can do without asking again. It can try a qualified backup within budget and rerun verification after a correction. If the remaining routes exceed the budget or cannot provide independent review, keep the affected work pending and bring the human team options.
+
+### Choose enforcement separately
+
+The [six levels](../../docs/GLOSSARY.md#delegation-levels) describe what you delegate. You can keep using Paseo-direct with launch checks, fleet rules and independent review. For a governed epic, [`kontord` adds enforcement](../../ARCHITECTURE.md#delegation-and-enforcement) for supported actions. Check actual capabilities before relying on automatic recovery.
 
 Record the project default in your setup record. Choose explicitly for each new or amended epic plan. Keep `workflow: kontor` for the common method. Add one YAML field, the matching marker near the start and a short italic explanation.
 
@@ -268,11 +305,14 @@ Look for `pack check passed` and the intended absolute folder. Then [test each a
 
 ## 8. Prove the first delivery
 
-Use a [low-risk ticket](../../workflow/skills/tracker-linked-creation/SKILL.md#task-content-contract) with an observable result. For example, ask the team to add a regression test that catches the older client losing its forecast.
+Use the ticket from step 6 and check its [acceptance criteria](../../workflow/skills/tracker-linked-creation/SKILL.md#task-content-contract). Confirm that the old client fails before the fix and displays the forecast afterwards.
 
 - [ ] The ticket names the repository, expected behavior, reviewer and required evidence.
+- [ ] The ticket records who can authorize an API change or extra spending. Test a fallback in a disposable setup and confirm the reviewer remains independent.
 - [ ] The assigned agents can read the ticket, use the intended accounts and run the checks with their granted permissions.
 - [ ] The implementer demonstrates the failure and the fix. An independent reviewer checks the exact revision and confirms the result.
 - [ ] The human team can see the outcome, decisions, remaining risks and evidence. Any merge or release follows the project’s grants.
+
+**Before leaving work unattended**, rehearse an interruption on a disposable task. Verify that the supervisor resumes the right work or completes an authorized takeover with one writer. Confirm that the last action is not repeated, unaffected work continues and a real exception reaches the human team. [See the overnight example](2026-12-16-21-29-runbook-adopt-kontor.md#what-happens-while-you-are-away).
 
 Report the [highest result you can prove](../../docs/GLOSSARY.md#the-evidence-ladder). If the change merged, name the commit. If it reached users, identify the release and the check that confirmed the running version and behavior.

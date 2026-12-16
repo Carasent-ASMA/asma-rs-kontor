@@ -26,7 +26,7 @@ The delivery method is [Workflow](docs/WORKFLOW.md), the vocabulary is
 
 ### Product availability
 
-Shipped, supported features, including **New LSA**, are standard and available
+Shipped, supported features, including **New chat**, are standard and available
 by default, without per-feature opt-in or experimental/lab enablement.
 **Desk PR is the sole opt-in exception:** explicit enablement comes from the
 consuming project's configured `project.owner`. Publishing implementation or
