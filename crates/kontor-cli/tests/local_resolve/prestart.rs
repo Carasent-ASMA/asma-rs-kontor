@@ -126,6 +126,187 @@ fn assert_refused_by((status, document): &(i32, Value), rule: &str) {
     assert_eq!(document["rule"], rule, "{document}");
 }
 
+/// The verify binding the priority realms add beside `TEAM`.
+fn reviewer() -> String {
+    TEAM.replace("/implement", "/verify")
+}
+
+/// A realm binding `TEAM`, and a reviewer independent of it, to one chain
+/// that puts `opus` (anthropic) at `position` among the single-route openai
+/// steps `sol`, `alt` and `tail`, with every calibration flag replaced by
+/// `flag`.
+fn priority_realm(position: u16, flag: &str) -> Realm {
+    let reviewer = reviewer();
+    Realm::aligned_with(|roster| {
+        let mut slots = vec!["sol", "alt", "tail"];
+        slots.insert(usize::from(position - 1), "opus");
+        let chain: String = slots
+            .iter()
+            .map(|model| format!("    - [{model}@xhigh]\n"))
+            .collect();
+        let base = super::policy(roster);
+        assert!(
+            base.contains(", calibrated: true"),
+            "the base declares calibration"
+        );
+        let text = (base
+            + &format!(
+                "  {reviewer}: codex-first\nrules:\n  independent_of:\n    {reviewer}: {TEAM}\n  calibration_required: []\n"
+            ))
+            .replace("    - [sol@xhigh]\n    - [opus@xhigh]\n", &chain)
+            .replace(
+                "  claude: { provider:",
+                "  extra: { provider: codex, accounts: [codex-c] }\n  last: { provider: codex, accounts: [codex-d] }\n  claude: { provider:",
+            )
+            .replace(
+                "  opus: ",
+                "  alt: { domain: extra, id: gpt-5.6-alt, vendor: openai, efforts: [xhigh], vision: true }\n  tail: { domain: last, id: gpt-5.6-tail, vendor: openai, efforts: [xhigh], vision: true }\n  opus: ",
+            )
+            .replace(", calibrated: true", flag);
+        assert!(text.contains(&chain), "the chain was reordered");
+        text
+    })
+}
+
+/// ASMA-9240: a qualified chain's order is a priority only. A pending verdict
+/// proposes the first admitted route at every position of the configured
+/// order, past the shared verdict step limit and whatever each calibration
+/// flag says, while every actor, evidence, binding, policy, permission and
+/// budget control still refuses and a work intent answers as before; nothing
+/// is authorized to act.
+#[test]
+fn a_pending_verdict_uses_every_position_of_the_configured_order() {
+    let reviewer = reviewer();
+    let floor = VerdictRung::VERDICT_THRESHOLD.get();
+    let mut past_shared_limit = false;
+    for (label, flag) in [
+        ("true", ", calibrated: true"),
+        ("false", ", calibrated: false"),
+        ("omitted", ""),
+    ] {
+        for position in 1..=4 {
+            past_shared_limit |= position > VERDICT_RUNG_LIMIT;
+            let case = format!("position {position}, calibrated {label}");
+            let at = usize::from(position - 1);
+            let realm = priority_realm(position, flag);
+            let hash = policy_hash(&realm);
+            let opus =
+                |observed: &str| intent(&hash, &[seen(OPUS, observed, "included", "read-opus")]);
+            let verdict = |author: &str, rung: u32, observed: &str| {
+                let mut document = opus(observed);
+                document["binding_key"] = json!(reviewer);
+                document["produces"] = json!("verdict");
+                document["author_vendor"] = json!(author);
+                document["actor_rung"] = json!(rung);
+                document
+            };
+            let ask = |tier: &str, key: &str, document: &Value| {
+                run_as(realm.path(), tier, key, "stdin", &[], document)
+            };
+            let review = |document: &Value| ask("admin", reviewer.as_str(), document);
+            let assert_no_cap = |body: &Value| {
+                for check in body["checks"].as_array().expect("the checks") {
+                    assert_eq!(check["beyond_verdict_step_limit"], false, "{case}: {body}");
+                }
+            };
+
+            // Reordered: the author's vendor removes every openai step.
+            let (status, document) = review(&verdict("openai", floor, FRESH));
+            assert_eq!(status, 0, "{case}: {document}");
+            let body = &document["body"];
+            assert_eq!(body["native_actuation_authorized"], false, "{case}");
+            assert_eq!(
+                body["selection"]["selected"]["step"], position,
+                "{case}: {document}"
+            );
+            assert_eq!(body["evidence"]["revision"], "read-opus", "{case}");
+            let expected: Vec<Value> = (1..=4)
+                .map(|step| {
+                    if step == position {
+                        Value::Null
+                    } else {
+                        json!("vendor_excluded")
+                    }
+                })
+                .collect();
+            assert_eq!(reasons(&body["selection"]), expected, "{case}");
+            assert_no_cap(body);
+
+            // Later fallback: under an unrelated author every earlier openai
+            // step is admitted, falls to its missing evidence, and the walk
+            // goes on.
+            let (status, document) = review(&verdict("google", floor, FRESH));
+            assert_eq!(status, 0, "{case}: {document}");
+            let body = &document["body"];
+            assert_eq!(
+                body["selection"]["selected"]["step"], position,
+                "{case}: {document}"
+            );
+            let passed = reasons(&body["selection"]);
+            assert!(
+                passed[..at]
+                    .iter()
+                    .all(|reason| !reason.is_null() && *reason != "vendor_excluded"),
+                "{case}: {document}"
+            );
+            assert!(passed[at].is_null(), "{case}: {document}");
+            assert_no_cap(body);
+
+            // Collision: the author's own vendor never reviews it.
+            let (status, document) = review(&verdict("anthropic", floor, FRESH));
+            assert_ne!(status, 0, "{case}: {document}");
+            let proposal = &document["body"]["proposal"];
+            assert!(
+                proposal["selection"]["selected"].is_null(),
+                "{case}: {document}"
+            );
+            assert_eq!(
+                reasons(&proposal["selection"])[at],
+                "vendor_excluded",
+                "{case}"
+            );
+
+            assert_refused_by(
+                &review(&verdict("openai", floor - 1, FRESH)),
+                "prestart_verdict",
+            );
+            assert_ne!(
+                review(&verdict("openai", floor, STALE)).0,
+                0,
+                "{case}: stale evidence"
+            );
+            let mut denied = verdict("openai", floor, FRESH);
+            denied["budget_remaining"] = json!(0);
+            assert_ne!(review(&denied).0, 0, "{case}: no budget");
+            let qualified = verdict("openai", floor, FRESH);
+            assert_ne!(
+                ask("observer", reviewer.as_str(), &qualified).0,
+                0,
+                "{case}: observer"
+            );
+            assert_ne!(ask("admin", TEAM, &qualified).0, 0, "{case}: wrong binding");
+            let mut drifted = qualified.clone();
+            drifted["policy_hash"] = json!("0".repeat(64));
+            assert_ne!(review(&drifted).0, 0, "{case}: stale policy");
+
+            // Legacy work on the same chain answers as before.
+            let (status, document) = prestart(realm.path(), &[], &opus(FRESH));
+            assert_eq!(status, 0, "{case}: {document}");
+            let body = &document["body"];
+            assert_eq!(body["native_actuation_authorized"], false, "{case}");
+            assert_eq!(
+                body["selection"]["selected"]["step"], position,
+                "{case}: {document}"
+            );
+            assert_no_cap(body);
+        }
+    }
+    assert!(
+        past_shared_limit,
+        "the regression reaches past the shared verdict step limit"
+    );
+}
+
 #[test]
 fn falls_back_in_chain_order_and_authorizes_nothing() {
     let realm = Realm::aligned();
@@ -242,7 +423,7 @@ fn policy_drift_and_another_binding_are_refused() {
 }
 
 #[test]
-fn a_verdict_excludes_its_author_and_needs_the_floor_and_the_step_limit() {
+fn a_verdict_excludes_its_author_and_needs_the_floor() {
     let realm = Realm::aligned();
     let hash = policy_hash(&realm);
     let observations = [
@@ -294,16 +475,11 @@ fn a_verdict_excludes_its_author_and_needs_the_floor_and_the_step_limit() {
     assert_eq!(body["checks"][0]["beyond_verdict_step_limit"], false);
 
     let (status, document) = verdict(Some("openai"), floor);
-    let within = VERDICT_RUNG_LIMIT >= 2;
-    let body = if within {
-        &document["body"]
-    } else {
-        &document["body"]["proposal"]
-    };
-    assert_eq!(status == 0, within, "{document}");
+    let body = &document["body"];
+    assert_eq!(status, 0, "{document}");
     assert_eq!(reasons(&body["selection"])[0], "vendor_excluded");
     assert_eq!(body["checks"][0]["step"], 2);
-    assert_eq!(body["checks"][0]["beyond_verdict_step_limit"], !within);
+    assert_eq!(body["checks"][0]["beyond_verdict_step_limit"], false);
     assert_eq!(
         body["selection"]["eligibility"]["excluded_vendors"],
         json!(["openai"])
