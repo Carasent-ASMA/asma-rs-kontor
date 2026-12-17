@@ -49,16 +49,14 @@ const hostMonitorStatsOutput = z.object({
   enabled: z.boolean(),
   platformSupported: z.boolean(),
   hostname: z.string(),
-  platform: z.string(),
   uptimeSeconds: z.number(),
   cpuCount: z.number(),
-  cpuModel: z.string(),
   loadAverage: z.tuple([z.number(), z.number(), z.number()]),
   memory: memorySchema,
   systemDisk: diskCapacitySchema,
   externalDisk: externalDiskSchema,
-  sampleIntervalMs: z.number(),
-  current: cpuSampleSchema,
+  /** Null until the first CPU/memory sample has been measured. */
+  current: cpuSampleSchema.nullable(),
   cpuHistory: z.array(cpuSampleSchema),
   diskIoHistory: z.array(diskIoSampleSchema),
 });

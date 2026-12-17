@@ -281,19 +281,24 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
     return { ok: true, volumes: parseDiskutilExternalList(json) };
   }
 
-  async function refreshSystemDisk(generation: number): Promise<void> {
+  async function refreshSystemDisk(generation: number): Promise<DiskRefreshOutcome> {
     const stillCurrent = () => !disposed && enabled && generation === selectionGeneration;
     const systemInfo = await commands.plistCommand(["info", "-plist", systemMount]);
-    if (!stillCurrent()) return;
+    if (!stillCurrent()) return "done";
+    let outcome: DiskRefreshOutcome = "done";
     let systemApfs = true;
-    if (systemInfo !== null) {
+    if (systemInfo === null) {
+      outcome = "retry";
+    } else {
       const parsed = parseDiskutilInfo(systemInfo);
       systemPhysicalStore = parsed.physicalStore;
       if (parsed.volumeUuid !== null) systemApfs = parsed.apfs;
     }
     const systemCapacity = await commands.readMountCapacity(systemMount, systemLabel, systemApfs);
-    if (!stillCurrent()) return;
+    if (!stillCurrent()) return "done";
     if (systemCapacity) systemDisk = systemCapacity;
+    else outcome = "retry";
+    return outcome;
   }
 
   async function refreshExternalDisk(inventoryOk: boolean, generation: number): Promise<DiskRefreshOutcome> {
@@ -351,12 +356,12 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
 
     // Run the system and external reads together so a slow system command never delays
     // publishing the selected external drive's state.
-    const systemRefresh = refreshSystemDisk(generation).catch(() => {});
-    const [externalOutcome] = await Promise.all([
+    const systemRefresh = refreshSystemDisk(generation).catch((): DiskRefreshOutcome => "retry");
+    const [externalOutcome, systemOutcome] = await Promise.all([
       refreshExternalDisk(inventory.ok, generation),
       systemRefresh,
     ]);
-    return externalOutcome;
+    return externalOutcome === "retry" || systemOutcome === "retry" ? "retry" : "done";
   }
 
   function scheduleDiskRetry(generation: number, attempt: number): void {
@@ -408,10 +413,12 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
     return diskPromise;
   }
 
-  async function diskIoSample(at: number, generation: number): Promise<DiskIoSample> {
-    if (!isMac) return emptyDiskIoSample(at);
+  async function diskIoSample(generation: number): Promise<DiskIoSample> {
+    if (!isMac) return emptyDiskIoSample(now());
     const root = await commands.readIoregBlockStats();
-    if (disposed) return emptyDiskIoSample(at);
+    // Rates divide the counter delta by the interval between ioreg reads, not the tick start.
+    const at = now();
+    if (disposed || !enabled || generation !== selectionGeneration) return emptyDiskIoSample(at);
     const stats = parseIoregBlockStatistics(root);
     const systemBsd = systemPhysicalStore
       ? bsdNameForPhysicalStore(stats, systemPhysicalStore)
@@ -470,7 +477,7 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
     previousAt = at;
     cpuHistory.push(sample);
     trimHistory(cpuHistory);
-    const diskSample = await diskIoSample(at, generation);
+    const diskSample = await diskIoSample(generation);
     if (disposed || !enabled || generation !== selectionGeneration) return;
     diskIoHistory.push(diskSample);
     trimHistory(diskIoHistory);
@@ -504,24 +511,17 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
       if (!disposed) await refreshSettings();
       const cpus = os.cpus();
       const [one = 0, five = 0, fifteen = 0] = os.loadavg();
-      const current = cpuHistory[cpuHistory.length - 1] ?? {
-        at: now(),
-        cpuPercent: 0,
-        memoryPercent: memory.totalBytes > 0 ? (memory.usedBytes / memory.totalBytes) * 100 : 0,
-      };
+      const current = cpuHistory[cpuHistory.length - 1] ?? null;
       return {
         enabled,
         platformSupported: isMac,
         hostname: os.hostname(),
-        platform: `${os.type()} ${os.release()}`,
         uptimeSeconds: os.uptime(),
         cpuCount: cpus.length,
-        cpuModel: cpus[0]?.model ?? "unknown",
         loadAverage: [one, five, fifteen],
         memory,
         systemDisk: enabled ? systemDisk : emptySystemDisk(systemLabel, isMac),
         externalDisk: enabled ? externalDisk : emptyExternal("unselected"),
-        sampleIntervalMs: SAMPLE_INTERVAL_MS,
         current,
         cpuHistory: enabled ? [...cpuHistory] : [],
         diskIoHistory: enabled ? [...diskIoHistory] : [],

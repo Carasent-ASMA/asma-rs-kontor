@@ -11,6 +11,7 @@ import {
   type PressableStateCallbackType,
 } from "react-native";
 import type { HostMonitorStats } from "../../shared/host-monitor";
+import { COARSE_POINTER } from "../page-controls";
 import { useHostMonitorSettings } from "../use-host-monitor-settings";
 import { formatPercent } from "./format";
 import { HostMonitorPopover } from "./popover";
@@ -62,13 +63,14 @@ const DROP_ORDER: readonly MetricKey[] = ["system", "memory", "cpu"];
 
 export function hostMonitorMetrics(stats: HostMonitorStats): HostMonitorMetric[] {
   const { current, memory, systemDisk, externalDisk } = stats;
+  const cpuPercent = current?.cpuPercent ?? null;
   const metrics: HostMonitorMetric[] = [
     {
       key: "cpu",
       icon: "Cpu",
-      texts: [formatPercent(current.cpuPercent)],
-      percent: current.cpuPercent,
-      severity: percentSeverity(current.cpuPercent),
+      texts: [cpuPercent === null ? "—" : formatPercent(cpuPercent)],
+      percent: cpuPercent ?? undefined,
+      severity: cpuPercent === null ? "normal" : percentSeverity(cpuPercent),
     },
     {
       key: "memory",
@@ -238,7 +240,7 @@ function triggerStyle(theme: PluginTheme) {
     flexDirection: "row" as const,
     alignItems: "center" as const,
     overflow: "hidden" as const,
-    minHeight: 28,
+    minHeight: COARSE_POINTER ? 44 : 28,
     paddingVertical: 4,
     paddingHorizontal: 8,
     borderRadius: 8,

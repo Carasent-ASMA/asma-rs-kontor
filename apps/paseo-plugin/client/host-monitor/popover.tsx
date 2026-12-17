@@ -164,7 +164,7 @@ export function HostMonitorPopover({ theme, host, layout }: PluginPopoverProps) 
   const systemState: "online" | "unavailable" = systemDisk.totalBytes > 0 ? "online" : "unavailable";
   const systemLabel = systemDisk.label || (data.platformSupported ? "Internal SSD" : "Internal disk");
   const externalState = externalDisk.state === "online" ? "online" : externalDisk.state === "offline" ? "offline" : "unavailable";
-  const cpuSeverity: Severity = percentSeverity(current.cpuPercent);
+  const cpuSeverity: Severity = current === null ? "normal" : percentSeverity(current.cpuPercent);
 
   return (
     <View style={rootStyle}>
@@ -178,7 +178,7 @@ export function HostMonitorPopover({ theme, host, layout }: PluginPopoverProps) 
         theme={theme}
         icon="Cpu"
         label={`CPU · ${data.cpuCount} cores`}
-        value={formatPercent(current.cpuPercent)}
+        value={current === null ? "—" : formatPercent(current.cpuPercent)}
         color={severityColor(theme, cpuSeverity)}
         values={cpuHistory.map((sample) => sample.cpuPercent)}
       />

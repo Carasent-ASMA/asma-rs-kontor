@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   settings: { status: "ready", values: { enabled: true } } as unknown,
   data: null as HostMonitorStats | null,
   footerData: undefined as HostMonitorStats | null | undefined,
+  pointerCoarse: true,
 }));
 
 vi.mock("react", async (original) => ({
@@ -24,6 +25,9 @@ vi.mock("@getpaseo/plugin/client", () => ({
 vi.mock("@tanstack/react-query", () => ({
   useQuery: () => ({ data: state.data }),
   useQueryClient: () => ({ removeQueries: vi.fn() }),
+}));
+vi.mock("../client/page-controls", () => ({
+  get COARSE_POINTER() { return state.pointerCoarse; },
 }));
 vi.mock("../client/use-host-monitor-settings", () => ({
   useHostMonitorSettings: () => ({ state: state.settings, save: async () => true }),
@@ -71,10 +75,8 @@ function stats(overrides: Partial<HostMonitorStats> = {}): HostMonitorStats {
     enabled: true,
     platformSupported: true,
     hostname: "studio-mac.local",
-    platform: "Darwin 25.0.0",
     uptimeSeconds: 3 * 86400 + 4 * 3600,
     cpuCount: 10,
-    cpuModel: "Test CPU",
     loadAverage: [1.25, 0.5, 0.25],
     memory: { totalBytes: 32 * 1024 ** 3, usedBytes: 16 * 1024 ** 3, cachedBytes: 4 * 1024 ** 3, pressure: "normal" },
     systemDisk: {
@@ -94,7 +96,6 @@ function stats(overrides: Partial<HostMonitorStats> = {}): HostMonitorStats {
       percent: 37.5,
       apfsContainer: true,
     },
-    sampleIntervalMs: 2000,
     current: { at: 1, cpuPercent: 12.5, memoryPercent: 50 },
     cpuHistory: [{ at: 1, cpuPercent: 12.5, memoryPercent: 50 }],
     diskIoHistory: [{ at: 1, systemReadMibPerSec: 12.34, systemWriteMibPerSec: 4.5, externalReadMibPerSec: 34.5, externalWriteMibPerSec: 2.5 }],
@@ -226,6 +227,13 @@ describe("host monitor footer layout at 320 and 390 logical pixels", () => {
     expect(metrics.find((metric) => metric.key === "system")?.texts).toEqual([formatPercent(stats().systemDisk.percent)]);
     expect(metrics.find((metric) => metric.key === "external")).toMatchObject({ texts: ["Off"], percent: undefined });
   });
+
+  it("reports the CPU metric as unavailable, without a meter, before the first sample", () => {
+    const metrics = hostMonitorMetrics(stats({ current: null, cpuHistory: [] }));
+    const cpu = metrics.find((metric) => metric.key === "cpu");
+    expect(cpu?.texts).toEqual(["—"]);
+    expect(cpu?.percent).toBeUndefined();
+  });
 });
 
 describe("host monitor popover layout", () => {
@@ -340,6 +348,21 @@ describe("host monitor popover layout", () => {
     expect(text).toContain("Host offline.");
     state.hostStatus = "online";
   });
+
+  it("shows an unavailable CPU reading rather than 0% before the first sample", () => {
+    state.hostStatus = "online";
+    state.settings = { status: "ready", values: { enabled: true } };
+    state.data = stats({ current: null, cpuHistory: [] });
+    const text = readable(HostMonitorPopover({
+      theme: THEME,
+      host: HOST,
+      layout: { compact: false, platform: "web" },
+      close: vi.fn(),
+      openScreen: vi.fn(),
+    }));
+    expect(text).toContain("CPU · 10 cores —");
+    expect(text).not.toContain("CPU · 10 cores 0%");
+  });
 });
 
 describe("host monitor footer item", () => {
@@ -365,5 +388,32 @@ describe("host monitor footer item", () => {
     expect(readable(rendered)).toContain("38%");
 
     state.footerData = undefined;
+  });
+
+  it("gives the footer trigger a 44pt target on native and coarse pointers, and 28pt for a fine pointer", () => {
+    state.hostStatus = "online";
+    state.data = stats();
+    state.footerData = undefined;
+    state.settings = { status: "ready", values: { enabled: true, externalVolumeUuid: null, externalLabel: null } };
+    const props = {
+      theme: THEME,
+      host: HOST,
+      layout: { compact: true, platform: "web" as const },
+      currentScreen: null,
+      openScreen: vi.fn(),
+      openPopover: vi.fn(),
+    };
+    const triggerHeight = () => {
+      const rendered = HostMonitorFooterItem(props);
+      expect(rendered).not.toBeNull();
+      const pressable = elements(rendered).find((node) => node.type === "Pressable");
+      const style = pressable!.props.style as (state: { pressed: boolean }) => Record<string, unknown>;
+      return style({ pressed: false }).minHeight;
+    };
+    state.pointerCoarse = true;
+    expect(triggerHeight()).toBe(44);
+    state.pointerCoarse = false;
+    expect(triggerHeight()).toBe(28);
+    state.pointerCoarse = true;
   });
 });

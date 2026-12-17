@@ -123,6 +123,10 @@ export function HostMonitorSettingsCard({ state, save, colors }: {
           onPress={() => { void save({ enabled: false }); }} />
         <Action colors={colors} label="On" selected={values?.enabled === true} disabled={!ready || state.saving}
           onPress={() => { void save({ enabled: true }); }} />
+        {state.status === "invalid" ? (
+          <Action colors={colors} label="Reset invalid host monitor settings to defaults" disabled={state.saving}
+            onPress={() => { void state.reset(); }} />
+        ) : null}
       </View>
       {values?.enabled ? <>
         <Copy colors={colors} muted small>External drive</Copy>

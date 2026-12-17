@@ -216,4 +216,28 @@ describe("host monitor settings card", () => {
     expect(save).toHaveBeenCalledWith({ externalVolumeUuid: null, externalLabel: null });
     expect(visible(tree)).toContain("Selected: Drive A");
   });
+
+  it("offers a reset action when the saved host monitor document is invalid", async () => {
+    const reset = vi.fn(async () => true);
+    const invalid = {
+      status: "invalid",
+      error: "Unknown field",
+      saving: false,
+      saveError: null,
+      save: vi.fn(async () => true),
+      reset,
+      reload: vi.fn(async () => {}),
+    } as unknown as HostMonitorSettingsState;
+    const tree = harness.current.render(() =>
+      HostMonitorSettingsCard({ state: invalid, save: vi.fn(async () => true), colors: COLORS }));
+    const nodes = elements(tree);
+    expect(visible(tree)).toContain("Saved host monitor settings are invalid: Unknown field");
+    expect(action(nodes, "Off")!.props.disabled).toBe(true);
+    expect(action(nodes, "On")!.props.disabled).toBe(true);
+    const resetAction = action(nodes, "Reset invalid host monitor settings to defaults");
+    expect(resetAction).toBeTruthy();
+    (resetAction!.props.onPress as () => void)();
+    await flush();
+    expect(reset).toHaveBeenCalledTimes(1);
+  });
 });

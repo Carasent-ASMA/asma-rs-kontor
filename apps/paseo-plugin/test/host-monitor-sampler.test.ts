@@ -39,6 +39,7 @@ interface Scenario {
   readIoregGate?: Promise<void>;
   infoGate?: Promise<void>;
   systemInfoGate?: Promise<void>;
+  vmStatGate?: Promise<void>;
 }
 
 function capacityValue(total: number, used: number, available: number, label: string, apfsContainer: boolean) {
@@ -148,6 +149,7 @@ function setup(state: Scenario) {
     }),
     readVmStat: vi.fn(async () => {
       calls.vmStat += 1;
+      if (state.vmStatGate) await state.vmStatGate;
       return VM_STAT;
     }),
     readMacPressure: vi.fn(async () => "normal" as const),
@@ -210,6 +212,35 @@ describe("host monitor sampler lifecycle", () => {
     const stats = await sampler.read();
     expect(stats.enabled).toBe(true);
     expect(stats.externalDisk.state).toBe("online");
+    sampler.stop();
+  });
+
+  it("does not expose unrendered host metadata or the internal sample interval", async () => {
+    const { sampler } = setup(scenario({ settings: { enabled: false, externalVolumeUuid: null, externalLabel: null } }));
+    const stats = await sampler.read();
+    expect(stats).not.toHaveProperty("platform");
+    expect(stats).not.toHaveProperty("cpuModel");
+    expect(stats).not.toHaveProperty("sampleIntervalMs");
+    expect(stats.current).toBeNull();
+    sampler.stop();
+  });
+
+  it("reports no current CPU sample until the first sample completes", async () => {
+    let releaseMemory!: () => void;
+    const state = scenario({
+      settings: { enabled: true, externalVolumeUuid: null, externalLabel: null },
+      vmStatGate: new Promise<void>((resolve) => { releaseMemory = resolve; }),
+    });
+    const { sampler } = setup(state);
+    const first = await sampler.read();
+    expect(first.enabled).toBe(true);
+    expect(first.current).toBeNull();
+    expect(first.cpuHistory).toEqual([]);
+    releaseMemory();
+    await flush();
+    const measured = await sampler.read();
+    expect(measured.current).not.toBeNull();
+    expect(measured.cpuHistory).toHaveLength(1);
     sampler.stop();
   });
 });
@@ -624,6 +655,133 @@ describe("host monitor sampler disks and rates", () => {
     stats = await sampler.read();
     expect(stats.diskIoHistory.at(-1)?.systemReadMibPerSec).toBe(1);
     sampler.stop();
+  });
+
+  it("timestamps throughput at the ioreg counter read, not the sample tick start", async () => {
+    let releaseFirst!: () => void;
+    const state = scenario({
+      settings: { enabled: true, externalVolumeUuid: null, externalLabel: null },
+      systemRead: 0,
+      readIoregGate: new Promise<void>((resolve) => { releaseFirst = resolve; }),
+    });
+    const { sampler } = setup(state);
+    await sampler.read();
+    await flush();
+    // The first sample started at t=0 but its ioreg read returned at t=4 s.
+    await vi.advanceTimersByTimeAsync(4000);
+    state.systemRead = 4 * 1024 * 1024;
+    releaseFirst();
+    await settle(60);
+    state.readIoregGate = undefined;
+    state.systemRead = 8 * 1024 * 1024;
+    await vi.advanceTimersByTimeAsync(2000);
+    await settle(60);
+    const stats = await sampler.read();
+    expect(stats.diskIoHistory.at(-1)?.systemReadMibPerSec).toBe(2);
+    sampler.stop();
+  });
+
+  it("does not start a disk command for an in-flight sample after disable or a drive switch", async () => {
+    let releaseDisabled!: () => void;
+    const disabledState = scenario({
+      readIoregGate: new Promise<void>((resolve) => { releaseDisabled = resolve; }),
+    });
+    const disabled = setup(disabledState);
+    await disabled.sampler.read();
+    await flush();
+    disabledState.settings = { enabled: false, externalVolumeUuid: UUID_A, externalLabel: null };
+    await disabled.sampler.refresh();
+    const disabledInfoCalls = disabled.calls.info.length;
+    releaseDisabled();
+    await settle(60);
+    expect(disabled.calls.info).toHaveLength(disabledInfoCalls);
+    disabled.sampler.stop();
+
+    let releaseSwitched!: () => void;
+    const switchState = scenario({
+      list: externalList([
+        { uuid: UUID_A, name: "External A", mount: EXT_A_MOUNT },
+        { uuid: UUID_B, name: "External B", mount: EXT_B_MOUNT },
+      ]),
+      readIoregGate: new Promise<void>((resolve) => { releaseSwitched = resolve; }),
+    });
+    const switched = setup(switchState);
+    await switched.sampler.read();
+    await flush();
+    switchState.settings = { enabled: true, externalVolumeUuid: UUID_B, externalLabel: "Drive B" };
+    await switched.sampler.refresh();
+    await flush();
+    const switchedInfoCalls = switched.calls.info.length;
+    releaseSwitched();
+    await settle(60);
+    expect(switched.calls.info).toHaveLength(switchedInfoCalls);
+    switched.sampler.stop();
+  });
+
+  it("retries a transient system disk info failure once near-term", async () => {
+    const systemInfo = scenario().systemInfo;
+    const state = scenario({
+      settings: { enabled: true, externalVolumeUuid: null, externalLabel: null },
+      systemInfo: null,
+    });
+    const { sampler, calls } = setup(state);
+    await sampler.read();
+    await flush();
+    let stats = await sampler.read();
+    expect(stats.systemDisk).toMatchObject({ label: "Internal SSD", totalBytes: 1_000_000_000 });
+    expect(calls.info.filter((mount) => mount === "/")).toHaveLength(1);
+
+    state.systemInfo = systemInfo;
+    state.systemRead = 4 * 1024 * 1024;
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle(60);
+    expect(calls.info.filter((mount) => mount === "/")).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle(60);
+    state.systemRead = 8 * 1024 * 1024;
+    await vi.advanceTimersByTimeAsync(2000);
+    await settle(60);
+    stats = await sampler.read();
+    expect(stats.diskIoHistory.at(-1)?.systemReadMibPerSec).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(60);
+    expect(calls.info.filter((mount) => mount === "/")).toHaveLength(2);
+    sampler.stop();
+  });
+
+  it("retries a transient system capacity failure once and bounds the retry", async () => {
+    const state = scenario({ settings: { enabled: true, externalVolumeUuid: null, externalLabel: null } });
+    const capacity = state.capacity["/"]!;
+    state.capacity["/"] = null;
+    const { sampler, calls } = setup(state);
+    await sampler.read();
+    await flush();
+    let stats = await sampler.read();
+    expect(stats.systemDisk.totalBytes).toBe(0);
+    expect(calls.info.filter((mount) => mount === "/")).toHaveLength(1);
+    expect(calls.capacity.filter((mount) => mount === "/")).toHaveLength(1);
+
+    state.capacity["/"] = capacity;
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle(60);
+    stats = await sampler.read();
+    expect(stats.systemDisk).toMatchObject({ totalBytes: 1_000_000_000, availableBytes: 600_000_000 });
+    expect(calls.info.filter((mount) => mount === "/")).toHaveLength(2);
+    expect(calls.capacity.filter((mount) => mount === "/")).toHaveLength(2);
+    sampler.stop();
+
+    const persistent = scenario({ settings: { enabled: true, externalVolumeUuid: null, externalLabel: null } });
+    persistent.capacity["/"] = null;
+    const second = setup(persistent);
+    await second.sampler.read();
+    await flush();
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(60);
+    expect(second.calls.info.filter((mount) => mount === "/")).toHaveLength(2);
+    expect(second.calls.capacity.filter((mount) => mount === "/")).toHaveLength(2);
+    expect((await second.sampler.read()).systemDisk.totalBytes).toBe(0);
+    second.sampler.stop();
   });
 
   it("does not overlap in-flight samples and does not restart after stop", async () => {
