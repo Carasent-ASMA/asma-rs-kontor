@@ -1089,7 +1089,7 @@ describe("takeover apply", () => {
 
   it("does not release a successor whose exact route, supervisor, persona, checkout, protected scope or summary differs", async () => {
     for (const difference of ["route", "supervisor", "persona", "checkout", "task label", "ticket label", "epic label",
-      "kontor label", "workflow label", "title.auto label", "summary"]) {
+      "kontor label", "workflow label", "title.auto label", "summary", "background"]) {
       const h = await host(), ref = h.client.agents.ref;
       let reads = 0;
       h.client.agents.ref = (id) => {
@@ -1108,11 +1108,14 @@ describe("takeover apply", () => {
             if (difference === "workflow label") found.agent.labels = { ...found.agent.labels, workflow: "kontor" };
             if (difference === "title.auto label") found.agent.labels = { ...found.agent.labels, "title.auto": "manual" };
             if (difference === "summary") h.timelines.set(id, []);
+            if (difference === "background") found.agent.background = true;
           }
           return found;
         } };
       };
-      expect(await h.apply(await h.ready()), difference).toMatchObject({ state: "partial", phase: "verify", next: "none" });
+      const result = await h.apply(await h.ready());
+      expect(result, difference).toMatchObject({ state: "partial", phase: "verify", next: "none" });
+      if (difference === "background") expect(result.message, difference).toContain("background session");
       expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length], difference).toEqual([1, 1, 0]);
     }
   });
@@ -1547,6 +1550,19 @@ describe("takeover apply", () => {
       expect(await h.service.check(review.reviewId)).toEqual(await h.service.check(review.reviewId));
       expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
     }
+  });
+
+  it("does not resend a background successor's continuation from Check after a lost release reply", async () => {
+    const h = await host(), ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => { const handle = ref(id); return { ...handle, send: async (...args) => { await handle.send(...args); throw new Error("lost reply"); } }; };
+    const review = await h.ready();
+    expect(await h.apply(review)).toMatchObject({ state: "uncertain", phase: "release", next: "check" });
+    h.agents.set("successor-1", { ...h.agents.get("successor-1")!, background: true });
+    const checked = await h.service.check(review.reviewId);
+    expect(checked, checked.message).toMatchObject({ state: "partial", phase: "release", next: "none", message: expect.stringContaining("background session") });
+    expect(await h.service.check(review.reviewId)).toEqual(checked);
+    expect(await h.apply(review)).toEqual(checked);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
 });
 
@@ -2994,6 +3010,254 @@ describe("created and promoted lead refresh under supported takeover", () => {
     return { h, sourceId: predecessor.id };
   }
 
+  async function promotionRecords(h: Awaited<ReturnType<typeof host>>) {
+    const dir = join(h.createRoot, "promotion-v1");
+    const names = (await readdir(dir)).filter((name) => name.endsWith(".json")).sort();
+    return Promise.all(names.map(async (name) => promotionRecordSchema.parse(JSON.parse(await readFile(join(dir, name), "utf8")))));
+  }
+
+  it("refuses a background successor at creation readback before canonical transfer or continuation", async () => {
+    const { h, sourceId } = await productionSeat("unchanged");
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    const promotionBefore = await promotionRecords(h);
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const workspaceRef = h.client.workspaces.ref;
+    h.client.workspaces.ref = (id) => {
+      const workspace = workspaceRef(id);
+      return { ...workspace, agents: { create: async (input) => {
+        const made = await workspace.agents.create(input);
+        Object.assign(h.agents.get(made.id)!, { background: true });
+        return made;
+      } } };
+    };
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "partial", phase: "create", next: "none",
+      successor: { requestId: review.successor!.requestId, agentId: expect.any(String) } });
+    expect(result.message).toContain("Background reads true");
+    const successorId = result.successor!.agentId!;
+    expect(h.agents.get(successorId)?.background).toBe(true);
+    expect([...h.agents.values()].filter((entry) => entry.labels?.[TAKEOVER_PREDECESSOR_LABEL] === sourceId).map((entry) => entry.id)).toEqual([successorId]);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+    expect(await promotionRecords(h)).toEqual(promotionBefore);
+    expect((await h.deps.create.record(review.successor!.requestId))?.outcome).toMatchObject({ state: "differences", agentId: successorId, differences: ["Background reads true."] });
+    expect(await h.apply(review)).toEqual(result);
+    expect(await h.service.check(review.reviewId)).toEqual(result);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+    expect(await promotionRecords(h)).toEqual(promotionBefore);
+  });
+
+  it("releases a promoted successor when the host snapshot explicitly reports foreground false", async () => {
+    const { h, sourceId } = await productionSeat("unchanged");
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const workspaceRef = h.client.workspaces.ref;
+    h.client.workspaces.ref = (id) => {
+      const workspace = workspaceRef(id);
+      return { ...workspace, agents: { create: async (input) => {
+        const made = await workspace.agents.create(input);
+        Object.assign(h.agents.get(made.id)!, { background: false });
+        return made;
+      } } };
+    };
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "succeeded", phase: "done" });
+    const successorId = result.successor!.agentId!;
+    expect(h.agents.get(successorId)).toMatchObject({ background: false, title: review.successor!.title });
+    expect((await promotionRecords(h)).map((entry) => entry.agentId)).toContain(successorId);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]! + 1]);
+  });
+
+  it("refuses background drift after creation readback on successor verification before canonical transfer or continuation", async () => {
+    const { h, sourceId } = await productionSeat("unchanged");
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    const promotionBefore = await promotionRecords(h);
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const ref = h.client.agents.ref;
+    let reads = 0;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, refresh: async () => {
+        const found = await handle.refresh();
+        if (id !== sourceId && id.startsWith("successor-") && found && ++reads > 1) Object.assign(found.agent, { background: true });
+        return found;
+      } };
+    };
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "partial", phase: "verify", next: "none",
+      successor: { requestId: review.successor!.requestId, agentId: expect.any(String) } });
+    expect(result.message).toContain("background session");
+    const successorId = result.successor!.agentId!;
+    expect(h.agents.get(successorId)?.background).toBe(true);
+    expect((await h.deps.create.record(review.successor!.requestId))?.outcome).toMatchObject({ state: "verified", agentId: successorId });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+    expect(await promotionRecords(h)).toEqual(promotionBefore);
+    expect(await h.apply(review)).toEqual(result);
+    expect(await h.service.check(review.reviewId)).toEqual(result);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+    expect(await promotionRecords(h)).toEqual(promotionBefore);
+  });
+
+  it("refuses background drift during the bootstrap wait before canonical transfer or continuation", async () => {
+    const { h, sourceId } = await productionSeat("unchanged");
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    const promotionBefore = await promotionRecords(h);
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const workspaceRef = h.client.workspaces.ref;
+    h.client.workspaces.ref = (id) => {
+      const workspace = workspaceRef(id);
+      return { ...workspace, agents: { create: async (input) => {
+        const made = await workspace.agents.create(input);
+        const value = h.agents.get(made.id)!;
+        h.agents.set(made.id, { ...value, status: "running" });
+        return made;
+      } } };
+    };
+    const ref = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = ref(id);
+      return { ...handle, waitForFinish: async () => {
+        if (id !== sourceId && id.startsWith("successor-")) {
+          const value = h.agents.get(id)!;
+          h.agents.set(id, { ...value, background: true, status: "idle" });
+        }
+        return handle.waitForFinish();
+      } };
+    };
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "partial", phase: "verify", next: "none",
+      successor: { requestId: review.successor!.requestId, agentId: expect.any(String) } });
+    expect(result.message).toContain("background session after its bootstrap turn");
+    const successorId = result.successor!.agentId!;
+    expect(h.agents.get(successorId)?.background).toBe(true);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+    expect(await promotionRecords(h)).toEqual(promotionBefore);
+    expect(await h.apply(review)).toEqual(result);
+    expect(await h.service.check(review.reviewId)).toEqual(result);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+    expect(await promotionRecords(h)).toEqual(promotionBefore);
+  });
+
+  it.each(["current", "after-bootstrap", "placement"] as const)(
+    "refuses background drift on the later successor %s snapshot before canonical transfer or continuation",
+    async (stage) => {
+      const { h, sourceId } = await productionSeat("unchanged");
+      const review = await h.ready(sourceId);
+      expect(review.state, review.message).toBe("ready");
+      const promotionBefore = await promotionRecords(h);
+      const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+      if (stage === "after-bootstrap") {
+        const workspaceRef = h.client.workspaces.ref;
+        h.client.workspaces.ref = (id) => {
+          const workspace = workspaceRef(id);
+          return { ...workspace, agents: { create: async (input) => {
+            const made = await workspace.agents.create(input);
+            const value = h.agents.get(made.id)!;
+            h.agents.set(made.id, { ...value, status: "running" });
+            return made;
+          } } };
+        };
+        const handleRef = h.client.agents.ref;
+        h.client.agents.ref = (id) => {
+          const handle = handleRef(id);
+          return { ...handle, waitForFinish: async () => {
+            if (id !== sourceId && id.startsWith("successor-")) {
+              const value = h.agents.get(id)!;
+              h.agents.set(id, { ...value, status: "idle" });
+            }
+            return handle.waitForFinish();
+          } };
+        };
+      }
+      const targetRead = stage === "current" ? 3 : stage === "after-bootstrap" ? 5 : 4;
+      const ref = h.client.agents.ref;
+      let reads = 0;
+      h.client.agents.ref = (id) => {
+        const handle = ref(id);
+        return { ...handle, refresh: async () => {
+          const found = await handle.refresh();
+          if (id !== sourceId && id.startsWith("successor-") && found && ++reads === targetRead) Object.assign(found.agent, { background: true });
+          return found;
+        } };
+      };
+      const result = await h.apply(review);
+      expect(result, result.message).toMatchObject({ state: "partial", phase: "verify", next: "none",
+        successor: { requestId: review.successor!.requestId, agentId: expect.any(String) } });
+      expect(result.message).toContain("background session");
+      const successorId = result.successor!.agentId!;
+      expect(h.agents.get(successorId)?.background).toBe(true);
+      expect([...h.agents.values()].filter((entry) => entry.labels?.[TAKEOVER_PREDECESSOR_LABEL] === sourceId).map((entry) => entry.id)).toEqual([successorId]);
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+      expect(await promotionRecords(h)).toEqual(promotionBefore);
+      expect(await h.apply(review)).toEqual(result);
+      expect(await h.service.check(review.reviewId)).toEqual(result);
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+      expect(await promotionRecords(h)).toEqual(promotionBefore);
+    }
+  );
+
+  it.each(["before creation readback", "after creation readback"] as const)(
+    "refuses background drift on Check replay %s after a lost creation reply without duplicate effects or canonical transfer",
+    async (when) => {
+      const { h, sourceId } = await productionSeat("unchanged");
+      const review = await h.ready(sourceId);
+      expect(review.state, review.message).toBe("ready");
+      const promotionBefore = await promotionRecords(h);
+      const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+      if (when === "before creation readback") {
+        const workspaceRef = h.client.workspaces.ref;
+        h.client.workspaces.ref = (id) => {
+          const workspace = workspaceRef(id);
+          return { ...workspace, agents: { create: async (input) => {
+            const made = await workspace.agents.create(input);
+            Object.assign(h.agents.get(made.id)!, { background: true });
+            return made;
+          } } };
+        };
+      }
+      const original = h.deps.create.createSeat;
+      let lost = false;
+      h.deps.create = { ...h.deps.create, createSeat: async (requestId, build) => {
+        const created = await original(requestId, build);
+        if (!lost && created.agentId) {
+          lost = true;
+          if (when === "after creation readback") Object.assign(h.agents.get(created.agentId)!, { background: true });
+          throw new Error("connection reset after creation");
+        }
+        return created;
+      } };
+      const applied = await h.apply(review);
+      expect(applied, applied.message).toMatchObject({ state: "uncertain", phase: "create", next: "check" });
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+      const checked = await h.service.check(review.reviewId);
+      if (when === "before creation readback") {
+        expect(checked, checked.message).toMatchObject({ state: "partial", phase: "create", next: "none",
+          successor: { requestId: review.successor!.requestId, agentId: expect.any(String) } });
+        expect(checked.message).toContain("Background reads true");
+      } else {
+        expect(checked, checked.message).toMatchObject({ state: "partial", phase: "verify", next: "none",
+          successor: { requestId: review.successor!.requestId, agentId: expect.any(String) } });
+        expect(checked.message).toContain("background session");
+      }
+      const successorId = checked.successor!.agentId!;
+      expect(h.agents.get(successorId)?.background).toBe(true);
+      expect((await h.deps.create.record(review.successor!.requestId))?.outcome).toMatchObject(
+        when === "before creation readback"
+          ? { state: "differences", agentId: successorId, differences: ["Background reads true."] }
+          : { state: "verified", agentId: successorId });
+      expect([...h.agents.values()].filter((entry) => entry.labels?.[TAKEOVER_PREDECESSOR_LABEL] === sourceId).map((entry) => entry.id)).toEqual([successorId]);
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+      expect(await promotionRecords(h)).toEqual(promotionBefore);
+      expect(await h.service.check(review.reviewId)).toEqual(checked);
+      expect(await h.apply(review)).toEqual(checked);
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]!]);
+      expect(await promotionRecords(h)).toEqual(promotionBefore);
+    }
+  );
+
   it.each(variations)("refreshes a real created and promoted lead after %s with the current prompt and preserved identity", async variation => {
     const { h, sourceId } = await productionSeat(variation);
     const source = h.agents.get(sourceId)!;
@@ -3448,6 +3712,28 @@ describe("created and promoted lead refresh under supported takeover", () => {
     const records = await Promise.all(names.map(async (name) => JSON.parse(await readFile(join(h.createRoot, "promotion-v1", name), "utf8"))));
     expect(records.some((record) => record.agentId === secondSuccessor.id && record.epic === "ASMA-100" && record.state === "promoted")).toBe(true);
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([2, 2, 2]);
+    expect(await h.fence()).toEqual([]);
+  });
+
+  it("refuses a second takeover when the verified bound c978 root carries an unconfirmed protected task", async () => {
+    const keyedTitle = "LSA • ASMA-100 • Route review";
+    const { h, predecessor, successor } = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM",
+      liveLabels: { epic: "ASMA-100", "title.auto": keyedTitle } });
+    const promotionDir = join(h.createRoot, "promotion-v1");
+    const records = await Promise.all((await readdir(promotionDir)).filter((name) => name.endsWith(".json"))
+      .map(async (name) => promotionRecordSchema.parse(JSON.parse(await readFile(join(promotionDir, name), "utf8")))));
+    expect(records).toContainEqual(expect.objectContaining({ agentId: predecessor.id, canonicalAgentId: predecessor.id,
+      epic: "ASMA-100", state: "promoted", persona: expect.objectContaining({ effective: "kontor-lsa-adhoc@c9784085c889" }) }));
+    const root = h.agents.get(predecessor.id)!;
+    h.agents.set(root.id, { ...root, labels: { ...root.labels, task: "ASMA-999" } });
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const review = await h.ready(successor.id);
+    expect(review.state, review.message).toBe("refused");
+    expect(review.digest).toBeNull();
+    expect(review.message).toMatch(/historical predecessor's live protected labels do not match its verified receipt/i);
+    expect(review.message).toMatch(/Reconcile the verified upgrade chain/i);
+    expect(review.message).toMatch(/nothing was retired/i);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
     expect(await h.fence()).toEqual([]);
   });
 

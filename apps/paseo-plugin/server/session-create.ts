@@ -454,7 +454,7 @@ export function deskProjects(workspaces: readonly PaseoWorkspace[]): CreateOptio
 
 export { createProviders };
 
-/** Each requested field the host's readback does not show; empty when it matches. */
+/** Each requested field or required creation state the host's readback does not show; empty when it matches. */
 export function readbackDifferences(agent: Agent, request: CreateRecord["request"]): string[] {
   const differences: string[] = [];
   if (agent.title !== request.title) differences.push(`Title reads “${agent.title ?? "none"}”.`);
@@ -477,6 +477,8 @@ export function readbackDifferences(agent: Agent, request: CreateRecord["request
     if (feature?.value !== value) differences.push(`${feature?.label ?? key} reads ${feature?.value ?? "not reported yet"}.`);
   }
   if (agent.archivedAt) differences.push("Already archived.");
+  // Host snapshots report `background` as an optional boolean; absence and false are foreground.
+  if (agent.background) differences.push("Background reads true.");
   return differences;
 }
 

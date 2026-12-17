@@ -1548,11 +1548,15 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (agent.pendingPermissions.length) return "The predecessor is waiting for input after retirement. No successor task is released.";
     return null;
   }
-  /** What the successor's readback leaves unverified; null when its route, checkout, supervisor, persona and summary match. */
+  /** Host snapshots report `background` as an optional boolean; absence and false are foreground. */
+  const backgroundProblem = (agent: Pick<Agent, "background">): string | null => agent.background ? "it is a background session" : null;
+  /** What the successor's readback leaves unverified; null when its foreground state, route, checkout, supervisor, persona and summary match. */
   async function verify(spec: SeatCreateSpec, id: string, predecessor: string, beforeRelease = true): Promise<string | null> {
     if (id === predecessor) return "it reads back as the predecessor";
     const agent = await exact(id);
     if (!agent) return "it could not be read back";
+    const background = backgroundProblem(agent);
+    if (background) return background;
     const page = await client.agents.ref(id).timeline.refetch({ direction: "tail", limit: SUCCESSOR_BOOTSTRAP_TIMELINE_LIMIT }).catch(() => null);
     const entries = page && !("error" in page && page.error) ? page.entries : null;
     const newestUser = entries ? [...entries].reverse().find((entry) => entry.item.type === "user_message") : null;
@@ -1570,6 +1574,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
   /** Null when the successor is created and verified; otherwise the outcome that stops before its task is released. */
   async function afterCreate(record: TakeoverRecord, spec: SeatCreateSpec, created: CreateOutcome): Promise<TakeoverOutcome | null> {
     const named = { requestId: spec.requestId, agentId: created.agentId, title: spec.title };
+    const backgroundRefusal = () => outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it is a background session, so its task was not released.`, named, "none");
     // Record the one successor identity before any verification, promotion or continuation work.
     if (created.agentId) {
       const recorded = await recordSuccessor(record, spec, created.agentId, "created");
@@ -1584,6 +1589,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (problem) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${problem}, so its task was not released.`, named, "none");
     const current = await exact(created.agentId);
     if (!current) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it could not be read back after verification, so its task was not released.`, named, "none");
+    if (backgroundProblem(current)) return backgroundRefusal();
     if (active(current)) {
       const finished = await client.agents.ref(created.agentId).waitForFinish(deps.bootstrapWaitMs ?? SUCCESSOR_BOOTSTRAP_WAIT_MS)
         .catch((error: unknown) => ({ status: "error" as const, final: null, error: errorText(error), lastMessage: null }));
@@ -1593,6 +1599,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       if (afterBootstrap) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${afterBootstrap} after its bootstrap turn, so its task was not released.`, named, "none");
       const afterWait = await exact(created.agentId);
       if (!afterWait) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it could not be read back after its bootstrap turn, so its task was not released.`, named, "none");
+      if (backgroundProblem(afterWait)) return backgroundRefusal();
       if (active(afterWait) || afterWait.pendingPermissions.length)
         return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it is still executing or waiting for input after its bootstrap turn, so its task was not released.`, named, "none");
     }
@@ -1601,6 +1608,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (promotion.state === "none") return null;
     const successor = await placement(client, created.agentId).catch(() => null);
     if (!successor) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but its exact placement could not be read back, so its task was not released.`, named, "none");
+    if (backgroundProblem(successor.agent)) return backgroundRefusal();
     const transfer = await transferPromotion(deps.promotionRoot, record.review.agentId, { agentId: created.agentId, native: successor.native,
       persona: successor.agent.labels?.persona ?? "" }, promotion.record.epic);
     return transfer ? outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${transfer} Its task was not released.`, named, "none") : null;

@@ -752,6 +752,20 @@ describe("new session create", () => {
     expect(await s.service.check(input.requestId)).toEqual(created);
   });
 
+  it("reports a background creation readback while accepting optional foreground false or absence", async () => {
+    for (const background of [true, false, undefined] as const) {
+      const s = await setup();
+      if (background !== undefined) s.setReadback({ background });
+      const input = request();
+      const created = await s.service.create(input);
+      if (background) {
+        expect(created).toMatchObject({ state: "differences", agentId: "agent-new", differences: ["Background reads true."] });
+        expect(await s.service.check(input.requestId)).toEqual(created);
+      } else expect(created, String(background)).toMatchObject({ state: "verified" });
+      expect(s.create).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("returns unknown when bootstrap delivery falls outside the tail read bound", async () => {
     const s = await setup({ timelineText: null, mirrorBootstrapOnTimeline: false });
     const revision: SummaryRevision = { summaryId: "00000000-0000-4000-8000-0000000000ee", revision: 1, sourceAgentId: "agent-src", sourceTitle: "Route",
@@ -1167,6 +1181,20 @@ describe("lead prompt routing and revision reissue", () => {
       expect(reissuePersona({ role: "LSA", persona, "title.auto": "LSA • ADHOC • Route review" }, "claude", { desk: "DESK • TICKETS", workspace: "ADAM", workspaceId: "wks-adam" }))
         .toHaveProperty("refused");
     });
+
+    it("refuses a legacy ADAM reissue whose epic mismatches the authoritative legacy binding", () => {
+      const place = { desk: "DESK • ADAM", workspace: "ADAM", workspaceId: "wks-adam" };
+      const persona = personaVersion("lsa-ad-hoc", true);
+      const keyed = { role: "LSA", epic: "ASMA-100", persona, "title.auto": "LSA • ASMA-100 • Route review" };
+      const lineage = (epic: string | null) => ({ legacyAdamPlacement: { epic } });
+      expect(reissuePersona(keyed, "claude", place, lineage("ASMA-100"))).toMatchObject({ supported: true, version: personaVersion("lsa-ad-hoc", true) });
+      expect(reissuePersona(keyed, "claude", place, lineage("ASMA-200"))).toHaveProperty("refused");
+      expect(reissuePersona(keyed, "claude", place, lineage(null))).toHaveProperty("refused");
+      expect(reissuePersona({ role: "LSA", persona, "title.auto": "LSA • ADHOC • Route review" }, "claude", place, lineage("ASMA-100")))
+        .toMatchObject({ supported: true, version: personaVersion("lsa-ad-hoc", true) });
+      expect(reissuePersona({ role: "LSA", persona, "title.auto": "LSA • ADHOC • Route review", epic: "ASMA-200" }, "claude", place, lineage("ASMA-100")))
+        .toHaveProperty("refused");
+    });
   });
 });
 
@@ -1203,6 +1231,8 @@ describe("verified creation protected scope and historical receipts", () => {
     expect(readbackDifferences(live(), { ...req, labels: { ...labels, task: "ASMA-999" } }).join(" ")).toContain("Label task reads missing");
     expect(readbackDifferences(live({}, { task: "ASMA-999" }), { ...req, labels: { ...labels, task: "ASMA-999" } })).toEqual([]);
     expect(readbackDifferences(live({ labels: { role: "LSA" } }), req).join(" ")).toContain("Label title.auto reads missing");
+    expect(readbackDifferences(live({ background: true }), req)).toEqual(["Background reads true."]);
+    expect(readbackDifferences(live({ background: false }), req)).toEqual([]);
   });
 
   it("refuses unexpected protected fields and labels at the provenance input boundary", async () => {
@@ -1223,6 +1253,8 @@ describe("verified creation protected scope and historical receipts", () => {
       const changed = { ...current, labels: { ...current.labels, [key]: value } };
       expect(await reconciledCreationReadback(root, record, changed), key).toHaveProperty("refused");
     }
+    expect(await reconciledCreationReadback(root, record, { ...current, background: true })).toHaveProperty("refused");
+    expect(await reconciledCreationReadback(root, record, { ...current, background: false })).toHaveProperty("request");
   });
 
   type Shape = "adam-v1" | "role-v1" | "role-v2";

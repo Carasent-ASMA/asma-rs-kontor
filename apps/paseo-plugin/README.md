@@ -1287,7 +1287,11 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   `ticket`, `title.auto`, `persona`, `create.request`, `orchestration`,
   `workflow`, `paseo.parent-agent-id`, `supervisor`, `write.scope` and every
   `kontor.*`; presence and value are checked in both directions at creation
-  readback, apply preflight and successor readback. Unexpected protected
+  readback, apply preflight and successor readback. A session whose host
+  snapshot reports `background: true` — including verified bound or promoted
+  leads — is refused at creation readback, source reconciliation and every
+  successor readback before canonical transfer or task release; an absent or
+  false optional flag is foreground. Unexpected protected
   labels or protected top-level creation fields fail closed before any task
   effect. Harmless host metadata (for example repeated takeover routing or
   parent-server keys) is tolerated only as unprotected extra metadata and is
