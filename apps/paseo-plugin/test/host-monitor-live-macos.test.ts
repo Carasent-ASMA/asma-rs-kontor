@@ -20,7 +20,7 @@ import { startHostMonitorSampler } from "../server/host-monitor/sampler";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitFor<T>(read: () => Promise<T>, done: (value: T) => boolean, timeoutMs = 6000): Promise<T> {
+async function waitFor<T>(read: () => Promise<T>, done: (value: T) => boolean, timeoutMs = 10_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   let value = await read();
   while (!done(value) && Date.now() < deadline) {
@@ -49,7 +49,7 @@ describe.runIf(process.platform === "darwin")("live macOS host monitor commands"
 
     const pressure = await readMacPressure();
     expect(["normal", "warning", "critical", null]).toContain(pressure);
-    expect(MAC_COMMAND_TIMEOUT_MS).toBe(1500);
+    expect(MAC_COMMAND_TIMEOUT_MS).toBe(5000);
   });
 
   it("reads real IOBlockStorageDriver counters and maps them to whole-disk keys", async () => {
@@ -113,11 +113,25 @@ describe.runIf(process.platform === "darwin")("live macOS host monitor commands"
       expect(settled.externalDisk.label).toBe("Fixture Label");
       expect(settled.externalDisk.totalBytes).toBeGreaterThan(0);
       expect(settled.externalDisk.availableBytes).toBeGreaterThanOrEqual(0);
-      // A second series sample must appear after the 2 s interval, with finite or null rates.
+      // A second series sample must appear after the 2 s interval, with both system and
+      // external read/write rates observed and all history values finite or null.
       const sampled = await waitFor(
         () => sampler.read(),
-        (stats) => stats.cpuHistory.length >= 2 && stats.diskIoHistory.length >= 2,
+        (stats) => {
+          const latest = stats.diskIoHistory[stats.diskIoHistory.length - 1];
+          return stats.cpuHistory.length >= 2
+            && stats.diskIoHistory.length >= 2
+            && latest?.systemReadMibPerSec != null
+            && latest.systemWriteMibPerSec != null
+            && latest.externalReadMibPerSec != null
+            && latest.externalWriteMibPerSec != null;
+        },
       );
+      const latest = sampled.diskIoHistory[sampled.diskIoHistory.length - 1]!;
+      expect(latest.systemReadMibPerSec).not.toBeNull();
+      expect(latest.systemWriteMibPerSec).not.toBeNull();
+      expect(latest.externalReadMibPerSec).not.toBeNull();
+      expect(latest.externalWriteMibPerSec).not.toBeNull();
       for (const sample of sampled.diskIoHistory) {
         for (const rate of [
           sample.systemReadMibPerSec,
@@ -131,5 +145,5 @@ describe.runIf(process.platform === "darwin")("live macOS host monitor commands"
     } finally {
       sampler.stop();
     }
-  }, 15_000);
+  }, 25_000);
 });

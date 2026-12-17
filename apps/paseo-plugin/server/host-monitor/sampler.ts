@@ -55,6 +55,10 @@ export interface HostMonitorSampler {
 }
 
 type InventoryState = "unknown" | "ok" | "failed";
+type DiskRefreshOutcome = "done" | "retry";
+
+const DISK_RETRY_DELAY_MS = 1000;
+const MAX_DISK_RETRY_ATTEMPTS = 1;
 
 function trimHistory<T>(history: T[]): void {
   if (history.length > HISTORY_LENGTH) history.shift();
@@ -118,6 +122,7 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
 
   let timer: ReturnType<typeof setInterval> | null = null;
   let diskTimer: ReturnType<typeof setInterval> | null = null;
+  let diskRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let settingsRefresh: Promise<void> | null = null;
   let settingsRefreshPending = false;
   let samplePromise: Promise<void> | null = null;
@@ -125,9 +130,15 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
   let diskRefreshPending = false;
   let selectionGeneration = 0;
 
+  function clearDiskRetryTimer(): void {
+    if (diskRetryTimer) clearTimeout(diskRetryTimer);
+    diskRetryTimer = null;
+  }
+
   function stopTimers(): void {
     if (timer) clearInterval(timer);
     if (diskTimer) clearInterval(diskTimer);
+    clearDiskRetryTimer();
     timer = null;
     diskTimer = null;
   }
@@ -200,6 +211,7 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
     externalLabel = nextLabel;
 
     if (uuidChanged) {
+      clearDiskRetryTimer();
       selectionGeneration += 1;
       externalUuid = nextUuid;
       externalReadRate.reset();
@@ -269,57 +281,8 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
     return { ok: true, volumes: parseDiskutilExternalList(json) };
   }
 
-  async function refreshExternalDisk(inventoryOk: boolean, generation: number): Promise<void> {
-    if (!externalUuid) {
-      externalDisk = emptyExternal("unselected");
-      return;
-    }
-    const selectedUuid = externalUuid;
-    const label = labelFor(selectedUuid, externalLabel, externalDisk.label);
-    const stillCurrent = () => !disposed && enabled && generation === selectionGeneration && externalUuid === selectedUuid;
-    if (!inventoryOk) {
-      // Discovery failed; keep the last measurement but never present it as current and online.
-      if (stillCurrent()) externalDisk = { ...externalDisk, label, state: "unavailable" };
-      return;
-    }
-    const volume = findVolumeByUuid(volumeInventory, selectedUuid);
-    if (!volume || !volume.mountPoint) {
-      if (stillCurrent()) externalDisk = { ...externalDisk, label, state: "offline" };
-      return;
-    }
-    const info = await commands.plistCommand(["info", "-plist", volume.mountPoint]);
-    if (!stillCurrent()) return;
-    const validation = validateExternalMountInfo(info, selectedUuid, volume.mountPoint);
-    if (!validation.ok) {
-      if (stillCurrent()) externalDisk = { ...externalDisk, label, state: "unavailable" };
-      return;
-    }
-    const capacity = await commands.readMountCapacity(volume.mountPoint, label, validation.info.apfs);
-    if (!stillCurrent()) return;
-    if (!capacity) {
-      if (stillCurrent()) externalDisk = { ...externalDisk, label, state: "unavailable" };
-      return;
-    }
-    externalDisk = { ...capacity, label, state: "online" };
-  }
-
-  async function refreshDisks(generation: number): Promise<void> {
-    if (disposed || !enabled) return;
+  async function refreshSystemDisk(generation: number): Promise<void> {
     const stillCurrent = () => !disposed && enabled && generation === selectionGeneration;
-    if (!isMac) {
-      const capacity = await commands.readMountCapacity("/", systemLabel, false);
-      if (stillCurrent() && capacity) systemDisk = capacity;
-      return;
-    }
-    const inventory = await loadExternalInventory();
-    if (!stillCurrent()) return;
-    if (inventory.ok) {
-      volumeInventory = inventory.volumes;
-      inventoryState = "ok";
-    } else {
-      inventoryState = "failed";
-    }
-
     const systemInfo = await commands.plistCommand(["info", "-plist", systemMount]);
     if (!stillCurrent()) return;
     let systemApfs = true;
@@ -331,21 +294,99 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
     const systemCapacity = await commands.readMountCapacity(systemMount, systemLabel, systemApfs);
     if (!stillCurrent()) return;
     if (systemCapacity) systemDisk = systemCapacity;
-
-    await refreshExternalDisk(inventory.ok, generation);
   }
 
-  function runDiskRefresh(): Promise<void> {
+  async function refreshExternalDisk(inventoryOk: boolean, generation: number): Promise<DiskRefreshOutcome> {
+    if (!externalUuid) {
+      externalDisk = emptyExternal("unselected");
+      return "done";
+    }
+    const selectedUuid = externalUuid;
+    const label = labelFor(selectedUuid, externalLabel, externalDisk.label);
+    const stillCurrent = () => !disposed && enabled && generation === selectionGeneration && externalUuid === selectedUuid;
+    if (!inventoryOk) {
+      // Discovery failed; keep the last measurement but never present it as current and online.
+      if (stillCurrent()) externalDisk = { ...externalDisk, label, state: "unavailable" };
+      return "retry";
+    }
+    const volume = findVolumeByUuid(volumeInventory, selectedUuid);
+    if (!volume || !volume.mountPoint) {
+      if (stillCurrent()) externalDisk = { ...externalDisk, label, state: "offline" };
+      return "done";
+    }
+    const info = await commands.plistCommand(["info", "-plist", volume.mountPoint]);
+    if (!stillCurrent()) return "done";
+    const validation = validateExternalMountInfo(info, selectedUuid, volume.mountPoint);
+    if (!validation.ok) {
+      if (stillCurrent()) externalDisk = { ...externalDisk, label, state: "unavailable" };
+      // A timeout/unreadable response is transient; a mismatched identity is not.
+      return validation.reason === "unavailable" ? "retry" : "done";
+    }
+    const capacity = await commands.readMountCapacity(volume.mountPoint, label, validation.info.apfs);
+    if (!stillCurrent()) return "done";
+    if (!capacity) {
+      if (stillCurrent()) externalDisk = { ...externalDisk, label, state: "unavailable" };
+      return "retry";
+    }
+    externalDisk = { ...capacity, label, state: "online" };
+    return "done";
+  }
+
+  async function refreshDisks(generation: number): Promise<DiskRefreshOutcome> {
+    if (disposed || !enabled) return "done";
+    const stillCurrent = () => !disposed && enabled && generation === selectionGeneration;
+    if (!isMac) {
+      const capacity = await commands.readMountCapacity("/", systemLabel, false);
+      if (stillCurrent() && capacity) systemDisk = capacity;
+      return "done";
+    }
+    const inventory = await loadExternalInventory();
+    if (!stillCurrent()) return "done";
+    if (inventory.ok) {
+      volumeInventory = inventory.volumes;
+      inventoryState = "ok";
+    } else {
+      inventoryState = "failed";
+    }
+
+    // Run the system and external reads together so a slow system command never delays
+    // publishing the selected external drive's state.
+    const systemRefresh = refreshSystemDisk(generation).catch(() => {});
+    const [externalOutcome] = await Promise.all([
+      refreshExternalDisk(inventory.ok, generation),
+      systemRefresh,
+    ]);
+    return externalOutcome;
+  }
+
+  function scheduleDiskRetry(generation: number, attempt: number): void {
+    if (attempt >= MAX_DISK_RETRY_ATTEMPTS) return;
+    if (disposed || !enabled || generation !== selectionGeneration) return;
+    clearDiskRetryTimer();
+    diskRetryTimer = setTimeout(() => {
+      diskRetryTimer = null;
+      if (disposed || !enabled || generation !== selectionGeneration) return;
+      void runDiskRefresh(attempt + 1);
+    }, DISK_RETRY_DELAY_MS);
+  }
+
+  function runDiskRefresh(retryAttempt = 0): Promise<void> {
     if (disposed || !enabled) return Promise.resolve();
     if (diskPromise) {
       // A selection change during an in-flight refresh must run again for the new drive.
       diskRefreshPending = true;
       return diskPromise;
     }
+    if (retryAttempt === 0) clearDiskRetryTimer();
     const generation = selectionGeneration;
     diskRefreshPending = false;
+    let outcome: DiskRefreshOutcome = "done";
     diskPromise = refreshDisks(generation)
+      .then((result) => {
+        outcome = result;
+      })
       .catch(() => {
+        outcome = "retry";
         if (!disposed && enabled && externalUuid && generation === selectionGeneration) {
           externalDisk = {
             ...externalDisk,
@@ -356,9 +397,12 @@ export function startHostMonitorSampler(deps: HostMonitorSamplerDeps): HostMonit
       })
       .finally(() => {
         diskPromise = null;
-        if (diskRefreshPending && !disposed && enabled) {
-          diskRefreshPending = false;
-          void runDiskRefresh();
+        if (!disposed && enabled) {
+          if (outcome === "retry") scheduleDiskRetry(generation, retryAttempt);
+          if (diskRefreshPending) {
+            diskRefreshPending = false;
+            void runDiskRefresh();
+          }
         }
       });
     return diskPromise;

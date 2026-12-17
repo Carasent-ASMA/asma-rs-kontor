@@ -38,6 +38,7 @@ interface Scenario {
   ioregThrows?: boolean;
   readIoregGate?: Promise<void>;
   infoGate?: Promise<void>;
+  systemInfoGate?: Promise<void>;
 }
 
 function capacityValue(total: number, used: number, available: number, label: string, apfsContainer: boolean) {
@@ -125,7 +126,10 @@ function setup(state: Scenario) {
       }
       const mount = args[args.length - 1]!;
       calls.info.push(mount);
-      if (mount === "/") return state.systemInfo;
+      if (mount === "/") {
+        if (state.systemInfoGate) await state.systemInfoGate;
+        return state.systemInfo;
+      }
       if (state.externalInfoByMount && mount in state.externalInfoByMount) return state.externalInfoByMount[mount]!;
       if (mount === EXT_A_MOUNT) {
         if (state.infoGate) await state.infoGate;
@@ -437,6 +441,122 @@ describe("host monitor sampler disks and rates", () => {
     stats = await sampler.read();
     expect(stats.diskIoHistory.at(-1)?.externalReadMibPerSec).toBeNull();
     expect(stats.diskIoHistory.at(-1)?.externalWriteMibPerSec).toBeNull();
+    sampler.stop();
+  });
+
+  it("recovers from a transient external info timeout on the bounded near-term retry", async () => {
+    const state = scenario({ externalInfo: null });
+    const { sampler, calls } = setup(state);
+    await sampler.read();
+    await flush();
+    let stats = await sampler.read();
+    expect(stats.externalDisk.state).toBe("unavailable");
+    expect(calls.list).toBe(1);
+
+    state.externalInfo = info();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle(60);
+    stats = await sampler.read();
+    expect(stats.externalDisk).toMatchObject({
+      state: "online",
+      totalBytes: 4_000_000_000,
+      availableBytes: 3_000_000_000,
+    });
+    expect(calls.list).toBe(2);
+    sampler.stop();
+  });
+
+  it("bounds the near-term retry and does not retry a mismatched identity", async () => {
+    const transient = scenario({ externalInfo: null });
+    const first = setup(transient);
+    await first.sampler.read();
+    await flush();
+    expect(first.calls.list).toBe(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(60);
+    expect(first.calls.list).toBe(2);
+    expect((await first.sampler.read()).externalDisk.state).toBe("unavailable");
+    first.sampler.stop();
+
+    const bad = scenario({ externalInfo: info({ VolumeUUID: UUID_B }) });
+    const second = setup(bad);
+    await second.sampler.read();
+    await flush();
+    expect(second.calls.list).toBe(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(60);
+    expect(second.calls.list).toBe(1);
+    expect((await second.sampler.read()).externalDisk.state).toBe("unavailable");
+    second.sampler.stop();
+  });
+
+  it("fences pending transient retries on disable, drive switch and stop", async () => {
+    const disabledState = scenario({ externalInfo: null });
+    const disabled = setup(disabledState);
+    await disabled.sampler.read();
+    await flush();
+    expect(disabled.calls.list).toBe(1);
+    disabledState.settings = { enabled: false, externalVolumeUuid: UUID_A, externalLabel: null };
+    await disabled.sampler.refresh();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(30);
+    expect(disabled.calls.list).toBe(1);
+    expect((await disabled.sampler.read()).externalDisk.state).toBe("unselected");
+    disabled.sampler.stop();
+
+    const switchState = scenario({
+      externalInfo: null,
+      list: externalList([
+        { uuid: UUID_A, name: "External A", mount: EXT_A_MOUNT },
+        { uuid: UUID_B, name: "External B", mount: EXT_B_MOUNT },
+      ]),
+    });
+    const switched = setup(switchState);
+    await switched.sampler.read();
+    await flush();
+    expect(switched.calls.list).toBe(1);
+    switchState.settings = { enabled: true, externalVolumeUuid: UUID_B, externalLabel: "Drive B" };
+    await switched.sampler.refresh();
+    await flush();
+    expect((await switched.sampler.read()).externalDisk).toMatchObject({ state: "online", label: "Drive B" });
+    expect(vi.getTimerCount()).toBe(2);
+    const listsAfterSwitch = switched.calls.list;
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(30);
+    expect(switched.calls.list).toBe(listsAfterSwitch);
+    switched.sampler.stop();
+
+    const stoppedState = scenario({ externalInfo: null });
+    const stopped = setup(stoppedState);
+    await stopped.sampler.read();
+    await flush();
+    expect(stopped.calls.list).toBe(1);
+    stopped.sampler.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(30);
+    expect(stopped.calls.list).toBe(1);
+  });
+
+  it("keeps external discovery independent of a slow system disk read", async () => {
+    let releaseSystem!: () => void;
+    const state = scenario({
+      systemInfoGate: new Promise<void>((resolve) => { releaseSystem = resolve; }),
+    });
+    const { sampler, calls } = setup(state);
+    await sampler.read();
+    await flush();
+    const stats = await sampler.read();
+    expect(stats.externalDisk).toMatchObject({
+      state: "online",
+      totalBytes: 4_000_000_000,
+      availableBytes: 3_000_000_000,
+    });
+    expect(calls.info).toContain(EXT_A_MOUNT);
+    releaseSystem();
+    await settle(60);
+    expect((await sampler.read()).systemDisk).toMatchObject({ totalBytes: 1_000_000_000 });
     sampler.stop();
   });
 

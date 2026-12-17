@@ -12,7 +12,7 @@ const mac = vi.hoisted(() => ({
 }));
 
 vi.mock("../server/host-monitor/mac-exec", () => ({
-  MAC_COMMAND_TIMEOUT_MS: 1500,
+  MAC_COMMAND_TIMEOUT_MS: 5000,
   plistCommand: mac.plistCommand,
   readIoregBlockStats: async () => null,
   readVmStat: async () => null,

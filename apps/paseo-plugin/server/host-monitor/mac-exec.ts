@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 
-export const MAC_COMMAND_TIMEOUT_MS = 1500;
+export const MAC_COMMAND_TIMEOUT_MS = 5000;
 const DEFAULT_MAX_BUFFER = 8 * 1024 * 1024;
 
 export type PlistValue = null | boolean | number | string | PlistValue[] | { [key: string]: PlistValue };

@@ -208,10 +208,11 @@ sidebar until **On** is saved for this host.
   `sysctl kern.memorystatus_vm_pressure_level`; CPU uses host CPU times. System
   and external throughput read
   `ioreg -r -c IOBlockStorageDriver -a -l -d 3` and `plutil` converts plist
-  output from stdin (no shell, bounded output buffer and 1.5 s command
-  deadline). Capacity comes from `statfs`. External volume listing accepts both
-  APFS containers (`APFSVolumes`) and non-APFS formatted `Partitions`, skipping
-  non-volume partitions such as EFI. `diskutil info -plist` is checked freshly
+  output from stdin (no shell, bounded output buffer and 5 s total
+  command-plus-`plutil` deadline). Capacity comes from `statfs`. External
+  volume listing accepts both APFS containers (`APFSVolumes`) and non-APFS
+  formatted `Partitions`, skipping non-volume partitions such as EFI.
+  `diskutil info -plist` is checked freshly
   for the selected volume UUID, `Internal: false` and mount path before its
   counters are attributed, so a reused mount cannot hand another volume's I/O
   to the selected drive. Shared or ambiguous physical stores (for example
@@ -223,11 +224,13 @@ sidebar until **On** is saved for this host.
   valid measurement with an empty zero on a settings read or sample tick. A
   missing counter reports no rate rather than zero.
 - **Sampling bounds.** System samples run every two seconds and disk discovery
-  every thirty seconds; history holds 90 samples in memory and resets when the
-  plugin reloads, the host restarts, the monitor is disabled or the selected
-  drive changes. Samples never overlap: an in-flight sample or disk read is
-  reused, command failures and rejections are contained, and stopping the
-  plugin clears timers so a late result cannot restart sampling.
+  every thirty seconds; a transient disk discovery or command timeout retries
+  once near-term, while an identity mismatch is not retried, and system and
+  external disk reads run independently. History holds 90 samples in memory and
+  resets when the plugin reloads, the host restarts, the monitor is disabled or
+  the selected drive changes. Samples never overlap: an in-flight sample or disk
+  read is reused, command failures and rejections are contained, and stopping
+  the plugin clears timers so a late result cannot restart sampling.
 - **Privacy.** Only local system counters and local external-volume metadata are
   read, and only while configured. Statistics and the selected drive label are
   shown to every Paseo client connected to the host, including remote ones. The
