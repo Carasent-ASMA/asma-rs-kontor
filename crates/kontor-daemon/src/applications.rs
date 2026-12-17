@@ -6273,6 +6273,24 @@ impl Services {
         if run.team_run_id != settled.team_run_id {
             return Ok(false);
         }
+        // A message id already issued is bound to the handoff and session it
+        // was issued for. Any other session would be contacted only for the
+        // issuance to refuse, so the row stays pending and visible instead:
+        // no charge, contact, message or reassignment.
+        let issued_here = |issued: &kontor_store::MessageIssuance| {
+            issued.provenance == "handoff_dispatch"
+                && issued.idempotency_key == message_id.to_string()
+                && issued.runtime_kind == binding.identity.runtime_kind.as_str()
+                && issued.host == binding.identity.host.as_str()
+                && issued.runtime_binding_id == binding.id.to_string()
+                && issued.native_session_id == binding.identity.native_id.as_str()
+        };
+        if let Some(issued) = state.message_issuance(message_id)?
+            && !issued_here(&issued)
+        {
+            tracing::warn!(%message_id, %target, "follow-up held: its message was issued to another session");
+            return Ok(false);
+        }
         if let Err(hold) = state.with_store(|store| {
             store.ensure_team_run_budget_effect(project_id, run.team_run_id, now)
         }) {
@@ -6339,7 +6357,22 @@ impl Services {
             "handoff_dispatch",
             &message_id.to_string(),
             boundary,
-        )?;
+        );
+        // A first issuance to another session that landed after the read above
+        // is the same hold: only the store's typed conflict on this message id,
+        // confirmed by an authoritative reread naming another session. Any
+        // other failure, a storage one included, stays an error.
+        if let Err(error) = &issuance
+            && matches!(error.code, ApiErrorCode::RevisionConflict)
+            && error.subject() == Some("runtime_message_issuances.message_id")
+            && state
+                .message_issuance(message_id)?
+                .is_some_and(|issued| !issued_here(&issued))
+        {
+            tracing::warn!(%message_id, %target, "follow-up held: its message was issued to another session");
+            return Ok(false);
+        }
+        let issuance = issuance?;
         // A derived dispatch is retried by reconciliation, which is precisely
         // the path that crosses a restart: the row fixes the id, so a second
         // arrival means an earlier attempt already reached the runtime, and a
