@@ -145,6 +145,52 @@ describe("host monitor footer layout at 320 and 390 logical pixels", () => {
     expect(hostMonitorLineWidth(layout.shown, slotWidth, labelWidth, layout)).toBeLessThanOrEqual(available);
   });
 
+  it.each([
+    { width: 320, slotWidth: 32, expected: { labels: true, meters: false, compact: true } },
+    { width: 320, slotWidth: 36, expected: { labels: true, meters: false, compact: true } },
+    { width: 390, slotWidth: 32, expected: { labels: true, meters: true, compact: false } },
+    { width: 390, slotWidth: 36, expected: { labels: true, meters: true, compact: true } },
+  ])("retains all four metrics and a generic 3-char label at $width px with $slotWidth px value slots", ({ width, slotWidth, expected }) => {
+    const label = "SSD";
+    const labelWidth = 24;
+    const metrics = hostMonitorMetrics(stats({ externalDisk: { ...stats().externalDisk, label } }));
+    const available = width - HOST_MONITOR_SIDEBAR_PADDING - 16;
+    const layout = chooseHostMonitorLayout({ available, metrics, slotWidth, labelWidth });
+    expect(layout.shown.map((metric) => metric.key)).toEqual(["cpu", "memory", "system", "external"]);
+    expect(layout.shown.find((metric) => metric.key === "external")).toMatchObject({ label, texts: ["38%"] });
+    expect(layout).toMatchObject(expected);
+    expect(hostMonitorLineWidth(layout.shown, slotWidth, labelWidth, layout)).toBeLessThanOrEqual(available);
+    const wide = chooseHostMonitorLayout({ available: 1280 - HOST_MONITOR_SIDEBAR_PADDING - 16, metrics, slotWidth, labelWidth });
+    expect(wide).toMatchObject({ labels: true, meters: true, compact: false });
+    expect(wide.shown).toHaveLength(4);
+  });
+
+  it.each([
+    { available: 288, slotWidth: 30 },
+    { available: 308, slotWidth: 32 },
+  ])("keeps a generic 3-char label without bars at the intermediate $available px boundary", ({ available, slotWidth }) => {
+    const label = "SSD";
+    const labelWidth = 24;
+    const metrics = hostMonitorMetrics(stats({ externalDisk: { ...stats().externalDisk, label } }));
+    const layout = chooseHostMonitorLayout({ available, metrics, slotWidth, labelWidth });
+    expect(layout.shown.map((metric) => metric.key)).toEqual(["cpu", "memory", "system", "external"]);
+    expect(layout.shown.find((metric) => metric.key === "external")).toMatchObject({ label, texts: ["38%"] });
+    expect(layout).toMatchObject({ labels: true, meters: false, compact: true });
+    expect(hostMonitorLineWidth(layout.shown, slotWidth, labelWidth, layout)).toBeLessThanOrEqual(available);
+  });
+
+  it("keeps compact meters for a long label at the same intermediate widths", () => {
+    const metrics = hostMonitorMetrics(statsWithLabel);
+    const available = 308;
+    const slotWidth = 32;
+    const labelWidth = 96;
+    const layout = chooseHostMonitorLayout({ available, metrics, slotWidth, labelWidth });
+    expect(layout.shown.map((metric) => metric.key)).toEqual(["cpu", "memory", "system", "external"]);
+    expect(layout.shown.find((metric) => metric.key === "external")).toMatchObject({ label: externalLabel, texts: ["38%"] });
+    expect(layout).toMatchObject({ labels: false, meters: true, compact: true });
+    expect(hostMonitorLineWidth(layout.shown, slotWidth, labelWidth, layout)).toBeLessThanOrEqual(available);
+  });
+
   it("shrinks gaps and drops other metrics before the external icon + percent", () => {
     const metrics = hostMonitorMetrics(statsWithLabel);
     const slotWidth = 32;

@@ -231,6 +231,9 @@ sidebar until **On** is saved for this host.
   the selected drive changes. Samples never overlap: an in-flight sample or disk
   read is reused, command failures and rejections are contained, and stopping
   the plugin clears timers so a late result cannot restart sampling.
+- **Live macOS check (opt-in).** Ordinary test runs keep the live test skipped.
+  On macOS only, opt in explicitly with
+  `KONTOR_HOST_MONITOR_LIVE=1 pnpm --filter @carasent/kontor-paseo-plugin exec vitest run test/host-monitor-live-macos.test.ts`.
 - **Privacy.** Only local system counters and local external-volume metadata are
   read, and only while configured. Statistics and the selected drive label are
   shown to every Paseo client connected to the host, including remote ones. The

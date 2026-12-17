@@ -128,6 +128,9 @@ describe("host monitor server contribution", () => {
       expect(absent).toMatchObject({ ok: false, volume: null });
       const wrongMount = await app.handlers.get("host-monitor.validate-external-mount")!({ mountPath: "/" }, {}) as Record<string, unknown>;
       expect(wrongMount).toMatchObject({ ok: false, volume: null });
+      // Rejected manual paths never reach `diskutil info`; only the inventory mount is probed.
+      expect(mac.plistCommand.mock.calls.map(([args]) => args).filter((args) => args[0] === "info"))
+        .toEqual([["info", "-plist", MOUNT_A]]);
     }
     app.stop();
   });

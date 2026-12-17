@@ -31,10 +31,12 @@ async function waitFor<T>(read: () => Promise<T>, done: (value: T) => boolean, t
 }
 
 /**
- * Live checks against the real macOS tools. Assertions expose only structural facts and
- * safe bounds; host names, volume names, UUIDs and mount paths stay host-local.
+ * Live checks against the real macOS tools. They are opt-in on macOS so ordinary tests
+ * stay deterministic; assertions expose only structural facts and safe bounds, and host
+ * names, volume names, UUIDs and mount paths stay host-local.
  */
-describe.runIf(process.platform === "darwin")("live macOS host monitor commands", () => {
+const LIVE_HOST_MONITOR = process.platform === "darwin" && process.env.KONTOR_HOST_MONITOR_LIVE === "1";
+describe.runIf(LIVE_HOST_MONITOR)("live macOS host monitor commands", () => {
   it("runs commands directly with stdin-free bounded time and parses vm_stat and pressure", async () => {
     const version = await runMacCommand("/usr/bin/uname", ["-s"]);
     expect(version.trim()).toBe("Darwin");

@@ -125,8 +125,9 @@ export function hostMonitorLineWidth(
 }
 
 /**
- * Width fitting order: keep everything, hide the long label, hide the meter bars, shrink
- * gaps, and only then drop a metric (preserving the external icon + percent last).
+ * Width fitting order: keep normal labels and meter bars, shrink gaps with them, then hide
+ * the label before hiding bars, try a compact label-only fallback, and only then drop a
+ * metric (preserving the external icon + percent last).
  */
 export function chooseHostMonitorLayout({
   available,
@@ -142,9 +143,17 @@ export function chooseHostMonitorLayout({
   if (available === null) {
     return { shown: metrics, labels: true, meters: false, compact: false };
   }
+  const compactLabelOnly = { labels: true, meters: false, compact: true } as const;
+  const unlabelledMeters = [
+    { labels: false, meters: true, compact: false },
+    { labels: false, meters: true, compact: true },
+  ] as const;
+  const labelOnlyIsNarrower = hostMonitorLineWidth(metrics, slotWidth, labelWidth, compactLabelOnly)
+    <= hostMonitorLineWidth(metrics, slotWidth, labelWidth, unlabelledMeters[1]);
   const stages: Array<Pick<HostMonitorLayout, "labels" | "meters" | "compact">> = [
     { labels: true, meters: true, compact: false },
-    { labels: false, meters: true, compact: false },
+    { labels: true, meters: true, compact: true },
+    ...(labelOnlyIsNarrower ? [compactLabelOnly, ...unlabelledMeters] : [...unlabelledMeters, compactLabelOnly]),
     { labels: false, meters: false, compact: false },
     { labels: false, meters: false, compact: true },
   ];
