@@ -113,6 +113,12 @@ pub(crate) struct FleetBinding {
     pub(crate) excluded_vendors: std::collections::BTreeSet<String>,
     /// The orchestration bundle an aligned activation names.
     pub(crate) source_bundle_hash: Option<ContentHash>,
+    /// The ordered contribution evidence beyond R-02 those exclusions came
+    /// from, for the #664 digest: the task, both bound leaves and each
+    /// contribution's receipt, locator, account, binding, turn proof, commit
+    /// and proven launch fingerprint. Null when no accepted work counts, so
+    /// the digest stays as it was.
+    pub(crate) independence: serde_json::Value,
 }
 
 /// What one publication wrote.
@@ -1229,72 +1235,159 @@ impl FleetSource {
         agent_run_id: &str,
         native_id: &str,
     ) -> std::io::Result<Option<String>> {
+        let (snapshot, newest) =
+            self.served_launch(team_run_id, binding_key, role_slot, agent_run_id, native_id)?;
+        match (snapshot, newest.and_then(|newest| newest.requested)) {
+            (Some(snapshot), Some(requested)) if snapshot.vendor != requested.vendor => {
+                Err(std::io::Error::other("fleet_served_route_contradictory"))
+            }
+            (Some(snapshot), _) => Ok(Some(snapshot.vendor)),
+            (None, requested) => Ok(requested.map(|requested| requested.vendor)),
+        }
+    }
+
+    /// The launch evidence `native_id`'s session left, read once and checked
+    /// strictly: the run's decision snapshot and its newest launch provenance
+    /// record, which then requested a route.
+    ///
+    /// # Errors
+    /// The refusals [`Self::served_vendor`] documents.
+    fn served_launch(
+        &self,
+        team_run_id: &str,
+        binding_key: &str,
+        role_slot: &str,
+        agent_run_id: &str,
+        native_id: &str,
+    ) -> std::io::Result<(Option<FleetDecision>, Option<LaunchProvenanceRecord>)> {
         let contradictory = || std::io::Error::other("fleet_served_route_contradictory");
         let snapshot = self.private_launch_decision(team_run_id, agent_run_id)?;
         if snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.team_run_id != team_run_id
-                || snapshot.role_slot != role_slot
-                || (snapshot.binding_key != binding_key
-                    && snapshot.binding_key != format!("team/{team_run_id}/{role_slot}"))
-                // The vendor independence reads is the one its own frozen route
-                // names, never blank.
-                || snapshot.vendor.trim().is_empty()
-                || snapshot
-                    .launch_route
-                    .as_ref()
-                    .is_none_or(|route| !snapshot.names_route(route))
+                    || snapshot.role_slot != role_slot
+                    || (snapshot.binding_key != binding_key
+                        && snapshot.binding_key != format!("team/{team_run_id}/{role_slot}"))
+                    // The vendor independence reads is the one its own frozen route
+                    // names, never blank.
+                    || snapshot.vendor.trim().is_empty()
+                    || snapshot
+                        .launch_route
+                        .as_ref()
+                        .is_none_or(|route| !snapshot.names_route(route))
         }) {
             return Err(contradictory());
         }
-        let history = self.launch_provenance_history(agent_run_id)?;
-        let requested = match history.last() {
-            None => None,
-            Some(newest) => Some(
-                newest
-                    .requested
-                    .as_ref()
-                    .filter(|requested| {
-                        newest.launch == "delivery"
-                            && newest.subject == agent_run_id
-                            && newest.native_id == native_id
-                            && requested.binding_key == binding_key
-                            && !requested.vendor.trim().is_empty()
-                            // The recorded verdict is the readback's own.
-                            && newest.proven == newest.observed.proves(Some(requested))
-                            && match &newest.observed {
-                                kontor_runtime::FleetProvenanceObservation::Observed { .. } => {
-                                    newest.proven
-                                }
-                                // Placement evidence only, never proof.
-                                kontor_runtime::FleetProvenanceObservation::Unsupported {
-                                    native_id: observed,
-                                    ..
-                                } => observed.as_str() == native_id,
-                                kontor_runtime::FleetProvenanceObservation::NotRequested => false,
+        let mut history = self.launch_provenance_history(agent_run_id)?;
+        let valid = history.last().is_none_or(|newest| {
+            newest.requested.as_ref().is_some_and(|requested| {
+                newest.launch == "delivery"
+                        && newest.subject == agent_run_id
+                        && newest.native_id == native_id
+                        && requested.binding_key == binding_key
+                        && !requested.vendor.trim().is_empty()
+                        // The recorded verdict is the readback's own.
+                        && newest.proven == newest.observed.proves(Some(requested))
+                        && match &newest.observed {
+                            kontor_runtime::FleetProvenanceObservation::Observed { .. } => {
+                                newest.proven
                             }
-                            // One bound session has one launch: a duplicate must be
-                            // the same evidence.
-                            && history
-                                .iter()
-                                .filter(|record| record.native_id == native_id)
-                                .all(|record| {
-                                    record.launch == newest.launch
-                                        && record.subject == newest.subject
-                                        && record.requested == newest.requested
-                                        && record.observed == newest.observed
-                                        && record.proven == newest.proven
-                                })
-                    })
-                    .ok_or_else(contradictory)?,
-            ),
-        };
-        match (snapshot, requested) {
-            (Some(snapshot), Some(requested)) if snapshot.vendor != requested.vendor => {
-                Err(contradictory())
-            }
-            (Some(snapshot), _) => Ok(Some(snapshot.vendor)),
-            (None, requested) => Ok(requested.map(|requested| requested.vendor.clone())),
+                            // Placement evidence only, never proof.
+                            kontor_runtime::FleetProvenanceObservation::Unsupported {
+                                native_id: observed,
+                                ..
+                            } => observed.as_str() == native_id,
+                            kontor_runtime::FleetProvenanceObservation::NotRequested => false,
+                        }
+                        // One bound session has one launch: a duplicate must be
+                        // the same evidence.
+                        && history
+                            .iter()
+                            .filter(|record| record.native_id == native_id)
+                            .all(|record| {
+                                record.launch == newest.launch
+                                    && record.subject == newest.subject
+                                    && record.requested == newest.requested
+                                    && record.observed == newest.observed
+                                    && record.proven == newest.proven
+                            })
+            })
+        });
+        if !valid {
+            return Err(contradictory());
         }
+        Ok((snapshot, history.pop()))
+    }
+
+    /// What `agent_run_id` contributed work on as `native_id`, from the single
+    /// checked read [`Self::served_vendor`] uses: the maker its newest launch
+    /// provenance natively observed and proved, with a bounded fingerprint of
+    /// that provenance and the decision snapshot. A missing or unsupported
+    /// readback, or a blank, `unknown` or malformed maker, proves nothing and
+    /// answers `None`; a proposal alone never answers.
+    ///
+    /// # Errors
+    /// Every refusal of [`Self::served_vendor`], and a decision snapshot whose
+    /// policy, maker, chain, step, bundle or account contradicts the readback.
+    pub(crate) fn contributed_launch(
+        &self,
+        team_run_id: &str,
+        binding_key: &str,
+        role_slot: &str,
+        agent_run_id: &str,
+        native_id: &str,
+        account: &str,
+    ) -> std::io::Result<Option<(String, serde_json::Value)>> {
+        let (snapshot, newest) =
+            self.served_launch(team_run_id, binding_key, role_slot, agent_run_id, native_id)?;
+        let Some(newest) = newest else {
+            return Ok(None);
+        };
+        let kontor_runtime::FleetProvenanceObservation::Observed {
+            surface,
+            provenance,
+        } = &newest.observed
+        else {
+            return Ok(None);
+        };
+        let vendor = provenance.vendor.as_str();
+        if !newest.proven
+            || surface.trim().is_empty()
+            || vendor.is_empty()
+            || vendor.eq_ignore_ascii_case("unknown")
+            || vendor.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Ok(None);
+        }
+        if snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.fleet_hash != provenance.policy_hash.as_str()
+                || snapshot.vendor != vendor
+                || snapshot
+                    .chain
+                    .as_ref()
+                    .is_some_and(|chain| *chain != provenance.chain)
+                || snapshot.step != provenance.step
+                || snapshot.sub_step != provenance.sub_step
+                || snapshot.source_bundle_hash.as_deref()
+                    != provenance
+                        .source_bundle_hash
+                        .as_ref()
+                        .map(|hash| hash.as_str())
+                || snapshot
+                    .account_profile_id
+                    .as_deref()
+                    .is_some_and(|pinned| pinned != account)
+        }) {
+            return Err(std::io::Error::other(
+                "fleet_contributed_route_contradictory",
+            ));
+        }
+        let fingerprint = serde_json::json!({
+            "native_id": native_id,
+            "surface": surface,
+            "provenance": provenance,
+            "decision": snapshot,
+        });
+        Ok(Some((vendor.to_owned(), fingerprint)))
     }
 
     /// Every launch provenance record `subject` holds, in order. Every line is

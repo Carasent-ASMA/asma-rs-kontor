@@ -36257,6 +36257,19 @@ async fn seat_fill_world_granted(
     resume: bool,
     armed: bool,
 ) -> SeatFillWorld {
+    seat_fill_world_rooted(world, owed, task_count, resume, armed, None).await
+}
+
+/// [`seat_fill_world_granted`] with the project rooted at `root` when given,
+/// so a test that writes repository evidence keeps it inside its own world.
+async fn seat_fill_world_rooted(
+    world: World,
+    owed: bool,
+    task_count: usize,
+    resume: bool,
+    armed: bool,
+    root: Option<String>,
+) -> SeatFillWorld {
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let mut pack: serde_json::Value = serde_json::from_str(OMEGA_PACK).expect("fixture pack");
@@ -36288,8 +36301,8 @@ async fn seat_fill_world_granted(
     .send(&world)
     .await;
     assert_eq!(registered.status, 200, "{}", registered.body);
-    let created =
-        ensure_project(&world, "fill-project", "Seat fill", "/tmp/kontor-seat-fill").await;
+    let root = root.unwrap_or_else(|| "/tmp/kontor-seat-fill".to_owned());
+    let created = ensure_project(&world, "fill-project", "Seat fill", &root).await;
     let project =
         ProjectId::parse(created.json()["project_id"].as_str().expect("project")).expect("id");
     register_test_delivery_slots(
@@ -42583,7 +42596,16 @@ async fn independence_world_in(
     key: &str,
     world: World,
 ) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
-    let fixture = seat_fill_world_in(world, false, 1, false).await;
+    independence_world_rooted(key, world, None).await
+}
+
+/// `independence_world_in` with the seat-fill project rooted at `root`.
+async fn independence_world_rooted(
+    key: &str,
+    world: World,
+    root: Option<String>,
+) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
+    let fixture = seat_fill_world_rooted(world, false, 1, false, false, root).await;
     let project = fixture.project.to_string();
     prepare_fake_provider_headroom_for(&fixture.world, &project, false).await;
     let verifier = place_verify_before_the_fleet(&fixture, &format!("{key}-verify")).await;
@@ -43135,6 +43157,203 @@ async fn independence_accepts_an_unchanged_duplicate_launch_record() {
             verified.body
         );
     }
+}
+
+/// CONTRIBUTORS-1: the builder settles a runtime-proved turn producing the
+/// artifact its handoff to verify requires, and the operator records it as
+/// accepted work from a repository inside the fixture's own world.
+async fn accept_builder_work(fixture: &SeatFillWorld, builder: AgentRunId, key: &str) {
+    let project = fixture.project.to_string();
+    let turn = Call::post(
+        format!("/v1/projects/{project}/agent-runs/{builder}/turns:settle"),
+        &serde_json::json!({
+            "role_slot": "implement",
+            "expected_task_revision": fixture.task_revision(),
+            "runtime_proof": observe_current_turn(&fixture.world, &project, &builder.to_string()),
+            "artifacts": ["omega-a1"],
+        }),
+    )
+    .signed_as(&fixture.world, "operator")
+    .with_key(format!("{key}-turn"))
+    .send(&fixture.world)
+    .await;
+    assert_eq!(turn.status, 200, "{}", turn.body);
+    let seed = Bootstrapped {
+        project: project.clone(),
+        task: fixture.task.to_string(),
+        epic: fixture.epic.to_string(),
+        project_revision: 1,
+        task_revision: 1,
+        account: "fixture".to_owned(),
+    };
+    let (commit, hash) = artifact_git_fixture(&fixture.world, &seed);
+    let recorded = Call::post(
+        format!(
+            "/v1/projects/{project}/tasks/{}/artifacts:record",
+            fixture.task
+        ),
+        &serde_json::json!({
+            "role_turn_id": turn.json()["turn_id"],
+            "artifact_key": "omega-a1",
+            "expected_task_revision": fixture.task_revision(),
+            "repository": "project",
+            "commit": commit,
+            "path": "evidence.md",
+            "sha256": hash,
+        }),
+    )
+    .signed_as(&fixture.world, "operator")
+    .with_key(format!("{key}-artifact"))
+    .send(&fixture.world)
+    .await;
+    assert_eq!(recorded.status, 200, "{}", recorded.body);
+    assert_eq!(recorded.json()["turn_proof_class"], "runtime_proved");
+}
+
+/// Rewrites `run`'s newest launch provenance as natively observed and proven,
+/// as a runtime with a provenance surface would have recorded it, optionally
+/// naming `vendor` as the maker both requested and read back.
+fn prove_launch(world: &World, run: AgentRunId, vendor: Option<&str>) {
+    let mut records = launch_provenance_records(world, &run.to_string());
+    let newest = records
+        .last_mut()
+        .expect("the run's launch recorded what it requested");
+    if let Some(vendor) = vendor {
+        newest["requested"]["vendor"] = vendor.into();
+    }
+    let requested = newest["requested"].clone();
+    newest["observed"] = serde_json::json!({
+        "status": "observed",
+        "surface": "fake.runtime",
+        "provenance": requested,
+    });
+    newest["proven"] = true.into();
+    let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+    std::fs::write(
+        world
+            .directory
+            .path()
+            .join("fleet-decisions")
+            .join("launches")
+            .join(format!("{run}.jsonl")),
+        lines,
+    )
+    .expect("the launch record is rewritten");
+}
+
+/// An independence world rooted in its own directory whose DeepSeek builder
+/// produced accepted work, optionally rotated onto Claude before review.
+async fn contributed_world(key: &str, rotate: bool) -> (SeatFillWorld, AgentRunId, AgentRunId) {
+    let world = World::open_empty_with_a_plane().await;
+    let root = world.directory.path().join(format!("{key}-project"));
+    std::fs::create_dir_all(&root).expect("the fixture root exists");
+    let (fixture, builder, verifier, fleet) =
+        independence_world_rooted(key, world, Some(root.display().to_string())).await;
+    accept_builder_work(&fixture, builder, key).await;
+    if rotate {
+        let implement_key = fleet_binding_key(&fixture, "implement");
+        write_fleet(
+            &fixture.world,
+            &fleet.replace(
+                &format!("{implement_key}: deepseek-only"),
+                &format!("{implement_key}: deepseek-then-claude"),
+            ),
+        );
+        let account = fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_agent_run(fixture.project, builder))
+            .expect("the builder reads")
+            .expect("the builder exists")
+            .account_profile_id
+            .expect("the builder owns its account");
+        let rotated =
+            take_over_blocked_seat(&fixture, builder, "implement", &format!("{key}-rotated")).await;
+        assert_eq!(rotated.status, 200, "{}", rotated.body);
+        assert_eq!(
+            launched_route(&fixture, replaced_successor(&rotated)).0,
+            "claude-a",
+            "{}",
+            rotated.body
+        );
+        record_fixture_quota(&fixture, account, "opencode", "cannot_report", None).await;
+    }
+    (fixture, builder, verifier)
+}
+
+/// CONTRIBUTORS-1: accepted work whose contributor's launch vendor the runtime
+/// could not prove holds the independent review after the builder rotated
+/// away from it; R-02 alone would have placed the review on DeepSeek.
+#[tokio::test]
+async fn contributors_hold_a_review_while_accepted_work_has_an_unproven_vendor() {
+    let (fixture, _, verifier) = contributed_world("contribution-held", true).await;
+    let reviewed =
+        take_over_blocked_seat(&fixture, verifier, "verify", "contribution-held-review").await;
+    assert_ne!(reviewed.status, 200, "{}", reviewed.body);
+    assert!(
+        reviewed.body.contains("no route is shown independent"),
+        "{}",
+        reviewed.body
+    );
+}
+
+/// CONTRIBUTORS-1: a natively proven contributor vendor is excluded with
+/// R-02's across a restart; when that exhausts the chain the refusal says so
+/// rather than holding on uncertainty.
+#[tokio::test]
+async fn contributors_exclude_a_proven_vendor_with_the_last_served_one() {
+    let (mut fixture, builder, verifier) = contributed_world("contribution-proven", true).await;
+    prove_launch(&fixture.world, builder, None);
+    fixture.world = restarted(fixture.world).await;
+    let reviewed =
+        take_over_blocked_seat(&fixture, verifier, "verify", "contribution-proven-review").await;
+    assert_ne!(reviewed.status, 200, "{}", reviewed.body);
+    assert!(
+        reviewed.body.contains("every fleet route left"),
+        "{}",
+        reviewed.body
+    );
+}
+
+/// CONTRIBUTORS-1: proven accepted work on the vendor R-02 already excludes
+/// leaves the valid alternative in its actual order.
+#[tokio::test]
+async fn contributors_leave_the_valid_alternative_when_proven_work_matches_r02() {
+    let (fixture, builder, verifier) = contributed_world("contribution-control", false).await;
+    prove_launch(&fixture.world, builder, None);
+    let reviewed =
+        take_over_blocked_seat(&fixture, verifier, "verify", "contribution-control-review").await;
+    assert_eq!(reviewed.status, 200, "{}", reviewed.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&reviewed)),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+        "{}",
+        reviewed.body
+    );
+}
+
+/// CONTRIBUTORS-1: a contributor whose proven readback names the `unknown`
+/// maker earns no independence while a route of another vendor remains. The
+/// review holds on unproven evidence instead of being placed, and the refusal
+/// is not the no-route one.
+#[tokio::test]
+async fn contributors_hold_an_unknown_observed_vendor_while_a_route_remains() {
+    let (fixture, builder, verifier) = contributed_world("contribution-unknown", true).await;
+    prove_launch(&fixture.world, builder, Some("unknown"));
+    let reviewed =
+        take_over_blocked_seat(&fixture, verifier, "verify", "contribution-unknown-review").await;
+    assert_ne!(reviewed.status, 200, "{}", reviewed.body);
+    assert!(
+        reviewed.body.contains("no route is shown independent"),
+        "{}",
+        reviewed.body
+    );
+    assert!(
+        !reviewed.body.contains("every fleet route left"),
+        "{}",
+        reviewed.body
+    );
 }
 
 /// A world whose headroom waits within the explicit 180-second short and
