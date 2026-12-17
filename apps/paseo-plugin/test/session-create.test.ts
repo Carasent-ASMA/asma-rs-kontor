@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
-import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, personaFor, personaRevision, personaVersion, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type JiraSearch } from "../server/session-create";
+import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, personaFor, personaPrompt, personaRevision, personaVersion, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type JiraSearch } from "../server/session-create";
 import type { SummaryRevision } from "../shared/session-navigator";
 import { deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
 import { promotionRecordSchema } from "../shared/session-promotion";
@@ -975,6 +975,8 @@ describe("lead prompt routing and revision reissue", () => {
       expect(text).toContain("verified successor in a seat takeover");
       expect(text).not.toContain(STALE);
       expect(text).not.toContain("Never write a kontor.* label or");
+      expect(text).not.toMatch(/\bnever\b[^.\n]*\borchestration label/i);
+      expect(text).not.toMatch(/\b(?:do not|don't|must not)\s+(?:write|set|assign|apply|add|give|use|create|put)\b[^.\n]*\borchestration label/i);
       if (supported) expect(sent.config.systemPrompt).toBeDefined();
       else {
         expect(sent.config.systemPrompt).toBeUndefined();
@@ -993,6 +995,31 @@ describe("lead prompt routing and revision reissue", () => {
     { kind: "tpm-bound" as const, label: "kontor-tpm-bound@f2dd71d1af35", bootstrap: "kontor-tpm-bound+bootstrap@f2dd71d1af35", title: "TPM • ASMA-100 • Route review",
       place: { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" } },
   ];
+
+  it.each(personaCases)("keeps no paraphrased blanket orchestration-label prohibition in $kind", ({ kind, patch }) => {
+    const title = patch.start === "from-jira" ? `${kind === "tpm-bound" ? "TPM" : "LSA"} • ASMA-100 • Route review` : "LSA • ADHOC • Route review";
+    const place = { desk: "DESK • ADAM", workspace: patch.start === "from-jira" ? (kind === "tpm-bound" ? "TPM" : "LSA") : "ADHOC", workspaceId: "wks-fixture" };
+    const text = personaPrompt(kind, { ...place, topic: "Route review", title, key: patch.start === "from-jira" ? "ASMA-100" : null });
+    expect(text).toContain(SCOPE_LABEL_RULE);
+    expect(text).not.toMatch(/\bnever\b[^.\n]*\borchestration label/i);
+    expect(text).not.toMatch(/\b(?:do not|don't|must not)\s+(?:write|set|assign|apply|add|give|use|create|put)\b[^.\n]*\borchestration label/i);
+  });
+
+  it("refuses another kind's previous revision hash for current and bootstrap labels", () => {
+    const previousHashes = Object.fromEntries(previousRevisions.map((entry) => [entry.kind, entry.label.split("@")[1]!])) as Record<(typeof previousRevisions)[number]["kind"], string>;
+    for (const kind of Object.keys(previousHashes) as (keyof typeof previousHashes)[]) {
+      const entry = previousRevisions.find((item) => item.kind === kind)!;
+      for (const supported of [true, false]) {
+        for (const other of Object.keys(previousHashes) as (keyof typeof previousHashes)[]) {
+          if (other === kind) continue;
+          const label = personaVersion(kind, supported).replace(/@[a-f0-9]{12}$/, `@${previousHashes[other]}`);
+          expect(label, `${kind}/${other}`).not.toBe(entry.label);
+          expect(personaRevision(label), label).toBeNull();
+          expect(reissuePersona({ persona: label, "title.auto": entry.title }, "claude", entry.place), label).toHaveProperty("refused");
+        }
+      }
+    }
+  });
 
   it.each(previousRevisions)("reissues the previous $kind revision as the current prompt and refuses unknown or mismatched identities", ({ kind, label, bootstrap, title, place }) => {
     expect(label).not.toBe(personaVersion(kind, true));
@@ -1013,6 +1040,35 @@ describe("lead prompt routing and revision reissue", () => {
     expect(reissuePersona({ persona: label, "title.auto": title }, "claude", wrongWorkspace)).toHaveProperty("refused");
     const wrongTitle = kind === "lsa-bound" ? "LSA • ADHOC • Route review" : kind === "tpm-bound" ? "LSA • ASMA-100 • Route review" : "LSA • ASMA-100 • Route review";
     expect(reissuePersona({ persona: label, "title.auto": wrongTitle }, "claude", place)).toHaveProperty("refused");
+  });
+
+  it.each(["lsa-chat", "lsa-ad-hoc"] as const)("refuses a TPM ad hoc title carrying %s labels for current and previous revisions", kind => {
+    const place = { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" };
+    const previous = previousRevisions.find((entry) => entry.kind === kind)!;
+    for (const persona of [personaVersion(kind, true), personaVersion(kind, false), previous.label, previous.bootstrap]) {
+      expect(reissuePersona({ persona, "title.auto": "TPM • ADHOC • Route review" }, "claude", place)).toHaveProperty("refused");
+      expect(reissuePersona({ persona, "title.auto": "LSA • ADHOC • Route review" }, "claude", place)).toMatchObject({ version: expect.any(String) });
+    }
+  });
+
+  it("renders the observed operator title in a reissued persona while keeping title.auto for scope and topic", () => {
+    const labels = { role: "LSA", persona: personaVersion("lsa-ad-hoc", true), "title.auto": "LSA • ADHOC • Route review" };
+    const place = { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" };
+    const issued = reissuePersona(labels, "claude", place, "Operator preserved this name");
+    expect(issued).toMatchObject({ supported: true, version: personaVersion("lsa-ad-hoc", true) });
+    if ("text" in issued) {
+      expect(issued.text).toContain('Your Paseo title is "Operator preserved this name"');
+      expect(issued.text).toContain("Topic: Route review.");
+      expect(issued.text).toContain("playing LSA (Lead Software Architect)");
+      expect(issued.text).toContain("Scope: ADHOC.");
+      expect(issued.text).toContain('your label title.auto holds the title last written for you');
+    }
+    expect(reissuePersona({ ...labels, persona: "kontor-lsa-adhoc@af322735f939" }, "claude", place, "Operator preserved this name"))
+      .toMatchObject({ version: personaVersion("lsa-ad-hoc", true) });
+    // A role label that disagrees with title.auto never grants that role or scope.
+    expect(reissuePersona({ ...labels, role: "TPM" }, "claude", place, "Operator preserved this name")).toHaveProperty("refused");
+    expect(reissuePersona({ role: "LSA", persona: personaVersion("tpm-bound", true), "title.auto": "TPM • ASMA-100 • Route review" },
+      "claude", { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" })).toHaveProperty("refused");
   });
 });
 

@@ -1257,24 +1257,69 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   finished rendering. When the app lacks plugin navigation, use Sessions to
   find the displayed ID. Nothing is
   created while the host is offline.
-- **Personas, Jira duty and the wall protocol.** There are three personas,
-  each versioned by its own hash: ad-hoc LSA, bound LSA and bound TPM. None
-  renames itself. The ad-hoc LSA writes a handoff summary when a key is
-  confirmed and asks the operator to start the bound lead with it named as the
-  source. The bound personas carry the Jira duty (create ASMA issues when the
-  work needs them and move them through their states) and the wall protocol
-  (stop, comment with evidence and options, record a hold, ask one A/B/C
-  question, then continue). Every lead prompt permits a session the lead
-  creates to carry the orchestration label its owning workflow prescribes,
-  while reserving `kontor.*` labels and the lead's own labels and title. The
-  persona goes in the system prompt for Claude
+- **Personas, Jira duty and the wall protocol.** There are three persona
+  roles in four versioned kinds: the ad-hoc LSA has conversation (`lsa-chat`)
+  and general (`lsa-ad-hoc`) templates, alongside the bound LSA and bound TPM.
+  Each kind is versioned by its own hash. None renames itself. The ad-hoc LSA
+  writes a handoff summary when a key is confirmed and asks the operator to
+  start the bound lead with it named as the source. The bound personas carry
+  the Jira duty (create ASMA issues when the work needs them and move them
+  through their states) and the wall protocol (stop, comment with evidence and
+  options, record a hold, ask one A/B/C question, then continue). Every lead
+  prompt permits a session the lead creates to carry the orchestration label
+  its owning workflow prescribes, while reserving `kontor.*` labels and the
+  lead's own labels and title. The persona goes in the system prompt for Claude
   and Codex. For every other provider it is sent as one labelled bootstrap
   prompt with no task; its `persona` label carries `+bootstrap`. A supported
   takeover successor reissues the current prompt revision from the same
   verified persona label, title and workspace, including the immediately
-  preceding prompt revision; unknown or mismatched revisions refuse. Active
-  sessions keep their stored prompt until that supported successor, never an
-  in-place transcript rewrite.
+  preceding hash-only revision; unknown or mismatched revisions refuse. No
+  previous prompt text is retained or issued, and no stored transcript or
+  creation record is rewritten.
+
+  **Existing-session rollout.** Active sessions keep their stored prompt until
+  a supported successor. For a verified New-session lead, including one
+  promoted in place to an epic, supported takeover reconciles only the
+  current valid operator display title and the session's current readable
+  provider, model, mode and effort route. The immutable verified creation
+  record still pins workspace, checkout, parent/supervisor, record identity
+  and creation labels (`role`, `title.auto`, `persona`, `create.request`,
+  `epic`, `task` and `ticket`); `title.auto` and `role` must agree, and a
+  display title never grants another role or scope. The observed title and
+  route are pinned into the review and revalidated before any effect, so a
+  later change refuses with no side effects. Missing or unverifiable
+  title/route/identity, or changed workspace, checkout, labels or parent,
+  still refuse. Confirmed opening-topic receipts remain bound to the exact
+  creation and accepted title. Takeover for a session without creation
+  provenance keeps its existing guards unchanged.
+
+  **Promotion and bootstrap.** Previous `lsa-chat` and `lsa-ad-hoc` revisions,
+  supported and `+bootstrap`, remain legacy ADHOC personas for promotion:
+  handoff to an existing canonical epic LSA works, while in-place new-lead
+  promotion refuses with the legacy gap because promotion does not rewrite
+  stored instructions. Existing promoted records whose effective persona
+  names a previous revision stay valid, and a supported takeover of that
+  lead upgrades it to the current prompt and version. A previous `+bootstrap`
+  label is likewise upgraded only through a supported takeover on a qualified
+  route; an unqualified route still refuses with the role-card bootstrap gap.
+  In-place promotion keeps the same native ID, history, model, operator title
+  and native ADHOC workspace, records the logical epic LSA binding, and does
+  not itself migrate the prompt; a later supported takeover reissues the
+  current prompt and transfers canonical ownership.
+
+  **Rollout and rollback limits.** Rollout installs and reloads the accepted
+  build, then reads back the installed revision and effective prompt; existing
+  sessions are not rewritten. Older sessions with unknown or malformed persona
+  labels, or whose route cannot reissue, cannot adopt through takeover and
+  need operator reconciliation or a fresh session under the task rules. The
+  exact previous hashes upgrade known previous labels, not arbitrary older
+  ones. Rolling the plugin back to a pre-ASMA-9520 host does not restore old
+  prompts or downgrade persona labels: that host refuses to reissue any
+  ASMA-9520 persona revision, supported or `+bootstrap`, fail-closed, so an
+  upgraded session cannot be taken over under the old host. A supported
+  rollback for upgraded seats, a census and an operator recovery procedure are
+  not provided by this change; the old host's refusals are not a working
+  rollback.
 
 ## Organization and read-only pages
 
@@ -2596,6 +2641,16 @@ apps/paseo-plugin/scripts/closure-suite.sh
 explicit `on`, refusal for explicit `off` or invalid/unreadable switches,
 and the workspace, provider, duplicate-request, intent and readback guards.
 Availability alone never creates a session or sends a first prompt.
+
+Offline dispatch-safety and completion-notification evidence is pinned without
+a live launch: `test/hooks.test.ts` covers the workspace-guard placement and
+rejection matrix, including a delivery `kontor.role_slot_id` seat and
+Paseo-direct workflow callers, with no dispatch and an unchanged request on
+refusal. `test/background-reader.test.ts` covers terminal `<task-notification>`
+completion records with `origin.kind` `task-notification` and fail-closed
+treatment of unfinished work. A live disposable delivery-child dispatch and its
+completion notification remain external pre-release qualification, not claimed
+by these offline checks.
 
 `test/plan-workstreams.test.ts` reconciles every workstream choice with the tree:
 desk-held sessions are named, each session counts once, and choosing a choice shows

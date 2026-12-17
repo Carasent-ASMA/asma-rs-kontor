@@ -8,12 +8,11 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SummaryPin, SummaryRevision } from "../shared/session-navigator";
 import { readConfig, type KontorPluginConfig } from "./config";
 import { chatFleet } from "./chat-route";
-import { confirmedTitleRequest } from "./chat-title";
 import { parent, seatBinding } from "./labels";
 import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
 import { canonicalBindingProblem, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
-import { bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, readbackDifferences, reissuePersona, type SeatCreateSpec } from "./session-create";
+import { bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, readbackDifferences, reconciledCreationReadback, reissuePersona, type SeatCreateSpec } from "./session-create";
 import { createSessionSummaryService, summaryStateRoot } from "./session-summaries";
 import { summaryPlacementReady } from "./stock-summary-generator";
 import {
@@ -1103,9 +1102,9 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       let record;
       try { record = await deps.create.record(direct.createRequest); } catch (error) { return answer("unknown", `Its creation record could not be read: ${errorText(error)}.`); }
       if (record?.request.requestId !== direct.createRequest || record.outcome?.requestId !== direct.createRequest || record.outcome.agentId !== agentId || record.outcome.state !== "verified") return answer("refused", "Its creation record on this host does not name this session as verified, so its provenance cannot be verified.");
-      const expected = await confirmedTitleRequest(deps.promotionRoot, record, first);
-      if (!expected || readbackDifferences(first, expected).length) return answer("refused", "This session no longer matches its verified creation record. Its owner must reconcile that before takeover.");
-      created = hash(JSON.stringify([record, expected.title]));
+      const reconciled = await reconciledCreationReadback(deps.promotionRoot, record, first);
+      if ("refused" in reconciled) return answer("refused", reconciled.refused);
+      created = hash(JSON.stringify([record, reconciled.request]));
       if (record.request.openingChat && !chosenRoute && promotion.state === "none") {
         if (!workspace.projectId || (record.request.projectId && record.request.projectId !== workspace.projectId))
           return answer("refused", "This chat no longer matches its original project.");
@@ -1204,7 +1203,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     const selected = route.selected, labels = first.labels ?? {};
     let persona: { text: string; supported: boolean; version: string } | null = null;
     if (labels.persona !== undefined) {
-      const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id });
+      const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id }, first.title ?? undefined);
       if ("refused" in issued) return answer("refused", issued.refused);
       if (!issued.supported) return answer("refused", "This route only sends the role card as a bootstrap message. Instruction delivery and acceptance are not qualified for that profile, so this session cannot be taken over on it.");
       persona = issued;

@@ -545,6 +545,15 @@ describe("workspace.create hook", () => {
     ).resolves.toBeUndefined();
   });
 
+  it("guards a delivery role-slot seat with the same exact-placement matrix", async () => {
+    const SIBLING = "/Users/test/carasent/asma-modules/.worktrees/asma-8508-review/asma-rs-kontor";
+    const delivery = { "kontor.role_slot_id": "slot-1", "kontor.workspace_id": "wks_seat", "kontor.worktree": CANONICAL };
+    await expect(guardWorkspaceCreate(workspaceRequest(), seatContext(delivery), config())).resolves.toBeUndefined();
+    await expect(guardWorkspaceCreate(workspaceRequest({ source: { kind: "directory", path: SIBLING, projectId: PROJECT } }), seatContext(delivery), config()))
+      .rejects.toThrow("directory outside the seat's canonical worktree");
+    expect(await seatEnvironment(openRequest(), context(delivery), config())).toEqual({ [SEAT_ENV]: "slot-1" });
+  });
+
   describe("a guarded workflow creation needs qualified evidence of its target checkout (B-5, AUD-B-R9-01)", () => {
     const SIBLING = "/Users/test/carasent/asma-modules/.worktrees/asma-8508-review/asma-rs-kontor";
     const NO_EVIDENCE = "no qualified evidence names the target checkout";

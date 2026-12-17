@@ -156,6 +156,21 @@ describe("ADHOC LSA conditional promotion", () => {
     expect(s.send).not.toHaveBeenCalled();
   });
 
+  it("refuses another kind's previous hash for new-lead promotion and handoff", async () => {
+    // lsa-chat prefix with lsa-ad-hoc's previous hash is not a known chat revision.
+    const cross = agent("agent-cross", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: "kontor-lsa-chat@af322735f939" } });
+    const refused = await setup({ source: cross });
+    expect(await refused.service.promote({ requestId: randomUUID(), agentId: cross.id, epic: "ASMA-100" }))
+      .toMatchObject({ state: "refused", message: expect.stringContaining("does not carry a current ADHOC LSA persona") });
+    expect(refused.send).not.toHaveBeenCalled();
+    const canonical = agent("agent-canonical", { workspaceId: "wks-lsa", title: "LSA • ASMA-100 • Other topic",
+      labels: { role: "LSA", epic: "ASMA-100", [TITLE_AUTO_LABEL]: "LSA • ASMA-100 • Other topic", persona: personaVersion("lsa-bound", true) } });
+    const s = await setup({ source: cross, others: [canonical] });
+    expect(await s.service.promote({ requestId: randomUUID(), agentId: cross.id, epic: "ASMA-100", summary: { text: summary, revision: summaryRevision } }))
+      .toMatchObject({ state: "refused" });
+    expect([s.send.mock.calls.length, s.run.mock.calls.length]).toEqual([0, 0]);
+  });
+
   it("keeps an existing promoted binding valid when its persona label names the previous chat revision", async () => {
     const oldChat = "kontor-lsa-chat@6eec3c52d7f6";
     const promoted = agent("agent-chat", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: oldChat } });

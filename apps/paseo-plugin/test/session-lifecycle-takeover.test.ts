@@ -18,7 +18,12 @@ import { discoverCanonical } from "../server/session-canonical";
 import { promotionRecordSchema } from "../shared/session-promotion";
 import * as readSources from "../server/read-sources";
 import * as teamsAdapter from "../server/teams-source-adapter";
-import { createStateRoot, createSessionCreateService, personaVersion, reissuePersona } from "../server/session-create";
+import { createStateRoot, createSessionCreateService, personaVersion, reissuePersona, type JiraSearch } from "../server/session-create";
+import { createPromotionService } from "../server/session-promotion";
+import { contributeSessionSwitch } from "../server/session-switch";
+import { contributeSessionRename } from "../server/session-rename";
+import { switchProvider } from "../shared/session-switch";
+import { renameSession } from "../shared/session-rename";
 import { createSessionSummaryService } from "../server/session-summaries";
 import { stockSummaryGenerator, summaryPlacementReady } from "../server/stock-summary-generator";
 import { configuredAccountCatalogFromFleet, resolverInstant, routeHealthFromProviderSnapshot, type ConfiguredAccountCatalog, type ResolverRun, type RouteHealth } from "../server/session-takeover";
@@ -2801,7 +2806,7 @@ describe("R11 prepared procedural owner", () => {
 
 });
 
-it("accepts only the exact confirmed opening title and keeps every other creation check", async () => {
+it("keeps an exact confirmed opening title while reconciling the operator title and current route", async () => {
   const requestId = randomUUID(), title = "LSA • ADHOC • CHECK THE PARSER";
   const original = "LSA • ADHOC • NEW CONVERSATION ABCDEF12";
   const predecessor = agent("chat", { title, labels: { role: "LSA", "create.request": requestId, "title.auto": title, persona: personaVersion("lsa-chat", true) } });
@@ -2824,11 +2829,247 @@ it("accepts only the exact confirmed opening title and keeps every other creatio
   const accepted = await review();
   expect(accepted.state, accepted.message).toBe("ready");
   expect(accepted.successor?.title).toBe(title);
-  for (const patch of [{ title: "Manual" }, { labels: { ...predecessor.labels, "title.auto": "manual" } }, { model: "another" }, { currentModeId: "other" }]) {
+  for (const [patch, state, successorTitle] of [
+    [{ title: "Manual" }, "ready", "Manual"],
+    [{ model: "another" }, "ready", title],
+    [{ currentModeId: "other" }, "unknown", null],
+    [{ title: "   " }, "refused", null],
+    [{ labels: { ...predecessor.labels, "title.auto": "manual" } }, "refused", null],
+    [{ labels: { ...predecessor.labels, role: "TPM" } }, "refused", null],
+  ] as const) {
     h.agents.set(predecessor.id, { ...predecessor, ...patch });
-    expect((await review()).state).toBe("refused");
+    const answer = await review();
+    expect(answer.state, `${JSON.stringify(patch)}: ${answer.message}`).toBe(state);
+    expect(answer.successor?.title ?? null).toBe(successorTitle);
   }
   expect(h.effects.archive).toEqual([]);
+});
+
+describe("created and promoted lead refresh under supported takeover", () => {
+  const originalTitle = "LSA • ADHOC • Route review";
+  const epicSearch: JiraSearch = async ({ query }) => ({
+    issues: [{ id: "100", key: query, summary: "Epic", created: "2026-10-01", type: "Epic", epic: true,
+      status: "In Development", statusCategory: "In Progress", open: true, parent: null }],
+    hasMore: false, nextPageToken: null, failure: null,
+  });
+  type Variation = "unchanged" | "provider-switch" | "operator-title" | "operator-unprefixed-title";
+  const variations = ["unchanged", "provider-switch", "operator-title", "operator-unprefixed-title"] as const;
+
+  async function productionSeat(variation: Variation) {
+    const h = await host({ predecessor: agent("fixture-unused", { archivedAt: "2026-10-25", labels: {} }),
+      workspace: { ...WORKSPACE, name: "ADHOC", title: null }, targetProvider: "claude" });
+    const create = createSessionCreateService(h.client as never, h.createRoot, join(h.root, "create.json"), 5000, undefined,
+      join(h.root, "summary"), { env: {}, home: join(h.root, "home"), system: false, stopAt: h.root });
+    const created = await create.create({ requestId: randomUUID(), projectId: WORKSPACE.projectId, role: "LSA", start: "ad-hoc",
+      topic: "Route review", provider: "claude", model: "claude-opus-5", effort: "xhigh", modeId: "default" });
+    expect(created.state, created.message).toBe("verified");
+    const source = h.agents.get(created.agentId!)!;
+    const promotion = createPromotionService(h.client as never, h.createRoot, join(h.root, "create.json"), epicSearch);
+    expect(await promotion.promote({ requestId: randomUUID(), agentId: source.id, epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
+    if (variation === "provider-switch") {
+      const handle = vi.fn();
+      const stop = contributeSessionSwitch({ handle } as unknown as PluginServerContext, { paseoHost: "fixture" }, async () => ({ createHostClient: () => ({
+        connect: async () => {}, close: async () => {},
+        getLastServerInfoMessage: () => ({ serverId: "fixture-host", features: { providerSwitching: true } }),
+        switchAgentProvider: async (id: string, options: { provider: string; model?: string | null; modeId?: string | null; thinkingOptionId?: string | null }) => {
+          const current = h.agents.get(id)!;
+          const next = { ...current, provider: options.provider, model: options.model ?? current.model,
+            ...(options.modeId !== undefined ? { currentModeId: options.modeId } : {}),
+            ...(options.thinkingOptionId !== undefined ? { effectiveThinkingOptionId: options.thinkingOptionId } : {}) };
+          h.agents.set(id, next);
+          return { agent: structuredClone(next) };
+        },
+      }) }));
+      const handler = handle.mock.calls.find(([rpc]) => (rpc as { name: string }).name === switchProvider.name)![1] as
+        (input: unknown, ctx: { paseo: unknown }) => Promise<{ state: string; message: string }>;
+      const switched = await handler(switchProvider.input.parse({ agentId: source.id, expectedProvider: source.provider,
+        expectedModel: source.model, expectedWorkspaceId: source.workspaceId, provider: "codex", model: "gpt",
+        thinkingOptionId: "high", modeId: "default", text: "Continue the existing work" }),
+        { paseo: { ...h.client, hosts: { list: async () => ({ self: { serverId: "fixture-host" } }) } } });
+      expect(switched.state, switched.message).toBe("switched");
+      stop();
+    }
+    if (variation === "operator-title") {
+      const handle = vi.fn();
+      contributeSessionRename({ handle } as unknown as PluginServerContext, { paseoHost: "fixture" }, async () => ({ createHostClient: () => ({
+        connect: async () => {}, close: async () => {},
+        getLastServerInfoMessage: () => ({ serverId: "fixture-host" }),
+        updateAgent: async (id: string, updates: { name?: string }) => {
+          if (updates.name !== undefined) h.agents.set(id, { ...h.agents.get(id)!, title: updates.name });
+        },
+      }) }));
+      const handler = handle.mock.calls.find(([rpc]) => (rpc as { name: string }).name === renameSession.name)![1] as
+        (input: unknown, ctx: { paseo: unknown }) => Promise<{ agentId: string; title: string }>;
+      const current = h.agents.get(source.id)!;
+      const renamed = await handler(renameSession.input.parse({ agentId: source.id, expectedTitle: current.title,
+        title: "LSA • ADHOC • Operator preserved this name" }), { paseo: { ...h.client, hosts: { list: async () => ({ self: { serverId: "fixture-host" } }) } } });
+      expect(renamed).toMatchObject({ agentId: source.id, title: "LSA • ADHOC • Operator preserved this name" });
+    }
+    if (variation === "operator-unprefixed-title") h.agents.set(source.id, { ...h.agents.get(source.id)!, title: "Operator preserved this name" });
+    return { h, sourceId: source.id };
+  }
+
+  async function previousRevisionSeat(variation: Variation) {
+    const requestId = randomUUID();
+    const old = "kontor-lsa-chat@6eec3c52d7f6";
+    const predecessor = agent("agent-old", { title: originalTitle, status: "idle",
+      labels: { role: "LSA", "title.auto": originalTitle, persona: old, "create.request": requestId } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "ADHOC", title: null }, targetProvider: "claude" });
+    await makeDirectory(join(h.createRoot, "promotion-v1"), { recursive: true });
+    const promoted = promotionRecordSchema.parse({ schemaVersion: 1, requestId: randomUUID(), agentId: predecessor.id,
+      epic: "ASMA-100", branch: "promote", state: "promoted",
+      native: { workspaceId: predecessor.workspaceId!, workspace: "ADHOC", title: originalTitle, titleAuto: originalTitle,
+        observedAt: "2026-10-25T08:00:00Z", revision: "r1" },
+      logical: { workspace: "LSA", node: "epic:ASMA-100", bindingRevision: "a".repeat(64) },
+      persona: { issued: old, effective: old }, canonicalAgentId: predecessor.id, summarySha256: null, summaryRevision: null,
+      acknowledgement: "not-required", message: "promoted", createdAt: "2026-10-25T08:00:00Z", updatedAt: "2026-10-25T08:00:00Z" });
+    await writeFile(join(h.createRoot, "promotion-v1", `${promoted.requestId}.json`), JSON.stringify(promoted));
+    const record = { request: { requestId, title: originalTitle, openingChat: true, projectId: WORKSPACE.projectId,
+      cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: { ...predecessor.labels }, provider: predecessor.provider,
+      model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+      outcome: { requestId, state: "verified" as const, title: originalTitle, agentId: predecessor.id, workspaceId: predecessor.workspaceId!,
+        message: "Created and verified", differences: [], persona: "supported" as const, checkedAt: "2026-10-25T08:00:00Z" } };
+    h.deps.create = { ...h.deps.create, record: async () => record };
+    if (variation === "provider-switch") h.agents.set(predecessor.id, { ...predecessor, provider: "codex", model: "gpt" });
+    if (variation === "operator-title" || variation === "operator-unprefixed-title") h.agents.set(predecessor.id, { ...predecessor, title: "Operator preserved this name" });
+    return { h, sourceId: predecessor.id };
+  }
+
+  it.each(variations)("refreshes a real created and promoted lead after %s with the current prompt and preserved identity", async variation => {
+    const { h, sourceId } = await productionSeat(variation);
+    const source = h.agents.get(sourceId)!;
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
+    expect(review.predecessor).toMatchObject({ title: source.title, provider: source.provider, model: source.model });
+    expect(review.successor?.title).toBe(source.title);
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "succeeded", phase: "done" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== sourceId && entry.title === source.title)!;
+    expect(successor).toMatchObject({ id: expect.any(String), title: source.title });
+    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
+    const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
+    expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
+    expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
+    if (variation === "operator-title" || variation === "operator-unprefixed-title") {
+      expect(config.systemPrompt).toContain(`Your Paseo title is "${source.title}"`);
+      expect(config.systemPrompt).toContain("Topic: Route review.");
+    }
+    expect(await discoverCanonical(h.client as never, h.createRoot, "ASMA-100")).toMatchObject({ kind: "one", agent: { id: successor.id } });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]! + 1]);
+    expect(await h.fence()).toEqual([]);
+    expect(await h.apply(review)).toEqual(result);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([before[0]! + 1, before[1]! + 1, before[2]! + 1]);
+  });
+
+  it.each(variations)("upgrades a promoted previous-revision lead after %s through takeover", async variation => {
+    const { h, sourceId } = await previousRevisionSeat(variation);
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    const source = h.agents.get(sourceId)!;
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "succeeded", phase: "done" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== sourceId)!;
+    expect(successor.title).toBe(source.title);
+    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
+    const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
+    expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
+    expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
+    if (variation === "operator-title" || variation === "operator-unprefixed-title") expect(config.systemPrompt).toContain(`Your Paseo title is "${source.title}"`);
+    expect(await discoverCanonical(h.client as never, h.createRoot, "ASMA-100")).toMatchObject({ kind: "one", agent: { id: successor.id } });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it("keeps a role display title from granting another role or scope on refresh", async () => {
+    const { h, sourceId } = await productionSeat("unchanged");
+    h.agents.set(sourceId, { ...h.agents.get(sourceId)!, title: "TPM • ASMA-100 • Operator display name" });
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    expect(review.successor?.title).toBe("TPM • ASMA-100 • Operator display name");
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "succeeded" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== sourceId && entry.title === "TPM • ASMA-100 • Operator display name")!;
+    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
+    const systemPrompt = (h.effects.create.at(-1)!.config as { systemPrompt?: string }).systemPrompt!;
+    expect(systemPrompt).toContain("playing LSA (Lead Software Architect)");
+    expect(systemPrompt).toContain("Scope: ADHOC.");
+    expect(systemPrompt).not.toContain("playing TPM");
+    expect(systemPrompt).toContain('Your Paseo title is "TPM • ASMA-100 • Operator display name"');
+  });
+
+  it.each<[string, (h: Awaited<ReturnType<typeof host>>, id: string) => void]>([
+    ["title.auto label", (h, id) => { const a = h.agents.get(id)!; h.agents.set(id, { ...a, labels: { ...a.labels, "title.auto": "manual" } }); }],
+    ["role label", (h, id) => { const a = h.agents.get(id)!; h.agents.set(id, { ...a, labels: { ...a.labels, role: "TPM" } }); }],
+    ["role and title.auto labels together", (h, id) => { const a = h.agents.get(id)!; h.agents.set(id, { ...a, labels: { ...a.labels, role: "TPM", "title.auto": "TPM • ADHOC • Route review" } }); }],
+    ["unsupported persona label", (h, id) => { const a = h.agents.get(id)!; h.agents.set(id, { ...a, labels: { ...a.labels, persona: "kontor-lsa-chat@000000000000" } }); }],
+    ["workspace", (h, id) => { h.agents.set(id, { ...h.agents.get(id)!, workspaceId: "wks-other" }); }],
+    ["checkout", (h, id) => { h.agents.set(id, { ...h.agents.get(id)!, cwd: "/fixtures/elsewhere" }); }],
+    ["supervisor", (h, id) => { const a = h.agents.get(id)!; h.agents.set(id, { ...a, labels: { ...a.labels, "paseo.parent-agent-id": "parent-other" } }); }],
+    ["epic binding", (h, id) => { const a = h.agents.get(id)!; h.agents.set(id, { ...a, labels: { ...a.labels, epic: "ASMA-200" } }); }],
+    ["blank title", (h, id) => { h.agents.set(id, { ...h.agents.get(id)!, title: "   " }); }],
+    ["multi-line title", (h, id) => { h.agents.set(id, { ...h.agents.get(id)!, title: "Two\nlines" }); }],
+    ["unreadable provider", (h, id) => { h.agents.set(id, { ...h.agents.get(id)!, provider: "" }); }],
+    ["unreadable model", (h, id) => { h.agents.set(id, { ...h.agents.get(id)!, model: null }); }],
+  ])("refuses %s drift on a real created and promoted lead with no side effects", async (_name, mutate) => {
+    const { h, sourceId } = await productionSeat("unchanged");
+    mutate(h, sourceId);
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).not.toBe("ready");
+    expect(review.digest).toBeNull();
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
+    expect(await h.fence()).toEqual([]);
+  });
+
+  it("refuses a mismatched native creation identity with no side effects", async () => {
+    const { h, sourceId } = await productionSeat("unchanged");
+    const original = h.deps.create.record;
+    h.deps.create = { ...h.deps.create, record: async (requestId: string) => {
+      const found = await original(requestId);
+      return found ? { ...found, outcome: found.outcome ? { ...found.outcome, agentId: "agent-other" } : found.outcome } : found;
+    } };
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const review = await h.ready(sourceId);
+    expect(review).toMatchObject({ state: "refused", digest: null, message: expect.stringContaining("does not name this session") });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
+  });
+
+  it.each<[string, (agent: Agent) => Partial<Agent>]>([
+    ["title", () => ({ title: "Changed after review" })],
+    ["provider and model", () => ({ provider: "codex", model: "gpt" })],
+    ["mode", () => ({ currentModeId: "other" })],
+    ["effort", () => ({ effectiveThinkingOptionId: "low" })],
+    ["role label", agent => ({ labels: { ...agent.labels, role: "TPM" } })],
+    ["title.auto label", agent => ({ labels: { ...agent.labels, "title.auto": "TPM • ADHOC • Changed" } })],
+    ["supervisor label", agent => ({ labels: { ...agent.labels, "paseo.parent-agent-id": "parent-after-review" } })],
+    ["workspace", () => ({ workspaceId: "wks-other" })],
+    ["checkout", () => ({ cwd: "/fixtures/elsewhere" })],
+  ])("refuses %s change after review without dispatching", async (_name, change) => {
+    const { h, sourceId } = await productionSeat("unchanged");
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    const current = h.agents.get(sourceId)!;
+    h.agents.set(sourceId, { ...current, ...change(current) });
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const result = await h.apply(review);
+    expect(result).toMatchObject({ state: "refused", phase: "preflight", next: "review", successor: null });
+    expect(result.message.length).toBeGreaterThan(0);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
+    expect(await h.fence()).toEqual([]);
+  });
+});
+
+it("keeps ordinary takeover guards for an unrelated session without creation provenance", async () => {
+  const predecessor = agent("agent-1", { title: "Operator named ordinary session", labels: { role: "SWE", epic: "ASMA-1" } });
+  const h = await host({ predecessor });
+  const review = await h.ready();
+  expect(review).toMatchObject({ state: "ready", ownership: "ordinary", successor: { title: "Operator named ordinary session" } });
+  h.agents.set(predecessor.id, { ...predecessor, title: "Changed after review" });
+  const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+  expect(await h.apply(review)).toMatchObject({ state: "refused", phase: "preflight", next: "review", successor: null });
+  expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
+  expect(await h.fence()).toEqual([]);
 });
 
 it("refuses stale provider-block actions before preparing a takeover", async () => {

@@ -10,10 +10,12 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { isFolderProject } from "../shared/project-folders";
 import { folderIdentity, folderPlacement, folderToken, isAdamDesk, matchesFolder, verifySelection, type LibraryReader } from "./project-folders";
 import { summaryPinSchema, UNSUPPORTED } from "../shared/session-navigator";
+import { titleProblem } from "../shared/session-rename";
 import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 import { chatRoute, type ChatDefaults } from "./chat-route";
-import { contributeChatTitles } from "./chat-title";
+import { contributeChatTitles, reconciledTitleRequest } from "./chat-title";
+import { parent } from "./labels";
 import { canonicalLeadProblem } from "./session-canonical";
 import { readPinnedSummary, summaryStateRoot } from "./session-summaries";
 import { readProviderCatalog } from "./provider-catalog";
@@ -186,14 +188,19 @@ export function personaPrompt(kind: PersonaKind, fields: { desk: string; workspa
  * current revision and its known previous revision are upgraded to the current prompt; an unknown revision, or
  * fields that do not rebuild that title, refuse.
  */
-export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string }): { text: string; supported: boolean; version: string } | { refused: string } {
+export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string }, observedTitle?: string): { text: string; supported: boolean; version: string } | { refused: string } {
   const issuedKind = personaRevision(labels.persona ?? "");
   if (!issuedKind) return { refused: "This session's persona is not a revision this host can reissue, so it cannot be issued again unchanged." };
   const kind = issuedKind.kind;
-  const title = labels[TITLE_AUTO_LABEL] ?? "", [role, scope, topic] = title.split(TITLE_SEPARATOR) as [CreateRole, string?, string?];
+  const autoTitle = labels[TITLE_AUTO_LABEL] ?? "", [role, scope, topic] = autoTitle.split(TITLE_SEPARATOR) as [CreateRole, string?, string?];
   const key = scope === CREATE_SCOPE ? null : scope ?? null, start: CreateStart = key ? "from-jira" : "ad-hoc";
-  if (!CREATE_ROLES.includes(role) || !topic || leadTitle(role, key, topic) !== title || personaFor(role, start) !== (kind === "lsa-chat" ? "lsa-ad-hoc" : kind) || leadWorkspaceName(role, start) !== place.workspace.toUpperCase())
+  if (!CREATE_ROLES.includes(role) || !topic || leadTitle(role, key, topic) !== autoTitle || (role === "TPM" && start === "ad-hoc")
+    || (labels.role !== undefined && labels.role !== role)
+    || personaFor(role, start) !== (kind === "lsa-chat" ? "lsa-ad-hoc" : kind) || leadWorkspaceName(role, start) !== place.workspace.toUpperCase())
     return { refused: "This session's persona fields no longer match its created title and lead workspace, so its persona cannot be issued again unchanged." };
+  const title = observedTitle === undefined ? autoTitle : observedTitle;
+  const titleIssue = titleProblem(title);
+  if (titleIssue) return { refused: titleIssue };
   const supported = PERSONA_PROVIDERS.includes(provider);
   return { text: personaPrompt(kind, { ...place, topic, title, key }), supported, version: personaVersion(kind, supported) };
 }
@@ -376,6 +383,33 @@ export function readbackDifferences(agent: Agent, request: CreateRecord["request
   }
   if (agent.archivedAt) differences.push("Already archived.");
   return differences;
+}
+
+const CREATION_MISMATCH = "This session no longer matches its verified creation record. Its owner must reconcile that before takeover.";
+/**
+ * Reconciles a verified creation record for a supported takeover readback. Only the operator's current title
+ * and the session's current runtime route are mutable; workspace, checkout, creation labels (title.auto, role,
+ * persona and request), parent, archived state and record identity stay exact. The returned request carries the
+ * observed values so the caller can pin them into the review and revalidate them before any effect.
+ */
+export async function reconciledCreationReadback(root: string, record: CreateRecord, agent: Agent): Promise<{ request: CreateRecord["request"] } | { refused: string }> {
+  const titled = await reconciledTitleRequest(root, record, agent);
+  if (!titled) return { refused: CREATION_MISMATCH };
+  const provider = typeof agent.provider === "string" && agent.provider.trim() ? agent.provider : null;
+  const rawModel = agent.model ?? agent.runtimeInfo?.model ?? null;
+  const model = typeof rawModel === "string" && rawModel.trim() ? rawModel : null;
+  const mode = agent.currentModeId ?? agent.runtimeInfo?.modeId ?? null;
+  const effort = agent.effectiveThinkingOptionId ?? agent.runtimeInfo?.thinkingOptionId ?? null;
+  if (!provider || !model || (mode !== null && (typeof mode !== "string" || !mode.trim()))
+    || (effort !== null && (typeof effort !== "string" || !effort.trim())))
+    return { refused: `${CREATION_MISMATCH} Its current route cannot be read.` };
+  const expectedParent = record.request.labels["paseo.parent-agent-id"] ?? null;
+  if (parent(agent) !== expectedParent)
+    return { refused: `${CREATION_MISMATCH} Its parent or supervisor changed.` };
+  const { featureValues: _featureValues, ...base } = titled;
+  const reconciled: CreateRecord["request"] = { ...base, provider, model, modeId: mode, effort };
+  if (readbackDifferences(agent, reconciled).length) return { refused: CREATION_MISMATCH };
+  return { request: reconciled };
 }
 
 /** The select and toggle settings the host lists for one model in a checkout; a failed read is a problem, never an empty list. */
