@@ -39,7 +39,9 @@ export function cleanTopic(text: string): string | null {
 }
 
 function matchesSession(agent: PluginHookAgent | Agent, request: CreateRecord["request"]) {
-  return !agent.background && agent.workspaceId === request.workspaceId && agent.provider === request.provider && agent.cwd === request.cwd;
+  // Provider is deliberately not compared: an in-place provider switch keeps the same Paseo
+  // session identity. Timeline continuity below binds the live agent provider instead.
+  return !agent.background && agent.workspaceId === request.workspaceId && agent.cwd === request.cwd;
 }
 
 function eligible(agent: Agent | null | undefined, record: CreateRecord, agentId: string) {
@@ -60,12 +62,13 @@ function meaningful({ item }: Entry, record: CreateRecord) {
 function trustedTail(page: History, id: string, record: CreateRecord, turnId: string) {
   // The cursor covers the raw suffix. Its end can be beyond the last visible projected row.
   const latest = page.entries.at(-1), { maxSeq } = page.window;
-  return page.agentId === id && eligible(page.agent, record, id) && page.epoch.trim() !== "" && page.direction === "tail"
+  const provider = page.agent?.provider;
+  return page.agentId === id && eligible(page.agent, record, id) && !!provider && page.epoch.trim() !== "" && page.direction === "tail"
     && (page.projection === "canonical" || page.projection === "projected")
     && page.error === null && page.gap === false && page.staleCursor === false && page.reset === false && page.hasNewer === false
     && !page.retirements?.length && !page.activeSegmentStartSeq && Number.isSafeInteger(maxSeq) && page.window.nextSeq === maxSeq + 1
     && page.endCursor?.epoch === page.epoch && page.endCursor.seq === maxSeq
-    && latest?.turnId === turnId && latest.provider === record.request.provider
+    && latest?.turnId === turnId && latest.provider === provider
     && latest.seqStart >= page.window.minSeq && latest.seqStart <= latest.seqEnd && latest.seqEnd <= maxSeq;
 }
 
@@ -73,12 +76,13 @@ function trustedTail(page: History, id: string, record: CreateRecord, turnId: st
 // tool spans do not indicate missing user messages. Require a complete page and
 // individually attributable user rows, including the initiator of this native turn.
 function openingMessage(page: History, record: CreateRecord, turnId: string, invokedAt: number) {
-  if (page.hasOlder !== false || page.window.minSeq !== 1) return null;
+  const provider = page.agent?.provider;
+  if (!provider || page.hasOlder !== false || page.window.minSeq !== 1) return null;
   const users = page.entries.filter(entry => entry.item.type === "user_message");
   let previous = Date.parse(record.request.at), seq = 0;
   for (const user of users) {
     const time = Date.parse(user.timestamp);
-    if (!user.turnId?.trim() || user.provider !== record.request.provider || !(time >= previous && time <= invokedAt)
+    if (!user.turnId?.trim() || user.provider !== provider || !(time >= previous && time <= invokedAt)
       || !Number.isSafeInteger(user.seqStart) || user.seqStart <= seq || user.seqEnd > page.window.maxSeq
       || user.collapsed.length || user.sourceSeqRanges.length !== 1 || user.seqStart !== user.seqEnd
       || user.sourceSeqRanges[0]?.startSeq !== user.seqStart || user.sourceSeqRanges[0]?.endSeq !== user.seqEnd) return null;

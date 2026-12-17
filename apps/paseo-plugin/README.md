@@ -1177,8 +1177,11 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   Kontor checks the window when the tool is called. It covers the first three
   meaningful user messages, however long they take. A complete
   opening history must identify the human message that began the active turn.
-  A relay cannot start a rename. Kontor applies an eligible proposal during
-  the tool call so the topic is visible while the reply is still in progress.
+  A relay cannot start a rename. A provider switched in place keeps the
+  opening eligible: the live session and its timeline must agree on the
+  current provider, not the original creation route. Kontor applies an
+  eligible proposal during the tool call so the topic is visible while the
+  reply is still in progress.
   It rechecks the active turn, session, creation receipt and original name,
   then records one attempt before sending the name and label together.
   Cancellation before dispatch stops the write. Later messages, cancellation

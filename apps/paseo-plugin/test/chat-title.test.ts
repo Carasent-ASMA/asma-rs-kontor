@@ -105,6 +105,18 @@ describe("opening topics", () => {
     expect(s.update).toHaveBeenCalledOnce();
   });
 
+  it("names an opening chat after its provider changes in place", async () => {
+    const s = await setup(placeholder, "opencode");
+    s.record.request.provider = "codex";
+    const result = await s.propose();
+    expect(result.text).toContain("Title confirmed");
+    expect(s.agent.title).toBe(next);
+    expect(s.agent.labels["title.auto"]).toBe(next);
+    expect(s.update).toHaveBeenCalledOnce();
+    await s.fire();
+    expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toMatchObject({ title: next });
+  });
+
   it("can shorten the initial typed name, never lengthen it or override a later edit", async () => {
     for (const [name, change, expected] of [["I WANT TO TEST THE NEW ONE CLICK LSA", false, 1], ["CHAT TEST", false, 0], [placeholder, true, 0]] as const) {
       const s = await setup(leadTitle("LSA", null, name === placeholder ? openingTopic(requestId) : name));
