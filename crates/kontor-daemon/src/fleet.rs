@@ -1138,6 +1138,19 @@ impl FleetSource {
         team_run_id: &str,
         agent_run_id: &str,
     ) -> Option<FleetDecision> {
+        self.decision_where(team_run_id, agent_run_id, |_| true)
+    }
+
+    /// The newest decision recorded for one agent run of one team run that
+    /// `accept` admits. A succession's launch selects the planning row of its
+    /// own attempt this way, never a later proposal under the same predecessor
+    /// that no attempt or deferred refresh committed.
+    pub(crate) fn decision_where(
+        &self,
+        team_run_id: &str,
+        agent_run_id: &str,
+        accept: impl Fn(&FleetDecision) -> bool,
+    ) -> Option<FleetDecision> {
         let path = self
             .state_root
             .join(FLEET_DECISIONS_DIR)
@@ -1146,7 +1159,7 @@ impl FleetSource {
         text.lines()
             .filter(|line| !line.trim().is_empty())
             .filter_map(|line| serde_json::from_str::<FleetDecision>(line).ok())
-            .rfind(|decision| decision.agent_run_id == agent_run_id)
+            .rfind(|decision| decision.agent_run_id == agent_run_id && accept(decision))
     }
 
     pub(crate) fn private_launch_decision(
@@ -1178,6 +1191,112 @@ impl FleetSource {
             }
         }
         Ok(frozen)
+    }
+
+    /// The vendor `agent_run_id` was launched on, as `native_id` in
+    /// `role_slot`, read only from that run's own launch records: its private
+    /// launch snapshot and the newest provenance its launch recorded. A
+    /// planning decision written under the run as a predecessor proposes a
+    /// successor's route and is never read here. An unsupported native
+    /// readback leaves the requested route standing and proves nothing. `None`
+    /// when the run holds neither record.
+    ///
+    /// # Errors
+    /// Refuses an unreadable record, a record naming another run, role slot,
+    /// binding or native session, a native readback that contradicts what the
+    /// launch requested, and a snapshot and provenance that disagree.
+    pub(crate) fn served_vendor(
+        &self,
+        team_run_id: &str,
+        binding_key: &str,
+        role_slot: &str,
+        agent_run_id: &str,
+        native_id: &str,
+    ) -> std::io::Result<Option<String>> {
+        let contradictory = || std::io::Error::other("fleet_served_route_contradictory");
+        let snapshot = self.private_launch_decision(team_run_id, agent_run_id)?;
+        if snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.team_run_id != team_run_id
+                || snapshot.role_slot != role_slot
+                || (snapshot.binding_key != binding_key
+                    && snapshot.binding_key != format!("team/{team_run_id}/{role_slot}"))
+        }) {
+            return Err(contradictory());
+        }
+        let history = self.launch_provenance_history(agent_run_id)?;
+        let requested = match history.last() {
+            None => None,
+            Some(newest) => Some(
+                newest
+                    .requested
+                    .as_ref()
+                    .filter(|requested| {
+                        newest.launch == "delivery"
+                            && newest.subject == agent_run_id
+                            && newest.native_id == native_id
+                            && requested.binding_key == binding_key
+                            && !requested.vendor.trim().is_empty()
+                            // The recorded verdict is the readback's own.
+                            && newest.proven == newest.observed.proves(Some(requested))
+                            && match &newest.observed {
+                                kontor_runtime::FleetProvenanceObservation::Observed { .. } => {
+                                    newest.proven
+                                }
+                                // Placement evidence only, never proof.
+                                kontor_runtime::FleetProvenanceObservation::Unsupported {
+                                    native_id: observed,
+                                    ..
+                                } => observed.as_str() == native_id,
+                                kontor_runtime::FleetProvenanceObservation::NotRequested => false,
+                            }
+                            // One bound session has one launch: a duplicate must be
+                            // the same evidence.
+                            && history
+                                .iter()
+                                .filter(|record| record.native_id == native_id)
+                                .all(|record| {
+                                    record.launch == newest.launch
+                                        && record.subject == newest.subject
+                                        && record.requested == newest.requested
+                                        && record.observed == newest.observed
+                                        && record.proven == newest.proven
+                                })
+                    })
+                    .ok_or_else(contradictory)?,
+            ),
+        };
+        match (snapshot, requested) {
+            (Some(snapshot), Some(requested)) if snapshot.vendor != requested.vendor => {
+                Err(contradictory())
+            }
+            (Some(snapshot), _) => Ok(Some(snapshot.vendor)),
+            (None, requested) => Ok(requested.map(|requested| requested.vendor.clone())),
+        }
+    }
+
+    /// Every launch provenance record `subject` holds, in order. Every line is
+    /// read: an unreadable one refuses rather than hiding a newer launch.
+    fn launch_provenance_history(
+        &self,
+        subject: &str,
+    ) -> std::io::Result<Vec<LaunchProvenanceRecord>> {
+        let path = self
+            .state_root
+            .join(FLEET_DECISIONS_DIR)
+            .join(LAUNCH_PROVENANCE_DIR)
+            .join(format!("{subject}.jsonl"));
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line)
+                    .map_err(|_| std::io::Error::other("launch_provenance_unreadable"))
+            })
+            .collect()
     }
 
     /// Append what one launch requested and what its runtime observed.

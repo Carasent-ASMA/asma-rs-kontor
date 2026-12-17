@@ -36017,7 +36017,22 @@ async fn seat_fill_world_with_recovery(
     task_count: usize,
     resume: bool,
 ) -> SeatFillWorld {
-    let world = World::open_empty_with_a_plane().await;
+    seat_fill_world_in(
+        World::open_empty_with_a_plane().await,
+        owed,
+        task_count,
+        resume,
+    )
+    .await
+}
+
+/// `seat_fill_world_with_recovery` over a world the caller composed.
+async fn seat_fill_world_in(
+    world: World,
+    owed: bool,
+    task_count: usize,
+    resume: bool,
+) -> SeatFillWorld {
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let mut pack: serde_json::Value = serde_json::from_str(OMEGA_PACK).expect("fixture pack");
@@ -41678,6 +41693,527 @@ async fn take_over_blocked_seat_on_route(
     .with_key(key)
     .send(&fixture.world)
     .await
+}
+
+/// LF-05 with the implementer seated on the shared DeepSeek step by a
+/// governed takeover (the builder) and the verifier still on its pre-fleet
+/// route. Returns the fixture, the builder, the verifier and the fleet text.
+async fn independence_world(key: &str) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
+    independence_world_in(key, World::open_empty_with_a_plane().await).await
+}
+
+/// `independence_world` over a world the caller composed.
+async fn independence_world_in(
+    key: &str,
+    world: World,
+) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
+    let fixture = seat_fill_world_in(world, false, 1, false).await;
+    let project = fixture.project.to_string();
+    prepare_fake_provider_headroom_for(&fixture.world, &project, false).await;
+    let verifier = place_verify_before_the_fleet(&fixture, &format!("{key}-verify")).await;
+    let implement_key = fleet_binding_key(&fixture, "implement");
+    let verify_key = fleet_binding_key(&fixture, "verify");
+    let fleet = independence_fleet_yaml(&implement_key, &verify_key, "deepseek-then-claude");
+    write_fleet(&fixture.world, &fleet);
+    let implemented = take_over_blocked_seat(
+        &fixture,
+        delivery_member(&fixture, "implement").id,
+        "implement",
+        &format!("{key}-implement"),
+    )
+    .await;
+    assert_eq!(implemented.status, 200, "{}", implemented.body);
+    let builder = replaced_successor(&implemented);
+    assert_eq!(
+        launched_route(&fixture, builder),
+        ("opencode".to_owned(), "deepseek/deepseek-flash".to_owned()),
+        "the builder serves on the shared DeepSeek step: {}",
+        implemented.body
+    );
+    (fixture, builder, verifier, fleet)
+}
+
+/// Persists under `predecessor` the planning row a governed succession writes
+/// before its new attempt or deferred refresh commits: a next route on Claude
+/// that nothing launches. A cut between that write and the commit leaves
+/// exactly this behind.
+fn propose_unserved_claude_route(fixture: &SeatFillWorld, predecessor: AgentRunId) {
+    let mut proposal = fleet_decisions(fixture)
+        .into_iter()
+        .rfind(|row| row["role_slot"] == "implement")
+        .expect("the builder's own planning row");
+    proposal["agent_run_id"] = predecessor.to_string().into();
+    proposal["chain"] = "deepseek-then-claude".into();
+    proposal["step"] = 2.into();
+    proposal["sub_step"] = 1.into();
+    proposal["provider"] = "claude-a".into();
+    proposal["model"] = "claude-opus-5".into();
+    proposal["vendor"] = "anthropic".into();
+    proposal["account_profile_id"] = account_with_alias(fixture, "claude-a").to_string().into();
+    proposal["decided_at"] = kontor_api::now().to_string().into();
+    append_line(
+        &fixture
+            .world
+            .directory
+            .path()
+            .join("fleet-decisions")
+            .join(format!("{}.jsonl", fixture.team)),
+        &proposal.to_string(),
+    );
+}
+
+/// Appends one line to an existing record log of the isolated test state.
+fn append_line(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("the record log exists");
+    writeln!(log, "{line}").expect("the record is appended");
+}
+
+/// LF-05 after a cut. The builder's next route was planned on Claude and
+/// persisted under the builder, by a new attempt or a deferred refresh, and
+/// nothing committed it. The builder still serves on DeepSeek, so the
+/// independent verifier must leave DeepSeek, warm and after a restart.
+async fn independence_ignores_an_unserved_proposal(deferred: bool, cold: bool) {
+    let key = format!(
+        "unserved-{}-{}",
+        if deferred { "deferred" } else { "new" },
+        if cold { "cold" } else { "warm" }
+    );
+    let (mut fixture, builder, verifier, fleet) = if deferred {
+        independence_world_in(&key, horizon_world().await).await
+    } else {
+        independence_world(&key).await
+    };
+    if deferred {
+        // A real deferred takeover of the builder: its only route waits.
+        let run = fixture.world.daemon.state().with_store(|store| {
+            store
+                .get_agent_run(fixture.project, builder)
+                .expect("the builder reads")
+                .expect("the builder exists")
+        });
+        let binding = run.binding.clone().expect("the builder is bound");
+        let account = run
+            .account_profile_id
+            .expect("the builder owns its account");
+        let (run, evidence) = record_runtime_quota_refusal(
+            &fixture.world,
+            fixture.project,
+            builder,
+            &binding,
+            account,
+            "opencode",
+            kontor_api::now() + jiff::SignedDuration::from_secs(60),
+        )
+        .await;
+        let waited = Call::post(
+            format!(
+                "/v1/projects/{}/agent-runs/{builder}/successors:replace",
+                fixture.project
+            ),
+            &serde_json::json!({
+                "role_slot": "implement",
+                "expected_predecessor_revision": run.revision,
+                "expected_task_revision": fixture.task_revision(),
+                "binding_generation": binding.identity.generation,
+                "quota_exhausted": evidence,
+            }),
+        )
+        .signed_as(&fixture.world, "admin")
+        .with_key(format!("{key}-deferred"))
+        .send(&fixture.world)
+        .await;
+        assert_eq!(waited.status, 429, "{}", waited.body);
+        record_fixture_quota(&fixture, account, "opencode", "cannot_report", None).await;
+    }
+    let implement_key = fleet_binding_key(&fixture, "implement");
+    write_fleet(
+        &fixture.world,
+        &fleet.replace(
+            &format!("{implement_key}: deepseek-only"),
+            &format!("{implement_key}: deepseek-then-claude"),
+        ),
+    );
+    propose_unserved_claude_route(&fixture, builder);
+    assert_eq!(
+        fleet_decisions(&fixture).last().expect("decision rows")["vendor"],
+        "anthropic",
+        "the newest implementer row is the unserved proposal"
+    );
+    if cold {
+        fixture.world = restarted(fixture.world).await;
+    }
+    if deferred {
+        let attempt = fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| {
+                store.succession_attempt_by_key(
+                    &IdempotencyKey::parse(&format!("{key}-deferred")).expect("a key"),
+                )
+            })
+            .expect("the attempt reads")
+            .expect("the deferred attempt");
+        assert_eq!(
+            attempt.state,
+            kontor_core::succession::SuccessionAttemptState::Deferred,
+            "the pending attempt is untouched"
+        );
+    }
+    assert!(
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_agent_run(fixture.project, builder))
+            .expect("the builder reads")
+            .expect("the builder exists")
+            .binding
+            .is_some(),
+        "the builder still serves the implementer seat"
+    );
+    let verified =
+        take_over_blocked_seat(&fixture, verifier, "verify", &format!("{key}-verifier")).await;
+    assert_eq!(verified.status, 200, "{}", verified.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&verified)),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+        "the verifier leaves the vendor the builder actually serves on: {}",
+        verified.body
+    );
+}
+
+#[tokio::test]
+async fn independence_ignores_an_unserved_new_attempt_proposal() {
+    independence_ignores_an_unserved_proposal(false, false).await;
+}
+
+#[tokio::test]
+async fn independence_ignores_an_unserved_new_attempt_proposal_after_a_restart() {
+    independence_ignores_an_unserved_proposal(false, true).await;
+}
+
+#[tokio::test]
+async fn independence_ignores_an_unserved_deferred_refresh_proposal() {
+    independence_ignores_an_unserved_proposal(true, false).await;
+}
+
+#[tokio::test]
+async fn independence_ignores_an_unserved_deferred_refresh_proposal_after_a_restart() {
+    independence_ignores_an_unserved_proposal(true, true).await;
+}
+
+/// A rotation that served is the implementer's new vendor, even after a
+/// proposal under the same builder was cut: the verifier then leaves Claude.
+#[tokio::test]
+async fn independence_follows_a_rotation_that_served_after_an_unserved_proposal() {
+    let (mut fixture, builder, verifier, fleet) = independence_world("rotated").await;
+    let implement_key = fleet_binding_key(&fixture, "implement");
+    write_fleet(
+        &fixture.world,
+        &fleet.replace(
+            &format!("{implement_key}: deepseek-only"),
+            &format!("{implement_key}: deepseek-then-claude"),
+        ),
+    );
+    propose_unserved_claude_route(&fixture, builder);
+    let account = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(fixture.project, builder))
+        .expect("the builder reads")
+        .expect("the builder exists")
+        .account_profile_id
+        .expect("the builder owns its account");
+    let rotated = take_over_blocked_seat(&fixture, builder, "implement", "rotated-builder").await;
+    assert_eq!(rotated.status, 200, "{}", rotated.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&rotated)),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+        "the builder rotates onto Claude: {}",
+        rotated.body
+    );
+    record_fixture_quota(&fixture, account, "opencode", "cannot_report", None).await;
+    fixture.world = restarted(fixture.world).await;
+    let verified = take_over_blocked_seat(&fixture, verifier, "verify", "rotated-verifier").await;
+    assert_eq!(verified.status, 200, "{}", verified.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&verified)),
+        ("opencode".to_owned(), "deepseek/deepseek-flash".to_owned()),
+        "the verifier leaves the vendor the rotated implementer serves on: {}",
+        verified.body
+    );
+}
+
+/// Appends one newest launch-provenance line to the builder's own record,
+/// corrupted as `case` says. The independent verifier's placement must refuse
+/// rather than read an older record, and plans no route.
+async fn independence_refuses_a_bad_newest_launch_record(case: &str) {
+    let (mut fixture, builder, verifier, _) = independence_world(case).await;
+    let mut record = launch_provenance_records(&fixture.world, &builder.to_string())
+        .pop()
+        .expect("the builder's launch recorded what it requested");
+    match case.trim_end_matches("-cold") {
+        "vendor" => record["requested"]["vendor"] = "anthropic".into(),
+        "empty" => record["requested"]["vendor"] = "".into(),
+        "unsupported-native" => {
+            record["observed"]["native_id"] = "native-of-another-session".into();
+        }
+        "not-requested" => record["observed"] = serde_json::json!({"status": "not_requested"}),
+        "proven" => record["proven"] = true.into(),
+        "native" => record["native_id"] = "native-of-another-session".into(),
+        "run" => record["subject"] = verifier.to_string().into(),
+        "binding" => {
+            record["requested"]["binding_key"] = fleet_binding_key(&fixture, "verify").into();
+        }
+        "readback" => {
+            let mut observed = record["requested"].clone();
+            observed["vendor"] = "anthropic".into();
+            record["observed"] = serde_json::json!({
+                "status": "observed",
+                "surface": "paseo.agent.labels",
+                "provenance": observed,
+            });
+        }
+        _ => {}
+    }
+    let line = if case == "unreadable" {
+        "{\"launch\":".to_owned()
+    } else {
+        record.to_string()
+    };
+    append_line(
+        &fixture
+            .world
+            .directory
+            .path()
+            .join("fleet-decisions")
+            .join("launches")
+            .join(format!("{builder}.jsonl")),
+        &line,
+    );
+    if case.ends_with("-cold") {
+        fixture.world = restarted(fixture.world).await;
+    }
+    let planned = fleet_decisions(&fixture).len();
+    let refused =
+        take_over_blocked_seat(&fixture, verifier, "verify", &format!("{case}-verifier")).await;
+    assert_ne!(refused.status, 200, "{case}: {}", refused.body);
+    assert!(
+        refused.body.contains("newest launch record"),
+        "{case}: {}",
+        refused.body
+    );
+    assert_eq!(
+        fleet_decisions(&fixture).len(),
+        planned,
+        "{case}: no verifier route is planned"
+    );
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_of_another_native() {
+    independence_refuses_a_bad_newest_launch_record("native").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_of_another_run() {
+    independence_refuses_a_bad_newest_launch_record("run").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_of_another_binding() {
+    independence_refuses_a_bad_newest_launch_record("binding").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_its_readback_contradicts() {
+    independence_refuses_a_bad_newest_launch_record("readback").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_an_unreadable_newest_launch_record() {
+    independence_refuses_a_bad_newest_launch_record("unreadable").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_second_vendor_for_the_same_bound_launch() {
+    independence_refuses_a_bad_newest_launch_record("vendor").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_second_vendor_for_the_same_bound_launch_after_a_restart() {
+    independence_refuses_a_bad_newest_launch_record("vendor-cold").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_without_a_vendor() {
+    independence_refuses_a_bad_newest_launch_record("empty").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_an_unsupported_readback_of_another_native() {
+    independence_refuses_a_bad_newest_launch_record("unsupported-native").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_not_requested_readback_of_a_requested_launch() {
+    independence_refuses_a_bad_newest_launch_record("not-requested").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_proof_bit_its_readback_does_not_give() {
+    independence_refuses_a_bad_newest_launch_record("proven").await;
+}
+
+/// An unchanged duplicate of the builder's launch record is the same
+/// evidence: the verifier still leaves DeepSeek, warm and after a restart.
+#[tokio::test]
+async fn independence_accepts_an_unchanged_duplicate_launch_record() {
+    for cold in [false, true] {
+        let key = if cold { "duplicate-cold" } else { "duplicate" };
+        let (mut fixture, builder, verifier, _) = independence_world(key).await;
+        let record = launch_provenance_records(&fixture.world, &builder.to_string())
+            .pop()
+            .expect("the builder's launch recorded what it requested");
+        append_line(
+            &fixture
+                .world
+                .directory
+                .path()
+                .join("fleet-decisions")
+                .join("launches")
+                .join(format!("{builder}.jsonl")),
+            &record.to_string(),
+        );
+        if cold {
+            fixture.world = restarted(fixture.world).await;
+        }
+        let verified =
+            take_over_blocked_seat(&fixture, verifier, "verify", &format!("{key}-verifier")).await;
+        assert_eq!(verified.status, 200, "{key}: {}", verified.body);
+        assert_eq!(
+            launched_route(&fixture, replaced_successor(&verified)),
+            ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+            "{key}: {}",
+            verified.body
+        );
+    }
+}
+
+/// A world whose headroom waits within the explicit 180-second short and
+/// 300-second escalation horizons.
+async fn horizon_world() -> World {
+    let mut capacity = kontor_daemon::DEFAULT_CAPACITY;
+    capacity.headroom = Some(kontor_scheduler::headroom::HeadroomConfig {
+        thresholds: kontor_core::quota::HeadroomThresholds {
+            session_percent: 100,
+            daily_percent: 100,
+            weekly_percent: 100,
+            monthly_percent: 100,
+        },
+        control_plane_reserve_percent: 0,
+        short_horizon_seconds: 180,
+        escalation_horizon_seconds: 300,
+    });
+    World::open_empty_with_a_plane_and_capacity(capacity).await
+}
+
+/// a95205ff: the builder's DeepSeek account is exhausted for one more
+/// minute while Claude has headroom. A verifier independent of the builder
+/// takes Claude rather than waiting on the builder's vendor; without the
+/// rule, it waits for exactly that reset.
+async fn verifier_takeover_near_a_builder_reset(independent: bool) {
+    let fixture = seat_fill_world_in(horizon_world().await, false, 1, false).await;
+    let project = fixture.project;
+    prepare_fake_provider_headroom_for(&fixture.world, &project.to_string(), false).await;
+    let verifier = place_verify_before_the_fleet(&fixture, "near-verify").await;
+    let implement_key = fleet_binding_key(&fixture, "implement");
+    let verify_key = fleet_binding_key(&fixture, "verify");
+    let mut fleet = independence_fleet_yaml(&implement_key, &verify_key, "deepseek-then-claude");
+    if !independent {
+        fleet.truncate(fleet.find("rules:").expect("the rule block"));
+    }
+    write_fleet(&fixture.world, &fleet);
+    let implemented = take_over_blocked_seat(
+        &fixture,
+        delivery_member(&fixture, "implement").id,
+        "implement",
+        "near-builder",
+    )
+    .await;
+    assert_eq!(implemented.status, 200, "{}", implemented.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&implemented)).0,
+        "opencode"
+    );
+    assert!(
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.task_account_selection(project, fixture.task))
+            .expect("the task pin reads")
+            .is_none(),
+        "no task account pin narrows the walk"
+    );
+    let reset = kontor_api::now() + jiff::SignedDuration::from_secs(60);
+    record_fixture_quota(
+        &fixture,
+        account_with_alias(&fixture, "opencode"),
+        "opencode",
+        "exhausted",
+        Some(&reset.to_string()),
+    )
+    .await;
+    let verified = take_over_blocked_seat(&fixture, verifier, "verify", "near-verifier").await;
+    assert!(kontor_api::now() < reset, "the reset is still ahead");
+    if independent {
+        assert_eq!(verified.status, 200, "{}", verified.body);
+        assert_eq!(
+            launched_route(&fixture, replaced_successor(&verified)),
+            ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+            "the independent verifier never waits on the builder's vendor: {}",
+            verified.body
+        );
+    } else {
+        assert_eq!(verified.status, 429, "{}", verified.body);
+        let attempt = fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| {
+                store.succession_attempt_by_key(
+                    &IdempotencyKey::parse("near-verifier").expect("a key"),
+                )
+            })
+            .expect("the attempt reads")
+            .expect("the deferred attempt");
+        assert_eq!(
+            attempt.state,
+            kontor_core::succession::SuccessionAttemptState::Deferred
+        );
+        assert_eq!(
+            attempt.request.deferred_until,
+            Some(reset),
+            "it waits for exactly the reset"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_independent_verifier_takes_claude_instead_of_waiting_on_the_builders_vendor() {
+    verifier_takeover_near_a_builder_reset(true).await;
+}
+
+#[tokio::test]
+async fn a_verifier_without_the_rule_waits_for_exactly_the_shared_reset() {
+    verifier_takeover_near_a_builder_reset(false).await;
 }
 
 /// LF-05: a verifier declared independent of the implementer drops the vendor

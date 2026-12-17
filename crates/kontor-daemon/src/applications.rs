@@ -18810,7 +18810,10 @@ fn place_fleet_routes(
         .iter()
         .enumerate()
         .filter(|(index, considered)| {
+            // A route of an excluded vendor leaves the walk whatever reason the
+            // selection reported first, so headroom never waits on it.
             considered.excluded != Some(kontor_fleet::ExclusionReason::VendorExcluded)
+                && !excluded_vendors.contains(&considered.route.vendor)
                 && pinned.is_none_or(|aliases| aliases.contains(&rungs[*index].provider.0))
         })
         .map(|(index, _)| index)
@@ -39978,7 +39981,12 @@ impl ApplicationOperations for Services {
                 )
             } else {
                 let declared = self
-                    .declared_delivery_rungs(predecessor.team_run_id, &team.snapshot, &role_slot)
+                    .declared_delivery_rungs(
+                        project_id,
+                        predecessor.team_run_id,
+                        &team.snapshot,
+                        &role_slot,
+                    )
                     .map_err(|error| self.refuse_domain(&error))?
                     .ok_or_else(|| {
                         self.deny(
@@ -40370,6 +40378,7 @@ impl ApplicationOperations for Services {
                 None => {
                     let declared = self
                         .declared_delivery_rungs(
+                            project_id,
                             predecessor.team_run_id,
                             &team.snapshot,
                             &role_slot,
@@ -42662,7 +42671,12 @@ impl Services {
             )
         } else {
             let declared = self
-                .declared_delivery_rungs(predecessor.team_run_id, &team.snapshot, &role_slot)
+                .declared_delivery_rungs(
+                    project_id,
+                    predecessor.team_run_id,
+                    &team.snapshot,
+                    &role_slot,
+                )
                 .map_err(|error| self.refuse_domain(&error))?
                 .ok_or_else(|| {
                     self.deny(
@@ -43197,7 +43211,12 @@ impl Services {
         };
         let role_slot = RoleSlotId::new(attempt.request.role.clone());
         let declared = self
-            .declared_delivery_rungs(attempt.request.team_run_id, &team.snapshot, &role_slot)
+            .declared_delivery_rungs(
+                project_id,
+                attempt.request.team_run_id,
+                &team.snapshot,
+                &role_slot,
+            )
             .map_err(|error| self.refuse_domain(&error))?
             .ok_or_else(|| {
                 self.deny(
@@ -43332,7 +43351,12 @@ impl Services {
             })?;
         let slot = RoleSlotId::new(attempt.request.role.clone());
         let Some(declared) = self
-            .declared_delivery_rungs(attempt.request.team_run_id, &team.snapshot, &slot)
+            .declared_delivery_rungs(
+                project_id,
+                attempt.request.team_run_id,
+                &team.snapshot,
+                &slot,
+            )
             .map_err(|error| self.refuse_domain(&error))?
         else {
             return Ok(GovernedSuccessionSummarizer::unplaceable(transport));
@@ -43595,6 +43619,28 @@ impl Services {
                 .map_err(|error| self.refuse(&error))?;
         }
         self.ensure_launch_intent(project_id, successor_agent_run_id)?;
+        // One authority for this launch's route and its requested provenance: the
+        // planning row of exactly this attempt, under its predecessor, team, slot,
+        // binding, route and account. A later proposal under the same predecessor
+        // that no attempt or refresh committed is not it.
+        let team_run = attempt.request.team_run_id.to_string();
+        let binding_key =
+            crate::fleet::team_key(&team.snapshot.template_id.to_string(), role_slot.as_str());
+        let planned = self.fleet.decision_where(
+            &team_run,
+            &attempt.request.predecessor_agent_run_id.to_string(),
+            |row| {
+                row.launch_route.is_none()
+                    && row.team_run_id == team_run
+                    && row.binding_key == binding_key
+                    && row.role_slot == role_slot.as_str()
+                    && row.provider == model_rung.provider.0
+                    && row.model == model_rung.model.0
+                    && row.effort.as_deref() == model_rung.effort.map(|effort| effort.as_str())
+                    && row.account_profile_id == Some(successor_account.to_string())
+            },
+        );
+        let fleet_provenance = planned.clone().and_then(Self::fleet_launch_provenance);
         let launch_route = self.delivery_launch_route(
             attempt.request.team_run_id,
             successor_agent_run_id,
@@ -43604,14 +43650,7 @@ impl Services {
             Some(successor_account),
             now,
             Some(&launch_route),
-            self.fleet
-                .decision_for(
-                    &attempt.request.team_run_id.to_string(),
-                    &attempt.request.predecessor_agent_run_id.to_string(),
-                )
-                .filter(|row| {
-                    row.provider == model_rung.provider.0 && row.model == model_rung.model.0
-                }),
+            planned,
         )?;
 
         state
@@ -43648,11 +43687,6 @@ impl Services {
                 "the successor cannot launch without a durable handoff",
             )
         })?;
-        let fleet_provenance = self.delivery_launch_provenance(
-            attempt.request.team_run_id,
-            attempt.request.predecessor_agent_run_id,
-            &model_rung,
-        );
         let launch = SlotLaunch {
             resolved_route: launch_route.frozen().cloned(),
             display_name: self.delivery_seat_name(
@@ -44475,13 +44509,16 @@ impl Services {
     /// that flattens to no admissible route is R-01, not a reason to use the
     /// route the operator replaced. A seat named in `rules.independent_of`
     /// additionally drops every route whose vendor the seat it must differ from
-    /// already ran on in this team run (R-02).
+    /// last actually ran on in this team run (R-02), as `independence_vendor`
+    /// reads it.
     ///
     /// # Errors
     /// Returns [`kontor_core::DomainError::MissingEvidence`] for R-01 and R-02,
-    /// and the template snapshot's own refusal when it cannot be read.
+    /// including service evidence of the other seat that cannot be trusted, and
+    /// the template snapshot's own refusal when it cannot be read.
     fn declared_delivery_rungs(
         &self,
+        project_id: ProjectId,
         team_run_id: TeamRunId,
         snapshot: &TeamRunSnapshot,
         slot: &RoleSlotId,
@@ -44504,15 +44541,15 @@ impl Services {
                 });
             }
             // R-02 is part of the explicit eligibility the placement is chosen
-            // under: the vendor the other seat already ran on in this team run.
+            // under: the vendor the other seat last actually ran on in this team run.
             let mut excluded_vendors = BTreeSet::new();
             if let Some(other_key) = fleet.independent_of(&key) {
-                match self.fleet.last_vendor(&team_run_id.to_string(), other_key) {
+                match self.independence_vendor(project_id, team_run_id, snapshot, other_key)? {
                     Some(vendor) => {
                         excluded_vendors.insert(vendor);
                     }
-                    // The other seat was placed before the fleet existed, so
-                    // its vendor was never recorded and cannot be avoided.
+                    // The team run records no route for the other seat, for example it
+                    // was placed before the fleet existed, so its vendor cannot be avoided.
                     None => {
                         tracing::warn!(
                             binding_key = %key,
@@ -44553,6 +44590,99 @@ impl Services {
                 rungs: chain.rungs.clone(),
                 fleet: None,
             }))
+    }
+
+    /// The vendor the seat bound to `other_key` last actually ran on in this
+    /// team run (R-02): the newest bound run of that role slot's replacement
+    /// lineage, read from that run's own launch records. A route only proposed
+    /// for a successor, by a new attempt or a deferred refresh that never
+    /// committed, and a route frozen for a run that never bound are not service.
+    /// `None` when the team run records no route for `other_key` at all.
+    ///
+    /// # Errors
+    /// Returns [`kontor_core::DomainError::MissingEvidence`] when the lineage
+    /// cannot be read; when the newest served run's launch records are
+    /// unreadable, contradictory, or name another run, role, binding or native
+    /// session; and when that run has no launch record although the team run
+    /// records routes for `other_key`, so an older run's vendor is never used in
+    /// its place.
+    fn independence_vendor(
+        &self,
+        project_id: ProjectId,
+        team_run_id: TeamRunId,
+        snapshot: &TeamRunSnapshot,
+        other_key: &str,
+    ) -> kontor_core::DomainResult<Option<String>> {
+        let refuse = |rule| kontor_core::DomainError::MissingEvidence {
+            subject: "FleetConfiguration",
+            rule,
+        };
+        let unreadable = || {
+            refuse("the seat this seat must be independent of has no readable replacement lineage")
+        };
+        let template_id = snapshot.template_id.to_string();
+        let template = kontor_teams::spec::TeamTemplateSpec::from_snapshot(snapshot)?;
+        let Some(slot) = template
+            .slots
+            .iter()
+            .map(|seat| &seat.id)
+            .find(|id| crate::fleet::team_key(&template_id, id.as_str()) == other_key)
+        else {
+            return Ok(None);
+        };
+        let team = team_run_id.to_string();
+        let state = self.state().map_err(|_| unreadable())?;
+        let mut run = self
+            .current_delivery_role_leaf(project_id, team_run_id, slot.as_role_key())
+            .map_err(|_| unreadable())?;
+        let mut visited = BTreeSet::new();
+        // An unbound run never served; the newest bound one is the last service.
+        while let Some(current) = run {
+            if !visited.insert(current.id)
+                || current.team_run_id != team_run_id
+                || current.role != *slot.as_role_key()
+                || current
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.agent_run_id != current.id)
+            {
+                return Err(unreadable());
+            }
+            if let Some(binding) = current.binding.as_ref() {
+                let served = self
+                            .fleet
+                            .served_vendor(
+                                &team,
+                                other_key,
+                                slot.as_str(),
+                                &current.id.to_string(),
+                                binding.identity.native_id.as_str(),
+                            )
+                            .map_err(|_| {
+                                refuse("the newest launch record of the seat this seat must be independent of is unreadable, contradictory or names another run, role, binding or native session")
+                            })?;
+                if served.is_some() {
+                    return Ok(served);
+                }
+                break;
+            }
+            run = current
+                .parent_agent_run_id
+                .map(|parent| {
+                    state
+                        .with_store(|store| store.get_agent_run(project_id, parent))
+                        .ok()
+                        .flatten()
+                        .ok_or_else(unreadable)
+                })
+                .transpose()?;
+        }
+        if self.fleet.last_vendor(&team, other_key).is_some() {
+            return Err(refuse(
+                "the run that last served the seat this seat must be independent of has no launch record, so an older route is not used in its place",
+            ));
+        }
+        Ok(None)
     }
 
     /// The leadership route the activated fleet policy authorises for one
@@ -44756,6 +44886,14 @@ impl Services {
         {
             return None;
         }
+        Self::fleet_launch_provenance(decision)
+    }
+
+    /// The fleet launch provenance one recorded decision requests; none for a
+    /// row written before the chain was recorded.
+    fn fleet_launch_provenance(
+        decision: crate::fleet::FleetDecision,
+    ) -> Option<kontor_runtime::FleetLaunchProvenance> {
         Some(kontor_runtime::FleetLaunchProvenance {
             policy_hash: ContentHash::parse(&decision.fleet_hash).ok()?,
             source_bundle_hash: decision
@@ -45984,7 +46122,7 @@ impl Services {
                 (rung, account, None)
             } else {
                 let declared = self
-                    .declared_delivery_rungs(team_run_id, &team_snapshot, &slot)
+                    .declared_delivery_rungs(project_id, team_run_id, &team_snapshot, &slot)
                     .map_err(|error| self.refuse_domain(&error))?
                     .ok_or_else(|| {
                         self.refuse_domain(&kontor_core::DomainError::invalid(
@@ -49754,7 +49892,7 @@ impl Services {
             (rung.clone(), Some(*account), None)
         } else {
             let declared = self
-                .declared_delivery_rungs(team_run_id, &team_snapshot, slot)
+                .declared_delivery_rungs(project_id, team_run_id, &team_snapshot, slot)
                 .map_err(|error| self.refuse_domain(&error))?
                 .ok_or_else(|| {
                     self.refuse_domain(&kontor_core::DomainError::invalid(
