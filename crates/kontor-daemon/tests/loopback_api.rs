@@ -320,7 +320,8 @@ use kontor_daemon::succession::{
     SuccessionSummaryResponse,
 };
 use kontor_daemon::succession_supervision::{
-    SuccessionSupervisionCoordinator, reconcile_once as reconcile_succession_once,
+    ReviewSuccessionOutcome, SuccessionSupervisionCoordinator, SuccessionSupervisionReport,
+    reconcile_once as reconcile_succession_once,
 };
 use kontor_daemon::usage::{ExactProviderUsageReporter, ProviderUsageProbeFailure};
 use kontor_daemon::{DEFAULT_CAPACITY, Daemon, DaemonConfig, logging};
@@ -43607,6 +43608,376 @@ async fn review_dispatch_hands_the_pending_review_to_an_eligible_successor() {
     assert_eq!(target, Some(successor));
     assert_eq!(review_sends_to(&fixture, &held_binding, &message_id), 0);
     assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+}
+
+/// SUCCESSION-1: one production succession scan. No seat it reads is quota
+/// blocked, so its ordinary counters stay zero, and the review read succeeds.
+async fn review_succession_scan(f: &SeatFillWorld) -> SuccessionSupervisionReport {
+    let policy = kontor_daemon::supervision::parse(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/examples/paseo-supervision.yml"
+    )))
+    .expect("schema-v2 supervision policy");
+    let coordinator: Arc<dyn SuccessionSupervisionCoordinator> = f.world.daemon.jira_reconciler();
+    let state = f.world.daemon.state();
+    let report = reconcile_succession_once(coordinator, &state, &policy, kontor_api::now())
+        .await
+        .expect("the production succession scan completes");
+    assert_eq!(
+        (
+            report.evaluated,
+            report.advanced,
+            report.failed,
+            report.review_failed
+        ),
+        (0, 0, 0, 0),
+        "{report:?}"
+    );
+    report
+}
+
+/// SUCCESSION-1: the one decision a scan reported for `message_id`, which
+/// must be held for `target`.
+fn review_succession_outcome(
+    report: &SuccessionSupervisionReport,
+    target: AgentRunId,
+    message_id: &str,
+) -> Option<ReviewSuccessionOutcome> {
+    let mut found = report
+        .review_successions
+        .iter()
+        .filter(|decision| decision.message_id == message_id);
+    let decision = found.next()?;
+    assert!(
+        found.next().is_none(),
+        "one decision per message: {report:?}"
+    );
+    assert_eq!(decision.target, target.to_string(), "{report:?}");
+    Some(decision.outcome.clone())
+}
+
+/// SUCCESSION-1: the rotated-author fixture with its review held on the
+/// same-vendor reviewer. Returns the fixture, the replaced builder, the
+/// reviewer and the review's message id.
+async fn review_succession_held(key: &str) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
+    let (fixture, builder, reviewer, author) =
+        review_dispatch_seated(key, true, true, true, false).await;
+    accept_builder_work(&fixture, author, key).await;
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(!dispatched, "the same-vendor reviewer was held");
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    (fixture, builder, reviewer, message_id)
+}
+
+/// SUCCESSION-1: refreshes the replaced builder's DeepSeek account, the only
+/// independent headroom the fixture has, and returns that account.
+async fn review_succession_restore_headroom(
+    f: &SeatFillWorld,
+    builder: AgentRunId,
+) -> AccountProfileId {
+    let account = review_succession_account(f, builder);
+    record_fixture_quota(f, account, "opencode", "cannot_report", None).await;
+    account
+}
+
+/// SUCCESSION-1: the replaced builder's DeepSeek account.
+fn review_succession_account(f: &SeatFillWorld, builder: AgentRunId) -> AccountProfileId {
+    f.world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(f.project, builder))
+        .expect("the builder reads")
+        .expect("the builder exists")
+        .account_profile_id
+        .expect("the builder owns its account")
+}
+
+/// SUCCESSION-1: records `state` for `account`'s DeepSeek quota under its own
+/// idempotency key, so one test can change it more than once.
+async fn review_succession_quota(
+    f: &SeatFillWorld,
+    account: AccountProfileId,
+    state: &str,
+    key: &str,
+) {
+    let revision = f.world.daemon.state().with_store(|store| {
+        store
+            .list_provider_quota_states(f.project)
+            .expect("quota states read")
+            .into_iter()
+            .find(|row| row.account_profile_id == account && row.provider == "opencode")
+            .expect("the fixture recorded this account's DeepSeek quota")
+            .revision
+    });
+    let recorded = Call::post(
+        format!("/v1/projects/{}/provider-quota-states:record", f.project),
+        &serde_json::json!({
+            "account_profile_id": account.to_string(),
+            "provider": "opencode",
+            "state": state,
+            "resets_at": null,
+            "expected_revision": revision.get(),
+        }),
+    )
+    .signed_as(&f.world, "admin")
+    .with_key(key)
+    .send(&f.world)
+    .await;
+    assert_eq!(recorded.status, 200, "{}", recorded.body);
+}
+
+/// SUCCESSION-1: whether the scan reused the last scan's wait for
+/// `message_id` without a placement read.
+fn review_succession_reused(report: &SuccessionSupervisionReport, message_id: &str) -> bool {
+    report
+        .review_successions
+        .iter()
+        .any(|decision| decision.message_id == message_id && decision.reused)
+}
+
+/// SUCCESSION-1: a review held because the live reviewer's proven vendor now
+/// matches the rotated author's is answered by the production succession
+/// scan, read-only, with the exact independent alternative: the same decision
+/// on duplicate scans, warm and after a restart, while the review stays owed,
+/// unissued and uncontacted.
+#[tokio::test]
+async fn review_succession_reports_the_eligible_alternative_read_only() {
+    let (mut fixture, builder, reviewer, message_id) =
+        review_succession_held("succession-alternative").await;
+    let held = review_binding_id(&fixture, reviewer);
+    let account = review_succession_restore_headroom(&fixture, builder).await;
+    for cold in [false, true] {
+        if cold {
+            fixture.world = restarted(fixture.world).await;
+            assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+        }
+        let before = review_contacts(&fixture, reviewer);
+        let first = review_succession_scan(&fixture).await;
+        let outcome = review_succession_outcome(&first, reviewer, &message_id);
+        let Some(ReviewSuccessionOutcome::Alternative {
+            provider,
+            account_profile_id,
+            ..
+        }) = &outcome
+        else {
+            panic!("cold={cold}: the exact alternative is reported: {first:?}");
+        };
+        assert_eq!(provider, "opencode", "{first:?}");
+        assert_eq!(account_profile_id, &account.to_string(), "{first:?}");
+        let again = review_succession_scan(&fixture).await;
+        assert_eq!(
+            review_succession_outcome(&again, reviewer, &message_id),
+            outcome,
+            "cold={cold}: unchanged evidence, unchanged decision"
+        );
+        assert_eq!(
+            review_contacts(&fixture, reviewer),
+            before,
+            "no resume or send"
+        );
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+        assert_eq!(review_row(&fixture), (false, message_id.clone()));
+        assert!(issuance_of(&fixture, &message_id).is_none());
+        assert_eq!(review_sends_to(&fixture, &held, &message_id), 0);
+    }
+}
+
+/// SUCCESSION-1: with no independent headroom the held review keeps a typed
+/// wait, unchanged on a duplicate scan and still owed; once headroom is
+/// verifiably restored the same scan reports the exact alternative.
+#[tokio::test]
+async fn review_succession_waits_without_an_alternative_then_reports_its_restoration() {
+    let (fixture, builder, reviewer, message_id) = review_succession_held("succession-wait").await;
+    let first = review_succession_scan(&fixture).await;
+    let wait = review_succession_outcome(&first, reviewer, &message_id);
+    assert!(
+        matches!(wait, Some(ReviewSuccessionOutcome::Wait { .. })),
+        "no alternative is a typed wait: {first:?}"
+    );
+    let again = review_succession_scan(&fixture).await;
+    assert_eq!(
+        review_succession_outcome(&again, reviewer, &message_id),
+        wait,
+        "unchanged wait"
+    );
+    assert_eq!(review_row(&fixture), (false, message_id.clone()));
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    let account = review_succession_restore_headroom(&fixture, builder).await;
+    let restored = review_succession_scan(&fixture).await;
+    let Some(ReviewSuccessionOutcome::Alternative {
+        provider,
+        account_profile_id,
+        ..
+    }) = review_succession_outcome(&restored, reviewer, &message_id)
+    else {
+        panic!("restored headroom is reported: {restored:?}");
+    };
+    assert_eq!(provider, "opencode");
+    assert_eq!(account_profile_id, account.to_string());
+    assert_eq!(review_row(&fixture), (false, message_id.clone()));
+    assert!(issuance_of(&fixture, &message_id).is_none());
+}
+
+/// SUCCESSION-1: an unchanged wait is reused from the last scan without a
+/// placement read; a material change to its quota evidence is read and placed
+/// again, still a wait; restored headroom reports the exact step.
+#[tokio::test]
+async fn review_succession_reuses_an_unchanged_wait_until_its_evidence_changes() {
+    let (fixture, builder, reviewer, message_id) = review_succession_held("succession-reuse").await;
+    let account = review_succession_account(&fixture, builder);
+    let first = review_succession_scan(&fixture).await;
+    let wait = review_succession_outcome(&first, reviewer, &message_id);
+    assert!(
+        matches!(wait, Some(ReviewSuccessionOutcome::Wait { .. })),
+        "{first:?}"
+    );
+    assert!(!review_succession_reused(&first, &message_id), "{first:?}");
+    let again = review_succession_scan(&fixture).await;
+    assert_eq!(
+        review_succession_outcome(&again, reviewer, &message_id),
+        wait
+    );
+    assert!(
+        review_succession_reused(&again, &message_id),
+        "an unchanged wait is not placed again: {again:?}"
+    );
+    review_succession_quota(&fixture, account, "unknown", "succession-reuse-unknown").await;
+    let changed = review_succession_scan(&fixture).await;
+    let fresh = review_succession_outcome(&changed, reviewer, &message_id);
+    assert!(
+        matches!(fresh, Some(ReviewSuccessionOutcome::Wait { .. })),
+        "{changed:?}"
+    );
+    assert_ne!(fresh, wait, "the material change reads a new key");
+    assert!(
+        !review_succession_reused(&changed, &message_id),
+        "a material change is placed again: {changed:?}"
+    );
+    review_succession_quota(
+        &fixture,
+        account,
+        "cannot_report",
+        "succession-reuse-restored",
+    )
+    .await;
+    let restored = review_succession_scan(&fixture).await;
+    let Some(ReviewSuccessionOutcome::Alternative {
+        provider,
+        model,
+        account_profile_id,
+        ..
+    }) = review_succession_outcome(&restored, reviewer, &message_id)
+    else {
+        panic!("restored headroom reports the exact step: {restored:?}");
+    };
+    assert_eq!(
+        (provider.as_str(), model.as_str(), account_profile_id),
+        ("opencode", "deepseek/deepseek-flash", account.to_string())
+    );
+    assert!(!review_succession_reused(&restored, &message_id));
+    assert_eq!(review_row(&fixture), (false, message_id.clone()));
+    assert!(issuance_of(&fixture, &message_id).is_none());
+}
+
+/// SUCCESSION-1: an independently proven reviewer needs no successor, so its
+/// pending review has no decision and ordinary delivery still progresses;
+/// once delivered, nothing is reported.
+#[tokio::test]
+async fn review_succession_reports_nothing_for_a_deliverable_review() {
+    let (fixture, reviewer, message_id) = review_dispatch_pending("succession-deliverable").await;
+    let pending = review_succession_scan(&fixture).await;
+    assert_eq!(
+        review_succession_outcome(&pending, reviewer, &message_id),
+        None,
+        "{pending:?}"
+    );
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    assert!(review_row(&fixture).0, "ordinary delivery still progresses");
+    let delivered = review_succession_scan(&fixture).await;
+    assert!(delivered.review_successions.is_empty(), "{delivered:?}");
+}
+
+/// SUCCESSION-1: an issuance that lands after a decision, as a racing attempt
+/// would leave it, suppresses the next one: issued review work is only ever
+/// reconciled, never placed elsewhere.
+#[tokio::test]
+async fn review_succession_reports_nothing_once_the_review_is_issued() {
+    let (fixture, builder, reviewer, message_id) =
+        review_succession_held("succession-issued").await;
+    review_succession_restore_headroom(&fixture, builder).await;
+    let open = review_succession_scan(&fixture).await;
+    assert!(
+        matches!(
+            review_succession_outcome(&open, reviewer, &message_id),
+            Some(ReviewSuccessionOutcome::Alternative { .. })
+        ),
+        "{open:?}"
+    );
+    let state = fixture.world.daemon.state();
+    let binding = state
+        .with_store(|store| store.get_agent_run(fixture.project, reviewer))
+        .expect("the reviewer reads")
+        .expect("the reviewer exists")
+        .binding
+        .expect("the reviewer is bound")
+        .id;
+    let session = state
+        .sessions()
+        .get(binding)
+        .expect("the reviewer's session is live");
+    state
+        .record_message_issuance(
+            session.identity(),
+            session.binding_id(),
+            kontor_runtime::request::MessageId::parse(&message_id).expect("the row's message id"),
+            "handoff_dispatch",
+            &message_id,
+            None,
+        )
+        .expect("the late issuance is recorded");
+    let issued = review_succession_scan(&fixture).await;
+    assert_eq!(
+        review_succession_outcome(&issued, reviewer, &message_id),
+        None,
+        "{issued:?}"
+    );
+    assert!(!review_row(&fixture).0, "nothing was delivered");
+}
+
+/// SUCCESSION-1: the explicit manual takeover stays the only replacement
+/// path. Once it changes the evidence the earlier decision is gone, an
+/// unproved successor earns none, and the original review still reaches the
+/// proved successor exactly once, as before.
+#[tokio::test]
+async fn review_succession_drops_its_decision_after_a_manual_takeover() {
+    let (mut fixture, builder, reviewer, message_id) =
+        review_succession_held("succession-takeover").await;
+    review_succession_restore_headroom(&fixture, builder).await;
+    let open = review_succession_scan(&fixture).await;
+    assert!(
+        matches!(
+            review_succession_outcome(&open, reviewer, &message_id),
+            Some(ReviewSuccessionOutcome::Alternative { .. })
+        ),
+        "{open:?}"
+    );
+    let replaced =
+        take_over_blocked_seat(&fixture, reviewer, "verify", "succession-takeover-reviewer").await;
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let successor = replaced_successor(&replaced);
+    let late = review_succession_scan(&fixture).await;
+    assert!(late.review_successions.is_empty(), "{late:?}");
+    prove_launch(&fixture.world, successor, None);
+    fixture.world = restarted(fixture.world).await;
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    assert_eq!(review_row(&fixture), (true, message_id.clone()));
+    let binding = review_binding_id(&fixture, successor);
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+    let after = review_succession_scan(&fixture).await;
+    assert!(after.review_successions.is_empty(), "{after:?}");
 }
 
 /// DISPATCH-1: the binding id `run` is bound under, as stored.

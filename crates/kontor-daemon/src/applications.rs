@@ -348,8 +348,9 @@ use crate::succession::{
     SuccessionSummarizerTransport, produce_succession_handoff,
 };
 use crate::succession_supervision::{
-    QuotaBlockedSeatIntent, SuccessionCoordinationError, SuccessionCoordinationOutcome,
-    SuccessionSupervisionCoordinator, SuccessionSupervisionIntent,
+    QuotaBlockedSeatIntent, ReviewSuccessionDecision, ReviewSuccessionOutcome,
+    SuccessionCoordinationError, SuccessionCoordinationOutcome, SuccessionSupervisionCoordinator,
+    SuccessionSupervisionIntent,
 };
 
 /// One epic's roster, with the epic-side facts that travel with it.
@@ -1289,6 +1290,11 @@ pub struct Services {
     provider_probe_guard: tokio::sync::Mutex<()>,
     /// Serializes one durable succession through its effectful resume states.
     succession_guard: tokio::sync::Mutex<()>,
+    /// The last scan's review succession decisions with their full input
+    /// keys, per message. A wait is reused only for an identical key, a
+    /// recommendation never; it is empty after a restart.
+    review_succession_seen:
+        std::sync::Mutex<std::collections::BTreeMap<String, (String, ReviewSuccessionOutcome)>>,
     /// Serializes durable desk seat reconciliation (ASMA-8451), so two
     /// reconciliations of one seat never both reach the runtime.
     durable_seat_guard: tokio::sync::Mutex<()>,
@@ -1467,6 +1473,7 @@ impl Services {
             usage_poller,
             provider_probe_guard: tokio::sync::Mutex::new(()),
             succession_guard: tokio::sync::Mutex::new(()),
+            review_succession_seen: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             durable_seat_guard: tokio::sync::Mutex::new(()),
             desk_adam_guard: tokio::sync::Mutex::new(()),
             pr_review_guard: tokio::sync::Mutex::new(()),
@@ -6202,6 +6209,483 @@ impl Services {
             .cloned())
     }
 
+    /// ASMA-9240: read-only succession decisions for every held, unissued
+    /// independent review, read afresh on every call from the pending
+    /// dispatch rows as `retry_undelivered_dispatches` reads them. It writes,
+    /// claims, charges, wakes and messages nothing. A repository failure
+    /// of one row is counted and isolated, and every other row keeps its
+    /// result; only a failure to list the projects fails the whole read. The
+    /// last scan's decisions and keys are replaced by this scan's, so a row
+    /// that failed or vanished is read afresh next time.
+    ///
+    /// # Errors
+    /// Typed store refusals of the project listing.
+    fn held_review_successions(&self) -> Result<(Vec<ReviewSuccessionDecision>, u32), ApiError> {
+        let state = self.state()?;
+        let projects = state
+            .with_store(SqliteStore::list_projects)
+            .map_err(|error| self.refuse(&error))?;
+        let previous = self
+            .review_succession_seen
+            .lock()
+            .map(|mut seen| std::mem::take(&mut *seen))
+            .unwrap_or_default();
+        let mut kept = std::collections::BTreeMap::new();
+        let mut decisions = Vec::new();
+        let mut failed = 0_u32;
+        for project in &projects {
+            let project_id = project.project_id;
+            let rows = match state.with_store(|store| store.list_turn_dispatches(project_id)) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    tracing::warn!(
+                        %project_id,
+                        code = %self.refuse(&error).code,
+                        "review succession rows unreadable"
+                    );
+                    failed = failed.saturating_add(1);
+                    continue;
+                }
+            };
+            for row in rows.into_iter().filter(|row| !row.dispatched) {
+                let prior = previous.get(&row.message_id);
+                match self.held_review_succession(
+                    project_id,
+                    row.team_run_id,
+                    row.settled_turn_id,
+                    &row.to_role_slot_id,
+                    &row.message_id,
+                    prior,
+                ) {
+                    Ok(Some((decision, key))) => {
+                        if prior.map(|(_, outcome)| outcome) != Some(&decision.outcome) {
+                            tracing::info!(
+                                message_id = %decision.message_id,
+                                target = %decision.target,
+                                decision = review_succession_label(&decision.outcome),
+                                "review succession decision"
+                            );
+                        }
+                        kept.insert(row.message_id, (key, decision.outcome.clone()));
+                        decisions.push(decision);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            message_id = %row.message_id,
+                            code = %error.code,
+                            "review succession row unreadable"
+                        );
+                        failed = failed.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if let Ok(mut seen) = self.review_succession_seen.lock() {
+            *seen = kept;
+        }
+        Ok((decisions, failed))
+    }
+
+    /// One pending dispatch row's read-only review succession decision with
+    /// its full input key, or `None` when the row holds no review to decide.
+    ///
+    /// # Errors
+    /// Typed store refusals of the reads it makes.
+    fn held_review_succession(
+        &self,
+        project_id: ProjectId,
+        team_run_id: TeamRunId,
+        turn: RoleTurnId,
+        slot: &RoleSlotId,
+        message: &str,
+        previous: Option<&(String, ReviewSuccessionOutcome)>,
+    ) -> Result<Option<(ReviewSuccessionDecision, String)>, ApiError> {
+        let Some(settled) = self.settled_turn(project_id, turn)? else {
+            return Ok(None);
+        };
+        let Some(handoff) = self.handoff_for(project_id, &settled, slot)? else {
+            return Ok(None);
+        };
+        let Ok(message_id) = kontor_runtime::request::MessageId::parse(message) else {
+            return Ok(None);
+        };
+        let Some(target) = self.review_succession_seat(project_id, team_run_id, slot)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .review_succession(project_id, &settled, &handoff, target, message_id, previous)?
+            .map(|(key, outcome, reused)| {
+                let decision = ReviewSuccessionDecision {
+                    project_id,
+                    team_run_id,
+                    settled_turn_id: settled.id.to_string(),
+                    message_id: message.to_owned(),
+                    target: target.to_string(),
+                    outcome,
+                    reused,
+                };
+                (decision, key)
+            }))
+    }
+
+    /// The slot's single live seat for a read-only review decision. Two
+    /// non-terminal seats, as during a manual takeover, are disputed and give
+    /// none; any other refusal stays an error.
+    fn review_succession_seat(
+        &self,
+        project_id: ProjectId,
+        team_run_id: TeamRunId,
+        slot: &RoleSlotId,
+    ) -> Result<Option<AgentRunId>, ApiError> {
+        match self.seat_for_slot(project_id, team_run_id, slot) {
+            Err(error) if matches!(error.code, ApiErrorCode::RevisionConflict) => Ok(None),
+            seat => seat,
+        }
+    }
+
+    /// The read-only succession decision for one held, unissued independent
+    /// review into `target`, with the full input key it was read under and
+    /// whether the last scan's wait was reused. Every input is read once,
+    /// fresh; a prior wait is reused only for the identical key, and a
+    /// recommendation is always placed afresh over the gate's own checked
+    /// declared rungs. Every input is then read again, with no second
+    /// placement, and any difference, issuance, proof or uncertainty reports
+    /// nothing. Nothing is written, claimed, charged, woken or sent, and a
+    /// route candidate is neither authority nor credit.
+    ///
+    /// # Errors
+    /// Typed store refusals of the reads it makes.
+    fn review_succession(
+        &self,
+        project_id: ProjectId,
+        settled: &SettledTurn,
+        handoff: &kontor_teams::spec::RoleHandoff,
+        target: AgentRunId,
+        message_id: kontor_runtime::request::MessageId,
+        previous: Option<&(String, ReviewSuccessionOutcome)>,
+    ) -> Result<Option<(String, ReviewSuccessionOutcome, bool)>, ApiError> {
+        let state = self.state()?;
+        let Some(adapter) = state
+            .with_store(|store| store.get_agent_run(project_id, target))
+            .map_err(|error| self.refuse(&error))?
+            .and_then(|run| run.binding)
+            .and_then(|binding| state.runtimes().get(&binding.identity.runtime_kind))
+        else {
+            return Ok(None);
+        };
+        let read = || {
+            self.review_succession_read(
+                project_id,
+                settled,
+                handoff,
+                target,
+                message_id,
+                adapter.as_ref(),
+            )
+        };
+        let Some((key, selection)) = read()? else {
+            return Ok(None);
+        };
+        let reuse = previous
+            .filter(|(prior, outcome)| {
+                *prior == key && matches!(outcome, ReviewSuccessionOutcome::Wait { .. })
+            })
+            .map(|(_, outcome)| outcome.clone());
+        // The one instant this scan's placement, if any, is read at.
+        let placed_at = kontor_api::now();
+        let (outcome, reused) = match (reuse, &selection) {
+            (Some(wait), _) => (wait, true),
+            (None, None) => (
+                ReviewSuccessionOutcome::Wait {
+                    reason: INDEPENDENCE_WAIT.0,
+                    wake: INDEPENDENCE_WAIT.1,
+                    evidence: key.clone(),
+                },
+                false,
+            ),
+            // The original grant and budget as they stand now: a successor
+            // would need them, so a refused budget is a wait.
+            (None, Some(selection)) if !selection.budget => (
+                ReviewSuccessionOutcome::Wait {
+                    reason: "budget_unavailable",
+                    wake: "execution_authorization",
+                    evidence: key.clone(),
+                },
+                false,
+            ),
+            (None, Some(selection)) => (
+                Self::review_succession_select(selection, adapter.as_ref(), &key, placed_at),
+                false,
+            ),
+        };
+        // Revalidated before reporting, with no second placement: every input
+        // read again, fresh, must give the same key. A decision evaluated in
+        // this scan also fails closed when any quota row's standing as
+        // admission reads it, its block or the currency of its evidence,
+        // differs between the first read, the placement instant and this read,
+        // so it never straddles a reset or a freshness boundary; a reused wait
+        // never consults the clock.
+        let unchanged = read()?.is_some_and(|(again, rechecked)| {
+            again == key
+                && (reused
+                    || selection
+                        .as_ref()
+                        .zip(rechecked.as_ref())
+                        .is_none_or(|(first, last)| {
+                            last.states.iter().all(|row| {
+                                let placed = review_quota_standing(row, placed_at, last.freshness);
+                                review_quota_standing(row, first.now, last.freshness) == placed
+                                    && placed
+                                        == review_quota_standing(row, last.now, last.freshness)
+                            })
+                        }))
+        });
+        Ok(unchanged.then_some((key, outcome, reused)))
+    }
+
+    /// One fresh read of every input a held review's succession decision
+    /// stands on, with the digest of all of it. `None` when the review is
+    /// issued or proved, its class uncertain or ordinary, its target not the
+    /// slot's single exact live seat in the source's team and role, its frozen
+    /// evidence unreadable, or its gate anything but a proven conflict or
+    /// proven exhaustion. A proven conflict carries its selection inputs: the
+    /// gate's checked declared rungs, the admission quota, the eligible
+    /// accounts, the task pin, the evidence window, the original budget, and
+    /// the sampled availability of exactly the walked providers.
+    ///
+    /// # Errors
+    /// Typed store refusals of the reads it makes.
+    fn review_succession_read(
+        &self,
+        project_id: ProjectId,
+        settled: &SettledTurn,
+        handoff: &kontor_teams::spec::RoleHandoff,
+        target: AgentRunId,
+        message_id: kontor_runtime::request::MessageId,
+        adapter: &(impl ProviderAvailability + ?Sized),
+    ) -> Result<Option<(String, Option<ReviewSelection>)>, ApiError> {
+        const EXHAUSTED: &str = "independence_exhausted";
+        let state = self.state()?;
+        // Issued or proved review work is only ever reconciled.
+        let proof = state
+            .with_store(|store| store.message_delivery_proof(&message_id.to_string()))
+            .map_err(|error| self.refuse(&error))?;
+        if proof.is_some() || state.message_issuance(message_id)?.is_some() {
+            return Ok(None);
+        }
+        let Ok(Some(partner)) = self.review_partner_key(project_id, settled, handoff, target)?
+        else {
+            return Ok(None);
+        };
+        if self.review_succession_seat(project_id, settled.team_run_id, &handoff.to_slot)?
+            != Some(target)
+        {
+            return Ok(None);
+        }
+        let run = |id| {
+            state
+                .with_store(|store| store.get_agent_run(project_id, id))
+                .map_err(|error| self.refuse(&error))
+        };
+        let (Some(reviewer), Some(source), Some(team)) = (
+            run(target)?,
+            run(settled.agent_run_id)?,
+            state
+                .with_store(|store| store.get_team_run(project_id, settled.team_run_id))
+                .map_err(|error| self.refuse(&error))?,
+        ) else {
+            return Ok(None);
+        };
+        let Some(binding) = reviewer
+            .binding
+            .as_ref()
+            .filter(|binding| binding.agent_run_id == reviewer.id)
+        else {
+            return Ok(None);
+        };
+        // The exact live reviewer: run, binding, native session, generation,
+        // runtime kind and host.
+        let live = state.sessions().get(binding.id).is_some_and(|session| {
+            let identity = session.identity();
+            session.agent_run_id() == target
+                && session.binding_id() == binding.id
+                && identity.native_id.as_str() == binding.identity.native_id.as_str()
+                && identity.runtime_kind.as_str() == binding.identity.runtime_kind.as_str()
+                && identity.host.as_str() == binding.identity.host.as_str()
+                && identity.generation == binding.identity.generation
+        });
+        let frozen = review_frozen(&team.snapshot, settled);
+        if !live
+            || frozen.is_none()
+            || source.team_run_id != settled.team_run_id
+            || reviewer.team_run_id != settled.team_run_id
+            || reviewer.role != *handoff.to_slot.as_role_key()
+        {
+            return Ok(None);
+        }
+        let task_id = self.task_for_team_run(project_id, settled.team_run_id)?;
+        let revision = self.task_row(project_id, task_id)?.revision.get();
+        let mut inputs = serde_json::json!({
+            "operation": [
+                settled.team_run_id.to_string(),
+                settled.id.to_string(),
+                handoff.to_slot.as_str(),
+                message_id.to_string()
+            ],
+            "frozen": frozen,
+            "task": [task_id.to_string(), revision],
+            "partner": partner,
+            "reviewer": [
+                binding.id.to_string(),
+                binding.identity.native_id.as_str(),
+                binding.identity.generation,
+                binding.identity.runtime_kind.as_str(),
+                binding.identity.host.as_str()
+            ],
+        });
+        let evidence = match self
+            .review_gate_evidence(project_id, settled, handoff, &partner, target, message_id)?
+        {
+            Ok(evidence) if evidence.conflict => evidence,
+            Err(EXHAUSTED) => {
+                inputs["exhausted"] = serde_json::Value::Bool(true);
+                let key = ContentHash::of(inputs.to_string().as_bytes()).to_string();
+                return Ok(Some((key, None)));
+            }
+            Ok(_) | Err(_) => return Ok(None),
+        };
+        let budget = state
+            .with_store(|store| {
+                let now = kontor_api::now();
+                store.ensure_team_run_budget_effect(project_id, settled.team_run_id, now)
+            })
+            .is_ok();
+        let pin = state
+            .with_store(|store| store.task_account_selection(project_id, task_id))
+            .map_err(|error| self.refuse(&error))?
+            .map(|(account, _)| account);
+        let accounts = self.eligible_accounts(project_id)?;
+        let states = self.admission_quota_states(project_id)?;
+        let headroom = self.headroom_policy();
+        let freshness = jiff::SignedDuration::from_secs(state.evidence_window_seconds());
+        let now = kontor_api::now();
+        let outlook = QuotaOutlook {
+            states: &states,
+            account: pin,
+            accounts: &accounts,
+            headroom,
+            freshness,
+            now,
+        };
+        // Only the walked providers are sampled; the digest asks nothing.
+        let (_, providers) = walked_inputs(&evidence.declared, &outlook);
+        let seen: Vec<(String, bool)> = providers
+            .into_iter()
+            .map(|provider| {
+                let up = adapter.provider_available(&provider);
+                (provider, up)
+            })
+            .collect();
+        let never = |_: &str| false;
+        let observed = ObservedAvailability {
+            ask: &never,
+            seen: std::cell::RefCell::new(seen.clone()),
+        };
+        inputs["material"] = serde_json::Value::String(evidence.material);
+        inputs["budget"] = serde_json::Value::Bool(budget);
+        inputs["placement"] =
+            serde_json::Value::String(review_digest(&evidence.declared, &outlook, &observed));
+        let key = ContentHash::of(inputs.to_string().as_bytes()).to_string();
+        Ok(Some((
+            key,
+            Some(ReviewSelection {
+                declared: evidence.declared,
+                states,
+                accounts,
+                pin,
+                headroom,
+                freshness,
+                now,
+                seen,
+                budget,
+            }),
+        )))
+    }
+
+    /// The real ordered placement over one proven conflict's selection
+    /// inputs, now: the gate's checked declared rungs under the task pin, the
+    /// eligible accounts, the admission quota and the headroom policy the key
+    /// was read under, with the sampled availability. Only usable evidence
+    /// reaches the one resolver walk: a quota row that was blocking when last
+    /// observed and is free now only because the clock passed its reset is
+    /// left out of an in-memory copy, so its route stands unproven, earns no
+    /// credit, and later funded routes are still walked. When nothing is
+    /// admitted and such a row was a walked, available, eligible route, the
+    /// wait names the unobserved reset. `now` is the one placement instant,
+    /// which the caller revalidates.
+    fn review_succession_select(
+        selection: &ReviewSelection,
+        adapter: &(impl ProviderAvailability + ?Sized),
+        key: &str,
+        now: Timestamp,
+    ) -> ReviewSuccessionOutcome {
+        use kontor_scheduler::headroom::Placement;
+        let (withheld, usable): (Vec<_>, Vec<_>) = selection
+            .states
+            .iter()
+            .cloned()
+            .partition(|row| row.blocks_at(row.observed_at) && !row.blocks_at(now));
+        let outlook = QuotaOutlook {
+            states: &usable,
+            account: selection.pin,
+            accounts: &selection.accounts,
+            headroom: selection.headroom,
+            freshness: selection.freshness,
+            now,
+        };
+        let ask = |provider: &str| adapter.provider_available(provider);
+        let observed = ObservedAvailability {
+            ask: &ask,
+            seen: std::cell::RefCell::new(selection.seen.clone()),
+        };
+        let wait = |reason, wake| ReviewSuccessionOutcome::Wait {
+            reason,
+            wake,
+            evidence: key.to_owned(),
+        };
+        match place_declared_rungs(&observed, &selection.declared, &outlook) {
+            Ok((Placement::Admit { rung, account }, _)) => ReviewSuccessionOutcome::Alternative {
+                provider: rung.provider.0,
+                model: rung.model.0.to_string(),
+                effort: rung.effort.map(|effort| effort.as_str().to_owned()),
+                account_profile_id: account.to_string(),
+                evidence: key.to_owned(),
+            },
+            Ok((placement, _)) => {
+                let (candidates, providers) = walked_inputs(&selection.declared, &outlook);
+                let unobserved_reset = !matches!(placement, Placement::Wait { .. })
+                    && withheld.iter().any(|row| {
+                        providers.contains(&row.provider)
+                            && observed.answer(&row.provider) == Some(true)
+                            && candidates.iter().any(|account| {
+                                account.account_profile_id == row.account_profile_id
+                                    && account.selectable_providers.contains(row.provider.as_str())
+                            })
+                    });
+                if unobserved_reset {
+                    wait("quota_reset_unobserved", "provider_quota_observation")
+                } else {
+                    wait(
+                        quota_refusal(&observed, &selection.declared, &outlook, &placement).0,
+                        "provider_headroom",
+                    )
+                }
+            }
+            Err(_) => wait(CONFIGURATION_WAIT.0, CONFIGURATION_WAIT.1),
+        }
+    }
+
     /// Whether one derived follow-up has already reached its seat.
     fn already_dispatched(
         &self,
@@ -6657,6 +7141,41 @@ impl Services {
         target: AgentRunId,
         message_id: kontor_runtime::request::MessageId,
     ) -> Result<Result<String, &'static str>, ApiError> {
+        Ok(self
+            .review_gate_evidence(
+                project_id,
+                settled,
+                handoff,
+                partner_key,
+                target,
+                message_id,
+            )?
+            .and_then(|evidence| {
+                if evidence.conflict {
+                    Err("independence_conflict")
+                } else {
+                    Ok(evidence.material)
+                }
+            }))
+    }
+
+    /// The evidence behind `review_gate`, shared with the read-only review
+    /// succession decision: the same material digest, computed the same way
+    /// whether or not the reviewer's proven vendor conflicts, whether it
+    /// does, and the checked declared rungs it was read from. `Err` names
+    /// every other hold exactly as `review_gate` does.
+    ///
+    /// # Errors
+    /// Typed store refusals of the reads it makes.
+    fn review_gate_evidence(
+        &self,
+        project_id: ProjectId,
+        settled: &SettledTurn,
+        handoff: &kontor_teams::spec::RoleHandoff,
+        partner_key: &str,
+        target: AgentRunId,
+        message_id: kontor_runtime::request::MessageId,
+    ) -> Result<Result<ReviewGateEvidence, &'static str>, ApiError> {
         const UNKNOWN: &str = "independence_unknown";
         const UNPROVED: &str = "independence_unproved";
         let state = self.state()?;
@@ -6778,27 +7297,28 @@ impl Services {
         if !accepted {
             return Ok(Err(UNPROVED));
         }
-        if vendor == partner_vendor || bound.excluded_vendors.contains(&vendor) {
-            return Ok(Err("independence_conflict"));
-        }
+        let conflict = vendor == partner_vendor || bound.excluded_vendors.contains(&vendor);
         let material = serde_json::json!({
-            "policy_hash": bound.snapshot.hash().to_string(),
-            "binding_key": bound.binding_key,
-            "excluded_vendors": bound.excluded_vendors,
-            "independence": bound.independence,
-            "partner": [leaf.id.to_string(), partner_launch],
-            "reviewer": [
-                run.id.to_string(),
-                binding.id.to_string(),
-                binding.identity.native_id.as_str(),
-                binding.identity.generation,
-                launch
-            ],
-            "settled": settled.evidence_hash.to_string(),
-        });
-        Ok(Ok(
-            ContentHash::of(material.to_string().as_bytes()).to_string()
-        ))
+        "policy_hash": bound.snapshot.hash().to_string(),
+        "binding_key": bound.binding_key,
+        "excluded_vendors": bound.excluded_vendors,
+        "independence": bound.independence,
+        "partner": [leaf.id.to_string(), partner_launch],
+        "reviewer": [
+            run.id.to_string(),
+            binding.id.to_string(),
+            binding.identity.native_id.as_str(),
+            binding.identity.generation,
+            launch
+        ],
+                "settled": settled.evidence_hash.to_string(),
+            });
+        let material = ContentHash::of(material.to_string().as_bytes()).to_string();
+        Ok(Ok(ReviewGateEvidence {
+            material,
+            conflict,
+            declared,
+        }))
     }
 
     /// Settle one independent review whose message already stands issued to
@@ -19679,6 +20199,59 @@ fn walked_inputs(
         }
     }
     (candidates, providers)
+}
+
+/// What the shared review gate read: the material evidence digest, computed
+/// the same way whether or not the reviewer's proven vendor conflicts, the
+/// conflict itself, and the checked declared rungs it was read from.
+struct ReviewGateEvidence {
+    material: String,
+    conflict: bool,
+    declared: crate::fleet::DeclaredRungs,
+}
+
+/// The selection inputs of one proven review conflict, as one read found
+/// them: the gate's checked declared rungs, the admission quota, the
+/// eligible accounts, the task pin, the evidence window, the original budget
+/// and the sampled availability of every walked provider, with the headroom
+/// policy and the time that read was made under.
+struct ReviewSelection {
+    declared: crate::fleet::DeclaredRungs,
+    states: Vec<kontor_core::repository::ProviderQuotaState>,
+    accounts: Vec<kontor_scheduler::headroom::EligibleAccount>,
+    pin: Option<AccountProfileId>,
+    headroom: HeadroomConfig,
+    freshness: jiff::SignedDuration,
+    now: Timestamp,
+    seen: Vec<(String, bool)>,
+    budget: bool,
+}
+
+/// How the scheduler's admission reads one quota row at `now`: whether it
+/// blocks, and whether its evidence is current. A blocking or `CannotReport`
+/// row is read as it stands. Any other row counts only while it was observed
+/// no later than `now` and no more than `freshness` earlier, exactly as
+/// `headroom_of` reads it.
+fn review_quota_standing(
+    row: &kontor_core::repository::ProviderQuotaState,
+    now: Timestamp,
+    freshness: jiff::SignedDuration,
+) -> (bool, bool) {
+    let blocks = row.blocks_at(now);
+    let current = blocks
+        || row.state == kontor_core::spec::ProviderQuotaKind::CannotReport
+        || (freshness > jiff::SignedDuration::ZERO
+            && row.observed_at <= now
+            && now.duration_since(row.observed_at) <= freshness);
+    (blocks, current)
+}
+
+/// The account-free label a review succession decision is logged under.
+fn review_succession_label(outcome: &ReviewSuccessionOutcome) -> &str {
+    match outcome {
+        ReviewSuccessionOutcome::Alternative { provider, .. } => provider,
+        ReviewSuccessionOutcome::Wait { reason, .. } => reason,
+    }
 }
 
 /// The immutable evidence an owed review stands on: the digest of the full
@@ -52098,6 +52671,14 @@ impl Services {
 
 #[async_trait]
 impl SuccessionSupervisionCoordinator for Services {
+    async fn review_successions(
+        &self,
+    ) -> Result<(Vec<ReviewSuccessionDecision>, u32), SuccessionCoordinationError> {
+        let _guard = self.succession_guard.lock().await;
+        self.held_review_successions()
+            .map_err(map_succession_api_error)
+    }
+
     async fn coordinate(
         &self,
         intent: SuccessionSupervisionIntent,
