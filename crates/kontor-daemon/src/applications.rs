@@ -6392,6 +6392,8 @@ impl Services {
                 *prior == key && matches!(outcome, ReviewSuccessionOutcome::Wait { .. })
             })
             .map(|(_, outcome)| outcome.clone());
+        // The one instant this scan's placement, if any, is read at.
+        let placed_at = kontor_api::now();
         let (outcome, reused) = match (reuse, &selection) {
             (Some(wait), _) => (wait, true),
             (None, None) => (
@@ -6413,15 +6415,17 @@ impl Services {
                 false,
             ),
             (None, Some(selection)) => (
-                Self::review_succession_select(selection, adapter.as_ref(), &key),
+                Self::review_succession_select(selection, adapter.as_ref(), &key, placed_at),
                 false,
             ),
         };
         // Revalidated before reporting, with no second placement: every input
-        // read again, fresh, must give the same key. A selection placed in
-        // this scan also fails closed when the clock changed any quota block
-        // between the first read and this one, so it never straddles a reset;
-        // a reused wait never consults the clock.
+        // read again, fresh, must give the same key. A decision evaluated in
+        // this scan also fails closed when any quota row's standing as
+        // admission reads it, its block or the currency of its evidence,
+        // differs between the first read, the placement instant and this read,
+        // so it never straddles a reset or a freshness boundary; a reused wait
+        // never consults the clock.
         let unchanged = read()?.is_some_and(|(again, rechecked)| {
             again == key
                 && (reused
@@ -6429,9 +6433,12 @@ impl Services {
                         .as_ref()
                         .zip(rechecked.as_ref())
                         .is_none_or(|(first, last)| {
-                            last.states
-                                .iter()
-                                .all(|row| row.blocks_at(first.now) == row.blocks_at(last.now))
+                            last.states.iter().all(|row| {
+                                let placed = review_quota_standing(row, placed_at, last.freshness);
+                                review_quota_standing(row, first.now, last.freshness) == placed
+                                    && placed
+                                        == review_quota_standing(row, last.now, last.freshness)
+                            })
                         }))
         });
         Ok(unchanged.then_some((key, outcome, reused)))
@@ -6615,14 +6622,15 @@ impl Services {
     /// left out of an in-memory copy, so its route stands unproven, earns no
     /// credit, and later funded routes are still walked. When nothing is
     /// admitted and such a row was a walked, available, eligible route, the
-    /// wait names the unobserved reset.
+    /// wait names the unobserved reset. `now` is the one placement instant,
+    /// which the caller revalidates.
     fn review_succession_select(
         selection: &ReviewSelection,
         adapter: &(impl ProviderAvailability + ?Sized),
         key: &str,
+        now: Timestamp,
     ) -> ReviewSuccessionOutcome {
         use kontor_scheduler::headroom::Placement;
-        let now = kontor_api::now();
         let (withheld, usable): (Vec<_>, Vec<_>) = selection
             .states
             .iter()
@@ -20217,6 +20225,25 @@ struct ReviewSelection {
     now: Timestamp,
     seen: Vec<(String, bool)>,
     budget: bool,
+}
+
+/// How the scheduler's admission reads one quota row at `now`: whether it
+/// blocks, and whether its evidence is current. A blocking or `CannotReport`
+/// row is read as it stands. Any other row counts only while it was observed
+/// no later than `now` and no more than `freshness` earlier, exactly as
+/// `headroom_of` reads it.
+fn review_quota_standing(
+    row: &kontor_core::repository::ProviderQuotaState,
+    now: Timestamp,
+    freshness: jiff::SignedDuration,
+) -> (bool, bool) {
+    let blocks = row.blocks_at(now);
+    let current = blocks
+        || row.state == kontor_core::spec::ProviderQuotaKind::CannotReport
+        || (freshness > jiff::SignedDuration::ZERO
+            && row.observed_at <= now
+            && now.duration_since(row.observed_at) <= freshness);
+    (blocks, current)
 }
 
 /// The account-free label a review succession decision is logged under.
