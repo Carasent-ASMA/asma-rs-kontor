@@ -6,6 +6,7 @@ const state = vi.hoisted(() => ({
   hostStatus: "online" as "online" | "offline",
   settings: { status: "ready", values: { enabled: true } } as unknown,
   data: null as HostMonitorStats | null,
+  footerData: undefined as HostMonitorStats | null | undefined,
 }));
 
 vi.mock("react", async (original) => ({
@@ -27,11 +28,23 @@ vi.mock("@tanstack/react-query", () => ({
 vi.mock("../client/use-host-monitor-settings", () => ({
   useHostMonitorSettings: () => ({ state: state.settings, save: async () => true }),
 }));
+vi.mock("../client/host-monitor/stats-ui", async (original) => ({
+  ...await original<typeof import("../client/host-monitor/stats-ui")>(),
+  // Controlled hook seam: footerData can return stale enabled stats even while disabled.
+  useHostMonitorStats: (_hostId: string, hostStatus: string, enabled: boolean) => ({
+    data: state.footerData !== undefined
+      ? state.footerData
+      : enabled && hostStatus === "online"
+        ? state.data
+        : undefined,
+  }),
+}));
 
 import { HostMonitorPopover } from "../client/host-monitor/popover";
 import {
   chooseHostMonitorLayout,
   HOST_MONITOR_SIDEBAR_PADDING,
+  HostMonitorFooterItem,
   hostMonitorMetrics,
   hostMonitorLineWidth,
 } from "../client/host-monitor/footer";
@@ -326,5 +339,31 @@ describe("host monitor popover layout", () => {
     expect(text).not.toContain("studio-mac.local");
     expect(text).toContain("Host offline.");
     state.hostStatus = "online";
+  });
+});
+
+describe("host monitor footer item", () => {
+  it("renders nothing with disabled settings despite stale enabled stats, then renders once enabled", () => {
+    state.hostStatus = "online";
+    state.data = null;
+    state.footerData = stats({ enabled: true });
+    state.settings = { status: "ready", values: { enabled: false, externalVolumeUuid: null, externalLabel: null } };
+    const props = {
+      theme: THEME,
+      host: HOST,
+      layout: { compact: true, platform: "web" as const },
+      currentScreen: null,
+      openScreen: vi.fn(),
+      openPopover: vi.fn(),
+    };
+    expect(HostMonitorFooterItem(props)).toBeNull();
+
+    state.settings = { status: "ready", values: { enabled: true, externalVolumeUuid: null, externalLabel: null } };
+    const rendered = HostMonitorFooterItem(props);
+    expect(rendered).not.toBeNull();
+    expect(readable(rendered)).toContain("Drive A");
+    expect(readable(rendered)).toContain("38%");
+
+    state.footerData = undefined;
   });
 });

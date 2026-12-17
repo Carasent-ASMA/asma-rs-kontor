@@ -466,6 +466,51 @@ describe("host monitor sampler disks and rates", () => {
     sampler.stop();
   });
 
+  it("recovers from transient capacity failures with one bounded near-term retry", async () => {
+    const recovering = scenario();
+    const capacity = recovering.capacity[EXT_A_MOUNT]!;
+    recovering.capacity[EXT_A_MOUNT] = null;
+    const first = setup(recovering);
+    await first.sampler.read();
+    await flush();
+    expect((await first.sampler.read()).externalDisk.state).toBe("unavailable");
+    expect(first.calls.list).toBe(1);
+    expect(first.calls.capacity.filter((mount) => mount === EXT_A_MOUNT)).toHaveLength(1);
+
+    recovering.capacity[EXT_A_MOUNT] = capacity;
+    await vi.advanceTimersByTimeAsync(999);
+    await settle(30);
+    expect(first.calls.list).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle(60);
+    expect(first.calls.list).toBe(2);
+    expect(first.calls.capacity.filter((mount) => mount === EXT_A_MOUNT)).toHaveLength(2);
+    expect((await first.sampler.read()).externalDisk).toMatchObject({
+      state: "online",
+      label: "External A",
+      totalBytes: 4_000_000_000,
+      availableBytes: 3_000_000_000,
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(60);
+    expect(first.calls.list).toBe(2);
+    expect((await first.sampler.read()).externalDisk.state).toBe("online");
+    first.sampler.stop();
+
+    const persistent = scenario();
+    persistent.capacity[EXT_A_MOUNT] = null;
+    const second = setup(persistent);
+    await second.sampler.read();
+    await flush();
+    expect(second.calls.list).toBe(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    await settle(60);
+    expect(second.calls.list).toBe(2);
+    expect(second.calls.capacity.filter((mount) => mount === EXT_A_MOUNT)).toHaveLength(2);
+    expect((await second.sampler.read()).externalDisk.state).toBe("unavailable");
+    second.sampler.stop();
+  });
+
   it("bounds the near-term retry and does not retry a mismatched identity", async () => {
     const transient = scenario({ externalInfo: null });
     const first = setup(transient);
