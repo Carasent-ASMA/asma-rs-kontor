@@ -1344,6 +1344,28 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   from labels. When all checks pass, the existing authoritative binding is
   preserved and transferred to the verified successor.
 
+  A current `lsa-ad-hoc` successor in the same historical `ADAM` workspace
+  may continue that legacy placement only through the positive receipt chain,
+  never by a workspace-name exception or mutable live labels. Takeover walks
+  the creation receipt's `takeover.predecessor` back to the verified
+  `c9784085c889` root, requiring at every link the archived predecessor
+  session at the same workspace and checkout, a verified creation receipt at
+  that exact placement, live protected labels matching the receipt, the
+  succeeded successor marker, the sealed ready takeover review receipt and a
+  succeeded `done` operation receipt naming the exact successor and request.
+  The historical root must still be the verified adam-v1 receipt, retired at
+  the same placement, with only the exact self-promotion keyed-label shape
+  differing from its recorded labels and only when its own settled promoted
+  canonical binding and persona still establish it. Any
+  claimed epic or active promotion binding also requires a settled promoted
+  canonical binding owned by the exact current session, a clean binding check
+  and exclusive canonical discovery naming only that session. A missing,
+  forged, altered or mismatched marker, review, operation, creation receipt,
+  root session, label or canonical binding refuses with zero effects before
+  any retirement. An ordinary current `lsa-ad-hoc` session in `ADAM` without
+  that authoritative chain refuses; no second ADAM successor may be created
+  from a chain that cannot prove its continuation.
+
   **Promotion and bootstrap.** Previous `lsa-chat` and `lsa-ad-hoc` revisions,
   supported and `+bootstrap`, remain legacy ADHOC-workspace personas for
   promotion: handoff to an existing canonical epic LSA works, while in-place
@@ -1380,6 +1402,12 @@ use synthetic data; session-specific readback evidence stays outside the tree.
     or start a fresh bound lead. Resolve competing active LSAs before any
     takeover; do not edit labels or promotion state by hand, and do not
     create a duplicate lead.
+  - A continued historical `ADAM` succession with a missing, forged, altered
+    or mismatched successor marker, review/operation/creation receipt, retired
+    root session or current promoted ownership refuses before any retirement,
+    with zero effects. Reconcile the verified upgrade chain on its host or
+    start a fresh lead through New session; do not reconstruct receipts or
+    edit labels/promotion state by hand.
   - Older sessions with creation records that fail the strict historical
     shape/receipt checks remain unchanged on the host; preserve their records
     and use a fresh session or supported handoff rather than rewriting state.

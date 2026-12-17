@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
-import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
+import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
 import type { SummaryRevision } from "../shared/session-navigator";
 import { deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
 import { promotionRecordSchema } from "../shared/session-promotion";
@@ -1275,6 +1275,20 @@ describe("verified creation protected scope and historical receipts", () => {
         expect(reconciled.legacySelfPromotion).toBeUndefined();
       }
     }
+  });
+
+  it("validates archived historical live scope exactly or as the sole keyed self-promotion shape", () => {
+    const plain = historical({ shape: "adam-v1", workspace: "ADAM", revision: "c9784085c889" });
+    expect(historicalLiveLabelsProblem(plain.record.request, plain.liveAgent.labels)).toBeNull();
+    const keyedTitle = "LSA • ASMA-100 • Route review";
+    const self = historical({ shape: "adam-v1", workspace: "ADAM", revision: "c9784085c889",
+      liveLabelsExtra: { epic: "ASMA-100", "title.auto": keyedTitle } });
+    expect(historicalLiveLabelsProblem(self.record.request, self.liveAgent.labels)).toBeNull();
+    expect(historicalLiveLabelsProblem(plain.record.request, { ...plain.liveAgent.labels, task: "ASMA-999" })).not.toBeNull();
+    expect(historicalLiveLabelsProblem(plain.record.request, { ...plain.liveAgent.labels, epic: "ASMA-100" })).not.toBeNull();
+    expect(historicalLiveLabelsProblem(self.record.request, { ...self.liveAgent.labels, epic: "ASMA-200" })).not.toBeNull();
+    expect(historicalLiveLabelsProblem(self.record.request, { ...self.liveAgent.labels, "create.request": randomUUID() })).not.toBeNull();
+    expect(historicalLiveLabelsProblem(self.record.request, { ...self.liveAgent.labels, persona: personaVersion("lsa-ad-hoc", true) })).not.toBeNull();
   });
 
   it.each<[string, Parameters<typeof historical>[0] | (() => ReturnType<typeof historical>)]>([

@@ -256,7 +256,9 @@ function reissueHistoricalPersona(
  * never interpolated: the trusted title.auto (or validated historical structured title) is the only title in the
  * issued instructions. The successor and review keep the operator's display title separately.
  */
-export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string }): { text: string; supported: boolean; version: string } | { refused: string } {
+export type LegacyAdamPlacement = { epic: string | null };
+export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string },
+  lineage?: { legacyAdamPlacement: LegacyAdamPlacement }): { text: string; supported: boolean; version: string } | { refused: string } {
   const supported = PERSONA_PROVIDERS.includes(provider);
   const historical = historicalPersonaProvenance(labels.persona ?? "");
   if (historical) return reissueHistoricalPersona(labels, historical, supported, place);
@@ -267,6 +269,24 @@ export function reissuePersona(labels: Record<string, string>, provider: string,
   const kind = issuedKind.kind;
   const autoTitle = labels[TITLE_AUTO_LABEL] ?? "", [role, scope, topic] = autoTitle.split(TITLE_SEPARATOR) as [CreateRole, string?, string?];
   const key = scope === CREATE_SCOPE ? null : scope ?? null, start: CreateStart = key ? "from-jira" : "ad-hoc";
+  // A successor created by the historical 14974094 ADAM adoption keeps its verified legacy placement only while the
+  // caller has positively established the authoritative successor/predecessor receipt chain and current ownership.
+  if (lineage) {
+    const legacy = lineage.legacyAdamPlacement;
+    if (issuedKind.previous || kind !== "lsa-ad-hoc" || role !== "LSA" || !topic || leadTitle(role, key, topic) !== autoTitle
+      || place.workspace.trim().toUpperCase() !== "ADAM" || (deskName(place.desk) ?? "").toUpperCase() !== "ADAM"
+      || (labels.role !== undefined && labels.role !== "LSA"))
+      return { refused: "This session's persona fields no longer match its created title and lead workspace, so its persona cannot be issued again unchanged." };
+    if (key === null) {
+      if (labels.epic !== undefined && labels.epic !== legacy.epic)
+        return { refused: "This session's historical ADAM scope no longer matches its authoritative canon; reconcile it before takeover." };
+    } else if (!JIRA_KEY_PATTERN.test(key) || labels.epic !== key || legacy.epic !== key) {
+      return { refused: "This session's historical ADAM scope no longer matches its authoritative canon; reconcile it before takeover." };
+    }
+    const titleIssue = titleProblem(autoTitle);
+    if (titleIssue) return { refused: titleIssue };
+    return { text: personaPrompt(kind, { ...place, topic, title: autoTitle, key }), supported, version: personaVersion(kind, supported) };
+  }
   if (!CREATE_ROLES.includes(role) || !topic || leadTitle(role, key, topic) !== autoTitle || (role === "TPM" && start === "ad-hoc")
     || (labels.role !== undefined && labels.role !== role)
     || personaFor(role, start) !== (kind === "lsa-chat" ? "lsa-ad-hoc" : kind) || leadWorkspaceName(role, start) !== place.workspace.trim().toUpperCase())
@@ -505,6 +525,19 @@ function historicalRecordProblem(record: CreateRecord, provenance: HistoricalPer
     return "Its historical creation labels do not match the scope and provenance that revision issued.";
   return null;
 }
+export type VerifiedHistoricalCreation = { provenance: HistoricalPersonaProvenance; request: CreateRecord["request"] };
+/** Validates a stored historical creation receipt without reading a live session (also usable for retired predecessors). */
+export function verifiedHistoricalCreation(record: CreateRecord, agentId: string): VerifiedHistoricalCreation | { refused: string } {
+  if (!record.request || typeof record.request !== "object" || !record.request.labels || typeof record.request.labels !== "object")
+    return { refused: `${CREATION_MISMATCH} Its historical creation receipt is unreadable.` };
+  if (Object.keys(record.request).some(isProtectedLabel))
+    return { refused: `${CREATION_MISMATCH} Its provenance carries an unexpected protected field.` };
+  const provenance = historicalPersonaProvenance(record.request.labels.persona ?? "");
+  if (!provenance) return { refused: `${CREATION_MISMATCH} Its historical persona is not a supported verified revision.` };
+  const problem = historicalRecordProblem(record, provenance, agentId);
+  if (problem) return { refused: `${CREATION_MISMATCH} ${problem}` };
+  return { provenance, request: record.request };
+}
 function keyedHistoricalAuto(labels: Record<string, string>): { key: string; topic: string; autoTitle: string } | null {
   const autoTitle = labels[TITLE_AUTO_LABEL] ?? "", parts = autoTitle.split(TITLE_SEPARATOR);
   if (parts.length !== 3) return null;
@@ -512,6 +545,23 @@ function keyedHistoricalAuto(labels: Record<string, string>): { key: string; top
   if (role !== "LSA" || !key || !JIRA_KEY_PATTERN.test(key) || !topic || topicProblem(topic) || titleProblem(autoTitle)
     || leadTitle("LSA", key, topic) !== autoTitle) return null;
   return { key, topic, autoTitle };
+}
+/**
+ * Validates an archived historical session's own protected scope against its verified creation receipt. The only
+ * accepted difference is the exact 14974094 self-promotion shape: the recorded ADHOC title.auto becomes the matching
+ * keyed title.auto and an extra epic label equal to its key. Any other protected drift refuses the chain.
+ */
+export function historicalLiveLabelsProblem(request: CreateRecord["request"], live: Record<string, string> | null | undefined): string | null {
+  const recordProtected = protectedLabels(request.labels);
+  if (protectedLabelDifference(live, recordProtected) === null) return null;
+  const labels = live ?? {}, keyed = keyedHistoricalAuto(labels);
+  if (!keyed) return "Its live protected labels do not match its verified creation receipt.";
+  const transformed = { ...recordProtected, [TITLE_AUTO_LABEL]: keyed.autoTitle, epic: keyed.key };
+  if (labels.role !== "LSA" || labels.epic !== keyed.key || labels.persona !== request.labels.persona
+    || labels[CREATE_REQUEST_LABEL] !== request.requestId
+    || protectedLabelDifference(labels, transformed) !== null)
+    return "Its live protected labels do not match its verified creation receipt.";
+  return null;
 }
 export type ReconciledCreation = {
   request: CreateRecord["request"];
