@@ -2114,6 +2114,27 @@ describe("PR506 review rework", () => {
     }
   });
 
+  it("upgrades a predecessor on the previous persona revision to the current prompt through takeover", async () => {
+    const requestId = "0f1e2d3c-4b5a-4968-8776-655443322111", title = "LSA • ASMA-100 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona: "kontor-lsa-bound@221f330876c5", "create.request": requestId } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
+    h.deps.create = { ...h.deps.create, record: async () => ({
+      request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: predecessor.labels!, provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+      outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Verified", differences: [], persona: "supported", checkedAt: "2026-10-25T08:00:00Z" },
+    }) };
+    const review = await h.ready();
+    expect(review.state).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    expect(successor.title).toBe(title);
+    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true) });
+    const config = h.effects.create[0]!.config as { systemPrompt?: string };
+    expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
+    expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
+    expect(h.agents.get(predecessor.id)!.archivedAt).not.toBeNull();
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
   it.each([
     { entry: 0, wait: 59_000, state: "succeeded" },
     { entry: 0, wait: 61_001, state: "refused" },

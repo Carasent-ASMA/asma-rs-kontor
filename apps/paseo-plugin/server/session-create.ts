@@ -78,8 +78,8 @@ export function createSwitchProblem(file: string): string | null {
   return "New session is off: the host's create switch is not valid. The operator corrects it on the host computer.";
 }
 
-/** The one rule every persona carries: a created session labels its own confirmed scope, never a sibling's. */
-export const SCOPE_LABEL_RULE = "A session you create gets the labels of its own confirmed scope: epic=<KEY>, task=<KEY> when it works one task, and role=<code>. Never copy yours or a sibling's; omit a key nothing confirms.";
+/** The one rule every persona carries: a created session labels its own confirmed scope and workflow routing, never a sibling's. */
+export const SCOPE_LABEL_RULE = "A session you create gets the labels of its own confirmed scope: epic=<KEY>, task=<KEY> when it works one task, role=<code>, and the orchestration label its owning workflow prescribes for that launch. Never copy yours or a sibling's; omit a key nothing confirms.";
 
 const JIRA_DUTY = "Jira duty: you may create ASMA issues when the work needs them, following the Jira content contracts, and you must move the issues you own through their workflow states as work progresses. Use `asma jira create` and `asma jira transition`. A state change follows observed progress, never a plan alone.";
 
@@ -99,7 +99,7 @@ const PERSONA_HEAD = [
   "This workspace is a shared checkout: do not edit files in it. Make any change in an isolated worktree created through the project's own workflow.",
   "Before acting, load the orchestration instructions and skills this repository declares (start with AGENTS.md).",
   "Stop and record the blocker when a decision belongs to the operator, evidence cannot be read, or a gate cannot be satisfied.",
-  "Title rules. Your Paseo title is \"{title}\"; your label title.auto holds the title last written for you. Do not rename yourself, except as the verified successor in a seat takeover: after the predecessor is retired and before task effects, rename yourself once to the predecessor's original active title (without the STALE • prefix) and set title.auto to that title. Outside that takeover step, if your title differs from title.auto, the operator renamed you: keep that title. Never write a kontor.* label or an orchestration label.",
+  "Title rules. Your Paseo title is \"{title}\"; your label title.auto holds the title last written for you. Do not rename yourself, except as the verified successor in a seat takeover: after the predecessor is retired and before task effects, rename yourself once to the predecessor's original active title (without the STALE • prefix) and set title.auto to that title. Outside that takeover step, if your title differs from title.auto, the operator renamed you: keep that title. Never write a kontor.* label. Do not relabel yourself, including your own orchestration label.",
   SCOPE_LABEL_RULE,
 ].join("\n");
 
@@ -144,16 +144,31 @@ const BOUND_TPM_TEMPLATE = [
   WALL_PROTOCOL,
 ].join("\n");
 
+// The previous revision hashes (before ASMA-9520 removed the stale orchestration prohibition) are kept for
+// supported reissue only; no previous prompt text is retained or issued.
 const PERSONAS = {
-  "lsa-chat": { template: CHAT_TEMPLATE, version: `kontor-lsa-chat@${hash(CHAT_TEMPLATE)}` },
-  "lsa-ad-hoc": { template: ADHOC_LSA_TEMPLATE, version: `kontor-lsa-adhoc@${hash(ADHOC_LSA_TEMPLATE)}` },
-  "lsa-bound": { template: BOUND_LSA_TEMPLATE, version: `kontor-lsa-bound@${hash(BOUND_LSA_TEMPLATE)}` },
-  "tpm-bound": { template: BOUND_TPM_TEMPLATE, version: `kontor-tpm-bound@${hash(BOUND_TPM_TEMPLATE)}` },
+  "lsa-chat": { template: CHAT_TEMPLATE, version: `kontor-lsa-chat@${hash(CHAT_TEMPLATE)}`, previous: ["6eec3c52d7f6"] },
+  "lsa-ad-hoc": { template: ADHOC_LSA_TEMPLATE, version: `kontor-lsa-adhoc@${hash(ADHOC_LSA_TEMPLATE)}`, previous: ["af322735f939"] },
+  "lsa-bound": { template: BOUND_LSA_TEMPLATE, version: `kontor-lsa-bound@${hash(BOUND_LSA_TEMPLATE)}`, previous: ["221f330876c5"] },
+  "tpm-bound": { template: BOUND_TPM_TEMPLATE, version: `kontor-tpm-bound@${hash(BOUND_TPM_TEMPLATE)}`, previous: ["f2dd71d1af35"] },
 } as const;
 export type PersonaKind = keyof typeof PERSONAS;
 function hash(text: string): string { return createHash("sha256").update(text).digest("hex").slice(0, 12); }
 export function personaVersion(kind: PersonaKind, supported: boolean): string {
   return supported ? PERSONAS[kind].version : PERSONAS[kind].version.replace("@", "+bootstrap@");
+}
+function personaRevisionVersion(kind: PersonaKind, supported: boolean, revision: string): string {
+  const version = PERSONAS[kind].version;
+  return `${version.slice(0, version.indexOf("@"))}${supported ? "" : "+bootstrap"}@${revision}`;
+}
+/** Which persona kind and generation an exact persona label names; unknown or mismatched revisions are null. */
+export function personaRevision(label: string): { kind: PersonaKind; previous: boolean } | null {
+  for (const kind of Object.keys(PERSONAS) as PersonaKind[]) {
+    if (label === personaVersion(kind, true) || label === personaVersion(kind, false)) return { kind, previous: false };
+    if (PERSONAS[kind].previous.some((revision) => label === personaRevisionVersion(kind, true, revision) || label === personaRevisionVersion(kind, false, revision)))
+      return { kind, previous: true };
+  }
+  return null;
 }
 /** The ad-hoc LSA persona, kept for readers of the previous single-persona contract. */
 export const PERSONA_VERSION = PERSONAS["lsa-ad-hoc"].version;
@@ -166,13 +181,15 @@ export function personaPrompt(kind: PersonaKind, fields: { desk: string; workspa
   return PERSONAS[kind].template.replace(/\{(desk|workspace|workspaceId|topic|title|key)\}/g, (_, name: keyof typeof fields) => fields[name] ?? "");
 }
 /**
- * A New-session lead's persona, issued again unchanged for a takeover successor on `provider` in the same lead
- * workspace. Its kind comes from the persona label and its fields from the `title.auto` the session was created with;
- * a template revision this host no longer issues, or fields that do not rebuild that title, refuse.
+ * A New-session lead's persona, issued again for a takeover successor on `provider` in the same lead workspace.
+ * Its kind comes from the persona label and its fields from the `title.auto` the session was created with. The
+ * current revision and its known previous revision are upgraded to the current prompt; an unknown revision, or
+ * fields that do not rebuild that title, refuse.
  */
 export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string }): { text: string; supported: boolean; version: string } | { refused: string } {
-  const kind = (Object.keys(PERSONAS) as PersonaKind[]).find((entry) => [personaVersion(entry, true), personaVersion(entry, false)].includes(labels.persona ?? ""));
-  if (!kind) return { refused: "This session's persona is not a revision this host issues now, so it cannot be issued again unchanged." };
+  const issuedKind = personaRevision(labels.persona ?? "");
+  if (!issuedKind) return { refused: "This session's persona is not a revision this host can reissue, so it cannot be issued again unchanged." };
+  const kind = issuedKind.kind;
   const title = labels[TITLE_AUTO_LABEL] ?? "", [role, scope, topic] = title.split(TITLE_SEPARATOR) as [CreateRole, string?, string?];
   const key = scope === CREATE_SCOPE ? null : scope ?? null, start: CreateStart = key ? "from-jira" : "ad-hoc";
   if (!CREATE_ROLES.includes(role) || !topic || leadTitle(role, key, topic) !== title || personaFor(role, start) !== (kind === "lsa-chat" ? "lsa-ad-hoc" : kind) || leadWorkspaceName(role, start) !== place.workspace.toUpperCase())

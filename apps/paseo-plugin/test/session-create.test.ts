@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
-import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, personaFor, personaVersion, PERSONA_VERSION, sourceSummary, type CreateClient, type JiraSearch } from "../server/session-create";
+import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, personaFor, personaRevision, personaVersion, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type JiraSearch } from "../server/session-create";
 import type { SummaryRevision } from "../shared/session-navigator";
 import { deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
 import { promotionRecordSchema } from "../shared/session-promotion";
@@ -943,6 +943,76 @@ describe("new session create", () => {
   it("reads the last assistant message of a source session as its summary", async () => {
     const s = await setup({ timelineText: "  Ship the desk layout.  " });
     expect(await sourceSummary(s.client, "agent-source")).toBe("Ship the desk layout.");
+  });
+});
+
+describe("lead prompt routing and revision reissue", () => {
+  const STALE = "Never write a kontor.* label or an orchestration label.";
+  const NEW_ROUTE = "and the orchestration label its owning workflow prescribes for that launch";
+  const OWN_LABEL_RULE = "Do not relabel yourself, including your own orchestration label.";
+  const personaCases = [
+    { kind: "lsa-chat" as const, patch: {}, role: "LSA (Lead Software Architect)", scope: "Scope: ADHOC." },
+    { kind: "lsa-ad-hoc" as const, patch: { sourceAgentId: "agent-source" }, role: "LSA (Lead Software Architect)", scope: "Scope: ADHOC." },
+    { kind: "lsa-bound" as const, patch: { start: "from-jira" as const, issueKey: "ASMA-100" }, role: "LSA (Lead Software Architect)", scope: "Scope: epic ASMA-100." },
+    { kind: "tpm-bound" as const, patch: { role: "TPM" as const, start: "from-jira" as const, issueKey: "ASMA-100" }, role: "TPM (Technical Program Manager)", scope: "Scope: epic ASMA-100." },
+  ];
+
+  it.each(personaCases)("renders the workflow-owned routing label in $kind and its provider bootstrap", async ({ kind, patch, role, scope }) => {
+    for (const provider of ["claude", "opencode"] as const) {
+      const supported = provider === "claude";
+      const s = await setup();
+      const input = request({ ...patch, provider, ...(supported ? {} : { model: "big", effort: null, modeId: null }) });
+      expect(await s.service.create(input)).toMatchObject({ state: "verified", persona: supported ? "supported" : "unverified" });
+      const sent = s.create.mock.calls[0]![0];
+      const text = supported ? sent.config.systemPrompt! : sent.prompt!;
+      expect(sent.labels?.persona).toBe(personaVersion(kind, supported));
+      expect(text).toContain(`You are Adam, playing ${role}`);
+      expect(text).toContain(scope);
+      expect(text).toContain("Never write a kontor.* label.");
+      expect(text).toContain(OWN_LABEL_RULE);
+      expect(text).toContain(NEW_ROUTE);
+      expect(text).toContain("Never copy yours or a sibling's; omit a key nothing confirms.");
+      expect(text).toContain("verified successor in a seat takeover");
+      expect(text).not.toContain(STALE);
+      expect(text).not.toContain("Never write a kontor.* label or");
+      if (supported) expect(sent.config.systemPrompt).toBeDefined();
+      else {
+        expect(sent.config.systemPrompt).toBeUndefined();
+        expect(text).toContain("This is a bootstrap message, not a task.");
+      }
+    }
+  });
+
+  const previousRevisions = [
+    { kind: "lsa-chat" as const, label: "kontor-lsa-chat@6eec3c52d7f6", bootstrap: "kontor-lsa-chat+bootstrap@6eec3c52d7f6", title: "LSA • ADHOC • Route review",
+      place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
+    { kind: "lsa-ad-hoc" as const, label: "kontor-lsa-adhoc@af322735f939", bootstrap: "kontor-lsa-adhoc+bootstrap@af322735f939", title: "LSA • ADHOC • Route review",
+      place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
+    { kind: "lsa-bound" as const, label: "kontor-lsa-bound@221f330876c5", bootstrap: "kontor-lsa-bound+bootstrap@221f330876c5", title: "LSA • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa" } },
+    { kind: "tpm-bound" as const, label: "kontor-tpm-bound@f2dd71d1af35", bootstrap: "kontor-tpm-bound+bootstrap@f2dd71d1af35", title: "TPM • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" } },
+  ];
+
+  it.each(previousRevisions)("reissues the previous $kind revision as the current prompt and refuses unknown or mismatched identities", ({ kind, label, bootstrap, title, place }) => {
+    expect(label).not.toBe(personaVersion(kind, true));
+    expect(bootstrap).not.toBe(personaVersion(kind, false));
+    for (const [persona, provider, supported] of [[label, "claude", true], [bootstrap, "claude", true], [label, "opencode", false], [bootstrap, "opencode", false]] as const) {
+      expect(personaRevision(persona)).toEqual({ kind, previous: true });
+      const issued = reissuePersona({ persona, "title.auto": title }, provider, place);
+      expect(issued).toMatchObject({ supported, version: personaVersion(kind, supported) });
+      if ("text" in issued) {
+        expect(issued.text).toContain(NEW_ROUTE);
+        expect(issued.text).not.toContain(STALE);
+      }
+    }
+    const unknown = label.replace(/[a-f0-9]{12}$/, "000000000000");
+    expect(personaRevision(unknown)).toBeNull();
+    expect(reissuePersona({ persona: unknown, "title.auto": title }, "claude", place)).toHaveProperty("refused");
+    const wrongWorkspace = { ...place, workspace: place.workspace === "LSA" ? "TPM" : "LSA" };
+    expect(reissuePersona({ persona: label, "title.auto": title }, "claude", wrongWorkspace)).toHaveProperty("refused");
+    const wrongTitle = kind === "lsa-bound" ? "LSA • ADHOC • Route review" : kind === "tpm-bound" ? "LSA • ASMA-100 • Route review" : "LSA • ASMA-100 • Route review";
+    expect(reissuePersona({ persona: label, "title.auto": wrongTitle }, "claude", place)).toHaveProperty("refused");
   });
 });
 

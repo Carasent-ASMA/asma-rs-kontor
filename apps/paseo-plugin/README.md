@@ -1264,9 +1264,17 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   source. The bound personas carry the Jira duty (create ASMA issues when the
   work needs them and move them through their states) and the wall protocol
   (stop, comment with evidence and options, record a hold, ask one A/B/C
-  question, then continue). The persona goes in the system prompt for Claude
+  question, then continue). Every lead prompt permits a session the lead
+  creates to carry the orchestration label its owning workflow prescribes,
+  while reserving `kontor.*` labels and the lead's own labels and title. The
+  persona goes in the system prompt for Claude
   and Codex. For every other provider it is sent as one labelled bootstrap
-  prompt with no task; its `persona` label carries `+bootstrap`.
+  prompt with no task; its `persona` label carries `+bootstrap`. A supported
+  takeover successor reissues the current prompt revision from the same
+  verified persona label, title and workspace, including the immediately
+  preceding prompt revision; unknown or mismatched revisions refuse. Active
+  sessions keep their stored prompt until that supported successor, never an
+  in-place transcript rewrite.
 
 ## Organization and read-only pages
 
