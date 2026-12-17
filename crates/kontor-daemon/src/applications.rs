@@ -19069,7 +19069,7 @@ fn review_digest(
                 })
         })
         .collect();
-    let inputs = serde_json::json!({
+    let mut inputs = serde_json::json!({
         "walk": rungs.iter().map(rung).collect::<Vec<_>>(),
         "declared": declared.rungs.iter().map(rung).collect::<Vec<_>>(),
         "fleet": declared.fleet.as_ref().map(|bound| serde_json::json!({
@@ -19090,8 +19090,27 @@ fn review_digest(
         "headroom": quota.headroom,
         "freshness_seconds": quota.freshness.as_secs(),
     });
+    // Contribution evidence joins only where it exists, so a wait without any,
+    // and every seat without an independence rule, keeps its #664 digest.
+    if let Some(bound) = declared
+        .fleet
+        .as_ref()
+        .filter(|bound| !bound.independence.is_null())
+    {
+        inputs["fleet"]["independence"] = bound.independence.clone();
+    }
     ContentHash::of(inputs.to_string().as_bytes()).to_string()
 }
+
+/// The stored wait a declared placement refusal resumes on: its refusal class
+/// and the condition that can lift it.
+type RungWait = (&'static str, &'static str);
+/// A fleet configuration or template refusal.
+const CONFIGURATION_WAIT: RungWait = ("configuration_unavailable", "configuration_change");
+/// The partner's launch or contribution evidence is unreadable or unproven.
+const PARTNER_WAIT: RungWait = ("coverage_unproven", "partner_launch_evidence");
+/// Proven independence leaves the seat no fleet route.
+const INDEPENDENCE_WAIT: RungWait = ("no_independent_route", "independent_route_change");
 
 /// What a review walk actually weighs: its candidate accounts in headroom
 /// order, and the distinct providers it may place on in declared order. For a
@@ -44997,7 +45016,9 @@ impl Services {
     /// route the operator replaced. A seat named in `rules.independent_of`
     /// additionally drops every route whose vendor the seat it must differ from
     /// last actually ran on in this team run (R-02), as `independence_vendor`
-    /// reads it.
+    /// reads it, and every proven vendor that contributed accepted work that
+    /// seat handed this one, as `contribution_vendors` reads it. Contribution
+    /// evidence that cannot be proven holds this seat as partner evidence.
     ///
     /// # Errors
     /// Returns [`kontor_core::DomainError::MissingEvidence`] for R-01 and R-02,
@@ -45014,17 +45035,19 @@ impl Services {
             .map_err(|(error, _)| error)
     }
 
-    /// [`Self::declared_delivery_rungs`], keeping which read refused: `true`
-    /// when it is R-02's own partner evidence, `false` for every other fleet
-    /// configuration or template refusal.
+    /// [`Self::declared_delivery_rungs`], keeping the stored wait its refusal
+    /// implies: `PARTNER_WAIT` for R-02's own partner or contribution evidence,
+    /// `INDEPENDENCE_WAIT` when proven independence leaves no route, and
+    /// `CONFIGURATION_WAIT` for every other fleet configuration or template
+    /// refusal.
     fn declared_delivery_rungs_traced(
         &self,
         project_id: ProjectId,
         team_run_id: TeamRunId,
         snapshot: &TeamRunSnapshot,
         slot: &RoleSlotId,
-    ) -> Result<Option<crate::fleet::DeclaredRungs>, (kontor_core::DomainError, bool)> {
-        let route = |error: kontor_core::DomainError| (error, false);
+    ) -> Result<Option<crate::fleet::DeclaredRungs>, (kontor_core::DomainError, RungWait)> {
+        let route = |error: kontor_core::DomainError| (error, CONFIGURATION_WAIT);
         let key = crate::fleet::team_key(&snapshot.template_id.to_string(), slot.as_str());
         if let Some(placement) = self.fleet_placement().map_err(route)?
             && let Some(resolution) = placement.policy.resolve(&key)
@@ -45047,10 +45070,11 @@ impl Services {
             // R-02 is part of the explicit eligibility the placement is chosen
             // under: the vendor the other seat last actually ran on in this team run.
             let mut excluded_vendors = BTreeSet::new();
+            let mut independence = serde_json::Value::Null;
             if let Some(other_key) = fleet.independent_of(&key) {
                 match self
                     .independence_vendor(project_id, team_run_id, snapshot, other_key)
-                    .map_err(|error| (error, true))?
+                    .map_err(|error| (error, PARTNER_WAIT))?
                 {
                     Some(vendor) => {
                         excluded_vendors.insert(vendor);
@@ -45065,6 +45089,14 @@ impl Services {
                         );
                     }
                 }
+                // Beyond R-02: the proven vendor of every contribution to the
+                // accepted work that seat handed this one. Unknown evidence
+                // holds this seat and never earns independence.
+                let (vendors, evidence) = self
+                    .contribution_vendors(project_id, team_run_id, snapshot, slot, other_key)
+                    .map_err(|error| (error, PARTNER_WAIT))?;
+                excluded_vendors.extend(vendors);
+                independence = evidence;
             }
             let rungs: Vec<ModelRung> = resolution
                 .routes
@@ -45073,10 +45105,13 @@ impl Services {
                 .map(|route| route.rung.clone())
                 .collect();
             if rungs.is_empty() {
-                return Err(route(kontor_core::DomainError::MissingEvidence {
-                    subject: "FleetConfiguration",
-                    rule: "every fleet route left for this seat uses the vendor of the seat it must be independent of",
-                }));
+                return Err((
+                    kontor_core::DomainError::MissingEvidence {
+                        subject: "FleetConfiguration",
+                        rule: "every fleet route left for this seat uses the vendor of the seat it must be independent of",
+                    },
+                    INDEPENDENCE_WAIT,
+                ));
             }
             return Ok(Some(crate::fleet::DeclaredRungs {
                 rungs,
@@ -45086,6 +45121,7 @@ impl Services {
                     resolution,
                     excluded_vendors,
                     source_bundle_hash: placement.source_bundle_hash,
+                    independence,
                 }),
             }));
         }
@@ -45148,12 +45184,7 @@ impl Services {
                     "the role slot has no model route",
                 )));
             }
-            Err((error, partner)) => {
-                let (refusal, condition) = if partner {
-                    ("coverage_unproven", "partner_launch_evidence")
-                } else {
-                    ("configuration_unavailable", "configuration_change")
-                };
+            Err((error, (refusal, condition))) => {
                 *wait = Some(review_wait(
                     operator_fill,
                     refusal,
@@ -45528,6 +45559,268 @@ impl Services {
             ));
         }
         Ok(None)
+    }
+
+    /// The vendors that contributed accepted work this seat reviews under
+    /// `rules.independent_of`, beyond R-02, and the ordered evidence proving
+    /// them for the #664 digest. Only evidence of an artifact the frozen
+    /// handoffs from `other_key`'s seat into `slot` require counts. Work
+    /// another seat produced for its own frozen handoff, under a consistent
+    /// receipt, is left untouched. Every counted row must join this realm's
+    /// submission receipt and canonical git-blob locator, the producer's
+    /// positive original account pin, a runtime-proved settled turn of the
+    /// same binding generation whose response follows its message, the run's
+    /// exact native binding and a natively proven launch. All counted rows must
+    /// name one commit in one repository. With no counted row the answer is no
+    /// vendor and null evidence, leaving placement and the digest as they were.
+    ///
+    /// # Errors
+    /// [`kontor_core::DomainError::MissingEvidence`] when any relevant row is
+    /// broken, foreign, contradictory, unproven or on another revision: that
+    /// contribution's vendor is unknown, so no route earns independence from it.
+    fn contribution_vendors(
+        &self,
+        project_id: ProjectId,
+        team_run_id: TeamRunId,
+        snapshot: &TeamRunSnapshot,
+        slot: &RoleSlotId,
+        other_key: &str,
+    ) -> kontor_core::DomainResult<(BTreeSet<String>, serde_json::Value)> {
+        const RECEIPT: [&str; 7] = [
+            "evidence_id",
+            "task_id",
+            "workflow_id",
+            "agent_run_id",
+            "producer_role",
+            "artifact_key",
+            "locator_hash",
+        ];
+        const LOCATOR: [&str; 9] = [
+            "role_turn_id",
+            "commit",
+            "sha256",
+            "path",
+            "git_dir",
+            "provenance",
+            "turn_proof_class",
+            "producer_phase",
+            "producer_account_attribution",
+        ];
+        fn text(value: &serde_json::Value) -> Option<&str> {
+            value
+                .as_str()
+                .filter(|text| !text.is_empty() && text.trim() == *text)
+        }
+        let unknown = || kontor_core::DomainError::MissingEvidence {
+            subject: "FleetConfiguration",
+            rule: "accepted work this seat reviews has a contribution whose receipt, turn, run, binding, revision or proven launch vendor cannot be joined, so no route is shown independent of it",
+        };
+        let same = |left: &serde_json::Value, right: &serde_json::Value| {
+            text(left).is_some() && left == right
+        };
+        let template_id = snapshot.template_id.to_string();
+        let template = kontor_teams::spec::TeamTemplateSpec::from_snapshot(snapshot)?;
+        let mut vendors = BTreeSet::new();
+        let Some(other) = template
+            .slots
+            .iter()
+            .map(|seat| &seat.id)
+            .find(|id| crate::fleet::team_key(&template_id, id.as_str()) == other_key)
+        else {
+            return Ok((vendors, serde_json::Value::Null));
+        };
+        let keys: BTreeSet<&str> = template
+            .handoffs
+            .iter()
+            .filter(|handoff| handoff.to_slot == *slot && handoff.from_slot == *other)
+            .flat_map(|handoff| handoff.required_artifacts.iter().map(|key| key.as_str()))
+            .collect();
+        if keys.is_empty() {
+            return Ok((vendors, serde_json::Value::Null));
+        }
+        // Whether the frozen template has `role`'s seat hand `key` anywhere.
+        let produces = |role: &RoleKey, key: &str| {
+            template.handoffs.iter().any(|handoff| {
+                handoff.from_slot.as_role_key() == role
+                    && handoff
+                        .required_artifacts
+                        .iter()
+                        .any(|artifact| artifact.as_str() == key)
+            })
+        };
+        let state = self.state().map_err(|_| unknown())?;
+        let realm = state.realm_id().to_string();
+        let team = state
+            .with_store(|store| store.get_team_run(project_id, team_run_id))
+            .ok()
+            .flatten()
+            .ok_or_else(unknown)?;
+        let task = team.task_id.to_string();
+        let documents = state
+            .with_store(|store| store.task_artifact_evidence_documents(project_id, team.task_id))
+            .map_err(|_| unknown())?;
+        let turns = state
+            .with_store(|store| store.list_settled_turns(project_id, team.task_id))
+            .map_err(|_| unknown())?;
+        let role = other.as_role_key();
+        let (mut contributions, mut revision) = (Vec::new(), None);
+        for (row, key) in documents.iter().filter_map(|row| {
+            text(&row["artifact_key"])
+                .filter(|key| keys.contains(key))
+                .map(|key| (row, key))
+        }) {
+            let (receipt, locator) = (&row["submission_receipt"], &row["locator"]);
+            let run = text(&row["agent_run_id"])
+                .and_then(|id| AgentRunId::parse(id).ok())
+                .and_then(|id| {
+                    state
+                        .with_store(|store| store.get_agent_run(project_id, id))
+                        .ok()
+                        .flatten()
+                })
+                .ok_or_else(unknown)?;
+            let identified = RECEIPT
+                .iter()
+                .all(|field| same(&receipt[*field], &row[*field]));
+            if text(&row["producer_role"]) != Some(role.as_str()) || run.role != *role {
+                // Another seat's work for its own frozen handoff stays out of
+                // this join. A producer that the row, receipt, run and template
+                // do not agree on is contradictory, never skipped.
+                if identified
+                    && text(&row["producer_role"]) == Some(run.role.as_str())
+                    && produces(&run.role, key)
+                {
+                    continue;
+                }
+                return Err(unknown());
+            }
+            let canonical = CanonicalDocument::from_value(locator)
+                .ok()
+                .map(|document| document.hash().as_str().to_owned());
+            let turn = text(&receipt["role_turn_id"])
+                .and_then(|id| turns.iter().find(|turn| turn.id.to_string() == id));
+            let binding = run
+                .binding
+                .as_ref()
+                .filter(|binding| binding.agent_run_id == run.id);
+            let account = run.account_profile_id.as_ref().map(ToString::to_string);
+            let joined = identified
+                    && run.team_run_id == team_run_id
+                    && text(&row["task_id"]) == Some(task.as_str())
+                    && text(&receipt["realm_id"]) == Some(realm.as_str())
+                    && receipt["schema_version"] == 1
+                    && locator["schema_version"] == 1
+                    && locator["kind"] == "git_blob"
+                    && canonical.is_some()
+                    && text(&row["locator_hash"]) == canonical.as_deref()
+                    && LOCATOR
+                        .iter()
+                        .all(|field| same(&locator[*field], &receipt[*field]))
+                    && receipt["provenance"] == "operator_recovered_git_blob"
+                    && receipt["turn_proof_class"] == "runtime_proved"
+                    // A positive pin of the producer's own original account: no
+                    // account on both sides proves nothing.
+                    && receipt["producer_account_attribution"] == "original_run_pin"
+                    && account.as_deref().is_some_and(|account| {
+                        text(&row["producer_account"]) == Some(account)
+                            && same(&receipt["producer_account"], &row["producer_account"])
+                    })
+                    && turn.zip(binding).is_some_and(|(turn, binding)| {
+                        turn.agent_run_id == run.id
+                            && turn.team_run_id == team_run_id
+                            && turn.task_id == team.task_id
+                            && turn.role_slot_id == *other
+                            && turn.artifacts.iter().any(|artifact| artifact.as_str() == key)
+                            // Bound at turn time: settled under this binding generation.
+                            && turn.binding_generation == binding.identity.generation
+                            && turn.runtime_proof.as_ref().is_some_and(|proof| {
+                                !proof.message_id.trim().is_empty()
+                                    && proof.response_sequence > proof.message_sequence
+                            })
+                    });
+            let (true, Some(turn), Some(binding), Some(account)) =
+                (joined, turn, binding, account.as_deref())
+            else {
+                return Err(unknown());
+            };
+            // One candidate revision. Contributions naming different commits or
+            // repositories are not reconciled, and earlier work is never taken
+            // as removed.
+            let candidate = (&locator["commit"], &locator["git_dir"]);
+            if *revision.get_or_insert(candidate) != candidate {
+                return Err(unknown());
+            }
+            let native = binding.identity.native_id.as_str();
+            let (vendor, launch) = self
+                .fleet
+                .contributed_launch(
+                    &team_run_id.to_string(),
+                    other_key,
+                    other.as_str(),
+                    &run.id.to_string(),
+                    native,
+                    account,
+                )
+                .ok()
+                .flatten()
+                .ok_or_else(unknown)?;
+            let proof = turn.runtime_proof.as_ref().map(|proof| {
+                serde_json::json!({
+                    "message_id": proof.message_id,
+                    "timeline_epoch": proof.timeline_epoch,
+                    "message_sequence": proof.message_sequence,
+                    "response_sequence": proof.response_sequence,
+                })
+            });
+            contributions.push(serde_json::json!({
+                "evidence_id": row["evidence_id"],
+                "workflow_id": row["workflow_id"],
+                "artifact_key": key,
+                "locator_hash": row["locator_hash"],
+                "recorded_at": receipt["recorded_at"],
+                "commit": locator["commit"],
+                "sha256": locator["sha256"],
+                "agent_run_id": run.id.to_string(),
+                "account": account,
+                "native_id": native,
+                "binding_generation": turn.binding_generation,
+                "turn_id": turn.id.to_string(),
+                "turn_ordinal": turn.turn_ordinal,
+                "turn_evidence_hash": turn.evidence_hash.to_string(),
+                "turn_proof": proof,
+                "launch": launch,
+            }));
+            vendors.insert(vendor);
+        }
+        if contributions.is_empty() {
+            return Ok((vendors, serde_json::Value::Null));
+        }
+        // Both sides, where bound: the partner's and this seat's current leaves.
+        let bound_leaf = |role: &RoleKey| {
+            self.current_delivery_role_leaf(project_id, team_run_id, role)
+                .map(|leaf| {
+                    leaf.and_then(|run| {
+                        run.binding.as_ref().map(|binding| {
+                            serde_json::json!([
+                                run.id.to_string(),
+                                binding.identity.native_id.as_str()
+                            ])
+                        })
+                    })
+                })
+                .map_err(|_| unknown())
+        };
+        let partner = bound_leaf(role)?;
+        let reviewer = bound_leaf(slot.as_role_key())?;
+        Ok((
+            vendors,
+            serde_json::json!({
+                "task_id": task,
+                "partner_leaf": partner,
+                "reviewer_leaf": reviewer,
+                "contributions": contributions,
+            }),
+        ))
     }
 
     /// The leadership route the activated fleet policy authorises for one
