@@ -565,6 +565,27 @@ impl FleetSource {
     }
 
     pub(crate) fn placement(&self) -> Result<Option<Placement>, FleetError> {
+        self.read_placement(false)
+    }
+
+    /// The same single locked read as `placement`, with the same selection
+    /// and cache, for a check that must not mistake an unreadable policy for
+    /// an absent or unchanged one. An absent legacy configuration stays
+    /// `Ok(None)`; one that cannot be read or was rejected is refused even
+    /// while a cached good policy remains. The verified activation path is
+    /// already strict and is unchanged.
+    ///
+    /// # Errors
+    /// Everything `placement` refuses, and `FleetError::Invalid` for a
+    /// legacy configuration whose last read failed or was rejected.
+    pub(crate) fn strict_placement(&self) -> Result<Option<Placement>, FleetError> {
+        self.read_placement(true)
+    }
+
+    /// The one locked placement read behind `placement` and
+    /// `strict_placement`; `strict` only refuses a legacy answer that would
+    /// come from a failed or rejected read.
+    fn read_placement(&self, strict: bool) -> Result<Option<Placement>, FleetError> {
         let mut cache = self.lock();
         if let Err(error) = std::fs::symlink_metadata(self.state_root.join(FLEET_ACTIVATION_FILE))
             && error.kind() == std::io::ErrorKind::NotFound
@@ -574,7 +595,13 @@ impl FleetSource {
                 // before the activation record appeared.
                 *cache = Cache::default();
             }
-            return Ok(self.legacy(&mut cache).map(|policy| Placement {
+            let policy = self.legacy(&mut cache);
+            if strict && cache.last_error.is_some() {
+                return Err(FleetError::Invalid {
+                    rule: "the legacy fleet configuration could not be read or was rejected",
+                });
+            }
+            return Ok(policy.map(|policy| Placement {
                 policy,
                 roster: None,
                 source_bundle_hash: None,

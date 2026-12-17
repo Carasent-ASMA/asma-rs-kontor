@@ -6285,14 +6285,40 @@ impl Services {
                 && issued.runtime_binding_id == binding.id.to_string()
                 && issued.native_session_id == binding.identity.native_id.as_str()
         };
-        if let Some(issued) = state.message_issuance(message_id)?
-            && !issued_here(&issued)
-        {
+        // Independent work goes only to a live session that is this exact
+        // target and binding, not merely one registered under its binding id.
+        let exact = |snapshot: &kontor_runtime::capability::RuntimeBindingSnapshot| {
+            let identity = snapshot.identity();
+            snapshot.agent_run_id() == target
+                && snapshot.binding_id() == binding.id
+                && identity.native_id.as_str() == binding.identity.native_id.as_str()
+                && identity.runtime_kind.as_str() == binding.identity.runtime_kind.as_str()
+                && identity.host.as_str() == binding.identity.host.as_str()
+                && identity.generation == binding.identity.generation
+        };
+        let prior = state.message_issuance(message_id)?;
+        if prior.as_ref().is_some_and(|issued| !issued_here(issued)) {
             tracing::warn!(%message_id, %target, "follow-up held: its message was issued to another session");
             return Ok(false);
         }
+        // A frozen partner -> reviewer handoff the current fleet binds under
+        // `rules.independent_of` is an independent review, gated below. A
+        // gate-capable seat whose fleet service names another, absent or
+        // unreadable policy is an uncertain one: never delivered as ordinary
+        // work, only reconciled when already issued.
+        let class = self.review_partner_key(project_id, settled, handoff, target)?;
+        if let (None, Err(hold)) = (&prior, &class) {
+            tracing::warn!(%message_id, %target, hold = *hold, "follow-up held: whether it is an independent review cannot be proved");
+            return Ok(false);
+        }
+        let review = class.clone().ok().flatten();
+        let independent = class != Ok(None);
+        // Independent or uncertain review work, issued proof included, is
+        // admitted against the grant as it stands at this check, not when the
+        // sweep began; ordinary work keeps the sweep's instant.
+        let budget_at = if independent { kontor_api::now() } else { now };
         if let Err(hold) = state.with_store(|store| {
-            store.ensure_team_run_budget_effect(project_id, run.team_run_id, now)
+            store.ensure_team_run_budget_effect(project_id, run.team_run_id, budget_at)
         }) {
             tracing::debug!(team_run_id = %run.team_run_id, %hold, "follow-up held by the original admission budget");
             return Ok(false);
@@ -6317,6 +6343,31 @@ impl Services {
             message_id,
             body,
             sent_at: now,
+        };
+        // Independent or uncertain work already issued to this exact binding
+        // is only reconciled from durable or canonical evidence: never sent
+        // again and never re-proved eligible. An unissued review is proved
+        // independent before its seat is resumed or contacted.
+        if independent && !exact(&request.binding) {
+            tracing::warn!(%message_id, %target, "independent review held: the live session is not this exact target and binding");
+            return Ok(false);
+        }
+        if independent && prior.is_some() {
+            return self
+                .reconcile_issued_review(adapter.as_ref(), &request, settled, handoff, target)
+                .await;
+        }
+        let gate = match review.as_deref() {
+            None => None,
+            Some(partner) => {
+                match self.review_gate(project_id, settled, handoff, partner, target, message_id)? {
+                    Ok(material) => Some(material),
+                    Err(hold) => {
+                        tracing::warn!(%message_id, %target, hold, "independent review held before contact");
+                        return Ok(false);
+                    }
+                }
+            }
         };
         // Delivery is a new turn in the same persistent seat. A closed native
         // process is reloadable without changing that identity, but `send`
@@ -6350,6 +6401,36 @@ impl Services {
                 &request.binding,
             )
             .await?;
+        // Every follow-up is classified again after the awaits, so a rule
+        // imposed meanwhile is never bypassed, and independent work still
+        // needs its exact live session.
+        if self.review_partner_key(project_id, settled, handoff, target)? != class
+            || (independent
+                && !state
+                    .sessions()
+                    .get(binding.id)
+                    .is_some_and(|current| exact(&current)))
+        {
+            tracing::warn!(%message_id, %target, "follow-up held: its review class or live session changed during dispatch");
+            return Ok(false);
+        }
+        // Re-proved after the awaits, at issuance: the current grant and
+        // budget, target, binding, row, turn, waiver and the same material
+        // independence evidence. Any drift holds this attempt only.
+        if let (Some(partner), Some(material)) = (review.as_deref(), gate.as_ref()) {
+            if let Err(hold) = state.with_store(|store| {
+                store.ensure_team_run_budget_effect(project_id, run.team_run_id, kontor_api::now())
+            }) {
+                tracing::debug!(team_run_id = %run.team_run_id, %hold, "independent review held by the original admission budget at issuance");
+                return Ok(false);
+            }
+            let recheck =
+                self.review_gate(project_id, settled, handoff, partner, target, message_id)?;
+            if recheck.as_ref() != Ok(material) {
+                tracing::warn!(%message_id, %target, hold = recheck.err().unwrap_or("independence_drifted"), "independent review held at issuance");
+                return Ok(false);
+            }
+        }
         let issuance = state.record_message_issuance(
             request.binding.identity(),
             request.binding.binding_id(),
@@ -6373,6 +6454,12 @@ impl Services {
             return Ok(false);
         }
         let issuance = issuance?;
+        // A review another attempt issued first is reconciled, never resent.
+        if review.is_some() && issuance == kontor_store::MessageIssuanceOutcome::Replayed {
+            return self
+                .reconcile_issued_review(adapter.as_ref(), &request, settled, handoff, target)
+                .await;
+        }
         // A derived dispatch is retried by reconciliation, which is precisely
         // the path that crosses a restart: the row fixes the id, so a second
         // arrival means an earlier attempt already reached the runtime, and a
@@ -6406,6 +6493,436 @@ impl Services {
             // retries this one instead of deriving another.
             Err(_) => Ok(false),
         }
+    }
+
+    /// How one follow-up must be delivered:
+    /// - `Ok(Some(partner))` for a frozen partner -> reviewer handoff the
+    ///   current fleet binds under `rules.independent_of`;
+    /// - `Ok(None)` for ordinary work: a seat that may evaluate nothing, even
+    ///   while the current policy cannot be read; or, under a current policy
+    ///   read successfully, present or absent, that binds no such rule, one
+    ///   neither it nor the source run was ever served into by the fleet, or
+    ///   one whose every fleet service was under exactly that current policy;
+    /// - `Err("independence_unknown")` for a gate-capable seat while the
+    ///   current policy cannot be read, or whose fleet service names another,
+    ///   absent or unreadable policy. A failed read does not show that no
+    ///   rule governs the seat, and such service is evidence the review may
+    ///   have been independent, so neither is released as ordinary work.
+    ///
+    /// # Errors
+    /// Typed store refusals of the team read and an unreadable frozen template.
+    fn review_partner_key(
+        &self,
+        project_id: ProjectId,
+        settled: &SettledTurn,
+        handoff: &kontor_teams::spec::RoleHandoff,
+        target: AgentRunId,
+    ) -> Result<Result<Option<String>, &'static str>, ApiError> {
+        const UNKNOWN: &str = "independence_unknown";
+        let state = self.state()?;
+        let Some(team) = state
+            .with_store(|store| store.get_team_run(project_id, settled.team_run_id))
+            .map_err(|error| self.refuse(&error))?
+        else {
+            return Ok(Err(UNKNOWN));
+        };
+        let template = kontor_teams::spec::TeamTemplateSpec::from_snapshot(&team.snapshot)
+            .map_err(|error| self.refuse_domain(&error))?;
+        let template_id = team.snapshot.template_id.to_string();
+        let key = crate::fleet::team_key(&template_id, handoff.to_slot.as_str());
+        let partner = crate::fleet::team_key(&template_id, handoff.from_slot.as_str());
+        let gate_capable = template
+            .slot(&handoff.to_slot)
+            .is_some_and(|seat| !seat.may_evaluate.is_empty());
+        // Only a successful read can show that no current rule governs the
+        // seat. A gate-capable seat reads the policy strictly: an activation
+        // that cannot be verified, or a legacy configuration that cannot be
+        // read or was rejected, leaves it uncertain even while a cached
+        // policy remains. A seat that may evaluate nothing keeps the ordinary
+        // reader and stays ordinary work when that read fails.
+        let read = if gate_capable {
+            self.fleet.strict_placement()
+        } else {
+            self.fleet.placement()
+        };
+        let current = match read {
+            Ok(current) => current,
+            Err(_) if gate_capable => return Ok(Err(UNKNOWN)),
+            Err(_) => return Ok(Ok(None)),
+        };
+        if current.as_ref().is_some_and(|placement| {
+            placement
+                .policy
+                .independent_of(&key)
+                .is_some_and(|other| other == partner.as_str())
+        }) {
+            return Ok(Ok(Some(partner)));
+        }
+        if !gate_capable {
+            return Ok(Ok(None));
+        }
+        // Evidence of original applicability, read only through the strict
+        // launch readers for each run's exact bound identity: the policy its
+        // frozen decision names, or the one its natively proven launch names.
+        // Fleet service whose policy cannot be established that way, or a
+        // record those readers refuse, leaves the review uncertain.
+        let team_id = settled.team_run_id.to_string();
+        let mut served = BTreeSet::new();
+        for (id, slot, binding_key) in [
+            (target, &handoff.to_slot, &key),
+            (settled.agent_run_id, &handoff.from_slot, &partner),
+        ] {
+            let run_id = id.to_string();
+            let Ok(decision) = self.fleet.private_launch_decision(&team_id, &run_id) else {
+                return Ok(Err(UNKNOWN));
+            };
+            let mut hashes: BTreeSet<String> = decision
+                .map(|decision| decision.fleet_hash)
+                .into_iter()
+                .collect();
+            let Some(run) = state
+                .with_store(|store| store.get_agent_run(project_id, id))
+                .map_err(|error| self.refuse(&error))?
+            else {
+                return Ok(Err(UNKNOWN));
+            };
+            if let Some(binding) = run.binding.as_ref() {
+                let native = binding.identity.native_id.as_str();
+                let served_here =
+                    self.fleet
+                        .served_vendor(&team_id, binding_key, slot.as_str(), &run_id, native);
+                let (true, Ok(vendor)) = (binding.agent_run_id == run.id, served_here) else {
+                    return Ok(Err(UNKNOWN));
+                };
+                // No launch record at all is legacy service: nothing to honor.
+                if vendor.is_some() {
+                    let launched = match run.account_profile_id.as_ref() {
+                        Some(account) => self.fleet.contributed_launch(
+                            &team_id,
+                            binding_key,
+                            slot.as_str(),
+                            &run_id,
+                            native,
+                            &account.to_string(),
+                        ),
+                        None => Ok(None),
+                    };
+                    let Ok(launched) = launched else {
+                        return Ok(Err(UNKNOWN));
+                    };
+                    hashes.extend(launched.and_then(|(_, launch)| {
+                        launch["provenance"]["policy_hash"]
+                            .as_str()
+                            .map(str::to_owned)
+                    }));
+                    if hashes.is_empty() {
+                        return Ok(Err(UNKNOWN));
+                    }
+                }
+            }
+            served.extend(hashes);
+        }
+        Ok(match current {
+            _ if served.is_empty() => Ok(None),
+            Some(placement)
+                if served.len() == 1 && served.contains(placement.policy.hash().as_str()) =>
+            {
+                Ok(None)
+            }
+            _ => Err(UNKNOWN),
+        })
+    }
+
+    /// Whether one unissued partner -> reviewer follow-up may reach `target`
+    /// now, read afresh from the store and the fleet on every call. `Ok`
+    /// carries a digest of the material evidence when the target is the live,
+    /// bound reviewer of the pending row and its original settled input, still
+    /// asked to run with no stop, park or abandon request recorded, the
+    /// #665 declared predicate still binds the seat under the same partner,
+    /// the source turn's own required contributions are accepted, and the
+    /// reviewer's natively proven launch vendor differs from the proven vendor
+    /// of the partner's current serving leaf and from every exclusion. `Err`
+    /// names the hold: `review_stale`, `independence_unknown`,
+    /// `independence_unproved`, `independence_conflict` or
+    /// `independence_exhausted`.
+    ///
+    /// # Errors
+    /// Typed store refusals of the reads it makes.
+    fn review_gate(
+        &self,
+        project_id: ProjectId,
+        settled: &SettledTurn,
+        handoff: &kontor_teams::spec::RoleHandoff,
+        partner_key: &str,
+        target: AgentRunId,
+        message_id: kontor_runtime::request::MessageId,
+    ) -> Result<Result<String, &'static str>, ApiError> {
+        const UNKNOWN: &str = "independence_unknown";
+        const UNPROVED: &str = "independence_unproved";
+        let state = self.state()?;
+        let team = state
+            .with_store(|store| store.get_team_run(project_id, settled.team_run_id))
+            .map_err(|error| self.refuse(&error))?;
+        let run = state
+            .with_store(|store| store.get_agent_run(project_id, target))
+            .map_err(|error| self.refuse(&error))?;
+        let pending = state
+            .with_store(|store| store.list_turn_dispatches(project_id))
+            .map_err(|error| self.refuse(&error))?
+            .into_iter()
+            .any(|row| {
+                row.settled_turn_id == settled.id
+                    && row.team_run_id == settled.team_run_id
+                    && row.to_role_slot_id == handoff.to_slot
+                    && !row.dispatched
+                    && row.message_id == message_id.to_string()
+            });
+        let (Some(team), Some(run)) = (team, run) else {
+            return Ok(Err("review_stale"));
+        };
+        let Some(binding) = run
+            .binding
+            .as_ref()
+            .filter(|binding| binding.agent_run_id == run.id)
+        else {
+            return Ok(Err("review_stale"));
+        };
+        // A durable stop, cancel, park or abandon request is honored before
+        // its terminal confirmation: only a target still asked to run takes
+        // review work, at the first check and again at issuance.
+        if !pending
+            || settled.role_slot_id != handoff.from_slot
+            || team.lifecycle.is_terminal()
+            || run.team_run_id != settled.team_run_id
+            || run.role != *handoff.to_slot.as_role_key()
+            || run.terminal.is_some()
+            || run.projection.desired != kontor_core::state::DesiredRunState::RunRequested
+            || self.slot_is_waived(project_id, settled.team_run_id, &handoff.to_slot)?
+            || self.settled_turn(project_id, settled.id)?.as_ref() != Some(settled)
+        {
+            return Ok(Err("review_stale"));
+        }
+        let declared = match self.declared_delivery_rungs_traced(
+            project_id,
+            settled.team_run_id,
+            &team.snapshot,
+            &handoff.to_slot,
+        ) {
+            Ok(Some(declared)) => declared,
+            Err((_, wait)) if wait == INDEPENDENCE_WAIT => {
+                return Ok(Err("independence_exhausted"));
+            }
+            Err((_, wait)) if wait == PARTNER_WAIT => return Ok(Err(UNPROVED)),
+            Ok(None) | Err(_) => return Ok(Err(UNKNOWN)),
+        };
+        // The rule this review is gated under must still bind the seat to the
+        // same partner; a rule that disappeared does not release it.
+        let Some(bound) = declared.fleet.as_ref().filter(|bound| {
+            bound
+                .snapshot
+                .independent_of(&bound.binding_key)
+                .is_some_and(|other| other == partner_key)
+        }) else {
+            return Ok(Err(UNKNOWN));
+        };
+        let Ok(Some(leaf)) = self.current_delivery_role_leaf(
+            project_id,
+            settled.team_run_id,
+            handoff.from_slot.as_role_key(),
+        ) else {
+            return Ok(Err(UNKNOWN));
+        };
+        let team_id = settled.team_run_id.to_string();
+        // Only a natively observed, proven launch of the exact bound session
+        // names a serving vendor; an unsupported readback, a route or a
+        // proposal does not.
+        let proven = |run: &kontor_core::repository::AgentRun, key: &str, slot: &RoleSlotId| {
+            let binding = run
+                .binding
+                .as_ref()
+                .filter(|binding| binding.agent_run_id == run.id)?;
+            let account = run.account_profile_id.as_ref()?.to_string();
+            self.fleet
+                .contributed_launch(
+                    &team_id,
+                    key,
+                    slot.as_str(),
+                    &run.id.to_string(),
+                    binding.identity.native_id.as_str(),
+                    &account,
+                )
+                .ok()
+                .flatten()
+        };
+        let (Some((partner_vendor, partner_launch)), Some((vendor, launch))) = (
+            proven(&leaf, partner_key, &handoff.from_slot),
+            proven(&run, &bound.binding_key, &handoff.to_slot),
+        ) else {
+            return Ok(Err(UNPROVED));
+        };
+        // The source turn's own required work, accepted from its own actor:
+        // a settled turn alone, or an earlier artifact, is not it.
+        let turn = settled.id.to_string();
+        let actor = settled.agent_run_id.to_string();
+        let accepted = handoff.required_artifacts.iter().all(|key| {
+            bound.independence["contributions"]
+                .as_array()
+                .is_some_and(|rows| {
+                    rows.iter().any(|row| {
+                        row["turn_id"] == turn.as_str()
+                            && row["agent_run_id"] == actor.as_str()
+                            && row["artifact_key"] == key.as_str()
+                    })
+                })
+        });
+        if !accepted {
+            return Ok(Err(UNPROVED));
+        }
+        if vendor == partner_vendor || bound.excluded_vendors.contains(&vendor) {
+            return Ok(Err("independence_conflict"));
+        }
+        let material = serde_json::json!({
+            "policy_hash": bound.snapshot.hash().to_string(),
+            "binding_key": bound.binding_key,
+            "excluded_vendors": bound.excluded_vendors,
+            "independence": bound.independence,
+            "partner": [leaf.id.to_string(), partner_launch],
+            "reviewer": [
+                run.id.to_string(),
+                binding.id.to_string(),
+                binding.identity.native_id.as_str(),
+                binding.identity.generation,
+                launch
+            ],
+            "settled": settled.evidence_hash.to_string(),
+        });
+        Ok(Ok(
+            ContentHash::of(material.to_string().as_bytes()).to_string()
+        ))
+    }
+
+    /// Settle one independent review whose message already stands issued to
+    /// this exact binding, without sending it again or asking for fresh
+    /// eligibility. It uses the held durable delivery proof when one exists,
+    /// which `replay_issued_message_proof` validates without contacting the runtime.
+    /// Otherwise it reads one bounded canonical tail that covers the
+    /// issuance boundary and holds exactly one occurrence of the message,
+    /// after that boundary, with the same body hash. Anything missing,
+    /// boundary-less or ambiguous leaves the row pending.
+    ///
+    /// # Errors
+    /// Typed store refusals, including a control-plane store that cannot
+    /// answer while the held proof is replayed or while the epochs a tail read
+    /// allocated are persisted, and a delivery position that cannot be made
+    /// durable.
+    async fn reconcile_issued_review(
+        &self,
+        adapter: &dyn kontor_runtime::adapter::RuntimeAdapter,
+        request: &kontor_runtime::request::SendMessageRequest,
+        settled: &SettledTurn,
+        handoff: &kontor_teams::spec::RoleHandoff,
+        target: AgentRunId,
+    ) -> Result<bool, ApiError> {
+        let state = self.state()?;
+        let message_id = request.message_id;
+        let Some(issued) = state.message_issuance(message_id)? else {
+            return Ok(false);
+        };
+        let held = state
+            .with_store(|store| store.message_delivery_proof(&message_id.to_string()))
+            .map_err(|error| self.refuse(&error))?;
+        let position = if held.is_some() {
+            // Replayed from the held proof alone, without any send path: a
+            // proof that vanished since the read above leaves the review
+            // pending, never delivered again. A store that cannot answer is
+            // an error, not a pending review.
+            match state.replay_issued_message_proof(request) {
+                Ok(Some(acknowledged)) => acknowledged.position,
+                Err(error) if error.is_store_unavailable() => return Err(error),
+                Ok(None) | Err(_) => return Ok(false),
+            }
+        } else {
+            // A boundary-less issuance keeps its whole-history requirement.
+            let Some((epoch, floor)) = issued.boundary_at else {
+                return Ok(false);
+            };
+            // The runtime's own declared page bound, never more than 128.
+            let page_size = request
+                .binding
+                .capabilities
+                .limits
+                .max_history_page
+                .min(128);
+            if page_size == 0 {
+                return Ok(false);
+            }
+            let page = match state
+                .tail_window_recovering_epoch_once(
+                    adapter,
+                    request.binding.identity(),
+                    &request.binding,
+                    page_size,
+                    4,
+                )
+                .await
+            {
+                Ok(page) => page,
+                // Persisting the epochs this read allocated failed in the
+                // store: an error, never a pending review. Runtime refusals,
+                // the read deadline and the refetch stay pending.
+                Err(error) if error.is_store_unavailable() => return Err(error),
+                Err(_) => return Ok(false),
+            };
+            // Coverage is proved by positions, never by a short page: one
+            // epoch, starting at the floor or the next sequence and contiguous,
+            // without a duplicate or gap, through the exact tail end.
+            let covered = page.epoch == epoch
+                && page.end.epoch == epoch
+                && page
+                    .items
+                    .first()
+                    .is_some_and(|first| first.position.sequence <= floor.saturating_add(1))
+                && page
+                    .items
+                    .last()
+                    .is_some_and(|last| last.position == page.end)
+                && page.items.iter().all(|event| event.position.epoch == epoch)
+                && page.items.windows(2).all(|pair| {
+                    pair[0].position.sequence.checked_add(1) == Some(pair[1].position.sequence)
+                });
+            let wanted = kontor_runtime::timeline::EventSubject::Message(message_id);
+            let mut occurrences = page.items.iter().filter(|event| event.subject == wanted);
+            let (true, Some(event), None) = (covered, occurrences.next(), occurrences.next())
+            else {
+                return Ok(false);
+            };
+            let body = event
+                .payload
+                .deserialize::<serde_json::Value>()
+                .ok()
+                .and_then(|payload| payload["message_body_hash"].as_str().map(str::to_owned));
+            if event.kind != kontor_runtime::timeline::SessionEventKind::Message
+                || event.position.sequence <= floor
+                || body.as_deref() != Some(request.body_hash().as_str())
+            {
+                return Ok(false);
+            }
+            event.position
+        };
+        match issued.delivered_at {
+            None => state.record_message_delivery_durably(
+                adapter,
+                request.binding.identity(),
+                message_id,
+                position,
+            )?,
+            Some(at) if at == (position.epoch, position.sequence) => {}
+            Some(_) => return Ok(false),
+        }
+        state
+            .with_store(|store| store.mark_turn_dispatched(settled.id, &handoff.to_slot, target))
+            .map_err(|error| self.refuse(&error))?;
+        Ok(true)
     }
 
     /// Freeze the selected source and first confirmed claim before native preflight.

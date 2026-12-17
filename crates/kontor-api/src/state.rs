@@ -493,6 +493,28 @@ impl ApiState {
         adapter: &dyn kontor_runtime::adapter::RuntimeAdapter,
         request: &kontor_runtime::request::SendMessageRequest,
     ) -> Result<kontor_runtime::adapter::MessageAck, crate::error::ApiError> {
+        if let Some(acknowledged) = self.replay_issued_message_proof(request)? {
+            return Ok(acknowledged);
+        }
+        let realm = self.realm_id();
+        adapter
+            .send(request)
+            .await
+            .map_err(|error| crate::error::ApiError::from_runtime(realm, &error))
+    }
+
+    /// Replay a completed durable history proof only, never contacting the
+    /// runtime: `Ok(None)` when no proof is held. The same validation
+    /// `send_issued_message` applies before it would send, for a caller that
+    /// must never send.
+    ///
+    /// # Errors
+    /// Refuses changed content/identity or incomplete proof, and a store that
+    /// cannot answer.
+    pub fn replay_issued_message_proof(
+        &self,
+        request: &kontor_runtime::request::SendMessageRequest,
+    ) -> Result<Option<kontor_runtime::adapter::MessageAck>, crate::error::ApiError> {
         use crate::error::{ApiError, ApiErrorCode};
         use kontor_runtime::timeline::TimelinePosition;
         let realm = self.realm_id();
@@ -547,7 +569,7 @@ impl ApiState {
                     "the proof has no candidate timestamp",
                 )
             })?;
-            return Ok(kontor_runtime::adapter::MessageAck {
+            return Ok(Some(kontor_runtime::adapter::MessageAck {
                 message_id: request.message_id,
                 binding_id: request.binding.binding_id(),
                 position: TimelinePosition {
@@ -555,12 +577,9 @@ impl ApiState {
                     sequence,
                 },
                 accepted_at,
-            });
+            }));
         }
-        adapter
-            .send(request)
-            .await
-            .map_err(|error| ApiError::from_runtime(realm, &error))
+        Ok(None)
     }
 
     /// The session's canonical tail right now, as a boundary to issue against.
