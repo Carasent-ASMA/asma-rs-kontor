@@ -9,6 +9,7 @@ export type HostEvent = {
   readonly kind:
     | "settings.save"
     | "keyboard.save"
+    | "host-monitor.save"
     | "navigation.openAgent"
     | "navigation.openWorkspace"
     | "openScreen"
