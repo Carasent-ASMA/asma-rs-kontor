@@ -36915,6 +36915,329 @@ fn drain_seat_fill_quota(fixture: &SeatFillWorld) {
     });
 }
 
+/// Sets every seat-fill quota row to `kind`, returning at `resets_at`, and
+/// returns the rows it replaced.
+fn seat_fill_quota_as(
+    fixture: &SeatFillWorld,
+    kind: ProviderQuotaKind,
+    resets_at: Option<kontor_core::id::Timestamp>,
+) -> Vec<kontor_core::repository::ProviderQuotaState> {
+    fixture.world.daemon.state().with_store(|store| {
+        let prior = store
+            .list_provider_quota_states(fixture.project)
+            .expect("the quota rows read");
+        for state in &prior {
+            store
+                .set_provider_quota_state(&NewProviderQuotaState {
+                    project_id: fixture.project,
+                    account_profile_id: state.account_profile_id,
+                    provider: state.provider.clone(),
+                    state: kind,
+                    resets_at,
+                    windows: Vec::new(),
+                    credit: None,
+                    evidence_hash: ContentHash::of(b"scripted review-wait test quota"),
+                    provenance: None,
+                    source: kontor_core::spec::ProviderQuotaSource::Operator,
+                    observed_at: kontor_api::now(),
+                    expected_revision: state.revision,
+                    updated_at: kontor_api::now(),
+                })
+                .expect("the quota row is set");
+        }
+        prior
+    })
+}
+
+/// Restores the quota rows `prior` held, each over its current revision.
+fn restore_seat_fill_quota(
+    fixture: &SeatFillWorld,
+    prior: Vec<kontor_core::repository::ProviderQuotaState>,
+) {
+    fixture.world.daemon.state().with_store(|store| {
+        let current = store
+            .list_provider_quota_states(fixture.project)
+            .expect("the quota rows read");
+        for state in prior {
+            let version = current
+                .iter()
+                .find(|row| {
+                    row.account_profile_id == state.account_profile_id
+                        && row.provider == state.provider
+                })
+                .expect("the drained row")
+                .revision;
+            store
+                .set_provider_quota_state(&NewProviderQuotaState {
+                    project_id: fixture.project,
+                    account_profile_id: state.account_profile_id,
+                    provider: state.provider,
+                    state: state.state,
+                    resets_at: state.resets_at,
+                    windows: state.windows,
+                    credit: state.credit,
+                    evidence_hash: state.evidence_hash,
+                    provenance: None,
+                    source: state.source,
+                    observed_at: kontor_api::now(),
+                    expected_revision: version,
+                    updated_at: kontor_api::now(),
+                })
+                .expect("the quota row is restored");
+        }
+    });
+}
+
+/// The owed audit leaf's own launch receipt: its id, its intent as written,
+/// and whether recovery still classifies it as never sent.
+fn audit_launch_receipt(fixture: &SeatFillWorld) -> (String, serde_json::Value, bool) {
+    let leaf = delivery_member(fixture, "audit").id;
+    let key = IdempotencyKey::parse(&format!("launch-run-{leaf}")).expect("the leaf's launch key");
+    let state = fixture.world.daemon.state();
+    let receipt = state
+        .with_store(|store| store.get_receipt_by_key(&key))
+        .expect("the launch receipt reads")
+        .expect("the leaf's own launch receipt");
+    let undispatched = matches!(
+        state
+            .with_store(|store| store.classify_command_recovery(fixture.project, receipt.id))
+            .expect("the receipt classifies"),
+        kontor_store::CommandRecovery::Undispatched { .. }
+    );
+    let intent: serde_json::Value = receipt
+        .intent
+        .deserialize()
+        .expect("the launch intent reads");
+    (receipt.id.to_string(), intent, undispatched)
+}
+
+/// REVIEW-WAIT-1. The first operator fill of an owed audit meets drained
+/// quota before any send. The leaf's own new launch intent records that typed
+/// wait and names the operator fill. Nothing acts on it: a stale second fill,
+/// duplicate scans, a restart and restored capacity leave the leaf, its
+/// receipt and its intent exactly as written. Only the operator's same-key
+/// retry seats it, on that original receipt.
+async fn an_owed_review_records_its_quota_wait(cold: bool) {
+    let mut fixture = seat_fill_world(true).await;
+    let prior = seat_fill_quota_as(&fixture, ProviderQuotaKind::Drained, None);
+    let revision = fixture.task_revision();
+    let key = "review-wait-fill";
+    let refused = fixture.fill("audit", revision, key).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("headroom"), "{}", refused.body);
+    let fill_receipt = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_receipt_by_key(&IdempotencyKey::parse(key).expect("a key")))
+        .expect("the fill receipt reads")
+        .expect("the operator fill was recorded")
+        .id;
+    let leaf = delivery_member(&fixture, "audit").id;
+    let written = audit_launch_receipt(&fixture);
+    let (_, intent, undispatched) = &written;
+    let wait = &intent["placement_wait"];
+    assert!(*undispatched, "the leaf's launch was never sent");
+    assert_eq!(intent["launch_attempt_version"], 1, "{intent}");
+    assert_eq!(
+        wait["refusal"], "quota_refused",
+        "a drained balance: {intent}"
+    );
+    assert_eq!(
+        wait["resume"]["condition"], "fresh_quota_evidence",
+        "{intent}"
+    );
+    assert_eq!(wait["operator_fill"]["role_slot_id"], "audit", "{intent}");
+    assert_eq!(
+        wait["operator_fill"]["receipt_id"],
+        fill_receipt.to_string(),
+        "{intent}"
+    );
+    assert_eq!(
+        wait["operator_fill"]["expected_task_revision"],
+        serde_json::json!(revision),
+        "{intent}"
+    );
+    assert!(
+        wait["declared_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{intent}"
+    );
+    let untouched = |fixture: &SeatFillWorld, when: &str| {
+        assert_eq!(
+            audit_launch_receipt(fixture),
+            written,
+            "{when}: the receipt and its intent stay as written"
+        );
+        assert!(
+            delivery_member(fixture, "audit").binding.is_none(),
+            "{when}: nothing launched the leaf"
+        );
+        assert_eq!(
+            fixture.world.fake.sessions_for(leaf),
+            0,
+            "{when}: no native effect"
+        );
+        assert_eq!(
+            owed_audit_handoffs(fixture),
+            1,
+            "{when}: the review is still owed"
+        );
+    };
+    let stale = fixture.fill("audit", revision, "review-wait-stale").await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    untouched(&fixture, "a second fill");
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    untouched(&fixture, "repeated scans");
+    if cold {
+        fixture.world = restarted(fixture.world).await;
+        untouched(&fixture, "a restart");
+    }
+    restore_seat_fill_quota(&fixture, prior);
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    untouched(&fixture, "restored capacity");
+    let retried = fixture.fill("audit", revision, key).await;
+    assert_eq!(retried.status, 200, "{}", retried.body);
+    assert_eq!(retried.json()["agent_run_id"], leaf.to_string());
+    assert!(delivery_member(&fixture, "audit").binding.is_some());
+    assert_eq!(fixture.world.fake.sessions_for(leaf), 1);
+    assert_eq!(owed_audit_handoffs(&fixture), 0);
+    let (id, intent, _) = audit_launch_receipt(&fixture);
+    assert_eq!(
+        (id, intent),
+        (written.0.clone(), written.1.clone()),
+        "the retry used the original receipt as written"
+    );
+}
+
+#[tokio::test]
+async fn an_owed_review_records_its_quota_wait_and_waits_for_its_operator() {
+    an_owed_review_records_its_quota_wait(false).await;
+}
+
+#[tokio::test]
+async fn an_owed_review_keeps_its_quota_wait_across_a_restart() {
+    an_owed_review_records_its_quota_wait(true).await;
+}
+
+/// The control: a first fill whose placement admits records no wait.
+#[tokio::test]
+async fn an_owed_review_seated_at_once_records_no_wait() {
+    let fixture = seat_fill_world(true).await;
+    let seated = fixture
+        .fill("audit", fixture.task_revision(), "review-seated-fill")
+        .await;
+    assert_eq!(seated.status, 200, "{}", seated.body);
+    let (_, intent, _) = audit_launch_receipt(&fixture);
+    assert_eq!(intent["launch_attempt_version"], 1, "{intent}");
+    assert!(intent.get("placement_wait").is_none(), "{intent}");
+}
+
+/// REVIEW-WAIT-1 on the signed operator path: unknown evidence stays
+/// unproven, a drained balance is a refusal, and an exhausted allowance names
+/// its reset. No kind is recorded as another, and none launches anything.
+#[tokio::test]
+async fn an_owed_review_tells_unknown_from_drained_from_a_reset() {
+    let reset = Some(kontor_api::now() + jiff::SignedDuration::from_secs(60));
+    for (kind, resets_at, refusal) in [
+        (ProviderQuotaKind::Unknown, None, "quota_unproven"),
+        (ProviderQuotaKind::Drained, None, "quota_refused"),
+        (ProviderQuotaKind::Exhausted, reset, "quota_reset"),
+    ] {
+        let fixture = seat_fill_world(true).await;
+        seat_fill_quota_as(&fixture, kind, resets_at);
+        let refused = fixture
+            .fill("audit", fixture.task_revision(), "review-wait-kind")
+            .await;
+        assert_eq!(refused.status, 409, "{refusal}: {}", refused.body);
+        let (_, intent, undispatched) = audit_launch_receipt(&fixture);
+        let wait = &intent["placement_wait"];
+        let met = |count: &str| {
+            wait["resume"]["evidence"][count]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+        };
+        assert!(undispatched, "{refusal}: the leaf's launch was never sent");
+        assert_eq!(wait["refusal"], refusal, "{intent}");
+        assert_eq!(
+            wait["resume"]["condition"], "fresh_quota_evidence",
+            "{intent}"
+        );
+        assert_eq!(
+            wait["resume"]["not_before"].is_string(),
+            resets_at.is_some(),
+            "{intent}"
+        );
+        assert_eq!(
+            met("unproven"),
+            kind == ProviderQuotaKind::Unknown,
+            "{intent}"
+        );
+        assert_eq!(
+            met("drained"),
+            kind == ProviderQuotaKind::Drained,
+            "{intent}"
+        );
+        assert_eq!(met("reset"), resets_at.is_some(), "{intent}");
+        assert!(
+            wait["resume"]["evidence"]["quota_digests"]
+                .as_array()
+                .is_some_and(|digests| !digests.is_empty()),
+            "{intent}"
+        );
+        assert_eq!(
+            fixture
+                .world
+                .fake
+                .sessions_for(delivery_member(&fixture, "audit").id),
+            0,
+            "{refusal}: no native effect"
+        );
+    }
+}
+
+/// REVIEW-WAIT-1 on the signed operator path: a mapped provider the adapter
+/// reports down is neither missing configuration nor quota evidence. The wait
+/// names fresh availability evidence, and nothing launches.
+#[tokio::test]
+async fn an_owed_review_tells_an_unavailable_provider_from_no_configuration() {
+    let fixture = seat_fill_world(true).await;
+    fixture.world.fake.provider_outage("test", None);
+    let refused = fixture
+        .fill("audit", fixture.task_revision(), "review-wait-outage")
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let (_, intent, undispatched) = audit_launch_receipt(&fixture);
+    let wait = &intent["placement_wait"];
+    assert!(undispatched, "the leaf's launch was never sent");
+    assert_eq!(wait["refusal"], "provider_unavailable", "{intent}");
+    assert_eq!(
+        wait["resume"]["condition"], "fresh_availability_evidence",
+        "{intent}"
+    );
+    assert!(wait["resume"]["not_before"].is_null(), "{intent}");
+    assert_eq!(wait["resume"]["evidence"]["pairs"], 0, "{intent}");
+    assert!(
+        wait["resume"]["evidence"]["unavailable"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{intent}"
+    );
+    assert_eq!(
+        fixture
+            .world
+            .fake
+            .sessions_for(delivery_member(&fixture, "audit").id),
+        0,
+        "no native effect"
+    );
+}
+
 /// Resumes the fixture's admitted address with the exact partial recovery of
 /// `run`, its audit leaf, by a scripted native correlated to that run.
 async fn resume_owed_audit(fixture: &SeatFillWorld, run: AgentRunId, key: &str) -> Answer {

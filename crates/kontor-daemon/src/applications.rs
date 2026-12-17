@@ -7506,6 +7506,19 @@ impl Services {
         agent_run_id: AgentRunId,
         attempt_versioned: bool,
     ) -> Result<kontor_core::repository::AgentRun, ApiError> {
+        self.ensure_launch_intent_with(project_id, agent_run_id, attempt_versioned, None)
+    }
+
+    /// `ensure_launch_intent_as`. A new versioned intent also carries
+    /// `placement_wait`, the typed refusal its first placement met before any
+    /// send. An existing receipt is replayed as written and never amended.
+    fn ensure_launch_intent_with(
+        &self,
+        project_id: ProjectId,
+        agent_run_id: AgentRunId,
+        attempt_versioned: bool,
+        placement_wait: Option<&serde_json::Value>,
+    ) -> Result<kontor_core::repository::AgentRun, ApiError> {
         let state = self.state()?;
         let run = state
             .with_store(|store| store.get_agent_run(project_id, agent_run_id))
@@ -7556,6 +7569,9 @@ impl Services {
                 .is_none()
         {
             launch_intent["launch_attempt_version"] = 1.into();
+            if let Some(wait) = placement_wait {
+                launch_intent["placement_wait"] = wait.clone();
+            }
         }
         let document = self.intent(&launch_intent)?;
         let now = kontor_api::now();
@@ -18923,6 +18939,195 @@ fn place_declared_rungs(
     }
 }
 
+/// The bounded record of the refusal a fresh owed review seat met before any
+/// send, written once into its own first launch intent. It names the operator
+/// fill and the evidence a retry needs to see change, including the active
+/// fleet policy hash. Elapsed time alone never satisfies it, and it
+/// authorizes, schedules and replays nothing.
+fn review_wait(
+    operator_fill: &serde_json::Value,
+    refusal: &'static str,
+    resume: serde_json::Value,
+    declared: Option<&crate::fleet::DeclaredRungs>,
+) -> serde_json::Value {
+    const SHOWN: usize = 16;
+    serde_json::json!({
+        "schema_version": 1,
+        "operator_fill": operator_fill,
+        "refusal": refusal,
+        "resume": resume,
+        "policy_hash": declared
+            .and_then(|declared| declared.fleet.as_ref())
+            .map(|bound| bound.snapshot.hash().to_string()),
+        "declared_count": declared.map(|declared| declared.rungs.len()),
+        "declared": declared.map(|declared| {
+            declared
+                .rungs
+                .iter()
+                .take(SHOWN)
+                .map(|rung| serde_json::json!({
+                    "provider": rung.provider.0,
+                    "model": rung.model.0,
+                    "effort": rung.effort.map(|effort| effort.as_str()),
+                }))
+                .collect::<Vec<_>>()
+        }),
+        "excluded_vendors": declared
+            .and_then(|declared| declared.fleet.as_ref())
+            .map(|bound| bound.excluded_vendors.iter().take(SHOWN).collect::<Vec<_>>()),
+    })
+}
+
+/// The class and resume condition of a placement that admitted nothing, read
+/// from the typed evidence that walk used: the same walked rungs, pin and
+/// candidates, adapter availability, quota rows, state, freshness and credit.
+/// It chooses no route. A missing, unknown or stale row is unproven, never
+/// exhaustion, and a mixed walk counts every kind it met. Only a walk with no
+/// candidate account mapped to any walked rung is unconfigured; a mapped pair
+/// whose provider the adapter reports unavailable is counted apart and waits
+/// on fresh availability evidence.
+fn quota_refusal(
+    adapter: &dyn RuntimeAdapter,
+    declared: &crate::fleet::DeclaredRungs,
+    quota: &QuotaOutlook<'_>,
+    placement: &kontor_scheduler::headroom::Placement,
+) -> (&'static str, serde_json::Value) {
+    use kontor_core::spec::ProviderQuotaKind;
+    use kontor_scheduler::headroom::Placement;
+    // The rungs `place_declared_rungs` walked: a fleet walk takes the declared
+    // routes, a template chain its pin-mapped effective rungs.
+    let rungs = if declared.fleet.is_some() {
+        declared.rungs.clone()
+    } else {
+        quota
+            .effective_rungs(&declared.rungs)
+            .unwrap_or_else(|_| declared.rungs.clone())
+    };
+    let candidates = quota.candidates(&rungs);
+    let (mut pairs, mut unavailable, mut unproven, mut drained, mut credit, mut reset) =
+        (0_u32, 0_u32, 0_u32, 0_u32, 0_u32, 0_u32);
+    let mut digests = BTreeSet::new();
+    for rung in &rungs {
+        let provider = rung.provider.0.as_str();
+        // Read once per rung, as the walk reads it; the shared resolver does
+        // not return its own answer.
+        let available = adapter.provider_available(provider);
+        for account in candidates
+            .iter()
+            .filter(|account| account.selectable_providers.contains(provider))
+        {
+            // A mapped pair on a provider the adapter reports unavailable:
+            // neither missing configuration nor quota evidence, and the walk
+            // never weighed its row.
+            if !available {
+                unavailable += 1;
+                continue;
+            }
+            pairs += 1;
+            let Some(row) = quota.states.iter().find(|row| {
+                row.account_profile_id == account.account_profile_id && row.provider == provider
+            }) else {
+                unproven += 1;
+                continue;
+            };
+            digests.insert(row.evidence_hash.to_string());
+            let stale = quota.freshness <= jiff::SignedDuration::ZERO
+                || row.observed_at > quota.now
+                || quota.now.duration_since(row.observed_at) > quota.freshness;
+            match row.state {
+                ProviderQuotaKind::Unknown => unproven += 1,
+                ProviderQuotaKind::Drained => drained += 1,
+                _ if row.blocks_at(quota.now) => reset += 1,
+                _ if row.state != ProviderQuotaKind::CannotReport && stale => unproven += 1,
+                _ if matches!(
+                    row.credit.map(|balance| balance.clears_reserve()),
+                    Some(Err(_))
+                ) =>
+                {
+                    credit += 1;
+                }
+                // A window or reserve threshold: its reset is the placement's own.
+                _ => {}
+            }
+        }
+    }
+    let not_before = match placement {
+        Placement::Wait { until, .. } => Some(until.to_string()),
+        Placement::NeedsHuman { earliest_reset, .. } => {
+            earliest_reset.as_ref().map(ToString::to_string)
+        }
+        Placement::Admit { .. } => None,
+    };
+    let refusal = if matches!(placement, Placement::Wait { .. }) {
+        "quota_wait"
+    } else if pairs == 0 && unavailable == 0 {
+        "configuration_unavailable"
+    } else if unavailable > 0 {
+        "provider_unavailable"
+    } else if unproven > 0 {
+        "quota_unproven"
+    } else if not_before.is_some() {
+        "quota_reset"
+    } else {
+        "quota_refused"
+    };
+    // Elapsed time alone satisfies none of these.
+    let condition = match (pairs, unavailable) {
+        (0, 0) => "configuration_change",
+        (0, _) => "fresh_availability_evidence",
+        (_, 0) => "fresh_quota_evidence",
+        _ => "fresh_availability_or_quota_evidence",
+    };
+    (
+        refusal,
+        serde_json::json!({
+            "condition": condition,
+            "not_before": not_before,
+            "freshness_seconds": quota.freshness.as_secs(),
+            "evidence": {
+                "pairs": pairs,
+                "unavailable": unavailable,
+                "unproven": unproven,
+                "drained": drained,
+                "credit_reserve": credit,
+                "reset": reset,
+                "account_pinned": quota.account.is_some(),
+                "quota_digests": digests.iter().take(16).collect::<Vec<_>>(),
+            },
+        }),
+    )
+}
+
+/// The rung and account an admitting placement pins. A wait or an escalation
+/// is the same missing headroom evidence on every freeze path.
+fn admitted_placement(
+    placement: &kontor_scheduler::headroom::Placement,
+) -> kontor_core::DomainResult<(ModelRung, AccountProfileId)> {
+    match placement {
+        kontor_scheduler::headroom::Placement::Admit { rung, account } => {
+            Ok((rung.clone(), *account))
+        }
+        kontor_scheduler::headroom::Placement::Wait { .. }
+        | kontor_scheduler::headroom::Placement::NeedsHuman { .. } => {
+            Err(kontor_core::DomainError::MissingEvidence {
+                subject: "ProviderHeadroom",
+                rule: "no declared account route has current quota evidence and admissible headroom",
+            })
+        }
+    }
+}
+
+/// A declared delivery choice: the rung, the account, and the declared rungs
+/// and eligibility it was made under.
+type DeclaredChoice = (
+    ModelRung,
+    Option<AccountProfileId>,
+    Option<(
+        crate::fleet::DeclaredRungs,
+        Option<kontor_fleet::Eligibility>,
+    )>,
+);
+
 /// [`freeze_seat_model_rung`] for declared rungs, fleet-bound or not, with the
 /// explicit eligibility a fleet-bound choice was made under.
 fn freeze_declared_rung(
@@ -18939,18 +19144,7 @@ fn freeze_declared_rung(
         return Ok((rung, account, None));
     }
     let (placement, eligibility) = place_declared_rungs(adapter, declared, quota)?;
-    match placement {
-        kontor_scheduler::headroom::Placement::Admit { rung, account } => {
-            Ok((rung, Some(account), eligibility))
-        }
-        kontor_scheduler::headroom::Placement::Wait { .. }
-        | kontor_scheduler::headroom::Placement::NeedsHuman { .. } => {
-            Err(kontor_core::DomainError::MissingEvidence {
-                subject: "ProviderHeadroom",
-                rule: "no declared account route has current quota evidence and admissible headroom",
-            })
-        }
-    }
+    admitted_placement(&placement).map(|(rung, account)| (rung, Some(account), eligibility))
 }
 
 /// Recovery scans every explicitly ordered rung. A near reset on an earlier
@@ -19043,20 +19237,11 @@ fn freeze_seat_model_rung(
         kontor_scheduler::headroom::SeatClass::Delivery,
         quota,
     )?;
-    Ok(match placement {
-        // The walk answered with a pair, and the launch honours both halves.
-        // Returning the rung alone is what stranded every Codex seat on the
-        // ambient login: the rung's provider alias selects the account, and the
-        // account id is what the launch claims and quota attribution reads.
-        kontor_scheduler::headroom::Placement::Admit { rung, account } => (rung, Some(account)),
-        kontor_scheduler::headroom::Placement::Wait { .. }
-        | kontor_scheduler::headroom::Placement::NeedsHuman { .. } => {
-            return Err(kontor_core::DomainError::MissingEvidence {
-                subject: "ProviderHeadroom",
-                rule: "no declared account route has current quota evidence and admissible headroom",
-            });
-        }
-    })
+    // The walk answered with a pair, and the launch honours both halves.
+    // Returning the rung alone is what stranded every Codex seat on the
+    // ambient login: the rung's provider alias selects the account, and the
+    // account id is what the launch claims and quota attribution reads.
+    admitted_placement(&placement).map(|(rung, account)| (rung, Some(account)))
 }
 
 // Stored admission is compared to its frozen seat, never reinterpreted by today's catalog.
@@ -37112,7 +37297,7 @@ impl ApplicationOperations for Services {
             intent_document["model_route"] = serde_json::json!(route);
         }
         let intent = self.intent(&intent_document)?;
-        self.replayed(key, &intent, Some(&target))?;
+        let already_recorded = self.replayed(key, &intent, Some(&target))?.is_some();
         // A launch attempt the slot's current leaf recorded, or may have sent
         // without a record, is settled from that record alone, before today's
         // placement, route, quota, charge or binding is read. An administrative
@@ -37345,7 +37530,19 @@ impl ApplicationOperations for Services {
                     "container preparation changed the existing TSW native identity",
                 ));
             }
-            receipt_id = self.record(
+            // The qualification history is read before the fill receipt
+            // exists, so a failed read refuses with the key unspent. A fill
+            // whose receipt already existed reads nothing new.
+            let review_candidate = !already_recorded
+                && owed_by_dispatch
+                && adoption.is_none()
+                && route_override.is_none()
+                && state
+                    .with_store(|store| store.list_agent_runs_for_team_run(project_id, team_run_id))
+                    .map_err(|error| self.refuse(&error))?
+                    .iter()
+                    .all(|row| row.role != *slot.id.as_role_key());
+            let (recorded, fresh) = self.record_classified(
                 key,
                 project_id,
                 CommandKind::StartScheduledWork,
@@ -37353,6 +37550,7 @@ impl ApplicationOperations for Services {
                 epic.revision,
                 &intent,
             )?;
+            receipt_id = recorded;
             let seating = Seating {
                 project_id,
                 admitted: &admitted,
@@ -37364,8 +37562,26 @@ impl ApplicationOperations for Services {
                 cwd: &task_root,
                 now: kontor_api::now(),
             };
+            // Only a fresh owed review seat that a genuinely new operator fill
+            // reaches may record a wait: never a replayed fill, an adoption, a
+            // named route, or a slot that ever held a run in this team run.
+            let review = (fresh && review_candidate).then(|| {
+                serde_json::json!({
+                    "receipt_id": receipt_id.to_string(),
+                    "task_id": task.id,
+                    "role_slot_id": slot.id,
+                    "epic_revision": epic.revision,
+                    "expected_task_revision": request.expected_task_revision,
+                })
+            });
             applied = self
-                .fill_slot(&seating, &slot.id, None, route_override.as_ref())
+                .fill_slot_as(
+                    &seating,
+                    &slot.id,
+                    None,
+                    route_override.as_ref(),
+                    review.as_ref(),
+                )
                 .await?
                 .applied;
             self.retry_undelivered_dispatches().await?;
@@ -44555,28 +44771,48 @@ impl Services {
         snapshot: &TeamRunSnapshot,
         slot: &RoleSlotId,
     ) -> kontor_core::DomainResult<Option<crate::fleet::DeclaredRungs>> {
+        self.declared_delivery_rungs_traced(project_id, team_run_id, snapshot, slot)
+            .map_err(|(error, _)| error)
+    }
+
+    /// [`Self::declared_delivery_rungs`], keeping which read refused: `true`
+    /// when it is R-02's own partner evidence, `false` for every other fleet
+    /// configuration or template refusal.
+    fn declared_delivery_rungs_traced(
+        &self,
+        project_id: ProjectId,
+        team_run_id: TeamRunId,
+        snapshot: &TeamRunSnapshot,
+        slot: &RoleSlotId,
+    ) -> Result<Option<crate::fleet::DeclaredRungs>, (kontor_core::DomainError, bool)> {
+        let route = |error: kontor_core::DomainError| (error, false);
         let key = crate::fleet::team_key(&snapshot.template_id.to_string(), slot.as_str());
-        if let Some(placement) = self.fleet_placement()?
+        if let Some(placement) = self.fleet_placement().map_err(route)?
             && let Some(resolution) = placement.policy.resolve(&key)
         {
             let fleet = placement.policy;
-            let resolution = self.host_ordered_resolution(
-                &fleet,
-                &resolution,
-                placement.source_bundle_hash.as_ref(),
-                kontor_api::now(),
-            )?;
+            let resolution = self
+                .host_ordered_resolution(
+                    &fleet,
+                    &resolution,
+                    placement.source_bundle_hash.as_ref(),
+                    kontor_api::now(),
+                )
+                .map_err(route)?;
             if resolution.routes.is_empty() {
-                return Err(kontor_core::DomainError::MissingEvidence {
+                return Err(route(kontor_core::DomainError::MissingEvidence {
                     subject: "FleetConfiguration",
                     rule: "the fleet chain bound to this seat has no route left after the unavailable, calibration and vision rules",
-                });
+                }));
             }
             // R-02 is part of the explicit eligibility the placement is chosen
             // under: the vendor the other seat last actually ran on in this team run.
             let mut excluded_vendors = BTreeSet::new();
             if let Some(other_key) = fleet.independent_of(&key) {
-                match self.independence_vendor(project_id, team_run_id, snapshot, other_key)? {
+                match self
+                    .independence_vendor(project_id, team_run_id, snapshot, other_key)
+                    .map_err(|error| (error, true))?
+                {
                     Some(vendor) => {
                         excluded_vendors.insert(vendor);
                     }
@@ -44598,10 +44834,10 @@ impl Services {
                 .map(|route| route.rung.clone())
                 .collect();
             if rungs.is_empty() {
-                return Err(kontor_core::DomainError::MissingEvidence {
+                return Err(route(kontor_core::DomainError::MissingEvidence {
                     subject: "FleetConfiguration",
                     rule: "every fleet route left for this seat uses the vendor of the seat it must be independent of",
-                });
+                }));
             }
             return Ok(Some(crate::fleet::DeclaredRungs {
                 rungs,
@@ -44614,7 +44850,8 @@ impl Services {
                 }),
             }));
         }
-        let template = kontor_teams::spec::TeamTemplateSpec::from_snapshot(snapshot)?;
+        let template =
+            kontor_teams::spec::TeamTemplateSpec::from_snapshot(snapshot).map_err(route)?;
         Ok(template
             .slot(slot)
             .and_then(|seat| seat.model_chain.as_ref())
@@ -44622,6 +44859,109 @@ impl Services {
                 rungs: chain.rungs.clone(),
                 fleet: None,
             }))
+    }
+
+    /// The placement of a fresh owed review seat that an operator's new fill
+    /// reached, read before the seat's launch intent exists. A typed refusal
+    /// is also written to `wait` for that intent; a read failure writes none.
+    /// Every error is returned only after the intent is recorded. Selection
+    /// and errors are the ordinary declared path's: one
+    /// `place_declared_rungs` result, mapped as every freeze is.
+    fn review_placement(
+        &self,
+        seating: &Seating<'_>,
+        slot: &RoleSlotId,
+        operator_fill: &serde_json::Value,
+        wait: &mut Option<serde_json::Value>,
+    ) -> Result<DeclaredChoice, ApiError> {
+        let Seating {
+            project_id,
+            admitted,
+            team_run_id,
+            adapter,
+            now,
+            ..
+        } = *seating;
+        let state = self.state()?;
+        let team = state
+            .with_store(|store| store.get_team_run(project_id, team_run_id))
+            .map_err(|error| self.refuse(&error))?
+            .ok_or_else(|| {
+                self.refuse_domain(&kontor_core::DomainError::invalid(
+                    "StartSeat",
+                    "the team run this seat joins does not exist",
+                ))
+            })?;
+        let declared = match self.declared_delivery_rungs_traced(
+            project_id,
+            team_run_id,
+            &team.snapshot,
+            slot,
+        ) {
+            Ok(Some(declared)) => declared,
+            Ok(None) => {
+                *wait = Some(review_wait(
+                    operator_fill,
+                    "configuration_unavailable",
+                    serde_json::json!({"condition": "configuration_change"}),
+                    None,
+                ));
+                return Err(self.refuse_domain(&kontor_core::DomainError::invalid(
+                    "TeamRunSnapshot",
+                    "the role slot has no model route",
+                )));
+            }
+            Err((error, partner)) => {
+                let (refusal, condition) = if partner {
+                    ("coverage_unproven", "partner_launch_evidence")
+                } else {
+                    ("configuration_unavailable", "configuration_change")
+                };
+                *wait = Some(review_wait(
+                    operator_fill,
+                    refusal,
+                    serde_json::json!({"condition": condition}),
+                    None,
+                ));
+                return Err(self.refuse_domain(&error));
+            }
+        };
+        let quota_states = self.admission_quota_states(project_id)?;
+        let accounts = self.eligible_accounts(project_id)?;
+        let quota = QuotaOutlook {
+            states: &quota_states,
+            account: admitted.account_profile_id,
+            accounts: &accounts,
+            headroom: self.headroom_policy(),
+            freshness: jiff::SignedDuration::from_secs(state.evidence_window_seconds()),
+            now,
+        };
+        let (placement, eligibility) =
+            match place_declared_rungs(adapter.as_ref(), &declared, &quota) {
+                Ok(placed) => placed,
+                Err(error) => {
+                    *wait = Some(review_wait(
+                        operator_fill,
+                        "placement_unresolved",
+                        serde_json::json!({"condition": "placement_evidence"}),
+                        Some(&declared),
+                    ));
+                    return Err(self.refuse_domain(&error));
+                }
+            };
+        match admitted_placement(&placement) {
+            Ok((rung, account)) => Ok((
+                rung,
+                admitted.account_profile_id.or(Some(account)),
+                Some((declared, eligibility)),
+            )),
+            Err(error) => {
+                let (refusal, resume) =
+                    quota_refusal(adapter.as_ref(), &declared, &quota, &placement);
+                *wait = Some(review_wait(operator_fill, refusal, resume, Some(&declared)));
+                Err(self.refuse_domain(&error))
+            }
+        }
     }
 
     /// The vendor the seat bound to `other_key` last actually ran on in this
@@ -49801,6 +50141,21 @@ impl Services {
         partial_recovery: Option<&PartialAdmissionSeatDto>,
         route_override: Option<&(ModelRung, AccountProfileId)>,
     ) -> Result<StartedSeatDto, ApiError> {
+        self.fill_slot_as(seating, slot, partial_recovery, route_override, None)
+            .await
+    }
+
+    /// `fill_slot` for an operator's owed-seat fill, named by `operator_fill`:
+    /// a new seat refused before any send records that refusal, typed and
+    /// bounded, in its own first launch intent.
+    async fn fill_slot_as(
+        &self,
+        seating: &Seating<'_>,
+        slot: &RoleSlotId,
+        partial_recovery: Option<&PartialAdmissionSeatDto>,
+        route_override: Option<&(ModelRung, AccountProfileId)>,
+        operator_fill: Option<&serde_json::Value>,
+    ) -> Result<StartedSeatDto, ApiError> {
         let _native_activity = self.native_activity()?;
         let Seating {
             project_id,
@@ -49875,7 +50230,21 @@ impl Services {
                 })
                 .map_err(|error| self.refuse(&error))?;
         }
-        self.ensure_launch_intent_as(project_id, agent_run_id, true)?;
+
+        // A fresh owed review seat that a new operator fill reached reads its
+        // placement first, so a typed refusal can be written into its own first
+        // launch intent; any error is returned only after that intent is
+        // recorded. Every other seat keeps the ordinary order unchanged.
+        let mut placement_wait = None;
+        let review = match operator_fill {
+            Some(fill)
+                if existing.is_none() && partial_recovery.is_none() && route_override.is_none() =>
+            {
+                Some(self.review_placement(seating, slot, fill, &mut placement_wait))
+            }
+            _ => None,
+        };
+        self.ensure_launch_intent_with(project_id, agent_run_id, true, placement_wait.as_ref())?;
         // This seat's own launch receipt, when its intent records attempts.
         let launch_key = IdempotencyKey::parse(&format!("launch-run-{agent_run_id}"))
             .map_err(|error| self.refuse_domain(&error))?;
@@ -49914,7 +50283,9 @@ impl Services {
         // The caller supplies the runtime's prepared container snapshot. Initial
         // seating prepares it once for all slots; bounded seat fill re-attests
         // the existing native container before reaching this shared path.
-        let (model_rung, account_profile_id, fleet_declared) = if let Some((rung, account)) =
+        let (model_rung, account_profile_id, fleet_declared) = if let Some(placed) = review {
+            placed?
+        } else if let Some((rung, account)) =
             self.frozen_delivery_choice(team_run_id, agent_run_id)?
         {
             (rung, account, None)
