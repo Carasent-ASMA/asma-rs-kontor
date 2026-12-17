@@ -3,8 +3,9 @@
 //! `--pending-role stdin` reads one pending role intent from standard input
 //! and proposes the first route of the bound chain that the stated
 //! eligibility, the intent's own positive evidence and, for a verdict, the
-//! author's vendor, the actor's rung and the verdict step limit admit. The
-//! chain's order is the only order; nothing in the intent names or reorders a
+//! author's vendor and the actor's rung admit. The chain's order is the only
+//! order and only a priority: every position of it, final alternatives
+//! included, stays proposable, and nothing in the intent names or reorders a
 //! route.
 //!
 //! A free `openrouter/` model id is the policy's final fallback. Its routes
@@ -30,7 +31,6 @@ use kontor_core::id::Timestamp;
 use kontor_fleet::{
     Eligibility, ExclusionReason, FleetError, FleetResolution, FleetRoute, FleetSelection,
     MAX_ROUTE_HEALTH_AGE_SECONDS, RouteHealth, RouteHealthState, RouteObservation,
-    VERDICT_RUNG_LIMIT,
 };
 use kontor_mcp::ToolSpec;
 use kontor_policy::VerdictRung;
@@ -254,6 +254,8 @@ struct RouteCheck {
     /// The canonical health verdict, when it does not admit the route.
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<ExclusionReason>,
+    /// Always `false`: a qualified chain's order is a priority, never a
+    /// ceiling. Kept so the receipt's shape is unchanged.
     beyond_verdict_step_limit: bool,
     /// Why the free fallback restriction holds an `openrouter/` route back.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -272,7 +274,6 @@ impl RouteCheck {
         route: &FleetRoute,
         health: &RouteHealth,
         coverage: &[Coverage],
-        produces: Produces,
         standing: Standing,
     ) -> Self {
         let single = health.observation_of(&route.rung).ok();
@@ -287,20 +288,17 @@ impl RouteCheck {
             revision: single.map(|(_, observation)| observation.revision.clone()),
             coverage: single.and_then(|(index, _)| coverage.get(index).copied()),
             evidence: health.verdict(&route.rung),
-            beyond_verdict_step_limit: beyond_verdict_step_limit(produces, route.step),
+            beyond_verdict_step_limit: false,
             fallback: fallback.err(),
             prerequisites_valid_until: fallback.ok().flatten(),
         }
     }
 
-    /// The first reason, in the order evidence, coverage, step limit, free
-    /// fallback.
+    /// The first reason, in the order evidence, coverage, free fallback.
     fn reason(&self) -> Option<ExclusionReason> {
         [
             self.evidence,
             self.coverage.and_then(Coverage::exclusion),
-            self.beyond_verdict_step_limit
-                .then_some(ExclusionReason::RouteUnavailableNow),
             self.fallback
                 .is_some()
                 .then_some(ExclusionReason::RouteUnavailableNow),
@@ -356,7 +354,7 @@ pub(super) fn resolve(
     let standing = fallback_standing(&resolution, &eligibility, &health, &coverage);
     let mut checks = Vec::new();
     let mut selection = resolution.select_with_guard(&eligibility, Some(&health), |route| {
-        let check = RouteCheck::of(route, &health, &coverage, intent.produces, standing);
+        let check = RouteCheck::of(route, &health, &coverage, standing);
         let reason = check.reason();
         checks.push(check);
         reason.map_or(Ok(()), Err)
@@ -576,38 +574,4 @@ fn deny(tool: &'static ToolSpec, (rule, action): Refusal) -> ExitClass {
 /// whitespace.
 fn exact(text: &str) -> bool {
     !text.is_empty() && text.trim() == text
-}
-
-/// Whether a route at chain `step` is past the verdict step ceiling for a
-/// seat producing `produces`. Work has no ceiling.
-fn beyond_verdict_step_limit(produces: Produces, step: u16) -> bool {
-    matches!(produces, Produces::Verdict) && step > VERDICT_RUNG_LIMIT
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Produces, VERDICT_RUNG_LIMIT, beyond_verdict_step_limit};
-
-    #[test]
-    fn the_verdict_step_ceiling_caps_verdicts_and_never_work() {
-        for step in 1..=3 {
-            assert_eq!(
-                beyond_verdict_step_limit(Produces::Verdict, step),
-                step > VERDICT_RUNG_LIMIT
-            );
-            assert!(!beyond_verdict_step_limit(Produces::Work, step));
-        }
-        assert!(!beyond_verdict_step_limit(Produces::Verdict, 1));
-        assert!(!beyond_verdict_step_limit(
-            Produces::Verdict,
-            VERDICT_RUNG_LIMIT
-        ));
-        assert!(beyond_verdict_step_limit(
-            Produces::Verdict,
-            VERDICT_RUNG_LIMIT + 1
-        ));
-        assert_eq!(VERDICT_RUNG_LIMIT, 2);
-        assert!(!beyond_verdict_step_limit(Produces::Verdict, 2));
-        assert!(beyond_verdict_step_limit(Produces::Verdict, 3));
-    }
 }
