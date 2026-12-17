@@ -47,8 +47,10 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({
   useToast: () => ({ show: () => undefined, error: () => undefined }),
 }));
 
+import { HostMonitorFooterItem } from "../client/host-monitor/footer";
 import contribute, {
   BACK_COMMAND_ID,
+  HOST_MONITOR_FOOTER_ID,
   SESSIONS_COMMAND_ID,
   SWITCH_COMMAND_ID,
   SESSIONS_SCREEN_ID,
@@ -62,6 +64,12 @@ type ScreenContribution = {
 };
 
 type SidebarContribution = {
+  id: string;
+  title: string;
+  Component: unknown;
+};
+
+type FooterContribution = {
   id: string;
   title: string;
   Component: unknown;
@@ -84,8 +92,8 @@ describe("Kontor client entry", () => {
 
   it("registers the Kontor screen, native sidebar entry, Open Kontor, Back to Kontor and Start or switch commands", () => {
     const calls: Array<{
-      kind: "screen" | "sidebar" | "command";
-      value: ScreenContribution | SidebarContribution | CommandContribution;
+      kind: "screen" | "sidebar" | "command" | "footer";
+      value: ScreenContribution | SidebarContribution | CommandContribution | FooterContribution;
     }> = [];
     const cleaned: string[] = [];
     const client = {
@@ -105,6 +113,12 @@ describe("Kontor client entry", () => {
       addSidebarView: () => () => {
         cleaned.push("sidebar view");
       },
+      addSidebarFooterItem(value: FooterContribution) {
+        calls.push({ kind: "footer", value });
+        return () => {
+          cleaned.push("footer");
+        };
+      },
       addCommandCenterItem(value: CommandContribution) {
         calls.push({ kind: "command", value });
         return () => {
@@ -115,7 +129,7 @@ describe("Kontor client entry", () => {
 
     const cleanup = contribute(client);
 
-    expect(calls.map((call) => call.kind)).toEqual(["screen", "sidebar", "command", "command", "command"]);
+    expect(calls.map((call) => call.kind)).toEqual(["screen", "sidebar", "command", "command", "command", "footer"]);
 
     const screen = calls[0]!.value as ScreenContribution;
     expect(screen.id).toBe(SESSIONS_SCREEN_ID);
@@ -171,12 +185,19 @@ describe("Kontor client entry", () => {
     // Opening the sheet records nothing: only an open is a visit.
     expect(recordVisit).not.toHaveBeenCalled();
 
+    const footer = calls[5]!.value as FooterContribution;
+    expect(footer).toEqual({
+      id: HOST_MONITOR_FOOTER_ID,
+      title: "Host monitor",
+      Component: HostMonitorFooterItem,
+    });
+
     expect(contributeReturnControl).toHaveBeenCalledTimes(1);
     expect(contributeReturnControl).toHaveBeenCalledWith(client, SESSIONS_SCREEN_ID, false);
 
     cleanup();
     expect(stopReturnControl).toHaveBeenCalledTimes(1);
-    expect(cleaned).toEqual(["sidebar view", "screen", "sidebar", "command", "command", "command"]);
+    expect(cleaned).toEqual(["sidebar view", "screen", "sidebar", "command", "command", "command", "footer"]);
   });
 
   it("registers one Kontor sidebar view with the SDK contract and removes it on cleanup", () => {
@@ -187,6 +208,7 @@ describe("Kontor client entry", () => {
       addSidebarHeaderItem: () => () => undefined,
       addSlashCommand: () => () => undefined,
       addCommandCenterItem: () => () => undefined,
+      addSidebarFooterItem: () => () => undefined,
       addSidebarView,
     } as unknown as PluginClientContext;
 

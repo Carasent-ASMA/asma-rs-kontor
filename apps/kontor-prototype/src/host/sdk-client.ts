@@ -7,7 +7,7 @@
  */
 import { useCallback, useSyncExternalStore } from "react";
 import type { ZodType } from "zod";
-import { currentHostStatus, fakePaseo, fixtureSessions, HOST_ID, HOST_LABEL, keyboardSnapshot, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeKeyboard, subscribeSettings } from "./runtime";
+import { currentHostStatus, fakePaseo, fixtureSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, saveHostMonitor, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeSettings } from "./runtime";
 import { logHostEvent } from "./event-log";
 
 export { usePaseo, useAgent, useWorkspace, useRpc } from "paseo-sdk/client";
@@ -68,9 +68,10 @@ function cachedSnapshot(read: () => SettingsSnapshot): () => SettingsSnapshot {
 const DOCUMENTS: Record<string, SettingsDocument> = {
   organization: { snapshot: cachedSnapshot(settingsSnapshot), subscribe: subscribeSettings, save: saveSettings },
   keyboard: { snapshot: cachedSnapshot(keyboardSnapshot), subscribe: subscribeKeyboard, save: saveKeyboard },
+  "host-monitor": { snapshot: cachedSnapshot(hostMonitorSnapshot), subscribe: subscribeHostMonitor, save: saveHostMonitor },
 };
 
-/** The plugin's two settings documents, organization and keyboard, exist in the fixture host. */
+/** The plugin's three settings documents — organization, keyboard and host-monitor — exist in the fixture host. */
 export function useSettings(definition: SettingsDefinition) {
   const document = DOCUMENTS[definition.id];
   if (!document) throw new Error(`Unknown settings ${definition.id}`);

@@ -151,7 +151,7 @@ describe("server entry floor mode", () => {
     expect(off.info).toEqual([{ event: FLOOR_MODE_EVENT, floor: "disabled", reason: "explicit-off", file }, placement("off")]);
     expect(off.events).toEqual(["agent.open.before", "agent.turn.after", "workspace.created"]);
     expect(off.errors).toEqual([]);
-    expect(off.settings).toEqual(["organization", "keyboard"]);
+    expect(off.settings).toEqual(["organization", "keyboard", "host-monitor"]);
     expect(off.settings).toEqual(on.settings);
     expect(off.handlers).toEqual(on.handlers);
     expect(off.handlers).toEqual(expect.arrayContaining(["sources.list", "sources.summaries", "sources.read", "sources.associations", "kontor.status"]));

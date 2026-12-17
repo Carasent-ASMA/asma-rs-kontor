@@ -184,6 +184,63 @@ response limit. No credentials, raw responses or service errors are returned
 to the client or passed to OpenCode. The plugin makes no account, purchase,
 sign-in or routing changes.
 
+## Host monitor
+
+**More → Settings → Host monitor** adds an optional sidebar footer line for the
+machine running the Paseo daemon: CPU, RAM, system disk and, when selected on
+macOS, one external drive. Press the line for a popover with uptime, load
+average, memory pressure/cache detail and around three minutes of history for
+CPU, memory and system/external disk throughput. The footer stays out of the
+sidebar until **On** is saved for this host.
+
+- **Host-scoped settings.** The `host-monitor` settings document is shared by
+  every client of the host and is off by default. It stores only the enable
+  switch, the selected external volume's UUID and an optional short label. The
+  selected short label is shown next to the external-drive icon in the footer
+  and in the popover.
+- **On-demand discovery.** The Settings card does not list or discover drives
+  until **Add drive** or **Change drive** is pressed, or an absolute mount path
+  is submitted with **Add by mount path**. Discovery and `diskutil` reads run on
+  the host and never probe arbitrary paths; raw volume UUIDs are not shown in
+  the UI. Selecting a different drive clears the previous drive's throughput
+  history and rates.
+- **macOS counters.** Memory details read `vm_stat` and
+  `sysctl kern.memorystatus_vm_pressure_level`; CPU uses host CPU times. System
+  and external throughput read
+  `ioreg -r -c IOBlockStorageDriver -a -l -d 3` and `plutil` converts plist
+  output from stdin (no shell, bounded output buffer and 5 s total
+  command-plus-`plutil` deadline). Capacity comes from `statfs`. External
+  volume listing accepts both APFS containers (`APFSVolumes`) and non-APFS
+  formatted `Partitions`, skipping non-volume partitions such as EFI.
+  `diskutil info -plist` is checked freshly
+  for the selected volume UUID, `Internal: false` and mount path before its
+  counters are attributed, so a reused mount cannot hand another volume's I/O
+  to the selected drive. Shared or ambiguous physical stores (for example
+  multi-store APFS containers) are not attributed to the external drive.
+- **Honest states.** A successfully discovered list that lacks the selected
+  volume (or reports it unmounted) shows **Offline**; a failed discovery shows
+  **Unavailable** and keeps the last valid measurement without presenting it as
+  online; an unselected drive is **Unselected**. The footer never replaces a
+  valid measurement with an empty zero on a settings read or sample tick. A
+  missing counter reports no rate rather than zero.
+- **Sampling bounds.** System samples run every two seconds and disk discovery
+  every thirty seconds; a transient disk discovery or command timeout retries
+  once near-term, while an identity mismatch is not retried, and system and
+  external disk reads run independently. History holds 90 samples in memory and
+  resets when the plugin reloads, the host restarts, the monitor is disabled or
+  the selected drive changes. Samples never overlap: an in-flight sample or disk
+  read is reused, command failures and rejections are contained, and stopping
+  the plugin clears timers so a late result cannot restart sampling.
+- **Live macOS check (opt-in).** Ordinary test runs keep the live test skipped.
+  On macOS only, opt in explicitly with
+  `KONTOR_HOST_MONITOR_LIVE=1 pnpm --filter @carasent/kontor-paseo-plugin exec vitest run test/host-monitor-live-macos.test.ts`.
+- **Privacy.** Only local system counters and local external-volume metadata are
+  read, and only while configured. Statistics and the selected drive label are
+  shown to every Paseo client connected to the host, including remote ones. The
+  plugin contacts no other service. macOS is required for external disks and
+  throughput; CPU, RAM and system disk capacity also work on other systems
+  where those counters are available.
+
 ## Native Tokenomics reports
 
 Open **More → Tokenomics** in the existing Kontor screen. This read-only native

@@ -110,6 +110,12 @@ const clientFiles = [
   "../client/session-state-shortcuts.ts",
   "../client/new-lsa-form.tsx",
   "../client/recent-sessions.ts",
+  "../client/host-monitor/footer.tsx",
+  "../client/host-monitor/format.ts",
+  "../client/host-monitor/popover.tsx",
+  "../client/host-monitor/stats-ui.tsx",
+  "../client/host-monitor-settings-card.tsx",
+  "../client/use-host-monitor-settings.ts",
 ] as const;
 
 describe("client navigation stays on the borrowed host connection", () => {
@@ -136,12 +142,26 @@ describe("client navigation stays on the borrowed host connection", () => {
   });
 });
 
+function sourceFiles(directory: string): string[] {
+  return readdirSync(new URL(`../${directory}/`, import.meta.url), { withFileTypes: true })
+    .flatMap((entry) => {
+      const file = `../${directory}/${entry.name}`;
+      if (entry.isDirectory()) return sourceFiles(`${directory}/${entry.name}`);
+      return /\.tsx?$/.test(entry.name) ? [file] : [];
+    });
+}
+
 describe("floor switch", () => {
   const pluginSources = ["../index.server.ts", "../index.client.tsx",
-    ...["server", "shared", "client"].flatMap((dir) =>
-      readdirSync(new URL(`../${dir}/`, import.meta.url)).filter((name) => /\.tsx?$/.test(name)).map((name) => `../${dir}/${name}`))];
+    ...["server", "shared", "client"].flatMap((dir) => sourceFiles(dir))];
 
-  it("never reads the superseded environment name", () => {
+  it("covers nested monitor sources and never reads the superseded environment name", () => {
+    expect(pluginSources).toEqual(expect.arrayContaining([
+      "../server/host-monitor/mac-exec.ts",
+      "../server/host-monitor/sampler.ts",
+      "../client/host-monitor/footer.tsx",
+      "../client/host-monitor/popover.tsx",
+    ]));
     expect(pluginSources.length).toBeGreaterThan(20);
     for (const file of pluginSources) {
       expect(source(file), file).not.toContain("KONTOR_PLUGIN_FLOOR");
@@ -182,7 +202,7 @@ describe("kontord status probe", () => {
     expect(entry).toContain("const stopHooks = floor.enabled ? contribute(server) : () => {};");
     expect(entry).toContain("const stopPlacement = contributePlacement(server, floor.enabled);");
     expect(entry).toContain("const stopSwitch = contributeSessionSwitch(server, sessionConfig);");
-    expect(entry).toContain("return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); };");
+    expect(entry).toContain("return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); };");
   });
 });
 
@@ -278,6 +298,35 @@ describe("trusted ASMA executable resolver", () => {
     expect(read).toContain("await resolveAsmaCommand()");
     expect(read).toContain("timeout: 15_000, maxBuffer: MAX_BYTES");
     expect(read).toContain("const MAX_BYTES = 2 * 1024 * 1024;");
+  });
+});
+
+describe("bounded macOS host-monitor commands", () => {
+  const text = source("../server/host-monitor/mac-exec.ts");
+
+  it("spawns only fixed absolute executables and argv with no shell", () => {
+    expect(text.match(/spawn\(/g)).toHaveLength(1);
+    expect(text).toContain('spawn(file, args, { stdio: ["pipe", "pipe", "pipe"] })');
+    expect(text).not.toMatch(/shell:|exec\(|execFile\(|node:http|node:net|fetch\(/);
+    for (const executable of [
+      "/usr/bin/plutil",
+      "/usr/sbin/diskutil",
+      "/usr/sbin/ioreg",
+      "/usr/bin/vm_stat",
+      "/usr/sbin/sysctl",
+    ]) {
+      expect(text, executable).toContain(`"${executable}"`);
+    }
+    expect(text).toContain('["-convert", "json", "-o", "-", "-"]');
+    expect(text).toContain('["-r", "-c", "IOBlockStorageDriver", "-a", "-l", "-d", "3"]');
+    expect(text).toContain('["-n", "kern.memorystatus_vm_pressure_level"]');
+    expect(text).not.toMatch(/process\.env\.PATH|\bwhich\b|resolve\([^)]*command/);
+  });
+
+  it("keeps manual mount paths behind the validated external inventory", () => {
+    const hostMonitor = source("../server/host-monitor/contribute.ts");
+    expect(hostMonitor).toContain("validateMountAgainstInventory(input.mountPath, inventory)");
+    expect(hostMonitor).not.toMatch(/plistCommand\(\["info", "-plist",\s*(?:input|mountPath)/);
   });
 });
 

@@ -5,6 +5,7 @@ import type { CapacityScope } from "../../../paseo-plugin/shared/ai-capacity";
 import type { PaseoApi } from "@getpaseo/client";
 import { DEFAULT_ORGANIZATION_SETTINGS, organizationSettingsSchema, type OrganizationSettings } from "../../../paseo-plugin/shared/organization";
 import { DEFAULT_KEYBOARD_SETTINGS, keyboardSettingsSchema, type KeyboardSettings } from "../../../paseo-plugin/shared/keyboard";
+import { DEFAULT_HOST_MONITOR_SETTINGS, hostMonitorSettingsSchema, type HostMonitorSettings } from "../../../paseo-plugin/shared/host-monitor-settings";
 import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, longSessions, roleSessions, scrollSessions, timeSessions, WORKSPACES, type FixtureSession } from "../fixtures/sessions";
 import { modelUsageSessions } from "../fixtures/model-usage";
 import { lifecycleSessions } from "../fixtures/lifecycle";
@@ -276,6 +277,30 @@ export async function saveKeyboard(values: unknown, revision: string): Promise<b
   keyboardValues = parsed.data; keyboardRevision += 1; keyboardSaving = false;
   logHostEvent("keyboard.save", `rev-${keyboardRevision} · backShortcut ${parsed.data.backShortcut}`);
   for (const listener of keyboardListeners) listener();
+  return true;
+}
+
+// The host monitor document is fixture memory only; it starts disabled and never reads host state.
+let hostMonitorValues: HostMonitorSettings = hostMonitorSettingsSchema.parse({ ...DEFAULT_HOST_MONITOR_SETTINGS });
+let hostMonitorRevision = 1;
+let hostMonitorSaving = false;
+const hostMonitorListeners = new Set<SettingsListener>();
+export function hostMonitorSnapshot() {
+  return { values: hostMonitorValues, revision: `rev-${hostMonitorRevision}`, saving: hostMonitorSaving };
+}
+export function subscribeHostMonitor(listener: SettingsListener): () => void {
+  hostMonitorListeners.add(listener);
+  return () => hostMonitorListeners.delete(listener);
+}
+export async function saveHostMonitor(values: unknown, revision: string): Promise<boolean> {
+  if (revision !== `rev-${hostMonitorRevision}`) return false;
+  const parsed = hostMonitorSettingsSchema.safeParse(values);
+  if (!parsed.success) return false;
+  hostMonitorSaving = true; for (const listener of hostMonitorListeners) listener();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  hostMonitorValues = parsed.data; hostMonitorRevision += 1; hostMonitorSaving = false;
+  logHostEvent("host-monitor.save", `rev-${hostMonitorRevision} · enabled ${parsed.data.enabled}`);
+  for (const listener of hostMonitorListeners) listener();
   return true;
 }
 
