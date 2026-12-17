@@ -37472,6 +37472,316 @@ fn replaced_successor(answer: &Answer) -> AgentRunId {
     .expect("a canonical successor id")
 }
 
+/// Settles `role`'s turn and returns the message id of the follow-up it owes
+/// `next`, which the settle derived but could not confirm delivered.
+async fn undelivered_follow_up(f: &SeatFillWorld, role: &str, next: &str) -> String {
+    let run = delivery_member(f, role);
+    let settled = Call::post(
+        format!("/v1/projects/{}/agent-runs/{}/turns:settle", f.project, run.id),
+        &serde_json::json!({
+            "role_slot": role,
+            "expected_task_revision": f.task_revision(),
+            "runtime_proof": observe_current_turn(&f.world, &f.project.to_string(), &run.id.to_string()),
+            "artifacts": ["omega-a1"],
+        }),
+    )
+    .signed_as(&f.world, "operator")
+    .with_key(format!("isolation-settle-{role}"))
+    .send(&f.world)
+    .await;
+    assert_eq!(settled.status, 200, "{}", settled.body);
+    assert_eq!(
+        settled.json()["follow_ups"][0]["dispatched"],
+        false,
+        "{}",
+        settled.body
+    );
+    f.world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(f.project))
+        .expect("the dispatches read")
+        .into_iter()
+        .find(|row| row.to_role_slot_id.as_str() == next)
+        .expect("the follow-up row")
+        .message_id
+}
+
+/// The stored issuance of one message: the binding and session it names, its
+/// handoff key and provenance, and when it was issued.
+fn issuance_of(
+    f: &SeatFillWorld,
+    message_id: &str,
+) -> Option<(String, String, String, String, String)> {
+    f.world
+        .daemon
+        .state()
+        .with_store(|store| store.message_issuance(message_id))
+        .expect("the issuance reads")
+        .map(|issued| {
+            (
+                issued.runtime_binding_id,
+                issued.native_session_id,
+                issued.idempotency_key,
+                issued.provenance,
+                issued.issued_at.to_string(),
+            )
+        })
+}
+
+/// `undelivered_follow_up` whose send landed but lost its acknowledgement, so
+/// the message stands issued to `next`'s current session.
+async fn issued_follow_up(f: &SeatFillWorld, role: &str, next: &str) -> String {
+    f.world.fake.lose_next_send_ack();
+    let message_id = undelivered_follow_up(f, role, next).await;
+    let next_binding = delivery_member(f, next)
+        .binding
+        .expect("the next seat is bound");
+    assert_eq!(
+        issuance_of(f, &message_id).map(|issued| issued.0),
+        Some(next_binding.id.to_string()),
+        "the lost send was issued to {next}"
+    );
+    message_id
+}
+
+/// Replaces the implement seat by quota takeover or by the admin replacement
+/// of a dead seat. Both bind the successor and then sweep.
+async fn replace_implement(f: &SeatFillWorld, quota: bool) -> Answer {
+    let predecessor = delivery_member(f, "implement");
+    if quota {
+        return take_over_blocked_seat(f, predecessor.id, "implement", "isolation-quota").await;
+    }
+    let binding = predecessor
+        .binding
+        .as_ref()
+        .expect("the predecessor is bound");
+    f.world.fake.push_step_for(
+        ScriptStep::InspectProcessMissing,
+        RequestKey::Binding(binding.id),
+    );
+    f.world.fake.push_step_for(
+        ScriptStep::TransportFailure {
+            operation: RuntimeCapability::Resume,
+        },
+        RequestKey::Binding(binding.id),
+    );
+    Call::post(
+        format!(
+            "/v1/projects/{}/agent-runs/{}/successors:replace",
+            f.project, predecessor.id
+        ),
+        &serde_json::json!({
+            "role_slot": "implement",
+            "expected_predecessor_revision": predecessor.revision,
+            "expected_task_revision": f.task_revision(),
+            "binding_generation": binding.identity.generation,
+        }),
+    )
+    .signed_as(&f.world, "admin")
+    .with_key("isolation-replace")
+    .send(&f.world)
+    .await
+}
+
+/// FOLLOWUP-ISOLATION-1. Scope's follow-up was issued to the implement seat
+/// that the replacement retires; implement's follow-up to verify is healthy.
+/// The replacement answers normally and the healthy row is delivered, in
+/// either order. The held row stays pending, issued to the replaced seat,
+/// across repeated sweeps and a restart.
+async fn held_follow_up_isolation(quota: bool, held_first: bool, cold: bool) {
+    let mut f = seat_fill_world(false).await;
+    if quota {
+        prepare_fake_provider_headroom_for(&f.world, &f.project.to_string(), false).await;
+        write_fleet(
+            &f.world,
+            &fleet_yaml(
+                &[
+                    &fleet_binding_key(&f, "implement"),
+                    &fleet_binding_key(&f, "scope"),
+                ],
+                CLAUDE_THEN_CODEX,
+            ),
+        );
+    }
+    let predecessor = delivery_member(&f, "implement").id;
+    let (held, healthy) = if held_first {
+        let held = issued_follow_up(&f, "scope", "implement").await;
+        (held, issued_follow_up(&f, "implement", "verify").await)
+    } else {
+        let healthy = issued_follow_up(&f, "implement", "verify").await;
+        (issued_follow_up(&f, "scope", "implement").await, healthy)
+    };
+    let held_issuance = issuance_of(&f, &held);
+    let healthy_issuance = issuance_of(&f, &healthy);
+    let replaced = replace_implement(&f, quota).await;
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let successor = replaced_successor(&replaced);
+    assert!(
+        f.members().iter().any(|run| run.id == successor
+            && run.parent_agent_run_id == Some(predecessor)
+            && run.binding.is_some()),
+        "the replacement committed a bound successor"
+    );
+    let isolated = |fixture: &SeatFillWorld, when: &str| {
+        let rows = fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.list_turn_dispatches(fixture.project))
+            .expect("the dispatches read");
+        assert_eq!(rows.len(), 2, "{when}: nothing was derived again");
+        for row in rows {
+            assert_eq!(
+                row.dispatched,
+                row.message_id == healthy,
+                "{when}: only the healthy follow-up is delivered"
+            );
+        }
+        assert_eq!(
+            issuance_of(fixture, &held),
+            held_issuance,
+            "{when}: the held message still names the replaced seat"
+        );
+        assert_eq!(
+            issuance_of(fixture, &healthy),
+            healthy_issuance,
+            "{when}: the healthy message was replayed, never reissued"
+        );
+    };
+    isolated(&f, "the replacement's own sweep");
+    for _ in 0..2 {
+        assert_eq!(f.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    isolated(&f, "repeated sweeps");
+    let new_binding = f
+        .members()
+        .into_iter()
+        .find(|run| run.id == successor)
+        .and_then(|run| run.binding)
+        .expect("the successor is bound");
+    let trace: Vec<&str> = f
+        .world
+        .fake
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            AdapterCall::Inspect(b) if *b == new_binding.id => Some("inspect"),
+            AdapterCall::Resume(b) if *b == new_binding.id => Some("resume"),
+            AdapterCall::Send(b, _) if *b == new_binding.id => Some("send"),
+            _ => None,
+        })
+        .collect();
+    // The quota takeover's own startup readback inspects, resumes the launching
+    // successor and inspects again. The admin replacement does none of it.
+    let startup: &[&str] = if quota {
+        &["inspect", "resume", "inspect"]
+    } else {
+        &[]
+    };
+    assert_eq!(
+        trace, startup,
+        "the held message never resumed or messaged the successor"
+    );
+    if cold {
+        f.world = restarted(f.world).await;
+        isolated(&f, "the restart's sweep");
+    }
+}
+
+#[tokio::test]
+async fn an_admin_replacement_holds_a_follow_up_issued_first_to_its_predecessor() {
+    held_follow_up_isolation(false, true, false).await;
+}
+
+#[tokio::test]
+async fn an_admin_replacement_holds_a_follow_up_issued_last_across_a_restart() {
+    held_follow_up_isolation(false, false, true).await;
+}
+
+#[tokio::test]
+async fn a_quota_takeover_holds_a_follow_up_issued_first_across_a_restart() {
+    held_follow_up_isolation(true, true, true).await;
+}
+
+#[tokio::test]
+async fn a_quota_takeover_holds_a_follow_up_issued_last_to_its_predecessor() {
+    held_follow_up_isolation(true, false, false).await;
+}
+
+/// The control: a message issued to the seat that still holds the slot is
+/// delivered by the next sweep, once, under its original issuance.
+#[tokio::test]
+async fn a_follow_up_issued_to_its_unchanged_seat_is_delivered_once() {
+    let f = seat_fill_world(false).await;
+    let message_id = issued_follow_up(&f, "scope", "implement").await;
+    let issued = issuance_of(&f, &message_id);
+    for _ in 0..2 {
+        assert_eq!(f.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    let rows = f
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(f.project))
+        .expect("the dispatches read");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].dispatched && rows[0].message_id == message_id);
+    assert_eq!(
+        issuance_of(&f, &message_id),
+        issued,
+        "replayed under its original issuance"
+    );
+}
+
+/// A follow-up never issued to anyone belongs to the successor: the
+/// replacement's sweep issues it to the new seat and delivers it there.
+#[tokio::test]
+async fn an_unissued_follow_up_reaches_the_replacement_seat() {
+    let f = seat_fill_world(false).await;
+    let binding = delivery_member(&f, "implement")
+        .binding
+        .expect("the implement seat is bound");
+    let saved = f
+        .world
+        .daemon
+        .state()
+        .sessions()
+        .get(binding.id)
+        .expect("the implement seat has a live session");
+    f.world.daemon.state().sessions().forget(binding.id);
+    let message_id = undelivered_follow_up(&f, "scope", "implement").await;
+    f.world.daemon.state().sessions().record(saved);
+    assert!(
+        issuance_of(&f, &message_id).is_none(),
+        "a seat without a live session issues nothing"
+    );
+    let replaced = replace_implement(&f, false).await;
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let successor = replaced_successor(&replaced);
+    let successor_binding = f
+        .members()
+        .into_iter()
+        .find(|run| run.id == successor)
+        .and_then(|run| run.binding)
+        .expect("the successor is bound");
+    let rows = f
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(f.project))
+        .expect("the dispatches read");
+    assert!(
+        rows.iter().all(|row| row.dispatched),
+        "the follow-up was delivered"
+    );
+    assert_eq!(
+        issuance_of(&f, &message_id).map(|issued| issued.0),
+        Some(successor_binding.id.to_string()),
+        "first issued to the successor"
+    );
+}
+
 /// The launched route one placement froze, as `(provider, model)`.
 fn launched_route(fixture: &SeatFillWorld, run: AgentRunId) -> (String, String) {
     let launched = fixture
