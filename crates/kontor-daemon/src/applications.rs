@@ -43621,8 +43621,9 @@ impl Services {
         self.ensure_launch_intent(project_id, successor_agent_run_id)?;
         // One authority for this launch's route and its requested provenance: the
         // planning row of exactly this attempt, under its predecessor, team, slot,
-        // binding, route and account. A later proposal under the same predecessor
-        // that no attempt or refresh committed is not it.
+        // binding and account, naming the committed route's rung and, once frozen,
+        // its exact policy and vendor. A later proposal under the same predecessor
+        // that no attempt or refresh committed is not it, even for the same rung.
         let team_run = attempt.request.team_run_id.to_string();
         let binding_key =
             crate::fleet::team_key(&team.snapshot.template_id.to_string(), role_slot.as_str());
@@ -43634,9 +43635,7 @@ impl Services {
                     && row.team_run_id == team_run
                     && row.binding_key == binding_key
                     && row.role_slot == role_slot.as_str()
-                    && row.provider == model_rung.provider.0
-                    && row.model == model_rung.model.0
-                    && row.effort.as_deref() == model_rung.effort.map(|effort| effort.as_str())
+                    && row.names_route(&launch_route)
                     && row.account_profile_id == Some(successor_account.to_string())
             },
         );

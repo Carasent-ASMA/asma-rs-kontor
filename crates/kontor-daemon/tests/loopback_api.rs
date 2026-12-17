@@ -42071,6 +42071,161 @@ async fn independence_refuses_a_proof_bit_its_readback_does_not_give() {
     independence_refuses_a_bad_newest_launch_record("proven").await;
 }
 
+/// 82bd24ac: the builder's only service record is a private launch snapshot.
+/// The unconfigured fake freezes no route, so this appends an explicitly
+/// synthetic, valid frozen snapshot built from the builder's own legacy
+/// planning copy (its run, team, role, binding, policy, vendor and rung),
+/// perturbed as `case` says. A vendor that is blank or other than its frozen
+/// route's, or a policy it was not frozen under, refuses rather than
+/// excluding a vendor nothing ran on. The unperturbed snapshot alone still
+/// moves the verifier off DeepSeek.
+async fn independence_reads_a_snapshot_only_launch(case: &str) {
+    use kontor_core::launch_route::{ResolvedRoute, ResolvedRouteEnvelope, StoredLaunchRoute};
+    let (mut fixture, builder, verifier, _) = independence_world(case).await;
+    let builder_id = builder.to_string();
+    let decisions = fixture.world.directory.path().join("fleet-decisions");
+    std::fs::remove_file(decisions.join("launches").join(format!("{builder}.jsonl")))
+        .expect("the builder's launch record exists");
+    let log = decisions.join(format!("{}.jsonl", fixture.team));
+    let builder_rows: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .expect("the decision log exists")
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).expect("every decision line is JSON")
+        })
+        .filter(|row| row["agent_run_id"] == builder_id)
+        .collect();
+    assert_eq!(
+        builder_rows.len(),
+        1,
+        "{case}: the builder holds exactly its legacy planning copy"
+    );
+    let copy = &builder_rows[0];
+    assert!(
+        copy.get("launch_route")
+            .is_none_or(serde_json::Value::is_null),
+        "{case}: no recorded launch route is relied on"
+    );
+    assert_eq!(
+        copy["team_run_id"],
+        fixture.team.to_string(),
+        "{case}: the builder's team"
+    );
+    assert_eq!(copy["role_slot"], "implement", "{case}: the builder's role");
+    assert_eq!(
+        (copy["provider"].as_str(), copy["model"].as_str()),
+        (Some("opencode"), Some("deepseek/deepseek-flash")),
+        "{case}: the builder's served DeepSeek rung"
+    );
+    let recorded = |field: &str| copy[field].as_str().expect("a recorded string").to_owned();
+    let mut policy = recorded("fleet_hash");
+    let route = StoredLaunchRoute::Resolved(Box::new(ResolvedRouteEnvelope {
+        schema_version: 1,
+        resolved_route: ResolvedRoute {
+            schema_version: 1,
+            slot: recorded("provider"),
+            route_provider: recorded("provider"),
+            route_harness: "synthetic".to_owned(),
+            native_alias: recorded("provider"),
+            qualification: None,
+            route_model_id: recorded("model"),
+            canonical_model: recorded("model"),
+            canonical_effort: serde_json::from_value(copy["effort"].clone())
+                .expect("the recorded effort"),
+            canonical_vendor: recorded("vendor"),
+            policy_hash: kontor_core::id::ContentHash::parse(&policy)
+                .expect("the recorded policy hash"),
+            host_route_hash: kontor_core::id::ContentHash::of(b"synthetic host route"),
+            resolved_at: kontor_api::now(),
+        },
+    }));
+    let mut snapshot = copy.clone();
+    snapshot["binding_key"] = fleet_binding_key(&fixture, "implement").into();
+    snapshot["launch_route"] =
+        serde_json::to_value(&route).expect("the synthetic route serializes");
+    assert!(
+        serde_json::from_value::<StoredLaunchRoute>(snapshot["launch_route"].clone())
+            .expect("the synthetic snapshot reads back as a valid private route")
+            .frozen()
+            .is_some(),
+        "{case}: the snapshot is frozen, so a negative case refuses for its perturbation alone"
+    );
+    match case.trim_end_matches("-cold") {
+        "blank" => snapshot["vendor"] = "".into(),
+        "contradictory" => snapshot["vendor"] = "anthropic".into(),
+        "policy" => {
+            let last = policy.pop().expect("a nonempty policy hash");
+            policy.push(if last == '0' { '1' } else { '0' });
+            snapshot["fleet_hash"] = policy.into();
+        }
+        _ => {}
+    }
+    append_line(&log, &snapshot.to_string());
+    let snapshots = std::fs::read_to_string(log)
+        .expect("the decision log exists")
+        .lines()
+        .filter(|line| {
+            let row: serde_json::Value =
+                serde_json::from_str(line).expect("every decision line is JSON");
+            row["agent_run_id"] == builder_id
+                && row
+                    .get("launch_route")
+                    .is_some_and(|route| !route.is_null())
+        })
+        .count();
+    assert_eq!(
+        snapshots, 1,
+        "{case}: the builder holds exactly one private launch snapshot"
+    );
+    if case.ends_with("-cold") {
+        fixture.world = restarted(fixture.world).await;
+    }
+    let planned = fleet_decisions(&fixture).len();
+    let placed =
+        take_over_blocked_seat(&fixture, verifier, "verify", &format!("{case}-verifier")).await;
+    if case.starts_with("valid") {
+        assert_eq!(placed.status, 200, "{case}: {}", placed.body);
+        assert_eq!(
+            launched_route(&fixture, replaced_successor(&placed)),
+            ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+            "{case}: the snapshot alone keeps the verifier off DeepSeek: {}",
+            placed.body
+        );
+    } else {
+        assert_ne!(placed.status, 200, "{case}: {}", placed.body);
+        assert!(
+            placed.body.contains("newest launch record"),
+            "{case}: {}",
+            placed.body
+        );
+        assert_eq!(
+            fleet_decisions(&fixture).len(),
+            planned,
+            "{case}: no verifier route is planned"
+        );
+    }
+}
+
+#[tokio::test]
+async fn independence_refuses_a_snapshot_its_frozen_route_contradicts() {
+    for case in [
+        "blank",
+        "blank-cold",
+        "contradictory",
+        "contradictory-cold",
+        "policy",
+    ] {
+        independence_reads_a_snapshot_only_launch(case).await;
+    }
+}
+
+#[tokio::test]
+async fn independence_reads_the_vendor_of_a_valid_snapshot_only_launch() {
+    for case in ["valid", "valid-cold"] {
+        independence_reads_a_snapshot_only_launch(case).await;
+    }
+}
+
 /// An unchanged duplicate of the builder's launch record is the same
 /// evidence: the verifier still leaves DeepSeek, warm and after a restart.
 #[tokio::test]

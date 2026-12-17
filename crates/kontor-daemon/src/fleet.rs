@@ -327,6 +327,20 @@ pub(crate) struct FleetDecision {
 }
 
 impl FleetDecision {
+    /// Whether this row names `route`: its canonical rung and, for a frozen
+    /// route, the exact policy and vendor it was frozen under. A legacy route
+    /// carries neither, so only its rung is compared.
+    pub(crate) fn names_route(&self, route: &kontor_core::launch_route::StoredLaunchRoute) -> bool {
+        let rung = route.canonical_rung();
+        self.provider == rung.provider.0
+            && self.model == rung.model.0
+            && self.effort.as_deref() == rung.effort.map(|effort| effort.as_str())
+            && route.frozen().is_none_or(|resolved| {
+                self.fleet_hash == resolved.policy_hash.as_str()
+                    && self.vendor == resolved.canonical_vendor
+            })
+    }
+
     fn same_launch_authority(&self, other: &Self) -> bool {
         self.launch_route == other.launch_route
             && self.account_profile_id == other.account_profile_id
@@ -1204,7 +1218,9 @@ impl FleetSource {
     /// # Errors
     /// Refuses an unreadable record, a record naming another run, role slot,
     /// binding or native session, a native readback that contradicts what the
-    /// launch requested, and a snapshot and provenance that disagree.
+    /// launch requested, a snapshot whose vendor is blank or whose vendor, rung
+    /// or policy its own frozen route does not name, and a snapshot and
+    /// provenance that disagree.
     pub(crate) fn served_vendor(
         &self,
         team_run_id: &str,
@@ -1220,6 +1236,13 @@ impl FleetSource {
                 || snapshot.role_slot != role_slot
                 || (snapshot.binding_key != binding_key
                     && snapshot.binding_key != format!("team/{team_run_id}/{role_slot}"))
+                // The vendor independence reads is the one its own frozen route
+                // names, never blank.
+                || snapshot.vendor.trim().is_empty()
+                || snapshot
+                    .launch_route
+                    .as_ref()
+                    .is_none_or(|route| !snapshot.names_route(route))
         }) {
             return Err(contradictory());
         }
@@ -2206,6 +2229,60 @@ bindings:
         assert!(legacy.chain.is_none() && legacy.source_bundle_hash.is_none());
         let written = serde_json::to_value(&legacy).expect("JSON");
         assert!(written.get("chain").is_none() && written.get("source_bundle_hash").is_none());
+    }
+
+    /// 82bd24ac: a frozen route names only a row of its own rung, policy and
+    /// vendor, so its planning row is selected over a newer proposal of the
+    /// same rung under another policy. A legacy route proves no policy and
+    /// keeps the newest row of its rung.
+    #[test]
+    fn a_frozen_route_names_only_the_row_of_its_policy_and_vendor() {
+        use kontor_core::launch_route::{ResolvedRoute, ResolvedRouteEnvelope, StoredLaunchRoute};
+        let root = tempfile::tempdir().expect("temporary state root");
+        let source = FleetSource::at(root.path());
+        let mut committed = decision("team/t/s", "anthropic");
+        committed.fleet_hash = ContentHash::of(b"policy").to_string();
+        let mut proposal = committed.clone();
+        proposal.fleet_hash = ContentHash::of(b"another policy").to_string();
+        source.record_decision(&committed).expect("record");
+        source.record_decision(&proposal).expect("record");
+        let resolved = ResolvedRoute {
+            schema_version: 1,
+            slot: "provider".to_owned(),
+            route_provider: "provider".to_owned(),
+            route_harness: "harness".to_owned(),
+            native_alias: "alias".to_owned(),
+            qualification: None,
+            route_model_id: "model".to_owned(),
+            canonical_model: "model".to_owned(),
+            canonical_effort: None,
+            canonical_vendor: "anthropic".to_owned(),
+            policy_hash: ContentHash::of(b"policy"),
+            host_route_hash: ContentHash::of(b"host"),
+            resolved_at: kontor_api::now(),
+        };
+        let legacy = StoredLaunchRoute::from(resolved.canonical_rung());
+        let frozen = StoredLaunchRoute::Resolved(Box::new(ResolvedRouteEnvelope {
+            schema_version: 1,
+            resolved_route: resolved,
+        }));
+        let selected = |route: &StoredLaunchRoute| {
+            source
+                .decision_where("run-1", "agent-1", |row| row.names_route(route))
+                .map(|row| row.fleet_hash)
+        };
+        assert_eq!(selected(&frozen), Some(committed.fleet_hash.clone()));
+        assert_eq!(selected(&legacy), Some(proposal.fleet_hash));
+        let mut other_vendor = committed.clone();
+        other_vendor.vendor = "openai".to_owned();
+        let mut other_model = committed;
+        other_model.model = "another-model".to_owned();
+        assert!(!other_vendor.names_route(&frozen), "another vendor");
+        assert!(!other_model.names_route(&frozen), "another rung");
+        assert!(
+            other_vendor.names_route(&legacy),
+            "a legacy route proves no vendor"
+        );
     }
 
     /// ASMA-8280 G-3: what a launch requested and what its runtime observed
