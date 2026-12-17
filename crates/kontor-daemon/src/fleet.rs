@@ -327,6 +327,20 @@ pub(crate) struct FleetDecision {
 }
 
 impl FleetDecision {
+    /// Whether this row names `route`: its canonical rung and, for a frozen
+    /// route, the exact policy and vendor it was frozen under. A legacy route
+    /// carries neither, so only its rung is compared.
+    pub(crate) fn names_route(&self, route: &kontor_core::launch_route::StoredLaunchRoute) -> bool {
+        let rung = route.canonical_rung();
+        self.provider == rung.provider.0
+            && self.model == rung.model.0
+            && self.effort.as_deref() == rung.effort.map(|effort| effort.as_str())
+            && route.frozen().is_none_or(|resolved| {
+                self.fleet_hash == resolved.policy_hash.as_str()
+                    && self.vendor == resolved.canonical_vendor
+            })
+    }
+
     fn same_launch_authority(&self, other: &Self) -> bool {
         self.launch_route == other.launch_route
             && self.account_profile_id == other.account_profile_id
@@ -1138,6 +1152,19 @@ impl FleetSource {
         team_run_id: &str,
         agent_run_id: &str,
     ) -> Option<FleetDecision> {
+        self.decision_where(team_run_id, agent_run_id, |_| true)
+    }
+
+    /// The newest decision recorded for one agent run of one team run that
+    /// `accept` admits. A succession's launch selects the planning row of its
+    /// own attempt this way, never a later proposal under the same predecessor
+    /// that no attempt or deferred refresh committed.
+    pub(crate) fn decision_where(
+        &self,
+        team_run_id: &str,
+        agent_run_id: &str,
+        accept: impl Fn(&FleetDecision) -> bool,
+    ) -> Option<FleetDecision> {
         let path = self
             .state_root
             .join(FLEET_DECISIONS_DIR)
@@ -1146,7 +1173,7 @@ impl FleetSource {
         text.lines()
             .filter(|line| !line.trim().is_empty())
             .filter_map(|line| serde_json::from_str::<FleetDecision>(line).ok())
-            .rfind(|decision| decision.agent_run_id == agent_run_id)
+            .rfind(|decision| decision.agent_run_id == agent_run_id && accept(decision))
     }
 
     pub(crate) fn private_launch_decision(
@@ -1178,6 +1205,121 @@ impl FleetSource {
             }
         }
         Ok(frozen)
+    }
+
+    /// The vendor `agent_run_id` was launched on, as `native_id` in
+    /// `role_slot`, read only from that run's own launch records: its private
+    /// launch snapshot and the newest provenance its launch recorded. A
+    /// planning decision written under the run as a predecessor proposes a
+    /// successor's route and is never read here. An unsupported native
+    /// readback leaves the requested route standing and proves nothing. `None`
+    /// when the run holds neither record.
+    ///
+    /// # Errors
+    /// Refuses an unreadable record, a record naming another run, role slot,
+    /// binding or native session, a native readback that contradicts what the
+    /// launch requested, a snapshot whose vendor is blank or whose vendor, rung
+    /// or policy its own frozen route does not name, and a snapshot and
+    /// provenance that disagree.
+    pub(crate) fn served_vendor(
+        &self,
+        team_run_id: &str,
+        binding_key: &str,
+        role_slot: &str,
+        agent_run_id: &str,
+        native_id: &str,
+    ) -> std::io::Result<Option<String>> {
+        let contradictory = || std::io::Error::other("fleet_served_route_contradictory");
+        let snapshot = self.private_launch_decision(team_run_id, agent_run_id)?;
+        if snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.team_run_id != team_run_id
+                || snapshot.role_slot != role_slot
+                || (snapshot.binding_key != binding_key
+                    && snapshot.binding_key != format!("team/{team_run_id}/{role_slot}"))
+                // The vendor independence reads is the one its own frozen route
+                // names, never blank.
+                || snapshot.vendor.trim().is_empty()
+                || snapshot
+                    .launch_route
+                    .as_ref()
+                    .is_none_or(|route| !snapshot.names_route(route))
+        }) {
+            return Err(contradictory());
+        }
+        let history = self.launch_provenance_history(agent_run_id)?;
+        let requested = match history.last() {
+            None => None,
+            Some(newest) => Some(
+                newest
+                    .requested
+                    .as_ref()
+                    .filter(|requested| {
+                        newest.launch == "delivery"
+                            && newest.subject == agent_run_id
+                            && newest.native_id == native_id
+                            && requested.binding_key == binding_key
+                            && !requested.vendor.trim().is_empty()
+                            // The recorded verdict is the readback's own.
+                            && newest.proven == newest.observed.proves(Some(requested))
+                            && match &newest.observed {
+                                kontor_runtime::FleetProvenanceObservation::Observed { .. } => {
+                                    newest.proven
+                                }
+                                // Placement evidence only, never proof.
+                                kontor_runtime::FleetProvenanceObservation::Unsupported {
+                                    native_id: observed,
+                                    ..
+                                } => observed.as_str() == native_id,
+                                kontor_runtime::FleetProvenanceObservation::NotRequested => false,
+                            }
+                            // One bound session has one launch: a duplicate must be
+                            // the same evidence.
+                            && history
+                                .iter()
+                                .filter(|record| record.native_id == native_id)
+                                .all(|record| {
+                                    record.launch == newest.launch
+                                        && record.subject == newest.subject
+                                        && record.requested == newest.requested
+                                        && record.observed == newest.observed
+                                        && record.proven == newest.proven
+                                })
+                    })
+                    .ok_or_else(contradictory)?,
+            ),
+        };
+        match (snapshot, requested) {
+            (Some(snapshot), Some(requested)) if snapshot.vendor != requested.vendor => {
+                Err(contradictory())
+            }
+            (Some(snapshot), _) => Ok(Some(snapshot.vendor)),
+            (None, requested) => Ok(requested.map(|requested| requested.vendor.clone())),
+        }
+    }
+
+    /// Every launch provenance record `subject` holds, in order. Every line is
+    /// read: an unreadable one refuses rather than hiding a newer launch.
+    fn launch_provenance_history(
+        &self,
+        subject: &str,
+    ) -> std::io::Result<Vec<LaunchProvenanceRecord>> {
+        let path = self
+            .state_root
+            .join(FLEET_DECISIONS_DIR)
+            .join(LAUNCH_PROVENANCE_DIR)
+            .join(format!("{subject}.jsonl"));
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                serde_json::from_str(line)
+                    .map_err(|_| std::io::Error::other("launch_provenance_unreadable"))
+            })
+            .collect()
     }
 
     /// Append what one launch requested and what its runtime observed.
@@ -2087,6 +2229,60 @@ bindings:
         assert!(legacy.chain.is_none() && legacy.source_bundle_hash.is_none());
         let written = serde_json::to_value(&legacy).expect("JSON");
         assert!(written.get("chain").is_none() && written.get("source_bundle_hash").is_none());
+    }
+
+    /// 82bd24ac: a frozen route names only a row of its own rung, policy and
+    /// vendor, so its planning row is selected over a newer proposal of the
+    /// same rung under another policy. A legacy route proves no policy and
+    /// keeps the newest row of its rung.
+    #[test]
+    fn a_frozen_route_names_only_the_row_of_its_policy_and_vendor() {
+        use kontor_core::launch_route::{ResolvedRoute, ResolvedRouteEnvelope, StoredLaunchRoute};
+        let root = tempfile::tempdir().expect("temporary state root");
+        let source = FleetSource::at(root.path());
+        let mut committed = decision("team/t/s", "anthropic");
+        committed.fleet_hash = ContentHash::of(b"policy").to_string();
+        let mut proposal = committed.clone();
+        proposal.fleet_hash = ContentHash::of(b"another policy").to_string();
+        source.record_decision(&committed).expect("record");
+        source.record_decision(&proposal).expect("record");
+        let resolved = ResolvedRoute {
+            schema_version: 1,
+            slot: "provider".to_owned(),
+            route_provider: "provider".to_owned(),
+            route_harness: "harness".to_owned(),
+            native_alias: "alias".to_owned(),
+            qualification: None,
+            route_model_id: "model".to_owned(),
+            canonical_model: "model".to_owned(),
+            canonical_effort: None,
+            canonical_vendor: "anthropic".to_owned(),
+            policy_hash: ContentHash::of(b"policy"),
+            host_route_hash: ContentHash::of(b"host"),
+            resolved_at: kontor_api::now(),
+        };
+        let legacy = StoredLaunchRoute::from(resolved.canonical_rung());
+        let frozen = StoredLaunchRoute::Resolved(Box::new(ResolvedRouteEnvelope {
+            schema_version: 1,
+            resolved_route: resolved,
+        }));
+        let selected = |route: &StoredLaunchRoute| {
+            source
+                .decision_where("run-1", "agent-1", |row| row.names_route(route))
+                .map(|row| row.fleet_hash)
+        };
+        assert_eq!(selected(&frozen), Some(committed.fleet_hash.clone()));
+        assert_eq!(selected(&legacy), Some(proposal.fleet_hash));
+        let mut other_vendor = committed.clone();
+        other_vendor.vendor = "openai".to_owned();
+        let mut other_model = committed;
+        other_model.model = "another-model".to_owned();
+        assert!(!other_vendor.names_route(&frozen), "another vendor");
+        assert!(!other_model.names_route(&frozen), "another rung");
+        assert!(
+            other_vendor.names_route(&legacy),
+            "a legacy route proves no vendor"
+        );
     }
 
     /// ASMA-8280 G-3: what a launch requested and what its runtime observed
