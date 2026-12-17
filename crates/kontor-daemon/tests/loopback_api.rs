@@ -43356,6 +43356,542 @@ async fn contributors_hold_an_unknown_observed_vendor_while_a_route_remains() {
     );
 }
 
+/// DISPATCH-1: how many times `run`'s current binding was resumed or sent to,
+/// and how many of those were sends.
+fn review_contacts(f: &SeatFillWorld, run: AgentRunId) -> (usize, usize) {
+    let binding = f
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(f.project, run))
+        .expect("the run reads")
+        .expect("the run exists")
+        .binding
+        .expect("the run is bound")
+        .id;
+    let calls = f.world.fake.calls();
+    let contacts = calls
+            .iter()
+            .filter(|call| {
+                matches!(call, AdapterCall::Resume(id) | AdapterCall::Send(id, _) if *id == binding)
+            })
+            .count();
+    let sends = calls
+        .iter()
+        .filter(|call| matches!(call, AdapterCall::Send(id, _) if *id == binding))
+        .count();
+    (contacts, sends)
+}
+
+/// DISPATCH-1: the one review follow-up into `verify`: whether it was
+/// dispatched, and its message id.
+fn review_row(f: &SeatFillWorld) -> (bool, String) {
+    let rows: Vec<_> = f
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(f.project))
+        .expect("the dispatches read")
+        .into_iter()
+        .filter(|row| row.to_role_slot_id.as_str() == "verify")
+        .collect();
+    assert_eq!(rows.len(), 1, "exactly one review follow-up was derived");
+    (rows[0].dispatched, rows[0].message_id.clone())
+}
+
+/// DISPATCH-1: places the verifier on Claude while the DeepSeek builder
+/// serves, optionally proves its launch, optionally rotates the implement seat
+/// onto Claude, optionally proves the serving author and optionally restarts.
+/// Returns the fixture, the builder, the reviewer and the serving author.
+async fn review_dispatch_seated(
+    key: &str,
+    rotate: bool,
+    prove_reviewer: bool,
+    prove_author: bool,
+    cold: bool,
+) -> (SeatFillWorld, AgentRunId, AgentRunId, AgentRunId) {
+    let world = World::open_empty_with_a_plane().await;
+    let root = world.directory.path().join(format!("{key}-project"));
+    std::fs::create_dir_all(&root).expect("the fixture root exists");
+    let (mut fixture, builder, verifier, fleet) =
+        independence_world_rooted(key, world, Some(root.display().to_string())).await;
+    let placed =
+        take_over_blocked_seat(&fixture, verifier, "verify", &format!("{key}-verifier")).await;
+    assert_eq!(placed.status, 200, "{}", placed.body);
+    let reviewer = replaced_successor(&placed);
+    assert_eq!(launched_route(&fixture, reviewer).0, "claude-a");
+    if prove_reviewer {
+        prove_launch(&fixture.world, reviewer, None);
+    }
+    let author = if rotate {
+        let implement_key = fleet_binding_key(&fixture, "implement");
+        write_fleet(
+            &fixture.world,
+            &fleet.replace(
+                &format!("{implement_key}: deepseek-only"),
+                &format!("{implement_key}: deepseek-then-claude"),
+            ),
+        );
+        let swapped =
+            take_over_blocked_seat(&fixture, builder, "implement", &format!("{key}-builder")).await;
+        assert_eq!(swapped.status, 200, "{}", swapped.body);
+        let author = replaced_successor(&swapped);
+        assert_eq!(launched_route(&fixture, author).0, "claude-a");
+        author
+    } else {
+        builder
+    };
+    if prove_author {
+        prove_launch(&fixture.world, author, None);
+    }
+    if cold {
+        fixture.world = restarted(fixture.world).await;
+    }
+    (fixture, builder, reviewer, author)
+}
+
+/// DISPATCH-1: `review_dispatch_seated`, then the author's work accepted.
+/// Returns the fixture, the reviewer and its contacts and sends before
+/// acceptance.
+async fn review_dispatch_world(
+    key: &str,
+    rotate: bool,
+    prove_reviewer: bool,
+    prove_author: bool,
+    cold: bool,
+) -> (SeatFillWorld, AgentRunId, (usize, usize)) {
+    let (fixture, _, reviewer, author) =
+        review_dispatch_seated(key, rotate, prove_reviewer, prove_author, cold).await;
+    let before = review_contacts(&fixture, reviewer);
+    accept_builder_work(&fixture, author, key).await;
+    (fixture, reviewer, before)
+}
+
+/// DISPATCH-1: after acceptance and two reconciliations the review stays
+/// pending, unissued, and the reviewer was never contacted.
+async fn review_dispatch_held(
+    key: &str,
+    rotate: bool,
+    prove_reviewer: bool,
+    prove_author: bool,
+    cold: bool,
+) {
+    let (fixture, reviewer, before) =
+        review_dispatch_world(key, rotate, prove_reviewer, prove_author, cold).await;
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(!dispatched, "the review stays pending");
+    assert!(
+        issuance_of(&fixture, &message_id).is_none(),
+        "the review was never issued"
+    );
+    assert_eq!(
+        review_contacts(&fixture, reviewer),
+        before,
+        "the reviewer was never contacted"
+    );
+}
+
+/// DISPATCH-1: a Claude reviewer placed legitimately is not handed work the
+/// implement seat produced after rotating onto Claude (warm).
+#[tokio::test]
+async fn review_dispatch_holds_a_same_vendor_reviewer_warm() {
+    review_dispatch_held("dispatch-same-warm", true, true, true, false).await;
+}
+
+/// DISPATCH-1: the same hold across a restart before acceptance (cold).
+#[tokio::test]
+async fn review_dispatch_holds_a_same_vendor_reviewer_cold() {
+    review_dispatch_held("dispatch-same-cold", true, true, true, true).await;
+}
+
+/// DISPATCH-1: a reviewer whose launch readback is unsupported earns no
+/// independence, even from a proven DeepSeek author.
+#[tokio::test]
+async fn review_dispatch_holds_an_unproved_reviewer() {
+    review_dispatch_held("dispatch-unproved-reviewer", false, false, true, false).await;
+}
+
+/// DISPATCH-1: missing evidence: an author whose launch is unproven holds a
+/// proven reviewer's review.
+#[tokio::test]
+async fn review_dispatch_holds_while_the_author_launch_is_unproved() {
+    review_dispatch_held("dispatch-unproved-author", false, true, false, false).await;
+}
+
+/// DISPATCH-1: an independently proven reviewer receives the review after
+/// acceptance exactly once, and reconciliation sends nothing more.
+#[tokio::test]
+async fn review_dispatch_issues_an_independent_review_exactly_once() {
+    let (fixture, reviewer, (_, sends)) =
+        review_dispatch_world("dispatch-independent", false, true, true, false).await;
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(dispatched, "the independent review was delivered");
+    let binding = review_binding_id(&fixture, reviewer);
+    assert_eq!(
+        issuance_of(&fixture, &message_id).map(|issued| issued.0),
+        Some(binding.clone())
+    );
+    assert_eq!(review_contacts(&fixture, reviewer).1, sends + 1, "one send");
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+}
+
+/// DISPATCH-1: the review held for a same-vendor reviewer reaches an eligible
+/// successor on the next sweep, with its original message, exactly once and
+/// without another settlement.
+#[tokio::test]
+async fn review_dispatch_hands_the_pending_review_to_an_eligible_successor() {
+    let (mut fixture, builder, reviewer, author) =
+        review_dispatch_seated("dispatch-successor", true, true, true, false).await;
+    accept_builder_work(&fixture, author, "dispatch-successor").await;
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(!dispatched, "the same-vendor reviewer was held");
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    let held_binding = review_binding_id(&fixture, reviewer);
+    let account = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(fixture.project, builder))
+        .expect("the builder reads")
+        .expect("the builder exists")
+        .account_profile_id
+        .expect("the builder owns its account");
+    record_fixture_quota(&fixture, account, "opencode", "cannot_report", None).await;
+    let replaced =
+        take_over_blocked_seat(&fixture, reviewer, "verify", "dispatch-successor-reviewer").await;
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let successor = replaced_successor(&replaced);
+    assert_eq!(
+        launched_route(&fixture, successor).0,
+        "opencode",
+        "{}",
+        replaced.body
+    );
+    assert!(
+        !review_row(&fixture).0,
+        "nothing before the successor is proved"
+    );
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    prove_launch(&fixture.world, successor, None);
+    fixture.world = restarted(fixture.world).await;
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    let (dispatched, end_message) = review_row(&fixture);
+    assert!(dispatched, "the successor received the pending review");
+    assert_eq!(
+        end_message, message_id,
+        "the original message, not a new one"
+    );
+    let binding = review_binding_id(&fixture, successor);
+    assert_eq!(
+        issuance_of(&fixture, &message_id).map(|issued| issued.0),
+        Some(binding.clone())
+    );
+    let target = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(fixture.project))
+        .expect("the dispatches read")
+        .into_iter()
+        .find(|row| row.to_role_slot_id.as_str() == "verify")
+        .and_then(|row| row.target_agent_run);
+    assert_eq!(target, Some(successor));
+    assert_eq!(review_sends_to(&fixture, &held_binding, &message_id), 0);
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+}
+
+/// DISPATCH-1: the binding id `run` is bound under, as stored.
+fn review_binding_id(f: &SeatFillWorld, run: AgentRunId) -> String {
+    f.world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(f.project, run))
+        .expect("the run reads")
+        .expect("the run exists")
+        .binding
+        .expect("the run is bound")
+        .id
+        .to_string()
+}
+
+/// DISPATCH-1: how many times `message_id` was sent to the binding `binding`.
+fn review_sends_to(f: &SeatFillWorld, binding: &str, message_id: &str) -> usize {
+    f.world
+        .fake
+        .calls()
+        .iter()
+        .filter(|call| {
+            matches!(call, AdapterCall::Send(id, sent)
+                if id.to_string() == binding && sent.to_string() == message_id)
+        })
+        .count()
+}
+
+/// DISPATCH-1: the independence fleet of `review_dispatch_seated` without its
+/// rules.
+fn review_fleet_without_rules(f: &SeatFillWorld) -> String {
+    independence_fleet_yaml(
+        &fleet_binding_key(f, "implement"),
+        &fleet_binding_key(f, "verify"),
+        "deepseek-then-claude",
+    )
+    .split("rules:")
+    .next()
+    .expect("the fleet text has a head")
+    .to_owned()
+}
+
+/// DISPATCH-1: an independent review whose acceptance found the reviewer's
+/// live session unregistered, so it is still pending and unissued, with that
+/// session registered again. Returns the fixture, the reviewer and the
+/// review's message id.
+async fn review_dispatch_pending(key: &str) -> (SeatFillWorld, AgentRunId, String) {
+    let (fixture, _, reviewer, author) =
+        review_dispatch_seated(key, false, true, true, false).await;
+    let binding = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(fixture.project, reviewer))
+        .expect("the reviewer reads")
+        .expect("the reviewer exists")
+        .binding
+        .expect("the reviewer is bound")
+        .id;
+    let saved = fixture
+        .world
+        .daemon
+        .state()
+        .sessions()
+        .get(binding)
+        .expect("the reviewer's session is live");
+    fixture.world.daemon.state().sessions().forget(binding);
+    accept_builder_work(&fixture, author, key).await;
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(
+        !dispatched,
+        "nothing was delivered without the live session"
+    );
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    fixture.world.daemon.state().sessions().record(saved);
+    (fixture, reviewer, message_id)
+}
+
+/// DISPATCH-1: a pending review of a seat placed under an independence rule
+/// is not delivered as ordinary work after the rule is removed between
+/// sweeps, even to a reviewer whose proof no longer holds.
+#[tokio::test]
+async fn review_dispatch_holds_a_pending_review_after_its_rule_is_removed() {
+    let (fixture, reviewer, message_id) = review_dispatch_pending("dispatch-rule-removed").await;
+    write_fleet(&fixture.world, &review_fleet_without_rules(&fixture));
+    prove_launch(&fixture.world, reviewer, Some("unknown"));
+    let before = review_contacts(&fixture, reviewer);
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    assert!(!review_row(&fixture).0, "the review stays pending");
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    assert_eq!(review_contacts(&fixture, reviewer), before, "no contact");
+}
+
+/// DISPATCH-1: an independent review whose send landed but lost its reply is
+/// never sent again while its history is hidden, optionally with the rule
+/// removed and a restart between sweeps, and settles once on the unique
+/// original occurrence after the history is restored.
+async fn review_dispatch_lost_reply(key: &str, remove_rule: bool) {
+    let (mut fixture, reviewer, message_id) = review_dispatch_pending(key).await;
+    let binding = review_binding_id(&fixture, reviewer);
+    let run = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(fixture.project, reviewer))
+        .expect("the reviewer reads")
+        .expect("the reviewer exists");
+    let session = fixture
+        .world
+        .daemon
+        .state()
+        .sessions()
+        .get(run.binding.expect("the reviewer is bound").id)
+        .expect("the reviewer's session is live");
+    fixture.world.fake.accept_duplicate_native_message_ids();
+    let old = fixture.world.fake.content(&session);
+    fixture.world.fake.lose_next_send_ack();
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    let issued = issuance_of(&fixture, &message_id).expect("the lost send was issued");
+    let landed = fixture.world.fake.content(&session);
+    assert_eq!(landed.len(), old.len() + 1, "the send landed");
+    assert!(!review_row(&fixture).0);
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+    fixture
+        .world
+        .fake
+        .replace_recorded_history(&session, old)
+        .expect("the history is hidden");
+    if remove_rule {
+        write_fleet(&fixture.world, &review_fleet_without_rules(&fixture));
+        fixture.world = restarted(fixture.world).await;
+    }
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    assert_eq!(
+        review_sends_to(&fixture, &binding, &message_id),
+        1,
+        "an uncertain issuance was sent again"
+    );
+    assert!(!review_row(&fixture).0, "uncertain delivery stays pending");
+    assert_eq!(issuance_of(&fixture, &message_id), Some(issued.clone()));
+    fixture
+        .world
+        .fake
+        .replace_recorded_history(&session, landed)
+        .expect("the history is restored");
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    assert!(
+        review_row(&fixture).0,
+        "the unique late original settles it"
+    );
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+    assert_eq!(issuance_of(&fixture, &message_id), Some(issued));
+}
+
+/// DISPATCH-1: lost reply, warm.
+#[tokio::test]
+async fn review_dispatch_never_resends_a_review_with_a_lost_reply() {
+    review_dispatch_lost_reply("dispatch-lost", false).await;
+}
+
+/// DISPATCH-1: lost reply, then the rule removed and a cold restart.
+#[tokio::test]
+async fn review_dispatch_never_resends_a_lost_reply_after_its_rule_is_removed() {
+    review_dispatch_lost_reply("dispatch-lost-rule", true).await;
+}
+
+/// DISPATCH-1: records a durable cancel request for `run` without terminal
+/// confirmation, as an operator cancel stands before the runtime confirms it.
+fn review_request_stop(f: &SeatFillWorld, run: AgentRunId, key: &str) {
+    use kontor_core::realm::ReceiptEnvelope;
+    use kontor_core::repository::NewCommandIntent;
+    let now = kontor_api::now();
+    let intent = CanonicalDocument::from_value(&serde_json::json!({
+        "schema_version": 1,
+        "operation": "cancel_run",
+        "agent_run_id": run.to_string(),
+    }))
+    .expect("the stop intent canonicalizes");
+    let realm = f.world.realm_id();
+    f.world.daemon.state().with_store(|store| {
+        let current = store
+            .get_agent_run(f.project, run)
+            .expect("the run reads")
+            .expect("the run exists");
+        store
+            .record_intent_in_realm(&ReceiptEnvelope::new(
+                realm,
+                NewCommandIntent {
+                    project_id: f.project,
+                    receipt_id: CommandReceiptId::generate(),
+                    idempotency_key: IdempotencyKey::parse(key).expect("the stop key"),
+                    kind: CommandKind::CancelRun,
+                    target: AggregateRef::AgentRun { agent_run_id: run },
+                    target_revision: current.revision,
+                    intent: intent.clone(),
+                    payload: intent,
+                    desired: Some(kontor_core::state::DesiredRunState::CancelRequested),
+                    not_before: now,
+                    created_at: now,
+                },
+            ))
+            .expect("the stop request is recorded");
+        let stopping = store
+            .get_agent_run(f.project, run)
+            .expect("the run reads")
+            .expect("the run exists");
+        assert!(stopping.terminal.is_none(), "the stop is not yet confirmed");
+        assert!(
+            stopping.projection.desired == kontor_core::state::DesiredRunState::CancelRequested,
+            "the stop is requested"
+        );
+    });
+}
+
+/// DISPATCH-1: a pending independent review is not resumed, issued or sent
+/// to a reviewer whose durable stop request is not yet confirmed.
+#[tokio::test]
+async fn review_dispatch_holds_a_pending_review_for_a_stopping_reviewer() {
+    let (fixture, reviewer, message_id) = review_dispatch_pending("dispatch-stopping").await;
+    review_request_stop(&fixture, reviewer, "dispatch-stopping-stop");
+    let before = review_contacts(&fixture, reviewer);
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    assert!(!review_row(&fixture).0, "the review stays pending");
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    assert_eq!(review_contacts(&fixture, reviewer), before, "no contact");
+}
+
+/// DISPATCH-1: a legacy builder -> verifier handoff with no fleet service,
+/// with the fleet policy optionally made unreadable before acceptance.
+/// Returns whether it was delivered, whether it was issued, and the
+/// verifier's contacts and sends before and after acceptance.
+async fn review_dispatch_legacy(
+    key: &str,
+    malformed: bool,
+) -> (bool, bool, (usize, usize), (usize, usize)) {
+    let world = World::open_empty_with_a_plane().await;
+    let root = world.directory.path().join(format!("{key}-project"));
+    std::fs::create_dir_all(&root).expect("the fixture root exists");
+    let root = Some(root.display().to_string());
+    let fixture = seat_fill_world_rooted(world, false, 1, false, false, root).await;
+    let verifier = place_verify_before_the_fleet(&fixture, key).await;
+    let builder = delivery_member(&fixture, "implement").id;
+    let before = review_contacts(&fixture, verifier);
+    if malformed {
+        write_fleet(&fixture.world, "[invalid-policy");
+    }
+    accept_builder_work(&fixture, builder, key).await;
+    let (dispatched, message_id) = review_row(&fixture);
+    let issued = issuance_of(&fixture, &message_id).is_some();
+    (
+        dispatched,
+        issued,
+        before,
+        review_contacts(&fixture, verifier),
+    )
+}
+
+/// DISPATCH-1: with no fleet policy and no fleet service, a handoff into a
+/// gate-capable seat is ordinary work and is delivered.
+#[tokio::test]
+async fn review_dispatch_delivers_a_legacy_handoff_without_a_fleet_policy() {
+    let (dispatched, issued, _, _) = review_dispatch_legacy("dispatch-legacy", false).await;
+    assert!(
+        dispatched,
+        "no policy and no fleet service is ordinary work"
+    );
+    assert!(issued, "the ordinary handoff was issued");
+}
+
+/// DISPATCH-1: the same handoff while the fleet policy cannot be read is
+/// held before contact: a failed read does not prove that no rule governs it.
+#[tokio::test]
+async fn review_dispatch_holds_a_gate_capable_handoff_under_an_unreadable_policy() {
+    let (dispatched, issued, before, after) =
+        review_dispatch_legacy("dispatch-unreadable", true).await;
+    assert!(!dispatched, "the handoff stays pending");
+    assert!(!issued, "the handoff was never issued");
+    assert_eq!(after, before, "the verifier was never contacted");
+}
+
 /// A world whose headroom waits within the explicit 180-second short and
 /// 300-second escalation horizons.
 async fn horizon_world() -> World {
