@@ -37297,7 +37297,7 @@ impl ApplicationOperations for Services {
             intent_document["model_route"] = serde_json::json!(route);
         }
         let intent = self.intent(&intent_document)?;
-        self.replayed(key, &intent, Some(&target))?;
+        let already_recorded = self.replayed(key, &intent, Some(&target))?.is_some();
         // A launch attempt the slot's current leaf recorded, or may have sent
         // without a record, is settled from that record alone, before today's
         // placement, route, quota, charge or binding is read. An administrative
@@ -37530,6 +37530,18 @@ impl ApplicationOperations for Services {
                     "container preparation changed the existing TSW native identity",
                 ));
             }
+            // The qualification history is read before the fill receipt
+            // exists, so a failed read refuses with the key unspent. A fill
+            // whose receipt already existed reads nothing new.
+            let review_candidate = !already_recorded
+                && owed_by_dispatch
+                && adoption.is_none()
+                && route_override.is_none()
+                && state
+                    .with_store(|store| store.list_agent_runs_for_team_run(project_id, team_run_id))
+                    .map_err(|error| self.refuse(&error))?
+                    .iter()
+                    .all(|row| row.role != *slot.id.as_role_key());
             let (recorded, fresh) = self.record_classified(
                 key,
                 project_id,
@@ -37553,14 +37565,7 @@ impl ApplicationOperations for Services {
             // Only a fresh owed review seat that a genuinely new operator fill
             // reaches may record a wait: never a replayed fill, an adoption, a
             // named route, or a slot that ever held a run in this team run.
-            let review = (fresh
-                && owed_by_dispatch
-                && adoption.is_none()
-                && route_override.is_none()
-                && state
-                    .with_store(|store| store.list_agent_runs_for_team_run(project_id, team_run_id))
-                    .is_ok_and(|rows| rows.iter().all(|row| row.role != *slot.id.as_role_key())))
-            .then(|| {
+            let review = (fresh && review_candidate).then(|| {
                 serde_json::json!({
                     "receipt_id": receipt_id.to_string(),
                     "task_id": task.id,
