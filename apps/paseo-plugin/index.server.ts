@@ -4,6 +4,7 @@ import { contributeProceduralTakeover } from "./server/procedural-takeover";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeVendorUsage } from "./server/vendor-usage";
 import { contributeCapacity } from "./server/ai-capacity";
+import { contributeHostMonitor } from "./server/host-monitor/contribute";
 import { contribute, contributePlacement } from "./server/hooks";
 import { readFloor, reportFloor } from "./server/floor";
 import { organizationSettings } from "./shared/organization";
@@ -61,6 +62,7 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopCapacity = contributeCapacity(server);
   contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
+  const stopHostMonitor = contributeHostMonitor(server);
   server.handle(readTeamsSource, (input) => {
     const catalog = sourceCatalog();
     const bindings = teamsSourceBindings(catalog.sources);
@@ -77,5 +79,5 @@ export default function plugin(server: PluginServerContext): () => void {
   const stopHooks = floor.enabled ? contribute(server) : () => {};
   // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
   const stopPlacement = contributePlacement(server, floor.enabled);
-  return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); };
+  return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); };
 }

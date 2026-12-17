@@ -38,6 +38,20 @@ Kontor orchestrates Paseo, Agent Orchestrator and Codex sessions; the `asma`
 CLI calls Kontor's publication endpoints. These are separate installations with
 their own licenses and are never distributed from this repository.
 
+## Paseo host-monitor plugin portions
+
+`apps/paseo-plugin/server/host-monitor/stats-core.ts`,
+`apps/paseo-plugin/server/host-monitor/sampler.ts`,
+`apps/paseo-plugin/client/host-monitor/footer.tsx`,
+`apps/paseo-plugin/client/host-monitor/popover.tsx`,
+`apps/paseo-plugin/client/host-monitor/stats-ui.tsx` and
+`apps/paseo-plugin/client/host-monitor/format.ts` contain portions adapted from
+the `host-monitor` plugin in
+[paseo-kit](https://github.com/a31521424/paseo-kit/tree/main/plugins/host-monitor),
+Copyright (c) 2026-present banbxio. paseo-kit is licensed under the Apache
+License, Version 2.0; see `LICENSE-APACHE`. paseo-kit is an independent project
+and is not affiliated with or endorsed by the Paseo authors.
+
 ## License texts
 
 The license texts for the two licenses under which Kontor itself is published

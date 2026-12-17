@@ -14,6 +14,8 @@ import { useOrganizationSettings } from "./use-organization-settings";
 import { useKeyboardSettings } from "./use-keyboard-settings";
 import { useBackShortcut } from "./keyboard-shortcuts";
 import { KeyboardSettingsCard } from "./keyboard-settings-card";
+import { useHostMonitorSettings } from "./use-host-monitor-settings";
+import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
 import { useReadSources } from "./use-read-sources";
 import { useResponsibility } from "./use-responsibility";
 import { useKontorStatus } from "./use-kontor-status";
@@ -79,6 +81,7 @@ function HostScreen(props: PluginScreenProps) {
   const saved = organization.state.status === "ready" ? organization.state.values : DEFAULT_ORGANIZATION_SETTINGS;
   const colors = appearanceColors(props.theme.colors, saved.appearance);
   const keyboard = useKeyboardSettings();
+  const hostMonitor = useHostMonitorSettings();
   const [route, setRoute] = useState(() => hostNavigation(host.id).route);
   const [sessionsRevision, setSessionsRevision] = useState(0);
   const [menu, setMenu] = useState<"more" | "context" | "switch" | null>(null);
@@ -362,7 +365,8 @@ function HostScreen(props: PluginScreenProps) {
       } }}
     onOpenTeams={() => visit({ tab: "AI teams & sessions", ...tabScope(host.id, "AI teams & sessions") }, undefined, (next) => writePageView(host.id, next, { ...readPageView(host.id, next, DEFAULT_TEAMS_VIEW), configured: true }))}
     projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
-    keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />} />;
+    keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
+    hostMonitor={<HostMonitorSettingsCard state={hostMonitor.state} save={hostMonitor.save} colors={colors} />} />;
   else if (route.tab === "Board" || route.tab === "Graph") page = <GraphPage key={routeViewKey(route)} mode={route.tab} hostId={host.id} theme={{ ...props.theme, colors }} compact={layout.compact} sources={sources} selectedId={route.sourceId} reads={reads} available={sourceState.available} error={sourceState.error} epicKey={scopedEpic} onBoard={() => visit({ tab: "Board" })}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })}
     onChooseSource={() => toggle("context")} onCopy={copy}

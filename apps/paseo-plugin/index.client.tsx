@@ -20,12 +20,14 @@ import {
 import { forgetWorkspaceDirectories } from "./client/use-workspace-directory";
 
 import { registerSummaryAttachments, SummaryAttachmentAvailability } from "./client/summary-attachments";
+import { HostMonitorFooterItem } from "./client/host-monitor/footer";
 
 export const SESSIONS_SCREEN_ID = "sessions";
 export const SESSIONS_SIDEBAR_ID = "sessions";
 export const SESSIONS_COMMAND_ID = "sessions";
 export const BACK_COMMAND_ID = "back-to-kontor";
 export const SWITCH_COMMAND_ID = "start-or-switch";
+export const HOST_MONITOR_FOOTER_ID = "host-monitor";
 
 function runCleanup(
   label: string,
@@ -110,6 +112,11 @@ export default function contribute(client: PluginClientContext): () => void {
       onSelect({ openScreen }) {
         openScreen({ screenId: SESSIONS_SCREEN_ID, params: { sheet: SWITCH_SHEET, at: String(Date.now()) } });
       },
+    }),
+    client.addSidebarFooterItem({
+      id: HOST_MONITOR_FOOTER_ID,
+      title: "Host monitor",
+      Component: HostMonitorFooterItem,
     }),
   ];
   const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);

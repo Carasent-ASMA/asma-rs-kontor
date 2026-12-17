@@ -158,6 +158,7 @@ describe("Kontor client entry cleanup", () => {
       addSidebarHeaderItem: () => () => cleanups.push("sidebar"),
       addSlashCommand: () => () => undefined,
       addSidebarView: () => () => cleanups.push("sidebar view"),
+      addSidebarFooterItem: () => () => cleanups.push("footer"),
       addCommandCenterItem: () => () => cleanups.push("command"),
       addComposerPill: () => {
         const registration = {
@@ -181,7 +182,7 @@ describe("Kontor client entry cleanup", () => {
 
     expect(host.unsubscribed).toBe(1);
     expect(host.releases).toBe(1);
-    expect(cleanups.sort()).toEqual(["command", "command", "command", "screen", "sidebar", "sidebar view"]);
+    expect(cleanups.sort()).toEqual(["command", "command", "command", "footer", "screen", "sidebar", "sidebar view"]);
     expect(errorSpy).toHaveBeenCalledWith(
       "Kontor return control cleanup failed",
       expect.any(Error),

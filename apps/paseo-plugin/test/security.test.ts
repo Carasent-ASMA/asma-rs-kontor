@@ -110,6 +110,12 @@ const clientFiles = [
   "../client/session-state-shortcuts.ts",
   "../client/new-lsa-form.tsx",
   "../client/recent-sessions.ts",
+  "../client/host-monitor/footer.tsx",
+  "../client/host-monitor/format.ts",
+  "../client/host-monitor/popover.tsx",
+  "../client/host-monitor/stats-ui.tsx",
+  "../client/host-monitor-settings-card.tsx",
+  "../client/use-host-monitor-settings.ts",
 ] as const;
 
 describe("client navigation stays on the borrowed host connection", () => {
@@ -182,7 +188,7 @@ describe("kontord status probe", () => {
     expect(entry).toContain("const stopHooks = floor.enabled ? contribute(server) : () => {};");
     expect(entry).toContain("const stopPlacement = contributePlacement(server, floor.enabled);");
     expect(entry).toContain("const stopSwitch = contributeSessionSwitch(server, sessionConfig);");
-    expect(entry).toContain("return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); };");
+    expect(entry).toContain("return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); };");
   });
 });
 

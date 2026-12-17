@@ -23,9 +23,11 @@ const model = vi.hoisted(() => ({
   directory: null as import("../client/session-directory").DirectoryState | null,
   catalog: null as import("../shared/work-catalog").WorkCatalogRead | null,
   keyboardSave: vi.fn(async () => true),
+  hostMonitorSave: vi.fn(async () => true),
   nativeRetry: vi.fn(),
   kontorStatus: null as import("../shared/kontor-status").KontorStatus | null,
   keyboard: { status: "loading" } as { status: "loading" } | { status: "ready"; values: { backShortcut: "off" | "cmd-backquote" } },
+  hostMonitor: { status: "loading" } as { status: "loading" },
   shortcut: null as null | { shortcut: string; web: boolean; root: { readonly current: unknown }; canGoBack: () => boolean; back: () => void },
   useState<T>(initial: T | (() => T)): [T, (next: T | ((previous: T) => T)) => void] {
     const index = this.cursor++;
@@ -56,6 +58,7 @@ vi.mock("../client/use-work-catalog", () => ({ useWorkCatalog: () => ({ read: mo
 vi.mock("../client/use-read-sources", () => ({ useReadSources: () => { model.sourceCalls++; return { sources: model.sources, reads: model.reads, teamsSnapshots: {}, error: null, loading: false, available: true, demand: () => {} }; } }));
 vi.mock("../client/use-workspace-directory", () => ({ useWorkspaceDirectory: () => ({ entries: model.workspaces, error: null, readAt: null, projects: model.projects, projectError: null, projectsReadAt: null }) }));
 vi.mock("../client/use-keyboard-settings", () => ({ useKeyboardSettings: () => ({ state: model.keyboard, save: model.keyboardSave }) }));
+vi.mock("../client/use-host-monitor-settings", () => ({ useHostMonitorSettings: () => ({ state: model.hostMonitor, save: model.hostMonitorSave }) }));
 vi.mock("../client/keyboard-shortcuts", async (original) => ({
   ...await original<typeof import("../client/keyboard-shortcuts")>(),
   useBackShortcut: (shortcut: string, web: boolean, root: { readonly current: unknown }, canGoBack: () => boolean, back: () => void) => { model.shortcut = { shortcut, web, root, canGoBack, back }; },

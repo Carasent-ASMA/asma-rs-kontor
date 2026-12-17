@@ -105,6 +105,9 @@ describe("Kontor client entry", () => {
       addSidebarView: () => () => {
         cleaned.push("sidebar view");
       },
+      addSidebarFooterItem: () => () => {
+        cleaned.push("footer");
+      },
       addCommandCenterItem(value: CommandContribution) {
         calls.push({ kind: "command", value });
         return () => {
@@ -176,7 +179,7 @@ describe("Kontor client entry", () => {
 
     cleanup();
     expect(stopReturnControl).toHaveBeenCalledTimes(1);
-    expect(cleaned).toEqual(["sidebar view", "screen", "sidebar", "command", "command", "command"]);
+    expect(cleaned).toEqual(["sidebar view", "screen", "sidebar", "command", "command", "command", "footer"]);
   });
 
   it("registers one Kontor sidebar view with the SDK contract and removes it on cleanup", () => {
@@ -187,6 +190,7 @@ describe("Kontor client entry", () => {
       addSidebarHeaderItem: () => () => undefined,
       addSlashCommand: () => () => undefined,
       addCommandCenterItem: () => () => undefined,
+      addSidebarFooterItem: () => () => undefined,
       addSidebarView,
     } as unknown as PluginClientContext;
 
