@@ -1260,16 +1260,173 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   finished rendering. When the app lacks plugin navigation, use Sessions to
   find the displayed ID. Nothing is
   created while the host is offline.
-- **Personas, Jira duty and the wall protocol.** There are three personas,
-  each versioned by its own hash: ad-hoc LSA, bound LSA and bound TPM. None
-  renames itself. The ad-hoc LSA writes a handoff summary when a key is
-  confirmed and asks the operator to start the bound lead with it named as the
-  source. The bound personas carry the Jira duty (create ASMA issues when the
-  work needs them and move them through their states) and the wall protocol
-  (stop, comment with evidence and options, record a hold, ask one A/B/C
-  question, then continue). The persona goes in the system prompt for Claude
+- **Personas, Jira duty and the wall protocol.** There are three persona
+  roles in four versioned kinds: the ad-hoc LSA has conversation (`lsa-chat`)
+  and general (`lsa-ad-hoc`) templates, alongside the bound LSA and bound TPM.
+  Each kind is versioned by its own hash. None renames itself. The ad-hoc LSA
+  writes a handoff summary when a key is confirmed and asks the operator to
+  start the bound lead with it named as the source. The bound personas carry
+  the Jira duty (create ASMA issues when the work needs them and move them
+  through their states) and the wall protocol (stop, comment with evidence and
+  options, record a hold, ask one A/B/C question, then continue). Every lead
+  prompt permits a session the lead creates to carry the orchestration label
+  its owning workflow prescribes, while reserving `kontor.*` labels and the
+  lead's own labels and title. The persona goes in the system prompt for Claude
   and Codex. For every other provider it is sent as one labelled bootstrap
-  prompt with no task; its `persona` label carries `+bootstrap`.
+  prompt with no task; its `persona` label carries `+bootstrap`. A supported
+  takeover successor reissues the current prompt revision from the same
+  verified persona label, title and workspace, including the immediately
+  preceding hash-only revision; unknown or mismatched revisions refuse. No
+  previous prompt text is retained or issued, and no stored transcript or
+  creation record is rewritten.
+
+  **Existing-session rollout and protected scope.** Active sessions keep their
+  stored prompt until a supported successor. For a verified New-session lead,
+  including one promoted in place to an epic, supported takeover reconciles
+  only the current valid operator display title and the session's current
+  readable provider, model, mode and effort route. The immutable verified
+  creation record still pins workspace, checkout, parent/supervisor, record
+  identity and creation labels. Protected labels are `role`, `epic`, `task`,
+  `ticket`, `title.auto`, `persona`, `create.request`, `orchestration`,
+  `workflow`, `paseo.parent-agent-id`, `supervisor`, `write.scope` and every
+  `kontor.*`; presence and value are checked in both directions at creation
+  readback, apply preflight and successor readback. A session whose host
+  snapshot reports `background: true` — including verified bound or promoted
+  leads — is refused at creation readback, source reconciliation and every
+  successor readback before canonical transfer or task release; an absent or
+  false optional flag is foreground. Unexpected protected
+  labels or protected top-level creation fields fail closed before any task
+  effect. Harmless host metadata (for example repeated takeover routing or
+  parent-server keys) is tolerated only as unprotected extra metadata and is
+  never carried as authority; a verified successor carries only the trusted
+  protected provenance from its creation record. `title.auto` and `role` must
+  agree, and a display title never grants another role or scope. The observed
+  title and route are pinned into the review and revalidated before any
+  effect, so a later change refuses with no side effects. The operator's
+  chosen display title is kept exactly on the native successor and review,
+  but it is untrusted data: reissued system instructions use only the
+  verified automatic title (`title.auto` or validated historical structured
+  title), and the bootstrap prompt never interpolates the live display title.
+  Confirmed opening-topic and auto-topic receipts remain bound to the exact
+  creation and accepted title; an unrecorded `epic`, `ticket` or `task`, a
+  non-LSA role or a newly backgrounded chat/lead is refused with no canonical
+  interference. Takeover for a session without creation provenance keeps its
+  existing guards unchanged.
+
+  **Verified historical `lsa-ad-hoc` revisions.** Thirteen observed older
+  labels are recognized with exact provenance: the eight immediately previous
+  labels for `lsa-chat@6eec3c52d7f6`, `lsa-ad-hoc@af322735f939`,
+  `lsa-bound@221f330876c5` and `tpm-bound@f2dd71d1af35` (each supported and
+  `+bootstrap`), plus these five historical `lsa-ad-hoc` labels derived from
+  the git trees at their commits:
+  - `kontor-lsa-adhoc@0b42ad887dd2` and
+    `kontor-lsa-adhoc+bootstrap@0b42ad887dd2` from commit
+    `bf560440370457ef508e609554300eb8e4025afd` (ASMA-8703): issue accepted
+    only in the `ADHOC` workspace, role-v2 10-field creation request with
+    optional `featureValues`, `sourceSummary` and `bootstrapPrompt`, and old
+    9-key verification outcome.
+  - `kontor-lsa-adhoc@79da7ff9c079` and
+    `kontor-lsa-adhoc+bootstrap@79da7ff9c079` from commit
+    `bc9425200b442da4db6502604d61017bd468ab84` (ASMA-8636): issue accepted
+    only in the `ADHOC` workspace, role-v1 10-field creation request and old
+    9-key verification outcome.
+  - `kontor-lsa-adhoc@c9784085c889` from commit
+    `14974094aeb1e9e8a7eee8ec0ac2e704b0049461` (ASMA-8541): supported label
+    only (never `+bootstrap`), historical `ADAM` workspace on the same Adam
+    desk, adam-v1 11-key creation request (with matching `topic`) and old
+    9-key verification outcome. The old host always issued this supported
+    label even when the outcome persona was `unverified`.
+  The historical hashes come from those commits' actual prompt and record
+  code, not retained copies of old prompt text. Unknown, crossed or
+  malformed hashes refuse; earlier verified labels upgrade only through a
+  qualified supported takeover that reissues the current prompt. For the
+  `c9784085c889` shape the old self-promotion rule allowed a matching keyed
+  `title.auto` (`LSA • <KEY> • <topic>`) and `epic` label; those raw labels
+  are a claim only, never authority. Takeover requires an existing settled,
+  promoted canonical binding owned by this exact session for that epic, a
+  clean canonical binding check and exclusive discovery naming only this
+  session. Missing, competing, other-owner or drifted ownership refuses with
+  zero effects and recovery guidance; takeover never manufactures a
+  promotion, drops an existing binding, duplicates a lead or infers ownership
+  from labels. When all checks pass, the existing authoritative binding is
+  preserved and transferred to the verified successor.
+
+  A current `lsa-ad-hoc` successor in the same historical `ADAM` workspace
+  may continue that legacy placement only through the positive receipt chain,
+  never by a workspace-name exception or mutable live labels. Takeover walks
+  the creation receipt's `takeover.predecessor` back to the verified
+  `c9784085c889` root, requiring at every link the archived predecessor
+  session at the same workspace and checkout, a verified creation receipt at
+  that exact placement, live protected labels matching the receipt, the
+  succeeded successor marker, the sealed ready takeover review receipt and a
+  succeeded `done` operation receipt naming the exact successor and request.
+  The historical root must still be the verified adam-v1 receipt, retired at
+  the same placement, with only the exact self-promotion keyed-label shape
+  differing from its recorded labels and only when its own settled promoted
+  canonical binding and persona still establish it. Any
+  claimed epic or active promotion binding also requires a settled promoted
+  canonical binding owned by the exact current session, a clean binding check
+  and exclusive canonical discovery naming only that session. A missing,
+  forged, altered or mismatched marker, review, operation, creation receipt,
+  root session, label or canonical binding refuses with zero effects before
+  any retirement. An ordinary current `lsa-ad-hoc` session in `ADAM` without
+  that authoritative chain refuses; no second ADAM successor may be created
+  from a chain that cannot prove its continuation.
+
+  **Promotion and bootstrap.** Previous `lsa-chat` and `lsa-ad-hoc` revisions,
+  supported and `+bootstrap`, remain legacy ADHOC-workspace personas for
+  promotion: handoff to an existing canonical epic LSA works, while in-place
+  new-lead promotion refuses with the legacy gap because promotion does not
+  rewrite stored instructions. The three historical `lsa-ad-hoc` labels grant
+  no new promotion rights: the two ADHOC revisions (`79da7ff9c079` and
+  `0b42ad887dd2`) retain that handoff-only behavior, while the historical
+  ADAM `c9784085c889` shape uses the authoritative-binding takeover path above
+  (never an inferred promotion), or supported operator reconciliation or a
+  fresh bound lead. Existing promoted records whose effective persona names a
+  previous revision stay valid, and a supported takeover of that lead
+  upgrades it to the current prompt and version. A previous `+bootstrap`
+  label is likewise upgraded only through a supported takeover on a qualified
+  route; an unqualified route still refuses with the role-card bootstrap gap.
+  In-place promotion keeps the same native ID, history, model, operator title
+  and native ADHOC workspace, records the logical epic LSA binding, and does
+  not itself migrate the prompt; a later supported takeover reissues the
+  current prompt and transfers canonical ownership. No stored transcript,
+  prompt or creation receipt is rewritten, and old prompt text is not issued.
+
+  **Rollout, recovery and rollback limits.** Rollout installs and reloads the
+  accepted build, then reads back the installed revision and effective prompt;
+  existing sessions are not rewritten. Operator recovery paths:
+  - Unknown, crossed or malformed persona labels, a mismatched historical
+    workspace/receipt/title/role/hash, or a route that cannot reissue: the
+    session cannot adopt through takeover and is refused with no effects. The
+    operator reconciles the exact host record and route, or starts a fresh
+    supported session/handoff under the task rules; manual label edits do not
+    create provenance and are refused.
+  - Legacy `c9784085c889` self-promotion with missing, competing or drifted
+    canonical ownership: reconcile the legacy epic through the owning
+    workflow's supported promotion/handoff so one settled promoted binding is
+    owned by the exact session, or hand off to the existing canonical lead,
+    or start a fresh bound lead. Resolve competing active LSAs before any
+    takeover; do not edit labels or promotion state by hand, and do not
+    create a duplicate lead.
+  - A continued historical `ADAM` succession with a missing, forged, altered
+    or mismatched successor marker, review/operation/creation receipt, retired
+    root session or current promoted ownership refuses before any retirement,
+    with zero effects. Reconcile the verified upgrade chain on its host or
+    start a fresh lead through New session; do not reconstruct receipts or
+    edit labels/promotion state by hand.
+  - Older sessions with creation records that fail the strict historical
+    shape/receipt checks remain unchanged on the host; preserve their records
+    and use a fresh session or supported handoff rather than rewriting state.
+  - Rolling the plugin back to a pre-ASMA-9520 host does not restore old
+    prompts or downgrade persona labels: that host refuses to reissue any
+    ASMA-9520 persona revision, supported or `+bootstrap`, fail-closed, so an
+    upgraded session cannot be taken over under the old host. A supported
+    rollback for upgraded seats, a census and an automated recovery procedure
+    are not provided by this change; the old host's refusals are not a working
+    rollback. Keep upgraded seats on the current host (or retire/handoff them
+    through supported workflows) until an operator-approved rollback procedure
+    exists.
 
 ## Organization and read-only pages
 
@@ -2591,6 +2748,16 @@ apps/paseo-plugin/scripts/closure-suite.sh
 explicit `on`, refusal for explicit `off` or invalid/unreadable switches,
 and the workspace, provider, duplicate-request, intent and readback guards.
 Availability alone never creates a session or sends a first prompt.
+
+Offline dispatch-safety and completion-notification evidence is pinned without
+a live launch: `test/hooks.test.ts` covers the workspace-guard placement and
+rejection matrix, including a delivery `kontor.role_slot_id` seat and
+Paseo-direct workflow callers, with no dispatch and an unchanged request on
+refusal. `test/background-reader.test.ts` covers terminal `<task-notification>`
+completion records with `origin.kind` `task-notification` and fail-closed
+treatment of unfinished work. A live disposable delivery-child dispatch and its
+completion notification remain external pre-release qualification, not claimed
+by these offline checks.
 
 `test/plan-workstreams.test.ts` reconciles every workstream choice with the tree:
 desk-held sessions are named, each session counts once, and choosing a choice shows

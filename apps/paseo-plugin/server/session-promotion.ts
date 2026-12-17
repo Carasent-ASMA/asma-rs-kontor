@@ -3,7 +3,7 @@ import { mkdir, open, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { PaseoAgentListOptions, PaseoAgentListResult, PaseoApi, PaseoWorkspace } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { asmaJiraSearch, createStateRoot, createSwitchFile, createSwitchProblem, personaVersion, serial as sessionSerial, type JiraSearch } from "./session-create";
+import { asmaJiraSearch, createStateRoot, createSwitchFile, createSwitchProblem, personaRevision, personaVersion, serial as sessionSerial, type JiraSearch } from "./session-create";
 import { canonicalBindingProblem, discoverCanonical, placement, readRecord, records, type Discovery } from "./session-canonical";
 import { readPromotion, readPromotionList, promoteSession, type NativePromotionPlacement, type PromotionListEntry, type PromotionOutcome, type PromotionRecord, type PromoteSessionInput, promotionRecordSchema, promotionOutcomeSchema, logicalPromotionPlacementSchema } from "../shared/session-promotion";
 import { TITLE_SEPARATOR, type JiraIssue } from "../shared/session-create";
@@ -47,9 +47,12 @@ function sourceState(current: { agent: Agent; workspace: PaseoWorkspace; native:
   const [role, scope, topic] = current.native.titleAuto.split(TITLE_SEPARATOR);
   if (role !== "LSA" || scope !== "ADHOC" || !topic?.trim()) return "The source session's title.auto is not an LSA • ADHOC • <topic> title.";
   const issued = labels.persona ?? "";
-  const effective = issued === personaVersion("lsa-chat", true) ? issued : personaVersion("lsa-ad-hoc", true);
-  const legacy = issued !== effective && (issued.startsWith("kontor-lsa-adhoc@") || issued.startsWith("kontor-lsa-adhoc+bootstrap@"));
-  if (issued !== effective && !legacy) return "This session does not carry a current ADHOC LSA persona.";
+  const known = personaRevision(issued);
+  const adHoc = known?.kind === "lsa-chat" || known?.kind === "lsa-ad-hoc";
+  const fixedLegacy = !known && (issued.startsWith("kontor-lsa-adhoc@") || issued.startsWith("kontor-lsa-adhoc+bootstrap@"));
+  if (!adHoc && !fixedLegacy) return "This session does not carry a current ADHOC LSA persona.";
+  const effective = known?.kind === "lsa-chat" ? personaVersion("lsa-chat", true) : personaVersion("lsa-ad-hoc", true);
+  const legacy = issued !== effective;
   return { agent: current.agent, workspace: current.workspace, native: current.native, persona: { issued, effective }, legacy };
 }
 

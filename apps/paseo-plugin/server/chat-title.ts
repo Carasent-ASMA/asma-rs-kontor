@@ -5,6 +5,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import { defineAgentTool, type AgentToolContext, type PluginHookAgent, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, leadTitle, normalizeTopic, topicProblem, topicChoice, topicKind, topicOffer } from "../shared/session-create";
+import { titleProblem } from "../shared/session-rename";
 import { readConfig } from "./config";
 import { createPaseoPublicCli } from "./paseo-cli";
 import { withAgentTitleLock } from "./title-locks";
@@ -44,10 +45,18 @@ function matchesSession(agent: PluginHookAgent | Agent, request: CreateRecord["r
   return !agent.background && agent.workspaceId === request.workspaceId && agent.cwd === request.cwd;
 }
 
+/** Opening and automatic-topic chats keep the LSA chat identity; unrecorded scope, a non-LSA role or backgrounding refuses. */
+function chatEligible(agent: Agent | null | undefined, record: CreateRecord, agentId: string) {
+  return !!agent && agent.id === agentId && !agent.archivedAt && !agent.background
+    && agent.workspaceId === record.request.workspaceId && agent.cwd === record.request.cwd
+    && agent.labels?.[CREATE_REQUEST_LABEL] === record.request.requestId && agent.labels.role === "LSA"
+    && !agent.labels.epic && !agent.labels.ticket && !agent.labels.task;
+}
+
 function eligible(agent: Agent | null | undefined, record: CreateRecord, agentId: string) {
   return (record.request.openingChat === true || record.request.autoTopic === true) && record.outcome?.requestId === record.request.requestId && record.outcome?.agentId === agentId && record.outcome.state === "verified"
     && agent?.id === agentId && !agent.archivedAt && matchesSession(agent, record.request)
-    && agent.labels?.[CREATE_REQUEST_LABEL] === record.request.requestId && agent.labels.role === "LSA" && !agent.labels.epic && !agent.labels.ticket;
+    && chatEligible(agent, record, agentId);
 }
 
 function digest(value: unknown) {
@@ -118,12 +127,43 @@ function confirmation(record: CreateRecord, agentId: string, title: string) {
 export async function confirmedTitleRequest(root: string, record: CreateRecord, agent: Agent): Promise<CreateRecord["request"] | null> {
   const request = record.request;
   if (!request.openingChat && !request.autoTopic) return request;
+  if (!chatEligible(agent, record, agent.id)) return null;
   let receipt: string;
   try { receipt = await readFile(join(root, "topics", request.requestId + ".confirmed"), "utf8"); }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? request : null; }
   if (!eligible(agent, record, agent.id) || !agent.title || agent.labels?.[TITLE_AUTO_LABEL] !== agent.title ||
     request.labels[TITLE_AUTO_LABEL] !== request.title || receipt !== confirmation(record, agent.id, agent.title)) return null;
   return { ...request, title: agent.title, labels: { ...request.labels, [TITLE_AUTO_LABEL]: agent.title } };
+}
+
+const creationReceipt = z.object({ requestId: z.string(), agentId: z.string(), title: z.string(), creation: z.string() }).strict();
+
+/**
+ * The verified creation record with the session's current operator title reconciled. The trusted label title
+ * stays the creation title, or the exactly confirmed automatic-topic title bound to this exact creation and
+ * native session; the current title may differ when it is one valid display line. Returns null when the title is
+ * unreadable, the creation confirmation is invalid, or title.auto no longer names the verified title.
+ */
+export async function reconciledTitleRequest(root: string, record: CreateRecord, agent: Agent): Promise<CreateRecord["request"] | null> {
+  const request = record.request;
+  if (record.outcome?.requestId !== request.requestId || record.outcome?.agentId !== agent.id || record.outcome?.state !== "verified") return null;
+  if (typeof agent.title !== "string" || titleProblem(agent.title)) return null;
+  const current = agent.title;
+  if (!request.openingChat && !request.autoTopic) return { ...request, title: current };
+  if (!chatEligible(agent, record, agent.id)) return null;
+  if (request.labels[TITLE_AUTO_LABEL] !== request.title) return null;
+  let receipt: string;
+  try { receipt = await readFile(join(root, "topics", request.requestId + ".confirmed"), "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    if (agent.labels?.[TITLE_AUTO_LABEL] !== request.title) return null;
+    return { ...request, title: current };
+  }
+  let parsed: z.infer<typeof creationReceipt>;
+  try { parsed = creationReceipt.parse(JSON.parse(receipt)); } catch { return null; }
+  if (receipt !== confirmation(record, agent.id, parsed.title) || titleProblem(parsed.title)
+    || agent.labels?.[TITLE_AUTO_LABEL] !== parsed.title) return null;
+  return { ...request, title: current, labels: { ...request.labels, [TITLE_AUTO_LABEL]: parsed.title } };
 }
 
 export function contributeChatTitles(server: PluginServerContext, root: string, service: (paseo: PaseoApi) => Service | null,

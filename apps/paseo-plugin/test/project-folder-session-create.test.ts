@@ -209,6 +209,8 @@ describe("project chat routing", () => {
     expect(sent.labels?.persona).toMatch(/^kontor-lsa-project@/);
     expect(sent.labels).not.toHaveProperty("epic");
     expect(sent.labels).not.toHaveProperty("ticket");
+    expect(sent.config.systemPrompt).toContain("Do not assume a tracker, orchestration workflow or permission to act.");
+    expect(sent.config.systemPrompt).not.toContain("orchestration label");
     expect(s.provision).not.toHaveBeenCalled();
     expect(s.jira).not.toHaveBeenCalled();
   });

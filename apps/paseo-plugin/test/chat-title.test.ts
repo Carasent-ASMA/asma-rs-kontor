@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { confirmedTitleRequest, cleanTopic, contributeChatTitles } from "../server/chat-title";
+import { confirmedTitleRequest, cleanTopic, contributeChatTitles, reconciledTitleRequest } from "../server/chat-title";
 import { withAgentTitleLock } from "../server/title-locks";
 import { createPaseoPublicCli } from "../server/paseo-cli";
 import { leadTitle, openingTopic, topicChoice, topicKind } from "../shared/session-create";
@@ -564,4 +564,54 @@ it("a dispatched but unconfirmed rename leaves no title exception", async () => 
   await s.fire();
   s.agent.title = s.agent.labels["title.auto"] = next;
   expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toEqual(s.record.request);
+});
+
+it("refuses auto-topic title confirmation for unrecorded scope, a non-LSA role or backgrounding", async () => {
+  const s = await setup();
+  await s.propose();
+  await s.fire();
+  const original = structuredClone(s.agent), record = structuredClone(s.record);
+  const read = () => confirmedTitleRequest(s.root, s.record as never, s.agent as never);
+  expect(await read()).toMatchObject({ title: next, labels: { "title.auto": next } });
+  for (const change of [
+    { background: true },
+    { archivedAt: "today" },
+    { workspaceId: "elsewhere" },
+    { cwd: "/other" },
+    { labels: { ...original.labels, role: "TPM" } },
+    { labels: { ...original.labels, epic: "ASMA-999" } },
+    { labels: { ...original.labels, ticket: "ASMA-77" } },
+    { labels: { ...original.labels, task: "ASMA-55" } },
+    { labels: { ...original.labels, "create.request": "other" } },
+  ] as Partial<typeof s.agent>[]) {
+    Object.assign(s.agent, structuredClone(original), structuredClone(change));
+    expect(await read(), JSON.stringify(change)).toBeNull();
+  }
+  // No-receipt branch keeps the same eligibility boundary.
+  const pending = await setup();
+  expect(await confirmedTitleRequest(pending.root, pending.record as never, pending.agent as never)).toEqual(pending.record.request);
+  const pendingOriginal = structuredClone(pending.agent);
+  for (const change of [
+    { background: true },
+    { labels: { ...pendingOriginal.labels, role: "TPM" } },
+    { labels: { ...pendingOriginal.labels, epic: "ASMA-999" } },
+    { labels: { ...pendingOriginal.labels, ticket: "ASMA-77" } },
+    { labels: { ...pendingOriginal.labels, task: "ASMA-55" } },
+  ] as Partial<typeof pending.agent>[]) {
+    Object.assign(pending.agent, structuredClone(pendingOriginal), structuredClone(change));
+    expect(await confirmedTitleRequest(pending.root, pending.record as never, pending.agent as never), JSON.stringify(change)).toBeNull();
+  }
+  expect("background" in record.request).toBe(false);
+});
+
+it("reconciles a confirmed chat title after a provider switch while refusing new scope", async () => {
+  const s = await setup();
+  await s.propose();
+  await s.fire();
+  const changed = { ...s.agent, provider: "claude", labels: { ...s.agent.labels } };
+  expect(await reconciledTitleRequest(s.root, s.record as never, changed as never)).toMatchObject({ title: next, labels: { "title.auto": next } });
+  for (const extra of [{ epic: "ASMA-999" }, { ticket: "ASMA-77" }, { task: "ASMA-55" }]) {
+    expect(await reconciledTitleRequest(s.root, s.record as never, { ...changed, labels: { ...changed.labels, ...extra } } as never)).toBeNull();
+  }
+  expect("background" in s.record.request).toBe(false);
 });

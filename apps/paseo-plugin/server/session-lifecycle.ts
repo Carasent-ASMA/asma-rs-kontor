@@ -8,12 +8,12 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SummaryPin, SummaryRevision } from "../shared/session-navigator";
 import { readConfig, type KontorPluginConfig } from "./config";
 import { chatFleet } from "./chat-route";
-import { confirmedTitleRequest } from "./chat-title";
 import { parent, seatBinding } from "./labels";
 import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
-import { canonicalBindingProblem, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
-import { bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, readbackDifferences, reissuePersona, type SeatCreateSpec } from "./session-create";
+import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
+import { isProtectedLabel, protectedLabels } from "./label-match";
+import { bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, personaRevision, readbackDifferences, reconciledCreationReadback, reissuePersona, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type SeatCreateSpec } from "./session-create";
 import { createSessionSummaryService, summaryStateRoot } from "./session-summaries";
 import { summaryPlacementReady } from "./stock-summary-generator";
 import {
@@ -28,7 +28,7 @@ import { createBackgroundReader } from "./background-reader";
 import { verifiedVendorRoute } from "./vendor-usage";
 import { createPaseoPublicCli, type PaseoPublicCli } from "./paseo-cli";
 import { createCompleteScheduleReader, type CompleteScheduleReader } from "./paseo-host";
-import { CREATE_REQUEST_LABEL, TITLE_AUTO_LABEL, type CreateOutcome } from "../shared/session-create";
+import { CREATE_REQUEST_LABEL, CREATE_SCOPE, JIRA_KEY_PATTERN, TITLE_AUTO_LABEL, TITLE_SEPARATOR, deskName, type CreateOutcome } from "../shared/session-create";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import {
   TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, LIFECYCLE_BUDGET_MS, LIFECYCLE_EXECUTE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
@@ -1030,6 +1030,103 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     try { const found = await client.agents.ref(id).refresh(); return !found ? null : found.agent.id === id ? found.agent : undefined; } catch { return undefined; }
   }
 
+  /**
+   * Positive proof that a current lsa-ad-hoc lead occupies the historical ADAM placement only through an
+   * authoritative takeover chain rooted in a verified 14974094 c9784085c889 creation receipt. Every link needs the
+   * succeeded successor marker, the matching persisted takeover review/operation receipts, the predecessor's own
+   * archived session and a verified creation receipt at the same workspace/checkout. Labels or titles alone prove
+   * nothing. Returns null only when the complete chain is established.
+   */
+  async function adamLineageProblem(agentId: string, record: CreateRecord): Promise<string | null> {
+    const refusal = (detail: string) => `This session's current lsa-ad-hoc persona in the historical ADAM placement cannot continue: ${detail} Reconcile the verified upgrade chain on its host or start a fresh lead through New session; nothing was retired.`;
+    const workspaceId = record.request?.workspaceId, cwd = record.request?.cwd;
+    if (typeof workspaceId !== "string" || !workspaceId || typeof cwd !== "string" || !cwd)
+      return refusal("the current creation receipt names no exact placement.");
+    let currentId = agentId, currentRecord = record;
+    const visited = new Set<string>();
+    for (let depth = 0; depth < 64; depth++) {
+      if (visited.has(currentId)) return refusal("the successor chain is cyclic.");
+      visited.add(currentId);
+      const request = currentRecord.request, outcome = currentRecord.outcome;
+      if (!request || typeof request !== "object" || Object.keys(request).some(isProtectedLabel) || !request.labels || typeof request.labels !== "object"
+        || !outcome || outcome.state !== "verified" || outcome.requestId !== request.requestId || outcome.agentId !== currentId
+        || outcome.title !== request.title || outcome.workspaceId !== workspaceId || !Array.isArray(outcome.differences) || outcome.differences.length
+        || request.workspaceId !== workspaceId || request.cwd !== cwd || request.labels[CREATE_REQUEST_LABEL] !== request.requestId)
+        return refusal("a creation receipt in the chain is not a verified receipt for this exact placement.");
+      const currentAgent = await exact(currentId);
+      if (!currentAgent || currentAgent.workspaceId !== workspaceId || currentAgent.cwd !== cwd)
+        return refusal("a session in the chain is not readable at this exact placement.");
+      const persona = request.labels.persona ?? "", historical = historicalPersonaProvenance(persona);
+      if (historical) {
+        if (depth === 0) return refusal("the current session still carries the historical persona rather than an upgraded successor.");
+        if (historical.recordShape !== "adam-v1" || historical.workspace !== "ADAM")
+          return refusal("the root historical receipt is not the verified 14974094 ADAM revision.");
+        const verified = verifiedHistoricalCreation(currentRecord, currentId);
+        if ("refused" in verified)
+          return refusal("the root historical receipt does not match the verified revision shape.");
+        if (historicalLiveLabelsProblem(request, currentAgent.labels))
+          return refusal("the historical predecessor's live protected labels do not match its verified receipt.");
+        if (!isDeepStrictEqual(protectedLabels(currentAgent.labels ?? {}), protectedLabels(request.labels))) {
+          const epic = currentAgent.labels?.epic;
+          const binding = epic ? await promotionBindingFor(deps.promotionRoot, currentId, epic) : null;
+          if (!epic || !binding || binding.state !== "settled" || binding.record.state !== "promoted"
+            || binding.record.agentId !== currentId || binding.record.epic !== epic
+            || binding.record.native.workspaceId !== workspaceId || binding.record.persona.effective !== request.labels.persona)
+            return refusal("the historical predecessor's self-promoted scope has no authoritative canonical binding.");
+        }
+        return null;
+      }
+      const known = personaRevision(persona);
+      if (!known || known.previous || known.kind !== "lsa-ad-hoc" || request.labels.role !== "LSA")
+        return refusal("a predecessor receipt does not carry the current upgraded lsa-ad-hoc LSA identity.");
+      if (!isDeepStrictEqual(protectedLabels(currentAgent.labels ?? {}), protectedLabels(request.labels)))
+        return refusal("a live session's protected labels do not match its verified creation receipt.");
+      const predecessorId = request.labels[TAKEOVER_PREDECESSOR_LABEL];
+      if (typeof predecessorId !== "string" || !predecessorId || predecessorId === currentId)
+        return refusal("a successor creation receipt names no authoritative predecessor.");
+      const markerResult = await readSuccessorMarker(predecessorId);
+      if ("problem" in markerResult || !markerResult.marker)
+        return refusal("the predecessor's successor receipt could not be read.");
+      const marker = markerResult.marker;
+      if (marker.sourceAgentId !== predecessorId || marker.successorAgentId !== currentId || marker.requestId !== request.requestId
+        || marker.state !== "succeeded" || marker.successorTitle !== request.title)
+        return refusal("the predecessor's successor receipt does not name this exact session and creation request.");
+      let review;
+      try { review = await readRecord(marker.reviewId); }
+      catch { return refusal("the predecessor's takeover review receipt cannot be read."); }
+      const pinned = review?.pinned as Pinned | undefined, pinnedSpec = pinned?.spec;
+      if (!review || review.review.reviewId !== marker.reviewId || review.review.agentId !== predecessorId || review.review.state !== "ready" || review.requestId !== marker.requestId
+        || !pinned || !pinnedSpec || typeof review.nonce !== "string" || !review.nonce.trim() || typeof review.review.digest !== "string"
+        || review.review.digest !== seal(review.nonce, review.review, pinned)
+        || pinnedSpec.requestId !== marker.requestId || pinnedSpec.workspaceId !== workspaceId || pinnedSpec.cwd !== cwd
+        || pinnedSpec.title !== request.title || pinnedSpec.labels[TAKEOVER_PREDECESSOR_LABEL] !== predecessorId
+        || pinnedSpec.labels[CREATE_REQUEST_LABEL] !== marker.requestId
+        || !isDeepStrictEqual(protectedLabels(pinnedSpec.labels), protectedLabels(request.labels)))
+        return refusal("the predecessor's takeover review receipt does not match its successor request.");
+      let operation;
+      try { operation = await readOperation(marker.reviewId); }
+      catch { return refusal("the predecessor's takeover operation receipt cannot be read."); }
+      if (!operation || operation.reviewId !== marker.reviewId || operation.revision !== review.review.revision
+        || operation.agentId !== predecessorId || operation.state !== "succeeded" || operation.phase !== "done"
+        || operation.successor?.agentId !== currentId || operation.successor?.requestId !== marker.requestId
+        || operation.successor?.title !== request.title)
+        return refusal("the predecessor's takeover operation receipt is not a succeeded successor operation.");
+      const predecessor = await exact(predecessorId);
+      if (!predecessor || predecessor.archivedAt == null || predecessor.workspaceId !== workspaceId || predecessor.cwd !== cwd)
+        return refusal("the predecessor is not a retired session at this exact placement.");
+      const predecessorRequestId = predecessor.labels?.[CREATE_REQUEST_LABEL];
+      if (typeof predecessorRequestId !== "string" || !predecessorRequestId)
+        return refusal("the predecessor has no creation receipt identity.");
+      let predecessorRecord: CreateRecord | null;
+      try { predecessorRecord = await deps.create.record(predecessorRequestId); }
+      catch { return refusal("the predecessor's creation receipt could not be read."); }
+      if (!predecessorRecord || predecessorRecord.request?.requestId !== predecessorRequestId)
+        return refusal("the predecessor's creation receipt could not be read.");
+      currentId = predecessorId; currentRecord = predecessorRecord;
+    }
+    return refusal("the successor chain exceeds the bounded lineage walk.");
+  }
+
   type Assessment = { state: TakeoverReview["state"]; message: string; agent: Agent | null; owner: TakeoverAdapter | null; association: TakeoverReview["association"]; route: TakeoverRoute | null; pinned: Pinned | null; limits: string[] };
   /** Every check a takeover passes before its intent, from exact reads; `pinned` only when all of them pass. */
   async function assess(agentId: string, chosen: string | null, requestId: string, chosenRoute: ExplicitTakeoverRoute | null, preparedRef?: BriefRef, blockedRevision?: string): Promise<Assessment> {
@@ -1057,9 +1154,15 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     }
     const promotion = await promotionBindingFor(deps.promotionRoot, agentId, first.labels?.epic ?? null);
     if (promotion.state === "blocked") return answer("unknown", promotion.message);
-    if (promotion.state === "settled") {
-      const ownerProblem = await canonicalBindingProblem(client, deps.promotionRoot, promotion.record.epic, agentId);
-      if (ownerProblem) return answer("unknown", `The settled promotion binding does not match its native owner: ${ownerProblem}`);
+    // The legacy ADAM self-promotion shape is checked against its creation record before ownership is judged, so a
+    // failed binding gets the explicit reconciliation guidance below instead of the generic unknown refusal.
+    const legacyAdamClaim = first.labels?.epic !== undefined
+      && historicalPersonaProvenance(first.labels?.persona ?? "")?.recordShape === "adam-v1";
+    const ownerProblem = async () => promotion.state === "settled"
+      ? canonicalBindingProblem(client, deps.promotionRoot, promotion.record.epic, agentId) : null;
+    if (!legacyAdamClaim) {
+      const problem = await ownerProblem();
+      if (problem) return answer("unknown", `The settled promotion binding does not match its native owner: ${problem} Reconcile canonical ownership before takeover; nothing was retired.`);
     }
     const direct = owner = takeoverAdapter(first);
     if (direct.adapter === "governed") return answer("refused", GOVERNED_ADAPTER_GAP);
@@ -1084,6 +1187,9 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     let workspace;
     try { workspace = await client.workspaces.ref(first.workspaceId!).refresh(); } catch (error) { return answer("unknown", `Its workspace could not be read: ${errorText(error)}.`); }
     if (!workspace || workspace.id !== first.workspaceId || workspace.archivingAt || !workspace.workspaceDirectory) return answer("refused", "Its exact workspace is no longer available on this host.");
+    const workspaceName = (workspace.title ?? workspace.name ?? "").trim();
+    const historicalAdamPlacement = workspaceName.toUpperCase() === "ADAM"
+      && (deskName(workspace.projectCustomName ?? workspace.projectDisplayName ?? "") ?? "").toUpperCase() === "ADAM";
     if (workspace.workspaceDirectory !== first.cwd) return answer("refused", CWD_DRIFT);
     const sourceSettings = sourceFeatureValues(first);
     let children: Agent[];
@@ -1099,13 +1205,67 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     }
     let chat: Awaited<ReturnType<typeof chatFleet>> | undefined;
     let chatBinding: string | null = null;
+    let reconciledLabels: Record<string, string> | null = null;
+    let legacyAdamPlacement: LegacyAdamPlacement | undefined;
     if (direct.createRequest) {
       let record;
       try { record = await deps.create.record(direct.createRequest); } catch (error) { return answer("unknown", `Its creation record could not be read: ${errorText(error)}.`); }
       if (record?.request.requestId !== direct.createRequest || record.outcome?.requestId !== direct.createRequest || record.outcome.agentId !== agentId || record.outcome.state !== "verified") return answer("refused", "Its creation record on this host does not name this session as verified, so its provenance cannot be verified.");
-      const expected = await confirmedTitleRequest(deps.promotionRoot, record, first);
-      if (!expected || readbackDifferences(first, expected).length) return answer("refused", "This session no longer matches its verified creation record. Its owner must reconcile that before takeover.");
-      created = hash(JSON.stringify([record, expected.title]));
+      const reconciled = await reconciledCreationReadback(deps.promotionRoot, record, first);
+      if ("refused" in reconciled) return answer("refused", reconciled.refused);
+      reconciledLabels = reconciled.request.labels;
+      if (reconciled.legacySelfPromotion) {
+        const epic = reconciled.legacySelfPromotion.epic;
+        if (promotion.state !== "settled" || promotion.record.state !== "promoted" || promotion.record.agentId !== agentId || promotion.record.epic !== epic)
+          return answer("refused", `This legacy session's epic label and title.auto (${epic}) come from its old self-promotion rule and no authoritative canonical binding establishes ownership. Reconcile the legacy epic through supported promotion or handoff, or start a fresh bound lead; nothing was retired.`);
+        const bindingProblem = await canonicalBindingProblem(client, deps.promotionRoot, epic, agentId);
+        if (bindingProblem) return answer("refused", `Legacy epic ownership for ${epic} does not match its authoritative binding: ${bindingProblem} Reconcile canonical ownership before takeover; nothing was retired.`);
+        const ownership = await discoverCanonical(client, deps.promotionRoot, epic);
+        if (ownership.kind !== "one" || ownership.agent.id !== agentId) {
+          const detail = ownership.kind === "one" ? `another session (${ownership.agent.id}) is named as the canonical owner.`
+            : ownership.kind === "none" ? "no canonical owner was found." : ownership.message;
+          return answer("refused", `Legacy epic ownership for ${epic} is not exclusively established: ${detail} Reconcile canonical ownership before takeover; nothing was retired.`);
+        }
+      }
+      const recordKnown = personaRevision(reconciledLabels.persona ?? "");
+      if (recordKnown?.kind === "lsa-ad-hoc" && !recordKnown.previous && historicalAdamPlacement) {
+        const lineageProblem = await adamLineageProblem(agentId, record);
+        if (lineageProblem) return answer("refused", lineageProblem);
+        const autoTitle = reconciledLabels[TITLE_AUTO_LABEL] ?? "";
+        const [titleRole, titleScope] = autoTitle.split(TITLE_SEPARATOR);
+        const keyed = titleRole === "LSA" && titleScope !== undefined && titleScope !== CREATE_SCOPE ? titleScope : null;
+        const labelEpic = reconciledLabels.epic;
+        if (labelEpic !== undefined && keyed !== null && labelEpic !== keyed)
+          return answer("refused", `This session's historical ADAM scope labels disagree (${labelEpic} and ${keyed}). Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
+        const claimed = labelEpic ?? keyed;
+        if (claimed !== null && claimed !== undefined) {
+          if (!JIRA_KEY_PATTERN.test(claimed))
+            return answer("refused", `This session's historical ADAM epic claim (${claimed}) is not a valid epic key. Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
+          if (promotion.state !== "settled" || promotion.record.state !== "promoted" || promotion.record.agentId !== agentId || promotion.record.epic !== claimed)
+            return answer("refused", `This session's historical ADAM placement claims epic ${claimed} without an authoritative promoted canonical binding owned by this exact session. Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
+          const bindingProblem = await canonicalBindingProblem(client, deps.promotionRoot, claimed, agentId);
+          if (bindingProblem) return answer("refused", `This session's historical ADAM epic ownership does not match its authoritative binding: ${bindingProblem} Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
+          const ownership = await discoverCanonical(client, deps.promotionRoot, claimed);
+          if (ownership.kind !== "one" || ownership.agent.id !== agentId) {
+            const detail = ownership.kind === "one" ? `another session (${ownership.agent.id}) is named as the canonical owner.`
+              : ownership.kind === "none" ? "no canonical owner was found." : ownership.message;
+            return answer("refused", `This session's historical ADAM epic ownership is not exclusively established: ${detail} Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
+          }
+          legacyAdamPlacement = { epic: claimed };
+        } else if (promotion.state === "settled") {
+          if (promotion.record.state !== "promoted" || promotion.record.agentId !== agentId)
+            return answer("refused", "This session's historical ADAM placement has a promotion binding that does not belong to this exact session. Reconcile canonical ownership or start a fresh bound lead; nothing was retired.");
+          const bindingProblem = await canonicalBindingProblem(client, deps.promotionRoot, promotion.record.epic, agentId);
+          if (bindingProblem) return answer("refused", `This session's historical ADAM epic ownership does not match its authoritative binding: ${bindingProblem} Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
+          const ownership = await discoverCanonical(client, deps.promotionRoot, promotion.record.epic);
+          if (ownership.kind !== "one" || ownership.agent.id !== agentId)
+            return answer("refused", "This session's historical ADAM epic ownership is not exclusively established. Reconcile canonical ownership or start a fresh bound lead; nothing was retired.");
+          legacyAdamPlacement = { epic: promotion.record.epic };
+        } else {
+          legacyAdamPlacement = { epic: null };
+        }
+      }
+      created = hash(JSON.stringify([record, reconciled.request]));
       if (record.request.openingChat && !chosenRoute && promotion.state === "none") {
         if (!workspace.projectId || (record.request.projectId && record.request.projectId !== workspace.projectId))
           return answer("refused", "This chat no longer matches its original project.");
@@ -1115,6 +1275,13 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
         if (previous && !isDeepStrictEqual(previous, chat.profile)) return answer("choose", "The original LSA profile changed. Choose a model.");
         if (previous || chat.associated) chatBinding = chat.profile.bindingKey;
       }
+    }
+    // A settled promotion binding must match its exact native owner; a legacy ADAM self-promotion was checked in
+    // its creation block with its own actionable recovery policy, and falls back to the generic refusal here when
+    // there is no creation record to check.
+    if (legacyAdamClaim) {
+      const problem = await ownerProblem();
+      if (problem) return answer("unknown", `The settled promotion binding does not match its native owner: ${problem} Reconcile canonical ownership before takeover; nothing was retired.`);
     }
     // Auto follows the recorded/chosen configured chain. An explicit model is validated against the host snapshot.
     let recorded: string | null = null, choices: ProfileChoice[] | null = null, fleetCatalog: ConfiguredAccountCatalog | null = null;
@@ -1201,10 +1368,11 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       evidence = routeEvidenceDigest(health, sessionRefusal, fleetCatalog.revision);
     }
     if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);
-    const selected = route.selected, labels = first.labels ?? {};
+    const selected = route.selected, labels = reconciledLabels ?? first.labels ?? {};
     let persona: { text: string; supported: boolean; version: string } | null = null;
     if (labels.persona !== undefined) {
-      const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id });
+      const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id },
+        legacyAdamPlacement ? { legacyAdamPlacement } : undefined);
       if ("refused" in issued) return answer("refused", issued.refused);
       if (!issued.supported) return answer("refused", "This route only sends the role card as a bootstrap message. Instruction delivery and acceptance are not qualified for that profile, so this session cannot be taken over on it.");
       persona = issued;
@@ -1232,7 +1400,10 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       return answer("unknown", "Its wake-continuity receipt is stale or names another session or successor request. Nothing is retired.");
     if (direct.basis === "orchestrated" ? continuity.owner?.agentId !== direct.owner || continuity.owner.revision !== ownerRevision : continuity.owner !== null)
       return answer("refused", "Its continuity receipt does not confirm its current owner and binding revision. Nothing is retired.");
-    const carried = Object.fromEntries(CARRIED_LABELS.flatMap((key) => labels[key] === undefined ? [] : [[key, labels[key]!]]));
+    // A verified creation's successor curates only trusted protected scope and provenance; raw live labels are never
+    // copied. A session without creation provenance keeps the existing plain carry list unchanged.
+    const carried = reconciledLabels ? protectedLabels(reconciledLabels)
+      : Object.fromEntries(CARRIED_LABELS.flatMap((key) => labels[key] === undefined ? [] : [[key, labels[key]!]]));
     const recovered = promotion.state === "settled" ? promotion.record.epic : null;
     const bindingContext = recovered ? `\n\nKontor recovered canonical epic binding: ${recovered}. Treat this successor as the epic's canonical LSA; the promoted native origin is retained.` : "";
     const summaryPin: SummaryPin | null = saved ? { summaryId: saved.summaryId, revision: saved.revision } : null;
@@ -1377,11 +1548,15 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (agent.pendingPermissions.length) return "The predecessor is waiting for input after retirement. No successor task is released.";
     return null;
   }
-  /** What the successor's readback leaves unverified; null when its route, checkout, supervisor, persona and summary match. */
+  /** Host snapshots report `background` as an optional boolean; absence and false are foreground. */
+  const backgroundProblem = (agent: Pick<Agent, "background">): string | null => agent.background ? "it is a background session" : null;
+  /** What the successor's readback leaves unverified; null when its foreground state, route, checkout, supervisor, persona and summary match. */
   async function verify(spec: SeatCreateSpec, id: string, predecessor: string, beforeRelease = true): Promise<string | null> {
     if (id === predecessor) return "it reads back as the predecessor";
     const agent = await exact(id);
     if (!agent) return "it could not be read back";
+    const background = backgroundProblem(agent);
+    if (background) return background;
     const page = await client.agents.ref(id).timeline.refetch({ direction: "tail", limit: SUCCESSOR_BOOTSTRAP_TIMELINE_LIMIT }).catch(() => null);
     const entries = page && !("error" in page && page.error) ? page.entries : null;
     const newestUser = entries ? [...entries].reverse().find((entry) => entry.item.type === "user_message") : null;
@@ -1399,6 +1574,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
   /** Null when the successor is created and verified; otherwise the outcome that stops before its task is released. */
   async function afterCreate(record: TakeoverRecord, spec: SeatCreateSpec, created: CreateOutcome): Promise<TakeoverOutcome | null> {
     const named = { requestId: spec.requestId, agentId: created.agentId, title: spec.title };
+    const backgroundRefusal = () => outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it is a background session, so its task was not released.`, named, "none");
     // Record the one successor identity before any verification, promotion or continuation work.
     if (created.agentId) {
       const recorded = await recordSuccessor(record, spec, created.agentId, "created");
@@ -1413,6 +1589,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (problem) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${problem}, so its task was not released.`, named, "none");
     const current = await exact(created.agentId);
     if (!current) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it could not be read back after verification, so its task was not released.`, named, "none");
+    if (backgroundProblem(current)) return backgroundRefusal();
     if (active(current)) {
       const finished = await client.agents.ref(created.agentId).waitForFinish(deps.bootstrapWaitMs ?? SUCCESSOR_BOOTSTRAP_WAIT_MS)
         .catch((error: unknown) => ({ status: "error" as const, final: null, error: errorText(error), lastMessage: null }));
@@ -1422,6 +1599,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       if (afterBootstrap) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${afterBootstrap} after its bootstrap turn, so its task was not released.`, named, "none");
       const afterWait = await exact(created.agentId);
       if (!afterWait) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it could not be read back after its bootstrap turn, so its task was not released.`, named, "none");
+      if (backgroundProblem(afterWait)) return backgroundRefusal();
       if (active(afterWait) || afterWait.pendingPermissions.length)
         return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it is still executing or waiting for input after its bootstrap turn, so its task was not released.`, named, "none");
     }
@@ -1430,6 +1608,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (promotion.state === "none") return null;
     const successor = await placement(client, created.agentId).catch(() => null);
     if (!successor) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but its exact placement could not be read back, so its task was not released.`, named, "none");
+    if (backgroundProblem(successor.agent)) return backgroundRefusal();
     const transfer = await transferPromotion(deps.promotionRoot, record.review.agentId, { agentId: created.agentId, native: successor.native,
       persona: successor.agent.labels?.persona ?? "" }, promotion.record.epic);
     return transfer ? outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${transfer} Its task was not released.`, named, "none") : null;
