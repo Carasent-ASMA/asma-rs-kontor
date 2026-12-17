@@ -11,8 +11,9 @@ import { chatFleet } from "./chat-route";
 import { parent, seatBinding } from "./labels";
 import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
-import { canonicalBindingProblem, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
-import { bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, readbackDifferences, reconciledCreationReadback, reissuePersona, type SeatCreateSpec } from "./session-create";
+import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
+import { protectedLabels } from "./label-match";
+import { bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, type SeatCreateSpec } from "./session-create";
 import { createSessionSummaryService, summaryStateRoot } from "./session-summaries";
 import { summaryPlacementReady } from "./stock-summary-generator";
 import {
@@ -1056,9 +1057,15 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     }
     const promotion = await promotionBindingFor(deps.promotionRoot, agentId, first.labels?.epic ?? null);
     if (promotion.state === "blocked") return answer("unknown", promotion.message);
-    if (promotion.state === "settled") {
-      const ownerProblem = await canonicalBindingProblem(client, deps.promotionRoot, promotion.record.epic, agentId);
-      if (ownerProblem) return answer("unknown", `The settled promotion binding does not match its native owner: ${ownerProblem}`);
+    // The legacy ADAM self-promotion shape is checked against its creation record before ownership is judged, so a
+    // failed binding gets the explicit reconciliation guidance below instead of the generic unknown refusal.
+    const legacyAdamClaim = first.labels?.epic !== undefined
+      && historicalPersonaProvenance(first.labels?.persona ?? "")?.recordShape === "adam-v1";
+    const ownerProblem = async () => promotion.state === "settled"
+      ? canonicalBindingProblem(client, deps.promotionRoot, promotion.record.epic, agentId) : null;
+    if (!legacyAdamClaim) {
+      const problem = await ownerProblem();
+      if (problem) return answer("unknown", `The settled promotion binding does not match its native owner: ${problem}`);
     }
     const direct = owner = takeoverAdapter(first);
     if (direct.adapter === "governed") return answer("refused", GOVERNED_ADAPTER_GAP);
@@ -1098,12 +1105,27 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     }
     let chat: Awaited<ReturnType<typeof chatFleet>> | undefined;
     let chatBinding: string | null = null;
+    let reconciledLabels: Record<string, string> | null = null;
     if (direct.createRequest) {
       let record;
       try { record = await deps.create.record(direct.createRequest); } catch (error) { return answer("unknown", `Its creation record could not be read: ${errorText(error)}.`); }
       if (record?.request.requestId !== direct.createRequest || record.outcome?.requestId !== direct.createRequest || record.outcome.agentId !== agentId || record.outcome.state !== "verified") return answer("refused", "Its creation record on this host does not name this session as verified, so its provenance cannot be verified.");
       const reconciled = await reconciledCreationReadback(deps.promotionRoot, record, first);
       if ("refused" in reconciled) return answer("refused", reconciled.refused);
+      reconciledLabels = reconciled.request.labels;
+      if (reconciled.legacySelfPromotion) {
+        const epic = reconciled.legacySelfPromotion.epic;
+        if (promotion.state !== "settled" || promotion.record.state !== "promoted" || promotion.record.agentId !== agentId || promotion.record.epic !== epic)
+          return answer("refused", `This legacy session's epic label and title.auto (${epic}) come from its old self-promotion rule and no authoritative canonical binding establishes ownership. Reconcile the legacy epic through supported promotion or handoff, or start a fresh bound lead; nothing was retired.`);
+        const bindingProblem = await canonicalBindingProblem(client, deps.promotionRoot, epic, agentId);
+        if (bindingProblem) return answer("refused", `Legacy epic ownership for ${epic} does not match its authoritative binding: ${bindingProblem} Reconcile canonical ownership before takeover; nothing was retired.`);
+        const ownership = await discoverCanonical(client, deps.promotionRoot, epic);
+        if (ownership.kind !== "one" || ownership.agent.id !== agentId) {
+          const detail = ownership.kind === "one" ? `another session (${ownership.agent.id}) is named as the canonical owner.`
+            : ownership.kind === "none" ? "no canonical owner was found." : ownership.message;
+          return answer("refused", `Legacy epic ownership for ${epic} is not exclusively established: ${detail} Reconcile canonical ownership before takeover; nothing was retired.`);
+        }
+      }
       created = hash(JSON.stringify([record, reconciled.request]));
       if (record.request.openingChat && !chosenRoute && promotion.state === "none") {
         if (!workspace.projectId || (record.request.projectId && record.request.projectId !== workspace.projectId))
@@ -1114,6 +1136,13 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
         if (previous && !isDeepStrictEqual(previous, chat.profile)) return answer("choose", "The original LSA profile changed. Choose a model.");
         if (previous || chat.associated) chatBinding = chat.profile.bindingKey;
       }
+    }
+    // A settled promotion binding must match its exact native owner; a legacy ADAM self-promotion was checked in
+    // its creation block with its own actionable recovery policy, and falls back to the generic refusal here when
+    // there is no creation record to check.
+    if (legacyAdamClaim) {
+      const problem = await ownerProblem();
+      if (problem) return answer("unknown", `The settled promotion binding does not match its native owner: ${problem}`);
     }
     // Auto follows the recorded/chosen configured chain. An explicit model is validated against the host snapshot.
     let recorded: string | null = null, choices: ProfileChoice[] | null = null, fleetCatalog: ConfiguredAccountCatalog | null = null;
@@ -1203,7 +1232,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     const selected = route.selected, labels = first.labels ?? {};
     let persona: { text: string; supported: boolean; version: string } | null = null;
     if (labels.persona !== undefined) {
-      const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id }, first.title ?? undefined);
+      const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id });
       if ("refused" in issued) return answer("refused", issued.refused);
       if (!issued.supported) return answer("refused", "This route only sends the role card as a bootstrap message. Instruction delivery and acceptance are not qualified for that profile, so this session cannot be taken over on it.");
       persona = issued;
@@ -1231,7 +1260,10 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       return answer("unknown", "Its wake-continuity receipt is stale or names another session or successor request. Nothing is retired.");
     if (direct.basis === "orchestrated" ? continuity.owner?.agentId !== direct.owner || continuity.owner.revision !== ownerRevision : continuity.owner !== null)
       return answer("refused", "Its continuity receipt does not confirm its current owner and binding revision. Nothing is retired.");
-    const carried = Object.fromEntries(CARRIED_LABELS.flatMap((key) => labels[key] === undefined ? [] : [[key, labels[key]!]]));
+    // A verified creation's successor curates only trusted protected scope and provenance; raw live labels are never
+    // copied. A session without creation provenance keeps the existing plain carry list unchanged.
+    const carried = reconciledLabels ? protectedLabels(reconciledLabels)
+      : Object.fromEntries(CARRIED_LABELS.flatMap((key) => labels[key] === undefined ? [] : [[key, labels[key]!]]));
     const recovered = promotion.state === "settled" ? promotion.record.epic : null;
     const bindingContext = recovered ? `\n\nKontor recovered canonical epic binding: ${recovered}. Treat this successor as the epic's canonical LSA; the promoted native origin is retained.` : "";
     const summaryPin: SummaryPin | null = saved ? { summaryId: saved.summaryId, revision: saved.revision } : null;

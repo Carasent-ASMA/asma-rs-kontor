@@ -43,10 +43,18 @@ function matchesSession(agent: PluginHookAgent | Agent, request: CreateRecord["r
   return !agent.background && agent.workspaceId === request.workspaceId && agent.provider === request.provider && agent.cwd === request.cwd;
 }
 
+/** Opening and automatic-topic chats keep the LSA chat identity; unrecorded scope, a non-LSA role or backgrounding refuses. */
+function chatEligible(agent: Agent | null | undefined, record: CreateRecord, agentId: string) {
+  return !!agent && agent.id === agentId && !agent.archivedAt && !agent.background
+    && agent.workspaceId === record.request.workspaceId && agent.cwd === record.request.cwd
+    && agent.labels?.[CREATE_REQUEST_LABEL] === record.request.requestId && agent.labels.role === "LSA"
+    && !agent.labels.epic && !agent.labels.ticket && !agent.labels.task;
+}
+
 function eligible(agent: Agent | null | undefined, record: CreateRecord, agentId: string) {
   return (record.request.openingChat === true || record.request.autoTopic === true) && record.outcome?.requestId === record.request.requestId && record.outcome?.agentId === agentId && record.outcome.state === "verified"
     && agent?.id === agentId && !agent.archivedAt && matchesSession(agent, record.request)
-    && agent.labels?.[CREATE_REQUEST_LABEL] === record.request.requestId && agent.labels.role === "LSA" && !agent.labels.epic && !agent.labels.ticket;
+    && chatEligible(agent, record, agentId);
 }
 
 function digest(value: unknown) {
@@ -115,6 +123,7 @@ function confirmation(record: CreateRecord, agentId: string, title: string) {
 export async function confirmedTitleRequest(root: string, record: CreateRecord, agent: Agent): Promise<CreateRecord["request"] | null> {
   const request = record.request;
   if (!request.openingChat && !request.autoTopic) return request;
+  if (!chatEligible(agent, record, agent.id)) return null;
   let receipt: string;
   try { receipt = await readFile(join(root, "topics", request.requestId + ".confirmed"), "utf8"); }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? request : null; }
@@ -137,6 +146,7 @@ export async function reconciledTitleRequest(root: string, record: CreateRecord,
   if (typeof agent.title !== "string" || titleProblem(agent.title)) return null;
   const current = agent.title;
   if (!request.openingChat && !request.autoTopic) return { ...request, title: current };
+  if (!chatEligible(agent, record, agent.id)) return null;
   if (request.labels[TITLE_AUTO_LABEL] !== request.title) return null;
   let receipt: string;
   try { receipt = await readFile(join(root, "topics", request.requestId + ".confirmed"), "utf8"); }

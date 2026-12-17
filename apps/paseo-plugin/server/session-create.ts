@@ -16,6 +16,7 @@ import { readConfig } from "./config";
 import { chatRoute, type ChatDefaults } from "./chat-route";
 import { contributeChatTitles, reconciledTitleRequest } from "./chat-title";
 import { parent } from "./labels";
+import { isProtectedLabel, protectedLabelDifference, protectedLabels } from "./label-match";
 import { canonicalLeadProblem } from "./session-canonical";
 import { readPinnedSummary, summaryStateRoot } from "./session-summaries";
 import { readProviderCatalog } from "./provider-catalog";
@@ -172,6 +173,37 @@ export function personaRevision(label: string): { kind: PersonaKind; previous: b
   }
   return null;
 }
+/**
+ * Exact historical lsa-ad-hoc template provenance, computed from the git blobs at the named commits.
+ * Only these issued label forms are recognized; unknown or crossed hashes stay refused. The 14974094 host
+ * always issued the supported label in the legacy ADAM workspace and never a bootstrap form.
+ */
+export type HistoricalPersonaProvenance = {
+  kind: "lsa-ad-hoc";
+  revision: string;
+  commit: string;
+  supportsBootstrap: boolean;
+  workspace: "ADHOC" | "ADAM";
+  recordShape: "adam-v1" | "role-v1" | "role-v2";
+};
+const HISTORICAL_PERSONAS: readonly HistoricalPersonaProvenance[] = [
+  { kind: "lsa-ad-hoc", revision: "c9784085c889", commit: "14974094", supportsBootstrap: false, workspace: "ADAM", recordShape: "adam-v1" },
+  { kind: "lsa-ad-hoc", revision: "79da7ff9c079", commit: "bc942520", supportsBootstrap: true, workspace: "ADHOC", recordShape: "role-v1" },
+  { kind: "lsa-ad-hoc", revision: "0b42ad887dd2", commit: "bf560440", supportsBootstrap: true, workspace: "ADHOC", recordShape: "role-v2" },
+];
+export function historicalPersonaProvenance(label: string): HistoricalPersonaProvenance | null {
+  for (const entry of HISTORICAL_PERSONAS) {
+    if (label === `kontor-lsa-adhoc@${entry.revision}` || (entry.supportsBootstrap && label === `kontor-lsa-adhoc+bootstrap@${entry.revision}`)) return entry;
+  }
+  return null;
+}
+function historicalRevisionLabelProblem(label: string): string | null {
+  for (const entry of HISTORICAL_PERSONAS) {
+    if (label.endsWith(`@${entry.revision}`))
+      return `This session's persona label does not match the historical ${entry.kind} revision ${entry.revision} that host issued.`;
+  }
+  return null;
+}
 /** The ad-hoc LSA persona, kept for readers of the previous single-persona contract. */
 export const PERSONA_VERSION = PERSONAS["lsa-ad-hoc"].version;
 const personaSupport = (provider: string) => PERSONA_PROVIDERS.includes(provider) ? "supported" as const : "unverified" as const;
@@ -182,13 +214,54 @@ export function personaFor(role: CreateRole, start: CreateStart): PersonaKind {
 export function personaPrompt(kind: PersonaKind, fields: { desk: string; workspace: string; workspaceId: string; topic: string; title: string; key: string | null }): string {
   return PERSONAS[kind].template.replace(/\{(desk|workspace|workspaceId|topic|title|key)\}/g, (_, name: keyof typeof fields) => fields[name] ?? "");
 }
+function reissueHistoricalPersona(
+  labels: Record<string, string>,
+  historical: HistoricalPersonaProvenance,
+  supported: boolean,
+  place: { desk: string; workspace: string; workspaceId: string },
+): { text: string; supported: boolean; version: string } | { refused: string } {
+  const refusal = "This session's historical persona fields no longer match the title, scope and workspace that revision issued, so its persona cannot be issued again unchanged.";
+  if (place.workspace.trim().toUpperCase() !== historical.workspace) return { refused: refusal };
+  if (historical.workspace === "ADAM" && (deskName(place.desk) ?? "").toUpperCase() !== "ADAM") return { refused: refusal };
+  const autoTitle = labels[TITLE_AUTO_LABEL] ?? "", parts = autoTitle.split(TITLE_SEPARATOR);
+  if (parts.length !== 3) return { refused: refusal };
+  const [role, scope, topic] = parts as [string, string, string];
+  if (role !== "LSA" || !topic || topicProblem(topic) || titleProblem(autoTitle)
+    || (labels.role !== undefined && labels.role !== "LSA")) return { refused: refusal };
+  const allowed = ["role", TITLE_AUTO_LABEL, "persona", CREATE_REQUEST_LABEL];
+  if (historical.recordShape === "adam-v1") {
+    if (scope === CREATE_SCOPE) {
+      if (autoTitle !== leadTitle("LSA", null, topic) || labels.epic !== undefined) return { refused: refusal };
+    } else {
+      if (!JIRA_KEY_PATTERN.test(scope) || autoTitle !== leadTitle("LSA", scope, topic) || labels.epic !== scope) return { refused: refusal };
+      allowed.push("epic");
+    }
+  } else {
+    if (scope !== CREATE_SCOPE || autoTitle !== leadTitle("LSA", null, topic) || labels.epic !== undefined) return { refused: refusal };
+  }
+  if (Object.keys(labels).some((key) => isProtectedLabel(key) && !allowed.includes(key)))
+    return { refused: "This historical session carries a protected label that revision never issued, so its persona cannot be issued again unchanged." };
+  const key = scope === CREATE_SCOPE ? null : scope;
+  return {
+    text: personaPrompt("lsa-ad-hoc", { ...place, topic, title: autoTitle, key }),
+    supported,
+    version: personaVersion("lsa-ad-hoc", supported),
+  };
+}
 /**
  * A New-session lead's persona, issued again for a takeover successor on `provider` in the same lead workspace.
  * Its kind comes from the persona label and its fields from the `title.auto` the session was created with. The
- * current revision and its known previous revision are upgraded to the current prompt; an unknown revision, or
- * fields that do not rebuild that title, refuse.
+ * current revision, its known previous revision and the exact historical lsa-ad-hoc revisions are upgraded to the
+ * current prompt; an unknown revision, or fields that do not rebuild that title, refuse. The live display title is
+ * never interpolated: the trusted title.auto (or validated historical structured title) is the only title in the
+ * issued instructions. The successor and review keep the operator's display title separately.
  */
-export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string }, observedTitle?: string): { text: string; supported: boolean; version: string } | { refused: string } {
+export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string }): { text: string; supported: boolean; version: string } | { refused: string } {
+  const supported = PERSONA_PROVIDERS.includes(provider);
+  const historical = historicalPersonaProvenance(labels.persona ?? "");
+  if (historical) return reissueHistoricalPersona(labels, historical, supported, place);
+  const historicalProblem = historicalRevisionLabelProblem(labels.persona ?? "");
+  if (historicalProblem) return { refused: historicalProblem };
   const issuedKind = personaRevision(labels.persona ?? "");
   if (!issuedKind) return { refused: "This session's persona is not a revision this host can reissue, so it cannot be issued again unchanged." };
   const kind = issuedKind.kind;
@@ -196,13 +269,11 @@ export function reissuePersona(labels: Record<string, string>, provider: string,
   const key = scope === CREATE_SCOPE ? null : scope ?? null, start: CreateStart = key ? "from-jira" : "ad-hoc";
   if (!CREATE_ROLES.includes(role) || !topic || leadTitle(role, key, topic) !== autoTitle || (role === "TPM" && start === "ad-hoc")
     || (labels.role !== undefined && labels.role !== role)
-    || personaFor(role, start) !== (kind === "lsa-chat" ? "lsa-ad-hoc" : kind) || leadWorkspaceName(role, start) !== place.workspace.toUpperCase())
+    || personaFor(role, start) !== (kind === "lsa-chat" ? "lsa-ad-hoc" : kind) || leadWorkspaceName(role, start) !== place.workspace.trim().toUpperCase())
     return { refused: "This session's persona fields no longer match its created title and lead workspace, so its persona cannot be issued again unchanged." };
-  const title = observedTitle === undefined ? autoTitle : observedTitle;
-  const titleIssue = titleProblem(title);
+  const titleIssue = titleProblem(autoTitle);
   if (titleIssue) return { refused: titleIssue };
-  const supported = PERSONA_PROVIDERS.includes(provider);
-  return { text: personaPrompt(kind, { ...place, topic, title, key }), supported, version: personaVersion(kind, supported) };
+  return { text: personaPrompt(kind, { ...place, topic, title: autoTitle, key }), supported, version: personaVersion(kind, supported) };
 }
 
 /** The persona text with no task: for an unverified provider it rides here, and a source summary always does. */
@@ -370,6 +441,10 @@ export function readbackDifferences(agent: Agent, request: CreateRecord["request
   if (agent.workspaceId !== request.workspaceId) differences.push("Placed outside the chosen workspace.");
   if (agent.cwd !== request.cwd) differences.push("Working directory differs from the chosen workspace.");
   for (const [key, value] of Object.entries(request.labels)) if (agent.labels?.[key] !== value) differences.push(`Label ${key} reads ${agent.labels?.[key] ?? "missing"}.`);
+  // Protected scope and provenance must be pinned in both directions; harmless host metadata is never authority.
+  for (const key of Object.keys(agent.labels ?? {}))
+    if (isProtectedLabel(key) && !Object.prototype.hasOwnProperty.call(request.labels, key))
+      differences.push(`Unexpected label ${key} reads ${agent.labels?.[key] ?? "missing"}.`);
   if (agent.provider !== request.provider) differences.push(`Provider reads ${agent.provider}.`);
   const model = agent.model ?? agent.runtimeInfo?.model ?? null;
   if (model !== request.model) differences.push(`Model reads ${model ?? "not reported yet"}.`);
@@ -386,15 +461,104 @@ export function readbackDifferences(agent: Agent, request: CreateRecord["request
 }
 
 const CREATION_MISMATCH = "This session no longer matches its verified creation record. Its owner must reconcile that before takeover.";
+const HISTORICAL_OUTCOME_KEYS = ["agentId", "checkedAt", "differences", "message", "persona", "requestId", "state", "title", "workspaceId"].sort();
+const ROLE_RECORD_KEYS = ["requestId", "title", "cwd", "workspaceId", "labels", "provider", "model", "effort", "modeId", "at"];
+const ADAM_RECORD_KEYS = ["requestId", "topic", "workspaceId", "provider", "model", "effort", "modeId", "title", "cwd", "labels", "at"];
+const ROLE_V2_OPTIONAL_KEYS = ["featureValues", "sourceSummary", "bootstrapPrompt"];
+
+/** Exact creation and receipt shape validation for an issued historical lsa-ad-hoc revision. */
+function historicalRecordProblem(record: CreateRecord, provenance: HistoricalPersonaProvenance, agentId: string): string | null {
+  const request = record.request, outcome = record.outcome;
+  if (!outcome || typeof outcome !== "object" || Object.keys(outcome).sort().join("\0") !== HISTORICAL_OUTCOME_KEYS.join("\0"))
+    return "Its historical creation outcome shape does not match the receipt this host issued.";
+  if (outcome.state !== "verified" || outcome.requestId !== request.requestId || outcome.agentId !== agentId
+    || outcome.title !== request.title || outcome.workspaceId !== request.workspaceId || !Array.isArray(outcome.differences) || outcome.differences.length
+    || outcome.persona !== (PERSONA_PROVIDERS.includes(request.provider) ? "supported" : "unverified"))
+    return "Its historical creation outcome does not match the verified receipt this host issued.";
+  const keys = Object.keys(request);
+  const allowed = provenance.recordShape === "adam-v1" ? ADAM_RECORD_KEYS
+    : provenance.recordShape === "role-v1" ? ROLE_RECORD_KEYS : [...ROLE_RECORD_KEYS, ...ROLE_V2_OPTIONAL_KEYS];
+  const required = provenance.recordShape === "adam-v1" ? ADAM_RECORD_KEYS : ROLE_RECORD_KEYS;
+  if (keys.some((key) => !allowed.includes(key)) || required.some((key) => !Object.prototype.hasOwnProperty.call(request, key))
+    || !request.labels || typeof request.labels !== "object" || Array.isArray(request.labels)
+    || Object.values(request.labels).some((value) => typeof value !== "string"))
+    return "Its historical creation request shape does not match the record this host issued.";
+  if (provenance.recordShape === "role-v2") {
+    if (request.featureValues !== undefined && !featureValuesSchema.safeParse(request.featureValues).success)
+      return "Its historical creation feature settings do not match the record this host issued.";
+    if (request.bootstrapPrompt !== undefined && typeof request.bootstrapPrompt !== "string")
+      return "Its historical saved-summary receipt is incomplete.";
+    if (request.sourceSummary !== undefined && (!summaryPinSchema.safeParse(request.sourceSummary).success || typeof request.bootstrapPrompt !== "string"))
+      return "Its historical saved-summary receipt is incomplete.";
+  }
+  const labels = request.labels, persona = labels.persona ?? "";
+  const expectedPersona = `kontor-lsa-adhoc${provenance.recordShape !== "adam-v1" && !PERSONA_PROVIDERS.includes(request.provider) ? "+bootstrap" : ""}@${provenance.revision}`;
+  if (persona !== expectedPersona)
+    return "Its historical persona label does not match the provider revision this host issued.";
+  const auto = labels[TITLE_AUTO_LABEL] ?? "", parts = auto.split(TITLE_SEPARATOR);
+  if (parts.length !== 3 || parts[0] !== "LSA" || parts[1] !== CREATE_SCOPE || !parts[2] || topicProblem(parts[2]) || auto !== leadTitle("LSA", null, parts[2]))
+    return "Its historical creation title.auto is not the ADHOC LSA title that revision issued.";
+  if (provenance.recordShape === "adam-v1" && (typeof request.topic !== "string" || request.topic !== parts[2]))
+    return "Its historical creation topic does not match the title that revision issued.";
+  const expected = { role: "LSA", [TITLE_AUTO_LABEL]: auto, persona, [CREATE_REQUEST_LABEL]: request.requestId };
+  if (protectedLabelDifference(labels, expected))
+    return "Its historical creation labels do not match the scope and provenance that revision issued.";
+  return null;
+}
+function keyedHistoricalAuto(labels: Record<string, string>): { key: string; topic: string; autoTitle: string } | null {
+  const autoTitle = labels[TITLE_AUTO_LABEL] ?? "", parts = autoTitle.split(TITLE_SEPARATOR);
+  if (parts.length !== 3) return null;
+  const [role, key, topic] = parts as [string, string, string];
+  if (role !== "LSA" || !key || !JIRA_KEY_PATTERN.test(key) || !topic || topicProblem(topic) || titleProblem(autoTitle)
+    || leadTitle("LSA", key, topic) !== autoTitle) return null;
+  return { key, topic, autoTitle };
+}
+export type ReconciledCreation = {
+  request: CreateRecord["request"];
+  historical?: HistoricalPersonaProvenance;
+  /** The 14974094 self-promotion shape: raw labels/titles are a claim only, never authoritative ownership. */
+  legacySelfPromotion?: { revision: "c9784085c889"; epic: string; autoTitle: string };
+};
 /**
  * Reconciles a verified creation record for a supported takeover readback. Only the operator's current title
  * and the session's current runtime route are mutable; workspace, checkout, creation labels (title.auto, role,
- * persona and request), parent, archived state and record identity stay exact. The returned request carries the
- * observed values so the caller can pin them into the review and revalidate them before any effect.
+ * persona and request), parent, archived state and record identity stay exact. The one historical exception is
+ * the 14974094 self-promotion shape (epic label plus matching keyed title.auto), which is returned as an
+ * unverified claim for the caller to establish from authoritative canonical ownership. The returned request
+ * carries the observed values so the caller can pin them into the review and revalidate them before any effect.
  */
-export async function reconciledCreationReadback(root: string, record: CreateRecord, agent: Agent): Promise<{ request: CreateRecord["request"] } | { refused: string }> {
+export async function reconciledCreationReadback(root: string, record: CreateRecord, agent: Agent): Promise<ReconciledCreation | { refused: string }> {
+  if (Object.keys(record.request).some(isProtectedLabel))
+    return { refused: `${CREATION_MISMATCH} Its provenance carries an unexpected protected field.` };
+  const personaLabel = record.request.labels.persona ?? "";
+  const provenance = historicalPersonaProvenance(personaLabel) ?? undefined;
+  if (!provenance) {
+    const historicalProblem = historicalRevisionLabelProblem(personaLabel);
+    if (historicalProblem) return { refused: `${CREATION_MISMATCH} ${historicalProblem}` };
+  }
+  if (provenance) {
+    const problem = historicalRecordProblem(record, provenance, agent.id);
+    if (problem) return { refused: `${CREATION_MISMATCH} ${problem}` };
+  }
+  if (Object.prototype.hasOwnProperty.call(record.request, "topic") && provenance?.recordShape !== "adam-v1")
+    return { refused: `${CREATION_MISMATCH} Its legacy creation record shape is not a supported historical receipt.` };
   const titled = await reconciledTitleRequest(root, record, agent);
   if (!titled) return { refused: CREATION_MISMATCH };
+  let expectedLabels = titled.labels;
+  let legacySelfPromotion: ReconciledCreation["legacySelfPromotion"];
+  if (provenance?.recordShape === "adam-v1") {
+    const recordLabels = record.request.labels, recordProtected = protectedLabels(recordLabels);
+    if (protectedLabelDifference(agent.labels, recordProtected) !== null) {
+      const keyed = keyedHistoricalAuto(agent.labels ?? {});
+      const transformed = keyed ? { ...recordProtected, [TITLE_AUTO_LABEL]: keyed.autoTitle, epic: keyed.key } : null;
+      if (!keyed || !transformed || agent.labels?.role !== "LSA" || agent.labels?.epic !== keyed.key
+        || agent.labels?.persona !== recordLabels.persona || agent.labels?.[CREATE_REQUEST_LABEL] !== record.request.requestId
+        || protectedLabelDifference(agent.labels, transformed) !== null)
+        return { refused: `${CREATION_MISMATCH} Its legacy scope labels do not match its verified creation record; reconcile them before takeover.` };
+      legacySelfPromotion = { revision: "c9784085c889", epic: keyed.key, autoTitle: keyed.autoTitle };
+      expectedLabels = { ...recordLabels, [TITLE_AUTO_LABEL]: keyed.autoTitle, epic: keyed.key };
+    }
+  }
   const provider = typeof agent.provider === "string" && agent.provider.trim() ? agent.provider : null;
   const rawModel = agent.model ?? agent.runtimeInfo?.model ?? null;
   const model = typeof rawModel === "string" && rawModel.trim() ? rawModel : null;
@@ -407,9 +571,9 @@ export async function reconciledCreationReadback(root: string, record: CreateRec
   if (parent(agent) !== expectedParent)
     return { refused: `${CREATION_MISMATCH} Its parent or supervisor changed.` };
   const { featureValues: _featureValues, ...base } = titled;
-  const reconciled: CreateRecord["request"] = { ...base, provider, model, modeId: mode, effort };
+  const reconciled: CreateRecord["request"] = { ...base, labels: expectedLabels, provider, model, modeId: mode, effort };
   if (readbackDifferences(agent, reconciled).length) return { refused: CREATION_MISMATCH };
-  return { request: reconciled };
+  return { request: reconciled, ...(provenance ? { historical: provenance } : {}), ...(legacySelfPromotion ? { legacySelfPromotion } : {}) };
 }
 
 /** The select and toggle settings the host lists for one model in a checkout; a failed read is a problem, never an empty list. */
