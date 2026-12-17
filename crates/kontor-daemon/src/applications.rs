@@ -18737,7 +18737,7 @@ fn default_model_for_provider(provider: &str) -> Option<&'static str> {
 /// account-before-rung walk itself. A refusal must remain a refusal at every
 /// caller; falling back to an unpinned primary would bypass admission.
 fn resolve_chain_placement(
-    adapter: &dyn RuntimeAdapter,
+    adapter: &(impl ProviderAvailability + ?Sized),
     rungs: &[ModelRung],
     seat: kontor_scheduler::headroom::SeatClass,
     quota: &QuotaOutlook<'_>,
@@ -18771,7 +18771,7 @@ fn resolve_chain_placement(
 /// carried through unchanged. This is the only filter: the choice is then the
 /// shared resolver's or the shared allocator's.
 fn quota_eligibility(
-    adapter: &dyn RuntimeAdapter,
+    adapter: &(impl ProviderAvailability + ?Sized),
     rungs: &[ModelRung],
     seat: kontor_scheduler::headroom::SeatClass,
     quota: &QuotaOutlook<'_>,
@@ -18823,7 +18823,7 @@ struct FleetPlacement {
 /// every route the vendor rule leaves and, under an account pin, only the
 /// aliases the pin selects.
 fn place_fleet_routes(
-    adapter: &dyn RuntimeAdapter,
+    adapter: &(impl ProviderAvailability + ?Sized),
     resolution: &kontor_fleet::FleetResolution,
     excluded_vendors: &BTreeSet<String>,
     seat: kontor_scheduler::headroom::SeatClass,
@@ -18906,7 +18906,7 @@ fn place_fleet_routes(
 /// through the shared resolver under an explicit eligibility, the template
 /// path through the unchanged headroom walk.
 fn place_declared_rungs(
-    adapter: &dyn RuntimeAdapter,
+    adapter: &(impl ProviderAvailability + ?Sized),
     declared: &crate::fleet::DeclaredRungs,
     quota: &QuotaOutlook<'_>,
 ) -> kontor_core::DomainResult<(
@@ -18952,30 +18952,210 @@ fn review_wait(
 ) -> serde_json::Value {
     const SHOWN: usize = 16;
     serde_json::json!({
-        "schema_version": 1,
-        "operator_fill": operator_fill,
-        "refusal": refusal,
-        "resume": resume,
-        "policy_hash": declared
-            .and_then(|declared| declared.fleet.as_ref())
-            .map(|bound| bound.snapshot.hash().to_string()),
-        "declared_count": declared.map(|declared| declared.rungs.len()),
-        "declared": declared.map(|declared| {
-            declared
-                .rungs
+    "schema_version": 1,
+    "operator_fill": operator_fill,
+    "refusal": refusal,
+    "resume": resume,
+    "policy_hash": declared
+        .and_then(|declared| declared.fleet.as_ref())
+        .map(|bound| bound.snapshot.hash().to_string()),
+    "declared_count": declared.map(|declared| declared.rungs.len()),
+    "declared": declared.map(|declared| {
+        declared
+            .rungs
+            .iter()
+            .take(SHOWN)
+            .map(|rung| serde_json::json!({
+                "provider": rung.provider.0,
+                "model": rung.model.0,
+                "effort": rung.effort.map(|effort| effort.as_str()),
+            }))
+            .collect::<Vec<_>>()
+    }),
+    "excluded_vendors": declared
+        .and_then(|declared| declared.fleet.as_ref())
+                    .map(|bound| bound.excluded_vendors.iter().take(SHOWN).collect::<Vec<_>>()),
+            })
+}
+
+/// The one question placement asks about providers; the real resolvers take
+/// it generically so a review read observes their own answers.
+trait ProviderAvailability {
+    fn provider_available(&self, provider: &str) -> bool;
+}
+
+impl ProviderAvailability for dyn RuntimeAdapter + '_ {
+    fn provider_available(&self, provider: &str) -> bool {
+        RuntimeAdapter::provider_available(self, provider)
+    }
+}
+
+/// Availability as one review read observed it: each provider is asked once,
+/// in walk order, and every later question in that read, from the walk or its
+/// classification, gets the same answer.
+struct ObservedAvailability<'a> {
+    ask: &'a dyn Fn(&str) -> bool,
+    seen: std::cell::RefCell<Vec<(String, bool)>>,
+}
+
+impl ObservedAvailability<'_> {
+    /// The answer this read already observed for `provider`, asking nothing.
+    fn answer(&self, provider: &str) -> Option<bool> {
+        self.seen
+            .borrow()
+            .iter()
+            .find(|(name, _)| name == provider)
+            .map(|(_, up)| *up)
+    }
+}
+
+impl ProviderAvailability for ObservedAvailability<'_> {
+    fn provider_available(&self, provider: &str) -> bool {
+        let known = self
+            .seen
+            .borrow()
+            .iter()
+            .find(|(name, _)| name == provider)
+            .map(|(_, up)| *up);
+        known.unwrap_or_else(|| {
+            let up = (self.ask)(provider);
+            self.seen.borrow_mut().push((provider.to_owned(), up));
+            up
+        })
+    }
+}
+
+/// The digest of every input one review placement read decided from, in walk
+/// order: walked rungs, fleet routes, vendors, policy hash and exclusions, the
+/// pin, candidate accounts and their providers, the availability the walk
+/// observed, each applicable quota row in full, and headroom and freshness.
+/// It holds no reading time, display bound or secret.
+fn review_digest(
+    declared: &crate::fleet::DeclaredRungs,
+    quota: &QuotaOutlook<'_>,
+    observed: &ObservedAvailability<'_>,
+) -> String {
+    let rung = |rung: &ModelRung| {
+        serde_json::json!([
+            rung.provider.0,
+            rung.model.0,
+            rung.effort.map(|effort| effort.as_str())
+        ])
+    };
+    let rungs: Vec<ModelRung> = match declared.fleet.as_ref() {
+        Some(bound) => bound
+            .resolution
+            .routes
+            .iter()
+            .map(|route| route.rung.clone())
+            .collect(),
+        None => quota
+            .effective_rungs(&declared.rungs)
+            .unwrap_or_else(|_| declared.rungs.clone()),
+    };
+    let (candidates, providers) = walked_inputs(declared, quota);
+    let rows: Vec<serde_json::Value> = providers
+        .iter()
+        .flat_map(|provider| {
+            candidates
                 .iter()
-                .take(SHOWN)
-                .map(|rung| serde_json::json!({
-                    "provider": rung.provider.0,
-                    "model": rung.model.0,
-                    "effort": rung.effort.map(|effort| effort.as_str()),
-                }))
-                .collect::<Vec<_>>()
-        }),
-        "excluded_vendors": declared
-            .and_then(|declared| declared.fleet.as_ref())
-            .map(|bound| bound.excluded_vendors.iter().take(SHOWN).collect::<Vec<_>>()),
-    })
+                .filter(move |account| account.selectable_providers.contains(provider))
+                .map(move |account| {
+                    serde_json::to_value(quota.states.iter().find(|row| {
+                        row.account_profile_id == account.account_profile_id
+                            && &row.provider == provider
+                    }))
+                    .unwrap_or_default()
+                })
+        })
+        .collect();
+    let inputs = serde_json::json!({
+        "walk": rungs.iter().map(rung).collect::<Vec<_>>(),
+        "declared": declared.rungs.iter().map(rung).collect::<Vec<_>>(),
+        "fleet": declared.fleet.as_ref().map(|bound| serde_json::json!({
+            "policy_hash": bound.snapshot.hash().to_string(),
+            "vendors": bound.resolution.routes.iter().map(|route| route.vendor.clone()).collect::<Vec<_>>(),
+            "excluded_vendors": bound.excluded_vendors,
+        })),
+        "pin": quota.account,
+        "candidates": candidates
+            .iter()
+            .map(|account| serde_json::json!([account.account_profile_id, account.selectable_providers]))
+            .collect::<Vec<_>>(),
+                "availability": providers
+                    .iter()
+                    .map(|provider| (provider, observed.answer(provider)))
+                    .collect::<Vec<_>>(),
+        "quota": rows,
+        "headroom": quota.headroom,
+        "freshness_seconds": quota.freshness.as_secs(),
+    });
+    ContentHash::of(inputs.to_string().as_bytes()).to_string()
+}
+
+/// What a review walk actually weighs: its candidate accounts in headroom
+/// order, and the distinct providers it may place on in declared order. For a
+/// fleet chain these are the resolution routes the vendor rule and the account
+/// pin leave, filtered as `place_fleet_routes` does; for a template chain, its
+/// pin-mapped rungs. No other alternative's availability or quota counts.
+fn walked_inputs(
+    declared: &crate::fleet::DeclaredRungs,
+    quota: &QuotaOutlook<'_>,
+) -> (
+    Vec<kontor_scheduler::headroom::EligibleAccount>,
+    Vec<String>,
+) {
+    let rungs: Vec<ModelRung> = match declared.fleet.as_ref() {
+        Some(bound) => bound
+            .resolution
+            .routes
+            .iter()
+            .map(|route| route.rung.clone())
+            .collect(),
+        None => quota
+            .effective_rungs(&declared.rungs)
+            .unwrap_or_else(|_| declared.rungs.clone()),
+    };
+    let mut candidates = quota.candidates(&rungs);
+    candidates.sort_by_key(|account| account.account_profile_id);
+    let pinned = quota
+        .account
+        .and(candidates.first())
+        .map(|pin| &pin.selectable_providers)
+        .filter(|aliases| !aliases.is_empty());
+    let walked: Vec<&ModelRung> = match declared.fleet.as_ref() {
+        Some(bound) => bound
+            .resolution
+            .routes
+            .iter()
+            .filter(|route| {
+                !bound.excluded_vendors.contains(&route.vendor)
+                    && pinned.is_none_or(|aliases| aliases.contains(&route.rung.provider.0))
+            })
+            .map(|route| &route.rung)
+            .collect(),
+        None => rungs.iter().collect(),
+    };
+    let mut providers: Vec<String> = Vec::new();
+    for rung in walked {
+        if !providers.contains(&rung.provider.0) {
+            providers.push(rung.provider.0.clone());
+        }
+    }
+    (candidates, providers)
+}
+
+/// The immutable evidence an owed review stands on: the digest of the full
+/// frozen team snapshot, and the source turn's id, agent run and settled
+/// evidence digest. `None` when the snapshot cannot be serialized.
+fn review_frozen(snapshot: &TeamRunSnapshot, turn: &SettledTurn) -> Option<serde_json::Value> {
+    let bytes = serde_json::to_vec(snapshot).ok()?;
+    Some(serde_json::json!({
+        "team_snapshot": ContentHash::of(&bytes).to_string(),
+        "source_turn_id": turn.id.to_string(),
+        "source_agent_run_id": turn.agent_run_id.to_string(),
+        "source_evidence_hash": turn.evidence_hash.to_string(),
+    }))
 }
 
 /// The class and resume condition of a placement that admitted nothing, read
@@ -18987,31 +19167,24 @@ fn review_wait(
 /// whose provider the adapter reports unavailable is counted apart and waits
 /// on fresh availability evidence.
 fn quota_refusal(
-    adapter: &dyn RuntimeAdapter,
+    observed: &ObservedAvailability<'_>,
     declared: &crate::fleet::DeclaredRungs,
     quota: &QuotaOutlook<'_>,
     placement: &kontor_scheduler::headroom::Placement,
 ) -> (&'static str, serde_json::Value) {
     use kontor_core::spec::ProviderQuotaKind;
     use kontor_scheduler::headroom::Placement;
-    // The rungs `place_declared_rungs` walked: a fleet walk takes the declared
-    // routes, a template chain its pin-mapped effective rungs.
-    let rungs = if declared.fleet.is_some() {
-        declared.rungs.clone()
-    } else {
-        quota
-            .effective_rungs(&declared.rungs)
-            .unwrap_or_else(|_| declared.rungs.clone())
-    };
-    let candidates = quota.candidates(&rungs);
+    let (candidates, providers) = walked_inputs(declared, quota);
     let (mut pairs, mut unavailable, mut unproven, mut drained, mut credit, mut reset) =
         (0_u32, 0_u32, 0_u32, 0_u32, 0_u32, 0_u32);
     let mut digests = BTreeSet::new();
-    for rung in &rungs {
-        let provider = rung.provider.0.as_str();
-        // Read once per rung, as the walk reads it; the shared resolver does
-        // not return its own answer.
-        let available = adapter.provider_available(provider);
+    for provider in &providers {
+        let provider = provider.as_str();
+        // Only eligible providers the walk itself asked about count; one it
+        // never reached adds none.
+        let Some(available) = observed.answer(provider) else {
+            continue;
+        };
         for account in candidates
             .iter()
             .filter(|account| account.selectable_providers.contains(provider))
@@ -37296,8 +37469,25 @@ impl ApplicationOperations for Services {
         if let Some(route) = request.model_route.as_ref() {
             intent_document["model_route"] = serde_json::json!(route);
         }
+        // Consent binds the declared placement only, and is part of the
+        // canonical intent, so a key replays only under the same consent.
+        if let Some(mandate) = request.review_mandate.as_ref() {
+            if request.model_route.is_some() {
+                return Err(self.deny(
+                    ApiErrorCode::InvalidRequest,
+                    "a review mandate binds the declared placement, never a named route",
+                ));
+            }
+            intent_document["review_mandate"] = serde_json::json!({
+                "settled_turn_id": mandate.settled_turn_id,
+                "message_id": mandate.message_id,
+                "execution_authorization_id": mandate.execution_authorization_id,
+                "expires_at": mandate.expires_at,
+            });
+        }
         let intent = self.intent(&intent_document)?;
-        let already_recorded = self.replayed(key, &intent, Some(&target))?.is_some();
+        let original = self.replayed(key, &intent, Some(&target))?;
+        let already_recorded = original.is_some();
         // A launch attempt the slot's current leaf recorded, or may have sent
         // without a record, is settled from that record alone, before today's
         // placement, route, quota, charge or binding is read. An administrative
@@ -37308,6 +37498,12 @@ impl ApplicationOperations for Services {
         let bound = self
             .current_delivery_role_leaf(project_id, team_run_id, slot.id.as_role_key())?
             .is_some_and(|run| run.binding.is_some());
+        if bound && !already_recorded && request.review_mandate.is_some() {
+            return Err(self.deny(
+                ApiErrorCode::RevisionConflict,
+                "a review mandate cannot attach to a seat that is already bound",
+            ));
+        }
         let receipt_id;
         let applied;
         if bound {
@@ -37512,6 +37708,21 @@ impl ApplicationOperations for Services {
                     "the slot's queued run already claims a different provider account",
                 ));
             }
+            // A mandate's same-key follow-up only reassesses and answers with a
+            // held comparison. It never retries, prepares or contacts anything,
+            // even after a lost reply.
+            if let Some(original) = original
+                .as_ref()
+                .filter(|_| request.review_mandate.is_some())
+            {
+                return Err(
+                    match self.assess_review_mandate(
+                        &team, epic_id, &template, &slot.id, &admitted, &adapter, original, request,
+                    ) {
+                        Ok(held) | Err(held) => held,
+                    },
+                );
+            }
             // The placement is proved *before* the receipt exists.
             //
             // Recording first and proving afterwards leaves a durable receipt
@@ -37533,7 +37744,7 @@ impl ApplicationOperations for Services {
             // The qualification history is read before the fill receipt
             // exists, so a failed read refuses with the key unspent. A fill
             // whose receipt already existed reads nothing new.
-            let review_candidate = !already_recorded
+            let review_row = if !already_recorded
                 && owed_by_dispatch
                 && adoption.is_none()
                 && route_override.is_none()
@@ -37541,7 +37752,28 @@ impl ApplicationOperations for Services {
                     .with_store(|store| store.list_agent_runs_for_team_run(project_id, team_run_id))
                     .map_err(|error| self.refuse(&error))?
                     .iter()
-                    .all(|row| row.role != *slot.id.as_role_key());
+                    .all(|row| row.role != *slot.id.as_role_key())
+            {
+                self.owed_review_row(project_id, team_run_id, task.id, &template, &slot.id)?
+            } else {
+                None
+            };
+            // Consent binds only what this new fill proves now; any missing
+            // fact refuses it with the key unspent.
+            let mandate = self.review_mandate(
+                project_id,
+                epic_id,
+                task.id,
+                &admitted,
+                review_row.as_ref().map(|(row, _)| row),
+                request,
+            )?;
+            if request.review_mandate.is_some() && mandate.is_none() {
+                return Err(self.deny(
+                                ApiErrorCode::RevisionConflict,
+                                "the review mandate does not bind this slot's sole owed handoff under the live original execution grant",
+                            ));
+            }
             let (recorded, fresh) = self.record_classified(
                 key,
                 project_id,
@@ -37565,9 +37797,16 @@ impl ApplicationOperations for Services {
             // Only a fresh owed review seat that a genuinely new operator fill
             // reaches may record a wait: never a replayed fill, an adoption, a
             // named route, or a slot that ever held a run in this team run.
-            let review = (fresh && review_candidate).then(|| {
+            let review = review_row.filter(|_| fresh).map(|(row, turn)| {
                 serde_json::json!({
-                    "receipt_id": receipt_id.to_string(),
+                                "frozen": review_frozen(&team.snapshot, &turn),
+                                "intent_hash": intent.hash().to_string(),
+                                "handoff": {
+                                    "settled_turn_id": row.settled_turn_id.to_string(),
+                                    "message_id": row.message_id,
+                                },
+                                "mandate": mandate,
+                                "receipt_id": receipt_id.to_string(),
                     "task_id": task.id,
                     "role_slot_id": slot.id,
                     "epic_revision": epic.revision,
@@ -44867,21 +45106,19 @@ impl Services {
     /// Every error is returned only after the intent is recorded. Selection
     /// and errors are the ordinary declared path's: one
     /// `place_declared_rungs` result, mapped as every freeze is.
+    #[allow(clippy::too_many_arguments)]
     fn review_placement(
         &self,
-        seating: &Seating<'_>,
+        digest: &mut Option<String>,
+        project_id: ProjectId,
+        team_run_id: TeamRunId,
+        admitted: &AdmittedCandidate,
+        adapter: &std::sync::Arc<dyn RuntimeAdapter>,
         slot: &RoleSlotId,
         operator_fill: &serde_json::Value,
         wait: &mut Option<serde_json::Value>,
     ) -> Result<DeclaredChoice, ApiError> {
-        let Seating {
-            project_id,
-            admitted,
-            team_run_id,
-            adapter,
-            now,
-            ..
-        } = *seating;
+        let now = kontor_api::now();
         let state = self.state()?;
         let team = state
             .with_store(|store| store.get_team_run(project_id, team_run_id))
@@ -44936,19 +45173,29 @@ impl Services {
             freshness: jiff::SignedDuration::from_secs(state.evidence_window_seconds()),
             now,
         };
-        let (placement, eligibility) =
-            match place_declared_rungs(adapter.as_ref(), &declared, &quota) {
-                Ok(placed) => placed,
-                Err(error) => {
-                    *wait = Some(review_wait(
-                        operator_fill,
-                        "placement_unresolved",
-                        serde_json::json!({"condition": "placement_evidence"}),
-                        Some(&declared),
-                    ));
-                    return Err(self.refuse_domain(&error));
-                }
-            };
+        let ask = |provider: &str| adapter.provider_available(provider);
+        let observed = ObservedAvailability {
+            ask: &ask,
+            seen: std::cell::RefCell::default(),
+        };
+        let placed = place_declared_rungs(&observed, &declared, &quota);
+        // The digest of what this walk decided from, admit or refuse.
+        let decided = review_digest(&declared, &quota, &observed);
+        *digest = Some(decided.clone());
+        let (placement, eligibility) = match placed {
+            Ok(placed) => placed,
+            Err(error) => {
+                let mut record = review_wait(
+                    operator_fill,
+                    "placement_unresolved",
+                    serde_json::json!({"condition": "placement_evidence"}),
+                    Some(&declared),
+                );
+                record["decision_digest"] = decided.into();
+                *wait = Some(record);
+                return Err(self.refuse_domain(&error));
+            }
+        };
         match admitted_placement(&placement) {
             Ok((rung, account)) => Ok((
                 rung,
@@ -44956,12 +45203,238 @@ impl Services {
                 Some((declared, eligibility)),
             )),
             Err(error) => {
-                let (refusal, resume) =
-                    quota_refusal(adapter.as_ref(), &declared, &quota, &placement);
-                *wait = Some(review_wait(operator_fill, refusal, resume, Some(&declared)));
+                let (refusal, resume) = quota_refusal(&observed, &declared, &quota, &placement);
+                let mut record = review_wait(operator_fill, refusal, resume, Some(&declared));
+                record["decision_digest"] = decided.into();
+                *wait = Some(record);
                 Err(self.refuse_domain(&error))
             }
         }
+    }
+
+    /// The one undispatched, targetless row owing this frozen gate-capable
+    /// slot its review: the slot's sole frozen handoff, derived by a settled
+    /// turn of that handoff's source slot in this team run and task, with no
+    /// other row for the slot. `None` when missing or ambiguous. Reads only.
+    fn owed_review_row(
+        &self,
+        project_id: ProjectId,
+        team_run_id: TeamRunId,
+        task_id: TaskId,
+        template: &kontor_teams::spec::TeamTemplateSpec,
+        slot: &RoleSlotId,
+    ) -> Result<Option<(TurnDispatch, SettledTurn)>, ApiError> {
+        let mut handoffs = template
+            .handoffs
+            .iter()
+            .filter(|handoff| &handoff.to_slot == slot);
+        let (Some(handoff), None) = (handoffs.next(), handoffs.next()) else {
+            return Ok(None);
+        };
+        if template
+            .slot(slot)
+            .is_none_or(|seat| seat.may_evaluate.is_empty())
+        {
+            return Ok(None);
+        }
+        let state = self.state()?;
+        let mut rows = state
+            .with_store(|store| store.list_turn_dispatches(project_id))
+            .map_err(|error| self.refuse(&error))?
+            .into_iter()
+            .filter(|row| row.team_run_id == team_run_id && &row.to_role_slot_id == slot);
+        let (Some(row), None) = (rows.next(), rows.next()) else {
+            return Ok(None);
+        };
+        if row.dispatched || row.target_agent_run.is_some() {
+            return Ok(None);
+        }
+        let source = state
+            .with_store(|store| store.list_settled_turns(project_id, task_id))
+            .map_err(|error| self.refuse(&error))?
+            .into_iter()
+            .find(|turn| {
+                turn.id == row.settled_turn_id
+                    && turn.task_id == task_id
+                    && turn.team_run_id == team_run_id
+                    && turn.role_slot_id == handoff.from_slot
+            });
+        Ok(source.map(|turn| (row, turn)))
+    }
+
+    /// The binding a request's review mandate names when every fact still
+    /// holds: the exact owed row, the root admission's own active grant arming
+    /// now and at expiry with effects allowed, and a future expiry. `None`
+    /// otherwise. Reads only; it authorizes nothing.
+    fn review_mandate(
+        &self,
+        project_id: ProjectId,
+        epic_id: kontor_core::id::MiniProjectId,
+        task_id: TaskId,
+        admitted: &AdmittedCandidate,
+        row: Option<&TurnDispatch>,
+        request: &FillTeamRunSeatRequest,
+    ) -> Result<Option<serde_json::Value>, ApiError> {
+        let (Some(mandate), Some(row)) = (request.review_mandate.as_ref(), row) else {
+            return Ok(None);
+        };
+        let now = kontor_api::now();
+        if row.settled_turn_id.to_string() != mandate.settled_turn_id
+            || row.message_id != mandate.message_id
+            || mandate.expires_at <= now
+        {
+            return Ok(None);
+        }
+        // Only the root admission's own grant can be named.
+        let Some(grant) = admitted
+            .authorization_id
+            .as_ref()
+            .filter(|grant| grant.to_string() == mandate.execution_authorization_id)
+        else {
+            return Ok(None);
+        };
+        let state = self.state()?;
+        let armed = state
+            .with_store(|store| store.list_execution_authorizations(project_id))
+            .map_err(|error| self.refuse(&error))?
+            .0
+            .into_iter()
+            .any(|evidence| {
+                evidence.id == *grant
+                    && evidence.arms(project_id, Some(epic_id), task_id, now)
+                    && evidence.arms(project_id, Some(epic_id), task_id, mandate.expires_at)
+                    && evidence.budget.allows_effects()
+            });
+        // The stored original grant, unrevoked, in full: window, scope,
+        // selection, concurrency, budget, receipt and owner.
+        let stored = state
+            .with_store(|store| store.list_authorizations(project_id))
+            .map_err(|error| self.refuse(&error))?
+            .into_iter()
+            .find(|stored| {
+                stored.authorization.id == *grant
+                    && stored.authorization.project_id == project_id
+                    && stored.revocation.is_none()
+            });
+        Ok(stored.filter(|_| armed).map(|stored| {
+            serde_json::json!({
+                "schema_version": 1,
+                "effect": "none",
+                "settled_turn_id": mandate.settled_turn_id,
+                "message_id": mandate.message_id,
+                "execution_authorization_id": mandate.execution_authorization_id,
+                "expires_at": mandate.expires_at,
+                "grant": stored.authorization,
+            })
+        }))
+    }
+
+    /// The held comparison a review mandate's same-key follow-up gets: the
+    /// first fill must still hold the seat's undispatched launch intent, the
+    /// same owed row and live grant must still bind, and the placement is read
+    /// again through the real resolver. Unchanged, changed or inert, it is
+    /// always an error and never an effect.
+    #[allow(clippy::too_many_arguments)]
+    fn assess_review_mandate(
+        &self,
+        team: &kontor_core::repository::TeamRun,
+        epic_id: kontor_core::id::MiniProjectId,
+        template: &kontor_teams::spec::TeamTemplateSpec,
+        slot: &RoleSlotId,
+        admitted: &AdmittedCandidate,
+        adapter: &std::sync::Arc<dyn RuntimeAdapter>,
+        fill: &kontor_core::receipt::CommandReceipt,
+        request: &FillTeamRunSeatRequest,
+    ) -> Result<ApiError, ApiError> {
+        let state = self.state()?;
+        let (project_id, team_run_id) = (team.project_id, team.id);
+        let inert = || {
+            self.deny(
+                        ApiErrorCode::RevisionConflict,
+                        "the review mandate is inert: its first fill, sole owed handoff or live original grant no longer holds",
+                    )
+        };
+        let Some(leaf) = self
+            .current_delivery_role_leaf(project_id, team_run_id, slot.as_role_key())?
+            .filter(|run| run.binding.is_none() && run.terminal.is_none())
+        else {
+            return Ok(inert());
+        };
+        let launch_key = IdempotencyKey::parse(&format!("launch-run-{}", leaf.id))
+            .map_err(|error| self.refuse_domain(&error))?;
+        let Some(receipt) = state
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .map_err(|error| self.refuse(&error))?
+        else {
+            return Ok(inert());
+        };
+        let undispatched = matches!(
+            state
+                .with_store(|store| store.classify_command_recovery(project_id, receipt.id))
+                .map_err(|error| self.refuse(&error))?,
+            kontor_store::CommandRecovery::Undispatched { .. }
+        );
+        let intent: serde_json::Value = receipt
+            .intent
+            .deserialize()
+            .map_err(|error| self.refuse_domain(&error))?;
+        let recorded = &intent["placement_wait"];
+        let row = self.owed_review_row(project_id, team_run_id, team.task_id, template, slot)?;
+        let mandate = self.review_mandate(
+            project_id,
+            epic_id,
+            team.task_id,
+            admitted,
+            row.as_ref().map(|(row, _)| row),
+            request,
+        )?;
+        let frozen = row
+            .as_ref()
+            .and_then(|(_, turn)| review_frozen(&team.snapshot, turn));
+        // The first fill exactly as signed: its receipt and intent, task, slot,
+        // the current epic revision and the task revision.
+        let first = &recorded["operator_fill"];
+        let epic_revision = self.epic_row(project_id, epic_id)?.revision;
+        if !undispatched
+            || receipt.kind != CommandKind::LaunchRun
+            || !matches!(receipt.target, AggregateRef::AgentRun { agent_run_id } if agent_run_id == leaf.id)
+            || first["receipt_id"].as_str() != Some(fill.id.to_string().as_str())
+            || first["intent_hash"].as_str() != Some(fill.intent.hash().to_string().as_str())
+            || first["task_id"] != serde_json::json!(team.task_id)
+            || first["role_slot_id"] != serde_json::json!(slot)
+            || first["epic_revision"] != serde_json::json!(epic_revision)
+            || first["expected_task_revision"] != serde_json::json!(request.expected_task_revision)
+            || mandate.is_none_or(|mandate| first["mandate"] != mandate)
+            || frozen.is_none_or(|frozen| first["frozen"] != frozen)
+        {
+            return Ok(inert());
+        }
+        let (mut current, mut digest) = (None, None);
+        let placed = self.review_placement(
+            &mut digest,
+            project_id,
+            team_run_id,
+            admitted,
+            adapter,
+            slot,
+            first,
+            &mut current,
+        );
+        // Only the time-free input digest is material, whether the read admits
+        // or refuses now. Missing evidence on either side is inert.
+        let unchanged = match (placed, digest, recorded["decision_digest"].as_str()) {
+            (Err(error), None, _) if current.is_none() => return Err(error),
+            (_, Some(now), Some(then)) => now == then,
+            _ => return Ok(inert()),
+        };
+        Ok(self.deny(
+                    ApiErrorCode::PlacementBlocked,
+                    if unchanged {
+                        "the review mandate is held: its recorded placement evidence is unchanged, so nothing may act"
+                    } else {
+                                                "the review mandate is held: its placement evidence changed; nothing here acts on it"
+                    },
+                ))
     }
 
     /// The vendor the seat bound to `other_key` last actually ran on in this
@@ -50240,7 +50713,16 @@ impl Services {
             Some(fill)
                 if existing.is_none() && partial_recovery.is_none() && route_override.is_none() =>
             {
-                Some(self.review_placement(seating, slot, fill, &mut placement_wait))
+                Some(self.review_placement(
+                    &mut None,
+                    project_id,
+                    team_run_id,
+                    admitted,
+                    adapter,
+                    slot,
+                    fill,
+                    &mut placement_wait,
+                ))
             }
             _ => None,
         };

@@ -6112,6 +6112,11 @@ pub struct TeamRunAdmissionAdoptionDto {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FillTeamRunSeatRequest {
+    /// Optional Admin-signed consent for future assessment of this exact owed
+    /// review only. It is never a grant, a retry or a fill of its own.
+    #[serde(default)]
+    #[schema(inline)]
+    pub review_mandate: Option<ReviewMandateRequest>,
     /// The task revision observed before authorizing materialization.
     #[schema(value_type = u64)]
     pub expected_task_revision: AggregateRevision,
@@ -13358,7 +13363,7 @@ pub async fn fill_team_run_seat(
     Json(request): Json<FillTeamRunSeatRequest>,
 ) -> Result<Json<FilledTeamRunSeatDto>, ApiError> {
     caller.require(&state, CallerCapability::Operator)?;
-    if request.model_route.is_some() {
+    if request.model_route.is_some() || request.review_mandate.is_some() {
         caller.require(&state, CallerCapability::Admin)?;
     }
     let project_id = parse_id(&state, ProjectId::parse(&project_id))?;
@@ -13371,6 +13376,23 @@ pub async fn fill_team_run_seat(
             .fill_team_run_seat(&key, project_id, team_run_id, &role_slot_id, &request)
             .await?,
     ))
+}
+
+/// Explicit prospective consent naming one owed review under the original
+/// execution grant. It binds only when every named fact holds at the first
+/// fill, and it lapses at `expires_at`, on disarm, or on any change.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewMandateRequest {
+    /// The settled source turn whose handoff owes the review.
+    pub settled_turn_id: String,
+    /// The handoff message that turn derived for this slot.
+    pub message_id: String,
+    /// The execution authorization the root admission ran under.
+    pub execution_authorization_id: String,
+    /// When the consent lapses; inside that grant's window.
+    #[schema(value_type = String)]
+    pub expires_at: kontor_core::id::Timestamp,
 }
 
 /// Move a task or the epic through one legal, evidenced transition.

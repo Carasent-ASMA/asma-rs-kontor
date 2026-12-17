@@ -36033,6 +36033,230 @@ async fn seat_fill_world_in(
     task_count: usize,
     resume: bool,
 ) -> SeatFillWorld {
+    seat_fill_world_granted(world, owed, task_count, resume, false).await
+}
+
+async fn seat_fill_world_with_a_grant() -> SeatFillWorld {
+    seat_fill_world_granted(World::open_empty_with_a_plane().await, true, 1, true, true).await
+}
+
+/// The audit mandate naming this fixture's sole owed handoff and live grant.
+fn audit_review_mandate(fixture: &SeatFillWorld) -> serde_json::Value {
+    fixture.world.daemon.state().with_store(|store| {
+        let row = store
+            .list_turn_dispatches(fixture.project)
+            .expect("the handoffs read")
+            .into_iter()
+            .find(|row| row.to_role_slot_id.as_str() == "audit" && !row.dispatched)
+            .expect("the owed audit handoff");
+        let (active, _) = store
+            .list_execution_authorizations(fixture.project)
+            .expect("the grants read");
+        serde_json::json!({
+            "settled_turn_id": row.settled_turn_id.to_string(),
+            "message_id": row.message_id,
+            "execution_authorization_id": active
+                .first()
+                .map_or_else(|| "no-live-grant".to_owned(), |grant| grant.id.to_string()),
+            "expires_at": "2098-01-01T00:00:00Z",
+        })
+    })
+}
+
+async fn mandated_fill(
+    fixture: &SeatFillWorld,
+    revision: AggregateRevision,
+    key: &str,
+    mandate: &serde_json::Value,
+    signer: &'static str,
+) -> Answer {
+    Call::post(
+        format!("/v1/projects/{}/team-runs/{}/role-slots/audit/seat", fixture.project, fixture.team),
+        &serde_json::json!({"expected_task_revision": revision, "reason": "Complete the durable audit handoff", "review_mandate": mandate}),
+    )
+    .signed_as(&fixture.world, signer)
+    .with_key(key)
+    .send(&fixture.world)
+    .await
+}
+
+/// REVIEW-WAIT-2: consent binds the sole owed handoff, its first fill and the
+/// live original grant once. Its same-key follow-up, after a lost reply, a
+/// restart or new evidence, only compares; only an explicit fill acts.
+#[tokio::test]
+async fn a_review_mandate_binds_once_and_its_follow_up_only_compares() {
+    let mut fixture = seat_fill_world_with_a_grant().await;
+    let prior = seat_fill_quota_as(&fixture, ProviderQuotaKind::Drained, None);
+    let revision = fixture.task_revision();
+    let mandate = audit_review_mandate(&fixture);
+    let unsigned =
+        mandated_fill(&fixture, revision, "mandate-operator", &mandate, "operator").await;
+    assert!(
+        matches!(unsigned.status.as_u16(), 401 | 403),
+        "{}",
+        unsigned.body
+    );
+    let first = mandated_fill(&fixture, revision, "mandate-fill", &mandate, "admin").await;
+    assert_eq!(first.status, 409, "{}", first.body);
+    let written = audit_launch_receipt(&fixture);
+    let fill = &written.1["placement_wait"]["operator_fill"];
+    assert!(written.2, "the leaf's launch was never sent");
+    assert_eq!(
+        fill["handoff"]["message_id"], mandate["message_id"],
+        "{fill}"
+    );
+    assert_eq!(
+        fill["mandate"]["execution_authorization_id"], mandate["execution_authorization_id"],
+        "{fill}"
+    );
+    assert_eq!(fill["mandate"]["effect"], "none", "{fill}");
+    assert!(fill["frozen"]["team_snapshot"].is_string(), "{fill}");
+    assert_eq!(
+        fill["frozen"]["source_turn_id"], mandate["settled_turn_id"],
+        "{fill}"
+    );
+    assert!(written.1["placement_wait"]["decision_digest"].is_string());
+    let leaf = delivery_member(&fixture, "audit").id;
+    let held = |fixture: &SeatFillWorld, answer: &Answer, evidence: &str, when: &str| {
+        assert!(
+            answer.status != 200 && answer.body.contains(evidence),
+            "{when}: {}",
+            answer.body
+        );
+        assert_eq!(
+            audit_launch_receipt(fixture),
+            written,
+            "{when}: intent as written"
+        );
+        assert_eq!(
+            fixture.world.fake.sessions_for(leaf),
+            0,
+            "{when}: no native effect"
+        );
+        assert_eq!(owed_audit_handoffs(fixture), 1, "{when}: still owed");
+        assert_eq!(fixture.members().len(), 4, "{when}: no other run");
+    };
+    let replay = mandated_fill(&fixture, revision, "mandate-fill", &mandate, "admin").await;
+    held(&fixture, &replay, "evidence is unchanged", "a lost reply");
+    fixture.world = restarted(fixture.world).await;
+    let replay = mandated_fill(&fixture, revision, "mandate-fill", &mandate, "admin").await;
+    held(&fixture, &replay, "evidence is unchanged", "a restart");
+    restore_seat_fill_quota(&fixture, prior);
+    let replay = mandated_fill(&fixture, revision, "mandate-fill", &mandate, "admin").await;
+    held(&fixture, &replay, "evidence changed", "restored capacity");
+    let manual = fixture.fill("audit", revision, "mandate-manual").await;
+    assert_eq!(manual.status, 200, "{}", manual.body);
+    assert_eq!(
+        fixture.world.fake.sessions_for(leaf),
+        1,
+        "only the explicit fill acted"
+    );
+    let late = mandated_fill(&fixture, revision, "mandate-late", &mandate, "admin").await;
+    assert_eq!(
+        late.status, 409,
+        "a mandate never attaches to a bound seat: {}",
+        late.body
+    );
+    assert_eq!(
+        fixture.world.fake.sessions_for(leaf),
+        1,
+        "and causes no effect"
+    );
+}
+
+/// REVIEW-WAIT-2: consent without the root admission's live grant, or naming
+/// another notice, is refused with its key unspent and no run; disarm
+/// revokes a recorded mandate without any effect.
+#[tokio::test]
+async fn a_review_mandate_needs_its_live_original_grant_and_disarm_revokes_it() {
+    let ungranted = seat_fill_world(true).await;
+    seat_fill_quota_as(&ungranted, ProviderQuotaKind::Drained, None);
+    let mandate = audit_review_mandate(&ungranted);
+    let refused = mandated_fill(
+        &ungranted,
+        ungranted.task_revision(),
+        "mandate-ungranted",
+        &mandate,
+        "admin",
+    )
+    .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(ungranted.members().len(), 3, "no run was created");
+    assert!(
+        ungranted
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store
+                .get_receipt_by_key(&IdempotencyKey::parse("mandate-ungranted").expect("a key")))
+            .expect("the receipt reads")
+            .is_none(),
+        "the key stays unspent"
+    );
+
+    let fixture = seat_fill_world_with_a_grant().await;
+    seat_fill_quota_as(&fixture, ProviderQuotaKind::Drained, None);
+    let revision = fixture.task_revision();
+    let mut mandate = audit_review_mandate(&fixture);
+    let named = mandate["message_id"].clone();
+    mandate["message_id"] = "another-notice".into();
+    let other = mandated_fill(&fixture, revision, "mandate-other", &mandate, "admin").await;
+    assert_eq!(other.status, 409, "{}", other.body);
+    assert_eq!(fixture.members().len(), 3, "another notice binds nothing");
+    mandate["message_id"] = named;
+    let first = mandated_fill(&fixture, revision, "mandate-revoked", &mandate, "admin").await;
+    assert_eq!(first.status, 409, "{}", first.body);
+    let written = audit_launch_receipt(&fixture);
+    let stored = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_authorizations(fixture.project))
+        .expect("the grants read");
+    let disarmed = Call::post(
+        format!(
+            "/v1/projects/{}/epics/{}/execution:disarm",
+            fixture.project, fixture.epic
+        ),
+        &serde_json::json!({
+                        "authorization_id": stored[0].authorization.id.to_string(),
+                        "revoked_by": stored[0].authorization.created_by.to_string(),
+            "reason_code": "waiting_on_decision",
+            "reason": "Stand the epic down",
+            "lift_condition": "manual",
+            "review_by": "2026-11-01T00:00:00Z"
+        }),
+    )
+    .signed_as(&fixture.world, "admin")
+    .with_key("mandate-disarm")
+    .send(&fixture.world)
+    .await;
+    assert_eq!(disarmed.status, 200, "{}", disarmed.body);
+    let replay = mandated_fill(&fixture, revision, "mandate-revoked", &mandate, "admin").await;
+    assert_ne!(replay.status, 200, "{}", replay.body);
+    assert_eq!(
+        audit_launch_receipt(&fixture),
+        written,
+        "revocation writes nothing"
+    );
+    assert_eq!(
+        fixture
+            .world
+            .fake
+            .sessions_for(delivery_member(&fixture, "audit").id),
+        0
+    );
+}
+
+/// [`seat_fill_world_in`], arming the epic under one live execution grant
+/// before root admission when `armed`.
+async fn seat_fill_world_granted(
+    world: World,
+    owed: bool,
+    task_count: usize,
+    resume: bool,
+    armed: bool,
+) -> SeatFillWorld {
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let mut pack: serde_json::Value = serde_json::from_str(OMEGA_PACK).expect("fixture pack");
@@ -36133,6 +36357,25 @@ async fn seat_fill_world_in(
     world
         .fake
         .refusing_launch_of(&RoleSlotId::parse("verify").expect("slot"));
+    if armed {
+        let granted = Call::post(
+            format!("/v1/projects/{project}/epics/{epic}/execution:arm"),
+            &serde_json::json!({
+                "expected_revision": applied.json()["revision"],
+                "tasks": [],
+                "allowed_start": "2020-01-01T00:00:00Z",
+                "allowed_end": "2099-01-01T00:00:00Z",
+                                        "max_concurrency": 4,
+                "granted_by": account.json()["account_profile_id"],
+                "reason": "Grant the seat-fill epic",
+            }),
+        )
+        .signed_as(&world, "admin")
+        .with_key("fill-arm")
+        .send(&world)
+        .await;
+        assert_eq!(granted.status, 200, "{}", granted.body);
+    }
     let plan = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/scheduler:plan"),
         &serde_json::json!({}),

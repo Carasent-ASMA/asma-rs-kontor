@@ -8166,6 +8166,20 @@ export interface components {
             model_route?: null | components["schemas"]["RuntimeModelRouteRequest"];
             /** @description Why the operator is completing this admitted team's missing seat. */
             reason: string;
+            /**
+             * @description Optional Admin-signed consent for future assessment of this exact owed
+             *     review only. It is never a grant, a retry or a fill of its own.
+             */
+            review_mandate?: null | {
+                /** @description The execution authorization the root admission ran under. */
+                execution_authorization_id: string;
+                /** @description When the consent lapses; inside that grant's window. */
+                expires_at: string;
+                /** @description The handoff message that turn derived for this slot. */
+                message_id: string;
+                /** @description The settled source turn whose handoff owes the review. */
+                settled_turn_id: string;
+            };
         };
         /** @description The preserved admission, its filled seat and the durable delivery readback. */
         FilledTeamRunSeatDto: {
