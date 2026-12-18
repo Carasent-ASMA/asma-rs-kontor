@@ -361,4 +361,43 @@ describe("My work Jira panel, rendered", () => {
 
     await ui.unmount();
   });
+
+  it("filters 128-char keys that differ only beyond char 64, verifying filter input value via key visibility", async () => {
+    runtime.hub.opened = 0;
+    runtime.hub.released = 0;
+    const ui = await mount();
+    await ui.press("my-work-jira-connect");
+    await ui.status("live");
+    await ui.emit({ state: "pairing", code: "AB3D-EFGH-JK7M", expiresAt: new Date(Date.now() + 120_000).toISOString() });
+    // Need at least FILTER_FROM (9) keys to render the filter input; add filler keys
+    const filler = Array.from({ length: 9 }, (_, i) => `filler-${i}`);
+    // Two 128-char keys that are identical for the first 64 chars, differ at position 65
+    // Filter is case-insensitive, so use lowercase in keys
+    const commonPrefix = "k".repeat(64); // 64 chars
+    const keySame = commonPrefix + "x" + "a".repeat(63); // 64 + 1 + 63 = 128
+    const keyDiff = commonPrefix + "y" + "a".repeat(63); // 64 + 1 + 63 = 128
+    await ui.emit(ready(IDENTITY, [...filler, keySame, keyDiff], Date.now() + 60_000));
+
+    // Filter with first 64 chars - both should show
+    await runtime.act(() => runtime.hub.filter?.(commonPrefix));
+    expect(ui.has("my-work-jira-key-" + keySame)).toBe(true);
+    expect(ui.has("my-work-jira-key-" + keyDiff)).toBe(true);
+
+    // Filter with 65 chars including 'x' - only keySame should show
+    await runtime.act(() => runtime.hub.filter?.(commonPrefix + "x"));
+    expect(ui.has("my-work-jira-key-" + keySame)).toBe(true);
+    expect(ui.has("my-work-jira-key-" + keyDiff)).toBe(false);
+
+    // Filter with 65 chars including 'y' - only keyDiff should show
+    await runtime.act(() => runtime.hub.filter?.(commonPrefix + "y"));
+    expect(ui.has("my-work-jira-key-" + keySame)).toBe(false);
+    expect(ui.has("my-work-jira-key-" + keyDiff)).toBe(true);
+
+    // Clear filter - both show again
+    await runtime.act(() => runtime.hub.filter?.(""));
+    expect(ui.has("my-work-jira-key-" + keySame)).toBe(true);
+    expect(ui.has("my-work-jira-key-" + keyDiff)).toBe(true);
+
+    await ui.unmount();
+  });
 });

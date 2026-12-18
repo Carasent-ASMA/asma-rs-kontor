@@ -501,9 +501,29 @@ export function projectWorkCatalog(sources: DaemonSourcesView, entries: DaemonEn
 /**
  * Redacted in memory on the way out: whatever view a read, a v1 or v2 snapshot or a retained plan carries, no entry
  * names a workstream, and every other field is kept. The snapshot file and its history are not rewritten.
+ * Source coverage details, conflict messages, source errors, and entry conflict messages are replaced with
+ * fixed safe constants to prevent workstream leakage; counts are preserved.
  */
 export function clientWorkCatalogView(view: WorkCatalogView): ClientWorkCatalogView {
-  return { ...view, entries: view.entries.map((entry) => ({ ...entry, workstream: null })) };
+  const SAFE_COVERAGE_DETAIL = "[detail redacted]";
+  const SAFE_CONFLICT_MESSAGE = "[conflict detail redacted]";
+  const SAFE_SOURCE_ERROR = "[source error redacted]";
+  const SAFE_ENTRY_CONFLICT = "[entry conflict redacted]";
+
+  return {
+    ...view,
+    sources: view.sources.map((source) => ({
+      ...source,
+      coverage: source.coverage.map((cov) => ({ ...cov, detail: SAFE_COVERAGE_DETAIL })),
+      conflicts: source.conflicts.map((conf) => ({ ...conf, message: SAFE_CONFLICT_MESSAGE })),
+      error: source.error !== null ? SAFE_SOURCE_ERROR : null,
+    })),
+    entries: view.entries.map((entry) => ({
+      ...entry,
+      workstream: null,
+      conflicts: entry.conflicts.map((conf) => ({ ...conf, message: SAFE_ENTRY_CONFLICT })),
+    })),
+  };
 }
 
 export function workCatalogSnapshotPath(config: KontorPluginConfig): string {
