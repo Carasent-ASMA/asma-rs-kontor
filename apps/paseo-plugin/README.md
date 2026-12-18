@@ -2342,24 +2342,28 @@ host detail. **The panel never reads this file for permission**; only the live
 pairing decides what My work shows, checking `state` and `expiresAt` in memory.
 The end of the pairing removes the file and its own empty folders; a crash can
 leave an expired copy or a `.workstreams.yaml.*.tmp` beside it—neither carries
-permission and both may be deleted by hand. The reader sweeps every 60 seconds
-but a view is valid for 300 seconds from its own sweep; the panel drops it at
-the reader's deadline or 300 seconds after arrival, whichever comes first.
+permission and both may be deleted by hand. **A view is valid for 300 seconds
+from the reader's sweep; the panel drops it at the reader's deadline or 300
+seconds after arrival, whichever comes first. There is no polling; press
+Enter in the connected terminal to request a fresh read.**
 
-**Limits.** The reader sweeps every 60 seconds and a view is valid for 300
-seconds from its own sweep, the longest time a revoked permission can still
-show. The reader stamps each view with that absolute deadline. The plugin refuses
-a view whose deadline has passed or lies more than 300 seconds past its own clock,
-and expires it at the deadline on a monotonic timer, however late the relay
-delivered it. The panel also drops a view 300 seconds after it arrived by its own
-clock, whichever comes first, so a device clock that disagrees fails closed.
-A failed sweep clears the view at once; a `Retry-After` or the reader's
-own exhausted retry delay holds the next sweep until that deadline, however
-long. A view is delivered whole: the reader's walk stops at 5,000 epics and
-fails rather than return part of a project, so a view holds at most 5,000
-keys. Its message may be up to 1 MiB once both sides have confirmed; before
-that, a message over 64 KiB ends the pairing. The panel lists 24 keys at a time and offers a local filter from nine
-keys on; choosing a key shows its `ws:` label as selectable text to copy. Use **Previous** and **Next** to browse all results beyond 24, with the full 128-character filter preserved; filtering alone hides non-matching keys.
+**Limits.** A view is valid for 300 seconds from the reader's sweep, the
+longest time a revoked permission can still show. The reader stamps each view
+with that absolute deadline. The plugin refuses a view whose deadline has
+passed or lies more than 300 seconds past its own clock, and expires it at the
+deadline on a monotonic timer, however late the relay delivered it. The panel
+also drops a view 300 seconds after it arrived by its own clock, whichever
+comes first, so a device clock that disagrees fails closed. A failed read
+clears the view at once; a `Retry-After` or the reader's own exhausted retry
+delay holds the next read until that deadline, however long. A view is
+delivered whole: the reader's walk stops at 5,000 epics and fails rather than
+return part of a project, so a view holds at most 5,000 keys. Its message may
+be up to 1 MiB once both sides have confirmed; before that, a message over
+64 KiB ends the pairing. The panel lists 24 keys at a time and offers a local
+filter from nine keys on; choosing a key shows its `ws:` label as selectable
+text to copy. Use **Previous** and **Next** to browse all results beyond 24,
+with the full 128-character filter preserved; filtering alone hides
+non-matching keys.
 If Jira refuses the account or project (401 or 403), or the terminal signs in as
 another account than the one confirmed, the reader stops and the pairing ends for
 good: account, site, project and view are cleared, later events are ignored, and

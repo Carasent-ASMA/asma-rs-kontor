@@ -229,7 +229,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.error).toBeNull();
     expect(read.view?.sources.map((value) => value.source)).toEqual(["plan", "jira", "native"]);
     expect(read.view?.sources[0]).toMatchObject({ state: "complete", generation: 4, asOf: AS_OF, pendingVerification: 3 });
-    expect(read.view?.sources[1]?.conflicts[0]).toMatchObject({ kind: "moved_key", subject: "ASMA-1" });
+    expect(read.view?.sources[1]?.conflicts[0]).toMatchObject({ kind: "catalog_conflict", subject: "catalog" });
     expect(read.view?.entries.map((value) => value.logicalPlanId)).toEqual(["plan-a", "plan-b", "plan-c"]);
     expect(read.view?.entries.find((value) => value.logicalPlanId === "plan-a")).toMatchObject({
       sourceIds: ["source-a"], epic: "ASMA-1", workstream: null, pendingVerification: 1,
@@ -273,7 +273,7 @@ describe("the plugin's shared catalog read", () => {
     expect(fallback.checkedAt).not.toBe(fallback.sourceAsOf);
     expect(fallback.view).toEqual(live.view);
     expect(fallback.snapshot).toEqual({ savedAt: new Date(Date.parse(AS_OF)).toISOString(), sourceAsOf: AS_OF });
-    expect(fallback.error).toContain("could not be started");
+    expect(fallback.error).toBe("observer_unavailable");
   });
 
   it("reports unavailable, never an empty catalog, when there is no snapshot", async () => {
@@ -284,7 +284,7 @@ describe("the plugin's shared catalog read", () => {
       snapshotPath: join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE),
     });
     expect(read).toMatchObject({ mode: "unavailable", view: null, snapshot: null, sourceAsOf: null });
-    expect(read.error).toContain("could not be started");
+    expect(read.error).toBe("observer_unavailable");
   });
 
   it("treats a missing observer tool as incompatible and keeps the snapshot", async () => {
@@ -301,7 +301,7 @@ describe("the plugin's shared catalog read", () => {
     });
     expect(read.mode).toBe("snapshot");
     expect(read.sourceAsOf).toBe(AS_OF);
-    expect(read.error).toContain("upgrade kontor-mcp");
+    expect(read.error).toBe("observer_incompatible");
   });
 
   it("follows entry cursors, bounded, and sends the continuation unchanged", async () => {
@@ -397,7 +397,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.view?.entries).toHaveLength(3);
     expect(read.native.mode).toBe("unavailable");
-    expect(read.native.error).toContain("bounded read");
+    expect(read.native.error).toBe("native_frame_exceeded");
   }, 30_000);
 
   it("refuses an unterminated observer frame beyond the bounded read", async () => {
@@ -411,7 +411,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.view?.entries).toHaveLength(3);
     expect(read.native.mode).toBe("unavailable");
-    expect(read.native.error).toContain("bounded read");
+    expect(read.native.error).toBe("native_frame_exceeded");
   }, 30_000);
 
   it("leaves every operator-owned source file byte-identical through a fallback", async () => {
@@ -476,7 +476,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.native.mode).toBe("unavailable");
     expect(read.native.view).toBeNull();
-    expect(read.native.error).toContain("exact server id");
+    expect(read.native.error).toBe("native_mismatched_host");
   });
 
   it("pages the native inventory by its generation-bound cursor", async () => {
@@ -536,7 +536,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.view?.entries).toHaveLength(3);
     expect(read.native.mode).toBe("unavailable");
-    expect(read.native.error).toContain("upgrade kontor-mcp");
+    expect(read.native.error).toBe("observer_incompatible");
   });
 
   it("reads a legacy v1 snapshot for the plan view and never invents native rows", async () => {
@@ -559,7 +559,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.view?.schemaVersion).toBe(1);
     expect(read.native.mode).toBe("unavailable");
     expect(read.native.view).toBeNull();
-    expect(read.native.error).toContain("No native snapshot for this host");
+    expect(read.native.error).toBe("snapshot_no_native");
   });
 
   it("refuses a snapshot written for another host", async () => {
@@ -598,7 +598,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.native.mode).toBe("snapshot");
     expect(read.native.view?.sessions.map((session) => session.sessionId)).toEqual(["session-a", "session-b"]);
-    expect(read.native.error).toContain("exact server id");
+    expect(read.native.error).toBe("native_mismatched_host");
   });
 
   it("keeps the snapshot path inside the plugin configuration directory", async () => {
@@ -692,7 +692,7 @@ describe("no structured workstream leaves the host from a stored or retained vie
     expect(fallback.mode).toBe("catalog"); // plan catalog still works
     expect(fallback.view?.entries.every((value) => value.workstream === null)).toBe(true);
     expect(fallback.native.mode).toBe("unavailable");
-    expect(fallback.native.error).toContain("bounded read");
+    expect(fallback.native.error).toBe("native_frame_exceeded");
     expect(JSON.stringify(readWorkCatalog.output.parse(fallback))).not.toContain(SENTINEL);
     expect(await readFile(path, "utf8")).toContain(SENTINEL);
   });
