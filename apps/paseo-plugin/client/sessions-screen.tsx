@@ -87,6 +87,7 @@ import { deviceProfileStorage } from "./viewer-profile";
 import { defaultSortDirection, explicitLeafOrder, sessionComparator, SESSION_SORTS, sortDirectionLabel, sortLabel, type SessionSort, type SortDirection } from "./session-sort";
 import { indexResponsibility, MATCH_REASONS, responsibilityExpired, rosterChoices, sessionResponsibility, type MatchReason, type SessionResponsibility } from "./responsibility";
 import { WorkstreamSelector } from "./workstream-selector";
+import { MyWorkJira } from "./my-work-jira";
 import { SessionScopeSelector } from "./session-scope-selector";
 import { SESSION_SHORTCUTS, SessionScopeChip } from "./session-scope-chip";
 export { SESSION_SHORTCUTS } from "./session-scope-chip";
@@ -3000,6 +3001,8 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             scopeCounts={assignmentCounts ?? undefined} scopeLabel={assignment === "me" ? "assigned to me" : assignment === "unknown" ? "unknown assignment" : `assigned to ${subjectLabel ?? "this person"}`}
             colors={colors} compact={compact} disabled={focusProps.disabled} onOpen={(associationsOpen) => updateView({ associationsOpen, scopeOpen: null })} onChange={chooseStreams}
             hidden={hiddenChoices} onShowAll={() => chooseWork("all")} />
+          {/* Private to this viewer: its own keys and selection, never joined to the chooser above or saved in the view. */}
+          {work !== "all" ? <MyWorkJira key={host.id} colors={colors} compact={compact} disabled={focusProps.disabled} /> : null}
           <SessionScopeSelector id="scope" label="Desk / workspace scope" selected={shortcut} open={view.scopeOpen === "desk"}
             options={scopeChoices.flatMap(({ id, label }) => id === null ? [] : [{ key: id, label, detail: deskScopes.find((choice) => choice.id === id)?.projectId }])}
             colors={colors} compact={compact} disabled={focusProps.disabled} onOpen={(open) => updateView({ scopeOpen: open ? "desk" : null, associationsOpen: false })}

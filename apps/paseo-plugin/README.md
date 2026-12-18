@@ -2262,6 +2262,79 @@ Missing or invalid times sort last, and ties break on session ID. An explicit
 sort ignores the saved session order without rewriting it, and Arrange stays
 off until Current order is chosen again.
 
+### Your own Jira workstreams in My work (private pairing)
+
+My work can show the `ws:` workstreams of **your own** Jira epics in one
+project, read with your own asma-cli Jira settings from a terminal on the same
+computer as the Paseo host. Nothing is read, paired or shown until you choose
+**Connect Jira**. The keys appear only in that panel: they never join the
+workstream choices, counts, search, saved view or history of the session list,
+and they go when you disconnect.
+
+**What it needs.** A terminal session of your own user on the machine that runs
+the Paseo host, where asma-cli's Jira helper works (importable, or under
+`$ASMA_ROOT`) and resolves a project key; and the `kontor-viewer-reader` binary
+from this repository's `kontor-catalog` crate on `PATH` or passed with
+`--reader`. Installing that binary is a separate, held step; without it the
+helper stops before reading anything.
+
+**Steps.**
+
+1. In My work, choose **Connect Jira**. The panel shows a code such as
+   `AB3D-EFGH-JK7M`, valid once for two minutes.
+2. In your own terminal on that computer, run
+   `python3 <Kontor plugin folder>/scripts/connect-my-work.py` (the folder
+   `paseo plugin ls` lists for `kontor`; add `--project-key KEY` to choose
+   another project than asma-cli's). It refuses to run from a pipe or a file.
+3. Check the account, site and project Jira verified, then type the code.
+4. Both sides show a six-digit number. Answer `y` in the terminal only if My
+   work shows the same one. Until then My work knows only the code and that
+   number; the account, site and project reach it after you confirm.
+5. Keep the terminal open. **Disconnect** in My work, closing the panel,
+   switching host, losing the connection or closing the terminal ends the
+   session for both sides; Connect again starts a new, unbound pairing.
+
+**How it is bound.** The plugin listens on `<dir>/<tag>.sock`, where `<dir>` is
+`kontor-my-work-<uid>` under the temporary directory (or `KONTOR_MY_WORK_DIR`),
+created `0700` and refused if it is a link, another user's or shared; the
+socket is `0600`. Node offers no peer-credential check, so that directory is the
+boundary: only your own user on this machine can reach it, and a code sent
+anywhere else does nothing. The plugin and the terminal must agree on the
+temporary directory; set `KONTOR_MY_WORK_DIR` for both when they do not. The
+code is compared in constant time, used once, refused after three wrong tries
+and dropped after two minutes. The credential stays in the terminal helper's
+memory: it starts the reader with an empty environment and answers only the
+reader's fixed reads (cloud id without a credential, `myself`, the configured
+project, and level-one searches of the verified project id) on the configured
+HTTPS site root; anything else, a redirect, or another base URL ends it. Jira's
+text is printed without control characters.
+
+**Limits.** The reader sweeps every 60 seconds and a view is valid for 300
+seconds from its own sweep, the longest time a revoked permission can still
+show. A failed sweep clears the view at once; a `Retry-After` or the reader's
+own exhausted retry delay holds the next sweep until that deadline, however
+long. The panel lists 24 keys at a time and offers a local filter from nine
+keys on; choosing a key shows its `ws:` label as selectable text to copy.
+No access, no workstreams, reading and unavailable are shown as different
+states, and none of them names anything Jira did not return for you.
+
+**Verify.** Offline, with synthetic data only:
+
+```bash
+python3 -I apps/paseo-plugin/scripts/connect-my-work.py --self-check
+cargo test -p kontor-catalog --test viewer_workstreams --test viewer_reader --bin kontor-viewer-reader
+cargo test -p kontor-jira --lib --test read_only
+KONTOR_VIEWER_READER=<path to kontor-viewer-reader> \
+  pnpm --filter @carasent/kontor-paseo-plugin exec vitest run \
+  test/my-work-jira.test.ts test/my-work-jira-ui.test.tsx test/my-work-jira-e2e.test.ts
+```
+
+The end-to-end test runs the real helper and reader against a synthetic
+loopback Jira and this plugin's subscription; without `KONTOR_VIEWER_READER`
+it is skipped, which is not a pass. Read back an installed build by connecting
+and checking the panel's account, project and key count against Jira. Live
+qualification against a real Jira account is a separate, held step.
+
 ### Offline qualification without installation
 
 `scripts/host-qualification.mjs` calls the installed host compiler and settings

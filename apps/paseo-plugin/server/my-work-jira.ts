@@ -1,0 +1,250 @@
+/**
+ * My work's private Jira pairing: one subscription, one short-lived code, one terminal helper.
+ *
+ * Connect opens a subscription; this module answers it with a random code and listens on
+ * `<dir>/<tag>.sock`, where `<dir>` is this user's own 0700 directory (`KONTOR_MY_WORK_DIR`, else
+ * `kontor-my-work-<uid>` under the temporary directory) and `<tag>` is the code's first group. The
+ * person runs `scripts/connect-my-work.py` in their own terminal, which verifies their Jira account
+ * through their asma-cli context and types the code. The exchange, one JSON line each:
+ *
+ *   helper `pair {code}` → `challenge {words}` (and My work shows the same words) →
+ *   helper `confirm` | `cancel` → `bound` → helper `identity {...}` → `view {...}` | `status {...}`.
+ *
+ * Nothing about the account reaches this plugin before `confirm`. The code is single use: the first
+ * right code closes the listener, three wrong ones refuse the pairing, and it expires unbound after
+ * two minutes. State lives in this closure only; abort, a closed socket or any message outside the
+ * expected one ends the pairing and closes the socket, which stops the helper and its reader. A new
+ * subscription, including Paseo's re-subscribe after a reconnect, starts unbound with a new code.
+ * Node has no peer-credential check, so the directory's owner and mode are the channel's boundary.
+ */
+import { randomInt, timingSafeEqual } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { z } from "zod";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { WORKSTREAM_KEY, myWorkJira, myWorkJiraIdentitySchema, type MyWorkJiraEvent, type MyWorkJiraIdentity } from "../shared/my-work-jira";
+
+/** Crockford base32, the alphabet the helper normalizes a typed code to. */
+const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+export const PAIRING_MS = 120_000;
+export const MAX_ATTEMPTS = 3;
+const MAX_LINE = 64 * 1024;
+/** The reader's stale-permission window bounds a view; a longer claim is refused, never shortened into one. */
+const MAX_VALID_MS = 300_000;
+
+const count = z.number().int().nonnegative();
+const pairMessage = z.object({ type: z.literal("pair"), code: z.string().max(64) }).strict();
+const answerMessage = z.object({ type: z.enum(["confirm", "cancel"]) }).strict();
+const identityMessage = myWorkJiraIdentitySchema.extend({ type: z.literal("identity") }).strict();
+const liveMessage = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("view"),
+    workstreams: z.array(z.string().regex(WORKSTREAM_KEY)).max(1000),
+    unlabelled: count,
+    conflicting: count,
+    invalid: count,
+    validForMs: z.number().int().positive().max(MAX_VALID_MS),
+  }).strict(),
+  z.object({ type: z.literal("status"), state: z.enum(["pending", "no_access", "unavailable"]) }).strict(),
+]);
+
+export function channelDirectory(env: NodeJS.ProcessEnv = process.env): string {
+  return env.KONTOR_MY_WORK_DIR?.trim() || join(tmpdir(), `kontor-my-work-${process.getuid?.() ?? "unknown"}`);
+}
+
+/** This user's own directory, created 0700 when absent; a link, another owner or a shared mode is refused. */
+function privateDirectory(path: string): boolean {
+  try {
+    mkdirSync(path, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") return false;
+  }
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return !!info && info.isDirectory() && info.uid === process.getuid?.() && (info.mode & 0o077) === 0;
+}
+
+const pick = (length: number) => Array.from({ length }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
+const digits = () => String(randomInt(1000)).padStart(3, "0");
+
+function same(left: string, right: string): boolean {
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export interface PairingContext {
+  push(event: MyWorkJiraEvent): unknown;
+  signal: AbortSignal;
+}
+
+export interface PairingOptions {
+  directory?: string;
+  pairingMs?: number;
+  now?: () => number;
+}
+
+/** Serves one subscription's pairing until its signal aborts or the pairing ends. */
+export function pairMyWorkJira({ push, signal }: PairingContext, options: PairingOptions = {}): void {
+  const directory = options.directory ?? channelDirectory();
+  const now = options.now ?? Date.now;
+  /** A push to a closed or aborted subscription fails; that failure ends the pairing, never the worker. */
+  const deliver = (event: MyWorkJiraEvent, failed: () => void): void => {
+    if (signal.aborted) return;
+    try {
+      Promise.resolve(push(event)).catch(failed);
+    } catch {
+      failed();
+    }
+  };
+  if (signal.aborted) return;
+  if (!privateDirectory(directory)) {
+    deliver({ state: "unavailable" }, () => undefined);
+    return;
+  }
+  const tag = pick(4);
+  const code = `${tag}-${pick(4)}-${pick(4)}`;
+  const path = join(directory, `${tag}.sock`);
+  let peer: Socket | null = null;
+  let stage: "pair" | "confirm" | "identity" | "live" = "pair";
+  let attempts = 0;
+  let over = false;
+  let identity: MyWorkJiraIdentity | null = null;
+  let viewTimer: NodeJS.Timeout | undefined;
+  const listener = createServer(accept);
+  const pairingTimer = setTimeout(() => end("expired"), options.pairingMs ?? PAIRING_MS);
+
+  function end(reason: "expired" | "refused" | "cancelled" | "disconnected" | "invalid"): void {
+    if (over) return;
+    over = true;
+    clearTimeout(pairingTimer);
+    clearTimeout(viewTimer);
+    if (listener.listening) listener.close();
+    peer?.destroy();
+    emit({ state: "ended", reason });
+  }
+
+  function emit(event: MyWorkJiraEvent): void {
+    deliver(event, () => end("disconnected"));
+  }
+
+  function send(message: object): void {
+    peer?.write(`${JSON.stringify(message)}\n`);
+  }
+
+  function connected(status: "refreshing" | "ready" | "no_access" | "unavailable" | "expired", view: { workstreams: string[]; unlabelled: number; conflicting: number; invalid: number; expiresAt: string } | null): void {
+    if (identity && !over) emit({ state: "connected", identity, status, view });
+  }
+
+  function refuse(socket: Socket): void {
+    socket.destroy();
+    if (peer === socket) peer = null;
+    attempts += 1;
+    if (attempts >= MAX_ATTEMPTS) end("refused");
+  }
+
+  function handle(socket: Socket, line: string): void {
+    let message: unknown;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      message = undefined;
+    }
+    if (stage === "pair") {
+      const pair = pairMessage.safeParse(message);
+      if (!pair.success || !same(pair.data.code, code)) return refuse(socket);
+      listener.close(); // single use: nobody else reaches this subscription, and the socket file goes
+      stage = "confirm";
+      const words = `${digits()} ${digits()}`;
+      send({ type: "challenge", words });
+      emit({ state: "confirming", words });
+      return;
+    }
+    if (stage === "confirm") {
+      const answer = answerMessage.safeParse(message);
+      if (!answer.success) return end("invalid");
+      if (answer.data.type === "cancel") return end("cancelled");
+      clearTimeout(pairingTimer);
+      stage = "identity";
+      send({ type: "bound" });
+      return;
+    }
+    if (stage === "identity") {
+      const reported = identityMessage.safeParse(message);
+      if (!reported.success) return end("invalid");
+      const { type: _type, ...rest } = reported.data;
+      identity = rest;
+      stage = "live";
+      connected("refreshing", null);
+      return;
+    }
+    const live = liveMessage.safeParse(message);
+    if (!live.success) return end("invalid");
+    clearTimeout(viewTimer);
+    if (live.data.type === "status") {
+      connected(live.data.state === "pending" ? "refreshing" : live.data.state, null);
+      return;
+    }
+    const { workstreams, unlabelled, conflicting, invalid, validForMs } = live.data;
+    connected("ready", { workstreams: [...new Set(workstreams)].sort(), unlabelled, conflicting, invalid, expiresAt: new Date(now() + validForMs).toISOString() });
+    // An expired view is denied, never shown as current.
+    viewTimer = setTimeout(() => connected("expired", null), validForMs);
+  }
+
+  function oversized(socket: Socket): void {
+    if (stage === "pair") refuse(socket);
+    else end("invalid");
+  }
+
+  function accept(socket: Socket): void {
+    if (over || peer || stage !== "pair") {
+      socket.destroy();
+      return;
+    }
+    peer = socket;
+    let buffer = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      let index: number;
+      while (!over && peer === socket && (index = buffer.indexOf("\n")) >= 0) {
+        if (index > MAX_LINE) return oversized(socket);
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        handle(socket, line);
+      }
+      if (!over && peer === socket && buffer.length > MAX_LINE) oversized(socket);
+    });
+    socket.on("error", () => socket.destroy());
+    socket.on("close", () => {
+      if (peer !== socket) return;
+      if (stage === "pair") refuse(socket);
+      else end("disconnected");
+    });
+  }
+
+  signal.addEventListener("abort", () => end("disconnected"), { once: true });
+  function unavailable(): void {
+    if (over) return;
+    over = true;
+    clearTimeout(pairingTimer);
+    if (listener.listening) listener.close();
+    deliver({ state: "unavailable" }, () => undefined);
+  }
+
+  listener.on("error", unavailable);
+  listener.listen(path, () => {
+    if (over) return void listener.close();
+    try {
+      chmodSync(path, 0o600);
+    } catch {
+      return unavailable();
+    }
+    emit({ state: "pairing", code, expiresAt: new Date(now() + (options.pairingMs ?? PAIRING_MS)).toISOString() });
+  });
+}
+
+export function contributeMyWorkJira(server: PluginServerContext, options: PairingOptions = {}): void {
+  server.handle(myWorkJira, (_input, context) => pairMyWorkJira(context, options));
+}

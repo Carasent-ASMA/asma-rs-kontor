@@ -29,6 +29,7 @@ import { contributeDesk } from "./server/pr-desk";
 import { readInstalledNavigatorCapabilities } from "./server/session-navigator";
 import { contributeSessionSummaries } from "./server/session-summaries";
 import { contributeWorkCatalog } from "./server/work-catalog";
+import { contributeMyWorkJira } from "./server/my-work-jira";
 
 export default function plugin(server: PluginServerContext): () => void {
   const permissionHome = resolvePaseoHomeAuthority();
@@ -78,6 +79,8 @@ export default function plugin(server: PluginServerContext): () => void {
   // Registered whatever the floor; the floor is only reported, as whether new agents get kontor-observer.
   const stopStatus = contributeKontorStatus(server, floor.enabled);
   const stopCatalog = contributeWorkCatalog(server);
+  // Serves only an explicit Connect; nothing pairs, reads or starts until the person runs their own terminal helper.
+  contributeMyWorkJira(server);
   const stopHooks = floor.enabled ? contribute(server) : () => {};
   // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
   const stopPlacement = contributePlacement(server, floor.enabled);
