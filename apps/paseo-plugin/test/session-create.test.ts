@@ -1321,6 +1321,12 @@ describe("lead prompt routing and revision reissue", () => {
         "kontor-lsa-chat+bootstrap@6897453290bd",
         "kontor-lsa-adhoc@000000000000",
       ]) expect(adamLineagePersona(persona), persona).toBe(false);
+      for (const kind of ["lsa-chat", "lsa-bound", "tpm-bound"] as const) {
+        for (const supported of [true, false]) {
+          const persona = personaVersion(kind, supported);
+          expect(adamLineagePersona(persona), persona).toBe(false);
+        }
+      }
     });
 
     it("reissues prior-host ASMA-9520 chained ADAM successors only with verified lineage", () => {
