@@ -267,6 +267,29 @@ A delivery seat:
 Message delivery is pending communication until acknowledged. Acknowledgement
 without prerequisite evidence is not a passing gate.
 
+**Release installation boundary.** Installation is denied by default. Only the
+delivery SWE assigned to the release may install or activate a reviewed
+artifact when the operator explicitly authorizes that release or an approved
+workflow grants that action. An existing authorized release operation must
+support the requested action; approval must be independently verified, and
+missing authority is logged, never assumed. Verify the artifact digest, target,
+required checks, runtime permission and recovery procedure before acting. Record
+the intended change before acting, verify the installed artifact and effective
+behavior afterward, and reconcile the recorded identity before any retry after
+an uncertain outcome. The grant applies only to the named operation and target.
+Never install Git hooks, alter the shared push guard or install missing
+development dependencies under a release grant. PR desk work, including fixes,
+remains read-only for installation. Every blocked attempt records the issue,
+revision or digest, intended target, step, reason, observed effects, evidence
+reference, owner, lift condition and review date in the owning issue or plan
+under the existing [hold](#5-holds) and [gap ledger](#6-the-gap-ledger) process;
+redact secrets, and if the writer is unavailable report the unsaved record
+without claiming persistence. The common rule in
+[seat-cards](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/seat-cards/SKILL.md#common-tool-boundary)
+and each role card are policy instructions, not runtime enforcement; the
+runtime's actual permissions, identity and target checks still apply. Release
+authority stays workflow policy, not kernel logic.
+
 ### 3.5 Review and gates
 
 Every task passes the gates its work profile requires. A review has three

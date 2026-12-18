@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
-import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
+import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, RELEASE_AUTHORIZATION_RULE, RELEASE_COORDINATION_RULE, RELEASE_REFUSAL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
 import type { SummaryRevision } from "../shared/session-navigator";
 import { deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
 import { promotionRecordSchema } from "../shared/session-promotion";
@@ -986,6 +986,11 @@ describe("lead prompt routing and revision reissue", () => {
       expect(text).toContain(OWN_LABEL_RULE);
       expect(text).toContain(NEW_ROUTE);
       expect(text).toContain("Never copy yours or a sibling's; omit a key nothing confirms.");
+      expect(text).toContain(RELEASE_COORDINATION_RULE);
+      expect(text).toContain(RELEASE_AUTHORIZATION_RULE);
+      expect(text).toContain(RELEASE_REFUSAL_RULE);
+      expect(text).toContain("Lead status gives no installation authority.");
+      expect(text).toContain("PR desk work, including fixes, remains read-only for installation.");
       expect(text).toContain("verified successor in a seat takeover");
       expect(text).not.toContain(STALE);
       expect(text).not.toContain("Never write a kontor.* label or");
@@ -1000,6 +1005,14 @@ describe("lead prompt routing and revision reissue", () => {
   });
 
   const previousRevisions = [
+    { kind: "lsa-chat" as const, label: "kontor-lsa-chat@1c0e8f6e6ee6", bootstrap: "kontor-lsa-chat+bootstrap@1c0e8f6e6ee6", title: "LSA • ADHOC • Route review",
+      place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
+    { kind: "lsa-ad-hoc" as const, label: "kontor-lsa-adhoc@6897453290bd", bootstrap: "kontor-lsa-adhoc+bootstrap@6897453290bd", title: "LSA • ADHOC • Route review",
+      place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
+    { kind: "lsa-bound" as const, label: "kontor-lsa-bound@a7fb22855cd9", bootstrap: "kontor-lsa-bound+bootstrap@a7fb22855cd9", title: "LSA • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa" } },
+    { kind: "tpm-bound" as const, label: "kontor-tpm-bound@c7fe2396c1ac", bootstrap: "kontor-tpm-bound+bootstrap@c7fe2396c1ac", title: "TPM • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" } },
     { kind: "lsa-chat" as const, label: "kontor-lsa-chat@6eec3c52d7f6", bootstrap: "kontor-lsa-chat+bootstrap@6eec3c52d7f6", title: "LSA • ADHOC • Route review",
       place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
     { kind: "lsa-ad-hoc" as const, label: "kontor-lsa-adhoc@af322735f939", bootstrap: "kontor-lsa-adhoc+bootstrap@af322735f939", title: "LSA • ADHOC • Route review",
@@ -1020,22 +1033,25 @@ describe("lead prompt routing and revision reissue", () => {
   });
 
   it("refuses another kind's previous revision hash for current and bootstrap labels", () => {
-    const previousHashes = Object.fromEntries(previousRevisions.map((entry) => [entry.kind, entry.label.split("@")[1]!])) as Record<(typeof previousRevisions)[number]["kind"], string>;
-    for (const kind of Object.keys(previousHashes) as (keyof typeof previousHashes)[]) {
+    const kinds = ["lsa-chat", "lsa-ad-hoc", "lsa-bound", "tpm-bound"] as const;
+    const previousHashes = Object.fromEntries(kinds.map((kind) => [kind, previousRevisions.filter((entry) => entry.kind === kind).map((entry) => entry.label.split("@")[1]!)])) as Record<(typeof kinds)[number], string[]>;
+    for (const kind of kinds) {
       const entry = previousRevisions.find((item) => item.kind === kind)!;
       for (const supported of [true, false]) {
-        for (const other of Object.keys(previousHashes) as (keyof typeof previousHashes)[]) {
+        for (const other of kinds) {
           if (other === kind) continue;
-          const label = personaVersion(kind, supported).replace(/@[a-f0-9]{12}$/, `@${previousHashes[other]}`);
-          expect(label, `${kind}/${other}`).not.toBe(entry.label);
-          expect(personaRevision(label), label).toBeNull();
-          expect(reissuePersona({ persona: label, "title.auto": entry.title }, "claude", entry.place), label).toHaveProperty("refused");
+          for (const hash of previousHashes[other]) {
+            const label = personaVersion(kind, supported).replace(/@[a-f0-9]{12}$/, `@${hash}`);
+            expect(label, `${kind}/${other}`).not.toBe(entry.label);
+            expect(personaRevision(label), label).toBeNull();
+            expect(reissuePersona({ persona: label, "title.auto": entry.title }, "claude", entry.place), label).toHaveProperty("refused");
+          }
         }
       }
     }
   });
 
-  it.each(previousRevisions)("reissues the previous $kind revision as the current prompt and refuses unknown or mismatched identities", ({ kind, label, bootstrap, title, place }) => {
+  it.each(previousRevisions)("reissues the previous $kind revision $label as the current prompt and refuses unknown or mismatched identities", ({ kind, label, bootstrap, title, place }) => {
     expect(label).not.toBe(personaVersion(kind, true));
     expect(bootstrap).not.toBe(personaVersion(kind, false));
     for (const [persona, provider, supported] of [[label, "claude", true], [bootstrap, "claude", true], [label, "opencode", false], [bootstrap, "opencode", false]] as const) {
@@ -1044,6 +1060,9 @@ describe("lead prompt routing and revision reissue", () => {
       expect(issued).toMatchObject({ supported, version: personaVersion(kind, supported) });
       if ("text" in issued) {
         expect(issued.text).toContain(NEW_ROUTE);
+        expect(issued.text).toContain(RELEASE_COORDINATION_RULE);
+        expect(issued.text).toContain(RELEASE_AUTHORIZATION_RULE);
+        expect(issued.text).toContain(RELEASE_REFUSAL_RULE);
         expect(issued.text).not.toContain(STALE);
       }
     }
@@ -1058,10 +1077,32 @@ describe("lead prompt routing and revision reissue", () => {
 
   it.each(["lsa-chat", "lsa-ad-hoc"] as const)("refuses a TPM ad hoc title carrying %s labels for current and previous revisions", kind => {
     const place = { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" };
-    const previous = previousRevisions.find((entry) => entry.kind === kind)!;
-    for (const persona of [personaVersion(kind, true), personaVersion(kind, false), previous.label, previous.bootstrap]) {
+    const previous = previousRevisions.filter((entry) => entry.kind === kind);
+    const personas = [personaVersion(kind, true), personaVersion(kind, false), ...previous.flatMap((entry) => [entry.label, entry.bootstrap])];
+    for (const persona of personas) {
       expect(reissuePersona({ persona, "title.auto": "TPM • ADHOC • Route review" }, "claude", place)).toHaveProperty("refused");
       expect(reissuePersona({ persona, "title.auto": "LSA • ADHOC • Route review" }, "claude", place)).toMatchObject({ version: expect.any(String) });
+    }
+  });
+
+  it("carries the release coordination, authorization and refusal rules in every persona form", () => {
+    const cases = [
+      { kind: "lsa-chat" as const, fields: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc", topic: "Route review", title: "LSA • ADHOC • Route review", key: null } },
+      { kind: "lsa-ad-hoc" as const, fields: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc", topic: "Route review", title: "LSA • ADHOC • Route review", key: null } },
+      { kind: "lsa-bound" as const, fields: { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa", topic: "Route review", title: "LSA • ASMA-100 • Route review", key: "ASMA-100" } },
+      { kind: "tpm-bound" as const, fields: { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm", topic: "Route review", title: "TPM • ASMA-100 • Route review", key: "ASMA-100" } },
+    ];
+    for (const { kind, fields } of cases) {
+      const text = personaPrompt(kind, fields);
+      expect(text).toContain(RELEASE_COORDINATION_RULE);
+      expect(text).toContain(RELEASE_AUTHORIZATION_RULE);
+      expect(text).toContain(RELEASE_REFUSAL_RULE);
+      expect(text).toContain("An existing authorized release operation must support the requested action.");
+      expect(text).toContain("Approval must be independently verified");
+      expect(text).toContain("Missing authority is logged, never assumed.");
+      expect(text).toContain("PR desk work, including fixes, remains read-only for installation.");
+      expect(text).toContain("For each blocked attempt, record the issue, revision or digest, intended target, step, reason, observed effects, evidence reference, owner, lift condition and review date in the owning issue or plan.");
+      expect(text).not.toMatch(/\blead\b[^.\n]*\b(?:may|can)\s+install/i);
     }
   });
 
@@ -1108,12 +1149,20 @@ describe("lead prompt routing and revision reissue", () => {
       { revision: "c9784085c889", commit: "14974094", workspace: "ADAM", support: ["kontor-lsa-adhoc"], desk: "DESK • ADAM" },
     ] as const;
 
-    it("recognizes exactly the 13 observed older labels with exact historical provenance", () => {
+    it("recognizes exactly the 21 observed older labels with exact provenance", () => {
       const older = [
         ...previousRevisions.flatMap((entry) => [entry.label, entry.bootstrap]),
         ...HISTORICAL.flatMap((entry) => entry.support.map((prefix) => `${prefix}@${entry.revision}`)),
       ];
-      expect(new Set(older).size).toBe(13);
+      expect(new Set(older).size).toBe(21);
+      // Both the ASMA-9520 revisions and the older pre-ASMA-9520 revisions stay
+      // recognized in supported and bootstrap form.
+      for (const entry of previousRevisions) {
+        for (const [label, expected] of [[entry.label, entry.kind], [entry.bootstrap, entry.kind]] as const) {
+          expect(label, "explicit prior label").toMatch(/@[a-f0-9]{12}$/);
+          expect(personaRevision(label), label).toEqual({ kind: expected, previous: true });
+        }
+      }
       for (const entry of HISTORICAL) {
         for (const prefix of entry.support) {
           const label = `${prefix}@${entry.revision}`;
@@ -1145,6 +1194,9 @@ describe("lead prompt routing and revision reissue", () => {
           expect(issued.text).toContain(SCOPE_LABEL_RULE);
           expect(issued.text).toContain("Title rules.");
           expect(issued.text).toContain("and the orchestration label its owning workflow prescribes for that launch");
+          expect(issued.text).toContain(RELEASE_COORDINATION_RULE);
+          expect(issued.text).toContain(RELEASE_AUTHORIZATION_RULE);
+          expect(issued.text).toContain(RELEASE_REFUSAL_RULE);
           expect(issued.text).not.toContain("Never write a kontor.* label or an orchestration label.");
           expect(issued.text).not.toContain("Rename yourself only with the Paseo MCP update_agent tool");
           expect(issued.text).not.toContain("Promotion is a handoff.");

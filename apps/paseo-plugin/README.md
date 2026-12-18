@@ -1271,14 +1271,30 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   options, record a hold, ask one A/B/C question, then continue). Every lead
   prompt permits a session the lead creates to carry the orchestration label
   its owning workflow prescribes, while reserving `kontor.*` labels and the
-  lead's own labels and title. The persona goes in the system prompt for Claude
-  and Codex. For every other provider it is sent as one labelled bootstrap
-  prompt with no task; its `persona` label carries `+bootstrap`. A supported
-  takeover successor reissues the current prompt revision from the same
-  verified persona label, title and workspace, including the immediately
-  preceding hash-only revision; unknown or mismatched revisions refuse. No
-  previous prompt text is retained or issued, and no stored transcript or
-  creation record is rewritten.
+  lead's own labels and title. Every lead prompt also carries the release
+  coordination boundary: coordinate authorized releases through the assigned
+  delivery SWE; lead status gives no installation authority; keep tracker and
+  runtime access read-only unless the owning workflow grants a specific write;
+  do not install packages or Git hooks yourself or change scheduler state; and
+  when a release stops, record the failed step, evidence, owner, lift
+  condition and review date, resuming only the affected step after confirming
+  the condition. It also states that an existing authorized release operation
+  must support the requested action, approval must be independently verified,
+  missing authority is logged and never assumed, PR desk work including fixes
+  remains read-only for installation, and policy instructions grant no runtime
+  permission. For each blocked attempt it carries the actionable refusal record
+  (issue, revision or digest, intended target, step, reason, observed effects,
+  evidence reference, owner, lift condition and review date) through the
+  existing hold and gap process, with secrets redacted and an unpersisted
+  record reported as unsaved. This is prompt policy only; it enables no
+  installation permission or runtime guard. The persona goes in the system
+  prompt for Claude and Codex. For every other provider it is sent as one
+  labelled bootstrap prompt with no task; its `persona` label carries
+  `+bootstrap`. A supported takeover successor reissues the current prompt
+  revision from the same verified persona label, title and workspace,
+  including the prior ASMA-9520 and pre-ASMA-9520 hash-only revisions; unknown
+  or mismatched revisions refuse. No previous prompt text is retained or
+  issued, and no stored transcript or creation record is rewritten.
 
   **Existing-session rollout and protected scope.** Active sessions keep their
   stored prompt until a supported successor. For a verified New-session lead,
@@ -1313,9 +1329,12 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   interference. Takeover for a session without creation provenance keeps its
   existing guards unchanged.
 
-  **Verified historical `lsa-ad-hoc` revisions.** Thirteen observed older
-  labels are recognized with exact provenance: the eight immediately previous
-  labels for `lsa-chat@6eec3c52d7f6`, `lsa-ad-hoc@af322735f939`,
+  **Verified previous and historical revisions.** Twenty-one observed older
+  labels are recognized with exact provenance: the eight ASMA-9520 labels for
+  `lsa-chat@1c0e8f6e6ee6`, `lsa-adhoc@6897453290bd`,
+  `lsa-bound@a7fb22855cd9` and `tpm-bound@c7fe2396c1ac` (each supported and
+  `+bootstrap`), the eight pre-ASMA-9520 labels for
+  `lsa-chat@6eec3c52d7f6`, `lsa-adhoc@af322735f939`,
   `lsa-bound@221f330876c5` and `tpm-bound@f2dd71d1af35` (each supported and
   `+bootstrap`), plus these five historical `lsa-ad-hoc` labels derived from
   the git trees at their commits:
@@ -1418,12 +1437,13 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   - Older sessions with creation records that fail the strict historical
     shape/receipt checks remain unchanged on the host; preserve their records
     and use a fresh session or supported handoff rather than rewriting state.
-  - Rolling the plugin back to a pre-ASMA-9520 host does not restore old
+  - Rolling the plugin back to a pre-ASMA-9552 host does not restore old
     prompts or downgrade persona labels: that host refuses to reissue any
-    ASMA-9520 persona revision, supported or `+bootstrap`, fail-closed, so an
-    upgraded session cannot be taken over under the old host. A supported
-    rollback for upgraded seats, a census and an automated recovery procedure
-    are not provided by this change; the old host's refusals are not a working
+    ASMA-9552 persona revision, supported or `+bootstrap`, fail-closed, so an
+    upgraded session cannot be taken over under the old host. A pre-ASMA-9520
+    host likewise refuses ASMA-9520 revisions. A supported rollback for
+    upgraded seats, a census and an automated recovery procedure are not
+    provided by this change; the old host's refusals are not a working
     rollback. Keep upgraded seats on the current host (or retire/handoff them
     through supported workflows) until an operator-approved rollback procedure
     exists.

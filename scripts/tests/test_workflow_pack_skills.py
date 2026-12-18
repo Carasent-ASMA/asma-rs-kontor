@@ -1753,5 +1753,279 @@ class Wp04OwnershipTests(unittest.TestCase):
         )
 
 
+INSTALLATION_RULE_PHRASES = (
+    "Installation is denied by default.",
+    "Only the delivery SWE assigned to the release may install or activate a "
+    "reviewed artifact when the operator explicitly authorizes that release "
+    "or an approved workflow grants that action.",
+    "An existing authorized release operation must support the requested action.",
+    "Approval must be independently verified",
+    "Missing authority is logged, never assumed.",
+    "Verify the artifact digest, target, required checks, runtime permission "
+    "and recovery procedure before acting.",
+    "The grant applies only to the named operation and target.",
+    "Never install Git hooks, alter the shared push guard or install missing "
+    "development dependencies under a release grant.",
+    "PR desk work, including fixes, remains read-only for installation.",
+    "Record the intended change before acting.",
+    "Verify the installed artifact and effective behavior afterward.",
+    "If an operation has an uncertain outcome, reconcile its recorded identity "
+    "before any retry.",
+    "Stop when evidence is missing or the permission or target differs.",
+    "Never broaden your own permissions.",
+)
+
+REFUSAL_FIELDS = (
+    "Issue:",
+    "Revision or digest:",
+    "Intended target:",
+    "Step:",
+    "Reason:",
+    "Observed effects:",
+    "Evidence reference:",
+    "Owner:",
+    "Lift condition:",
+    "Review date:",
+)
+
+LEAD_COORDINATION_PHRASES = (
+    "Coordinate authorized releases through the assigned delivery SWE.",
+    "Lead status gives no installation authority.",
+    "Keep tracker and runtime access read-only unless the owning workflow "
+    "grants a specific write.",
+    "Do not install packages or Git hooks yourself or change scheduler state.",
+    "When a release stops, record the failed step, evidence, owner, lift "
+    "condition and review date.",
+    "Resume only the affected step after confirming the condition.",
+)
+
+DESK_INSTALLATION_BAN_PHRASES = (
+    "PR desk work, including fixes, is read-only for installation.",
+    "Never install or activate a reviewed artifact",
+    "The delivery-SWE release exception never applies",
+)
+
+
+def normalized(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def replace_phrase(text: str, phrase: str, replacement: str) -> str:
+    pattern = re.compile(r"\s+".join(re.escape(word) for word in phrase.split()))
+    if not pattern.search(text):
+        raise AssertionError(f"text lacks mutation source: {phrase!r}")
+    return pattern.sub(lambda _: replacement, text, count=1)
+
+
+def release_policy_errors(
+    seat_cards: str,
+    pr_review: str,
+    desk_messages: str,
+    readme: str,
+) -> list[str]:
+    """Validate the scoped release policy contract in the authored pack files."""
+    errors: list[str] = []
+    if (
+        '<a id="common-tool-boundary"></a>' not in seat_cards
+        or "## Common tool boundary" not in seat_cards
+    ):
+        return ["seat-cards lacks the common tool boundary anchor and heading"]
+    common = seat_cards.split('<a id="common-tool-boundary"></a>', 1)[1].split(
+        "## Common tool boundary", 1
+    )[1].split("\n## ", 1)[0]
+    common_flat = normalized(common)
+    for phrase in INSTALLATION_RULE_PHRASES:
+        if normalized(phrase) not in common_flat:
+            errors.append(f"common tool boundary lacks: {phrase}")
+    for phrase in (
+        "Use the existing hold and gap process.",
+        "Redact secrets.",
+        "If the writer is unavailable, report the unsaved record and do not "
+        "claim persistence.",
+        "The common policy, a role card's instructions and the runtime's "
+        "actual permissions are distinct",
+        "the runtime's enforced permission, identity and target checks still "
+        "apply",
+    ):
+        if normalized(phrase) not in common_flat:
+            errors.append(f"common tool boundary lacks: {phrase}")
+    for field in REFUSAL_FIELDS:
+        if field not in common:
+            errors.append(f"refusal template lacks field: {field}")
+
+    records, _ = card_sections(seat_cards)
+    if "SWE" not in records:
+        return errors + ["seat-cards lacks the SWE card"]
+    swe_flat = normalized(records["SWE"])
+    for phrase in INSTALLATION_RULE_PHRASES:
+        if normalized(phrase) not in swe_flat:
+            errors.append(f"SWE card lacks: {phrase}")
+    for phrase in (
+        "As the PR desk fixer, work remains read-only for installation; the "
+        "release grant does not apply.",
+        "For each blocked attempt, record the issue, revision or digest, "
+        "intended target, step, reason, observed effects, evidence reference, "
+        "owner, lift condition and review date in the owning issue or plan",
+    ):
+        if normalized(phrase) not in swe_flat:
+            errors.append(f"SWE card lacks: {phrase}")
+    installing_cards = [
+        name
+        for name, body in records.items()
+        if re.search(r"\b(?:may|can|is authorized to)\s+install\b", normalized(body))
+    ]
+    if installing_cards != ["SWE"]:
+        errors.append(
+            "only the assigned delivery SWE card may grant installation: "
+            + ", ".join(installing_cards)
+        )
+    for name in ("LSA", "TPM", "Adam"):
+        body = normalized(records.get(name, ""))
+        for phrase in LEAD_COORDINATION_PHRASES:
+            if normalized(phrase) not in body:
+                errors.append(f"{name} card lacks lead coordination rule: {phrase}")
+
+    pr_flat = normalized(pr_review)
+    for phrase in (
+        "Every PR desk seat — PR Adam, `REV A`, `REV B`, `JUDGE`, `REV SEC`, "
+        "`REV DB` and the `SWE` fixer — is read-only for installation.",
+        "No desk seat may install or activate a reviewed artifact, run a "
+        "package install or run a hook installer",
+        "never applies to PR desk work, including fixes; a fixer stays "
+        "read-only for installation",
+    ):
+        if normalized(phrase) not in pr_flat:
+            errors.append(f"PR review skill lacks desk ban: {phrase}")
+
+    desk_flat = normalized(desk_messages)
+    for phrase in (
+        "The delivery-SWE release installation exception never applies to PR "
+        "desk work, including fixes.",
+        "PR desk work, including fixes, is read-only for installation.",
+        "Never install or activate a reviewed artifact",
+        "PR desk work is read-only for installation: never install or activate "
+        "a reviewed artifact",
+        "As the PR desk fixer, work remains read-only for installation: never "
+        "install or activate a reviewed artifact",
+        "never applies to fixes",
+    ):
+        if normalized(phrase) not in desk_flat:
+            errors.append(f"desk messages lack installation ban: {phrase}")
+    for heading in ("Every seat", "PR Adam", "Reviewer fragment", "JUDGE fragment", "SWE (fixer)"):
+        if f"## {heading}" not in desk_messages:
+            errors.append(f"desk messages lacks section: {heading}")
+    for section_name in (
+        "Every seat",
+        "PR Adam",
+        "Reviewer fragment",
+        "JUDGE fragment",
+        "SWE (fixer)",
+    ):
+        body = desk_messages.split(f"## {section_name}", 1)[1].split("\n## ", 1)[0]
+        body_flat = normalized(body)
+        if section_name in ("Every seat", "PR Adam"):
+            if "read-only for installation" not in body_flat:
+                errors.append(f"desk messages {section_name} lacks read-only ban")
+        elif section_name == "SWE (fixer)":
+            if "fixer, work remains read-only for installation" not in body_flat:
+                errors.append("desk messages SWE fixer lacks explicit read-only ban")
+        elif "Never install or activate an artifact" not in body_flat:
+            errors.append(f"desk messages {section_name} lacks explicit ban")
+
+    if (
+        "| Release installation authority and common tool boundary | "
+        "[`seat-cards/SKILL.md#common-tool-boundary`]"
+        "(seat-cards/SKILL.md#common-tool-boundary) | pr-review, "
+        "pr-review/references/desk-messages.md |"
+    ) not in readme:
+        errors.append("skills index lacks the release installation rule owner row")
+    return errors
+
+
+class ReleaseInstallationPolicyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.seat_cards = read(SEAT_CARDS)
+        self.pr_review = read(PR_REVIEW)
+        self.desk_messages = read(SKILLS / "pr-review" / "references" / "desk-messages.md")
+        self.readme = read(SKILLS / "README.md")
+
+    def errors(self) -> list[str]:
+        return release_policy_errors(
+            self.seat_cards, self.pr_review, self.desk_messages, self.readme
+        )
+
+    def test_the_release_policy_covers_the_common_boundary_and_refusal_record(self) -> None:
+        self.assertEqual(self.errors(), [])
+
+    def test_only_the_scoped_delivery_swe_release_exception_is_allowed(self) -> None:
+        records, _ = card_sections(self.seat_cards)
+        exception_cards = [
+            name
+            for name, body in records.items()
+            if "Only the delivery SWE assigned to the release may install or activate"
+            in normalized(body)
+        ]
+        self.assertEqual(exception_cards, ["SWE"])
+        for name in ("LSA", "TPM", "Adam"):
+            body = normalized(records[name])
+            for phrase in LEAD_COORDINATION_PHRASES:
+                self.assertIn(normalized(phrase), body)
+        self.assertIn("PR desk work, including fixes, remains read-only for installation.",
+                      normalized(self.seat_cards))
+
+    def test_the_pr_review_desk_bans_installation_for_every_seat_including_fixers(self) -> None:
+        flat = normalized(self.pr_review)
+        for seat in ("PR Adam", "REV A", "REV B", "JUDGE", "REV SEC", "REV DB", "SWE"):
+            self.assertIn(seat, flat)
+        self.assertIn("never applies to PR desk work, including fixes; a fixer stays read-only for installation", flat)
+        self.assertIn("Every seat", self.desk_messages)
+        self.assertIn("SWE (fixer)", self.desk_messages)
+
+    def test_a_seeded_reversion_or_weakening_of_the_release_policy_is_detected(self) -> None:
+        mutations = (
+            ("revert common grant to any seat", "seat", "Only the delivery SWE assigned to the release may install or activate", "Any seat may install or activate"),
+            ("drop PR desk read-only exception", "seat", "PR desk work, including fixes, remains read-only for installation.", "PR desk work may install."),
+            ("allow hook mutation", "seat", "Never install Git hooks, alter the shared push guard", "You may install Git hooks and alter the shared push guard"),
+            ("drop grant scope", "seat", "The grant applies only to the named operation and target.", "The grant applies to every target."),
+            ("skip installed verification", "seat", "Verify the installed artifact and effective behavior afterward.", "Skip verification."),
+            ("retry uncertain outcome blindly", "seat", "If an operation has an uncertain outcome, reconcile its recorded identity before any retry.", "Retry an uncertain operation immediately."),
+            ("weaken lead authority", "seat", "Lead status gives no installation authority.", "Lead status authorizes installation."),
+            ("drop review date field", "seat", "Review date: <date, at most 30 days ahead>", "Date noted"),
+            ("weaken PR review desk ban", "pr", "a fixer stays read-only for installation", "a fixer may install"),
+            ("weaken desk fixer ban", "desk", "As the PR desk fixer, work remains read-only for installation", "As the PR desk fixer, you may install"),
+            ("drop skills index owner row", "readme", "| Release installation authority and common tool boundary |", "| Removed rule |"),
+        )
+        for label, target, old, new in mutations:
+            with self.subTest(mutation=label):
+                seat, pr, desk, readme = (
+                    self.seat_cards,
+                    self.pr_review,
+                    self.desk_messages,
+                    self.readme,
+                )
+                mutated = replace_phrase({"seat": seat, "pr": pr, "desk": desk, "readme": readme}[target], old, new)
+                values = {"seat": seat, "pr": pr, "desk": desk, "readme": readme}
+                values[target] = mutated
+                errors = release_policy_errors(
+                    values["seat"], values["pr"], values["desk"], values["readme"]
+                )
+                self.assertTrue(errors, label)
+
+    def test_a_seeded_extra_role_grant_is_detected(self) -> None:
+        seat = self.seat_cards.replace(
+            "- **Tool profile:** read-only on the change; may run tests and read logs; never\n  edits code or tracker state; no package or hook installs.",
+            "- **Tool profile:** read-only on the change; may run tests and read logs; QA may install a reviewed artifact.",
+        )
+        self.assertNotEqual(seat, self.seat_cards)
+        self.assertTrue(
+            release_policy_errors(seat, self.pr_review, self.desk_messages, self.readme)
+        )
+
+    def test_links_from_the_policy_owner_are_present_in_both_pr_desk_files(self) -> None:
+        expected = "../../seat-cards/SKILL.md#common-tool-boundary"
+        self.assertIn(expected, self.desk_messages)
+        self.assertIn("../seat-cards/SKILL.md#common-tool-boundary", self.pr_review)
+
+
 if __name__ == "__main__":
     unittest.main()

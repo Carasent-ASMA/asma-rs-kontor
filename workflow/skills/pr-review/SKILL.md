@@ -192,12 +192,16 @@ round starts fresh seats. The Adam is archived only after its author PR merges
 or closes. Rooms, worktrees and fix evidence stay. Never send to an archived
 desk agent: a send wakes it.
 
-## Seats never install packages or hooks
+## Review desk installation ban
 
-A seat never runs a package install or a hook installer, because an install can
-replace the agent push guard in the shared hooks. The common rule is in
-[seat-cards](../seat-cards/SKILL.md#common-tool-boundary) and applies to every
-desk seat; how the desk keeps seats off the shared hooks is in the project's
+Every PR desk seat — PR Adam, `REV A`, `REV B`, `JUDGE`, `REV SEC`, `REV DB`
+and the `SWE` fixer — is read-only for installation. No desk seat may install
+or activate a reviewed artifact, run a package install or run a hook installer,
+because an install can replace the agent push guard in the shared hooks. The
+delivery-SWE release exception in the
+[common tool boundary](../seat-cards/SKILL.md#common-tool-boundary) never
+applies to PR desk work, including fixes; a fixer stays read-only for
+installation. How the desk keeps seats off the shared hooks is in the project's
 PR desk runbook.
 
 ## Posting

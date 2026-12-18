@@ -2142,22 +2142,28 @@ describe("PR506 review rework", () => {
     }
   });
 
-  it("upgrades a predecessor on the previous persona revision to the current prompt through takeover", async () => {
+  it.each([
+    "kontor-lsa-bound@221f330876c5",
+    "kontor-lsa-bound@a7fb22855cd9",
+    "kontor-lsa-bound+bootstrap@a7fb22855cd9",
+  ])("upgrades a predecessor on the previous persona revision %s to the current prompt through takeover", async (persona) => {
     const requestId = "0f1e2d3c-4b5a-4968-8776-655443322111", title = "LSA • ASMA-100 • Route review";
-    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona: "kontor-lsa-bound@221f330876c5", "create.request": requestId } });
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona, "create.request": requestId } });
     const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
     h.deps.create = { ...h.deps.create, record: async () => ({
       request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: predecessor.labels!, provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
       outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Verified", differences: [], persona: "supported", checkedAt: "2026-10-25T08:00:00Z" },
     }) };
     const review = await h.ready();
-    expect(review.state).toBe("ready");
+    expect(review.state, review.message).toBe("ready");
     expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
     const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
     expect(successor.title).toBe(title);
     expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true) });
     const config = h.effects.create[0]!.config as { systemPrompt?: string };
     expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
+    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(h.agents.get(predecessor.id)!.archivedAt).not.toBeNull();
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
@@ -2984,9 +2990,8 @@ describe("created and promoted lead refresh under supported takeover", () => {
     return { requestId, path, binding };
   }
 
-  async function previousRevisionSeat(variation: Variation) {
+  async function previousRevisionSeat(variation: Variation, old = "kontor-lsa-chat@6eec3c52d7f6") {
     const requestId = randomUUID();
-    const old = "kontor-lsa-chat@6eec3c52d7f6";
     const predecessor = agent("agent-old", { title: originalTitle, status: "idle",
       labels: { role: "LSA", "title.auto": originalTitle, persona: old, "create.request": requestId } });
     const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "ADHOC", title: null }, targetProvider: "claude" });
@@ -3300,6 +3305,7 @@ describe("created and promoted lead refresh under supported takeover", () => {
     expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
     const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
     expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
+    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(config.systemPrompt).toContain(`Your Paseo title is "${originalTitle}"`);
     if (variation === "operator-title" || variation === "operator-unprefixed-title") {
@@ -3307,6 +3313,24 @@ describe("created and promoted lead refresh under supported takeover", () => {
       expect((h.effects.create.at(-1)!.prompt as string | undefined) ?? "").not.toContain(source.title);
     }
     expect(await discoverCanonical(h.client as never, h.createRoot, "ASMA-100")).toMatchObject({ kind: "one", agent: { id: successor.id } });
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it.each([
+    "kontor-lsa-chat@1c0e8f6e6ee6",
+    "kontor-lsa-chat+bootstrap@1c0e8f6e6ee6",
+  ])("upgrades a promoted ASMA-9520 previous-revision lead %s through takeover", async persona => {
+    const { h, sourceId } = await previousRevisionSeat("unchanged", persona);
+    const review = await h.ready(sourceId);
+    expect(review.state, review.message).toBe("ready");
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "succeeded", phase: "done" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== sourceId)!;
+    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
+    const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
+    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
+    expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
 
@@ -3452,14 +3476,15 @@ describe("created and promoted lead refresh under supported takeover", () => {
   });
 
   it.each([
-    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", previous: true, providerSwitch: false },
-    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", previous: true, providerSwitch: true },
-    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", previous: false, providerSwitch: true },
-    { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", previous: true, providerSwitch: true },
-    { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", previous: false, providerSwitch: true },
-  ])("reconciles a bound $kind lead ($previous/$providerSwitch) title and route while keeping its trusted scope", async ({ kind, role, workspace, title, previous, providerSwitch }) => {
+    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: "kontor-lsa-bound@221f330876c5", providerSwitch: false },
+    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: "kontor-lsa-bound@a7fb22855cd9", providerSwitch: false },
+    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: "kontor-lsa-bound+bootstrap@a7fb22855cd9", providerSwitch: true },
+    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: personaVersion("lsa-bound", true), providerSwitch: true },
+    { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", persona: "kontor-tpm-bound@f2dd71d1af35", providerSwitch: true },
+    { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", persona: "kontor-tpm-bound@c7fe2396c1ac", providerSwitch: true },
+    { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", persona: personaVersion("tpm-bound", true), providerSwitch: true },
+  ])("reconciles a bound $kind lead ($persona/$providerSwitch) title and route while keeping its trusted scope", async ({ kind, role, workspace, title, persona, providerSwitch }) => {
     const requestId = randomUUID();
-    const persona = previous ? (kind === "lsa-bound" ? "kontor-lsa-bound@221f330876c5" : "kontor-tpm-bound@f2dd71d1af35") : personaVersion(kind, true);
     const predecessor = agent("agent-bound", { title, status: "idle", provider: providerSwitch ? "codex" : "claude", model: providerSwitch ? "gpt" : "opus",
       labels: { role, epic: "ASMA-100", "title.auto": title, persona, "create.request": requestId } });
     const h = await host({ predecessor, workspace: { ...WORKSPACE, name: workspace, title: null }, targetProvider: "claude" });
