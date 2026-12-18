@@ -1153,7 +1153,7 @@ class ConfigRefusalRenderTests(PackCase):
                         "invalid project identity in orchestration.yml",
                     )
 
-    def test_asma_shape_renders_19_skills_and_108_byte_exact_files(self) -> None:
+    def test_asma_shape_renders_19_skills_and_110_byte_exact_files(self) -> None:
         for parser_name, parser in self.parser_modes():
             with self.subTest(parser=parser_name):
                 label = f"{parser_name}-asma"
@@ -1167,7 +1167,7 @@ class ConfigRefusalRenderTests(PackCase):
                 mirror = project / ".agents" / "skills"
                 self.assertEqual(len(pack._skills(canonical)), 19)
                 self.assertEqual(
-                    sum(path.is_file() for path in project.rglob("*")), 108
+                    sum(path.is_file() for path in project.rglob("*")), 110
                 )
                 canonical_files = {
                     path.relative_to(canonical): path.read_bytes()
@@ -1179,6 +1179,23 @@ class ConfigRefusalRenderTests(PackCase):
                     for path in mirror.rglob("*")
                     if path.is_file()
                 }
+                self.assertEqual(len(canonical_files), 55)
+                self.assertEqual(len(mirror_files), 55)
+                governance_record = Path(
+                    ".pack/docs/decisions/"
+                    "2026-12-16-21-31-decision-delegation-and-governance.md"
+                )
+                self.assertIn(governance_record, canonical_files)
+                self.assertIn(governance_record, mirror_files)
+                self.assertEqual(
+                    canonical_files[governance_record],
+                    (
+                        REPO_ROOT
+                        / "docs"
+                        / "decisions"
+                        / "2026-12-16-21-31-decision-delegation-and-governance.md"
+                    ).read_bytes(),
+                )
                 self.assertEqual(mirror_files, canonical_files)
 
                 template = (

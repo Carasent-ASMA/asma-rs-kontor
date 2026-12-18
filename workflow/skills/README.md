@@ -60,7 +60,7 @@ restate its body. The ownership table is also checked by
 | Seat cards and role crosswalk | [`seat-cards/SKILL.md`](seat-cards/SKILL.md) | agent-dispatch, pr-review, committee-protocol |
 | Review checklist and Done means | [`pr-review/references/review-checklist.md`](pr-review/references/review-checklist.md) | pr-review, pr-review/references/desk-messages.md |
 | PR review labels and finding format | [`pr-review/references/comment-format.md`](pr-review/references/comment-format.md) | kontor-communication |
-| No package or hook installs | [`seat-cards/SKILL.md#common-tool-boundary`](seat-cards/SKILL.md#common-tool-boundary) | pr-review, pr-review/references/desk-messages.md |
+| Release installation authority and common tool boundary | [`seat-cards/SKILL.md#common-tool-boundary`](seat-cards/SKILL.md#common-tool-boundary) | pr-review, pr-review/references/desk-messages.md |
 
 The seat lifecycle is split by transition, not repeated: `agent-dispatch` owns
 starting a seat, `seat-handoff` owns a phase transition or rework, and
@@ -83,7 +83,7 @@ other two.
 | [`kontor-communication`](kontor-communication/SKILL.md) | Write comments, notices, reviews, fix requests, status messages and handoffs. |
 | [`pr-review`](pr-review/SKILL.md) | Review, re-review, fix and merge a pull request through the PR review desk. |
 | [`committee-protocol`](committee-protocol/SKILL.md) | Run a formal committee with read-only seats, contrasting reviewers and a fresh judge. |
-| [`seat-cards`](seat-cards/SKILL.md) | Brief a role from its card and map role code, fleet slot, seed role and seat label. |
+| [`seat-cards`](seat-cards/SKILL.md) | Brief a role from its card, map role code, fleet slot, seed role and seat label, and apply the release installation boundary. |
 | [`experience-memory`](experience-memory/SKILL.md) | Propose and verify an evidence-backed experience from settled work. |
 | [`document-organization`](document-organization/SKILL.md) | Choose a documentation root, filename, metadata and router updates. |
 | [`docs-navigation`](docs-navigation/SKILL.md) | Find and assess existing documentation through its routers and registers. |

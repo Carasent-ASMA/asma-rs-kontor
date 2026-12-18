@@ -13,7 +13,7 @@ import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
 import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
 import { isProtectedLabel, protectedLabels } from "./label-match";
-import { bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, personaRevision, readbackDifferences, reconciledCreationReadback, reissuePersona, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type SeatCreateSpec } from "./session-create";
+import { adamLineagePersona, bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type SeatCreateSpec } from "./session-create";
 import { createSessionSummaryService, summaryStateRoot } from "./session-summaries";
 import { summaryPlacementReady } from "./stock-summary-generator";
 import {
@@ -1076,9 +1076,8 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
         }
         return null;
       }
-      const known = personaRevision(persona);
-      if (!known || known.previous || known.kind !== "lsa-ad-hoc" || request.labels.role !== "LSA")
-        return refusal("a predecessor receipt does not carry the current upgraded lsa-ad-hoc LSA identity.");
+      if (!adamLineagePersona(persona) || request.labels.role !== "LSA")
+        return refusal("a predecessor receipt does not carry an accepted upgraded lsa-ad-hoc LSA identity.");
       if (!isDeepStrictEqual(protectedLabels(currentAgent.labels ?? {}), protectedLabels(request.labels)))
         return refusal("a live session's protected labels do not match its verified creation receipt.");
       const predecessorId = request.labels[TAKEOVER_PREDECESSOR_LABEL];
@@ -1227,8 +1226,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
           return answer("refused", `Legacy epic ownership for ${epic} is not exclusively established: ${detail} Reconcile canonical ownership before takeover; nothing was retired.`);
         }
       }
-      const recordKnown = personaRevision(reconciledLabels.persona ?? "");
-      if (recordKnown?.kind === "lsa-ad-hoc" && !recordKnown.previous && historicalAdamPlacement) {
+      if (adamLineagePersona(reconciledLabels.persona ?? "") && historicalAdamPlacement) {
         const lineageProblem = await adamLineageProblem(agentId, record);
         if (lineageProblem) return answer("refused", lineageProblem);
         const autoTitle = reconciledLabels[TITLE_AUTO_LABEL] ?? "";

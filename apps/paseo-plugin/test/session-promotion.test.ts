@@ -130,6 +130,10 @@ describe("ADHOC LSA conditional promotion", () => {
   });
 
   it.each([
+    "kontor-lsa-chat@1c0e8f6e6ee6",
+    "kontor-lsa-chat+bootstrap@1c0e8f6e6ee6",
+    "kontor-lsa-adhoc@6897453290bd",
+    "kontor-lsa-adhoc+bootstrap@6897453290bd",
     "kontor-lsa-chat@6eec3c52d7f6",
     "kontor-lsa-chat+bootstrap@6eec3c52d7f6",
     "kontor-lsa-adhoc@af322735f939",
@@ -148,17 +152,17 @@ describe("ADHOC LSA conditional promotion", () => {
     expect(s.send).not.toHaveBeenCalled();
   });
 
-  it("refuses a bound persona label in an ADHOC source even when its revision is known", async () => {
-    const mismatched = agent("agent-mismatch", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: "kontor-lsa-bound@221f330876c5" } });
+  it.each(["kontor-lsa-bound@221f330876c5", "kontor-lsa-bound@a7fb22855cd9", "kontor-lsa-bound+bootstrap@a7fb22855cd9"])("refuses a bound persona label (%s) in an ADHOC source even when its revision is known", async (persona) => {
+    const mismatched = agent("agent-mismatch", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona } });
     const s = await setup({ source: mismatched });
     expect(await s.service.promote({ requestId: randomUUID(), agentId: mismatched.id, epic: "ASMA-100" }))
       .toMatchObject({ state: "refused", message: expect.stringContaining("does not carry a current ADHOC LSA persona") });
     expect(s.send).not.toHaveBeenCalled();
   });
 
-  it("refuses another kind's previous hash for new-lead promotion and handoff", async () => {
-    // lsa-chat prefix with lsa-ad-hoc's previous hash is not a known chat revision.
-    const cross = agent("agent-cross", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: "kontor-lsa-chat@af322735f939" } });
+  it.each(["kontor-lsa-chat@af322735f939", "kontor-lsa-chat@6897453290bd", "kontor-lsa-chat+bootstrap@6897453290bd"])("refuses another kind's previous hash (%s) for new-lead promotion and handoff", async (persona) => {
+    // A lsa-chat prefix with a lsa-ad-hoc previous hash is not a known chat revision.
+    const cross = agent("agent-cross", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona } });
     const refused = await setup({ source: cross });
     expect(await refused.service.promote({ requestId: randomUUID(), agentId: cross.id, epic: "ASMA-100" }))
       .toMatchObject({ state: "refused", message: expect.stringContaining("does not carry a current ADHOC LSA persona") });
