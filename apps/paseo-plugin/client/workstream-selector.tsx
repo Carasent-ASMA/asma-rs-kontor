@@ -4,6 +4,7 @@ import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { COARSE_POINTER, Disclosure, type Colors } from "./page-controls";
 import { focusControl } from "./mobile-filters";
 import { OTHER_WORKSTREAM } from "./session-organization";
+import { readableInk } from "./session-status-ink";
 import { workstreamOptionLabel, type WorkstreamOption } from "./plan-workstreams";
 
 /** Case, punctuation, spacing and "&"/"and" do not matter when finding an association. */
@@ -26,6 +27,7 @@ export function selectionSummary(selected: readonly string[] | null, options: re
 }
 
 function kinds(option: WorkstreamOption, registryLoaded: boolean): string[] {
+  if (option.countsUnknown) return ["session count unavailable"];
   if (option.key === OTHER_WORKSTREAM.toLowerCase()) return ["no workstream link"];
   return [option.desk ? "desk category" : null, !option.desk && option.sessions + option.workspaces === 0 && option.plans > 0 ? "plan only" : null,
     registryLoaded && !option.desk && !option.registered ? "unregistered" : null].filter((kind): kind is string => kind !== null);
@@ -43,8 +45,10 @@ const byLabel = (left: WorkstreamOption, right: WorkstreamOption) => left.label.
  * Inline association disclosure inside Filters & view, no focus trap. Counts are the inventory facts of
  * planWorkstreamOptions; a person scope adds its own separately labelled count, never replacing them.
  */
-export function WorkstreamSelector({ options, selected, open, registryLoaded, about, scopeCounts, scopeLabel, colors, compact, disabled = false, onOpen, onChange }: {
+export function WorkstreamSelector({ options, hidden = [], selected, open, registryLoaded, about, scopeCounts, scopeLabel, colors, compact, disabled = false, onOpen, onChange, onShowAll }: {
   options: readonly WorkstreamOption[];
+  /** Choices this work scope leaves out because no session here carries them; counted, never listed. */
+  hidden?: readonly WorkstreamOption[];
   selected: readonly string[] | null;
   open: boolean;
   registryLoaded: boolean;
@@ -57,6 +61,8 @@ export function WorkstreamSelector({ options, selected, open, registryLoaded, ab
   disabled?: boolean;
   onOpen(open: boolean): void;
   onChange(next: readonly string[] | null): void;
+  /** Switches to the work scope that lists the hidden choices. */
+  onShowAll?(): void;
 }) {
   const [search, setSearch] = useState("");
   const [details, setDetails] = useState<string | null>(null);
@@ -81,6 +87,7 @@ export function WorkstreamSelector({ options, selected, open, registryLoaded, ab
   const matches = (option: WorkstreamOption) => !needle || normalizeChoice(`${option.label} ${option.key}`).includes(needle);
   const chosen = selected === null ? [] : selected.map((key) => options.find((option) => option.key === key) ?? key);
   const others = [...options].filter((option) => (selected === null || !selected.includes(option.key)) && matches(option)).sort(byLabel);
+  const unlisted = hidden.filter(matches).length;
   const height = COARSE_POINTER ? 44 : compact ? 36 : 30;
   const textSize = compact ? 13 : 12;
   const row = (choice: WorkstreamOption | string) => {
@@ -88,8 +95,8 @@ export function WorkstreamSelector({ options, selected, open, registryLoaded, ab
     const key = option?.key ?? (choice as string);
     const label = option?.label ?? "Unavailable association";
     const checked = selected === null || selected.includes(key);
-    const count = option ? `${option.sessions} session${option.sessions === 1 ? "" : "s"}` : "not in this context";
-    const scoped = option && scopeCounts ? `${scopeCounts.get(key) ?? 0} ${scopeLabel}` : null;
+    const count = option ? option.countsUnknown ? "session count unavailable" : `${option.sessions} session${option.sessions === 1 ? "" : "s"}` : "not in this context";
+    const scoped = option && scopeCounts ? option.countsUnknown ? "assigned count unavailable" : `${scopeCounts.get(key) ?? 0} ${scopeLabel}` : null;
     const facts = option ? workstreamOptionLabel(option, registryLoaded) : `Saved key ${key} is selected but not offered in this context. It stays selected until you clear it or choose All or None.`;
     return <View key={key} style={{ gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -107,7 +114,7 @@ export function WorkstreamSelector({ options, selected, open, registryLoaded, ab
         </Pressable>
         <Pressable testID={`workstream-details-${key}`} accessibilityRole="button" accessibilityLabel={`Details for ${label}`} accessibilityState={{ expanded: details === key }} aria-expanded={details === key}
           onPress={() => setDetails(details === key ? null : key)} style={{ minHeight: height, minWidth: 44, justifyContent: "center", alignItems: "center", paddingHorizontal: 6 }}>
-          <Text style={{ color: colors.accent, fontSize: 12 }}>Details</Text>
+          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12 }}>Details</Text>
         </Pressable>
       </View>
       {details === key ? <Text testID={`workstream-facts-${key}`} selectable style={{ marginLeft: 32, color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{facts}</Text> : null}
@@ -145,6 +152,10 @@ export function WorkstreamSelector({ options, selected, open, registryLoaded, ab
         {others.map(row)}
         {!others.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{options.length ? "No other association matches." : "No workstream associations available in this context."}</Text> : null}
       </View>
+      {unlisted ? <View testID="sessions-associations-hidden" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{`${unlisted} ${needle ? "matching " : ""}workstream${unlisted === 1 ? " has" : "s have"} no sessions here.`}</Text>
+        {onShowAll ? action("sessions-associations-show-all", "Show in All work", onShowAll, false) : null}
+      </View> : null}
       <Disclosure small label="About these counts" colors={colors}>
         <Text testID="sessions-workstream-availability" style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{about}</Text>
       </Disclosure>

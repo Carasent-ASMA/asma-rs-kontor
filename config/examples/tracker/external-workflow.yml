@@ -1,0 +1,31 @@
+# Minimal neutral workflow. Every external identity is synthetic and grants no
+# tracker effect; a consuming project replaces this with its installed map.
+schema_version: 1
+connector: connector.jira
+project: exm
+issue_type: task
+version: 1
+milestones:
+  - milestone: implementation_active
+    predicate:
+      kind: task_state_is
+      state: in_progress
+    target:
+      status_id: example-open
+      status_name: Example Open
+statuses:
+  - selector:
+      status_id: example-open
+      status_name: Example Open
+    class: active
+inbound_compatible:
+  - status_id: example-open
+    status_name: Example Open
+ownership_milestone: implementation_active
+ownership:
+  identity_source: external_account_id
+  mismatch: accept_external
+  terminal_action: preserve
+reopen:
+  status_id: example-open
+  status_name: Example Open

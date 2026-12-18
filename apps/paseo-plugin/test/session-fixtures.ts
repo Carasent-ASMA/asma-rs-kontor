@@ -1,4 +1,5 @@
 import type {
+  BackgroundWork,
   DirectoryEntry,
   SessionStatus,
 } from "../client/session-directory";
@@ -10,6 +11,9 @@ type SessionEntryOverrides = {
   attentionReason?: "finished" | "error" | "permission" | null;
   pendingPermissionCount?: number;
   needsInput?: boolean;
+  activeTurn?: boolean;
+  activeTurnStartedAt?: string | null;
+  backgroundWork?: BackgroundWork;
   archivedAt?: string | null;
   workspaceName?: string | null;
   projectName?: string | null;
@@ -38,6 +42,8 @@ export function sessionEntry(
     needsInput:
       overrides.needsInput ??
       (pendingPermissionCount > 0 || attentionReason === "permission"),
+    activeTurn: overrides.activeTurn ?? false,
+    activeTurnStartedAt: overrides.activeTurnStartedAt ?? null,
     archivedAt: overrides.archivedAt ?? null,
     createdAt: overrides.createdAt ?? "2026-10-18T09:00:00.000Z",
     updatedAt: overrides.updatedAt ?? "2026-10-18T10:00:00.000Z",
@@ -46,6 +52,7 @@ export function sessionEntry(
       overrides.workspaceId === undefined ? "wks_1" : overrides.workspaceId,
     provider: "opencode/deepseek/deepseek-flash",
     model: null,
+    mode: "build",
     parentAgentId: null,
     labels: overrides.labels ?? {},
     projectKey: overrides.projectKey ?? "prj_1",
@@ -56,6 +63,9 @@ export function sessionEntry(
   };
   return {
     ...merged,
+    ...(overrides.backgroundWork === undefined
+      ? {}
+      : { backgroundWork: overrides.backgroundWork }),
     searchText: [
       merged.title,
       merged.workspaceName,

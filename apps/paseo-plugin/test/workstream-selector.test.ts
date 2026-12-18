@@ -99,10 +99,39 @@ describe("association selector", () => {
     expect(text(byTestID(tree, "workstream-facts-gone"))).toContain("Saved key gone is selected");
   });
 
+  it("renders unknown counts instead of zero or plan-only for unlabelled catalog rows", () => {
+    const unknown = option("unknown", "Unknown workstream", { sessions: 0, workspaces: 0, plans: 1, countsUnknown: true });
+    state.values[1] = "unknown";
+    const { tree } = render({ options: [unknown], scopeCounts: new Map([["unknown", 0]]), scopeLabel: "in My work" });
+    expect(byTestID(tree, "workstream-option-unknown")!.props.accessibilityLabel).toBe("Unknown workstream, session count unavailable, assigned count unavailable");
+    expect(text(tree)).not.toContain("0 sessions");
+    expect(text(tree)).not.toContain("plan only");
+    expect(text(byTestID(tree, "workstream-facts-unknown"))).toContain("session count unavailable");
+  });
+
   it("adds a person scope's own count beside each inventory count", () => {
     const { tree } = render({ scopeCounts: new Map([["alpha", 1]]), scopeLabel: "in My work" });
     expect(byTestID(tree, "workstream-option-alpha")!.props.accessibilityLabel).toBe("Alpha & Co, 2 sessions, 1 in My work");
     expect(byTestID(tree, "workstream-option-gamma")!.props.accessibilityLabel).toBe("Gamma, 2 sessions, 0 in My work");
+  });
+
+  it("counts the choices My work leaves out without listing them, and offers All work", () => {
+    const hidden = [option("access", "Access & login", { sessions: 0, workspaces: 0 }), option("qnr-v2", "QNR v2", { sessions: 0, workspaces: 0 })];
+    const onShowAll = vi.fn();
+    let { tree } = render({ hidden, onShowAll });
+    expect(text(byTestID(tree, "sessions-associations-hidden"))).toContain("2 workstreams have no sessions here.");
+    expect(byTestID(tree, "workstream-option-qnr-v2")).toBeUndefined();
+    (byTestID(tree, "sessions-associations-show-all")!.props.onPress as () => void)();
+    expect(onShowAll).toHaveBeenCalledTimes(1);
+    state.values = []; state.values[0] = "qnr";
+    ({ tree } = render({ hidden, onShowAll }));
+    expect(text(tree)).toContain("No other association matches.");
+    expect(text(byTestID(tree, "sessions-associations-hidden"))).toContain("1 matching workstream has no sessions here.");
+    state.values = []; state.values[0] = "alp";
+    ({ tree } = render({ hidden, onShowAll }));
+    expect(byTestID(tree, "sessions-associations-hidden")).toBeUndefined();
+    state.values = [];
+    expect(byTestID(render().tree, "sessions-associations-hidden")).toBeUndefined();
   });
 
   it("closes on compact Back before Filters handles it", () => {

@@ -4,13 +4,13 @@
 > **Status:** Current — the setup runbook for the public workflow pack
 > **Category:** runbook
 > **Scope:** An empty repository to a first Paseo-direct epic, with ASMA as the
-> worked example. The Kontor-governed option is described to its L3 boundary.
+> worked example. The governed path stops at the pilot prerequisites.
 > **Summary:** The executable sequence in §0.1: layout, selected config,
 > project records, render, adapter links, entry files, first plan, then the
 > check and harness proof. The sections below are the reference. The selected
 > config folder is explicit and recorded. JSON authoring sources migrate to
-> YAML, and credentials stay references. The governed option is gated on its
-> config-folder reader, which is not installed by this pack revision.
+> YAML, and credentials stay references. A governed pilot requires separate activation,
+> deployment and permission checks. The workflow pack alone cannot provide them.
 
 ## When to Load
 
@@ -30,6 +30,17 @@ word list ([`GLOSSARY.md`](GLOSSARY.md)), the principles
 
 ## 0. Before you start
 
+**Choose a first outcome.** For examples of what to ask for, see
+[one idea in six conversations](../_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md).
+If you know the outcome but are unsure what is missing, ask the LSA for a
+[readiness check](../_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md#check-what-you-can-delegate).
+For one small change, begin with
+[conversational delivery](WORKFLOW.md#from-conversation-to-ticket).
+The [first-ticket runbook](../_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md)
+covers accounts, fleet calibration and an example delivery. This guide
+takes a project further, through its first planned epic. Both paths work
+on Paseo-direct.
+
 You need:
 
 - a checkout of this repository at a pinned revision — it is both the pack and
@@ -41,12 +52,13 @@ You need:
 - a secret store for the tracker and forge credentials. This runbook creates
   references only; it never handles the values.
 
-Define two paths for the session. They are placeholders in this document and
-must be absolute in the shell that runs the commands:
+Use absolute paths for the session. Set `PACK_REVISION` to the full commit ID
+from the project's approved pack pin, independently of the checkout.
 
 ```sh
-PACK=<absolute path to this asma-rs-kontor checkout>
-PROJECT=<absolute path to the project checkout>
+PACK='<absolute path to the pinned asma-rs-kontor checkout>'
+PACK_REVISION='<approved full commit ID>'
+PROJECT='<absolute path to the project checkout>'
 CONFIG="$PROJECT/config"
 ```
 
@@ -70,11 +82,11 @@ document. A project repeats the same commands in its own checkout.
 
 The sections below are the reference. Execute them in this order:
 
-1. **Create the layout.** Create the project tree and the selected config
-   folder (§1). Keep both paths absolute for the session.
-2. **Select and fill the config.** Copy the neutral folder (§7.1), fill every
-   `project:` value (§7.3), and copy and fill `host.yml` (§6). Do not render
-   before the `project:` block is filled.
+1. **Choose the layout.** Create the project tree and choose an absolute config
+   path (§1). Leave a new destination absent for the copy in §7.1.
+2. **Select and fill the config.** Follow §7.1 for a new or existing folder,
+   fill the `project:` values (§7.3) and prepare the local `host.yml` (§6).
+   Preserve existing operator settings. Fill the project block before rendering.
 3. **Write the project records.** Copy the method documents, then write the
    router, decision index, gap ledger and setup record; write the local
    untracked config-path record (§2, §7.2). Do not add a plan row yet.
@@ -116,8 +128,7 @@ config folder, which may live outside the repository.
   config/                         the selected config folder (or an external path)
     .gitignore                    ignores host.yml
     README.md                     neutral folder notes
-    attention.yml                 attention channel and message-class policy
-    attention.env                 sample for <state-root>/.env (mode 600): attention URL, mentions
+    attention.yml                 optional, reviewed alert policy
     orchestration/
       orchestration.yml           entry: schema_version, fleet, core_team, project:
       orchestration.schema.yml    required-key schema for project:
@@ -132,12 +143,12 @@ config folder, which may live outside the repository.
     host.example.yml
     host.yml                      this machine only; git-ignored
     quota-signals.yml
-    paseo-supervision.yml         sample for <state-root>/supervision.yml
+    paseo-supervision.yml         optional, reviewed Paseo watchdog policy
 ```
 
-`cp -R "$PACK/config/examples/." "$CONFIG/"` copies this whole tree, including
-`attention.yml`, `.gitignore` and `README.md`; do not build a hand-picked
-subset. The single-repository example uses `docs` as its documentation root and
+Use the [fresh-folder procedure](#71-select-the-folder-explicitly) below.
+It keeps the optional watchdog and alert samples out of the initial selection.
+The single-repository example uses `docs` as its documentation root and
 `config` as its config folder. A multi-repository project keeps one
 `resource_roots` entry per repository and may keep the config folder in the
 repository that owns the project, or outside every checkout. The root names are
@@ -149,14 +160,12 @@ are the schema's test case, not a live config folder. They show the shape a
 concrete project fills in: `ASMA` as the tracker key, `Carasent-ASMA` as the
 forge organization, `Carasent-ASMA/asma-modules` and
 `Carasent-ASMA/asma-rs-kontor` as the repositories, `master` as the base branch
-and `asma` as the project CLI. The ASMA setup record describes the state after
-WP-07 and WP-08: the `project:` block is installed in ASMA's selected `config/`
-folder, the documentation roots are `modules/_docs` and `kontor/docs`, and the
-absolute path is kept in ASMA's local setup record and service environment,
-never in this public repository. Until WP-07 and WP-08 land, do not point
-`pack.py --config-dir` at ASMA's current
-`config/orchestration/orchestration.yml`; it is a three-line selector with no
-`project:` block, and the tool refuses it with `project is missing ...`.
+and `asma` as the project CLI. In `Carasent-ASMA/asma-modules` at `09d38f47`,
+`config/orchestration/orchestration.yml` contains the `project:` block, including
+the `modules/_docs` and `kontor/docs` documentation roots. Neither the public
+fixture nor a repository checkout selects a folder for a realm. ASMA keeps
+the absolute selection in its local setup record and service environment.
+Never publish that path here.
 
 ## 2. Documentation governance (§8.2)
 
@@ -307,14 +316,21 @@ test "$(wc -c < "$PROJECT/AGENTS.md")" -le 8192
 printf '@AGENTS.md\n' > "$PROJECT/CLAUDE.md"
 ```
 
-OpenCode reads `AGENTS.md` without a config file. If the project already has
-`opencode.json`, its `instructions` list names the entry file only — not
-`CLAUDE.md` or `copilot-instructions.md` — and the unconditional bytes stay at
-most 16 KiB. The pack ships no `opencode.json` generator in this revision. Do
-not hand-maintain a second editable source: treat a state-root or native JSON
-file as a generated projection with a recorded YAML source and content hash,
-and fence that projection until WP-08 owns its generator. The proof leaves it
-absent.
+OpenCode reads `AGENTS.md` without a config file. If `opencode.json` specifies
+`instructions`, name only the entry file. Loading `CLAUDE.md` or
+`copilot-instructions.md` again duplicates context. Keep the unconditional
+total at or below 16 KiB.
+
+Q-03 is the rule for native JSON projections. Author the values in YAML,
+regenerate the JSON and check for drift. Never hand-edit the output. Record
+the source paths and generated content hash in the setup evidence.
+In `Carasent-ASMA/asma-modules` at `c51df2c1` (#3971), the WP-11 tool
+`_tools/scripts/project_native_config.py` generates `opencode.json` and
+`.github/mcp.json` from the selected
+`orchestration/tooling.yml` and `orchestration/fleet.yml`. It records source
+paths and compares bytes with `--check`. The public pack ships no harness
+projection generator. Leave those files absent unless the project owns a
+generator. WP-08 owns policy activation.
 
 The **router** in this runbook is the documentation router `docs/index.md`. The
 harnesses read it on demand through the file tools; the entry file and the
@@ -464,8 +480,8 @@ The files have different jobs:
 | `orchestration/route-qualifications.yml` | Hash-bound route qualification records; an activation record binds the exact bytes |
 
 The neutral example in [`config/examples/`](../config/examples/README.md) is a
-complete placeholder folder. Copy it; replace every account, model id, Core
-Team identity and route with the project's own. Keep the fallback chains per
+complete placeholder folder. Start with §7.1, then replace the account, model,
+Core Team and route placeholders. Keep the fallback chains per
 role, keep the premium "hard decision" chain off the default route, and keep
 vendor independence for reviewers. Accounts, costs, provider aliases and
 credential values are class X; they never enter this public repository.
@@ -483,13 +499,54 @@ settings](CONFIGURATION.md#bootstrap-and-activated-settings).
 
 ### 7.1 Select the folder explicitly
 
-Select exactly one config folder for the project/user installation. Start
-from the neutral example, then replace its placeholders:
+Select one folder for the project/user installation. **If it already exists,
+skip the copy.** Review its settings in place, including any operator decision
+about supervision. Never overlay a sample on a selected folder.
+
+For an unused destination, verify the pin and extract only committed examples,
+including `.gitignore`. The copy process sets umask `022` to prevent group and
+other writes. Stop on errors and leave any partial copy unselected.
 
 ```sh
-mkdir -p "$CONFIG"
-cp -R "$PACK/config/examples/." "$CONFIG/"
+python3 - "$PACK" "$PACK_REVISION" "$CONFIG" <<'PY'
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from zipfile import ZipFile
+
+pack, pin, destination = sys.argv[1:]
+git = ["git", "-C", pack]
+head = subprocess.check_output([*git, "rev-parse", "--verify", "HEAD^{commit}"], text=True).strip()
+if head != pin:
+    raise SystemExit("The pack checkout does not match the approved revision")
+
+with tempfile.TemporaryDirectory() as tmp:
+    archive = Path(tmp) / "examples.zip"
+    subprocess.run(
+        [*git, "archive", "--format=zip", f"--output={archive}", pin, "config/examples"],
+        check=True,
+    )
+    os.umask(0o022)
+    with ZipFile(archive) as source:
+        source.extractall(tmp)
+    shutil.copytree(
+        Path(tmp) / "config/examples", destination,
+        ignore=shutil.ignore_patterns("paseo-supervision.yml", "attention.yml", "attention.env"),
+    )
+PY
 ```
+
+Replace the placeholders before use. Leave the optional alert samples aside
+until the operator configures alerts. The shipped `paseo-supervision.yml`
+**enables** the schema 2 watchdog with up to five concurrent successions.
+For a fresh opt-out, leave that file absent or supply a reviewed policy with
+`watchdog.enabled: false` before startup. Both choices leave the succession
+supervisor off.
+Review any opt-in separately under [Seat supervision](CONFIGURATION.md#seat-supervision).
+The TPM cadence in `project.supervision` is independent.
 
 The flag wins over the environment variable:
 
@@ -504,9 +561,9 @@ KONTOR_CONFIG_DIR="$CONFIG" python3 -B "$PACK/scripts/pack.py" check "$PROJECT"
 The rules are:
 
 - `--config-dir` wins over `KONTOR_CONFIG_DIR`.
-- A relative input is resolved once against the setup invocation's working
-  directory, then the absolute selection is persisted for later commands and
-  service launches.
+- Resolve a relative input once against the setup invocation's working
+  directory. Record the absolute selection (§7.2) and pass it to later
+  commands and services.
 - There is no fallback to the current directory, a state root, an ASMA path or
   an old file. A missing selection, missing folder, missing referenced file or
   invalid YAML is refused by name.
@@ -627,19 +684,19 @@ required key is in
 | Capacity | `capacity.max_delivery_seats`, `max_parallel_tasks`, `start_admission` | `2`, `7`, `4` | `1`, `2`, `1` |
 | Calendar | `time_zone`, `holiday_countries`, `currency` | `Europe/Oslo`, `['NO']`, `NOK` | `Europe/Oslo`, `['NO']`, `NOK` |
 
-The table shows the required quoted form. The shipped neutral example still has
-`holiday_countries: [NO]`; YAML 1.1 reads that as `[false]`, so a render shows
-`Holidays | false` (gap G-03). Quote two-letter country codes as `['NO']`.
+The table and shipped neutral example use the required quoted form. A pack-parser
+regression checks that `holiday_countries: ['NO']` stays the string `NO` under
+both supported parser paths; unquoted `[NO]` is YAML 1.1 `[false]` (gap G-03).
 
 The same YAML 1.1 trap applies to `yes`, `no`, `on` and `off`: quote them as
 `'yes'`, `'no'`, `'on'` and `'off'`. Quote numeric-looking versions such as
 `'1.10'`; an unquoted `1.10` is a number, not the string the consumer expects.
 Parse the resolved value, not the source spelling.
 
-`orchestration.yml` is not a second copy of the fleet or the team pack. It
-selects them. `host.yml` is the machine's file; copy `host.example.yml`, replace
-every path, binary, endpoint, route and alias, and keep it git-ignored. It never
-contains a credential value.
+The entry file selects the fleet and team pack. Preserve an existing
+`host.yml`. For a new machine file, start from `host.example.yml` and replace
+every path, binary, endpoint, route and alias. Keep `host.yml` git-ignored
+and store only credential references there.
 
 ### 7.4 JSON-to-YAML migration and credential references
 
@@ -667,11 +724,9 @@ The migration procedure:
    Refuse both old and new sources together with a migration instruction.
 7. **Generate a native projection only when a consumer still needs it**, with
    the source path and the content hash recorded. Keep the projection out of
-   the authored set; regenerate it instead of editing it. State-root JSON files
-   that a runtime writes are projections, not authored sources; the pack ships
-   no generator for them in this revision, so fence them until WP-08 owns the
-   generator and its recorded source and hash. Do not create or edit them by
-   hand.
+   the authored set and regenerate it instead of editing it. The runtime owns
+   its generated state. The project owns any harness generator (§3). Never
+   create or edit those JSON files by hand.
 8. **Preserve active pins and credential references.** A policy edit has no
    live effect until it is previewed, published and activated; a running work
    item keeps its pin.
@@ -849,7 +904,7 @@ status: On Hold
 hold:
   reason: waiting_on_dependency
   owner: <owner>
-  lifts_when: WP-08 config-folder reader is released, deployed with readback and the L3 entry conditions are met.
+  lifts_when: WP-08 activation checks pass, deployment is read back and the governed pilot is authorized.
   review_by: <ISO date at most 30 days ahead>
 ```
 
@@ -857,52 +912,92 @@ hold:
 closed reason, owner, lift condition and review date. A valid hold is not
 launch authority.
 
-What this does **not** prove is the daemon reader. `kontord` does not yet read
-the selected folder in this pack revision; that is WP-08's config-folder
-change. The governed plan is authored and validated now and becomes launchable
-only at L3. Do not start `kontord` to fill that gap (G-01).
+`kontord` selects the folder with `--config-dir` first, then
+`KONTOR_CONFIG_DIR`, and validates it at startup. The plan checks above
+exercise neither activation nor deployment. Keep the plan on hold until the
+[pilot prerequisites](#12-qualify-governed-orchestration) are verified and a pilot is authorized. Do not start
+`kontord` to fill an evidence gap (G-01).
 
-## 12. Add `kontord` later, by level (§9)
+<a id="12-add-kontord-later-by-level-9"></a>
 
-Autonomy grows in levels. Each level keeps everything below it and produces the
-evidence the next level needs. The levels are capabilities, not a ladder every
-project must climb: L2 on Paseo-direct is a permanent, valid place to stop.
+## 12. Qualify governed orchestration
 
-| Level | You are here when | What it adds |
+Choose [how much to delegate](GLOSSARY.md#delegation-levels) separately
+from how to run the workflow. A conversation can move between levels as
+those needs change, without a setup change or a level selector. A project
+can permanently use **Paseo-direct**
+with pre-launch checks, independent review and recorded evidence. You can
+also keep the first governed pilot small and closely supervised.
+
+Earlier versions numbered the rollout steps L0–L5. Those labels now describe
+delegation only. When reading an older setup record, use the milestone it
+names. For example, an old “L3 pilot” meant a governed epic. It says nothing
+about how much discretion the human team delegated.
+
+### Where additional enforcement helps
+
+Use this comparison to decide what to verify before delegating more.
+The governed column applies only to work an authorized governed epic owns.
+
+| Delegation | With Paseo-direct | Where `kontord` can help |
 | --- | --- | --- |
-| **L0 Manual** | One agent, a human drives each step | The entry file and the skills as context |
-| **L1 Workflow on Paseo-direct** | Plans follow the contract; tracker keys, naming, checkout discipline, independent review and committees are used | The full method, checked by procedure and evidence |
-| **L2 Checked workflow** | The pack checks run before each launch; holds carry four fields; one gap ledger; statuses follow the evidence ladder | `pack.py check` and the project's checks in the launch path |
-| **L3 One governed epic** | `kontord` is deployed with readback, least-privilege tiers, correct seat profiles and checked adapters; one governed pilot closes without a new gap | Deterministic admission, evidence and tracker projection |
-| **L4 Kontor by default** | The retirement condition is met and the operator makes a dated switch | Governed orchestration as the default |
-| **L5 Self-improving** | Scorecard, gap collector, skill evals, post-release watch and a bounded learner | A measured learning loop |
+| L0 · Manual assistance | Ask for advice, a test case or a focused review and choose the next step. | A conversation alone needs no scheduler. |
+| L1 · Conversational delivery | Let a lead coordinate one ticket. Overlap independent work where allowed and retain separate QA. | A ticket inside a governed epic follows that epic’s admission rules. A standalone ticket stays on its own path. |
+| L2 · Planned delivery | Validate the plan and check dependencies before starting each task. | The scheduler can enforce dependencies across the epic. |
+| L3 · Autonomous delivery | Prove that coordination survives handoffs, respects limits and stops on uncertainty. | Pinned policy, action receipts and bounded recovery can keep these checks consistent across restarts. |
+| L4 · Continuous ownership | Supply monitoring, a continuing supervisor and an authorized responder. | Durable state can support recovery. Ongoing service coverage still needs operational proof. |
+| L5 · Self-improving organization | Evaluate lessons against measured outcomes and seek approval for changes. | Recorded evidence can support evaluation. A safe learning process still needs trials, human approval and rollback. |
 
-The short path for a new project:
+For example, if a provider loses capacity overnight, demonstrate that an
+eligible backup can continue within budget, that an independent reviewer
+remains available and that a spending exception waits for the human team.
+Use the [architecture example](../ARCHITECTURE.md#delegation-and-enforcement)
+to compare enforcement at each step. L4 and L5 remain design goals.
 
-1. Copy the pack and fill the `project:` parameters.
-2. Write the entry files and router; render, adapt and check.
-3. Run one epic on Paseo-direct. Many projects can stop at L2.
-4. Optional: install `kontord`, select the same config folder, import the Team
-   Definition and fleet, then qualify and deploy with a receipt.
-5. Run one governed pilot and repair each gap with the repair rule.
-6. Switch the default by a dated decision.
-7. Turn on the learning loop.
+### Establish a checked workflow on Paseo-direct
 
-The L3 entry conditions are evidence, not a checklist of intentions:
+1. Configure the project, render the pack, link adapters and verify that
+   each harness loads the instructions. The Paseo plugin is optional. See
+   [installation, readback and removal](../apps/paseo-plugin/README.md#install-and-uninstall).
+2. Use confirmed tracker keys, naming rules, isolated checkouts and the
+   required independent reviews and committees. For an epic, validate its
+   plan and dependencies.
+3. Include `pack.py check` and the project's checks before each launch.
+   Record holds with all four fields, maintain one gap ledger and report
+   only the [evidence reached](GLOSSARY.md#the-evidence-ladder).
 
-- the `kontord` release is deployed and read back;
-- the config-folder reader accepts `--config-dir` / `KONTOR_CONFIG_DIR`, and a
-  missing folder, an invalid file and an unactivated edit each behave as §7
-  says;
-- the Team Definition, tracker specs, fleet, Core Team roster and team/profile
-  packs are installed in the project's own realm;
-- the adapters pass their check before a seat starts;
-- least-privilege tiers are read back: no admin tier outside the coordinator,
-  and a denied-tool test fails as expected;
-- one small governed pilot closes with no new gap.
+### Before a governed pilot
 
-Until WP-08 lands, the executable setup proof stops at §11. The direct option
-is complete; the governed option is authored but not launchable.
+**[G-01](#13-known-gaps-and-stop-points) remains open in this guide.** Keep
+the proposed governed plan on hold. The public pack demonstrates plan
+validation. A deployment owner must separately verify the following in the
+target environment before an authorized pilot can start.
+
+- Read back the deployed `kontord` release and the selected config folder.
+  Test `--config-dir` and `KONTOR_CONFIG_DIR`, missing folders, invalid files
+  and the effect of an unactivated edit on pinned placement.
+- Install and verify the Team Definition, tracker specs, fleet, Core Team
+  roster and team/profile packs in the project's realm. Confirm the active
+  policy hash against the reviewed revision.
+- Check adapters before a seat starts. Read back least-privilege tiers,
+  confirm that only the coordinator may have admin access and demonstrate
+  refusal of a denied tool.
+- Validate the governed plan, its matching marker and tracker label.
+  Confirm pilot authority and the conditions for lifting the hold.
+
+### Pilot, default and ongoing improvement
+
+Run one approved governed epic. Record its actual results and repair gaps.
+Before switching the default, resolve all recorded daemon gaps, complete
+a governed pilot without a new gap and obtain the platform authority’s
+dated decision under the [transition policy](../workflow/skills/epic-orchestration/references/orchestration-surface-transition.md).
+Keep the choice explicit on each new or amended epic plan.
+
+Treat ongoing ownership and learning as separate capabilities to prove.
+Check that service monitoring has a responder and a safe recovery path.
+For learning, collect gaps and post-release observations, measure outcomes
+on a scorecard, evaluate proposed changes to skills and keep a rollback
+path. A human decision governs changes to shared policy.
 
 ## 13. Known gaps and stop points
 
@@ -918,15 +1013,19 @@ reproduced; the row carries forward until it closes. Status is `open`,
 
 | Id | Type | Severity | Gap | Evidence | Observed revision | Owner | Closes when | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| G-01 | `kontord` | blocking | `kontord` does not read the selected config folder (`--config-dir` / `KONTOR_CONFIG_DIR`); the `project:` block is a schema fixture for the daemon until WP-08. | `rg -n -e config_dir -e --config-dir -e KONTOR_CONFIG_DIR --glob '*.rs'` has no matches in this revision; `pack.py` is the only config-folder reader. | `fd792117` | WP-08 | `kontord` reads the selected folder, refuses a missing folder, an invalid file and an unactivated edit, and a governed plan validates against it. | open |
-| G-02 | `tool` | minor | `pack.py install-adapters` refuses a project root after `render` because `render` owns `.agents/skills` as the byte mirror; its adapter scan needs `SKILL.md`, so it also skips the `.pack` dot-directory. | `install-adapters --check` on a rendered project root exits 2 with `adapter path is owned by the target`; the manual project and module `.pack` links are the workaround. | `fd792117` | WP-09 (fresh-project proof) | The project-root adapter path and the project and module `.pack` links work without manual repair, or WP-09 closes or carries it with fresh-project evidence. | open |
-| G-03 | `workflow` | minor | The neutral `holiday_countries: [NO]` is YAML 1.1 `false`, so an entry file renders the holiday value as `false`. | `python3 -c "import sys; sys.path.insert(0, 'scripts'); import pack; print(pack.load_yaml_text('holiday_countries: [NO]'))"` prints `{'holiday_countries': [False]}`; a render shows the holiday value as `false`. | `fd792117` | WP-09 (fresh-project proof) | The neutral example quotes country codes and a fresh render shows `NO`, or WP-09 closes or carries it with fresh-project evidence. | open |
-| G-04 | `workflow` | minor | The pack ships the documentation router but no task/path procedure-router template. | `workflow/templates/` has `index-router.md` and no task/path procedure-router template. | `fd792117` | WP-09 (fresh-project proof) | The pack ships the task/path router template, or WP-09 closes or carries it with fresh-project evidence. | open |
-| G-05 | `tool` | advisory | `pack.py check` validates the project block, paths, skills, links, routers, holds and graphs; it does not validate fleet-route semantics, tracker field maps or `host.yml` routes. | `pack.py check` has no fleet-route, tracker-field-map or `host.yml` route validator. | `fd792117` | WP-08 (activation) / WP-10 (direct desk and CLI readers) | The activation path and the direct readers validate those files at their named rung, or WP-08/WP-10 close or carry the scope with evidence. | open |
+| G-01 | `kontord` | blocking | `ConfigFolder::select` already refuses missing folders and invalid configuration files. Governed proof of those refusals, rejection of unactivated edits, plan validation, activation, deployment readback and a pilot remain open. Without a pin, placement can apply a valid schema 1 edit. | At `fd792117` only the pack read the selected folder. At `01b13da6`, rechecked at `6ce50f8c`, `crates/kontor-daemon/src/main.rs:152–180` passes the flag and environment to `ConfigFolder::select` (`crates/kontor-daemon/src/config_folder.rs:114–144`). Compare pinned and unpinned placement in `crates/kontor-daemon/src/fleet.rs` before claiming refusal (§12). | `fd792117` | WP-08 | `kontord` reads the selected folder, refuses a missing folder, an invalid file and an unactivated edit, and a governed plan validates against it. | open |
+| G-02 | `tool` | minor | `pack.py install-adapters` refuses a project root after `render` because `render` owns `.agents/skills` as the byte mirror; its adapter scan needs `SKILL.md`, so it also skips the `.pack` dot-directory. | `install-adapters --check` on a rendered project root exits 2 with `adapter path is owned by the target`; use manual `.pack` links pending WP-09 verification at the rendered root and in a fresh module. | `fd792117` | WP-09 (fresh-project proof) | The project-root adapter path and the project and module `.pack` links work without manual repair, or WP-09 closes or carries it with fresh-project evidence. | open |
+| G-03 | `workflow` | minor | `pack.load_config` accepts an unquoted `holiday_countries: [NO]` as `[False]` under PyYAML 6.0.3 and the fallback without refusing it, and `pack._render_text` then renders `workflow/templates/AGENTS.md` as `\| Holidays \| false \|`. Both inputs pass the normal pack check. At observation, WP-09 had not decided whether to close or carry G-03. | At checked revision `01b13da6`, `config/examples/orchestration/orchestration.yml:106` and `tests/fixtures/config/asma-orchestration.yml:68` use `['NO']`. `ConfigRefusalRenderTests.test_neutral_holiday_country_is_a_string_under_both_parsers` (`scripts/tests/test_pack.py:1194-1203`) parses the neutral source and asserts `['NO']` with a string element under both parser modes when PyYAML is installed. LSA independently used input `config/examples/orchestration/orchestration.yml`, template `workflow/templates/AGENTS.md`, and `pack._render_text` with the parsed `project` mapping under PyYAML 6.0.3 and the fallback (`pack._pyyaml = None`): the rendered output contained `\| Holidays \| NO \|`; the unquoted control parsed as `[False]` and rendered `\| Holidays \| false \|`. At that point there was no fresh-project render or WP-09 decision, so neither closure alternative was met. On 2026-12-13, LSA tested the 0.3.0 release candidate in four fresh EXM projects using the 23-file export from §7.1. With both PyYAML 6.0.3 and the fallback, `pack.load_config` read the quoted example as `['NO']` and the unquoted control as `[False]`. Rendering the entry separately with `pack._render_text` (§3) produced `\| Holidays \| NO \|` and `\| Holidays \| false \|` respectively. All four passed `pack check`. Each had 19 skills and 13 resources, with 54 files mirrored byte for byte. Closed at the released rung on 2026-12-13 by the first alternative. v0.3.0 (`48a9959d`) quotes `['NO']` in `config/examples/orchestration/orchestration.yml:106` and `tests/fixtures/config/asma-orchestration.yml:68`, and its pack sources match the tested candidate, so the four fresh renders above apply. `pack.load_config` still reads an unquoted `[NO]` as `[False]` without refusing it; projects must quote country codes. | `fd792117` | WP-09 (fresh-project proof) | The neutral example quotes country codes and a fresh render shows `NO`, or WP-09 closes or carries it with fresh-project evidence. | closed |
+| G-04 | `workflow` | minor | The pack ships the documentation router but no task/path procedure-router template. | `workflow/templates/` has `index-router.md` only for documentation routing. WP-09 must check the planned procedure template against both a task and a path on a fresh project. | `fd792117` | WP-09 (fresh-project proof) | The pack ships the task/path router template, or WP-09 closes or carries it with fresh-project evidence. | open |
+| G-05 | `tool` | advisory | `pack.py check` validates the project block, paths, skills, links, routers, holds and graphs; it does not validate fleet-route semantics, tracker field maps or `host.yml` routes. | `pack.py check` has no fleet-route, tracker-field-map or `host.yml` route validator. Check fleet and host routing through WP-08 activation and bootstrap, then exercise route and tracker mapping refusals through the WP-10 desk and CLI. | `fd792117` | WP-08 (activation) / WP-10 (direct desk and CLI readers) | The activation path and the direct readers validate those files at their named rung, or WP-08/WP-10 close or carry the scope with evidence. | open |
+| G-06 | `workflow` | major | Shipped instructions can direct operators to rejected state-root files or confuse a tracker specification with a connector binding. Follow §7.1 and the [startup sources](CONFIGURATION.md#daemon-startup). | In `workflow/skills/`, see `epic-orchestration/SKILL.md:209–210`, its `references/paseo-direct-native-placement.md:208` and `references/autonomous-tpm-operation.md:15`, `seat-handoff/SKILL.md:162` and `README.md` (WP03-INV-02). In `config/examples/`, see `attention.yml:1`, `quota-signals.yml:3–4` and the connection label in `tracker/jira.yml:1–2`. | `6ce50f8c` | WP-03 (pack skills) and WP-02 (examples) | Source skills, invariant and sample comments agree with the selected-folder reader, and a regression checks regenerated skills and sample guidance against the startup paths and connector/spec distinction. | open |
+
+For G-03, see the YAML 1.1 country-code warning under
+[§7.3, Fill the project block](#73-fill-the-project-block).
 
 WP-09 owns G-02, G-03 and G-04 through its fresh-project proof: that proof must
-either close each row or mark it `carried` with its evidence. G-01 remains the
-L3 stop. A gap is not closed by silence; a new gap gets a row here, not a
+either close each row or mark it `carried` with its evidence. G-01 still blocks
+the governed pilot. A gap is not closed by silence; a new gap gets a row here, not a
 second ledger.
 
 ## 14. Done checklist
@@ -952,7 +1051,7 @@ The setup is complete when all of these are true:
       entry row, the project skill catalog and the router row.
 - [ ] The first Paseo-direct epic has a plan, tracker bindings, an independent
       review and a named evidence rung.
-- [ ] The gap ledger has no silent item; G-01 remains the L3 stop.
+- [ ] The gap ledger accounts for every item. G-01 still blocks the governed pilot.
 
 ## 15. Harness checks (repeatable)
 

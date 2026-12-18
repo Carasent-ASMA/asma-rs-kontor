@@ -1,4 +1,5 @@
 import type { ComponentType } from "react";
+import type { PluginButton } from "paseo-sdk/client";
 import { callPluginRpc } from "paseo-sdk/host";
 import contribute from "../../../paseo-plugin/index.client";
 import { logHostEvent } from "./event-log";
@@ -12,8 +13,7 @@ import { fakePaseo, invokeRpc } from "./runtime";
  */
 type Screen = { id: string; title: unknown; Component: ComponentType<any> };
 type SidebarItem = { id: string; title: string; Component: ComponentType<any> };
-type Button = { title: string; icon: unknown; label?: string; visible?: boolean; disabled?: boolean; behavior: { kind: string; onPress?: () => void | Promise<void> } };
-export type Pill = { id: string; workspaceId: string; agentId: string; button: Button };
+export type Pill = { id: string; workspaceId: string; agentId: string; button: PluginButton };
 export type HostRoute =
   | { kind: "screen"; screenId: string; params: Record<string, string> }
   | { kind: "agent"; agentId: string }
@@ -21,6 +21,7 @@ export type HostRoute =
 
 const screens = new Map<string, Screen>();
 const sidebar: SidebarItem[] = [];
+let sidebarView: SidebarItem | null = null;
 const pills = new Map<string, Pill>();
 const listeners = new Set<() => void>();
 let version = 0;
@@ -29,6 +30,8 @@ export function subscribeRegistry(listener: () => void) { listeners.add(listener
 export function registryVersion() { return version; }
 export function contributedScreen(id: string) { return screens.get(id); }
 export function contributedSidebar(): readonly SidebarItem[] { return sidebar; }
+/** Paseo 0.16's sidebar view: one per plugin, chosen in the app's settings; the prototype shows it when contributed. */
+export function contributedSidebarView(): SidebarItem | null { return sidebarView; }
 export function pillsFor(agentId: string): Pill[] {
   return [...pills.values()].filter((pill) => pill.agentId === agentId && pill.button.visible !== false);
 }
@@ -50,6 +53,7 @@ const client = {
   addScreen(contribution: Screen) { screens.set(contribution.id, contribution); changed(); return () => { screens.delete(contribution.id); changed(); }; },
   addSidebarHeaderItem(contribution: SidebarItem) { sidebar.push(contribution); changed(); return cleanup; },
   addSidebarFooterItem: () => cleanup,
+  addSidebarView(contribution: SidebarItem) { sidebarView = contribution; changed(); return () => { sidebarView = null; changed(); }; },
   addSettingsScreen: () => cleanup,
   addWorkspacePanel: () => cleanup,
   addCommandCenterItem: () => cleanup,
@@ -67,7 +71,7 @@ const client = {
     pills.set(key, { ...contribution });
     changed();
     return {
-      update(patch: Partial<Button>) { const current = pills.get(key); if (current) { pills.set(key, { ...current, button: { ...current.button, ...patch } }); changed(); } },
+      update(patch: Partial<PluginButton>) { const current = pills.get(key); if (current) { pills.set(key, { ...current, button: { ...current.button, ...patch } }); changed(); } },
       remove() { if (pills.delete(key)) changed(); },
     };
   },

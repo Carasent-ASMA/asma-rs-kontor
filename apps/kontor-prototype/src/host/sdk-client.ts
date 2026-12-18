@@ -7,7 +7,7 @@
  */
 import { useCallback, useSyncExternalStore } from "react";
 import type { ZodType } from "zod";
-import { currentHostStatus, fakePaseo, HOST_ID, HOST_LABEL, keyboardSnapshot, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeKeyboard, subscribeSettings } from "./runtime";
+import { currentHostStatus, fakePaseo, fixtureSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, saveHostMonitor, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeSettings } from "./runtime";
 import { logHostEvent } from "./event-log";
 
 export { usePaseo, useAgent, useWorkspace, useRpc } from "paseo-sdk/client";
@@ -16,7 +16,13 @@ type HostSummary = { readonly serverId: string; readonly label: string; readonly
 let hostsCache: { status: string; value: readonly HostSummary[] } | null = null;
 function hostsSnapshot(): readonly HostSummary[] {
   const status = currentHostStatus();
-  if (hostsCache?.status !== status) hostsCache = { status, value: [{ serverId: HOST_ID, label: HOST_LABEL, status }] };
+  if (hostsCache?.status !== status) {
+    const value: HostSummary[] = [{ serverId: HOST_ID, label: HOST_LABEL, status }];
+    if (new URLSearchParams(window.location.search).get("hosts") === "2") value.push(HOST_ID === "srv_personal"
+      ? { serverId: "srv_prototype", label: "Prototype host", status: "online" }
+      : { serverId: "srv_personal", label: "Personal host", status: "online" });
+    hostsCache = { status, value };
+  }
   return hostsCache.value;
 }
 
@@ -27,6 +33,20 @@ export function useHosts(): readonly HostSummary[] {
 export function getPaseoClient(serverId: string) {
   if (serverId !== HOST_ID) throw new Error(`Unknown prototype host ${serverId}`);
   return fakePaseo;
+}
+
+type FixtureRef<Kind extends string> = { readonly kind: Kind; readonly key: string; readonly hostId: string; readonly id: string };
+const fixtureRef = <Kind extends string>(kind: Kind, id: string): FixtureRef<Kind> => ({ kind, key: JSON.stringify([HOST_ID, id]), hostId: HOST_ID, id });
+
+/** Paseo interns an entity by host and id; the fixture host builds the same refs from its own rows. */
+export function useAgents(query?: { readonly hosts?: readonly string[] }): readonly FixtureRef<"agent">[] {
+  if (query?.hosts && !query.hosts.includes(HOST_ID)) return [];
+  return fixtureSessions().map((row) => fixtureRef("agent", row.agent.id));
+}
+
+export function useWorkspaces(query?: { readonly hosts?: readonly string[] }): readonly FixtureRef<"workspace">[] {
+  if (query?.hosts && !query.hosts.includes(HOST_ID)) return [];
+  return [...new Set(fixtureSessions().map((row) => row.agent.workspaceId).filter((id): id is string => !!id))].map((id) => fixtureRef("workspace", id));
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -48,9 +68,10 @@ function cachedSnapshot(read: () => SettingsSnapshot): () => SettingsSnapshot {
 const DOCUMENTS: Record<string, SettingsDocument> = {
   organization: { snapshot: cachedSnapshot(settingsSnapshot), subscribe: subscribeSettings, save: saveSettings },
   keyboard: { snapshot: cachedSnapshot(keyboardSnapshot), subscribe: subscribeKeyboard, save: saveKeyboard },
+  "host-monitor": { snapshot: cachedSnapshot(hostMonitorSnapshot), subscribe: subscribeHostMonitor, save: saveHostMonitor },
 };
 
-/** The plugin's two settings documents, organization and keyboard, exist in the fixture host. */
+/** The plugin's three settings documents — organization, keyboard and host-monitor — exist in the fixture host. */
 export function useSettings(definition: SettingsDefinition) {
   const document = DOCUMENTS[definition.id];
   if (!document) throw new Error(`Unknown settings ${definition.id}`);

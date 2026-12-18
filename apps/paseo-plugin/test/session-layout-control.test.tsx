@@ -2,12 +2,12 @@ import { isValidElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginTheme } from "@getpaseo/plugin";
 
-const fixture = vi.hoisted(() => ({ effects: [] as Array<() => void | (() => void)>, native: false, dismiss: vi.fn() }));
+const fixture = vi.hoisted(() => ({ effects: [] as Array<() => void | (() => void)>, native: false, helpTexts: [] as string[], dismiss: vi.fn(), hold: vi.fn() }));
 vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(),
   useRef: (current: unknown) => ({ current }), useEffect: (effect: () => void | (() => void)) => fixture.effects.push(effect),
 }));
 vi.mock("react-native", () => ({ Platform: { get OS() { return fixture.native ? "ios" : "web"; } }, Pressable: "Pressable", Text: "Text", View: "View" }));
-vi.mock("../client/control-help", () => ({ useActionHelp: (_text: string, ref: { current: unknown }) => ({ bindings: { ref: (node: unknown) => { ref.current = node; } }, dismiss: fixture.dismiss }) }));
+vi.mock("../client/control-help", () => ({ useActionHelp: (text: string, ref: { current: unknown }) => { fixture.helpTexts.push(text); return { bindings: { ref: (node: unknown) => { ref.current = node; } }, dismiss: fixture.dismiss, hold: fixture.hold }; } }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 import { SessionLayoutControl } from "../client/session-layout-control";
 
@@ -15,11 +15,11 @@ type Element = { props: Record<string, unknown> };
 const walk = (node: ReactNode): Element[] => Array.isArray(node) ? node.flatMap(walk)
   : isValidElement<{ children?: ReactNode }>(node) ? [node, ...walk(node.props.children)] : [];
 const colors = { foreground: "#fafafa", surface1: "#181b1a", surface2: "#272a29", accent: "#20744a", border: "#252b2a" } as PluginTheme["colors"];
-afterEach(() => { fixture.effects = []; fixture.native = false; vi.clearAllMocks(); });
+afterEach(() => { fixture.effects = []; fixture.native = false; fixture.helpTexts = []; vi.clearAllMocks(); });
 
-function mount(value: "grouped" | "flat" = "grouped") {
+function mount(value: "grouped" | "flat" = "grouped", disabled?: string) {
   const onChange = vi.fn();
-  const tree = SessionLayoutControl({ value, colors, onChange });
+  const tree = SessionLayoutControl({ value, colors, onChange, disabled });
   const segments = walk(tree).filter((node) => node.props.accessibilityRole === "radio");
   const targets = segments.map((node) => {
     const target = { focus: vi.fn() }; (node.props.ref as (target: unknown) => void)(target); return target;
@@ -57,6 +57,19 @@ describe("visible session layout segments", () => {
     expect(fixture.dismiss).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps showing the saved choice while a view ignores layout, and says why instead of changing it", () => {
+    const why = "Recent lists sessions in the order you opened them.";
+    const { tree, segments, onChange, key } = mount("grouped", why);
+    expect(tree.props["aria-disabled"]).toBe(true);
+    expect(segments.map((node) => node.props.accessibilityState)).toEqual([{ checked: true, disabled: true }, { checked: false, disabled: true }]);
+    expect(segments.map((node) => node.props.accessibilityHint)).toEqual([why, why]);
+    (segments[1]!.props.onPress as () => void)();
+    expect(fixture.hold).toHaveBeenCalledOnce();
+    expect(key("ArrowRight").preventDefault).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+    expect((segments[1]!.props.style as (state: object) => Record<string, unknown>)({}).opacity).toBe(0.5);
+  });
+
   it.each(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"])("%s selects and focuses the other choice, including wrapping", (key) => {
     for (const value of ["grouped", "flat"] as const) {
       fixture.effects = [];
@@ -82,6 +95,32 @@ describe("visible session layout segments", () => {
     expect(control.onChange).not.toHaveBeenCalled();
   });
 
+  it.each(["grouped", "flat"] as const)("native disabled %s keeps its reason and never requests tooltip help", (value) => {
+    fixture.native = true;
+    const why = "Recent lists sessions in the order you opened them.";
+    const { segments, onChange } = mount(value, why);
+    expect(fixture.helpTexts).toEqual(["", ""]);
+    for (const node of segments) {
+      expect(node.props.accessibilityHint).toBe(why);
+      expect(node.props.accessibilityState).toMatchObject({ disabled: true });
+      (node.props.onPress as () => void)();
+    }
+    expect(segments.map((node) => node.props.accessibilityLabel)).toEqual(["Grouped", "Flat"]);
+    expect(fixture.hold).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+  it.each(["grouped", "flat"] as const)("native selected %s suppresses help while the other radio still switches", (value) => {
+    fixture.native = true;
+    const { segments, onChange } = mount(value);
+    const selected = value === "grouped" ? 0 : 1;
+    expect(fixture.helpTexts[selected]).toBe("");
+    expect(fixture.helpTexts[1 - selected]).toContain("Search, filters and sort stay the same.");
+    expect(segments[selected]!.props.accessibilityHint).toContain("Search, filters and sort stay the same.");
+    (segments[selected]!.props.onPress as () => void)();
+    expect(onChange).not.toHaveBeenCalled(); expect(fixture.hold).not.toHaveBeenCalled();
+    (segments[1 - selected]!.props.onPress as () => void)();
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(value === "grouped" ? "flat" : "grouped");
+  });
   it("keeps native checked semantics and hints without web listeners or Tab overrides", () => {
     fixture.native = true;
     const { segments, root } = mount("flat");

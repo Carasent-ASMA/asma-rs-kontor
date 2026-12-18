@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactElement, ReactNode } from "react";
-const help = vi.hoisted(() => ({ show: vi.fn(), hide: vi.fn(), focus: vi.fn(), blur: vi.fn(), dismiss: vi.fn(), text: "" }));
+const help = vi.hoisted(() => ({ show: vi.fn(), hide: vi.fn(), focus: vi.fn(), blur: vi.fn(), dismiss: vi.fn(), text: "", row: false as boolean | undefined }));
 vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useMemo: (fn: () => unknown) => fn() }));
-vi.mock("react-native", () => ({ Pressable: "Pressable", Text: "Text", View: "View", PanResponder: { create: () => ({ panHandlers: {} }) } }));
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Pressable: "Pressable", Text: "Text", View: "View", PanResponder: { create: () => ({ panHandlers: {} }) } }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
-vi.mock("../client/control-help", () => ({ useControlHelp: (text: string) => { help.text = text; return {
+vi.mock("../client/control-help", () => ({ useControlHelp: (text: string, _ref?: unknown, options?: { row?: boolean }) => { help.text = text; help.row = options?.row; return {
   bindings: { "aria-describedby": "scope-help", onHoverIn: help.show, onHoverOut: help.hide, onFocus: help.focus, onBlur: help.blur }, dismiss: help.dismiss,
 }; } }));
 import { SESSION_SHORTCUTS, SessionScopeChip } from "../client/session-scope-chip";
@@ -35,6 +35,14 @@ describe("scope icon controls", () => {
     props.onFocus!({} as never); expect(help.focus).toHaveBeenCalledOnce(); expect(onFocus).toHaveBeenCalledOnce();
     props.onBlur!({} as never); expect(help.blur).toHaveBeenCalledOnce(); expect(onBlur).toHaveBeenCalledOnce();
     props.onPress!({} as never); expect(help.dismiss).toHaveBeenCalledOnce(); expect(onPress).toHaveBeenCalledOnce();
+  });
+
+  it("shows an unknown desk count instead of a false zero when catalog rows carry no labels", () => {
+    const tree = SessionScopeChip({ choice: SESSION_SHORTCUTS[2], count: null, active: false, colors, onPress() {} });
+    expect(tree.props.accessibilityLabel).toBe("Adam desk, desk count unavailable");
+    expect(String(tree.props.accessibilityHint)).toContain("does not carry session labels");
+    expect(walk(tree).some((node) => node.props.children === "—")).toBe(true);
+    expect(help.text).toContain("desk count is unavailable");
   });
 
   it("keeps 44pt targets, zero/large counts, pressed feedback, focus and disabled states", () => {
@@ -194,12 +202,15 @@ describe("group primary state shares", () => {
     expect(secondary(render({ unit: "workspaces", unitVisible: 5, unitTotal: 5 }))).toEqual(["5 workspaces"]);
   });
 
-  it.each([true, false])("uses the same scope explanation in the tooltip and accessible hint, contextual=%s", (contextual) => {
+  it.each([true, false])("hovers only the state counts as row help and keeps the scope explanation in the accessible hint, contextual=%s", (contextual) => {
     const group = buildOrganizationTree({ entries, grouping: "flat" })[0]!;
     const tree = OrganizationRowView({ row: { kind: "group", group, depth: 0, expanded: false }, colors, compact: false, contextual,
       disabled: false, arranging: false, selected: false, favorite: false, onToggle() {}, onFavorite() {}, onMove() {}, onSelect() {} });
     const hint = walk(tree).find(node => node.type === "Pressable")!.props.accessibilityHint;
-    expect(help.text).toBe(hint);
+    // ASMA-8851-D1: the hover text is the one-line summary, opened as row help; the denominator paragraph is not in it.
+    expect([help.text, help.row]).toEqual([groupStateSummary(group.aggregate), true]);
+    expect(help.text).not.toContain("denominator");
+    expect(hint).toBe(groupStateHelp(group.aggregate, contextual));
     expect(hint).toContain(contextual ? "retained surrounding context" : "matching the current search and filters");
     expect(hint).toContain("including collapsed branches");
     expect(hint).toContain("Native lifecycle and attention signals can overlap");

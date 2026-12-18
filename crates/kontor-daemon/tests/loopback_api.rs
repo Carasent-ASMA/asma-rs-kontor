@@ -29,9 +29,23 @@
 //! * a secret, a runtime endpoint or a transcript reaching the database, the
 //!   contract document, a response or a stored event row.
 
+use harness::native_config_fixture as config_support;
+
+use harness::tracker_fixtures;
+
 // This binary uses part of the shared harness; the rest is not dead code.
 #[allow(dead_code)]
 mod harness;
+
+#[path = "loopback/consultation_permissions.rs"]
+mod consultation_permissions;
+#[path = "loopback/consultation_placement.rs"]
+mod consultation_placement;
+#[path = "loopback/host_routes.rs"]
+mod host_routes;
+
+#[path = "loopback/domain_runtime.rs"]
+mod domain_runtime;
 
 #[path = "loopback/committee_evidence.rs"]
 mod committee_evidence;
@@ -39,6 +53,12 @@ mod committee_evidence;
 mod container_root_recovery;
 #[path = "loopback/provider_refresh.rs"]
 mod provider_refresh;
+
+#[path = "loopback/provider_marker.rs"]
+mod provider_marker;
+
+#[path = "loopback/pinned_ahead.rs"]
+mod pinned_ahead;
 
 #[path = "loopback/message_delivery_proofs.rs"]
 mod message_delivery_proofs;
@@ -300,7 +320,8 @@ use kontor_daemon::succession::{
     SuccessionSummaryResponse,
 };
 use kontor_daemon::succession_supervision::{
-    SuccessionSupervisionCoordinator, reconcile_once as reconcile_succession_once,
+    ReviewSuccessionOutcome, SuccessionSupervisionCoordinator, SuccessionSupervisionReport,
+    reconcile_once as reconcile_succession_once,
 };
 use kontor_daemon::usage::{ExactProviderUsageReporter, ProviderUsageProbeFailure};
 use kontor_daemon::{DEFAULT_CAPACITY, Daemon, DaemonConfig, logging};
@@ -335,9 +356,50 @@ struct ScriptedUsageReporter {
 
 /// Build an epic with unfinished ticket work and a materialized TPM seat.
 async fn reopened_completion_fixture(slug: &'static str) -> (World, Bootstrapped, SeatBindingId) {
-    let world = World::open_empty_with_a_plane().await;
-    world.daemon.reconcile().await;
-    let seed = bootstrap(&world, slug).await;
+    completion_fixture(slug, false).await
+}
+
+async fn reopened_native_completion_fixture(
+    slug: &'static str,
+) -> (World, Bootstrapped, SeatBindingId) {
+    completion_fixture(slug, true).await
+}
+
+async fn completion_fixture(
+    slug: &'static str,
+    native: bool,
+) -> (World, Bootstrapped, SeatBindingId) {
+    let (world, seed) = if native {
+        let Composed {
+            world,
+            project,
+            project_revision,
+            account,
+            epic,
+        } = compose_native_consultation_realm(slug, false).await;
+        let task = world
+            .daemon
+            .state()
+            .with_store(|store| store.list_tasks(project_id_of(&project)))
+            .unwrap()
+            .into_iter()
+            .find(|task| task.mini_project_id == Some(MiniProjectId::parse(&epic).unwrap()))
+            .unwrap();
+        let seed = Bootstrapped {
+            project,
+            project_revision,
+            epic,
+            task: task.id.to_string(),
+            task_revision: task.revision.get(),
+            account,
+        };
+        (world, seed)
+    } else {
+        let world = World::open_empty_with_a_plane().await;
+        world.daemon.reconcile().await;
+        let seed = bootstrap(&world, slug).await;
+        (world, seed)
+    };
     let project_read = Call::get(format!("/v1/projects/{}", seed.project))
         .signed_as(&world, "observer")
         .send(&world)
@@ -378,7 +440,8 @@ async fn reopened_completion_fixture(slug: &'static str) -> (World, Bootstrapped
 
     let presets = kontor_profiles::seeds::bundled_consultation_presets().expect("presets load");
     let base = presets.committee_templates[0].clone();
-    for version in 1_u32..=4 {
+    // The opt-in native composer has explicitly installed version 1 already.
+    for version in (if native { 2_u32 } else { 1_u32 })..=4 {
         let mut template = base.clone();
         if version != 4
             && let Some(rung) = template
@@ -890,7 +953,7 @@ struct VerdictBoundary {
 /// store. Only the completion's own standing phase is seeded, exactly as the
 /// neighbouring verdict-intake journeys do.
 async fn committee_verdict_boundary(root: &str, slug: &str) -> VerdictBoundary {
-    let composed = compose_realm(root).await;
+    let composed = compose_native_consultation_realm(root, false).await;
     let project = composed.project.clone();
     {
         let world = &composed.world;
@@ -902,27 +965,9 @@ async fn committee_verdict_boundary(root: &str, slug: &str) -> VerdictBoundary {
         )
         .await;
     }
-    let (quick, preview_hash) = quick_session_ready_to_promote(
-        &composed.world,
-        &project,
-        "Drive the verdict boundary",
-        &format!("{slug}-quick"),
-    )
-    .await;
     let world = &composed.world;
-    let promoted = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{quick}/promotion:apply"),
-        &promotion_apply_body(&preview_hash),
-    )
-    .signed_as(world, "operator")
-    .with_key(format!("{slug}-promote"))
-    .send(world)
-    .await;
-    assert_eq!(promoted.status, 200, "{}", promoted.body);
-    let epic = promoted.json()["epic_id"]
-        .as_str()
-        .expect("an epic id")
-        .to_owned();
+    let epic = pinned_runtime_epic(world, &project, "Verdict boundary").await;
+    activate_catalog_for_epic(world, &project, &epic, "pinned-control-catalog").await;
     confirm_promoted_epic_identity(world, &project, &epic, "PROMO", "ASMA-9001");
 
     let materialized = Call::post(
@@ -943,7 +988,8 @@ async fn committee_verdict_boundary(root: &str, slug: &str) -> VerdictBoundary {
         .await;
     assert_eq!(epic_read.status, 200, "{}", epic_read.body);
     prepare_fake_provider_headroom(world, &project.to_string()).await;
-    write_fleet(world, &formal_review_fleet_yaml());
+    activate_through_the_registry(world, &formal_review_fleet_yaml(), "formal-fixture-policy")
+        .await;
     let invoked = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/committee-runs:invoke"),
         &serde_json::json!({
@@ -2333,7 +2379,9 @@ fn observe(world: &World, run: AgentRunId, sequence: u64, revision: u64) {
 async fn a_non_loopback_bind_is_refused_and_leaves_nothing_behind() {
     let directory = tempfile::TempDir::new().expect("a temporary directory");
     let refused = Daemon::start(
-        DaemonConfig::at(directory.path()).with_bind("0.0.0.0:7717".parse().expect("an address")),
+        DaemonConfig::at(directory.path())
+            .with_bind("0.0.0.0:7717".parse().expect("an address"))
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new(),
     );
     assert!(
@@ -2356,7 +2404,9 @@ async fn a_second_daemon_on_one_state_root_fails_and_two_roots_are_two_realms() 
     // template's (see the harness on why a realm row cannot be re-identified).
     let first = World::open_created_realm().await;
     let second = Daemon::start(
-        DaemonConfig::at(first.directory.path()).with_port(0),
+        DaemonConfig::at(first.directory.path())
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new(),
     );
     assert!(
@@ -3090,7 +3140,9 @@ async fn the_feed_resumes_from_sqlite_after_the_process_is_rebuilt() {
     drop(daemon);
 
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new(),
     )
     .expect("the same state root reopens");
@@ -3934,17 +3986,18 @@ fn fleet_settings() -> serde_json::Value {
 #[tokio::test]
 async fn the_shipped_startup_path_composes_the_configured_fleet() {
     let directory = tempfile::TempDir::new().expect("a temporary directory");
-    std::fs::write(
-        kontor_daemon::runtimes::path_in(directory.path()),
-        serde_json::to_vec_pretty(&fleet_settings()).expect("a fleet document"),
-    )
-    .expect("the fleet description is written");
+    let folder = config_support::write_config_folder(directory.path());
+    config_support::write_runtime_planes(&folder, &fleet_settings());
 
     // `start_configured` is the path `main.rs` takes. An empty registry here is
     // the defect: every session route would answer as unconfigured no matter what
     // the operator wrote.
-    let daemon = Daemon::start_configured(DaemonConfig::at(directory.path()).with_port(0))
-        .expect("the configured realm starts");
+    let daemon = Daemon::start_configured(
+        DaemonConfig::at(directory.path())
+            .with_config_dir(&folder)
+            .with_port(0),
+    )
+    .expect("the configured realm starts");
     let families: Vec<String> = daemon
         .state()
         .runtimes()
@@ -3980,8 +4033,13 @@ async fn the_shipped_startup_path_composes_the_configured_fleet() {
 #[tokio::test]
 async fn a_realm_with_no_fleet_still_starts_and_says_so() {
     let directory = tempfile::TempDir::new().expect("a temporary directory");
-    let daemon = Daemon::start_configured(DaemonConfig::at(directory.path()).with_port(0))
-        .expect("a realm with no runtimes still starts");
+    let folder = config_support::write_config_folder(directory.path());
+    let daemon = Daemon::start_configured(
+        DaemonConfig::at(directory.path())
+            .with_config_dir(&folder)
+            .with_port(0),
+    )
+    .expect("a realm with no runtimes still starts");
     assert!(
         daemon.state().runtimes().families().next().is_none(),
         "an absent fleet description is a realm with no runtimes, not a failure"
@@ -3995,14 +4053,15 @@ async fn a_misconfigured_fleet_refuses_the_start() {
     let directory = tempfile::TempDir::new().expect("a temporary directory");
     let mut broken = fleet_settings();
     broken["runtimes"][0]["canonical_worktree_cwd"] = serde_json::json!("relative/not-a-root");
-    std::fs::write(
-        kontor_daemon::runtimes::path_in(directory.path()),
-        serde_json::to_vec_pretty(&broken).expect("a fleet document"),
-    )
-    .expect("the fleet description is written");
+    let folder = config_support::write_config_folder(directory.path());
+    config_support::write_runtime_planes(&folder, &broken);
 
-    let refused = Daemon::start_configured(DaemonConfig::at(directory.path()).with_port(0))
-        .expect_err("a runtime that cannot be composed is not served around");
+    let refused = Daemon::start_configured(
+        DaemonConfig::at(directory.path())
+            .with_config_dir(&folder)
+            .with_port(0),
+    )
+    .expect_err("a runtime that cannot be composed is not served around");
     let rendered = refused.to_string();
     assert!(
         rendered.contains("canonical_worktree_cwd"),
@@ -4038,17 +4097,18 @@ async fn an_ao_family_refuses_the_start_and_composes_no_substitute() {
             "endpoint": "http://127.0.0.1:1/",
             "timeout_seconds": 10
         }));
-    std::fs::write(
-        kontor_daemon::runtimes::path_in(directory.path()),
-        serde_json::to_vec_pretty(&withdrawn).expect("a fleet document"),
-    )
-    .expect("the fleet description is written");
+    let folder = config_support::write_config_folder(directory.path());
+    config_support::write_runtime_planes(&folder, &withdrawn);
 
-    let refused = Daemon::start_configured(DaemonConfig::at(directory.path()).with_port(0))
-        .expect_err("this build does not run AO");
+    let refused = Daemon::start_configured(
+        DaemonConfig::at(directory.path())
+            .with_config_dir(&folder)
+            .with_port(0),
+    )
+    .expect_err("this build does not run AO");
     let rendered = refused.to_string();
     assert!(
-        rendered.contains("ao"),
+        rendered.contains("host.yml"),
         "the refusal names the family, so an operator knows to stop asking: {rendered}"
     );
     assert!(
@@ -4167,6 +4227,12 @@ async fn a_session_whose_family_is_not_configured_answers_unavailable() {
 #[tokio::test]
 async fn teams_catalog_drafts_and_immutable_revisions_share_one_realm_projection() {
     let world = World::open().await;
+    activate_through_the_registry(
+        &world,
+        include_str!("../../../tests/fixtures/config/consultation-permissions.yml"),
+        "catalog-team-fixture",
+    )
+    .await;
     let catalog = Call::get("/v1/catalog")
         .signed_as(&world, "observer")
         .send(&world)
@@ -4678,7 +4744,9 @@ async fn shutdown_shuts_scheduling_and_releases_the_state_root() {
 
     // The claim is gone, so the next daemon may take it.
     let next = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new(),
     )
     .expect("a released state root can be claimed again");
@@ -4773,6 +4841,23 @@ async fn first_category(world: &World) -> String {
         .and_then(serde_json::Value::as_str)
         .expect("a category")
         .to_owned()
+}
+
+/// Historical fixture construction is explicit; normal calls use the real API.
+async fn apply_fixture_epic(
+    world: &World,
+    project: &str,
+    body: &serde_json::Value,
+    key: impl Into<String>,
+) -> Answer {
+    if world.historical_epics {
+        return harness::legacy_epic::seed(world, project, body).await;
+    }
+    Call::post(format!("/v1/projects/{project}/epics:apply"), body)
+        .signed_as(world, "admin")
+        .with_key(key)
+        .send(world)
+        .await
 }
 
 /// One deterministic, canonical Jira fixture key scoped by its logical seed.
@@ -5099,8 +5184,8 @@ async fn prepare_fake_provider_headroom_for(
         .flat_map(|account| kontor_accounts::selectable_providers(account).expect("fixture routes"))
         .collect();
     let missing: Vec<&str> = [
-        ("claude", &["claude", "claude-work", "claude-personal"][..]),
-        ("codex", &["codex", "codex-work", "codex-personal"][..]),
+        ("claude", &["claude", "claude-b", "claude-a"][..]),
+        ("codex", &["codex", "codex-b", "codex-a"][..]),
         ("opencode", &["opencode"][..]),
         ("test", &["test"][..]),
     ]
@@ -5141,14 +5226,8 @@ async fn prepare_fake_provider_headroom_for(
             if providers.is_empty() {
                 providers.extend(
                     [
-                        "claude",
-                        "claude-work",
-                        "claude-personal",
-                        "codex",
-                        "codex-work",
-                        "codex-personal",
-                        "opencode",
-                        "test",
+                        "claude", "claude-b", "claude-a", "codex", "codex-b", "codex-a",
+                        "opencode", "test",
                     ]
                     .map(str::to_owned),
                 );
@@ -5216,6 +5295,22 @@ async fn materialize_execution_topology_only(
     task: &str,
     prefix: &str,
 ) {
+    if world.historical_epics {
+        let before = world.fake.calls().len();
+        let refused = Call::post(format!("/v1/projects/{project}/topology:materialize"), &serde_json::json!({"target":{"scope":"ticket","task_id":task},"expected_revision":project_revision}))
+            .signed_as(world,"operator").with_key(format!("{prefix}-historical-refusal")).send(world).await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains("operational_domain_unpinned"));
+        assert_eq!(world.fake.calls().len(), before);
+        harness::historical_runtime::containers(
+            world,
+            project_id_of(project),
+            MiniProjectId::parse(epic).unwrap(),
+            TaskId::parse(task).unwrap(),
+        )
+        .await;
+        return;
+    }
     for (scope, id) in [("epic_control", epic), ("ticket", task)] {
         let target = match scope {
             "epic_control" => serde_json::json!({"scope": scope, "epic_id": id}),
@@ -5259,6 +5354,7 @@ async fn a_legacy_backlog_is_imported_replayed_after_restart_and_switched_once()
         .as_str()
         .expect("a project id")
         .to_owned();
+    harness::DomainSelectionFixture::bind(&world, ProjectId::parse(&project).unwrap());
     let category = first_category(&world).await;
     let imported_epic = epic_body(
         created.json()["revision"].as_u64().expect("a revision"),
@@ -5322,7 +5418,9 @@ async fn a_legacy_backlog_is_imported_replayed_after_restart_and_switched_once()
     daemon.state().signals().stop();
     drop(daemon);
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -9398,6 +9496,395 @@ fn collect_property_names(schemas: &serde_json::Value, into: &mut Vec<String>) {
     }
 }
 
+/// A one-task epic armed with `budget` and planned, then started once with
+/// its root's launch refused at the runtime: an admission the start makes
+/// stays unconfirmed and visible to the scan, and a launch attempt that
+/// reaches the runtime shows as `unavailable`. With no budget, the arming
+/// records its own omission proof (OP-REQ-043), which lets the task run.
+struct StartedEpic {
+    project: String,
+    epic_url: String,
+    epic_revision: u64,
+    task: String,
+    plan: serde_json::Value,
+    start: serde_json::Value,
+}
+
+async fn started_single_task_epic(world: &World, budget: Option<serde_json::Value>) -> StartedEpic {
+    world.script(HISTORY_LIVE);
+    world.daemon.reconcile().await;
+
+    let created = ensure_project(world, "claimed-1", "Kontor", "/tmp/kontor-claimed").await;
+    let project = created.json()["project_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let revision = created.json()["revision"].as_u64().expect("revision");
+    let category = first_category(world).await;
+    let account = Call::post(
+        format!("/v1/projects/{project}/provider-account-profiles:ensure"),
+        &serde_json::json!({
+            "label": "Lead", "harness": "fake.runtime",
+            "credential_alias": "lead", "enabled": true
+        }),
+    )
+    .signed_as(world, "admin")
+    .with_key("claimed-account")
+    .send(world)
+    .await;
+    let account_id = account.json()["account_profile_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let applied = Call::post(
+        format!("/v1/projects/{project}/epics:apply"),
+        &epic_body(
+            revision,
+            "Claimed epic",
+            &category,
+            serde_json::json!([{"title": "Only task"}]),
+        ),
+    )
+    .signed_as(world, "admin")
+    .with_key("claimed-epic")
+    .send(world)
+    .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    let epic = applied.json()["epic_id"].as_str().expect("id").to_owned();
+    let epic_revision = applied.json()["revision"].as_u64().expect("revision");
+    let task = applied.json()["tasks"][0]["task_id"]
+        .as_str()
+        .expect("task id")
+        .to_owned();
+    confirm_test_epic_identity(world, &project, &epic);
+    materialize_execution_topology(world, &project, revision, &epic, &task, "claimed-1").await;
+    let epic_url = format!("/v1/projects/{project}/epics/{epic}");
+    let mut arming = serde_json::json!({
+        "expected_revision": epic_revision,
+        "tasks": [],
+        "allowed_start": "2020-01-01T00:00:00Z",
+        "allowed_end": "2099-01-01T00:00:00Z",
+        "max_concurrency": 1,
+        "granted_by": account_id,
+        "reason": "Start the epic"
+    });
+    if let Some(budget) = budget {
+        arming["budget"] = budget;
+    }
+    let armed = Call::post(format!("{epic_url}/execution:arm"), &arming)
+        .signed_as(world, "admin")
+        .with_key("claimed-arm")
+        .send(world)
+        .await;
+    assert_eq!(armed.status, 200, "{}", armed.body);
+    let plan = Call::post(format!("{epic_url}/scheduler:plan"), &serde_json::json!({}))
+        .signed_as(world, "operator")
+        .send(world)
+        .await;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let plan = plan.json();
+    let plan_hash = plan["plan_hash"].as_str().expect("a hash").to_owned();
+    world
+        .fake
+        .refusing_launch_of(&RoleSlotId::parse("architect").expect("architect slot"));
+    let start = Call::post(
+        format!("{epic_url}/scheduler:start"),
+        &serde_json::json!({"plan_hash": plan_hash}),
+    )
+    .signed_as(world, "operator")
+    .with_key("claimed-start")
+    .send(world)
+    .await;
+    assert_eq!(start.status, 200, "{}", start.body);
+    StartedEpic {
+        project,
+        epic_url,
+        epic_revision,
+        task,
+        plan,
+        start: start.json(),
+    }
+}
+
+/// `world` restarted in process on its own state root, as
+/// `a_session_bound_before_a_restart_is_operable_after_it` restarts: the
+/// daemon stopped and dropped with its router, the fake adapter's in-memory
+/// state rebuilt, and a fresh daemon over the same store and fake runtime.
+async fn restarted(world: World) -> World {
+    let World {
+        historical_epics,
+        directory,
+        daemon,
+        router,
+        fake,
+        project,
+        task,
+        team_run,
+    } = world;
+    daemon.state().signals().stop();
+    drop(router);
+    drop(daemon);
+    fake.rebuild_adapter_state();
+    let daemon = Daemon::start(
+        DaemonConfig::at(directory.path())
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
+        RuntimeRegistry::new().with(
+            fake_family(),
+            Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
+        ),
+    )
+    .expect("the same state root reopens");
+    assert_eq!(
+        daemon.reconcile().await,
+        BarrierState::Open,
+        "the restart's census completes"
+    );
+    let router = daemon.router();
+    World {
+        historical_epics,
+        directory,
+        daemon,
+        router,
+        fake,
+        project,
+        task,
+        team_run,
+    }
+}
+
+#[tokio::test]
+async fn a_claimed_root_launch_is_held_by_resume_and_never_sent_again() {
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let mut world = World::open_empty().await;
+    let epic = started_single_task_epic(&world, None).await;
+    assert_eq!(
+        epic.plan["ready"].as_array().map(Vec::len),
+        Some(1),
+        "the arming's own omission proof leaves the one task ready: {}",
+        epic.plan
+    );
+    assert_eq!(
+        epic.start["blocked"][0]["code"], "unavailable",
+        "the root is admitted and only its launch is refused: {}",
+        epic.start
+    );
+
+    // The root, as the real recovery scan selects it from its original admission.
+    let project_id = project_id_of(&epic.project);
+    let scanned = |world: &World| {
+        world
+            .daemon
+            .state()
+            .with_store(|store| store.unconfirmed_admissions(None, None, None, 100))
+            .expect("the unconfirmed-admission scan reads")
+            .into_iter()
+            .filter(|admission| admission.recovery.admitted.project_id == project_id)
+            .map(|admission| {
+                (
+                    admission.team_run_id,
+                    admission.agent_run_id,
+                    admission.recovery.launch_key,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let roots = scanned(&world);
+    let [(team_run_id, agent_run_id, launch_key)] = roots.as_slice() else {
+        panic!("the scan finds the one admitted root: {roots:?}");
+    };
+    let (team_run_id, agent_run_id) = (*team_run_id, *agent_run_id);
+    let read = |world: &World| {
+        let (run, receipt) = world
+            .daemon
+            .state()
+            .with_store(|store| {
+                Ok::<_, RepositoryError>((
+                    store.get_agent_run(project_id, agent_run_id)?,
+                    store.get_receipt_by_key(launch_key)?,
+                ))
+            })
+            .expect("the store reads");
+        (
+            run.expect("the root run"),
+            receipt.expect("the root launch receipt"),
+        )
+    };
+    let (root, receipt) = read(&world);
+    assert!(root.binding.is_none(), "the refused root is unbound");
+    assert_eq!(
+        receipt.state,
+        CommandReceiptState::IntentPersisted,
+        "its launch was never claimed"
+    );
+    let intent: serde_json::Value = receipt
+        .intent
+        .deserialize()
+        .expect("the launch intent reads");
+    assert_eq!(
+        intent["launch_attempt_version"], 1,
+        "the root's launch is prospective: {intent}"
+    );
+
+    // A crash after the single-winner claim and before any evidence.
+    let attempt = LaunchAttempt {
+        binding_id: RuntimeBindingId::generate(),
+        keyed: false,
+        generation: 1,
+        intent_digest: ContentHash::of(b"recorded launch intent"),
+        prompt_digest: ContentHash::of(b"recorded first prompt"),
+        context_digest: ContentHash::of(b"recorded placement context"),
+    };
+    let correlation = attempt.to_correlation().expect("the attempt encodes");
+    let claim = |world: &World| {
+        world.daemon.state().with_store(|store| {
+            store.claim_receipt_for_dispatch(
+                project_id,
+                receipt.id,
+                &correlation,
+                kontor_api::now(),
+            )
+        })
+    };
+    claim(&world).expect("the one claim wins");
+    let (_, claimed) = read(&world);
+    assert_eq!(claimed.state, CommandReceiptState::DispatchPending);
+    assert_eq!(
+        scanned(&world),
+        roots,
+        "a claimed root is still found by its original admission"
+    );
+
+    let architect = RoleSlotId::parse("architect").expect("architect slot");
+    world.fake.allowing_launch_of(&architect);
+    for (key, restart) in [
+        ("claimed-resume-warm", false),
+        ("claimed-resume-cold-1", true),
+        ("claimed-resume-cold-2", false),
+    ] {
+        if restart {
+            world = restarted(world).await;
+            // Today's inputs differ: the rebuilt runtime would launch the seat.
+            world.fake.allowing_launch_of(&architect);
+        }
+        let resumed = Call::post(
+            format!("{}/scheduler:resume", epic.epic_url),
+            &serde_json::json!({
+                "expected_revision": epic.epic_revision,
+                "admissions": [{
+                    "team_run_id": team_run_id.to_string(),
+                    "agent_run_id": agent_run_id.to_string(),
+                }],
+            }),
+        )
+        .signed_as(&world, "operator")
+        .with_key(key)
+        .send(&world)
+        .await;
+        assert_eq!(resumed.status, 200, "{key}: {}", resumed.body);
+        let body = resumed.json();
+        assert!(
+            body["started"].as_array().is_some_and(Vec::is_empty),
+            "{key}: nothing starts: {body}"
+        );
+        let blocked = body["blocked"].as_array().expect("blocked");
+        assert_eq!(blocked.len(), 1, "{key}: {body}");
+        assert_eq!(blocked[0]["task_id"], epic.task.as_str(), "{key}: {body}");
+        assert_eq!(
+            blocked[0]["code"], "delivery_unconfirmed",
+            "{key}: held as an unconfirmed delivery, not refused for another reason: {body}"
+        );
+        let (run, held) = read(&world);
+        assert!(run.binding.is_none(), "{key}: no native is bound");
+        assert!(run.terminal.is_none(), "{key}: the run is not settled");
+        assert_eq!(
+            run.account_profile_id, root.account_profile_id,
+            "{key}: no account is selected for it"
+        );
+        assert_eq!(
+            held.state,
+            CommandReceiptState::DispatchPending,
+            "{key}: neither sent again nor confirmed"
+        );
+        assert_eq!(held.correlation.as_ref(), Some(&correlation), "{key}");
+        assert!(
+            held.native_identity.is_none(),
+            "{key}: no native is inferred"
+        );
+        assert_eq!(
+            held.attempts, claimed.attempts,
+            "{key}: no further dispatch is counted"
+        );
+        assert!(
+            claim(&world).is_err(),
+            "{key}: the original correlation claims nothing again"
+        );
+        assert_eq!(
+            scanned(&world),
+            roots,
+            "{key}: the root is still found by its original admission"
+        );
+    }
+    let after = Call::get(epic.epic_url.clone())
+        .signed_as(&world, "observer")
+        .send(&world)
+        .await
+        .json();
+    let team_runs = after["tasks"][0]["team_runs"].as_array().expect("runs");
+    assert_eq!(team_runs.len(), 1, "no replacement admission: {after}");
+    assert_eq!(
+        team_runs[0]["team_run_id"],
+        team_run_id.to_string(),
+        "{after}"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_budget_without_proven_use_admits_and_launches_nothing() {
+    let world = World::open_empty().await;
+    let epic = started_single_task_epic(
+        &world,
+        Some(serde_json::json!({
+            "max_tokens": 1000, "max_commands": 10, "max_duration_seconds": 600,
+            "max_cost_minor_units": 100, "cost_currency": "NOK"
+        })),
+    )
+    .await;
+    assert!(
+        epic.plan["ready"].as_array().is_some_and(Vec::is_empty),
+        "an explicit budget without proven use leaves nothing ready: {}",
+        epic.plan
+    );
+    assert!(
+        epic.plan.to_string().contains("budget_evidence_missing"),
+        "the plan names the missing budget evidence: {}",
+        epic.plan
+    );
+    assert!(
+        epic.start["started"].as_array().is_none_or(Vec::is_empty),
+        "nothing starts: {}",
+        epic.start
+    );
+    assert_eq!(
+        epic.start["blocked"][0]["code"], "budget_evidence_missing",
+        "refused before admission, not by the runtime: {}",
+        epic.start
+    );
+    let project_id = project_id_of(&epic.project);
+    let admissions = world
+        .daemon
+        .state()
+        .with_store(|store| store.unconfirmed_admissions(None, None, None, 100))
+        .expect("the unconfirmed-admission scan reads");
+    assert!(
+        admissions
+            .iter()
+            .all(|admission| admission.recovery.admitted.project_id != project_id),
+        "no admission is recorded, so nothing reaches the runtime"
+    );
+}
+
 #[tokio::test]
 async fn exact_resume_recovers_one_durable_admission_without_the_scheduler_key() {
     let world = World::open_empty().await;
@@ -9459,8 +9946,6 @@ async fn exact_resume_recovers_one_durable_admission_without_the_scheduler_key()
             "allowed_start": "2020-01-01T00:00:00Z",
             "allowed_end": "2099-01-01T00:00:00Z",
             "max_concurrency": 1,
-            "budget": {"max_tokens": 1000, "max_commands": 10, "max_duration_seconds": 600,
-                       "max_cost_minor_units": 100, "cost_currency": "NOK"},
             "granted_by": account_id,
             "reason": "Start the epic"
         }),
@@ -9599,7 +10084,7 @@ async fn exact_resume_recovers_one_durable_admission_without_the_scheduler_key()
     // A vendor outage is observed once per account, so it lands on every alias
     // that selects one — the family spelling alone would leave the bundled
     // chain's alias rungs launchable and prove nothing about the fallback.
-    for provider in ["claude", "claude-work", "claude-personal"] {
+    for provider in ["claude", "claude-b", "claude-a"] {
         world.fake.provider_outage(
             provider,
             Some(ModelRung {
@@ -9819,7 +10304,7 @@ async fn exact_resume_recovers_one_durable_admission_without_the_scheduler_key()
             .launched_model(run)
             .expect("the selected model route is observable");
         assert_eq!(
-            model.provider.0, "codex-work",
+            model.provider.0, "codex-b",
             "{role} must retain the declared Codex fallback alias during the Claude outage"
         );
         assert_eq!(model.model.0, "gpt-5.6-sol");
@@ -11004,11 +11489,7 @@ async fn bootstrap(world: &World, slug: &'static str) -> Bootstrapped {
     let worktree = world.directory.path().join(format!("{slug}-task-worktree"));
     std::fs::create_dir_all(worktree.join(".git")).expect("isolated fixture worktree");
     body["tasks"][0]["worktree"] = serde_json::json!(worktree);
-    let applied = Call::post(format!("/v1/projects/{project}/epics:apply"), &body)
-        .signed_as(world, "admin")
-        .with_key(format!("{slug}-epic"))
-        .send(world)
-        .await;
+    let applied = apply_fixture_epic(world, &project, &body, format!("{slug}-epic")).await;
     assert_eq!(applied.status, 200, "{}", applied.body);
     Bootstrapped {
         project,
@@ -12704,7 +13185,7 @@ async fn jira_link_apply_recovers_a_mixed_pending_batch_in_place() {
             );
             assert!(
                 !store
-                    .asma_epic_is_active(project_id, epic_id)
+                    .epic_is_active(project_id, epic_id)
                     .expect("activation read")
             );
         });
@@ -14078,7 +14559,9 @@ async fn a_phase_advancing_gate_replays_after_revision_change_and_restart() {
     drop(daemon);
     fake.rebuild_adapter_state();
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -14699,7 +15182,9 @@ async fn a_historical_gate_rejection_recovery_routes_once_and_replays_after_rest
     drop(daemon);
     fake.rebuild_adapter_state();
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -15122,6 +15607,17 @@ fn artifact_git_fixture(world: &World, seed: &Bootstrapped) -> (String, String) 
         .success();
     if !repository_exists {
         git(&["init", "--quiet"]);
+    }
+    // Native placement fixtures already have a repository, but not this evidence blob.
+    let evidence_exists = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "-e", "HEAD:evidence.md"])
+        .output()
+        .expect("inspect fixture artifact")
+        .status
+        .success();
+    if !evidence_exists {
         std::fs::write(
             root.join("evidence.md"),
             b"Verified fixture implementation and independent review evidence.\n",
@@ -17596,7 +18092,9 @@ async fn a_restart_converges_a_workflow_left_fenced_by_the_earlier_predicate() {
     drop(daemon);
     fake.rebuild_adapter_state();
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -17767,7 +18265,9 @@ async fn a_stalled_follow_up_delivery_does_not_delay_the_fenced_catch_up() {
     drop(daemon);
     fake.rebuild_adapter_state();
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -19315,7 +19815,7 @@ async fn resident_jira_controller_confirms_each_epic_route_hop_once_and_replays_
         "ASMA-8201",
     );
     world.daemon.state().with_store(|store| {
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -19494,7 +19994,7 @@ async fn resident_jira_conflict_replay_stops_retrying_until_resolution() {
         "ASMA-8204",
     );
     world.daemon.state().with_store(|store| {
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -19676,7 +20176,7 @@ async fn automatic_jira_reconciliation_records_and_resolves_an_unfinished_held_e
         "ASMA-8205",
     );
     world.daemon.state().with_store(|store| {
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -19938,7 +20438,7 @@ async fn resolving_an_unchanged_held_task_conflict_allows_reconciliation_to_cont
         store
             .confirm_jira_materialization_batch(project_id, &batch_id, now)
             .expect("the Jira task batch confirms");
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -20080,7 +20580,7 @@ async fn resident_failed_epic_apply_emits_no_immediate_replay_wake() {
         "ASMA-8204",
     );
     world.daemon.state().with_store(|store| {
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -20194,6 +20694,7 @@ async fn request_and_resident_jira_reconciliation_ignore_an_unrelated_connector_
     .await;
     assert_eq!(ensured.status, 200, "{}", ensured.body);
     assert_eq!(ensured.json()["project_id"], project_id.to_string());
+    harness::DomainSelectionFixture::bind(&world, project_id);
     let category = first_category(&world).await;
     let mut bootstrap_body = epic_body(
         ensured.json()["revision"].as_u64().expect("a revision"),
@@ -20316,7 +20817,7 @@ async fn request_and_resident_jira_reconciliation_ignore_an_unrelated_connector_
             })
             .expect("the unrelated ticket link is created");
 
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -20804,6 +21305,9 @@ async fn armed_and_planned_configured(
         .expect("id")
         .to_owned();
     let revision = created.json()["revision"].as_u64().expect("revision");
+    if !register_mvp_slots && !world.historical_epics {
+        harness::DomainSelectionFixture::bind(world, ProjectId::parse(&project).unwrap());
+    }
     let category = first_category(world).await;
 
     let account = Call::post(
@@ -20823,18 +21327,17 @@ async fn armed_and_planned_configured(
         .expect("id")
         .to_owned();
 
-    let applied = Call::post(
-        format!("/v1/projects/{project}/epics:apply"),
+    let applied = apply_fixture_epic(
+        world,
+        &project,
         &epic_body(
             revision,
             "Planed epic",
             &category,
             serde_json::json!([{"title": "Only task"}]),
         ),
+        format!("{slug}-epic"),
     )
-    .signed_as(world, "admin")
-    .with_key(format!("{slug}-epic"))
-    .send(world)
     .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
     let epic = applied.json()["epic_id"].as_str().expect("id").to_owned();
@@ -20876,6 +21379,11 @@ async fn armed_and_planned_configured(
     .signed_as(world, "operator")
     .send(world)
     .await;
+    if world.historical_epics {
+        assert_eq!(plan.status, 400, "{}", plan.body);
+        assert!(plan.body.contains("operational_domain_unpinned"));
+        return ((project, epic, String::new()), account_id);
+    }
     assert_eq!(plan.status, 200, "{}", plan.body);
     // Only when this world registered the vocabulary it launches: a caller
     // that deliberately leaves a slot unregistered came to observe the refusal.
@@ -21402,7 +21910,9 @@ async fn epic_read_preserves_the_team_revision_apply_froze_across_restart() {
     daemon.state().signals().stop();
     drop(daemon);
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new(),
     )
     .expect("the same state root reopens");
@@ -22398,7 +22908,7 @@ async fn explicit_materialization_places_an_unconfigured_project_before_schedule
     world.daemon.state().with_store(|store| {
         assert!(
             store
-                .get_project_topology_default(project_id)
+                .get_mini_project_topology(project_id, MiniProjectId::parse(&epic).unwrap())
                 .expect("the default reads")
                 .is_some(),
             "applying the epic seeded the project a topology revision"
@@ -22469,7 +22979,7 @@ async fn explicit_materialization_places_an_unconfigured_project_before_schedule
     world.daemon.state().with_store(|store| {
         assert!(
             store
-                .get_project_topology_default(project_id)
+                .get_mini_project_topology(project_id, MiniProjectId::parse(&epic).unwrap())
                 .expect("the default reads")
                 .is_some(),
             "the project retains its selected topology revision"
@@ -22591,7 +23101,7 @@ async fn a_task_placed_on_a_node_that_hosts_no_session_is_refused_before_anythin
         // all four to place a control plane. So the seed reuses them and adds
         // only the one node this test is about.
         let topology = store
-            .get_project_topology_default(project_id)
+            .get_mini_project_topology(project_id, MiniProjectId::parse(&epic).unwrap())
             .expect("the default reads")
             .expect("applying the epic selected a topology")
             .topology;
@@ -23574,7 +24084,9 @@ async fn a_session_bound_before_a_restart_is_operable_after_it() {
     // each seat sits are gone, exactly as they are in production.
     fake.rebuild_adapter_state();
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -23708,7 +24220,9 @@ async fn a_legacy_binding_without_a_snapshot_recovers_in_place_after_restart() {
     fake.rebuild_adapter_state();
 
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -23816,7 +24330,9 @@ async fn a_binding_whose_session_is_gone_is_not_restored() {
     fake.rebuild_adapter_state();
 
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -23933,7 +24449,9 @@ async fn a_forged_but_self_consistent_claim_is_not_restored() {
     drop(daemon);
 
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -23994,7 +24512,9 @@ async fn a_claim_that_exceeds_what_the_runtime_can_prove_is_not_restored() {
     drop(daemon);
 
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -24059,7 +24579,9 @@ async fn an_unreadable_binding_claim_shuts_scheduling_rather_than_vanishing() {
     drop(daemon);
 
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -24188,17 +24710,24 @@ fn register_test_delivery_slots(world: &World, project: &str, slots: &[(&str, &s
         store
             .set_project_team_definition_default(
                 &kontor_core::repository::ProjectTeamDefinitionDefault {
+                    operational_domain_bundle_hash: None,
                     project_id,
-                    expected: selected.map(|current| current.definition),
+                    expected: selected.as_ref().map(|current| current.definition.clone()),
                     definition: kontor_core::spec::TeamDefinitionSnapshot::from_revision(
                         &definition,
                     )
                     .expect("a snapshot"),
                     selected_at: kontor_api::now(),
                 },
+                selected
+                    .as_ref()
+                    .and_then(|current| current.operational_domain_bundle_hash.as_ref()),
             )
             .expect("the test selects the vocabulary it launches");
     });
+    if !world.historical_epics {
+        harness::DomainSelectionFixture::bind(world, project_id);
+    }
 }
 
 /// Bring a plane-holding realm to "seats materialized", and return the project,
@@ -24231,6 +24760,28 @@ async fn seated_turns_with_attribution(
             .as_str()
             .expect("replanned after account pin")
             .to_owned();
+    }
+    if world.historical_epics {
+        let before = world.fake.calls().len();
+        let refused = Call::post(
+            format!("/v1/projects/{project}/epics/{epic}/scheduler:start"),
+            &serde_json::json!({"plan_hash":ContentHash::of(b"historical-unpinned")}),
+        )
+        .signed_as(world, "operator")
+        .with_key(format!("{slug}-historical-start-refusal"))
+        .send(world)
+        .await;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert!(refused.body.contains("operational_domain_unpinned"));
+        assert_eq!(world.fake.calls().len(), before);
+        let seats = harness::historical_runtime::seated_team(
+            world,
+            project_id_of(&project),
+            MiniProjectId::parse(&epic).unwrap(),
+            kontor_core::id::AccountProfileId::parse(&account).unwrap(),
+        )
+        .await;
+        return (project, epic, account, seats);
     }
     let started = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/scheduler:start"),
@@ -24457,6 +25008,12 @@ async fn a_runtime_cancelled_run_accepts_one_guarded_late_handoff_without_reopen
 async fn an_admin_replaces_one_runtime_cancelled_seat_inside_the_existing_team() {
     let world = World::open_empty_with_a_plane().await;
     world.script(HISTORY_LIVE);
+    activate_through_the_registry(
+        &world,
+        &unbound_fixture_catalog(),
+        "explicit-unbound-catalog",
+    )
+    .await;
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let (project, epic, _account, seats) = seated_turns(&world, "replace-seat").await;
     let seat = seats.as_array().expect("the seated roster")[1].clone();
@@ -24797,6 +25354,12 @@ async fn a_reachable_seat_that_cannot_be_driven_takes_the_linked_successor_path(
 async fn a_never_bound_successor_keeps_its_original_terminal_parent_authority() {
     let world = World::open_empty_with_a_plane().await;
     world.script(HISTORY_LIVE);
+    activate_through_the_registry(
+        &world,
+        &unbound_fixture_catalog(),
+        "explicit-unbound-catalog",
+    )
+    .await;
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let (project, epic, _account, seats) =
         seated_turns_with_attribution(&world, "replace-abandoned", true).await;
@@ -24894,7 +25457,7 @@ async fn a_never_bound_successor_keeps_its_original_terminal_parent_authority() 
         "expected_predecessor_revision":abandoned.json()["revision"],
         "expected_task_revision":task_revision,
         "binding_generation":0,
-        "model_route":{"provider":"codex-personal","model":"gpt-5.6-sol","effort":"high"}
+        "model_route":{"provider":"codex-a","model":"gpt-5.6-sol","effort":"high"}
     });
     let path = format!(
         "/v1/projects/{project}/agent-runs/{}/successors:replace",
@@ -25295,7 +25858,9 @@ async fn an_admin_replacement_retires_a_bound_nonterminal_predecessor_first() {
 
 #[tokio::test]
 async fn an_in_flight_team_definition_migration_fences_replacement_before_any_effect() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let (project, epic, _account, seats) = seated_turns(&world, "migration-fences-replace").await;
@@ -25728,7 +26293,9 @@ async fn strand_the_last_seat(
 /// envelope, and it must close the team once the fence lifts.
 #[tokio::test]
 async fn a_team_stranded_behind_a_migration_fence_closes_when_its_settlement_is_replayed() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     let fenced = strand_a_team_behind_a_migration_fence(&world, "stranded-settlement-replay").await;
     let last = finish_every_seat_but_the_last(&world, &fenced, "stranded-settlement-replay").await;
     let last_uri = strand_the_last_seat(&world, &fenced, &last, "stranded-settlement-replay").await;
@@ -25888,7 +26455,9 @@ async fn a_team_stranded_behind_a_migration_fence_closes_when_its_settlement_is_
 /// terminal, or the admission change turns that history into a permanent hold.
 #[tokio::test]
 async fn a_runtime_observed_terminal_run_closes_its_stranded_team_on_abandon_replay() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     let fenced = strand_a_team_behind_a_migration_fence(&world, "stranded-abandon-replay").await;
     let last = finish_every_seat_but_the_last(&world, &fenced, "stranded-abandon-replay").await;
     strand_the_last_seat(&world, &fenced, &last, "stranded-abandon-replay").await;
@@ -26006,7 +26575,9 @@ async fn a_runtime_observed_terminal_run_closes_its_stranded_team_on_abandon_rep
 /// does.
 #[tokio::test]
 async fn a_stranded_team_abandon_replay_releases_the_seat_before_the_fence() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     let fenced = strand_a_team_behind_a_migration_fence(&world, "stranded-abandon-fence").await;
     let last = finish_every_seat_but_the_last(&world, &fenced, "stranded-abandon-fence").await;
     strand_the_last_seat(&world, &fenced, &last, "stranded-abandon-fence").await;
@@ -26118,7 +26689,9 @@ async fn a_stranded_team_abandon_replay_releases_the_seat_before_the_fence() {
 /// into a `placement_blocked` 409; the stored closure is the answer.
 #[tokio::test]
 async fn an_abandon_replay_of_an_already_closed_team_answers_behind_a_migration_fence() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let (project, epic, _account, seats) = seated_turns(&world, "closed-team-abandon-replay").await;
@@ -26219,7 +26792,9 @@ async fn an_abandon_replay_of_an_already_closed_team_answers_behind_a_migration_
 /// 409, and the replay must not leave the closed run's frozen snapshot held.
 #[tokio::test]
 async fn a_settlement_replay_of_an_already_closed_team_answers_behind_a_migration_fence() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let (project, epic, _account, seats) = seated_turns(&world, "closed-team-settle-replay").await;
@@ -26545,6 +27120,7 @@ async fn record_runtime_quota_refusal(
     let observation = world
         .fake
         .inspect(&kontor_runtime::request::InspectRequest {
+            resolved_route: None,
             binding: held,
             requested_at: now,
         })
@@ -26657,9 +27233,9 @@ async fn record_runtime_quota_refusal(
 const DUE_QUOTA_SIGNAL: &str = r#"
 schema_version: 1
 signals:
-  - id: due-codex-work
+  - id: due-codex-b
     version: 1
-    provider: codex-work
+    provider: codex-b
     basis: plan_allowance
     markers: ['due quota refusal']
     reset_prefix: 'try again at '
@@ -27505,7 +28081,7 @@ async fn a_configured_governed_summarizer_produces_the_persisted_handoff_summary
         "the persisted provenance binds the account the runtime executed the summary as"
     );
     assert_eq!(
-        summarizer_model_rung.provider.0, "codex-personal",
+        summarizer_model_rung.provider.0, "codex-a",
         "the walk leaves the alias whose allowance refused"
     );
     assert_eq!(outbound.timeline(), *timeline);
@@ -27809,7 +28385,7 @@ async fn startup_composes_the_configured_runtime_summarizer() {
         "the persisted provenance binds the account the runtime executed the summary as"
     );
     assert_eq!(
-        summarizer_model_rung.provider.0, "codex-personal",
+        summarizer_model_rung.provider.0, "codex-a",
         "the walk leaves the alias whose allowance refused"
     );
     assert_eq!(summary.as_str(), summary_text);
@@ -27882,7 +28458,7 @@ async fn a_pinned_task_never_summarizes_on_an_unpinned_account_alias() {
         predecessor_id,
         &binding,
         work_account,
-        "codex-work",
+        "codex-b",
         at("2099-01-01T00:00:00Z"),
     )
     .await;
@@ -27899,7 +28475,7 @@ async fn a_pinned_task_never_summarizes_on_an_unpinned_account_alias() {
             .list_provider_quota_states(project_id)
             .expect("quota rows read")
             .into_iter()
-            .find(|row| row.account_profile_id == work_account && row.provider == "codex-work")
+            .find(|row| row.account_profile_id == work_account && row.provider == "codex-b")
             .expect("exact quota row");
         (task, team, quota)
     });
@@ -27910,7 +28486,7 @@ async fn a_pinned_task_never_summarizes_on_an_unpinned_account_alias() {
             .expect("the frozen route")
             .provider
             .0,
-        "codex-work",
+        "codex-b",
         "the pinned seat starts on the pinned account"
     );
     let key = IdempotencyKey::parse("pinned-summary-recovery").expect("idempotency key");
@@ -27936,11 +28512,14 @@ async fn a_pinned_task_never_summarizes_on_an_unpinned_account_alias() {
                 quota_state_revision: quota.revision,
                 quota_evidence_hash: quota.evidence_hash.clone(),
                 quota_provider: quota.provider.clone(),
-                successor_model_rung: Some(ModelRung {
-                    provider: ProviderRef("codex-work".to_owned()),
-                    model: ModelRef("gpt-5.6-sol".to_owned()),
-                    effort: Some(EffortLevel::High),
-                }),
+                successor_model_rung: Some(
+                    ModelRung {
+                        provider: ProviderRef("codex-b".to_owned()),
+                        model: ModelRef("gpt-5.6-sol".to_owned()),
+                        effort: Some(EffortLevel::High),
+                    }
+                    .into(),
+                ),
                 successor_account_profile_id: Some(work_account),
                 idempotency_key: key.clone(),
                 intent_hash: ContentHash::of(b"pinned-summary-intent"),
@@ -28112,6 +28691,7 @@ async fn automatic_quota_supervision_recovers_once_and_repeated_scan_is_inert() 
     let observation = world
         .fake
         .inspect(&kontor_runtime::request::InspectRequest {
+            resolved_route: None,
             binding: held,
             requested_at: observed_at,
         })
@@ -28270,11 +28850,14 @@ async fn initially_planned_succession_cannot_retire_after_its_quota_row_expires(
                 quota_state_revision: quota.revision,
                 quota_evidence_hash: quota.evidence_hash.clone(),
                 quota_provider: quota.provider.clone(),
-                successor_model_rung: Some(ModelRung {
-                    provider: ProviderRef("codex-personal".to_owned()),
-                    model: ModelRef("gpt-5.6-sol".to_owned()),
-                    effort: Some(EffortLevel::High),
-                }),
+                successor_model_rung: Some(
+                    ModelRung {
+                        provider: ProviderRef("codex-a".to_owned()),
+                        model: ModelRef("gpt-5.6-sol".to_owned()),
+                        effort: Some(EffortLevel::High),
+                    }
+                    .into(),
+                ),
                 successor_account_profile_id: Some(
                     AccountProfileId::parse(&personal).expect("personal account"),
                 ),
@@ -28493,7 +29076,7 @@ async fn a_reused_key_with_different_quota_evidence_conflicts_before_any_effect(
             "account_profile_id",
             serde_json::json!(kontor_core::id::AccountProfileId::generate().to_string()),
         ),
-        ("provider", serde_json::json!("codex-personal")),
+        ("provider", serde_json::json!("codex-a")),
         ("native_id", serde_json::json!("another-native-session")),
         (
             "runtime_binding_id",
@@ -28993,7 +29576,7 @@ async fn an_admin_retires_an_exact_never_dispatched_provider_blocked_seat() {
             .expect("the successor route")
             .provider
             .0,
-        "claude-personal"
+        "claude-a"
     );
     assert!(
         world
@@ -29031,6 +29614,12 @@ async fn an_admin_moves_a_seat_that_already_ran_off_a_disabled_provider_only_ont
  {
     let world = World::open_empty_with_a_plane().await;
     world.script(HISTORY_LIVE);
+    activate_through_the_registry(
+        &world,
+        &unbound_fixture_catalog(),
+        "explicit-unbound-catalog",
+    )
+    .await;
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let (project, epic, _account, seats) = seated_turns(&world, "replace-ran-provider-seat").await;
     let seat = seats.as_array().expect("the seated roster")[1].clone();
@@ -29144,7 +29733,7 @@ async fn an_admin_moves_a_seat_that_already_ran_off_a_disabled_provider_only_ont
             "expected_task_revision": task_revision,
             "binding_generation": binding.identity.generation,
             "unavailable_provider": evidence,
-            "model_route": {"provider": "claude-personal", "model": "claude-opus-5", "effort": "xhigh"},
+            "model_route": {"provider": "claude-a", "model": "claude-opus-5", "effort": "xhigh"},
         }),
     )
     .signed_as(&world, "admin")
@@ -29165,7 +29754,7 @@ async fn an_admin_moves_a_seat_that_already_ran_off_a_disabled_provider_only_ont
             .expect("the successor route")
             .provider
             .0,
-        "claude-personal"
+        "claude-a"
     );
     assert!(
         retired(&world),
@@ -31006,6 +31595,7 @@ async fn check_delivery_epoch_barrier(derived: bool, fail_commit: bool) {
     // Reopen the actual realm immediately, with no intervening history read
     // that could conceal a missing send barrier by persisting its mapping.
     let World {
+        historical_epics,
         directory,
         daemon,
         router,
@@ -31020,7 +31610,9 @@ async fn check_delivery_epoch_barrier(derived: bool, fail_commit: bool) {
     fake.rebuild_adapter_state();
     fake.forget_timeline_epochs();
     let daemon = Daemon::start(
-        DaemonConfig::at(directory.path()).with_port(0),
+        DaemonConfig::at(directory.path())
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -31030,6 +31622,7 @@ async fn check_delivery_epoch_barrier(derived: bool, fail_commit: bool) {
     assert_eq!(daemon.reconcile().await, BarrierState::Open);
     let router = daemon.router();
     let world = World {
+        historical_epics,
         directory,
         daemon,
         router,
@@ -31236,6 +31829,7 @@ async fn check_replay_after_restart_sends_once(derived: bool) {
     // The process boundary. Bindings and committed epochs come back; the
     // adapter-local delivery ledger does not, because nothing persists it.
     let World {
+        historical_epics,
         directory,
         daemon,
         router,
@@ -31249,7 +31843,9 @@ async fn check_replay_after_restart_sends_once(derived: bool) {
     drop(daemon);
     fake.rebuild_adapter_state();
     let daemon = Daemon::start(
-        DaemonConfig::at(directory.path()).with_port(0),
+        DaemonConfig::at(directory.path())
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -31259,6 +31855,7 @@ async fn check_replay_after_restart_sends_once(derived: bool) {
     assert_eq!(daemon.reconcile().await, BarrierState::Open);
     let router = daemon.router();
     let world = World {
+        historical_epics,
         directory,
         daemon,
         router,
@@ -33341,7 +33938,9 @@ async fn a_settled_turn_derives_its_follow_up_at_most_once() {
     fake.rebuild_adapter_state();
 
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -35335,6 +35934,8 @@ struct SeatFillWorld {
     task: TaskId,
     team: TeamRunId,
     node: TopologyNodeId,
+    /// The epic revision the fixture applied, which its scheduler resumes name.
+    applied_revision: serde_json::Value,
 }
 
 impl SeatFillWorld {
@@ -35417,7 +36018,259 @@ async fn seat_fill_world_with_recovery(
     task_count: usize,
     resume: bool,
 ) -> SeatFillWorld {
-    let world = World::open_empty_with_a_plane().await;
+    seat_fill_world_in(
+        World::open_empty_with_a_plane().await,
+        owed,
+        task_count,
+        resume,
+    )
+    .await
+}
+
+/// `seat_fill_world_with_recovery` over a world the caller composed.
+async fn seat_fill_world_in(
+    world: World,
+    owed: bool,
+    task_count: usize,
+    resume: bool,
+) -> SeatFillWorld {
+    seat_fill_world_granted(world, owed, task_count, resume, false).await
+}
+
+async fn seat_fill_world_with_a_grant() -> SeatFillWorld {
+    seat_fill_world_granted(World::open_empty_with_a_plane().await, true, 1, true, true).await
+}
+
+/// The audit mandate naming this fixture's sole owed handoff and live grant.
+fn audit_review_mandate(fixture: &SeatFillWorld) -> serde_json::Value {
+    fixture.world.daemon.state().with_store(|store| {
+        let row = store
+            .list_turn_dispatches(fixture.project)
+            .expect("the handoffs read")
+            .into_iter()
+            .find(|row| row.to_role_slot_id.as_str() == "audit" && !row.dispatched)
+            .expect("the owed audit handoff");
+        let (active, _) = store
+            .list_execution_authorizations(fixture.project)
+            .expect("the grants read");
+        serde_json::json!({
+            "settled_turn_id": row.settled_turn_id.to_string(),
+            "message_id": row.message_id,
+            "execution_authorization_id": active
+                .first()
+                .map_or_else(|| "no-live-grant".to_owned(), |grant| grant.id.to_string()),
+            "expires_at": "2098-01-01T00:00:00Z",
+        })
+    })
+}
+
+async fn mandated_fill(
+    fixture: &SeatFillWorld,
+    revision: AggregateRevision,
+    key: &str,
+    mandate: &serde_json::Value,
+    signer: &'static str,
+) -> Answer {
+    Call::post(
+        format!("/v1/projects/{}/team-runs/{}/role-slots/audit/seat", fixture.project, fixture.team),
+        &serde_json::json!({"expected_task_revision": revision, "reason": "Complete the durable audit handoff", "review_mandate": mandate}),
+    )
+    .signed_as(&fixture.world, signer)
+    .with_key(key)
+    .send(&fixture.world)
+    .await
+}
+
+/// REVIEW-WAIT-2: consent binds the sole owed handoff, its first fill and the
+/// live original grant once. Its same-key follow-up, after a lost reply, a
+/// restart or new evidence, only compares; only an explicit fill acts.
+#[tokio::test]
+async fn a_review_mandate_binds_once_and_its_follow_up_only_compares() {
+    let mut fixture = seat_fill_world_with_a_grant().await;
+    let prior = seat_fill_quota_as(&fixture, ProviderQuotaKind::Drained, None);
+    let revision = fixture.task_revision();
+    let mandate = audit_review_mandate(&fixture);
+    let unsigned =
+        mandated_fill(&fixture, revision, "mandate-operator", &mandate, "operator").await;
+    assert!(
+        matches!(unsigned.status.as_u16(), 401 | 403),
+        "{}",
+        unsigned.body
+    );
+    let first = mandated_fill(&fixture, revision, "mandate-fill", &mandate, "admin").await;
+    assert_eq!(first.status, 409, "{}", first.body);
+    let written = audit_launch_receipt(&fixture);
+    let fill = &written.1["placement_wait"]["operator_fill"];
+    assert!(written.2, "the leaf's launch was never sent");
+    assert_eq!(
+        fill["handoff"]["message_id"], mandate["message_id"],
+        "{fill}"
+    );
+    assert_eq!(
+        fill["mandate"]["execution_authorization_id"], mandate["execution_authorization_id"],
+        "{fill}"
+    );
+    assert_eq!(fill["mandate"]["effect"], "none", "{fill}");
+    assert!(fill["frozen"]["team_snapshot"].is_string(), "{fill}");
+    assert_eq!(
+        fill["frozen"]["source_turn_id"], mandate["settled_turn_id"],
+        "{fill}"
+    );
+    assert!(written.1["placement_wait"]["decision_digest"].is_string());
+    let leaf = delivery_member(&fixture, "audit").id;
+    let held = |fixture: &SeatFillWorld, answer: &Answer, evidence: &str, when: &str| {
+        assert!(
+            answer.status != 200 && answer.body.contains(evidence),
+            "{when}: {}",
+            answer.body
+        );
+        assert_eq!(
+            audit_launch_receipt(fixture),
+            written,
+            "{when}: intent as written"
+        );
+        assert_eq!(
+            fixture.world.fake.sessions_for(leaf),
+            0,
+            "{when}: no native effect"
+        );
+        assert_eq!(owed_audit_handoffs(fixture), 1, "{when}: still owed");
+        assert_eq!(fixture.members().len(), 4, "{when}: no other run");
+    };
+    let replay = mandated_fill(&fixture, revision, "mandate-fill", &mandate, "admin").await;
+    held(&fixture, &replay, "evidence is unchanged", "a lost reply");
+    fixture.world = restarted(fixture.world).await;
+    let replay = mandated_fill(&fixture, revision, "mandate-fill", &mandate, "admin").await;
+    held(&fixture, &replay, "evidence is unchanged", "a restart");
+    restore_seat_fill_quota(&fixture, prior);
+    let replay = mandated_fill(&fixture, revision, "mandate-fill", &mandate, "admin").await;
+    held(&fixture, &replay, "evidence changed", "restored capacity");
+    let manual = fixture.fill("audit", revision, "mandate-manual").await;
+    assert_eq!(manual.status, 200, "{}", manual.body);
+    assert_eq!(
+        fixture.world.fake.sessions_for(leaf),
+        1,
+        "only the explicit fill acted"
+    );
+    let late = mandated_fill(&fixture, revision, "mandate-late", &mandate, "admin").await;
+    assert_eq!(
+        late.status, 409,
+        "a mandate never attaches to a bound seat: {}",
+        late.body
+    );
+    assert_eq!(
+        fixture.world.fake.sessions_for(leaf),
+        1,
+        "and causes no effect"
+    );
+}
+
+/// REVIEW-WAIT-2: consent without the root admission's live grant, or naming
+/// another notice, is refused with its key unspent and no run; disarm
+/// revokes a recorded mandate without any effect.
+#[tokio::test]
+async fn a_review_mandate_needs_its_live_original_grant_and_disarm_revokes_it() {
+    let ungranted = seat_fill_world(true).await;
+    seat_fill_quota_as(&ungranted, ProviderQuotaKind::Drained, None);
+    let mandate = audit_review_mandate(&ungranted);
+    let refused = mandated_fill(
+        &ungranted,
+        ungranted.task_revision(),
+        "mandate-ungranted",
+        &mandate,
+        "admin",
+    )
+    .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(ungranted.members().len(), 3, "no run was created");
+    assert!(
+        ungranted
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store
+                .get_receipt_by_key(&IdempotencyKey::parse("mandate-ungranted").expect("a key")))
+            .expect("the receipt reads")
+            .is_none(),
+        "the key stays unspent"
+    );
+
+    let fixture = seat_fill_world_with_a_grant().await;
+    seat_fill_quota_as(&fixture, ProviderQuotaKind::Drained, None);
+    let revision = fixture.task_revision();
+    let mut mandate = audit_review_mandate(&fixture);
+    let named = mandate["message_id"].clone();
+    mandate["message_id"] = "another-notice".into();
+    let other = mandated_fill(&fixture, revision, "mandate-other", &mandate, "admin").await;
+    assert_eq!(other.status, 409, "{}", other.body);
+    assert_eq!(fixture.members().len(), 3, "another notice binds nothing");
+    mandate["message_id"] = named;
+    let first = mandated_fill(&fixture, revision, "mandate-revoked", &mandate, "admin").await;
+    assert_eq!(first.status, 409, "{}", first.body);
+    let written = audit_launch_receipt(&fixture);
+    let stored = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_authorizations(fixture.project))
+        .expect("the grants read");
+    let disarmed = Call::post(
+        format!(
+            "/v1/projects/{}/epics/{}/execution:disarm",
+            fixture.project, fixture.epic
+        ),
+        &serde_json::json!({
+                        "authorization_id": stored[0].authorization.id.to_string(),
+                        "revoked_by": stored[0].authorization.created_by.to_string(),
+            "reason_code": "waiting_on_decision",
+            "reason": "Stand the epic down",
+            "lift_condition": "manual",
+            "review_by": "2026-11-01T00:00:00Z"
+        }),
+    )
+    .signed_as(&fixture.world, "admin")
+    .with_key("mandate-disarm")
+    .send(&fixture.world)
+    .await;
+    assert_eq!(disarmed.status, 200, "{}", disarmed.body);
+    let replay = mandated_fill(&fixture, revision, "mandate-revoked", &mandate, "admin").await;
+    assert_ne!(replay.status, 200, "{}", replay.body);
+    assert_eq!(
+        audit_launch_receipt(&fixture),
+        written,
+        "revocation writes nothing"
+    );
+    assert_eq!(
+        fixture
+            .world
+            .fake
+            .sessions_for(delivery_member(&fixture, "audit").id),
+        0
+    );
+}
+
+/// [`seat_fill_world_in`], arming the epic under one live execution grant
+/// before root admission when `armed`.
+async fn seat_fill_world_granted(
+    world: World,
+    owed: bool,
+    task_count: usize,
+    resume: bool,
+    armed: bool,
+) -> SeatFillWorld {
+    seat_fill_world_rooted(world, owed, task_count, resume, armed, None).await
+}
+
+/// [`seat_fill_world_granted`] with the project rooted at `root` when given,
+/// so a test that writes repository evidence keeps it inside its own world.
+async fn seat_fill_world_rooted(
+    world: World,
+    owed: bool,
+    task_count: usize,
+    resume: bool,
+    armed: bool,
+    root: Option<String>,
+) -> SeatFillWorld {
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let mut pack: serde_json::Value = serde_json::from_str(OMEGA_PACK).expect("fixture pack");
@@ -35449,8 +36302,8 @@ async fn seat_fill_world_with_recovery(
     .send(&world)
     .await;
     assert_eq!(registered.status, 200, "{}", registered.body);
-    let created =
-        ensure_project(&world, "fill-project", "Seat fill", "/tmp/kontor-seat-fill").await;
+    let root = root.unwrap_or_else(|| "/tmp/kontor-seat-fill".to_owned());
+    let created = ensure_project(&world, "fill-project", "Seat fill", &root).await;
     let project =
         ProjectId::parse(created.json()["project_id"].as_str().expect("project")).expect("id");
     register_test_delivery_slots(
@@ -35518,6 +36371,25 @@ async fn seat_fill_world_with_recovery(
     world
         .fake
         .refusing_launch_of(&RoleSlotId::parse("verify").expect("slot"));
+    if armed {
+        let granted = Call::post(
+            format!("/v1/projects/{project}/epics/{epic}/execution:arm"),
+            &serde_json::json!({
+                "expected_revision": applied.json()["revision"],
+                "tasks": [],
+                "allowed_start": "2020-01-01T00:00:00Z",
+                "allowed_end": "2099-01-01T00:00:00Z",
+                                        "max_concurrency": 4,
+                "granted_by": account.json()["account_profile_id"],
+                "reason": "Grant the seat-fill epic",
+            }),
+        )
+        .signed_as(&world, "admin")
+        .with_key("fill-arm")
+        .send(&world)
+        .await;
+        assert_eq!(granted.status, 200, "{}", granted.body);
+    }
     let plan = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/scheduler:plan"),
         &serde_json::json!({}),
@@ -35562,6 +36434,7 @@ async fn seat_fill_world_with_recovery(
         task,
         team,
         node,
+        applied_revision: applied.json()["revision"].clone(),
     };
     let members = fixture.members();
     assert_eq!(members.len(), 3, "audit was never reached by seating");
@@ -35880,6 +36753,958 @@ async fn admission_adoption_fill_rechecks_the_recorded_run_before_any_effect() {
     assert_eq!(adoption_rows(&fixture, "fill-stale-adoption"), (1, 0, 0));
 }
 
+/// The fixture's owed audit hand-offs not yet delivered.
+fn owed_audit_handoffs(fixture: &SeatFillWorld) -> usize {
+    fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(fixture.project))
+        .expect("the turn dispatches read")
+        .into_iter()
+        .filter(|row| {
+            row.team_run_id == fixture.team
+                && row.to_role_slot_id.as_str() == "audit"
+                && !row.dispatched
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn an_owed_follow_up_whose_reply_was_lost_is_not_created_again_after_a_cold_restart() {
+    let mut fixture = seat_fill_world(true).await;
+    let revision = fixture.task_revision();
+    let key = "owed-audit-lost-reply";
+    let scope = delivery_member(&fixture, "scope")
+        .binding
+        .expect("the root is bound")
+        .id;
+    assert_eq!(
+        owed_audit_handoffs(&fixture),
+        1,
+        "the audit hand-off is owed"
+    );
+
+    // One frame delivery: its attempt is recorded, its session is made, and
+    // its reply is lost.
+    fixture.world.fake.delivering_frames();
+    fixture.world.fake.losing_next_frame_reply();
+    let lost = fixture.fill("audit", revision, key).await;
+    assert_ne!(lost.status, 200, "{}", lost.body);
+    let run = delivery_member(&fixture, "audit");
+    assert!(
+        run.binding.is_none(),
+        "an unconfirmed delivery binds nothing"
+    );
+    assert_eq!(
+        fixture.world.fake.sessions_for(run.id),
+        1,
+        "the one native effect"
+    );
+    assert_eq!(owed_audit_handoffs(&fixture), 1);
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{}", run.id)).expect("the leaf's launch key");
+    let receipt = |fixture: &SeatFillWorld| {
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .expect("the launch receipt reads")
+            .expect("the leaf's own launch receipt")
+    };
+    let claimed = receipt(&fixture);
+    let intent: serde_json::Value = claimed
+        .intent
+        .deserialize()
+        .expect("the launch intent reads");
+    assert_eq!(
+        intent["launch_attempt_version"], 1,
+        "a new follow-up intent records its attempts: {intent}"
+    );
+    assert_eq!(
+        claimed.state,
+        CommandReceiptState::DispatchPending,
+        "the attempt was claimed before its create"
+    );
+    let correlation = claimed.correlation.clone().expect("the recorded attempt");
+
+    // A fresh runtime and a restarted daemon on the same store, before the
+    // first session is visible to the new process.
+    let (cold, native, reveal) = fixture.world.fake.restarted_withholding(run.id);
+    fixture.world.fake = Arc::new(cold);
+    fixture.world = restarted(fixture.world).await;
+    assert_eq!(fixture.task_revision(), revision);
+    assert_eq!(
+        fixture.world.fake.sessions_for(run.id),
+        0,
+        "the first native is not yet visible"
+    );
+
+    let mut reveal = Some(reveal);
+    for (case, visible) in [
+        ("cold", false),
+        ("cold repeat", false),
+        ("visible", true),
+        ("visible repeat", true),
+    ] {
+        if visible && let Some(reveal) = reveal.take() {
+            reveal(&fixture.world.fake);
+        }
+        let held = fixture.fill("audit", revision, key).await;
+        assert_ne!(held.status, 200, "{case}: {}", held.body);
+        assert!(
+            held.body.contains("delivery_unconfirmed"),
+            "{case}: held as an unconfirmed delivery: {}",
+            held.body
+        );
+        let leaf = delivery_member(&fixture, "audit");
+        assert_eq!(leaf.id, run.id, "{case}: the same leaf");
+        assert!(leaf.binding.is_none(), "{case}: nothing is bound");
+        assert_eq!(
+            leaf.account_profile_id, run.account_profile_id,
+            "{case}: no account is selected again"
+        );
+        assert_eq!(
+            fixture.world.fake.sessions_for(run.id),
+            if visible { 1 } else { 0 },
+            "{case}: nothing is created again"
+        );
+        assert_eq!(
+            owed_audit_handoffs(&fixture),
+            1,
+            "{case}: the hand-off stays owed"
+        );
+        assert_eq!(
+            delivery_member(&fixture, "scope")
+                .binding
+                .expect("the root stays bound")
+                .id,
+            scope,
+            "{case}: the root is untouched"
+        );
+        let after = receipt(&fixture);
+        assert_eq!(after.id, claimed.id, "{case}: the same launch receipt");
+        assert_eq!(
+            after.correlation.as_ref(),
+            Some(&correlation),
+            "{case}: the original attempt"
+        );
+        if visible {
+            assert_eq!(
+                after.state,
+                CommandReceiptState::Dispatched,
+                "{case}: the proved send is recorded, not confirmed"
+            );
+            assert_eq!(
+                after
+                    .native_identity
+                    .as_ref()
+                    .map(|identity| identity.native_id.as_str()),
+                Some(native.as_str()),
+                "{case}: the first native"
+            );
+            assert_eq!(
+                after.attempts,
+                claimed.attempts + 1,
+                "{case}: recorded once"
+            );
+        } else {
+            assert_eq!(
+                after.state,
+                CommandReceiptState::DispatchPending,
+                "{case}: unproved stays claimed"
+            );
+            assert!(
+                after.native_identity.is_none(),
+                "{case}: no native is inferred"
+            );
+            assert_eq!(after.attempts, claimed.attempts, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_owed_follow_up_claimed_by_another_attempt_is_held_under_changed_inputs() {
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let fixture = seat_fill_world(true).await;
+    let revision = fixture.task_revision();
+    let audit = RoleSlotId::parse("audit").expect("audit slot");
+    // An ordinary verified pre-send refusal: the leaf and its intent exist,
+    // unclaimed.
+    fixture.world.fake.refusing_launch_of(&audit);
+    let refused = fixture
+        .fill("audit", revision, "owed-audit-contended")
+        .await;
+    assert_ne!(refused.status, 200, "{}", refused.body);
+    let run = delivery_member(&fixture, "audit");
+    assert!(run.binding.is_none());
+    assert_eq!(
+        fixture.world.fake.sessions_for(run.id),
+        0,
+        "a refused launch makes no native"
+    );
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{}", run.id)).expect("the leaf's launch key");
+    let receipt = |fixture: &SeatFillWorld| {
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .expect("the launch receipt reads")
+            .expect("the leaf's own launch receipt")
+    };
+    let unclaimed = receipt(&fixture);
+    assert_eq!(
+        unclaimed.state,
+        CommandReceiptState::IntentPersisted,
+        "an ordinary refusal leaves the intent unclaimed"
+    );
+
+    // Another attempt wins the single claim first.
+    let rival = LaunchAttempt {
+        binding_id: RuntimeBindingId::generate(),
+        keyed: false,
+        generation: 1,
+        intent_digest: ContentHash::of(b"rival launch intent"),
+        prompt_digest: ContentHash::of(b"rival first prompt"),
+        context_digest: ContentHash::of(b"rival placement context"),
+    };
+    let correlation = rival.to_correlation().expect("the rival attempt encodes");
+    fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| {
+            store.claim_receipt_for_dispatch(
+                fixture.project,
+                unclaimed.id,
+                &correlation,
+                kontor_api::now(),
+            )
+        })
+        .expect("the rival claim wins");
+
+    // Today's inputs change: the runtime would now deliver this slot's frame.
+    fixture.world.fake.allowing_launch_of(&audit);
+    fixture.world.fake.delivering_frames();
+    for key in ["owed-audit-contended", "owed-audit-contended-changed"] {
+        let held = fixture.fill("audit", revision, key).await;
+        assert_ne!(held.status, 200, "{key}: {}", held.body);
+        assert!(
+            held.body.contains("delivery_unconfirmed"),
+            "{key}: {}",
+            held.body
+        );
+        assert_eq!(
+            fixture.world.fake.sessions_for(run.id),
+            0,
+            "{key}: nothing is created"
+        );
+        assert!(
+            delivery_member(&fixture, "audit").binding.is_none(),
+            "{key}: nothing is bound"
+        );
+        let after = receipt(&fixture);
+        assert_eq!(after.state, CommandReceiptState::DispatchPending, "{key}");
+        assert_eq!(
+            after.correlation.as_ref(),
+            Some(&correlation),
+            "{key}: the winner's attempt"
+        );
+        assert_eq!(
+            after.attempts, unclaimed.attempts,
+            "{key}: no dispatch is counted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_frame_delivered_follow_up_claims_its_own_receipt_before_its_one_create() {
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let fixture = seat_fill_world(true).await;
+    let revision = fixture.task_revision();
+    fixture.world.fake.delivering_frames();
+    let filled = fixture.fill("audit", revision, "owed-audit-framed").await;
+    assert_eq!(filled.status, 200, "{}", filled.body);
+    let run = delivery_member(&fixture, "audit");
+    let binding = run.binding.expect("the follow-up is bound");
+    assert_eq!(fixture.world.fake.sessions_for(run.id), 1);
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{}", run.id)).expect("the leaf's launch key");
+    let receipt = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_receipt_by_key(&launch_key))
+        .expect("the launch receipt reads")
+        .expect("the leaf's own launch receipt");
+    assert_eq!(
+        receipt.state,
+        CommandReceiptState::DispatchPending,
+        "the gate claimed it before the create"
+    );
+    let attempt = receipt
+        .correlation
+        .as_ref()
+        .and_then(LaunchAttempt::from_correlation)
+        .expect("the exact recorded attempt");
+    assert_eq!(
+        attempt.binding_id, binding.id,
+        "the recorded attempt is the bound launch's own"
+    );
+    let again = fixture.fill("audit", revision, "owed-audit-framed").await;
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(again.json()["binding_id"], binding.id.to_string());
+    assert_eq!(
+        fixture.world.fake.sessions_for(run.id),
+        1,
+        "an already bound seat sends nothing"
+    );
+}
+
+/// Seeds the fixture's owed audit hole, through the store as a daemon writes
+/// it, with an audit leaf that asks to run under a launch record an older or
+/// foreign writer left: `legacy` is the run's own launch intent from before
+/// attempts were versioned, `missing` files it under another key so the run
+/// has no launch receipt of its own, and `contradictory` is a version-1 intent
+/// naming another role slot. No receipt is changed after it is written.
+fn seed_owed_audit_leaf(fixture: &SeatFillWorld, history: &str) -> AgentRunId {
+    use kontor_core::realm::ReceiptEnvelope;
+    use kontor_core::repository::NewCommandIntent;
+    let now = kontor_api::now();
+    let id = AgentRunId::generate();
+    let key = if history == "missing" {
+        format!("historical-order-{id}")
+    } else {
+        format!("launch-run-{id}")
+    };
+    let mut intent = serde_json::json!({
+        "schema_version": 1,
+        "operation": "launch_run",
+        "agent_run_id": id.to_string(),
+        "team_run_id": fixture.team.to_string(),
+        "role_slot": "audit",
+    });
+    if history == "contradictory" {
+        intent["role_slot"] = "unrelated".into();
+        intent["launch_attempt_version"] = 1.into();
+    }
+    let intent =
+        CanonicalDocument::from_value(&intent).expect("the historical intent canonicalizes");
+    let realm = fixture.world.realm_id();
+    fixture.world.daemon.state().with_store(|store| {
+        store
+            .create_agent_run(&NewAgentRun {
+                id,
+                project_id: fixture.project,
+                team_run_id: fixture.team,
+                parent_agent_run_id: None,
+                role: RoleSlotId::parse("audit")
+                    .expect("the audit slot")
+                    .into_role_key(),
+                account_profile_id: None,
+                binding: None,
+                created_at: now,
+            })
+            .expect("the audit leaf is created");
+        let run = store
+            .get_agent_run(fixture.project, id)
+            .expect("the audit leaf reads")
+            .expect("the audit leaf exists");
+        store
+            .record_intent_in_realm(&ReceiptEnvelope::new(
+                realm,
+                NewCommandIntent {
+                    project_id: fixture.project,
+                    receipt_id: CommandReceiptId::generate(),
+                    idempotency_key: IdempotencyKey::parse(&key).expect("the record's key"),
+                    kind: CommandKind::LaunchRun,
+                    target: AggregateRef::AgentRun { agent_run_id: id },
+                    target_revision: run.revision,
+                    intent: intent.clone(),
+                    payload: intent,
+                    desired: Some(kontor_core::state::DesiredRunState::RunRequested),
+                    not_before: now,
+                    created_at: now,
+                },
+            ))
+            .expect("the historical launch record is written");
+    });
+    let leaf = delivery_member(fixture, "audit");
+    assert_eq!(
+        leaf.id, id,
+        "{history}: the seeded leaf is the slot's delivery leaf"
+    );
+    assert!(leaf.binding.is_none(), "{history}");
+    assert!(
+        leaf.projection.desired == kontor_core::state::DesiredRunState::RunRequested,
+        "{history}: the seeded leaf asks to run"
+    );
+    id
+}
+
+/// Every provider quota of the fixture's project, drained by an operator.
+fn drain_seat_fill_quota(fixture: &SeatFillWorld) {
+    fixture.world.daemon.state().with_store(|store| {
+        for state in store.list_provider_quota_states(fixture.project).unwrap() {
+            store
+                .set_provider_quota_state(&NewProviderQuotaState {
+                    project_id: fixture.project,
+                    account_profile_id: state.account_profile_id,
+                    provider: state.provider.clone(),
+                    state: ProviderQuotaKind::Drained,
+                    resets_at: None,
+                    windows: Vec::new(),
+                    credit: None,
+                    evidence_hash: ContentHash::of(b"scripted exhausted test quota"),
+                    provenance: None,
+                    source: kontor_core::spec::ProviderQuotaSource::Operator,
+                    observed_at: kontor_api::now(),
+                    expected_revision: state.revision,
+                    updated_at: kontor_api::now(),
+                })
+                .unwrap();
+        }
+    });
+}
+
+/// Sets every seat-fill quota row to `kind`, returning at `resets_at`, and
+/// returns the rows it replaced.
+fn seat_fill_quota_as(
+    fixture: &SeatFillWorld,
+    kind: ProviderQuotaKind,
+    resets_at: Option<kontor_core::id::Timestamp>,
+) -> Vec<kontor_core::repository::ProviderQuotaState> {
+    fixture.world.daemon.state().with_store(|store| {
+        let prior = store
+            .list_provider_quota_states(fixture.project)
+            .expect("the quota rows read");
+        for state in &prior {
+            store
+                .set_provider_quota_state(&NewProviderQuotaState {
+                    project_id: fixture.project,
+                    account_profile_id: state.account_profile_id,
+                    provider: state.provider.clone(),
+                    state: kind,
+                    resets_at,
+                    windows: Vec::new(),
+                    credit: None,
+                    evidence_hash: ContentHash::of(b"scripted review-wait test quota"),
+                    provenance: None,
+                    source: kontor_core::spec::ProviderQuotaSource::Operator,
+                    observed_at: kontor_api::now(),
+                    expected_revision: state.revision,
+                    updated_at: kontor_api::now(),
+                })
+                .expect("the quota row is set");
+        }
+        prior
+    })
+}
+
+/// Restores the quota rows `prior` held, each over its current revision.
+fn restore_seat_fill_quota(
+    fixture: &SeatFillWorld,
+    prior: Vec<kontor_core::repository::ProviderQuotaState>,
+) {
+    fixture.world.daemon.state().with_store(|store| {
+        let current = store
+            .list_provider_quota_states(fixture.project)
+            .expect("the quota rows read");
+        for state in prior {
+            let version = current
+                .iter()
+                .find(|row| {
+                    row.account_profile_id == state.account_profile_id
+                        && row.provider == state.provider
+                })
+                .expect("the drained row")
+                .revision;
+            store
+                .set_provider_quota_state(&NewProviderQuotaState {
+                    project_id: fixture.project,
+                    account_profile_id: state.account_profile_id,
+                    provider: state.provider,
+                    state: state.state,
+                    resets_at: state.resets_at,
+                    windows: state.windows,
+                    credit: state.credit,
+                    evidence_hash: state.evidence_hash,
+                    provenance: None,
+                    source: state.source,
+                    observed_at: kontor_api::now(),
+                    expected_revision: version,
+                    updated_at: kontor_api::now(),
+                })
+                .expect("the quota row is restored");
+        }
+    });
+}
+
+/// The owed audit leaf's own launch receipt: its id, its intent as written,
+/// and whether recovery still classifies it as never sent.
+fn audit_launch_receipt(fixture: &SeatFillWorld) -> (String, serde_json::Value, bool) {
+    let leaf = delivery_member(fixture, "audit").id;
+    let key = IdempotencyKey::parse(&format!("launch-run-{leaf}")).expect("the leaf's launch key");
+    let state = fixture.world.daemon.state();
+    let receipt = state
+        .with_store(|store| store.get_receipt_by_key(&key))
+        .expect("the launch receipt reads")
+        .expect("the leaf's own launch receipt");
+    let undispatched = matches!(
+        state
+            .with_store(|store| store.classify_command_recovery(fixture.project, receipt.id))
+            .expect("the receipt classifies"),
+        kontor_store::CommandRecovery::Undispatched { .. }
+    );
+    let intent: serde_json::Value = receipt
+        .intent
+        .deserialize()
+        .expect("the launch intent reads");
+    (receipt.id.to_string(), intent, undispatched)
+}
+
+/// REVIEW-WAIT-1. The first operator fill of an owed audit meets drained
+/// quota before any send. The leaf's own new launch intent records that typed
+/// wait and names the operator fill. Nothing acts on it: a stale second fill,
+/// duplicate scans, a restart and restored capacity leave the leaf, its
+/// receipt and its intent exactly as written. Only the operator's same-key
+/// retry seats it, on that original receipt.
+async fn an_owed_review_records_its_quota_wait(cold: bool) {
+    let mut fixture = seat_fill_world(true).await;
+    let prior = seat_fill_quota_as(&fixture, ProviderQuotaKind::Drained, None);
+    let revision = fixture.task_revision();
+    let key = "review-wait-fill";
+    let refused = fixture.fill("audit", revision, key).await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("headroom"), "{}", refused.body);
+    let fill_receipt = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_receipt_by_key(&IdempotencyKey::parse(key).expect("a key")))
+        .expect("the fill receipt reads")
+        .expect("the operator fill was recorded")
+        .id;
+    let leaf = delivery_member(&fixture, "audit").id;
+    let written = audit_launch_receipt(&fixture);
+    let (_, intent, undispatched) = &written;
+    let wait = &intent["placement_wait"];
+    assert!(*undispatched, "the leaf's launch was never sent");
+    assert_eq!(intent["launch_attempt_version"], 1, "{intent}");
+    assert_eq!(
+        wait["refusal"], "quota_refused",
+        "a drained balance: {intent}"
+    );
+    assert_eq!(
+        wait["resume"]["condition"], "fresh_quota_evidence",
+        "{intent}"
+    );
+    assert_eq!(wait["operator_fill"]["role_slot_id"], "audit", "{intent}");
+    assert_eq!(
+        wait["operator_fill"]["receipt_id"],
+        fill_receipt.to_string(),
+        "{intent}"
+    );
+    assert_eq!(
+        wait["operator_fill"]["expected_task_revision"],
+        serde_json::json!(revision),
+        "{intent}"
+    );
+    assert!(
+        wait["declared_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{intent}"
+    );
+    let untouched = |fixture: &SeatFillWorld, when: &str| {
+        assert_eq!(
+            audit_launch_receipt(fixture),
+            written,
+            "{when}: the receipt and its intent stay as written"
+        );
+        assert!(
+            delivery_member(fixture, "audit").binding.is_none(),
+            "{when}: nothing launched the leaf"
+        );
+        assert_eq!(
+            fixture.world.fake.sessions_for(leaf),
+            0,
+            "{when}: no native effect"
+        );
+        assert_eq!(
+            owed_audit_handoffs(fixture),
+            1,
+            "{when}: the review is still owed"
+        );
+    };
+    let stale = fixture.fill("audit", revision, "review-wait-stale").await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    untouched(&fixture, "a second fill");
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    untouched(&fixture, "repeated scans");
+    if cold {
+        fixture.world = restarted(fixture.world).await;
+        untouched(&fixture, "a restart");
+    }
+    restore_seat_fill_quota(&fixture, prior);
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    untouched(&fixture, "restored capacity");
+    let retried = fixture.fill("audit", revision, key).await;
+    assert_eq!(retried.status, 200, "{}", retried.body);
+    assert_eq!(retried.json()["agent_run_id"], leaf.to_string());
+    assert!(delivery_member(&fixture, "audit").binding.is_some());
+    assert_eq!(fixture.world.fake.sessions_for(leaf), 1);
+    assert_eq!(owed_audit_handoffs(&fixture), 0);
+    let (id, intent, _) = audit_launch_receipt(&fixture);
+    assert_eq!(
+        (id, intent),
+        (written.0.clone(), written.1.clone()),
+        "the retry used the original receipt as written"
+    );
+}
+
+#[tokio::test]
+async fn an_owed_review_records_its_quota_wait_and_waits_for_its_operator() {
+    an_owed_review_records_its_quota_wait(false).await;
+}
+
+#[tokio::test]
+async fn an_owed_review_keeps_its_quota_wait_across_a_restart() {
+    an_owed_review_records_its_quota_wait(true).await;
+}
+
+/// The control: a first fill whose placement admits records no wait.
+#[tokio::test]
+async fn an_owed_review_seated_at_once_records_no_wait() {
+    let fixture = seat_fill_world(true).await;
+    let seated = fixture
+        .fill("audit", fixture.task_revision(), "review-seated-fill")
+        .await;
+    assert_eq!(seated.status, 200, "{}", seated.body);
+    let (_, intent, _) = audit_launch_receipt(&fixture);
+    assert_eq!(intent["launch_attempt_version"], 1, "{intent}");
+    assert!(intent.get("placement_wait").is_none(), "{intent}");
+}
+
+/// REVIEW-WAIT-1 on the signed operator path: unknown evidence stays
+/// unproven, a drained balance is a refusal, and an exhausted allowance names
+/// its reset. No kind is recorded as another, and none launches anything.
+#[tokio::test]
+async fn an_owed_review_tells_unknown_from_drained_from_a_reset() {
+    let reset = Some(kontor_api::now() + jiff::SignedDuration::from_secs(60));
+    for (kind, resets_at, refusal) in [
+        (ProviderQuotaKind::Unknown, None, "quota_unproven"),
+        (ProviderQuotaKind::Drained, None, "quota_refused"),
+        (ProviderQuotaKind::Exhausted, reset, "quota_reset"),
+    ] {
+        let fixture = seat_fill_world(true).await;
+        seat_fill_quota_as(&fixture, kind, resets_at);
+        let refused = fixture
+            .fill("audit", fixture.task_revision(), "review-wait-kind")
+            .await;
+        assert_eq!(refused.status, 409, "{refusal}: {}", refused.body);
+        let (_, intent, undispatched) = audit_launch_receipt(&fixture);
+        let wait = &intent["placement_wait"];
+        let met = |count: &str| {
+            wait["resume"]["evidence"][count]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+        };
+        assert!(undispatched, "{refusal}: the leaf's launch was never sent");
+        assert_eq!(wait["refusal"], refusal, "{intent}");
+        assert_eq!(
+            wait["resume"]["condition"], "fresh_quota_evidence",
+            "{intent}"
+        );
+        assert_eq!(
+            wait["resume"]["not_before"].is_string(),
+            resets_at.is_some(),
+            "{intent}"
+        );
+        assert_eq!(
+            met("unproven"),
+            kind == ProviderQuotaKind::Unknown,
+            "{intent}"
+        );
+        assert_eq!(
+            met("drained"),
+            kind == ProviderQuotaKind::Drained,
+            "{intent}"
+        );
+        assert_eq!(met("reset"), resets_at.is_some(), "{intent}");
+        assert!(
+            wait["resume"]["evidence"]["quota_digests"]
+                .as_array()
+                .is_some_and(|digests| !digests.is_empty()),
+            "{intent}"
+        );
+        assert_eq!(
+            fixture
+                .world
+                .fake
+                .sessions_for(delivery_member(&fixture, "audit").id),
+            0,
+            "{refusal}: no native effect"
+        );
+    }
+}
+
+/// REVIEW-WAIT-1 on the signed operator path: a mapped provider the adapter
+/// reports down is neither missing configuration nor quota evidence. The wait
+/// names fresh availability evidence, and nothing launches.
+#[tokio::test]
+async fn an_owed_review_tells_an_unavailable_provider_from_no_configuration() {
+    let fixture = seat_fill_world(true).await;
+    fixture.world.fake.provider_outage("test", None);
+    let refused = fixture
+        .fill("audit", fixture.task_revision(), "review-wait-outage")
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    let (_, intent, undispatched) = audit_launch_receipt(&fixture);
+    let wait = &intent["placement_wait"];
+    assert!(undispatched, "the leaf's launch was never sent");
+    assert_eq!(wait["refusal"], "provider_unavailable", "{intent}");
+    assert_eq!(
+        wait["resume"]["condition"], "fresh_availability_evidence",
+        "{intent}"
+    );
+    assert!(wait["resume"]["not_before"].is_null(), "{intent}");
+    assert_eq!(wait["resume"]["evidence"]["pairs"], 0, "{intent}");
+    assert!(
+        wait["resume"]["evidence"]["unavailable"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "{intent}"
+    );
+    assert_eq!(
+        fixture
+            .world
+            .fake
+            .sessions_for(delivery_member(&fixture, "audit").id),
+        0,
+        "no native effect"
+    );
+}
+
+/// Resumes the fixture's admitted address with the exact partial recovery of
+/// `run`, its audit leaf, by a scripted native correlated to that run.
+async fn resume_owed_audit(fixture: &SeatFillWorld, run: AgentRunId, key: &str) -> Answer {
+    let root = delivery_member(fixture, "scope");
+    let leaf = delivery_member(fixture, "audit");
+    assert_eq!(leaf.id, run);
+    fixture
+        .world
+        .fake
+        .load_script(
+            &RuntimeScript {
+                sessions: vec![SessionScript {
+                    native_id: "native-existing-audit".to_owned(),
+                    generation_delta: 0,
+                    correlation_slot: Some(0),
+                    correlation_text: None,
+                    state: ObservedRunState::WaitingInput,
+                    observed_at: kontor_api::now().to_string(),
+                }],
+                ..RuntimeScript::default()
+            },
+            &[CorrelationLabel::for_run(run)],
+        )
+        .expect("the audit native is visible");
+    Call::post(format!("/v1/projects/{}/epics/{}/scheduler:resume", fixture.project, fixture.epic), &serde_json::json!({
+        "expected_revision": fixture.applied_revision,
+        "admissions": [{"team_run_id": fixture.team, "agent_run_id": root.id,
+            "downstream": {"agent_run_id": run, "expected_revision": leaf.revision, "expected_native_id": "native-existing-audit"}}],
+    })).signed_as(&fixture.world, "operator").with_key(key).send(&fixture.world).await
+}
+
+#[tokio::test]
+async fn an_owed_follow_up_with_a_legacy_missing_or_contradictory_launch_record_is_held_before_any_selection()
+ {
+    for history in ["legacy", "missing", "contradictory"] {
+        let fixture = seat_fill_world(true).await;
+        let run = seed_owed_audit_leaf(&fixture, history);
+        let revision = fixture.task_revision();
+        let seeded = delivery_member(&fixture, "audit").revision;
+        let launch_key =
+            IdempotencyKey::parse(&format!("launch-run-{run}")).expect("the leaf's launch key");
+        let record = |fixture: &SeatFillWorld, key: &IdempotencyKey| {
+            fixture
+                .world
+                .daemon
+                .state()
+                .with_store(|store| store.get_receipt_by_key(key))
+                .expect("the receipt reads")
+                .map(|receipt| (receipt.id, receipt.state, receipt.attempts))
+        };
+        let before = record(&fixture, &launch_key);
+        assert_eq!(before.is_none(), history == "missing", "{history}");
+        // Today's inputs differ from whatever the record was written under.
+        fixture.world.fake.delivering_frames();
+        drain_seat_fill_quota(&fixture);
+        for key in [
+            "historical-audit",
+            "historical-audit",
+            "historical-audit-changed",
+        ] {
+            let calls = fixture.world.fake.calls().len();
+            let held = fixture.fill("audit", revision, key).await;
+            assert_ne!(held.status, 200, "{history}/{key}: {}", held.body);
+            assert!(
+                held.body.contains("delivery_unconfirmed"),
+                "{history}/{key}: held before route, quota or setup, not refused by them: {}",
+                held.body
+            );
+            assert!(
+                fixture.world.fake.calls()[calls..]
+                    .iter()
+                    .all(|call| matches!(call, AdapterCall::DiscoverCapabilities)),
+                "{history}/{key}: no placement, reservation, setup or launch call"
+            );
+            assert_eq!(
+                record(
+                    &fixture,
+                    &IdempotencyKey::parse(key).expect("the request key")
+                ),
+                None,
+                "{history}/{key}: the request records no command"
+            );
+            assert_eq!(
+                record(&fixture, &launch_key),
+                before,
+                "{history}/{key}: the launch record is untouched"
+            );
+            let leaf = delivery_member(&fixture, "audit");
+            assert_eq!(leaf.id, run, "{history}/{key}: the same leaf");
+            assert_eq!(
+                leaf.revision, seeded,
+                "{history}/{key}: the leaf is unchanged"
+            );
+            assert!(leaf.binding.is_none(), "{history}/{key}: nothing is bound");
+            assert_eq!(
+                fixture.world.fake.sessions_for(run),
+                0,
+                "{history}/{key}: nothing is created"
+            );
+            assert_eq!(
+                owed_audit_handoffs(&fixture),
+                1,
+                "{history}/{key}: the hand-off stays owed"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn exact_partial_recovery_still_adopts_a_legacy_owed_follow_up_by_its_expected_native() {
+    let fixture = seat_fill_world(true).await;
+    let run = seed_owed_audit_leaf(&fixture, "legacy");
+    assert!(
+        delivery_member(&fixture, "audit").projection.lifecycle
+            == kontor_core::state::RunLifecycle::Queued,
+        "the seeded leaf is queued"
+    );
+    // An ordinary role request is not an expected-native recovery.
+    let ordinary = fixture
+        .fill("audit", fixture.task_revision(), "legacy-audit-ordinary")
+        .await;
+    assert!(
+        ordinary.body.contains("delivery_unconfirmed"),
+        "{}",
+        ordinary.body
+    );
+    let resumed = resume_owed_audit(&fixture, run, "legacy-audit-resume").await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    assert!(
+        resumed.json()["blocked"]
+            .as_array()
+            .expect("blocked")
+            .is_empty(),
+        "{}",
+        resumed.body
+    );
+    let leaf = delivery_member(&fixture, "audit");
+    assert_eq!(leaf.id, run, "the seeded leaf itself is adopted");
+    assert_eq!(
+        leaf.binding
+            .expect("the audit leaf is adopted")
+            .identity
+            .native_id
+            .as_str(),
+        "native-existing-audit",
+        "its expected native, not a new one"
+    );
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{run}")).expect("the leaf's launch key");
+    let intent: serde_json::Value = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_receipt_by_key(&launch_key))
+        .expect("the launch receipt reads")
+        .expect("the historical launch receipt")
+        .intent
+        .deserialize()
+        .expect("the launch intent reads");
+    assert!(
+        intent.get("launch_attempt_version").is_none(),
+        "the historical record is only read: {intent}"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_address_holds_a_contradictory_record_its_exact_recovery_names() {
+    let fixture = seat_fill_world(true).await;
+    let run = seed_owed_audit_leaf(&fixture, "contradictory");
+    let launch_key =
+        IdempotencyKey::parse(&format!("launch-run-{run}")).expect("the leaf's launch key");
+    let record = |fixture: &SeatFillWorld| {
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_receipt_by_key(&launch_key))
+            .expect("the receipt reads")
+            .map(|receipt| (receipt.id, receipt.state, receipt.attempts))
+    };
+    let inspected = |fixture: &SeatFillWorld| {
+        fixture
+            .world
+            .fake
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, AdapterCall::InspectContainer(_)))
+            .count()
+    };
+    let before = record(&fixture);
+    let inspected_before = inspected(&fixture);
+    let resumed = resume_owed_audit(&fixture, run, "contradictory-audit-resume").await;
+    assert!(
+        resumed.body.contains("delivery_unconfirmed"),
+        "{}",
+        resumed.body
+    );
+    assert!(
+        delivery_member(&fixture, "audit").binding.is_none(),
+        "an exact recovery does not adopt under a contradictory record"
+    );
+    assert_eq!(record(&fixture), before, "the record is untouched");
+    assert_eq!(
+        inspected(&fixture),
+        inspected_before,
+        "the resumed address is held before placement inspects the container"
+    );
+    assert_eq!(owed_audit_handoffs(&fixture), 1, "the hand-off stays owed");
+}
+
 #[tokio::test]
 async fn seat_fill_quota_refusal_leaves_no_reservation_and_same_key_retry_converges() {
     let fixture = seat_fill_world(true).await;
@@ -36032,6 +37857,20 @@ async fn an_admin_fills_an_owed_slot_on_a_named_route_and_an_operator_cannot() {
         "a refused route launches nothing"
     );
 
+    let unpinned = Call::post(url.clone(), &body)
+        .signed_as(&fixture.world, "admin")
+        .with_key("fill-named-unpinned")
+        .send(&fixture.world)
+        .await;
+    assert_eq!(unpinned.status, 400, "{}", unpinned.body);
+    assert_eq!(unpinned.json()["subject"], "model_catalog");
+    assert_eq!(fixture.world.fake.calls(), calls);
+    activate_through_the_registry(
+        &fixture.world,
+        &delivery_fixture_catalog("cursor", body["model_route"]["provider"].as_str().unwrap()),
+        "fill-selected-catalog",
+    )
+    .await;
     let filled = Call::post(url, &body)
         .signed_as(&fixture.world, "admin")
         .with_key("fill-named-route-admin")
@@ -36067,7 +37906,15 @@ async fn an_admin_fills_an_owed_slot_on_a_named_route_and_an_operator_cannot() {
 /// write (F-02), so a test that skipped this would silently fall back to the
 /// frozen template chain.
 fn write_fleet(world: &World, yaml: &str) {
-    let path = world.directory.path().join("fleet.yml");
+    let selected = world
+        .directory
+        .path()
+        .join("selected config with spaces/orchestration/fleet.yml");
+    let path = if selected.exists() {
+        selected
+    } else {
+        world.directory.path().join("fleet.yml")
+    };
     std::fs::write(&path, yaml).expect("the fleet configuration is written");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .expect("the fleet configuration is owner-only");
@@ -36099,7 +37946,7 @@ fn fleet_yaml(binding_keys: &[&str], steps: &str) -> String {
         .collect();
     format!(
         "schema_version: 1\n\
-         domains:\n  claude: {{ provider: claude, accounts: [claude-personal, claude-work] }}\n  codex: {{ provider: codex, accounts: [codex-work] }}\n\
+         domains:\n  claude: {{ provider: claude, accounts: [claude-a, claude-b] }}\n  codex: {{ provider: codex, accounts: [codex-b] }}\n\
          models:\n  opus: {{ domain: claude, id: claude-opus-5, vendor: anthropic }}\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai }}\n\
          chains:\n  fleet-chain:\n{steps}\
          bindings:\n{bindings}"
@@ -36205,6 +38052,316 @@ fn replaced_successor(answer: &Answer) -> AgentRunId {
     .expect("a canonical successor id")
 }
 
+/// Settles `role`'s turn and returns the message id of the follow-up it owes
+/// `next`, which the settle derived but could not confirm delivered.
+async fn undelivered_follow_up(f: &SeatFillWorld, role: &str, next: &str) -> String {
+    let run = delivery_member(f, role);
+    let settled = Call::post(
+        format!("/v1/projects/{}/agent-runs/{}/turns:settle", f.project, run.id),
+        &serde_json::json!({
+            "role_slot": role,
+            "expected_task_revision": f.task_revision(),
+            "runtime_proof": observe_current_turn(&f.world, &f.project.to_string(), &run.id.to_string()),
+            "artifacts": ["omega-a1"],
+        }),
+    )
+    .signed_as(&f.world, "operator")
+    .with_key(format!("isolation-settle-{role}"))
+    .send(&f.world)
+    .await;
+    assert_eq!(settled.status, 200, "{}", settled.body);
+    assert_eq!(
+        settled.json()["follow_ups"][0]["dispatched"],
+        false,
+        "{}",
+        settled.body
+    );
+    f.world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(f.project))
+        .expect("the dispatches read")
+        .into_iter()
+        .find(|row| row.to_role_slot_id.as_str() == next)
+        .expect("the follow-up row")
+        .message_id
+}
+
+/// The stored issuance of one message: the binding and session it names, its
+/// handoff key and provenance, and when it was issued.
+fn issuance_of(
+    f: &SeatFillWorld,
+    message_id: &str,
+) -> Option<(String, String, String, String, String)> {
+    f.world
+        .daemon
+        .state()
+        .with_store(|store| store.message_issuance(message_id))
+        .expect("the issuance reads")
+        .map(|issued| {
+            (
+                issued.runtime_binding_id,
+                issued.native_session_id,
+                issued.idempotency_key,
+                issued.provenance,
+                issued.issued_at.to_string(),
+            )
+        })
+}
+
+/// `undelivered_follow_up` whose send landed but lost its acknowledgement, so
+/// the message stands issued to `next`'s current session.
+async fn issued_follow_up(f: &SeatFillWorld, role: &str, next: &str) -> String {
+    f.world.fake.lose_next_send_ack();
+    let message_id = undelivered_follow_up(f, role, next).await;
+    let next_binding = delivery_member(f, next)
+        .binding
+        .expect("the next seat is bound");
+    assert_eq!(
+        issuance_of(f, &message_id).map(|issued| issued.0),
+        Some(next_binding.id.to_string()),
+        "the lost send was issued to {next}"
+    );
+    message_id
+}
+
+/// Replaces the implement seat by quota takeover or by the admin replacement
+/// of a dead seat. Both bind the successor and then sweep.
+async fn replace_implement(f: &SeatFillWorld, quota: bool) -> Answer {
+    let predecessor = delivery_member(f, "implement");
+    if quota {
+        return take_over_blocked_seat(f, predecessor.id, "implement", "isolation-quota").await;
+    }
+    let binding = predecessor
+        .binding
+        .as_ref()
+        .expect("the predecessor is bound");
+    f.world.fake.push_step_for(
+        ScriptStep::InspectProcessMissing,
+        RequestKey::Binding(binding.id),
+    );
+    f.world.fake.push_step_for(
+        ScriptStep::TransportFailure {
+            operation: RuntimeCapability::Resume,
+        },
+        RequestKey::Binding(binding.id),
+    );
+    Call::post(
+        format!(
+            "/v1/projects/{}/agent-runs/{}/successors:replace",
+            f.project, predecessor.id
+        ),
+        &serde_json::json!({
+            "role_slot": "implement",
+            "expected_predecessor_revision": predecessor.revision,
+            "expected_task_revision": f.task_revision(),
+            "binding_generation": binding.identity.generation,
+        }),
+    )
+    .signed_as(&f.world, "admin")
+    .with_key("isolation-replace")
+    .send(&f.world)
+    .await
+}
+
+/// FOLLOWUP-ISOLATION-1. Scope's follow-up was issued to the implement seat
+/// that the replacement retires; implement's follow-up to verify is healthy.
+/// The replacement answers normally and the healthy row is delivered, in
+/// either order. The held row stays pending, issued to the replaced seat,
+/// across repeated sweeps and a restart.
+async fn held_follow_up_isolation(quota: bool, held_first: bool, cold: bool) {
+    let mut f = seat_fill_world(false).await;
+    if quota {
+        prepare_fake_provider_headroom_for(&f.world, &f.project.to_string(), false).await;
+        write_fleet(
+            &f.world,
+            &fleet_yaml(
+                &[
+                    &fleet_binding_key(&f, "implement"),
+                    &fleet_binding_key(&f, "scope"),
+                ],
+                CLAUDE_THEN_CODEX,
+            ),
+        );
+    }
+    let predecessor = delivery_member(&f, "implement").id;
+    let (held, healthy) = if held_first {
+        let held = issued_follow_up(&f, "scope", "implement").await;
+        (held, issued_follow_up(&f, "implement", "verify").await)
+    } else {
+        let healthy = issued_follow_up(&f, "implement", "verify").await;
+        (issued_follow_up(&f, "scope", "implement").await, healthy)
+    };
+    let held_issuance = issuance_of(&f, &held);
+    let healthy_issuance = issuance_of(&f, &healthy);
+    let replaced = replace_implement(&f, quota).await;
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let successor = replaced_successor(&replaced);
+    assert!(
+        f.members().iter().any(|run| run.id == successor
+            && run.parent_agent_run_id == Some(predecessor)
+            && run.binding.is_some()),
+        "the replacement committed a bound successor"
+    );
+    let isolated = |fixture: &SeatFillWorld, when: &str| {
+        let rows = fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.list_turn_dispatches(fixture.project))
+            .expect("the dispatches read");
+        assert_eq!(rows.len(), 2, "{when}: nothing was derived again");
+        for row in rows {
+            assert_eq!(
+                row.dispatched,
+                row.message_id == healthy,
+                "{when}: only the healthy follow-up is delivered"
+            );
+        }
+        assert_eq!(
+            issuance_of(fixture, &held),
+            held_issuance,
+            "{when}: the held message still names the replaced seat"
+        );
+        assert_eq!(
+            issuance_of(fixture, &healthy),
+            healthy_issuance,
+            "{when}: the healthy message was replayed, never reissued"
+        );
+    };
+    isolated(&f, "the replacement's own sweep");
+    for _ in 0..2 {
+        assert_eq!(f.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    isolated(&f, "repeated sweeps");
+    let new_binding = f
+        .members()
+        .into_iter()
+        .find(|run| run.id == successor)
+        .and_then(|run| run.binding)
+        .expect("the successor is bound");
+    let trace: Vec<&str> = f
+        .world
+        .fake
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            AdapterCall::Inspect(b) if *b == new_binding.id => Some("inspect"),
+            AdapterCall::Resume(b) if *b == new_binding.id => Some("resume"),
+            AdapterCall::Send(b, _) if *b == new_binding.id => Some("send"),
+            _ => None,
+        })
+        .collect();
+    // The quota takeover's own startup readback inspects, resumes the launching
+    // successor and inspects again. The admin replacement does none of it.
+    let startup: &[&str] = if quota {
+        &["inspect", "resume", "inspect"]
+    } else {
+        &[]
+    };
+    assert_eq!(
+        trace, startup,
+        "the held message never resumed or messaged the successor"
+    );
+    if cold {
+        f.world = restarted(f.world).await;
+        isolated(&f, "the restart's sweep");
+    }
+}
+
+#[tokio::test]
+async fn an_admin_replacement_holds_a_follow_up_issued_first_to_its_predecessor() {
+    held_follow_up_isolation(false, true, false).await;
+}
+
+#[tokio::test]
+async fn an_admin_replacement_holds_a_follow_up_issued_last_across_a_restart() {
+    held_follow_up_isolation(false, false, true).await;
+}
+
+#[tokio::test]
+async fn a_quota_takeover_holds_a_follow_up_issued_first_across_a_restart() {
+    held_follow_up_isolation(true, true, true).await;
+}
+
+#[tokio::test]
+async fn a_quota_takeover_holds_a_follow_up_issued_last_to_its_predecessor() {
+    held_follow_up_isolation(true, false, false).await;
+}
+
+/// The control: a message issued to the seat that still holds the slot is
+/// delivered by the next sweep, once, under its original issuance.
+#[tokio::test]
+async fn a_follow_up_issued_to_its_unchanged_seat_is_delivered_once() {
+    let f = seat_fill_world(false).await;
+    let message_id = issued_follow_up(&f, "scope", "implement").await;
+    let issued = issuance_of(&f, &message_id);
+    for _ in 0..2 {
+        assert_eq!(f.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    let rows = f
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(f.project))
+        .expect("the dispatches read");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].dispatched && rows[0].message_id == message_id);
+    assert_eq!(
+        issuance_of(&f, &message_id),
+        issued,
+        "replayed under its original issuance"
+    );
+}
+
+/// A follow-up never issued to anyone belongs to the successor: the
+/// replacement's sweep issues it to the new seat and delivers it there.
+#[tokio::test]
+async fn an_unissued_follow_up_reaches_the_replacement_seat() {
+    let f = seat_fill_world(false).await;
+    let binding = delivery_member(&f, "implement")
+        .binding
+        .expect("the implement seat is bound");
+    let saved = f
+        .world
+        .daemon
+        .state()
+        .sessions()
+        .get(binding.id)
+        .expect("the implement seat has a live session");
+    f.world.daemon.state().sessions().forget(binding.id);
+    let message_id = undelivered_follow_up(&f, "scope", "implement").await;
+    f.world.daemon.state().sessions().record(saved);
+    assert!(
+        issuance_of(&f, &message_id).is_none(),
+        "a seat without a live session issues nothing"
+    );
+    let replaced = replace_implement(&f, false).await;
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let successor = replaced_successor(&replaced);
+    let successor_binding = f
+        .members()
+        .into_iter()
+        .find(|run| run.id == successor)
+        .and_then(|run| run.binding)
+        .expect("the successor is bound");
+    let rows = f
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(f.project))
+        .expect("the dispatches read");
+    assert!(
+        rows.iter().all(|row| row.dispatched),
+        "the follow-up was delivered"
+    );
+    assert_eq!(
+        issuance_of(&f, &message_id).map(|issued| issued.0),
+        Some(successor_binding.id.to_string()),
+        "first issued to the successor"
+    );
+}
+
 /// The launched route one placement froze, as `(provider, model)`.
 fn launched_route(fixture: &SeatFillWorld, run: AgentRunId) -> (String, String) {
     let launched = fixture
@@ -36215,7 +38372,7 @@ fn launched_route(fixture: &SeatFillWorld, run: AgentRunId) -> (String, String) 
     (launched.provider.0, launched.model.0)
 }
 
-/// Every `fleet-decision` line this TeamRun has recorded, in order.
+/// Canonical fleet planning decisions, excluding private launch snapshots.
 fn fleet_decisions(fixture: &SeatFillWorld) -> Vec<serde_json::Value> {
     let path = fixture
         .world
@@ -36224,8 +38381,38 @@ fn fleet_decisions(fixture: &SeatFillWorld) -> Vec<serde_json::Value> {
         .join("fleet-decisions")
         .join(format!("{}.jsonl", fixture.team));
     let text = std::fs::read_to_string(path).expect("the decision log exists");
-    text.lines()
+    let decisions: Vec<serde_json::Value> = text
+        .lines()
         .map(|line| serde_json::from_str(line).expect("every decision line is JSON"))
+        .collect();
+    decisions
+        .iter()
+        .enumerate()
+        .filter(|(index, decision)| {
+            if !decision["chain"].is_string()
+                || decision
+                    .get("launch_route")
+                    .is_some_and(|route| !route.is_null())
+            {
+                return false;
+            }
+            let run = AgentRunId::parse(decision["agent_run_id"].as_str().unwrap()).unwrap();
+            let parent = fixture.world.daemon.state().with_store(|store| {
+                store
+                    .get_agent_run(fixture.project, run)
+                    .unwrap()
+                    .unwrap()
+                    .parent_agent_run_id
+            });
+            // Legacy launches copy the exact planning document under the successor.
+            // Select its predecessor's original; a duplicate planning row still counts.
+            !parent.is_some_and(|parent| {
+                let mut planning = (*decision).clone();
+                planning["agent_run_id"] = parent.to_string().into();
+                decisions[..*index].contains(&planning)
+            })
+        })
+        .map(|(_, decision)| decision.clone())
         .collect()
 }
 
@@ -36362,7 +38549,7 @@ async fn a_fleet_binding_routes_a_new_seat_without_restart() {
     let successor = replaced_successor(&replaced);
     assert_eq!(
         launched_route(&fixture, successor),
-        ("claude-personal".to_owned(), "claude-opus-5".to_owned()),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
         "the fleet chain's first route, not the frozen template chain"
     );
     assert_ne!(
@@ -36451,7 +38638,7 @@ async fn an_edit_to_fleet_yml_changes_the_next_placement() {
     let first_successor = replaced_successor(&first);
     assert_eq!(
         launched_route(&fixture, first_successor),
-        ("claude-personal".to_owned(), "claude-opus-5".to_owned())
+        ("claude-a".to_owned(), "claude-opus-5".to_owned())
     );
 
     write_fleet(&fixture.world, &fleet_yaml(&[&binding], CODEX_THEN_CLAUDE));
@@ -36466,7 +38653,7 @@ async fn an_edit_to_fleet_yml_changes_the_next_placement() {
     let second_successor = replaced_successor(&second);
     assert_eq!(
         launched_route(&fixture, second_successor),
-        ("codex-work".to_owned(), "gpt-5.6-sol".to_owned())
+        ("codex-b".to_owned(), "gpt-5.6-sol".to_owned())
     );
     assert_ne!(
         launched_route(&fixture, first_successor),
@@ -36503,7 +38690,7 @@ async fn an_invalid_edit_keeps_the_previous_fleet() {
     let second_successor = replaced_successor(&second);
     assert_eq!(
         launched_route(&fixture, second_successor),
-        ("claude-work".to_owned(), "claude-opus-5".to_owned()),
+        ("claude-b".to_owned(), "claude-opus-5".to_owned()),
         "the rejected edit leaves the previous chain authorising placements: \
          the spent first login gives way inside step 1, not to the template chain"
     );
@@ -36519,10 +38706,10 @@ async fn an_invalid_edit_keeps_the_previous_fleet() {
     );
     assert_eq!(decisions[0]["step"], 1);
     assert_eq!(decisions[0]["sub_step"], 1);
-    assert_eq!(decisions[0]["provider"], "claude-personal");
+    assert_eq!(decisions[0]["provider"], "claude-a");
     assert_eq!(decisions[1]["step"], 1);
     assert_eq!(decisions[1]["sub_step"], 2);
-    assert_eq!(decisions[1]["provider"], "claude-work");
+    assert_eq!(decisions[1]["provider"], "claude-b");
     let status: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(fixture.world.directory.path().join("fleet-status.json"))
             .expect("the status file is written"),
@@ -36557,7 +38744,7 @@ async fn deleting_fleet_yml_restores_template_routing() {
     let first_successor = replaced_successor(&first);
     assert_eq!(
         launched_route(&fixture, first_successor),
-        ("claude-personal".to_owned(), "claude-opus-5".to_owned())
+        ("claude-a".to_owned(), "claude-opus-5".to_owned())
     );
 
     // The takeover spent the fixture seat's own account. Clear that exhaustion
@@ -36615,7 +38802,7 @@ fn activate_fleet_policy(world: &World, yaml: &str) -> String {
     let body = serde_json::json!({
         "schema_version": 1,
         "policy_hash": hash,
-        "policy_schema_version": 1,
+        "policy_schema_version": kontor_fleet::FleetSnapshot::parse_policy(yaml).unwrap().schema_version(),
         "activated_at": "2026-09-27T00:00:00Z",
     });
     std::fs::write(&record, body.to_string()).expect("the activation record is written");
@@ -36649,7 +38836,7 @@ async fn an_activated_policy_places_the_next_seat_and_fails_closed_when_unverifi
     let first_successor = replaced_successor(&first);
     assert_eq!(
         launched_route(&fixture, first_successor),
-        ("codex-work".to_owned(), "gpt-5.6-sol".to_owned()),
+        ("codex-b".to_owned(), "gpt-5.6-sol".to_owned()),
         "the activated policy's first route, not fleet.yml's"
     );
     let decisions = fleet_decisions(&fixture);
@@ -36715,7 +38902,7 @@ async fn a_quota_takeover_walks_sub_steps_before_the_next_domain() {
     let first_successor = replaced_successor(&first);
     assert_eq!(
         launched_route(&fixture, first_successor),
-        ("claude-personal".to_owned(), "claude-opus-5".to_owned()),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
         "the first placement lands on the first Claude sub-step"
     );
 
@@ -36725,7 +38912,7 @@ async fn a_quota_takeover_walks_sub_steps_before_the_next_domain() {
     let second_successor = replaced_successor(&second);
     assert_eq!(
         launched_route(&fixture, second_successor),
-        ("claude-work".to_owned(), "claude-opus-5".to_owned()),
+        ("claude-b".to_owned(), "claude-opus-5".to_owned()),
         "the exhausted first login moves the placement inside step 1"
     );
 
@@ -36735,8 +38922,8 @@ async fn a_quota_takeover_walks_sub_steps_before_the_next_domain() {
     // operator record an exhausted login would produce.
     record_fixture_quota(
         &fixture,
-        account_with_alias(&fixture, "claude-work"),
-        "claude-work",
+        account_with_alias(&fixture, "claude-b"),
+        "claude-b",
         "exhausted",
         Some("2099-01-01T00:00:00Z"),
     )
@@ -36747,7 +38934,7 @@ async fn a_quota_takeover_walks_sub_steps_before_the_next_domain() {
     let third_successor = replaced_successor(&third);
     assert_eq!(
         launched_route(&fixture, third_successor),
-        ("codex-work".to_owned(), "gpt-5.6-sol".to_owned()),
+        ("codex-b".to_owned(), "gpt-5.6-sol".to_owned()),
         "both Claude logins spent, the chain descends to step 2"
     );
 
@@ -36776,21 +38963,21 @@ async fn a_quota_takeover_walks_sub_steps_before_the_next_domain() {
                 "implement".to_owned(),
                 1,
                 1,
-                "claude-personal".to_owned(),
+                "claude-a".to_owned(),
                 "claude-opus-5".to_owned()
             ),
             (
                 "implement".to_owned(),
                 1,
                 2,
-                "claude-work".to_owned(),
+                "claude-b".to_owned(),
                 "claude-opus-5".to_owned()
             ),
             (
                 "scope".to_owned(),
                 2,
                 1,
-                "codex-work".to_owned(),
+                "codex-b".to_owned(),
                 "gpt-5.6-sol".to_owned()
             ),
         ],
@@ -36851,13 +39038,8 @@ async fn every_admitted_fleet_placement_is_recorded() {
     assert_eq!(
         recorded,
         vec![
-            (
-                1,
-                1,
-                "claude-personal".to_owned(),
-                "claude-opus-5".to_owned()
-            ),
-            (1, 2, "claude-work".to_owned(), "claude-opus-5".to_owned()),
+            (1, 1, "claude-a".to_owned(), "claude-opus-5".to_owned()),
+            (1, 2, "claude-b".to_owned(), "claude-opus-5".to_owned()),
         ]
     );
     let launched: Vec<(String, String)> = [first_successor, second_successor]
@@ -36893,7 +39075,7 @@ async fn every_admitted_fleet_placement_is_recorded() {
         decisions[1]["eligibility"]["unavailable_accounts"]
             .as_array()
             .expect("an eligibility")
-            .contains(&serde_json::json!("claude-personal")),
+            .contains(&serde_json::json!("claude-a")),
         "{decisions:?}"
     );
 }
@@ -36931,10 +39113,78 @@ fn committee_fleet_yaml(bindings: &[(&str, &str)]) -> String {
         .collect();
     format!(
         "schema_version: 1\n\
-         domains:\n  claude: {{ provider: claude, accounts: [claude-personal, claude-work] }}\n  codex: {{ provider: codex, accounts: [codex-work] }}\n  cursor: {{ provider: cursor, accounts: [cursor] }}\n\
-         models:\n  opus: {{ domain: claude, id: claude-opus-5, vendor: anthropic }}\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai }}\n  grok: {{ domain: cursor, id: grok-4.7, vendor: xai }}\n\
-         chains:\n  claude-then-codex:\n    - [opus]\n    - [sol]\n  claude-then-grok:\n    - [opus]\n    - [grok]\n  cursor-grok:\n    - [grok]\n  codex-sol:\n    - [sol]\n\
+         domains:\n  claude: {{ provider: claude, accounts: [claude-a, claude-b] }}\n  codex: {{ provider: codex, accounts: [codex-b, codex] }}\n  cursor: {{ provider: cursor, accounts: [cursor] }}\n\
+         models:\n  opus: {{ domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [high, xhigh] }}\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [xhigh] }}\n  grok: {{ domain: cursor, id: grok-4.7, vendor: xai, efforts: [xhigh] }}\n\
+         chains:\n  claude-then-codex:\n    - [opus@xhigh]\n    - [sol@xhigh]\n  claude-then-grok:\n    - [opus@xhigh]\n    - [grok@xhigh]\n  cursor-grok:\n    - [grok@xhigh]\n  codex-sol:\n    - [sol@xhigh]\n\
          bindings:\n{bindings}"
+    )
+}
+
+/// Explicit model capabilities for native fixtures; no production bootstrap policy.
+fn native_fixture_catalog() -> String {
+    let mut policy: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&committee_fleet_yaml(&[])).unwrap();
+    policy["models"]["sol"]["efforts"] = serde_yaml_ng::to_value(["high", "xhigh"]).unwrap();
+    policy["models"]["terra"] =
+        serde_yaml_ng::from_str("{ domain: codex, id: gpt-5.6-terra, vendor: openai }").unwrap();
+    policy["bindings"] = serde_yaml_ng::Value::Mapping(Default::default());
+    let yaml = serde_yaml_ng::to_string(&policy).unwrap();
+    assert!(
+        kontor_fleet::FleetSnapshot::parse_policy(&yaml).is_ok(),
+        "{yaml}"
+    );
+    yaml
+}
+
+/// The unbound fake runtime also serves bare Claude and a second Codex account.
+fn unbound_fixture_catalog() -> String {
+    let mut policy: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&native_fixture_catalog()).unwrap();
+    policy["domains"]["claude"]["accounts"] =
+        serde_yaml_ng::to_value(["claude", "claude-a", "claude-b"]).unwrap();
+    policy["domains"]["codex"]["accounts"] =
+        serde_yaml_ng::to_value(["codex-b", "codex", "codex-a"]).unwrap();
+    policy["domains"]["opencode"] =
+        serde_yaml_ng::from_str("{ provider: opencode, accounts: [opencode] }").unwrap();
+    policy["models"]["deepseek"] = serde_yaml_ng::from_str(
+        "{ domain: opencode, id: deepseek/deepseek-flash, vendor: deepseek, efforts: [high] }",
+    )
+    .unwrap();
+    serde_yaml_ng::to_string(&policy).unwrap()
+}
+
+fn delivery_fixture_catalog(family: &str, account: &str) -> String {
+    serde_yaml_ng::to_string(&serde_json::json!({
+        "schema_version":2,
+        "domains":{"delivery":{"provider":family,"accounts":[account]}},
+        "models":{"delivery":{"domain":"delivery","id":"gpt-5.6-sol","vendor":"openai","efforts":["xhigh"]}},
+        "chains":{},"bindings":{}
+    })).unwrap()
+}
+
+/// Explicit fixture risk acceptance, delivered through existing activation writers.
+fn permitted_committee_fleet_yaml(bindings: &[(&str, &str)]) -> String {
+    format!(
+        "{}\nconsultation_permissions:\n  - {{account: cursor, model: grok, effort: xhigh, mode: plan}}\n",
+        committee_fleet_yaml(bindings)
+            .replacen("schema_version: 1", "schema_version: 2", 1)
+            .replace("vendor: xai,", "vendor: xai, permission_eligible: true,")
+    )
+}
+
+fn permitted_family_fleet_yaml(bindings: &[(&str, &str)]) -> String {
+    format!(
+        "{}\nconsultation_permissions:\n  - {{account: opencode-a, model: glm, effort: null, mode: plan}}\n  - {{account: opencode-b, model: deepseek, effort: null, mode: plan}}\n",
+        committee_family_fleet_yaml(bindings)
+            .replacen("schema_version: 1", "schema_version: 2", 1)
+            .replace(
+                "vendor: zhipu }",
+                "vendor: zhipu, permission_eligible: true }"
+            )
+            .replace(
+                "vendor: deepseek }",
+                "vendor: deepseek, permission_eligible: true }"
+            )
     )
 }
 
@@ -36942,10 +39192,10 @@ fn committee_fleet_yaml(bindings: &[(&str, &str)]) -> String {
 /// under, now that the pinned template's own routes seat two Claude seats and
 /// the formal protocol allows one (ASMA-8280).
 ///
-/// It binds only the judge, to `codex-sol`, so the judge takes `codex-work`
-/// Sol at step 1. Reviewer A keeps the template's `claude-work` Opus route and
-/// reviewer B its Codex Sol route on `codex-work`; this policy names both
-/// makers. Prerequisites: enabled `claude-work` and `codex-work` accounts, as
+/// It binds only the judge, to `codex-sol`, so the judge takes `codex-b`
+/// Sol at step 1. Reviewer A keeps the template's `claude-b` Opus route and
+/// reviewer B its Codex Sol route on `codex-b`; this policy names both
+/// makers. Prerequisites: enabled `claude-b` and `codex-b` accounts, as
 /// the fake headroom fixture registers. One Claude seat: reviewer A.
 fn formal_review_fleet_yaml() -> String {
     committee_fleet_yaml(&[(&committee_fleet_key("judge"), "codex-sol")])
@@ -36964,9 +39214,9 @@ fn committee_family_fleet_yaml(bindings: &[(&str, &str)]) -> String {
         .collect();
     format!(
         "schema_version: 1\n\
-         domains:\n  claude: {{ provider: claude, accounts: [claude-personal, claude-work] }}\n  codex: {{ provider: codex, accounts: [codex-work] }}\n  opencode-a: {{ provider: opencode, accounts: [opencode-a] }}\n  opencode-b: {{ provider: opencode, accounts: [opencode-b] }}\n\
-         models:\n  opus: {{ domain: claude, id: claude-opus-5, vendor: anthropic }}\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai }}\n  glm: {{ domain: opencode-a, id: openrouter/z-ai/glm-5.3-flash, vendor: zhipu }}\n  deepseek: {{ domain: opencode-b, id: deepseek/deepseek-flash, vendor: deepseek }}\n\
-         chains:\n  opencode-a-then-codex:\n    - [glm]\n    - [sol]\n  opencode-b-then-claude:\n    - [deepseek]\n    - [opus]\n\
+         domains:\n  claude: {{ provider: claude, accounts: [claude-a, claude-b] }}\n  codex: {{ provider: codex, accounts: [codex-b, codex] }}\n  opencode-a: {{ provider: opencode, accounts: [opencode-a] }}\n  opencode-b: {{ provider: opencode, accounts: [opencode-b] }}\n\
+         models:\n  opus: {{ domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [high, xhigh] }}\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [xhigh] }}\n  glm: {{ domain: opencode-a, id: openrouter/z-ai/glm-5.3-flash, vendor: zhipu }}\n  deepseek: {{ domain: opencode-b, id: deepseek/deepseek-flash, vendor: deepseek }}\n\
+         chains:\n  opencode-a-then-codex:\n    - [glm]\n    - [sol@xhigh]\n  opencode-b-then-claude:\n    - [deepseek]\n    - [opus@xhigh]\n\
          bindings:\n{bindings}"
     )
 }
@@ -37006,8 +39256,49 @@ struct ConsultationRealm {
     caller: String,
 }
 
+/// New consultation tests start from the supported, explicitly selected epic API.
+/// Quick-session promotion has a separate domain-snapshot boundary.
+async fn pinned_runtime_epic(world: &World, project: &str, label: &str) -> String {
+    harness::DomainSelectionFixture::bind(world, project_id_of(project));
+    let mut body = epic_body(
+        current_project_revision(world, project).await,
+        label,
+        "code",
+        serde_json::json!([]),
+    );
+    body["execution_scope"] = promotion_apply_body("")["execution_scope"].clone();
+    let applied = Call::post(format!("/v1/projects/{project}/epics:apply"), &body)
+        .signed_as(world, "admin")
+        .with_key(format!("pinned-{label}"))
+        .send(world)
+        .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    applied.json()["epic_id"].as_str().unwrap().to_owned()
+}
+
 async fn consultation_realm(root: &str, extra_providers: &[(&str, &str)]) -> ConsultationRealm {
-    let composed = compose_realm(root).await;
+    consultation_realm_with_catalog(root, extra_providers, &native_fixture_catalog()).await
+}
+
+async fn consultation_realm_with_catalog(
+    root: &str,
+    extra_providers: &[(&str, &str)],
+    capabilities: &str,
+) -> ConsultationRealm {
+    let mut catalog: serde_yaml_ng::Value = serde_yaml_ng::from_str(capabilities).unwrap();
+    let family: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&committee_family_fleet_yaml(&[])).unwrap();
+    for section in ["domains", "models"] {
+        for (key, value) in family[section].as_mapping().unwrap() {
+            catalog[section]
+                .as_mapping_mut()
+                .unwrap()
+                .entry(key.clone())
+                .or_insert(value.clone());
+        }
+    }
+    let catalog = serde_yaml_ng::to_string(&catalog).unwrap();
+    let composed = compose_realm_options(root, false, false, true, Some(&catalog)).await;
     let world = &composed.world;
     let project = &composed.project;
     adopt_session_base(world, project, composed.project_revision).await;
@@ -37017,23 +39308,22 @@ async fn consultation_realm(root: &str, extra_providers: &[(&str, &str)]) -> Con
         serde_json::json!([seat("SA", "default", true)]),
     )
     .await;
-    let (quick, preview_hash) =
-        quick_session_ready_to_promote(world, project, "Fleet consultation", "lf04-consult-quick")
-            .await;
-    let promoted = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{quick}/promotion:apply"),
-        &promotion_apply_body(&preview_hash),
-    )
-    .signed_as(world, "operator")
-    .with_key("lf04-consult-promote")
-    .send(world)
-    .await;
-    assert_eq!(promoted.status, 200, "{}", promoted.body);
-    let epic = promoted.json()["epic_id"]
-        .as_str()
-        .expect("an epic id")
-        .to_owned();
+    let epic = pinned_runtime_epic(world, project, "Fleet consultation").await;
     confirm_promoted_epic_identity(world, project, &epic, "PROMO", "ASMA-9001");
+    let version = world
+        .daemon
+        .state()
+        .with_store(|store| store.get_epic_roster(project_id_of(project), epic_id_of(&epic)))
+        .unwrap()
+        .unwrap()
+        .core_team_version;
+    activate_through_the_registry_with_roster(
+        world,
+        &catalog,
+        "lf04-pinned-roster",
+        Some(core_team_source_for(world, project, &epic, version)),
+    )
+    .await;
     let materialized = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/core-team/seats:materialize"),
         &serde_json::json!({
@@ -37061,16 +39351,9 @@ async fn consultation_realm(root: &str, extra_providers: &[(&str, &str)]) -> Con
         .and_then(|seat| seat["seat_binding_id"].as_str())
         .expect("the LSA SeatBinding")
         .to_owned();
-    // The explicit account makes `codex-work` the first Codex alias by profile
+    // The explicit account makes `codex-b` the first Codex alias by profile
     // id, so the template reviewer route is deterministic.
-    ensure_consultation_account(
-        world,
-        project,
-        "Codex Work",
-        "lf04-codex-work",
-        "codex-work",
-    )
-    .await;
+    ensure_consultation_account(world, project, "Codex Work", "lf04-codex-b", "codex-b").await;
     for &(label, provider) in extra_providers {
         ensure_consultation_account(world, project, label, &format!("lf04-{provider}"), provider)
             .await;
@@ -37165,13 +39448,18 @@ async fn a_fleet_bound_committee_seats_reviewers_on_different_vendors() {
     let world = &realm.world;
     // The judge is bound to Sol: the pinned template's judge route is Claude,
     // and the formal review seats one Claude seat (ASMA-8280).
-    let fleet = committee_fleet_yaml(&[
+    let fleet = permitted_committee_fleet_yaml(&[
         (&committee_fleet_key("reviewer-a"), "claude-then-codex"),
         (&committee_fleet_key("reviewer-b"), "claude-then-grok"),
         (&committee_fleet_key("judge"), "codex-sol"),
     ]);
-    write_fleet(world, &fleet);
+    activate_through_the_registry(world, &fleet, "permission-fixture").await;
     let fleet_hash = ContentHash::of(fleet.as_bytes());
+    let source_bundle_hash = kontor_fleet_activation::load(world.directory.path())
+        .unwrap()
+        .record
+        .source_bundle_hash
+        .unwrap();
 
     let invoked = invoke_fleet_committee(
         &realm,
@@ -37211,9 +39499,9 @@ async fn a_fleet_bound_committee_seats_reviewers_on_different_vendors() {
 
     // Both chains open on step 1 of the Claude domain, so the first-ordered
     // reviewer keeps that step -- a route the pinned template never declares,
-    // because the template starts reviewer-a at `claude-work`.
+    // because the template starts reviewer-a at `claude-b`.
     assert_eq!(
-        reviewer_a["model_route"]["provider"], "claude-personal",
+        reviewer_a["model_route"]["provider"], "claude-a",
         "{}",
         reviewer_a
     );
@@ -37283,6 +39571,7 @@ async fn a_fleet_bound_committee_seats_reviewers_on_different_vendors() {
             route["fleet_provenance"],
             serde_json::json!({
                 "policy_hash": fleet_hash.as_str(),
+                "source_bundle_hash": source_bundle_hash.as_str(),
                 "binding_key": committee_fleet_key(slot),
                 "chain": chain,
                 "step": step,
@@ -37309,11 +39598,11 @@ async fn a_fleet_bound_committee_seats_reviewers_on_different_vendors() {
     // vendors (`zhipu` for GLM, `deepseek` for DeepSeek). Independence must be
     // decided by the vendor the fleet lists; a key that collapses to the family
     // seats the second reviewer on its step 2 instead of letting it keep step 1.
-    let fleet = committee_family_fleet_yaml(&[
+    let fleet = permitted_family_fleet_yaml(&[
         (&committee_fleet_key("reviewer-a"), "opencode-a-then-codex"),
         (&committee_fleet_key("reviewer-b"), "opencode-b-then-claude"),
     ]);
-    write_fleet(world, &fleet);
+    activate_through_the_registry(world, &fleet, "permission-family-fixture").await;
     let fleet_hash = ContentHash::of(fleet.as_bytes());
     let invoked = invoke_fleet_committee(
         &realm,
@@ -37400,8 +39689,9 @@ async fn a_fleet_committee_route_launches_cursor_in_plan_mode() {
     let realm =
         consultation_realm("/tmp/kontor-lf04-committee-cursor", &[("Cursor", "cursor")]).await;
     let world = &realm.world;
-    let fleet = committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
-    write_fleet(world, &fleet);
+    let fleet =
+        permitted_committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
+    activate_through_the_registry(world, &fleet, "permission-fixture").await;
     let fleet_hash = ContentHash::of(fleet.as_bytes());
 
     let invoked =
@@ -37512,9 +39802,14 @@ async fn a_fleet_bound_advisor_keeps_its_fleet_provenance_through_materializatio
     .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
 
-    let fleet = committee_fleet_yaml(&[(&advisor_fleet_key(), "cursor-grok")]);
-    write_fleet(world, &fleet);
+    let fleet = permitted_committee_fleet_yaml(&[(&advisor_fleet_key(), "cursor-grok")]);
+    activate_through_the_registry(world, &fleet, "permission-fixture").await;
     let fleet_hash = ContentHash::of(fleet.as_bytes());
+    let source_bundle_hash = kontor_fleet_activation::load(world.directory.path())
+        .unwrap()
+        .record
+        .source_bundle_hash
+        .unwrap();
     let epic_read = Call::get(format!(
         "/v1/projects/{}/epics/{}",
         realm.project, realm.epic
@@ -37608,6 +39903,7 @@ async fn a_fleet_bound_advisor_keeps_its_fleet_provenance_through_materializatio
         *frozen,
         serde_json::json!({
             "policy_hash": fleet_hash.as_str(),
+                "source_bundle_hash": source_bundle_hash.as_str(),
             "binding_key": advisor_fleet_key(),
             "chain": "cursor-grok",
             "step": 1,
@@ -37644,11 +39940,14 @@ async fn a_committee_allocates_from_the_activated_policy_and_fails_closed() {
     )
     .await;
     let world = &realm.world;
-    let unactivated =
-        committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "claude-then-codex")]);
+    let unactivated = permitted_committee_fleet_yaml(&[(
+        &committee_fleet_key("reviewer-a"),
+        "claude-then-codex",
+    )]);
     write_fleet(world, &unactivated);
-    let activated = committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
-    let hash = activate_fleet_policy(world, &activated);
+    let activated =
+        permitted_committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
+    let hash = activate_through_the_registry(world, &activated, "qualified-native-policy").await;
 
     tamper_published_policy(world, &hash, &unactivated);
     let refused = invoke_fleet_committee(
@@ -37770,10 +40069,11 @@ async fn an_advisor_freezes_from_the_activated_policy_and_fails_closed() {
     .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
 
-    let unactivated = committee_fleet_yaml(&[(&advisor_fleet_key(), "claude-then-codex")]);
+    let unactivated =
+        permitted_committee_fleet_yaml(&[(&advisor_fleet_key(), "claude-then-codex")]);
     write_fleet(world, &unactivated);
-    let activated = committee_fleet_yaml(&[(&advisor_fleet_key(), "cursor-grok")]);
-    let hash = activate_fleet_policy(world, &activated);
+    let activated = permitted_committee_fleet_yaml(&[(&advisor_fleet_key(), "cursor-grok")]);
+    let hash = activate_through_the_registry(world, &activated, "qualified-native-policy").await;
     tamper_published_policy(world, &hash, &unactivated);
     let refused = invoke_activated_advisor(&realm, "asma8280-advisor-refused").await;
     assert_ne!(refused.status, 200, "{}", refused.body);
@@ -37822,17 +40122,77 @@ async fn an_advisor_freezes_from_the_activated_policy_and_fails_closed() {
 /// Preview, publish and activate one policy through the registered operations,
 /// fenced on whatever the Realm reports as active. Returns its content hash.
 async fn activate_through_the_registry(world: &World, yaml: &str, key: &str) -> String {
+    activate_through_the_registry_with_roster(world, yaml, key, None).await
+}
+
+async fn activate_through_the_registry_with_roster(
+    world: &World,
+    yaml: &str,
+    key: &str,
+    core_team: Option<String>,
+) -> String {
     let standing = Call::get("/v1/fleet/policy")
         .signed_as(world, "admin")
         .send(world)
         .await;
     assert_eq!(standing.status, 200, "{}", standing.body);
+    let folder = world.directory.path().join("selected config with spaces");
+    if let Ok(host) = std::fs::read_to_string(folder.join("host.yml"))
+        && serde_yaml_ng::from_str::<serde_json::Value>(&host)
+            .unwrap()
+            .get("provider_accounts")
+            .is_some()
+    {
+        let proposal = Call::post("/v1/fleet/bundle:propose", &serde_json::json!({}))
+            .signed_as(world, "admin")
+            .send(world)
+            .await;
+        assert_eq!(proposal.status, 200, "{}", proposal.body);
+        let core_team = core_team.unwrap_or_else(|| {
+            if standing.json()["activation"]["source_bundle_hash"]
+                .as_str()
+                .is_some()
+            {
+                let active = kontor_fleet_activation::load(world.directory.path()).unwrap();
+                let bundle = active.bundle.as_ref().unwrap();
+                let value: serde_json::Value = bundle.roster.deserialize().unwrap();
+                let revision: kontor_teams::CoreTeamRevision =
+                    serde_json::from_value(value["value"].clone()).unwrap();
+                core_team_source_for_revision(
+                    revision.version,
+                    bundle.manifest.role_catalog.clone(),
+                    &revision.seats,
+                )
+            } else {
+                proposal.json()["core_team"].as_str().unwrap().to_owned()
+            }
+        });
+        let mut sources = serde_json::json!({"orchestration":std::fs::read_to_string(folder.join("orchestration/orchestration.yml")).unwrap(),"fleet":yaml,"core_team":core_team});
+        let preview = Call::post("/v1/fleet/bundle:preview", &sources)
+            .signed_as(world, "admin")
+            .send(world)
+            .await;
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        sources["preview_hash"] = preview.json()["preview_hash"].clone();
+        let published = Call::post("/v1/fleet/bundle:publish", &sources)
+            .signed_as(world, "admin")
+            .with_key(format!("{key}-publish-bundle"))
+            .send(world)
+            .await;
+        assert_eq!(published.status, 200, "{}", published.body);
+        let standing = standing.json();
+        let expected = standing["activation"]["policy_hash"].as_str().map(|hash| serde_json::json!({"policy_hash":hash,"source_bundle_hash":standing["activation"]["source_bundle_hash"]}));
+        let activated = Call::post("/v1/fleet/bundle:activate", &serde_json::json!({"source_bundle_hash":preview.json()["manifest"]["source_bundle_hash"],"expected_active":expected}))
+            .signed_as(world,"admin").with_key(format!("{key}-activate-bundle")).send(world).await;
+        assert_eq!(activated.status, 200, "{}", activated.body);
+        return ContentHash::of(yaml.as_bytes()).to_string();
+    }
     let hash = publish_through_the_registry(world, yaml, key).await;
     let activated = Call::post(
         "/v1/fleet/policy:activate",
         &serde_json::json!({
             "policy_hash": hash,
-            "expected_active_policy_hash": standing.json()["active_policy_hash"],
+            "expected_active_policy_hash": standing.json()["activation"]["policy_hash"],
         }),
     )
     .signed_as(world, "admin")
@@ -37912,7 +40272,7 @@ fn leadership_policy(lsa: &str, lsa_chain: &str, tpm: &str, tpm_chain: &str) -> 
     format!(
         "schema_version: 2\n\
          domains:\n  codex: {{ provider: codex, accounts: [codex] }}\n\
-         models:\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [high, xhigh] }}\n\
+         models:\n  terra: {{ domain: codex, id: gpt-5.6-terra, vendor: openai, efforts: [xhigh] }}\n  sol: {{ domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [high, xhigh] }}\n\
          chains:\n  lsa-chain:\n    - [{lsa_chain}]\n  tpm-chain:\n    - [{tpm_chain}]\n\
          bindings:\n  {lsa}: lsa-chain\n  {tpm}: tpm-chain\n"
     )
@@ -38435,14 +40795,57 @@ fn core_team_source_for(world: &World, project: &str, epic: &str, version: SpecV
         stored.catalog_hash, catalog_hash,
         "the epic froze the bundled catalog"
     );
-    serde_yaml_ng::to_string(&kontor_daemon::orchestration::CoreTeamSource {
-        schema_version: kontor_daemon::orchestration::SOURCE_SCHEMA_VERSION,
+    core_team_source_for_revision(
         version,
-        role_catalog: kontor_fleet_activation::RoleCatalogPin {
+        kontor_fleet_activation::RoleCatalogPin {
             catalog_id: catalog.catalog_id,
             version: catalog.version,
             content_hash: catalog_hash,
         },
+        &seats,
+    )
+}
+
+/// Positive fixtures explicitly activate the exact roster their epic froze.
+async fn activate_catalog_for_epic(world: &World, project: &str, epic: &str, key: &str) {
+    let roster = world.daemon.state().with_store(|store| {
+        store
+            .get_epic_roster(project_id_of(project), epic_id_of(epic))
+            .unwrap()
+            .unwrap()
+    });
+    let seats: Vec<kontor_teams::CoreTeamSeat> = serde_json::from_value(roster.seats).unwrap();
+    let role = &seats.first().unwrap().role;
+    let catalog = world.daemon.state().with_store(|store| {
+        store
+            .get_role_catalog(role.catalog_id, role.catalog_revision)
+            .unwrap()
+            .unwrap()
+    });
+    let hash = catalog.canonicalize().unwrap().hash().clone();
+    assert_eq!(hash, roster.catalog_hash, "the exact pinned catalog");
+    let source = core_team_source_for_revision(
+        roster.core_team_version,
+        kontor_fleet_activation::RoleCatalogPin {
+            catalog_id: catalog.catalog_id,
+            version: catalog.version,
+            content_hash: hash,
+        },
+        &seats,
+    );
+    activate_through_the_registry_with_roster(world, &native_fixture_catalog(), key, Some(source))
+        .await;
+}
+
+fn core_team_source_for_revision(
+    version: SpecVersion,
+    role_catalog: kontor_fleet_activation::RoleCatalogPin,
+    seats: &[kontor_teams::CoreTeamSeat],
+) -> String {
+    serde_yaml_ng::to_string(&kontor_daemon::orchestration::CoreTeamSource {
+        schema_version: kontor_daemon::orchestration::SOURCE_SCHEMA_VERSION,
+        version,
+        role_catalog,
         seats: seats
             .iter()
             .map(|seat| kontor_daemon::orchestration::CoreTeamSourceSeat {
@@ -38481,6 +40884,7 @@ fn activate_aligned_bundle(
             core_team,
         },
         &bundled_role_catalog(),
+        &kontor_profiles::bundled_operational_domain().unwrap(),
     )
     .expect("the bundle resolves");
     let source = kontor_daemon::fleet::FleetSource::at(root);
@@ -38829,7 +41233,7 @@ async fn proposed_bundle(world: &World) -> (String, String, String, String) {
 /// v1 and v2 honestly; and a v1 activation still converges over a v2 one.
 #[tokio::test]
 async fn an_orchestration_bundle_is_published_and_activated_through_registered_operations() {
-    let composed = compose_realm("/tmp/kontor-asma8280-bundle-operations").await;
+    let composed = compose_legacy_realm("/tmp/kontor-asma8280-bundle-operations").await;
     let world = &composed.world;
     let shaped = serde_json::json!({"orchestration": "", "fleet": "", "core_team": ""});
     for (path, body) in [
@@ -39122,7 +41526,7 @@ async fn an_orchestration_bundle_is_published_and_activated_through_registered_o
 /// roster, named in the intent and receipt, and never retargeting an epic pin.
 #[tokio::test]
 async fn a_core_team_is_published_from_a_verified_bundle_through_the_existing_contract() {
-    let composed = compose_realm("/tmp/kontor-asma8280-bundle-core-team").await;
+    let composed = compose_legacy_realm("/tmp/kontor-asma8280-bundle-core-team").await;
     let world = &composed.world;
     let project = composed.project.clone();
     let epic_pin_before = leadership_keys(world, &project, &composed.epic)["lsa"]
@@ -39497,7 +41901,7 @@ async fn a_leadership_launch_intent_supersession_is_held_to_the_activated_chain(
         })
     };
     assert_eq!(
-        intent(world).model_rung.provider.0,
+        intent(world).model_rung.canonical_rung().provider.0,
         "opencode",
         "nothing was swapped"
     );
@@ -39525,7 +41929,10 @@ async fn a_leadership_launch_intent_supersession_is_held_to_the_activated_chain(
     )
     .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
-    assert_eq!(intent(world).model_rung, codex_sol(EffortLevel::Xhigh));
+    assert_eq!(
+        intent(world).model_rung.canonical_rung(),
+        codex_sol(EffortLevel::Xhigh)
+    );
     let replay = supersede(
         world,
         project,
@@ -39563,7 +41970,8 @@ async fn a_committee_seat_recovery_fails_closed_on_an_unverifiable_activation() 
     )
     .await;
     let world = &realm.world;
-    write_fleet(world, &formal_review_fleet_yaml());
+    activate_through_the_registry(world, &formal_review_fleet_yaml(), "formal-fixture-policy")
+        .await;
     let invoked = invoke_fleet_committee(
         &realm,
         "Activated seat recovery",
@@ -39591,10 +41999,13 @@ async fn a_committee_seat_recovery_fails_closed_on_an_unverifiable_activation() 
     .expect("a SeatBinding");
     let predecessor = reviewer_a["observed_binding"]["native_id"].clone();
 
-    let activated = committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
-    let hash = activate_fleet_policy(world, &activated);
-    let unactivated =
-        committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "claude-then-codex")]);
+    let activated =
+        permitted_committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
+    let hash = activate_through_the_registry(world, &activated, "qualified-native-policy").await;
+    let unactivated = permitted_committee_fleet_yaml(&[(
+        &committee_fleet_key("reviewer-a"),
+        "claude-then-codex",
+    )]);
     write_fleet(world, &unactivated);
     tamper_published_policy(world, &hash, &unactivated);
     let calls_before = world.fake.calls();
@@ -39654,7 +42065,8 @@ async fn a_native_less_consultation_reroute_fails_closed_on_an_unverifiable_acti
     )
     .await;
     let world = &realm.world;
-    write_fleet(world, &formal_review_fleet_yaml());
+    activate_through_the_registry(world, &formal_review_fleet_yaml(), "formal-fixture-policy")
+        .await;
     let reviewer_a = RoleSlotId::parse("reviewer-a").expect("a role slot");
     world.fake.refusing_launch_of(&reviewer_a);
     let invoked = invoke_fleet_committee(
@@ -39688,10 +42100,13 @@ async fn a_native_less_consultation_reroute_fails_closed_on_an_unverifiable_acti
         .clone();
     assert!(stuck_seat.get("observed_binding").is_none(), "{stuck_seat}");
 
-    let activated = committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
-    let hash = activate_fleet_policy(world, &activated);
-    let unactivated =
-        committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "claude-then-codex")]);
+    let activated =
+        permitted_committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
+    let hash = activate_through_the_registry(world, &activated, "qualified-native-policy").await;
+    let unactivated = permitted_committee_fleet_yaml(&[(
+        &committee_fleet_key("reviewer-a"),
+        "claude-then-codex",
+    )]);
     write_fleet(world, &unactivated);
     tamper_published_policy(world, &hash, &unactivated);
     let before = world.daemon.state().with_store(|store| {
@@ -39755,7 +42170,8 @@ async fn a_fleet_bound_reviewer_that_loses_its_provider_recovers_on_the_fleet_ch
     // fixture fleet binds only the judge (ASMA-8280). The reviewer-a binding
     // arrives only for the recovery, which is what makes the successor route
     // evidence of the chain the recovery consulted.
-    write_fleet(world, &formal_review_fleet_yaml());
+    activate_through_the_registry(world, &formal_review_fleet_yaml(), "formal-fixture-policy")
+        .await;
     let invoked = invoke_fleet_committee(
         &realm,
         "Fleet seat recovery provenance",
@@ -39776,7 +42192,7 @@ async fn a_fleet_bound_reviewer_that_loses_its_provider_recovers_on_the_fleet_ch
         .unwrap_or_else(|| panic!("the Committee has a reviewer-a seat: {readback}"))
         .clone();
     assert_eq!(
-        reviewer_a["model_route"]["provider"], "claude-work",
+        reviewer_a["model_route"]["provider"], "claude-b",
         "the template placed reviewer-a before the fleet was written: {reviewer_a}"
     );
     let binding = SeatBindingId::parse(
@@ -39792,8 +42208,9 @@ async fn a_fleet_bound_reviewer_that_loses_its_provider_recovers_on_the_fleet_ch
     )
     .expect("a native id");
 
-    let fleet = committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
-    write_fleet(world, &fleet);
+    let fleet =
+        permitted_committee_fleet_yaml(&[(&committee_fleet_key("reviewer-a"), "cursor-grok")]);
+    activate_through_the_registry(world, &fleet, "permission-recovery-fixture").await;
     let recovered = Call::post(
         format!(
             "/v1/projects/{}/committee-runs/{run}/seats/{binding}/recover",
@@ -39834,7 +42251,7 @@ async fn a_fleet_bound_reviewer_that_loses_its_provider_recovers_on_the_fleet_ch
     );
     assert_ne!(
         (launched.provider.0.as_str(), launched.model.0.as_str()),
-        ("claude-personal", "claude-opus-5"),
+        ("claude-a", "claude-opus-5"),
         "the recovery walked the pinned template chain"
     );
     let recorded = world.daemon.state().with_store(|store| {
@@ -39859,6 +42276,11 @@ async fn a_fleet_bound_reviewer_that_loses_its_provider_recovers_on_the_fleet_ch
         recorded["ordered_rungs"][0]["model"], "grok-4.7",
         "{}",
         recorded
+    );
+    assert_eq!(recorded["consultation_route_source"], "fleet_configuration");
+    assert_eq!(
+        recorded["fleet_provenance"]["policy_hash"],
+        ContentHash::of(fleet.as_bytes()).as_str()
     );
     // ASMA-8280 G-4: the fleet-routed recovery records the explicit
     // eligibility the shared resolver chose its successor under.
@@ -39892,6 +42314,13 @@ async fn without_a_compliant_fleet_the_formal_committee_is_refused_before_any_ef
         .clone();
     let calls_before = world.fake.calls().len();
 
+    std::fs::remove_file(
+        world
+            .directory
+            .path()
+            .join(kontor_fleet_activation::FLEET_ACTIVATION_FILE),
+    )
+    .unwrap();
     let unlisted =
         invoke_fleet_committee(&realm, "Pinned template allocation", "lf04-no-fleet-invoke").await;
     assert_eq!(unlisted.status, 409, "{}", unlisted.body);
@@ -39902,10 +42331,12 @@ async fn without_a_compliant_fleet_the_formal_committee_is_refused_before_any_ef
     );
 
     // Lists the template's routes and their makers; binds only the Advisor.
-    write_fleet(
+    activate_through_the_registry(
         world,
         &committee_fleet_yaml(&[(&advisor_fleet_key(), "codex-sol")]),
-    );
+        "listing-policy",
+    )
+    .await;
     let capped = invoke_fleet_committee(
         &realm,
         "Pinned template allocation",
@@ -39957,7 +42388,8 @@ async fn without_a_compliant_fleet_the_formal_committee_is_refused_before_any_ef
         "the refusal changed the immutable v1 revision"
     );
 
-    write_fleet(world, &formal_review_fleet_yaml());
+    activate_through_the_registry(world, &formal_review_fleet_yaml(), "formal-fixture-policy")
+        .await;
     let admitted = invoke_fleet_committee(
         &realm,
         "Pinned template allocation",
@@ -39980,9 +42412,9 @@ async fn without_a_compliant_fleet_the_formal_committee_is_refused_before_any_ef
         .as_array()
         .expect("frozen admission routes");
     for (slot, provider, model, source) in [
-        ("reviewer-a", "claude-work", "claude-opus-5", "template"),
-        ("reviewer-b", "codex-work", "gpt-5.6-sol", "template"),
-        ("judge", "codex-work", "gpt-5.6-sol", "fleet_configuration"),
+        ("reviewer-a", "claude-b", "claude-opus-5", "template"),
+        ("reviewer-b", "codex-b", "gpt-5.6-sol", "template"),
+        ("judge", "codex-b", "gpt-5.6-sol", "fleet_configuration"),
     ] {
         let route = admission_route_for_slot(routes, slot);
         assert_eq!(route["model_route"]["provider"], provider, "{route}");
@@ -40020,7 +42452,7 @@ async fn without_a_compliant_fleet_the_formal_committee_is_refused_before_any_ef
 fn independence_fleet_yaml(implement_key: &str, verify_key: &str, verify_chain: &str) -> String {
     format!(
         "schema_version: 1\n\
-         domains:\n  deepseek: {{ provider: opencode, accounts: [opencode] }}\n  claude: {{ provider: claude, accounts: [claude-personal] }}\n\
+         domains:\n  deepseek: {{ provider: opencode, accounts: [opencode] }}\n  claude: {{ provider: claude, accounts: [claude-a] }}\n\
          models:\n  flash: {{ domain: deepseek, id: deepseek/deepseek-flash, vendor: deepseek }}\n  opus: {{ domain: claude, id: claude-opus-5, vendor: anthropic }}\n\
          chains:\n  deepseek-only:\n    - [flash]\n  deepseek-then-claude:\n    - [flash]\n    - [opus]\n\
          bindings:\n  {implement_key}: deepseek-only\n  {verify_key}: {verify_chain}\n\
@@ -40153,6 +42585,1794 @@ async fn take_over_blocked_seat_on_route(
     .await
 }
 
+/// LF-05 with the implementer seated on the shared DeepSeek step by a
+/// governed takeover (the builder) and the verifier still on its pre-fleet
+/// route. Returns the fixture, the builder, the verifier and the fleet text.
+async fn independence_world(key: &str) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
+    independence_world_in(key, World::open_empty_with_a_plane().await).await
+}
+
+/// `independence_world` over a world the caller composed.
+async fn independence_world_in(
+    key: &str,
+    world: World,
+) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
+    independence_world_rooted(key, world, None).await
+}
+
+/// `independence_world_in` with the seat-fill project rooted at `root`.
+async fn independence_world_rooted(
+    key: &str,
+    world: World,
+    root: Option<String>,
+) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
+    let fixture = seat_fill_world_rooted(world, false, 1, false, false, root).await;
+    let project = fixture.project.to_string();
+    prepare_fake_provider_headroom_for(&fixture.world, &project, false).await;
+    let verifier = place_verify_before_the_fleet(&fixture, &format!("{key}-verify")).await;
+    let implement_key = fleet_binding_key(&fixture, "implement");
+    let verify_key = fleet_binding_key(&fixture, "verify");
+    let fleet = independence_fleet_yaml(&implement_key, &verify_key, "deepseek-then-claude");
+    write_fleet(&fixture.world, &fleet);
+    let implemented = take_over_blocked_seat(
+        &fixture,
+        delivery_member(&fixture, "implement").id,
+        "implement",
+        &format!("{key}-implement"),
+    )
+    .await;
+    assert_eq!(implemented.status, 200, "{}", implemented.body);
+    let builder = replaced_successor(&implemented);
+    assert_eq!(
+        launched_route(&fixture, builder),
+        ("opencode".to_owned(), "deepseek/deepseek-flash".to_owned()),
+        "the builder serves on the shared DeepSeek step: {}",
+        implemented.body
+    );
+    (fixture, builder, verifier, fleet)
+}
+
+/// Persists under `predecessor` the planning row a governed succession writes
+/// before its new attempt or deferred refresh commits: a next route on Claude
+/// that nothing launches. A cut between that write and the commit leaves
+/// exactly this behind.
+fn propose_unserved_claude_route(fixture: &SeatFillWorld, predecessor: AgentRunId) {
+    let mut proposal = fleet_decisions(fixture)
+        .into_iter()
+        .rfind(|row| row["role_slot"] == "implement")
+        .expect("the builder's own planning row");
+    proposal["agent_run_id"] = predecessor.to_string().into();
+    proposal["chain"] = "deepseek-then-claude".into();
+    proposal["step"] = 2.into();
+    proposal["sub_step"] = 1.into();
+    proposal["provider"] = "claude-a".into();
+    proposal["model"] = "claude-opus-5".into();
+    proposal["vendor"] = "anthropic".into();
+    proposal["account_profile_id"] = account_with_alias(fixture, "claude-a").to_string().into();
+    proposal["decided_at"] = kontor_api::now().to_string().into();
+    append_line(
+        &fixture
+            .world
+            .directory
+            .path()
+            .join("fleet-decisions")
+            .join(format!("{}.jsonl", fixture.team)),
+        &proposal.to_string(),
+    );
+}
+
+/// Appends one line to an existing record log of the isolated test state.
+fn append_line(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("the record log exists");
+    writeln!(log, "{line}").expect("the record is appended");
+}
+
+/// LF-05 after a cut. The builder's next route was planned on Claude and
+/// persisted under the builder, by a new attempt or a deferred refresh, and
+/// nothing committed it. The builder still serves on DeepSeek, so the
+/// independent verifier must leave DeepSeek, warm and after a restart.
+async fn independence_ignores_an_unserved_proposal(deferred: bool, cold: bool) {
+    let key = format!(
+        "unserved-{}-{}",
+        if deferred { "deferred" } else { "new" },
+        if cold { "cold" } else { "warm" }
+    );
+    let (mut fixture, builder, verifier, fleet) = if deferred {
+        independence_world_in(&key, horizon_world().await).await
+    } else {
+        independence_world(&key).await
+    };
+    if deferred {
+        // A real deferred takeover of the builder: its only route waits.
+        let run = fixture.world.daemon.state().with_store(|store| {
+            store
+                .get_agent_run(fixture.project, builder)
+                .expect("the builder reads")
+                .expect("the builder exists")
+        });
+        let binding = run.binding.clone().expect("the builder is bound");
+        let account = run
+            .account_profile_id
+            .expect("the builder owns its account");
+        let (run, evidence) = record_runtime_quota_refusal(
+            &fixture.world,
+            fixture.project,
+            builder,
+            &binding,
+            account,
+            "opencode",
+            kontor_api::now() + jiff::SignedDuration::from_secs(60),
+        )
+        .await;
+        let waited = Call::post(
+            format!(
+                "/v1/projects/{}/agent-runs/{builder}/successors:replace",
+                fixture.project
+            ),
+            &serde_json::json!({
+                "role_slot": "implement",
+                "expected_predecessor_revision": run.revision,
+                "expected_task_revision": fixture.task_revision(),
+                "binding_generation": binding.identity.generation,
+                "quota_exhausted": evidence,
+            }),
+        )
+        .signed_as(&fixture.world, "admin")
+        .with_key(format!("{key}-deferred"))
+        .send(&fixture.world)
+        .await;
+        assert_eq!(waited.status, 429, "{}", waited.body);
+        record_fixture_quota(&fixture, account, "opencode", "cannot_report", None).await;
+    }
+    let implement_key = fleet_binding_key(&fixture, "implement");
+    write_fleet(
+        &fixture.world,
+        &fleet.replace(
+            &format!("{implement_key}: deepseek-only"),
+            &format!("{implement_key}: deepseek-then-claude"),
+        ),
+    );
+    propose_unserved_claude_route(&fixture, builder);
+    assert_eq!(
+        fleet_decisions(&fixture).last().expect("decision rows")["vendor"],
+        "anthropic",
+        "the newest implementer row is the unserved proposal"
+    );
+    if cold {
+        fixture.world = restarted(fixture.world).await;
+    }
+    if deferred {
+        let attempt = fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| {
+                store.succession_attempt_by_key(
+                    &IdempotencyKey::parse(&format!("{key}-deferred")).expect("a key"),
+                )
+            })
+            .expect("the attempt reads")
+            .expect("the deferred attempt");
+        assert_eq!(
+            attempt.state,
+            kontor_core::succession::SuccessionAttemptState::Deferred,
+            "the pending attempt is untouched"
+        );
+    }
+    assert!(
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_agent_run(fixture.project, builder))
+            .expect("the builder reads")
+            .expect("the builder exists")
+            .binding
+            .is_some(),
+        "the builder still serves the implementer seat"
+    );
+    let verified =
+        take_over_blocked_seat(&fixture, verifier, "verify", &format!("{key}-verifier")).await;
+    assert_eq!(verified.status, 200, "{}", verified.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&verified)),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+        "the verifier leaves the vendor the builder actually serves on: {}",
+        verified.body
+    );
+}
+
+#[tokio::test]
+async fn independence_ignores_an_unserved_new_attempt_proposal() {
+    independence_ignores_an_unserved_proposal(false, false).await;
+}
+
+#[tokio::test]
+async fn independence_ignores_an_unserved_new_attempt_proposal_after_a_restart() {
+    independence_ignores_an_unserved_proposal(false, true).await;
+}
+
+#[tokio::test]
+async fn independence_ignores_an_unserved_deferred_refresh_proposal() {
+    independence_ignores_an_unserved_proposal(true, false).await;
+}
+
+#[tokio::test]
+async fn independence_ignores_an_unserved_deferred_refresh_proposal_after_a_restart() {
+    independence_ignores_an_unserved_proposal(true, true).await;
+}
+
+/// A rotation that served is the implementer's new vendor, even after a
+/// proposal under the same builder was cut: the verifier then leaves Claude.
+#[tokio::test]
+async fn independence_follows_a_rotation_that_served_after_an_unserved_proposal() {
+    let (mut fixture, builder, verifier, fleet) = independence_world("rotated").await;
+    let implement_key = fleet_binding_key(&fixture, "implement");
+    write_fleet(
+        &fixture.world,
+        &fleet.replace(
+            &format!("{implement_key}: deepseek-only"),
+            &format!("{implement_key}: deepseek-then-claude"),
+        ),
+    );
+    propose_unserved_claude_route(&fixture, builder);
+    let account = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(fixture.project, builder))
+        .expect("the builder reads")
+        .expect("the builder exists")
+        .account_profile_id
+        .expect("the builder owns its account");
+    let rotated = take_over_blocked_seat(&fixture, builder, "implement", "rotated-builder").await;
+    assert_eq!(rotated.status, 200, "{}", rotated.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&rotated)),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+        "the builder rotates onto Claude: {}",
+        rotated.body
+    );
+    record_fixture_quota(&fixture, account, "opencode", "cannot_report", None).await;
+    fixture.world = restarted(fixture.world).await;
+    let verified = take_over_blocked_seat(&fixture, verifier, "verify", "rotated-verifier").await;
+    assert_eq!(verified.status, 200, "{}", verified.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&verified)),
+        ("opencode".to_owned(), "deepseek/deepseek-flash".to_owned()),
+        "the verifier leaves the vendor the rotated implementer serves on: {}",
+        verified.body
+    );
+}
+
+/// Appends one newest launch-provenance line to the builder's own record,
+/// corrupted as `case` says. The independent verifier's placement must refuse
+/// rather than read an older record, and plans no route.
+async fn independence_refuses_a_bad_newest_launch_record(case: &str) {
+    let (mut fixture, builder, verifier, _) = independence_world(case).await;
+    let mut record = launch_provenance_records(&fixture.world, &builder.to_string())
+        .pop()
+        .expect("the builder's launch recorded what it requested");
+    match case.trim_end_matches("-cold") {
+        "vendor" => record["requested"]["vendor"] = "anthropic".into(),
+        "empty" => record["requested"]["vendor"] = "".into(),
+        "unsupported-native" => {
+            record["observed"]["native_id"] = "native-of-another-session".into();
+        }
+        "not-requested" => record["observed"] = serde_json::json!({"status": "not_requested"}),
+        "proven" => record["proven"] = true.into(),
+        "native" => record["native_id"] = "native-of-another-session".into(),
+        "run" => record["subject"] = verifier.to_string().into(),
+        "binding" => {
+            record["requested"]["binding_key"] = fleet_binding_key(&fixture, "verify").into();
+        }
+        "readback" => {
+            let mut observed = record["requested"].clone();
+            observed["vendor"] = "anthropic".into();
+            record["observed"] = serde_json::json!({
+                "status": "observed",
+                "surface": "paseo.agent.labels",
+                "provenance": observed,
+            });
+        }
+        _ => {}
+    }
+    let line = if case == "unreadable" {
+        "{\"launch\":".to_owned()
+    } else {
+        record.to_string()
+    };
+    append_line(
+        &fixture
+            .world
+            .directory
+            .path()
+            .join("fleet-decisions")
+            .join("launches")
+            .join(format!("{builder}.jsonl")),
+        &line,
+    );
+    if case.ends_with("-cold") {
+        fixture.world = restarted(fixture.world).await;
+    }
+    let planned = fleet_decisions(&fixture).len();
+    let refused =
+        take_over_blocked_seat(&fixture, verifier, "verify", &format!("{case}-verifier")).await;
+    assert_ne!(refused.status, 200, "{case}: {}", refused.body);
+    assert!(
+        refused.body.contains("newest launch record"),
+        "{case}: {}",
+        refused.body
+    );
+    assert_eq!(
+        fleet_decisions(&fixture).len(),
+        planned,
+        "{case}: no verifier route is planned"
+    );
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_of_another_native() {
+    independence_refuses_a_bad_newest_launch_record("native").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_of_another_run() {
+    independence_refuses_a_bad_newest_launch_record("run").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_of_another_binding() {
+    independence_refuses_a_bad_newest_launch_record("binding").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_its_readback_contradicts() {
+    independence_refuses_a_bad_newest_launch_record("readback").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_an_unreadable_newest_launch_record() {
+    independence_refuses_a_bad_newest_launch_record("unreadable").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_second_vendor_for_the_same_bound_launch() {
+    independence_refuses_a_bad_newest_launch_record("vendor").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_second_vendor_for_the_same_bound_launch_after_a_restart() {
+    independence_refuses_a_bad_newest_launch_record("vendor-cold").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_newest_launch_record_without_a_vendor() {
+    independence_refuses_a_bad_newest_launch_record("empty").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_an_unsupported_readback_of_another_native() {
+    independence_refuses_a_bad_newest_launch_record("unsupported-native").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_not_requested_readback_of_a_requested_launch() {
+    independence_refuses_a_bad_newest_launch_record("not-requested").await;
+}
+
+#[tokio::test]
+async fn independence_refuses_a_proof_bit_its_readback_does_not_give() {
+    independence_refuses_a_bad_newest_launch_record("proven").await;
+}
+
+/// 82bd24ac: the builder's only service record is a private launch snapshot.
+/// The unconfigured fake freezes no route, so this appends an explicitly
+/// synthetic, valid frozen snapshot built from the builder's own legacy
+/// planning copy (its run, team, role, binding, policy, vendor and rung),
+/// perturbed as `case` says. A vendor that is blank or other than its frozen
+/// route's, or a policy it was not frozen under, refuses rather than
+/// excluding a vendor nothing ran on. The unperturbed snapshot alone still
+/// moves the verifier off DeepSeek.
+async fn independence_reads_a_snapshot_only_launch(case: &str) {
+    use kontor_core::launch_route::{ResolvedRoute, ResolvedRouteEnvelope, StoredLaunchRoute};
+    let (mut fixture, builder, verifier, _) = independence_world(case).await;
+    let builder_id = builder.to_string();
+    let decisions = fixture.world.directory.path().join("fleet-decisions");
+    std::fs::remove_file(decisions.join("launches").join(format!("{builder}.jsonl")))
+        .expect("the builder's launch record exists");
+    let log = decisions.join(format!("{}.jsonl", fixture.team));
+    let builder_rows: Vec<serde_json::Value> = std::fs::read_to_string(&log)
+        .expect("the decision log exists")
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).expect("every decision line is JSON")
+        })
+        .filter(|row| row["agent_run_id"] == builder_id)
+        .collect();
+    assert_eq!(
+        builder_rows.len(),
+        1,
+        "{case}: the builder holds exactly its legacy planning copy"
+    );
+    let copy = &builder_rows[0];
+    assert!(
+        copy.get("launch_route")
+            .is_none_or(serde_json::Value::is_null),
+        "{case}: no recorded launch route is relied on"
+    );
+    assert_eq!(
+        copy["team_run_id"],
+        fixture.team.to_string(),
+        "{case}: the builder's team"
+    );
+    assert_eq!(copy["role_slot"], "implement", "{case}: the builder's role");
+    assert_eq!(
+        (copy["provider"].as_str(), copy["model"].as_str()),
+        (Some("opencode"), Some("deepseek/deepseek-flash")),
+        "{case}: the builder's served DeepSeek rung"
+    );
+    let recorded = |field: &str| copy[field].as_str().expect("a recorded string").to_owned();
+    let mut policy = recorded("fleet_hash");
+    let route = StoredLaunchRoute::Resolved(Box::new(ResolvedRouteEnvelope {
+        schema_version: 1,
+        resolved_route: ResolvedRoute {
+            schema_version: 1,
+            slot: recorded("provider"),
+            route_provider: recorded("provider"),
+            route_harness: "synthetic".to_owned(),
+            native_alias: recorded("provider"),
+            qualification: None,
+            route_model_id: recorded("model"),
+            canonical_model: recorded("model"),
+            canonical_effort: serde_json::from_value(copy["effort"].clone())
+                .expect("the recorded effort"),
+            canonical_vendor: recorded("vendor"),
+            policy_hash: kontor_core::id::ContentHash::parse(&policy)
+                .expect("the recorded policy hash"),
+            host_route_hash: kontor_core::id::ContentHash::of(b"synthetic host route"),
+            resolved_at: kontor_api::now(),
+        },
+    }));
+    let mut snapshot = copy.clone();
+    snapshot["binding_key"] = fleet_binding_key(&fixture, "implement").into();
+    snapshot["launch_route"] =
+        serde_json::to_value(&route).expect("the synthetic route serializes");
+    assert!(
+        serde_json::from_value::<StoredLaunchRoute>(snapshot["launch_route"].clone())
+            .expect("the synthetic snapshot reads back as a valid private route")
+            .frozen()
+            .is_some(),
+        "{case}: the snapshot is frozen, so a negative case refuses for its perturbation alone"
+    );
+    match case.trim_end_matches("-cold") {
+        "blank" => snapshot["vendor"] = "".into(),
+        "contradictory" => snapshot["vendor"] = "anthropic".into(),
+        "policy" => {
+            let last = policy.pop().expect("a nonempty policy hash");
+            policy.push(if last == '0' { '1' } else { '0' });
+            snapshot["fleet_hash"] = policy.into();
+        }
+        _ => {}
+    }
+    append_line(&log, &snapshot.to_string());
+    let snapshots = std::fs::read_to_string(log)
+        .expect("the decision log exists")
+        .lines()
+        .filter(|line| {
+            let row: serde_json::Value =
+                serde_json::from_str(line).expect("every decision line is JSON");
+            row["agent_run_id"] == builder_id
+                && row
+                    .get("launch_route")
+                    .is_some_and(|route| !route.is_null())
+        })
+        .count();
+    assert_eq!(
+        snapshots, 1,
+        "{case}: the builder holds exactly one private launch snapshot"
+    );
+    if case.ends_with("-cold") {
+        fixture.world = restarted(fixture.world).await;
+    }
+    let planned = fleet_decisions(&fixture).len();
+    let placed =
+        take_over_blocked_seat(&fixture, verifier, "verify", &format!("{case}-verifier")).await;
+    if case.starts_with("valid") {
+        assert_eq!(placed.status, 200, "{case}: {}", placed.body);
+        assert_eq!(
+            launched_route(&fixture, replaced_successor(&placed)),
+            ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+            "{case}: the snapshot alone keeps the verifier off DeepSeek: {}",
+            placed.body
+        );
+    } else {
+        assert_ne!(placed.status, 200, "{case}: {}", placed.body);
+        assert!(
+            placed.body.contains("newest launch record"),
+            "{case}: {}",
+            placed.body
+        );
+        assert_eq!(
+            fleet_decisions(&fixture).len(),
+            planned,
+            "{case}: no verifier route is planned"
+        );
+    }
+}
+
+#[tokio::test]
+async fn independence_refuses_a_snapshot_its_frozen_route_contradicts() {
+    for case in [
+        "blank",
+        "blank-cold",
+        "contradictory",
+        "contradictory-cold",
+        "policy",
+    ] {
+        independence_reads_a_snapshot_only_launch(case).await;
+    }
+}
+
+#[tokio::test]
+async fn independence_reads_the_vendor_of_a_valid_snapshot_only_launch() {
+    for case in ["valid", "valid-cold"] {
+        independence_reads_a_snapshot_only_launch(case).await;
+    }
+}
+
+/// An unchanged duplicate of the builder's launch record is the same
+/// evidence: the verifier still leaves DeepSeek, warm and after a restart.
+#[tokio::test]
+async fn independence_accepts_an_unchanged_duplicate_launch_record() {
+    for cold in [false, true] {
+        let key = if cold { "duplicate-cold" } else { "duplicate" };
+        let (mut fixture, builder, verifier, _) = independence_world(key).await;
+        let record = launch_provenance_records(&fixture.world, &builder.to_string())
+            .pop()
+            .expect("the builder's launch recorded what it requested");
+        append_line(
+            &fixture
+                .world
+                .directory
+                .path()
+                .join("fleet-decisions")
+                .join("launches")
+                .join(format!("{builder}.jsonl")),
+            &record.to_string(),
+        );
+        if cold {
+            fixture.world = restarted(fixture.world).await;
+        }
+        let verified =
+            take_over_blocked_seat(&fixture, verifier, "verify", &format!("{key}-verifier")).await;
+        assert_eq!(verified.status, 200, "{key}: {}", verified.body);
+        assert_eq!(
+            launched_route(&fixture, replaced_successor(&verified)),
+            ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+            "{key}: {}",
+            verified.body
+        );
+    }
+}
+
+/// CONTRIBUTORS-1: the builder settles a runtime-proved turn producing the
+/// artifact its handoff to verify requires, and the operator records it as
+/// accepted work from a repository inside the fixture's own world.
+async fn accept_builder_work(fixture: &SeatFillWorld, builder: AgentRunId, key: &str) {
+    let project = fixture.project.to_string();
+    let turn = Call::post(
+        format!("/v1/projects/{project}/agent-runs/{builder}/turns:settle"),
+        &serde_json::json!({
+            "role_slot": "implement",
+            "expected_task_revision": fixture.task_revision(),
+            "runtime_proof": observe_current_turn(&fixture.world, &project, &builder.to_string()),
+            "artifacts": ["omega-a1"],
+        }),
+    )
+    .signed_as(&fixture.world, "operator")
+    .with_key(format!("{key}-turn"))
+    .send(&fixture.world)
+    .await;
+    assert_eq!(turn.status, 200, "{}", turn.body);
+    let seed = Bootstrapped {
+        project: project.clone(),
+        task: fixture.task.to_string(),
+        epic: fixture.epic.to_string(),
+        project_revision: 1,
+        task_revision: 1,
+        account: "fixture".to_owned(),
+    };
+    let (commit, hash) = artifact_git_fixture(&fixture.world, &seed);
+    let recorded = Call::post(
+        format!(
+            "/v1/projects/{project}/tasks/{}/artifacts:record",
+            fixture.task
+        ),
+        &serde_json::json!({
+            "role_turn_id": turn.json()["turn_id"],
+            "artifact_key": "omega-a1",
+            "expected_task_revision": fixture.task_revision(),
+            "repository": "project",
+            "commit": commit,
+            "path": "evidence.md",
+            "sha256": hash,
+        }),
+    )
+    .signed_as(&fixture.world, "operator")
+    .with_key(format!("{key}-artifact"))
+    .send(&fixture.world)
+    .await;
+    assert_eq!(recorded.status, 200, "{}", recorded.body);
+    assert_eq!(recorded.json()["turn_proof_class"], "runtime_proved");
+}
+
+/// Rewrites `run`'s newest launch provenance as natively observed and proven,
+/// as a runtime with a provenance surface would have recorded it, optionally
+/// naming `vendor` as the maker both requested and read back.
+fn prove_launch(world: &World, run: AgentRunId, vendor: Option<&str>) {
+    let mut records = launch_provenance_records(world, &run.to_string());
+    let newest = records
+        .last_mut()
+        .expect("the run's launch recorded what it requested");
+    if let Some(vendor) = vendor {
+        newest["requested"]["vendor"] = vendor.into();
+    }
+    let requested = newest["requested"].clone();
+    newest["observed"] = serde_json::json!({
+        "status": "observed",
+        "surface": "fake.runtime",
+        "provenance": requested,
+    });
+    newest["proven"] = true.into();
+    let lines: String = records.iter().map(|record| format!("{record}\n")).collect();
+    std::fs::write(
+        world
+            .directory
+            .path()
+            .join("fleet-decisions")
+            .join("launches")
+            .join(format!("{run}.jsonl")),
+        lines,
+    )
+    .expect("the launch record is rewritten");
+}
+
+/// An independence world rooted in its own directory whose DeepSeek builder
+/// produced accepted work, optionally rotated onto Claude before review.
+async fn contributed_world(key: &str, rotate: bool) -> (SeatFillWorld, AgentRunId, AgentRunId) {
+    let world = World::open_empty_with_a_plane().await;
+    let root = world.directory.path().join(format!("{key}-project"));
+    std::fs::create_dir_all(&root).expect("the fixture root exists");
+    let (fixture, builder, verifier, fleet) =
+        independence_world_rooted(key, world, Some(root.display().to_string())).await;
+    accept_builder_work(&fixture, builder, key).await;
+    if rotate {
+        let implement_key = fleet_binding_key(&fixture, "implement");
+        write_fleet(
+            &fixture.world,
+            &fleet.replace(
+                &format!("{implement_key}: deepseek-only"),
+                &format!("{implement_key}: deepseek-then-claude"),
+            ),
+        );
+        let account = fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.get_agent_run(fixture.project, builder))
+            .expect("the builder reads")
+            .expect("the builder exists")
+            .account_profile_id
+            .expect("the builder owns its account");
+        let rotated =
+            take_over_blocked_seat(&fixture, builder, "implement", &format!("{key}-rotated")).await;
+        assert_eq!(rotated.status, 200, "{}", rotated.body);
+        assert_eq!(
+            launched_route(&fixture, replaced_successor(&rotated)).0,
+            "claude-a",
+            "{}",
+            rotated.body
+        );
+        record_fixture_quota(&fixture, account, "opencode", "cannot_report", None).await;
+    }
+    (fixture, builder, verifier)
+}
+
+/// CONTRIBUTORS-1: accepted work whose contributor's launch vendor the runtime
+/// could not prove holds the independent review after the builder rotated
+/// away from it; R-02 alone would have placed the review on DeepSeek.
+#[tokio::test]
+async fn contributors_hold_a_review_while_accepted_work_has_an_unproven_vendor() {
+    let (fixture, _, verifier) = contributed_world("contribution-held", true).await;
+    let reviewed =
+        take_over_blocked_seat(&fixture, verifier, "verify", "contribution-held-review").await;
+    assert_ne!(reviewed.status, 200, "{}", reviewed.body);
+    assert!(
+        reviewed.body.contains("no route is shown independent"),
+        "{}",
+        reviewed.body
+    );
+}
+
+/// CONTRIBUTORS-1: a natively proven contributor vendor is excluded with
+/// R-02's across a restart; when that exhausts the chain the refusal says so
+/// rather than holding on uncertainty.
+#[tokio::test]
+async fn contributors_exclude_a_proven_vendor_with_the_last_served_one() {
+    let (mut fixture, builder, verifier) = contributed_world("contribution-proven", true).await;
+    prove_launch(&fixture.world, builder, None);
+    fixture.world = restarted(fixture.world).await;
+    let reviewed =
+        take_over_blocked_seat(&fixture, verifier, "verify", "contribution-proven-review").await;
+    assert_ne!(reviewed.status, 200, "{}", reviewed.body);
+    assert!(
+        reviewed.body.contains("every fleet route left"),
+        "{}",
+        reviewed.body
+    );
+}
+
+/// CONTRIBUTORS-1: proven accepted work on the vendor R-02 already excludes
+/// leaves the valid alternative in its actual order.
+#[tokio::test]
+async fn contributors_leave_the_valid_alternative_when_proven_work_matches_r02() {
+    let (fixture, builder, verifier) = contributed_world("contribution-control", false).await;
+    prove_launch(&fixture.world, builder, None);
+    let reviewed =
+        take_over_blocked_seat(&fixture, verifier, "verify", "contribution-control-review").await;
+    assert_eq!(reviewed.status, 200, "{}", reviewed.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&reviewed)),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+        "{}",
+        reviewed.body
+    );
+}
+
+/// CONTRIBUTORS-1: a contributor whose proven readback names the `unknown`
+/// maker earns no independence while a route of another vendor remains. The
+/// review holds on unproven evidence instead of being placed, and the refusal
+/// is not the no-route one.
+#[tokio::test]
+async fn contributors_hold_an_unknown_observed_vendor_while_a_route_remains() {
+    let (fixture, builder, verifier) = contributed_world("contribution-unknown", true).await;
+    prove_launch(&fixture.world, builder, Some("unknown"));
+    let reviewed =
+        take_over_blocked_seat(&fixture, verifier, "verify", "contribution-unknown-review").await;
+    assert_ne!(reviewed.status, 200, "{}", reviewed.body);
+    assert!(
+        reviewed.body.contains("no route is shown independent"),
+        "{}",
+        reviewed.body
+    );
+    assert!(
+        !reviewed.body.contains("every fleet route left"),
+        "{}",
+        reviewed.body
+    );
+}
+
+/// DISPATCH-1: how many times `run`'s current binding was resumed or sent to,
+/// and how many of those were sends.
+fn review_contacts(f: &SeatFillWorld, run: AgentRunId) -> (usize, usize) {
+    let binding = f
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(f.project, run))
+        .expect("the run reads")
+        .expect("the run exists")
+        .binding
+        .expect("the run is bound")
+        .id;
+    let calls = f.world.fake.calls();
+    let contacts = calls
+            .iter()
+            .filter(|call| {
+                matches!(call, AdapterCall::Resume(id) | AdapterCall::Send(id, _) if *id == binding)
+            })
+            .count();
+    let sends = calls
+        .iter()
+        .filter(|call| matches!(call, AdapterCall::Send(id, _) if *id == binding))
+        .count();
+    (contacts, sends)
+}
+
+/// DISPATCH-1: the one review follow-up into `verify`: whether it was
+/// dispatched, and its message id.
+fn review_row(f: &SeatFillWorld) -> (bool, String) {
+    let rows: Vec<_> = f
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(f.project))
+        .expect("the dispatches read")
+        .into_iter()
+        .filter(|row| row.to_role_slot_id.as_str() == "verify")
+        .collect();
+    assert_eq!(rows.len(), 1, "exactly one review follow-up was derived");
+    (rows[0].dispatched, rows[0].message_id.clone())
+}
+
+/// DISPATCH-1: places the verifier on Claude while the DeepSeek builder
+/// serves, optionally proves its launch, optionally rotates the implement seat
+/// onto Claude, optionally proves the serving author and optionally restarts.
+/// Returns the fixture, the builder, the reviewer and the serving author.
+async fn review_dispatch_seated(
+    key: &str,
+    rotate: bool,
+    prove_reviewer: bool,
+    prove_author: bool,
+    cold: bool,
+) -> (SeatFillWorld, AgentRunId, AgentRunId, AgentRunId) {
+    let world = World::open_empty_with_a_plane().await;
+    let root = world.directory.path().join(format!("{key}-project"));
+    std::fs::create_dir_all(&root).expect("the fixture root exists");
+    let (mut fixture, builder, verifier, fleet) =
+        independence_world_rooted(key, world, Some(root.display().to_string())).await;
+    let placed =
+        take_over_blocked_seat(&fixture, verifier, "verify", &format!("{key}-verifier")).await;
+    assert_eq!(placed.status, 200, "{}", placed.body);
+    let reviewer = replaced_successor(&placed);
+    assert_eq!(launched_route(&fixture, reviewer).0, "claude-a");
+    if prove_reviewer {
+        prove_launch(&fixture.world, reviewer, None);
+    }
+    let author = if rotate {
+        let implement_key = fleet_binding_key(&fixture, "implement");
+        write_fleet(
+            &fixture.world,
+            &fleet.replace(
+                &format!("{implement_key}: deepseek-only"),
+                &format!("{implement_key}: deepseek-then-claude"),
+            ),
+        );
+        let swapped =
+            take_over_blocked_seat(&fixture, builder, "implement", &format!("{key}-builder")).await;
+        assert_eq!(swapped.status, 200, "{}", swapped.body);
+        let author = replaced_successor(&swapped);
+        assert_eq!(launched_route(&fixture, author).0, "claude-a");
+        author
+    } else {
+        builder
+    };
+    if prove_author {
+        prove_launch(&fixture.world, author, None);
+    }
+    if cold {
+        fixture.world = restarted(fixture.world).await;
+    }
+    (fixture, builder, reviewer, author)
+}
+
+/// DISPATCH-1: `review_dispatch_seated`, then the author's work accepted.
+/// Returns the fixture, the reviewer and its contacts and sends before
+/// acceptance.
+async fn review_dispatch_world(
+    key: &str,
+    rotate: bool,
+    prove_reviewer: bool,
+    prove_author: bool,
+    cold: bool,
+) -> (SeatFillWorld, AgentRunId, (usize, usize)) {
+    let (fixture, _, reviewer, author) =
+        review_dispatch_seated(key, rotate, prove_reviewer, prove_author, cold).await;
+    let before = review_contacts(&fixture, reviewer);
+    accept_builder_work(&fixture, author, key).await;
+    (fixture, reviewer, before)
+}
+
+/// DISPATCH-1: after acceptance and two reconciliations the review stays
+/// pending, unissued, and the reviewer was never contacted.
+async fn review_dispatch_held(
+    key: &str,
+    rotate: bool,
+    prove_reviewer: bool,
+    prove_author: bool,
+    cold: bool,
+) {
+    let (fixture, reviewer, before) =
+        review_dispatch_world(key, rotate, prove_reviewer, prove_author, cold).await;
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(!dispatched, "the review stays pending");
+    assert!(
+        issuance_of(&fixture, &message_id).is_none(),
+        "the review was never issued"
+    );
+    assert_eq!(
+        review_contacts(&fixture, reviewer),
+        before,
+        "the reviewer was never contacted"
+    );
+}
+
+/// DISPATCH-1: a Claude reviewer placed legitimately is not handed work the
+/// implement seat produced after rotating onto Claude (warm).
+#[tokio::test]
+async fn review_dispatch_holds_a_same_vendor_reviewer_warm() {
+    review_dispatch_held("dispatch-same-warm", true, true, true, false).await;
+}
+
+/// DISPATCH-1: the same hold across a restart before acceptance (cold).
+#[tokio::test]
+async fn review_dispatch_holds_a_same_vendor_reviewer_cold() {
+    review_dispatch_held("dispatch-same-cold", true, true, true, true).await;
+}
+
+/// DISPATCH-1: a reviewer whose launch readback is unsupported earns no
+/// independence, even from a proven DeepSeek author.
+#[tokio::test]
+async fn review_dispatch_holds_an_unproved_reviewer() {
+    review_dispatch_held("dispatch-unproved-reviewer", false, false, true, false).await;
+}
+
+/// DISPATCH-1: missing evidence: an author whose launch is unproven holds a
+/// proven reviewer's review.
+#[tokio::test]
+async fn review_dispatch_holds_while_the_author_launch_is_unproved() {
+    review_dispatch_held("dispatch-unproved-author", false, true, false, false).await;
+}
+
+/// DISPATCH-1: an independently proven reviewer receives the review after
+/// acceptance exactly once, and reconciliation sends nothing more.
+#[tokio::test]
+async fn review_dispatch_issues_an_independent_review_exactly_once() {
+    let (fixture, reviewer, (_, sends)) =
+        review_dispatch_world("dispatch-independent", false, true, true, false).await;
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(dispatched, "the independent review was delivered");
+    let binding = review_binding_id(&fixture, reviewer);
+    assert_eq!(
+        issuance_of(&fixture, &message_id).map(|issued| issued.0),
+        Some(binding.clone())
+    );
+    assert_eq!(review_contacts(&fixture, reviewer).1, sends + 1, "one send");
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+}
+
+/// DISPATCH-1: the review held for a same-vendor reviewer reaches an eligible
+/// successor on the next sweep, with its original message, exactly once and
+/// without another settlement.
+#[tokio::test]
+async fn review_dispatch_hands_the_pending_review_to_an_eligible_successor() {
+    let (mut fixture, builder, reviewer, author) =
+        review_dispatch_seated("dispatch-successor", true, true, true, false).await;
+    accept_builder_work(&fixture, author, "dispatch-successor").await;
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(!dispatched, "the same-vendor reviewer was held");
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    let held_binding = review_binding_id(&fixture, reviewer);
+    let account = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(fixture.project, builder))
+        .expect("the builder reads")
+        .expect("the builder exists")
+        .account_profile_id
+        .expect("the builder owns its account");
+    record_fixture_quota(&fixture, account, "opencode", "cannot_report", None).await;
+    let replaced =
+        take_over_blocked_seat(&fixture, reviewer, "verify", "dispatch-successor-reviewer").await;
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let successor = replaced_successor(&replaced);
+    assert_eq!(
+        launched_route(&fixture, successor).0,
+        "opencode",
+        "{}",
+        replaced.body
+    );
+    assert!(
+        !review_row(&fixture).0,
+        "nothing before the successor is proved"
+    );
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    prove_launch(&fixture.world, successor, None);
+    fixture.world = restarted(fixture.world).await;
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    let (dispatched, end_message) = review_row(&fixture);
+    assert!(dispatched, "the successor received the pending review");
+    assert_eq!(
+        end_message, message_id,
+        "the original message, not a new one"
+    );
+    let binding = review_binding_id(&fixture, successor);
+    assert_eq!(
+        issuance_of(&fixture, &message_id).map(|issued| issued.0),
+        Some(binding.clone())
+    );
+    let target = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.list_turn_dispatches(fixture.project))
+        .expect("the dispatches read")
+        .into_iter()
+        .find(|row| row.to_role_slot_id.as_str() == "verify")
+        .and_then(|row| row.target_agent_run);
+    assert_eq!(target, Some(successor));
+    assert_eq!(review_sends_to(&fixture, &held_binding, &message_id), 0);
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+}
+
+/// SUCCESSION-1: one production succession scan. No seat it reads is quota
+/// blocked, so its ordinary counters stay zero, and the review read succeeds.
+async fn review_succession_scan(f: &SeatFillWorld) -> SuccessionSupervisionReport {
+    let policy = kontor_daemon::supervision::parse(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../config/examples/paseo-supervision.yml"
+    )))
+    .expect("schema-v2 supervision policy");
+    let coordinator: Arc<dyn SuccessionSupervisionCoordinator> = f.world.daemon.jira_reconciler();
+    let state = f.world.daemon.state();
+    let report = reconcile_succession_once(coordinator, &state, &policy, kontor_api::now())
+        .await
+        .expect("the production succession scan completes");
+    assert_eq!(
+        (
+            report.evaluated,
+            report.advanced,
+            report.failed,
+            report.review_failed
+        ),
+        (0, 0, 0, 0),
+        "{report:?}"
+    );
+    report
+}
+
+/// SUCCESSION-1: the one decision a scan reported for `message_id`, which
+/// must be held for `target`.
+fn review_succession_outcome(
+    report: &SuccessionSupervisionReport,
+    target: AgentRunId,
+    message_id: &str,
+) -> Option<ReviewSuccessionOutcome> {
+    let mut found = report
+        .review_successions
+        .iter()
+        .filter(|decision| decision.message_id == message_id);
+    let decision = found.next()?;
+    assert!(
+        found.next().is_none(),
+        "one decision per message: {report:?}"
+    );
+    assert_eq!(decision.target, target.to_string(), "{report:?}");
+    Some(decision.outcome.clone())
+}
+
+/// SUCCESSION-1: the rotated-author fixture with its review held on the
+/// same-vendor reviewer. Returns the fixture, the replaced builder, the
+/// reviewer and the review's message id.
+async fn review_succession_held(key: &str) -> (SeatFillWorld, AgentRunId, AgentRunId, String) {
+    let (fixture, builder, reviewer, author) =
+        review_dispatch_seated(key, true, true, true, false).await;
+    accept_builder_work(&fixture, author, key).await;
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(!dispatched, "the same-vendor reviewer was held");
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    (fixture, builder, reviewer, message_id)
+}
+
+/// SUCCESSION-1: refreshes the replaced builder's DeepSeek account, the only
+/// independent headroom the fixture has, and returns that account.
+async fn review_succession_restore_headroom(
+    f: &SeatFillWorld,
+    builder: AgentRunId,
+) -> AccountProfileId {
+    let account = review_succession_account(f, builder);
+    record_fixture_quota(f, account, "opencode", "cannot_report", None).await;
+    account
+}
+
+/// SUCCESSION-1: the replaced builder's DeepSeek account.
+fn review_succession_account(f: &SeatFillWorld, builder: AgentRunId) -> AccountProfileId {
+    f.world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(f.project, builder))
+        .expect("the builder reads")
+        .expect("the builder exists")
+        .account_profile_id
+        .expect("the builder owns its account")
+}
+
+/// SUCCESSION-1: records `state` for `account`'s DeepSeek quota under its own
+/// idempotency key, so one test can change it more than once.
+async fn review_succession_quota(
+    f: &SeatFillWorld,
+    account: AccountProfileId,
+    state: &str,
+    key: &str,
+) {
+    let revision = f.world.daemon.state().with_store(|store| {
+        store
+            .list_provider_quota_states(f.project)
+            .expect("quota states read")
+            .into_iter()
+            .find(|row| row.account_profile_id == account && row.provider == "opencode")
+            .expect("the fixture recorded this account's DeepSeek quota")
+            .revision
+    });
+    let recorded = Call::post(
+        format!("/v1/projects/{}/provider-quota-states:record", f.project),
+        &serde_json::json!({
+            "account_profile_id": account.to_string(),
+            "provider": "opencode",
+            "state": state,
+            "resets_at": null,
+            "expected_revision": revision.get(),
+        }),
+    )
+    .signed_as(&f.world, "admin")
+    .with_key(key)
+    .send(&f.world)
+    .await;
+    assert_eq!(recorded.status, 200, "{}", recorded.body);
+}
+
+/// SUCCESSION-1: whether the scan reused the last scan's wait for
+/// `message_id` without a placement read.
+fn review_succession_reused(report: &SuccessionSupervisionReport, message_id: &str) -> bool {
+    report
+        .review_successions
+        .iter()
+        .any(|decision| decision.message_id == message_id && decision.reused)
+}
+
+/// SUCCESSION-1: a review held because the live reviewer's proven vendor now
+/// matches the rotated author's is answered by the production succession
+/// scan, read-only, with the exact independent alternative: the same decision
+/// on duplicate scans, warm and after a restart, while the review stays owed,
+/// unissued and uncontacted.
+#[tokio::test]
+async fn review_succession_reports_the_eligible_alternative_read_only() {
+    let (mut fixture, builder, reviewer, message_id) =
+        review_succession_held("succession-alternative").await;
+    let held = review_binding_id(&fixture, reviewer);
+    let account = review_succession_restore_headroom(&fixture, builder).await;
+    for cold in [false, true] {
+        if cold {
+            fixture.world = restarted(fixture.world).await;
+            assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+        }
+        let before = review_contacts(&fixture, reviewer);
+        let first = review_succession_scan(&fixture).await;
+        let outcome = review_succession_outcome(&first, reviewer, &message_id);
+        let Some(ReviewSuccessionOutcome::Alternative {
+            provider,
+            account_profile_id,
+            ..
+        }) = &outcome
+        else {
+            panic!("cold={cold}: the exact alternative is reported: {first:?}");
+        };
+        assert_eq!(provider, "opencode", "{first:?}");
+        assert_eq!(account_profile_id, &account.to_string(), "{first:?}");
+        let again = review_succession_scan(&fixture).await;
+        assert_eq!(
+            review_succession_outcome(&again, reviewer, &message_id),
+            outcome,
+            "cold={cold}: unchanged evidence, unchanged decision"
+        );
+        assert_eq!(
+            review_contacts(&fixture, reviewer),
+            before,
+            "no resume or send"
+        );
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+        assert_eq!(review_row(&fixture), (false, message_id.clone()));
+        assert!(issuance_of(&fixture, &message_id).is_none());
+        assert_eq!(review_sends_to(&fixture, &held, &message_id), 0);
+    }
+}
+
+/// SUCCESSION-1: with no independent headroom the held review keeps a typed
+/// wait, unchanged on a duplicate scan and still owed; once headroom is
+/// verifiably restored the same scan reports the exact alternative.
+#[tokio::test]
+async fn review_succession_waits_without_an_alternative_then_reports_its_restoration() {
+    let (fixture, builder, reviewer, message_id) = review_succession_held("succession-wait").await;
+    let first = review_succession_scan(&fixture).await;
+    let wait = review_succession_outcome(&first, reviewer, &message_id);
+    assert!(
+        matches!(wait, Some(ReviewSuccessionOutcome::Wait { .. })),
+        "no alternative is a typed wait: {first:?}"
+    );
+    let again = review_succession_scan(&fixture).await;
+    assert_eq!(
+        review_succession_outcome(&again, reviewer, &message_id),
+        wait,
+        "unchanged wait"
+    );
+    assert_eq!(review_row(&fixture), (false, message_id.clone()));
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    let account = review_succession_restore_headroom(&fixture, builder).await;
+    let restored = review_succession_scan(&fixture).await;
+    let Some(ReviewSuccessionOutcome::Alternative {
+        provider,
+        account_profile_id,
+        ..
+    }) = review_succession_outcome(&restored, reviewer, &message_id)
+    else {
+        panic!("restored headroom is reported: {restored:?}");
+    };
+    assert_eq!(provider, "opencode");
+    assert_eq!(account_profile_id, account.to_string());
+    assert_eq!(review_row(&fixture), (false, message_id.clone()));
+    assert!(issuance_of(&fixture, &message_id).is_none());
+}
+
+/// SUCCESSION-1: an unchanged wait is reused from the last scan without a
+/// placement read; a material change to its quota evidence is read and placed
+/// again, still a wait; restored headroom reports the exact step.
+#[tokio::test]
+async fn review_succession_reuses_an_unchanged_wait_until_its_evidence_changes() {
+    let (fixture, builder, reviewer, message_id) = review_succession_held("succession-reuse").await;
+    let account = review_succession_account(&fixture, builder);
+    let first = review_succession_scan(&fixture).await;
+    let wait = review_succession_outcome(&first, reviewer, &message_id);
+    assert!(
+        matches!(wait, Some(ReviewSuccessionOutcome::Wait { .. })),
+        "{first:?}"
+    );
+    assert!(!review_succession_reused(&first, &message_id), "{first:?}");
+    let again = review_succession_scan(&fixture).await;
+    assert_eq!(
+        review_succession_outcome(&again, reviewer, &message_id),
+        wait
+    );
+    assert!(
+        review_succession_reused(&again, &message_id),
+        "an unchanged wait is not placed again: {again:?}"
+    );
+    review_succession_quota(&fixture, account, "unknown", "succession-reuse-unknown").await;
+    let changed = review_succession_scan(&fixture).await;
+    let fresh = review_succession_outcome(&changed, reviewer, &message_id);
+    assert!(
+        matches!(fresh, Some(ReviewSuccessionOutcome::Wait { .. })),
+        "{changed:?}"
+    );
+    assert_ne!(fresh, wait, "the material change reads a new key");
+    assert!(
+        !review_succession_reused(&changed, &message_id),
+        "a material change is placed again: {changed:?}"
+    );
+    review_succession_quota(
+        &fixture,
+        account,
+        "cannot_report",
+        "succession-reuse-restored",
+    )
+    .await;
+    let restored = review_succession_scan(&fixture).await;
+    let Some(ReviewSuccessionOutcome::Alternative {
+        provider,
+        model,
+        account_profile_id,
+        ..
+    }) = review_succession_outcome(&restored, reviewer, &message_id)
+    else {
+        panic!("restored headroom reports the exact step: {restored:?}");
+    };
+    assert_eq!(
+        (provider.as_str(), model.as_str(), account_profile_id),
+        ("opencode", "deepseek/deepseek-flash", account.to_string())
+    );
+    assert!(!review_succession_reused(&restored, &message_id));
+    assert_eq!(review_row(&fixture), (false, message_id.clone()));
+    assert!(issuance_of(&fixture, &message_id).is_none());
+}
+
+/// SUCCESSION-1: an independently proven reviewer needs no successor, so its
+/// pending review has no decision and ordinary delivery still progresses;
+/// once delivered, nothing is reported.
+#[tokio::test]
+async fn review_succession_reports_nothing_for_a_deliverable_review() {
+    let (fixture, reviewer, message_id) = review_dispatch_pending("succession-deliverable").await;
+    let pending = review_succession_scan(&fixture).await;
+    assert_eq!(
+        review_succession_outcome(&pending, reviewer, &message_id),
+        None,
+        "{pending:?}"
+    );
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    assert!(review_row(&fixture).0, "ordinary delivery still progresses");
+    let delivered = review_succession_scan(&fixture).await;
+    assert!(delivered.review_successions.is_empty(), "{delivered:?}");
+}
+
+/// SUCCESSION-1: an issuance that lands after a decision, as a racing attempt
+/// would leave it, suppresses the next one: issued review work is only ever
+/// reconciled, never placed elsewhere.
+#[tokio::test]
+async fn review_succession_reports_nothing_once_the_review_is_issued() {
+    let (fixture, builder, reviewer, message_id) =
+        review_succession_held("succession-issued").await;
+    review_succession_restore_headroom(&fixture, builder).await;
+    let open = review_succession_scan(&fixture).await;
+    assert!(
+        matches!(
+            review_succession_outcome(&open, reviewer, &message_id),
+            Some(ReviewSuccessionOutcome::Alternative { .. })
+        ),
+        "{open:?}"
+    );
+    let state = fixture.world.daemon.state();
+    let binding = state
+        .with_store(|store| store.get_agent_run(fixture.project, reviewer))
+        .expect("the reviewer reads")
+        .expect("the reviewer exists")
+        .binding
+        .expect("the reviewer is bound")
+        .id;
+    let session = state
+        .sessions()
+        .get(binding)
+        .expect("the reviewer's session is live");
+    state
+        .record_message_issuance(
+            session.identity(),
+            session.binding_id(),
+            kontor_runtime::request::MessageId::parse(&message_id).expect("the row's message id"),
+            "handoff_dispatch",
+            &message_id,
+            None,
+        )
+        .expect("the late issuance is recorded");
+    let issued = review_succession_scan(&fixture).await;
+    assert_eq!(
+        review_succession_outcome(&issued, reviewer, &message_id),
+        None,
+        "{issued:?}"
+    );
+    assert!(!review_row(&fixture).0, "nothing was delivered");
+}
+
+/// SUCCESSION-1: the explicit manual takeover stays the only replacement
+/// path. Once it changes the evidence the earlier decision is gone, an
+/// unproved successor earns none, and the original review still reaches the
+/// proved successor exactly once, as before.
+#[tokio::test]
+async fn review_succession_drops_its_decision_after_a_manual_takeover() {
+    let (mut fixture, builder, reviewer, message_id) =
+        review_succession_held("succession-takeover").await;
+    review_succession_restore_headroom(&fixture, builder).await;
+    let open = review_succession_scan(&fixture).await;
+    assert!(
+        matches!(
+            review_succession_outcome(&open, reviewer, &message_id),
+            Some(ReviewSuccessionOutcome::Alternative { .. })
+        ),
+        "{open:?}"
+    );
+    let replaced =
+        take_over_blocked_seat(&fixture, reviewer, "verify", "succession-takeover-reviewer").await;
+    assert_eq!(replaced.status, 200, "{}", replaced.body);
+    let successor = replaced_successor(&replaced);
+    let late = review_succession_scan(&fixture).await;
+    assert!(late.review_successions.is_empty(), "{late:?}");
+    prove_launch(&fixture.world, successor, None);
+    fixture.world = restarted(fixture.world).await;
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    assert_eq!(review_row(&fixture), (true, message_id.clone()));
+    let binding = review_binding_id(&fixture, successor);
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+    let after = review_succession_scan(&fixture).await;
+    assert!(after.review_successions.is_empty(), "{after:?}");
+}
+
+/// DISPATCH-1: the binding id `run` is bound under, as stored.
+fn review_binding_id(f: &SeatFillWorld, run: AgentRunId) -> String {
+    f.world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(f.project, run))
+        .expect("the run reads")
+        .expect("the run exists")
+        .binding
+        .expect("the run is bound")
+        .id
+        .to_string()
+}
+
+/// DISPATCH-1: how many times `message_id` was sent to the binding `binding`.
+fn review_sends_to(f: &SeatFillWorld, binding: &str, message_id: &str) -> usize {
+    f.world
+        .fake
+        .calls()
+        .iter()
+        .filter(|call| {
+            matches!(call, AdapterCall::Send(id, sent)
+                if id.to_string() == binding && sent.to_string() == message_id)
+        })
+        .count()
+}
+
+/// DISPATCH-1: the independence fleet of `review_dispatch_seated` without its
+/// rules.
+fn review_fleet_without_rules(f: &SeatFillWorld) -> String {
+    independence_fleet_yaml(
+        &fleet_binding_key(f, "implement"),
+        &fleet_binding_key(f, "verify"),
+        "deepseek-then-claude",
+    )
+    .split("rules:")
+    .next()
+    .expect("the fleet text has a head")
+    .to_owned()
+}
+
+/// DISPATCH-1: an independent review whose acceptance found the reviewer's
+/// live session unregistered, so it is still pending and unissued, with that
+/// session registered again. Returns the fixture, the reviewer and the
+/// review's message id.
+async fn review_dispatch_pending(key: &str) -> (SeatFillWorld, AgentRunId, String) {
+    let (fixture, _, reviewer, author) =
+        review_dispatch_seated(key, false, true, true, false).await;
+    let binding = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(fixture.project, reviewer))
+        .expect("the reviewer reads")
+        .expect("the reviewer exists")
+        .binding
+        .expect("the reviewer is bound")
+        .id;
+    let saved = fixture
+        .world
+        .daemon
+        .state()
+        .sessions()
+        .get(binding)
+        .expect("the reviewer's session is live");
+    fixture.world.daemon.state().sessions().forget(binding);
+    accept_builder_work(&fixture, author, key).await;
+    let (dispatched, message_id) = review_row(&fixture);
+    assert!(
+        !dispatched,
+        "nothing was delivered without the live session"
+    );
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    fixture.world.daemon.state().sessions().record(saved);
+    (fixture, reviewer, message_id)
+}
+
+/// DISPATCH-1: a pending review of a seat placed under an independence rule
+/// is not delivered as ordinary work after the rule is removed between
+/// sweeps, even to a reviewer whose proof no longer holds.
+#[tokio::test]
+async fn review_dispatch_holds_a_pending_review_after_its_rule_is_removed() {
+    let (fixture, reviewer, message_id) = review_dispatch_pending("dispatch-rule-removed").await;
+    write_fleet(&fixture.world, &review_fleet_without_rules(&fixture));
+    prove_launch(&fixture.world, reviewer, Some("unknown"));
+    let before = review_contacts(&fixture, reviewer);
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    assert!(!review_row(&fixture).0, "the review stays pending");
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    assert_eq!(review_contacts(&fixture, reviewer), before, "no contact");
+}
+
+/// DISPATCH-1: an independent review whose send landed but lost its reply is
+/// never sent again while its history is hidden, optionally with the rule
+/// removed and a restart between sweeps, and settles once on the unique
+/// original occurrence after the history is restored.
+async fn review_dispatch_lost_reply(key: &str, remove_rule: bool) {
+    let (mut fixture, reviewer, message_id) = review_dispatch_pending(key).await;
+    let binding = review_binding_id(&fixture, reviewer);
+    let run = fixture
+        .world
+        .daemon
+        .state()
+        .with_store(|store| store.get_agent_run(fixture.project, reviewer))
+        .expect("the reviewer reads")
+        .expect("the reviewer exists");
+    let session = fixture
+        .world
+        .daemon
+        .state()
+        .sessions()
+        .get(run.binding.expect("the reviewer is bound").id)
+        .expect("the reviewer's session is live");
+    fixture.world.fake.accept_duplicate_native_message_ids();
+    let old = fixture.world.fake.content(&session);
+    fixture.world.fake.lose_next_send_ack();
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    let issued = issuance_of(&fixture, &message_id).expect("the lost send was issued");
+    let landed = fixture.world.fake.content(&session);
+    assert_eq!(landed.len(), old.len() + 1, "the send landed");
+    assert!(!review_row(&fixture).0);
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+    fixture
+        .world
+        .fake
+        .replace_recorded_history(&session, old)
+        .expect("the history is hidden");
+    if remove_rule {
+        write_fleet(&fixture.world, &review_fleet_without_rules(&fixture));
+        fixture.world = restarted(fixture.world).await;
+    }
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    assert_eq!(
+        review_sends_to(&fixture, &binding, &message_id),
+        1,
+        "an uncertain issuance was sent again"
+    );
+    assert!(!review_row(&fixture).0, "uncertain delivery stays pending");
+    assert_eq!(issuance_of(&fixture, &message_id), Some(issued.clone()));
+    fixture
+        .world
+        .fake
+        .replace_recorded_history(&session, landed)
+        .expect("the history is restored");
+    for _ in 0..2 {
+        assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    }
+    assert!(
+        review_row(&fixture).0,
+        "the unique late original settles it"
+    );
+    assert_eq!(review_sends_to(&fixture, &binding, &message_id), 1);
+    assert_eq!(issuance_of(&fixture, &message_id), Some(issued));
+}
+
+/// DISPATCH-1: lost reply, warm.
+#[tokio::test]
+async fn review_dispatch_never_resends_a_review_with_a_lost_reply() {
+    review_dispatch_lost_reply("dispatch-lost", false).await;
+}
+
+/// DISPATCH-1: lost reply, then the rule removed and a cold restart.
+#[tokio::test]
+async fn review_dispatch_never_resends_a_lost_reply_after_its_rule_is_removed() {
+    review_dispatch_lost_reply("dispatch-lost-rule", true).await;
+}
+
+/// DISPATCH-1: records a durable cancel request for `run` without terminal
+/// confirmation, as an operator cancel stands before the runtime confirms it.
+fn review_request_stop(f: &SeatFillWorld, run: AgentRunId, key: &str) {
+    use kontor_core::realm::ReceiptEnvelope;
+    use kontor_core::repository::NewCommandIntent;
+    let now = kontor_api::now();
+    let intent = CanonicalDocument::from_value(&serde_json::json!({
+        "schema_version": 1,
+        "operation": "cancel_run",
+        "agent_run_id": run.to_string(),
+    }))
+    .expect("the stop intent canonicalizes");
+    let realm = f.world.realm_id();
+    f.world.daemon.state().with_store(|store| {
+        let current = store
+            .get_agent_run(f.project, run)
+            .expect("the run reads")
+            .expect("the run exists");
+        store
+            .record_intent_in_realm(&ReceiptEnvelope::new(
+                realm,
+                NewCommandIntent {
+                    project_id: f.project,
+                    receipt_id: CommandReceiptId::generate(),
+                    idempotency_key: IdempotencyKey::parse(key).expect("the stop key"),
+                    kind: CommandKind::CancelRun,
+                    target: AggregateRef::AgentRun { agent_run_id: run },
+                    target_revision: current.revision,
+                    intent: intent.clone(),
+                    payload: intent,
+                    desired: Some(kontor_core::state::DesiredRunState::CancelRequested),
+                    not_before: now,
+                    created_at: now,
+                },
+            ))
+            .expect("the stop request is recorded");
+        let stopping = store
+            .get_agent_run(f.project, run)
+            .expect("the run reads")
+            .expect("the run exists");
+        assert!(stopping.terminal.is_none(), "the stop is not yet confirmed");
+        assert!(
+            stopping.projection.desired == kontor_core::state::DesiredRunState::CancelRequested,
+            "the stop is requested"
+        );
+    });
+}
+
+/// DISPATCH-1: a pending independent review is not resumed, issued or sent
+/// to a reviewer whose durable stop request is not yet confirmed.
+#[tokio::test]
+async fn review_dispatch_holds_a_pending_review_for_a_stopping_reviewer() {
+    let (fixture, reviewer, message_id) = review_dispatch_pending("dispatch-stopping").await;
+    review_request_stop(&fixture, reviewer, "dispatch-stopping-stop");
+    let before = review_contacts(&fixture, reviewer);
+    assert_eq!(fixture.world.daemon.reconcile().await, BarrierState::Open);
+    assert!(!review_row(&fixture).0, "the review stays pending");
+    assert!(issuance_of(&fixture, &message_id).is_none());
+    assert_eq!(review_contacts(&fixture, reviewer), before, "no contact");
+}
+
+/// DISPATCH-1: a legacy builder -> verifier handoff with no fleet service,
+/// with the fleet policy optionally made unreadable before acceptance.
+/// Returns whether it was delivered, whether it was issued, and the
+/// verifier's contacts and sends before and after acceptance.
+async fn review_dispatch_legacy(
+    key: &str,
+    malformed: bool,
+) -> (bool, bool, (usize, usize), (usize, usize)) {
+    let world = World::open_empty_with_a_plane().await;
+    let root = world.directory.path().join(format!("{key}-project"));
+    std::fs::create_dir_all(&root).expect("the fixture root exists");
+    let root = Some(root.display().to_string());
+    let fixture = seat_fill_world_rooted(world, false, 1, false, false, root).await;
+    let verifier = place_verify_before_the_fleet(&fixture, key).await;
+    let builder = delivery_member(&fixture, "implement").id;
+    let before = review_contacts(&fixture, verifier);
+    if malformed {
+        write_fleet(&fixture.world, "[invalid-policy");
+    }
+    accept_builder_work(&fixture, builder, key).await;
+    let (dispatched, message_id) = review_row(&fixture);
+    let issued = issuance_of(&fixture, &message_id).is_some();
+    (
+        dispatched,
+        issued,
+        before,
+        review_contacts(&fixture, verifier),
+    )
+}
+
+/// DISPATCH-1: with no fleet policy and no fleet service, a handoff into a
+/// gate-capable seat is ordinary work and is delivered.
+#[tokio::test]
+async fn review_dispatch_delivers_a_legacy_handoff_without_a_fleet_policy() {
+    let (dispatched, issued, _, _) = review_dispatch_legacy("dispatch-legacy", false).await;
+    assert!(
+        dispatched,
+        "no policy and no fleet service is ordinary work"
+    );
+    assert!(issued, "the ordinary handoff was issued");
+}
+
+/// DISPATCH-1: the same handoff while the fleet policy cannot be read is
+/// held before contact: a failed read does not prove that no rule governs it.
+#[tokio::test]
+async fn review_dispatch_holds_a_gate_capable_handoff_under_an_unreadable_policy() {
+    let (dispatched, issued, before, after) =
+        review_dispatch_legacy("dispatch-unreadable", true).await;
+    assert!(!dispatched, "the handoff stays pending");
+    assert!(!issued, "the handoff was never issued");
+    assert_eq!(after, before, "the verifier was never contacted");
+}
+
+/// A world whose headroom waits within the explicit 180-second short and
+/// 300-second escalation horizons.
+async fn horizon_world() -> World {
+    let mut capacity = kontor_daemon::DEFAULT_CAPACITY;
+    capacity.headroom = Some(kontor_scheduler::headroom::HeadroomConfig {
+        thresholds: kontor_core::quota::HeadroomThresholds {
+            session_percent: 100,
+            daily_percent: 100,
+            weekly_percent: 100,
+            monthly_percent: 100,
+        },
+        control_plane_reserve_percent: 0,
+        short_horizon_seconds: 180,
+        escalation_horizon_seconds: 300,
+    });
+    World::open_empty_with_a_plane_and_capacity(capacity).await
+}
+
+/// a95205ff: the builder's DeepSeek account is exhausted for one more
+/// minute while Claude has headroom. A verifier independent of the builder
+/// takes Claude rather than waiting on the builder's vendor; without the
+/// rule, it waits for exactly that reset.
+async fn verifier_takeover_near_a_builder_reset(independent: bool) {
+    let fixture = seat_fill_world_in(horizon_world().await, false, 1, false).await;
+    let project = fixture.project;
+    prepare_fake_provider_headroom_for(&fixture.world, &project.to_string(), false).await;
+    let verifier = place_verify_before_the_fleet(&fixture, "near-verify").await;
+    let implement_key = fleet_binding_key(&fixture, "implement");
+    let verify_key = fleet_binding_key(&fixture, "verify");
+    let mut fleet = independence_fleet_yaml(&implement_key, &verify_key, "deepseek-then-claude");
+    if !independent {
+        fleet.truncate(fleet.find("rules:").expect("the rule block"));
+    }
+    write_fleet(&fixture.world, &fleet);
+    let implemented = take_over_blocked_seat(
+        &fixture,
+        delivery_member(&fixture, "implement").id,
+        "implement",
+        "near-builder",
+    )
+    .await;
+    assert_eq!(implemented.status, 200, "{}", implemented.body);
+    assert_eq!(
+        launched_route(&fixture, replaced_successor(&implemented)).0,
+        "opencode"
+    );
+    assert!(
+        fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| store.task_account_selection(project, fixture.task))
+            .expect("the task pin reads")
+            .is_none(),
+        "no task account pin narrows the walk"
+    );
+    let reset = kontor_api::now() + jiff::SignedDuration::from_secs(60);
+    record_fixture_quota(
+        &fixture,
+        account_with_alias(&fixture, "opencode"),
+        "opencode",
+        "exhausted",
+        Some(&reset.to_string()),
+    )
+    .await;
+    let verified = take_over_blocked_seat(&fixture, verifier, "verify", "near-verifier").await;
+    assert!(kontor_api::now() < reset, "the reset is still ahead");
+    if independent {
+        assert_eq!(verified.status, 200, "{}", verified.body);
+        assert_eq!(
+            launched_route(&fixture, replaced_successor(&verified)),
+            ("claude-a".to_owned(), "claude-opus-5".to_owned()),
+            "the independent verifier never waits on the builder's vendor: {}",
+            verified.body
+        );
+    } else {
+        assert_eq!(verified.status, 429, "{}", verified.body);
+        let attempt = fixture
+            .world
+            .daemon
+            .state()
+            .with_store(|store| {
+                store.succession_attempt_by_key(
+                    &IdempotencyKey::parse("near-verifier").expect("a key"),
+                )
+            })
+            .expect("the attempt reads")
+            .expect("the deferred attempt");
+        assert_eq!(
+            attempt.state,
+            kontor_core::succession::SuccessionAttemptState::Deferred
+        );
+        assert_eq!(
+            attempt.request.deferred_until,
+            Some(reset),
+            "it waits for exactly the reset"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_independent_verifier_takes_claude_instead_of_waiting_on_the_builders_vendor() {
+    verifier_takeover_near_a_builder_reset(true).await;
+}
+
+#[tokio::test]
+async fn a_verifier_without_the_rule_waits_for_exactly_the_shared_reset() {
+    verifier_takeover_near_a_builder_reset(false).await;
+}
+
 /// LF-05: a verifier declared independent of the implementer drops the vendor
 /// the implementer was admitted on and takes the next one.
 ///
@@ -40200,7 +44420,7 @@ async fn a_verifier_skips_the_implementers_vendor() {
     let verifier = replaced_successor(&verified);
     assert_eq!(
         launched_route(&fixture, verifier),
-        ("claude-personal".to_owned(), "claude-opus-5".to_owned()),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
         "the independent verifier skips the implementer's recorded vendor: {}",
         verified.body
     );
@@ -40229,7 +44449,7 @@ async fn a_verifier_skips_the_implementers_vendor() {
         "step 1 of the verifier's chain is the dropped vendor: {decisions:?}"
     );
     assert_eq!(decisions[1]["sub_step"], 1);
-    assert_eq!(decisions[1]["provider"], "claude-personal");
+    assert_eq!(decisions[1]["provider"], "claude-a");
     assert_eq!(decisions[1]["model"], "claude-opus-5");
 }
 
@@ -40316,6 +44536,16 @@ async fn an_implementer_placed_before_fleet_yml_does_not_block_its_verifier() {
     let fixture = seat_fill_world_with_recovery(false, 1, false).await;
     let project = fixture.project.to_string();
     prepare_fake_provider_headroom_for(&fixture.world, &project, false).await;
+    let mut catalog: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&unbound_fixture_catalog()).unwrap();
+    catalog["models"]["opus"]["efforts"] = serde_yaml_ng::to_value(Vec::<String>::new()).unwrap();
+    catalog["chains"] = serde_yaml_ng::Value::Mapping(Default::default());
+    activate_through_the_registry(
+        &fixture.world,
+        &serde_yaml_ng::to_string(&catalog).unwrap(),
+        "explicit-unbound-catalog",
+    )
+    .await;
     place_verify_before_the_fleet(&fixture, "lf05-unknown-verify").await;
 
     // A quota takeover cannot walk the frozen `test/test` chain here: its only
@@ -40326,14 +44556,14 @@ async fn an_implementer_placed_before_fleet_yml_does_not_block_its_verifier() {
         &fixture,
         delivery_member(&fixture, "implement").id,
         "implement",
-        &serde_json::json!({"provider": "claude-personal", "model": "claude-opus-5"}),
+        &serde_json::json!({"provider": "claude-a", "model": "claude-opus-5"}),
         "lf05-unknown-implement",
     )
     .await;
     assert_eq!(implementer.status, 200, "{}", implementer.body);
     assert_eq!(
         launched_route(&fixture, replaced_successor(&implementer)),
-        ("claude-personal".to_owned(), "claude-opus-5".to_owned()),
+        ("claude-a".to_owned(), "claude-opus-5".to_owned()),
         "{}",
         implementer.body
     );
@@ -40353,6 +44583,12 @@ async fn an_implementer_placed_before_fleet_yml_does_not_block_its_verifier() {
         &fixture.world,
         &independence_fleet_yaml(&implement_key, &verify_key, "deepseek-then-claude"),
     );
+    activate_through_the_registry(
+        &fixture.world,
+        &independence_fleet_yaml(&implement_key, &verify_key, "deepseek-then-claude"),
+        "lf05-selected-independence-policy",
+    )
+    .await;
 
     // The handler runs in this task on this thread, so the thread-local default
     // is the sink the warning inside the request is written to.
@@ -41397,7 +45633,7 @@ async fn an_admin_reroutes_one_dispatched_never_bound_delivery_seat() {
             "label": "Recovery verifier",
             "harness": "fake.runtime",
             "credential_alias": "recovery-verifier",
-            "selectable_providers": ["codex-personal"],
+            "selectable_providers": ["codex-a"],
             "enabled": true
         }),
     )
@@ -41468,7 +45704,7 @@ async fn an_admin_reroutes_one_dispatched_never_bound_delivery_seat() {
             "expected_task_revision": task_revision,
             "binding_generation": 0,
             "model_route": {
-                "provider": "codex-personal",
+                "provider": "codex-a",
                 "model": "gpt-5.6-sol",
                 "effort": "xhigh"
             }
@@ -41525,11 +45761,17 @@ async fn an_admin_reroutes_one_dispatched_never_bound_delivery_seat() {
         "expected_task_revision": task_revision,
         "binding_generation": 0,
         "model_route": {
-            "provider": "codex-personal",
+            "provider": "codex-a",
             "model": "gpt-5.6-sol",
             "effort": "xhigh"
         }
     });
+    activate_through_the_registry(
+        world,
+        &delivery_fixture_catalog("codex", body["model_route"]["provider"].as_str().unwrap()),
+        "reroute-selected-catalog",
+    )
+    .await;
     let native_before = world.fake.calls().len();
     let rows_before = world.daemon.state().with_store(|store| {
         store
@@ -41921,7 +46163,7 @@ fn reroute_request(predecessor_revision: u64, task_revision: u64) -> serde_json:
         "expected_task_revision": task_revision,
         "binding_generation": 0,
         "model_route": {
-            "provider": "codex-personal",
+            "provider": "codex-a",
             "model": "gpt-5.6-sol",
             "effort": "xhigh"
         }
@@ -41953,7 +46195,7 @@ async fn an_admin_reroutes_a_never_bound_seat_whose_handoff_recorded_no_target()
             "label": "Recovery verifier",
             "harness": "fake.runtime",
             "credential_alias": "recovery-verifier",
-            "selectable_providers": ["codex-personal"],
+            "selectable_providers": ["codex-a"],
             "enabled": true
         }),
     )
@@ -41991,6 +46233,12 @@ async fn an_admin_reroutes_a_never_bound_seat_whose_handoff_recorded_no_target()
         .allowing_launch_of(&RoleSlotId::parse("omega-k3").expect("a role slot"));
     let task_revision = alpha_revision(world, project, epic).await;
     let body = reroute_request(abandoned_revision, task_revision);
+    activate_through_the_registry(
+        world,
+        &delivery_fixture_catalog("codex", body["model_route"]["provider"].as_str().unwrap()),
+        "targetless-selected-catalog",
+    )
+    .await;
     prepare_fake_provider_headroom(world, project).await;
     let replaced = Call::post(
         format!("/v1/projects/{project}/agent-runs/{predecessor_id}/successors:replace"),
@@ -42128,6 +46376,12 @@ async fn replacing_one_slot_preserves_an_abandoned_parent_in_another_slot() {
         ..
     } = &seeded;
     let project_id = ProjectId::parse(project).expect("a project id");
+    activate_through_the_registry(
+        world,
+        &unbound_fixture_catalog(),
+        "explicit-unbound-catalog",
+    )
+    .await;
 
     let recovery_account = Call::post(
         format!("/v1/projects/{project}/provider-account-profiles:ensure"),
@@ -42135,7 +46389,7 @@ async fn replacing_one_slot_preserves_an_abandoned_parent_in_another_slot() {
             "label": "Recovery verifier",
             "harness": "fake.runtime",
             "credential_alias": "recovery-verifier",
-            "selectable_providers": ["codex-personal"],
+            "selectable_providers": ["codex-a"],
             "enabled": true
         }),
     )
@@ -42243,6 +46497,12 @@ async fn succeeding_one_slot_preserves_an_abandoned_parent_in_another_slot() {
         ..
     } = &seeded;
     let project_id = ProjectId::parse(project).expect("a project id");
+    activate_through_the_registry(
+        world,
+        &unbound_fixture_catalog(),
+        "explicit-unbound-catalog",
+    )
+    .await;
 
     // The exact alias the never-bound reroute resolves, and nothing else.
     let recovery_account = Call::post(
@@ -42251,7 +46511,7 @@ async fn succeeding_one_slot_preserves_an_abandoned_parent_in_another_slot() {
             "label": "Recovery verifier",
             "harness": "fake.runtime",
             "credential_alias": "recovery-verifier",
-            "selectable_providers": ["codex-personal"],
+            "selectable_providers": ["codex-a"],
             "enabled": true
         }),
     )
@@ -42404,11 +46664,14 @@ async fn succeeding_one_slot_preserves_an_abandoned_parent_in_another_slot() {
                 quota_state_revision: quota.revision,
                 quota_evidence_hash: quota.evidence_hash.clone(),
                 quota_provider: quota.provider.clone(),
-                successor_model_rung: Some(ModelRung {
-                    provider: ProviderRef("test".to_owned()),
-                    model: ModelRef("test".to_owned()),
-                    effort: None,
-                }),
+                successor_model_rung: Some(
+                    ModelRung {
+                        provider: ProviderRef("test".to_owned()),
+                        model: ModelRef("test".to_owned()),
+                        effort: None,
+                    }
+                    .into(),
+                ),
                 successor_account_profile_id: Some(relief_id),
                 idempotency_key: key.clone(),
                 intent_hash: ContentHash::of(b"succeed-with-recovered-sibling-intent"),
@@ -45218,7 +49481,43 @@ struct Composed {
 }
 
 async fn compose_realm(root: &str) -> Composed {
-    let world = World::open_empty_with_a_plane().await;
+    compose_realm_with_history(root, false, false).await
+}
+async fn compose_catalogued_realm(root: &str) -> Composed {
+    compose_realm_options(root, false, false, false, Some(&unbound_fixture_catalog())).await
+}
+async fn compose_legacy_realm(root: &str) -> Composed {
+    compose_realm_with_history(root, true, false).await
+}
+async fn compose_realm_with_history(root: &str, historical: bool, jira_keys: bool) -> Composed {
+    compose_realm_options(root, historical, jira_keys, false, None).await
+}
+async fn compose_native_consultation_realm(root: &str, jira_keys: bool) -> Composed {
+    compose_realm_options(root, false, jira_keys, true, None).await
+}
+async fn compose_realm_options(
+    root: &str,
+    historical: bool,
+    jira_keys: bool,
+    native: bool,
+    route_policy: Option<&str>,
+) -> Composed {
+    let catalog = route_policy
+        .map(str::to_owned)
+        .unwrap_or_else(native_fixture_catalog);
+    let mut world = if native {
+        World::open_native_consultations_with_routes(&catalog).await
+    } else {
+        World::open_empty_with_a_plane().await
+    };
+    let selected_root = world.directory.path().join("checkout");
+    let selected_root = selected_root.canonicalize().ok();
+    let root = if native {
+        selected_root.as_ref().unwrap().to_str().unwrap()
+    } else {
+        root
+    };
+    world.historical_epics = historical;
     world.daemon.reconcile().await;
 
     let created = ensure_project(&world, "compose-project", "Kontor", root).await;
@@ -45229,6 +49528,59 @@ async fn compose_realm(root: &str) -> Composed {
         .to_owned();
     let project_revision = created.json()["revision"].as_u64().expect("a revision");
 
+    if jira_keys {
+        world.daemon.state().with_store(|store| {
+            let definition = jira_key_successor_definition();
+            let id = project_id_of(&project);
+            store
+                .publish_team_definition(id, &definition, kontor_api::now())
+                .unwrap();
+            let held = store
+                .get_project_team_definition_default(id)
+                .unwrap()
+                .unwrap();
+            store
+                .set_project_team_definition_default(
+                    &kontor_core::repository::ProjectTeamDefinitionDefault {
+                        project_id: id,
+                        expected: Some(held.definition),
+                        definition: kontor_core::spec::TeamDefinitionSnapshot::from_revision(
+                            &definition,
+                        )
+                        .unwrap(),
+                        operational_domain_bundle_hash: None,
+                        selected_at: kontor_api::now(),
+                    },
+                    held.operational_domain_bundle_hash.as_ref(),
+                )
+                .unwrap();
+        });
+        harness::DomainSelectionFixture::bind(&world, project_id_of(&project));
+    }
+    if native || route_policy.is_some() {
+        activate_through_the_registry(&world, &catalog, "native-fixture-catalog").await;
+    }
+    if native {
+        // Selected packs offer candidates; this historical test preset is explicitly installed.
+        let template = kontor_profiles::seeds::bundled_consultation_presets()
+            .unwrap()
+            .committee_templates
+            .into_iter()
+            .find(|template| template.template_id.to_string() == COMMITTEE_PRESET)
+            .unwrap();
+        let definition: serde_json::Value =
+            serde_json::from_str(template.canonicalize().unwrap().json()).unwrap();
+        let preview = Call::post(
+            format!("/v1/projects/{project}/committee-templates:preview"),
+            &serde_json::json!({"definition":definition}),
+        )
+        .signed_as(&world, "admin")
+        .send(&world)
+        .await;
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        let installed=Call::post(format!("/v1/projects/{project}/committee-templates:apply"),&serde_json::json!({"definition":definition,"preview_hash":preview.json()["preview_hash"],"expected_revision":current_project_revision(&world,&project).await})).signed_as(&world,"admin").with_key("native-fixture-committee-preset").send(&world).await;
+        assert_eq!(installed.status, 200, "{}", installed.body);
+    }
     let account = Call::post(
         format!("/v1/projects/{project}/provider-account-profiles:ensure"),
         &serde_json::json!({
@@ -45249,18 +49601,17 @@ async fn compose_realm(root: &str) -> Composed {
         .to_owned();
 
     let category = first_category(&world).await;
-    let applied = Call::post(
-        format!("/v1/projects/{project}/epics:apply"),
+    let applied = apply_fixture_epic(
+        &world,
+        &project,
         &epic_body(
             project_revision,
             "Composed epic",
             &category,
-            serde_json::json!([{"title": "Do the thing"}]),
+            if native {serde_json::json!([{"title":"Do the thing","worktree":format!("{root}/declared-task")}])} else {serde_json::json!([{"title":"Do the thing"}])},
         ),
+        "compose-epic",
     )
-    .signed_as(&world, "admin")
-    .with_key("compose-epic")
-    .send(&world)
     .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
     let epic = applied.json()["epic_id"]
@@ -45424,6 +49775,8 @@ async fn a_typed_task_without_a_legacy_short_code_materializes_without_inventing
 async fn a_legacy_jira_import_materializes_semantic_epic_control_and_ticket_titles() {
     let world = World::open_empty_with_a_plane().await;
     world.daemon.reconcile().await;
+    activate_through_the_registry(&world, &unbound_fixture_catalog(), "legacy-import-catalog")
+        .await;
     let created = ensure_project(
         &world,
         "legacy-naming-project",
@@ -45795,7 +50148,7 @@ async fn a_legacy_jira_import_materializes_semantic_epic_control_and_ticket_titl
     .await;
     let roster_preview = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/roster:upgrade-preview"),
-        &serde_json::json!({"target": {"id": SEEDED_CATALOG, "version": 1}}),
+        &serde_json::json!({"target": {"id": SEEDED_CATALOG, "version": current_core_team_revision(&world, &project) - 1}}),
     )
     .signed_as(&world, "admin")
     .send(&world)
@@ -46438,6 +50791,13 @@ async fn partial_epic_admission_reuses_its_frozen_definition_after_default_chang
         store
             .pin_mini_project_team_definition(&definition)
             .expect("partial definition pin");
+        // A partial admission retains its exact roster alongside its other pins.
+        let mut roster = store
+            .get_epic_roster(project, original_epic)
+            .expect("roster reads")
+            .expect("original frozen roster");
+        roster.mini_project_id = partial_epic;
+        store.put_epic_roster(&roster).expect("partial roster pin");
         assert!(
             store
                 .list_topology_nodes(project, Some(partial_epic))
@@ -46531,7 +50891,7 @@ async fn partial_epic_admission_reuses_its_frozen_definition_after_default_chang
 /// actually created under, on the same native, without minting a second one.
 #[tokio::test]
 async fn a_lost_launch_acknowledgement_keeps_the_autonomy_its_native_was_created_under() {
-    let composed = compose_realm("/tmp/kontor-hosted-lost-launch-ack").await;
+    let composed = compose_catalogued_realm("/tmp/kontor-hosted-lost-launch-ack").await;
     let world = &composed.world;
     let project = ProjectId::parse(&composed.project).expect("project");
     let epic = MiniProjectId::parse(&composed.epic).expect("epic");
@@ -46673,7 +51033,7 @@ async fn a_lost_launch_acknowledgement_keeps_the_autonomy_its_native_was_created
 
 #[tokio::test]
 async fn native_child_archive_requires_retirement_and_recovers_a_lost_acknowledgement() {
-    let composed = compose_realm("/tmp/kontor-native-child-cleanup").await;
+    let composed = compose_catalogued_realm("/tmp/kontor-native-child-cleanup").await;
     let world = &composed.world;
     let project = ProjectId::parse(&composed.project).expect("project");
     let epic = MiniProjectId::parse(&composed.epic).expect("epic");
@@ -48170,7 +52530,9 @@ async fn a_reopened_realm_admits_under_the_stored_capacity_and_the_scheduler_pro
     daemon.state().signals().stop();
     drop(daemon);
     let restarted = Daemon::start(
-        DaemonConfig::at(&state_root).with_port(0),
+        DaemonConfig::at(&state_root)
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -49094,7 +53456,9 @@ async fn a_quarantined_qnr_code_is_corrected_without_weakening_canonical_assignm
 /// pinned Team Definition and switches its pin only after complete readback.
 #[tokio::test]
 async fn a_team_definition_upgrade_preserves_native_ids_and_renders_confirmed_item_codes() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     world.daemon.reconcile().await;
     std::fs::create_dir_all("/tmp/kontor-item-code-naming/task/.git")
         .expect("the legacy task worktree exists");
@@ -49134,11 +53498,7 @@ async fn a_team_definition_upgrade_preserves_native_ids_and_renders_confirmed_it
         .as_object_mut()
         .expect("the task is an object")
         .remove("ticket_links");
-    let applied = Call::post(format!("/v1/projects/{project}/epics:apply"), &body)
-        .signed_as(&world, "admin")
-        .with_key("item-code-epic")
-        .send(&world)
-        .await;
+    let applied = apply_fixture_epic(&world, &project, &body, "item-code-epic").await;
     assert_eq!(applied.status, 200, "{}", applied.body);
     assert_eq!(applied.json()["epic_backlog_code"], "KOP");
     let epic = applied.json()["epic_id"]
@@ -49190,13 +53550,9 @@ async fn a_team_definition_upgrade_preserves_native_ids_and_renders_confirmed_it
     .with_key("item-code-missing-confirmation")
     .send(&world)
     .await;
-    assert_eq!(refused.status, 409, "{}", refused.body);
-    assert_eq!(refused.code(), "placement_blocked");
-    assert!(
-        refused.body.contains("confirmed Jira link"),
-        "{}",
-        refused.body
-    );
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.code(), "invalid_request");
+    assert!(refused.body.contains("operational_domain_unpinned"));
     let refused_calls = world.fake.calls();
     assert!(
         refused_calls.iter().all(|call| !matches!(
@@ -49281,34 +53637,15 @@ async fn a_team_definition_upgrade_preserves_native_ids_and_renders_confirmed_it
             .expect("the Jira batch confirms");
     });
 
-    let materialized_control = Call::post(
-        format!("/v1/projects/{project}/topology:materialize"),
-        &serde_json::json!({
-            "target": {"scope": "epic_control", "epic_id": epic},
-            "expected_revision": project_revision
-        }),
+    materialize_execution_topology_only(
+        &world,
+        &project,
+        project_revision,
+        &epic,
+        &task,
+        "item-code-historical",
     )
-    .signed_as(&world, "operator")
-    .with_key("item-code-control-confirmed")
-    .send(&world)
     .await;
-    assert_eq!(
-        materialized_control.status, 200,
-        "{}",
-        materialized_control.body
-    );
-    let materialized = Call::post(
-        format!("/v1/projects/{project}/topology:materialize"),
-        &serde_json::json!({
-            "target": {"scope": "ticket", "task_id": task},
-            "expected_revision": project_revision
-        }),
-    )
-    .signed_as(&world, "operator")
-    .with_key("item-code-confirmed")
-    .send(&world)
-    .await;
-    assert_eq!(materialized.status, 200, "{}", materialized.body);
 
     let topology = Call::get(format!(
         "/v1/projects/{project}/topology:inspect?epic_id={epic}"
@@ -49724,7 +54061,9 @@ async fn a_team_definition_upgrade_preserves_native_ids_and_renders_confirmed_it
 
 #[tokio::test]
 async fn an_archived_rename_pending_advisor_can_retire_and_complete_the_same_migration() {
-    let composed = compose_realm("/tmp/kontor-archived-advisor-naming-migration").await;
+    let composed =
+        compose_native_consultation_realm("/tmp/kontor-archived-advisor-naming-migration", false)
+            .await;
     let world = &composed.world;
     let project = &composed.project;
     let epic = &composed.epic;
@@ -49991,7 +54330,7 @@ async fn an_archived_rename_pending_advisor_can_retire_and_complete_the_same_mig
 /// block the live census or be retitled to make old history look current.
 #[tokio::test]
 async fn a_team_definition_upgrade_leaves_archived_native_history_untouched() {
-    let composed = compose_realm("/tmp/kontor-archived-team-definition-history").await;
+    let composed = compose_legacy_realm("/tmp/kontor-archived-team-definition-history").await;
     let world = &composed.world;
     let epic = Call::get(format!(
         "/v1/projects/{}/epics/{}",
@@ -50006,29 +54345,15 @@ async fn a_team_definition_upgrade_leaves_archived_native_history_untouched() {
         .expect("the composed task id")
         .to_owned();
 
-    for (key, target) in [
-        (
-            "archived-history-control",
-            serde_json::json!({"scope": "epic_control", "epic_id": composed.epic}),
-        ),
-        (
-            "archived-history-ticket",
-            serde_json::json!({"scope": "ticket", "task_id": task}),
-        ),
-    ] {
-        let materialized = Call::post(
-            format!("/v1/projects/{}/topology:materialize", composed.project),
-            &serde_json::json!({
-                "target": target,
-                "expected_revision": composed.project_revision,
-            }),
-        )
-        .signed_as(world, "operator")
-        .with_key(key)
-        .send(world)
-        .await;
-        assert_eq!(materialized.status, 200, "{}", materialized.body);
-    }
+    materialize_execution_topology_only(
+        world,
+        &composed.project,
+        composed.project_revision,
+        &composed.epic,
+        &task,
+        "archived-history",
+    )
+    .await;
 
     let project_id = ProjectId::parse(&composed.project).expect("a project id");
     let epic_id = MiniProjectId::parse(&composed.epic).expect("an epic id");
@@ -50231,7 +54556,9 @@ async fn a_team_definition_upgrade_leaves_archived_native_history_untouched() {
 /// active-TSW seat completeness fence is covered separately and remains strict.
 #[tokio::test]
 async fn a_team_definition_upgrade_ignores_open_runs_on_archived_task_topology() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let (project, epic, _account, seats) =
@@ -50845,9 +55172,18 @@ fn seat(role_code: &str, presence: &str, ad_hoc_allowed: bool) -> serde_json::Va
 /// A roster is previewed, published and read back as what was published.
 #[tokio::test]
 async fn a_core_team_is_previewed_applied_and_read_back() {
-    let composed = compose_realm("/tmp/kontor-op04-core-team").await;
-    let world = &composed.world;
-    let project = &composed.project;
+    let world = World::open_empty().await;
+    let created = ensure_project_raw(
+        &world,
+        "empty-core-team-project",
+        "Core Team",
+        "/tmp/kontor-op04-core-team",
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    let project = created.json()["project_id"].as_str().unwrap().to_owned();
+    let project = &project;
+    let world = &world;
 
     let previewed = Call::post(
         format!("/v1/projects/{project}/core-team:preview"),
@@ -50952,7 +55288,7 @@ async fn a_repeated_core_team_apply_publishes_one_revision() {
     let body = serde_json::json!({
         "seats": [seat("QA", "on_demand", false)],
         "preview_hash": preview_hash,
-        "expected_revision": 1,
+        "expected_revision": current_core_team_revision(world, project),
     });
 
     let first = Call::post(format!("/v1/projects/{project}/core-team:apply"), &body)
@@ -51092,6 +55428,15 @@ async fn adopt_session_base(world: &World, project: &str, project_revision: u64)
 }
 
 /// Publish a Core Team, and answer with the project's revision afterwards.
+fn current_core_team_revision(world: &World, project: &str) -> u64 {
+    world
+        .daemon
+        .state()
+        .with_store(|store| store.get_current_core_team(ProjectId::parse(project).unwrap()))
+        .unwrap()
+        .map_or(1, |roster| u64::from(roster.version.get()) + 1)
+}
+
 async fn publish_core_team(world: &World, project: &str, seats: serde_json::Value) -> u64 {
     let previewed = Call::post(
         format!("/v1/projects/{project}/core-team:preview"),
@@ -51110,7 +55455,7 @@ async fn publish_core_team(world: &World, project: &str, seats: serde_json::Valu
         &serde_json::json!({
             "seats": seats,
             "preview_hash": preview_hash,
-            "expected_revision": 1,
+            "expected_revision": current_core_team_revision(world, project),
         }),
     )
     .signed_as(world, "admin")
@@ -51366,8 +55711,8 @@ async fn a_quick_ineligible_role_cannot_open_a_session() {
 
 /// A promotion builds one epic, seats the frozen roster and hands the work on.
 #[tokio::test]
-async fn a_promotion_creates_one_epic_and_hands_the_work_to_its_lsa() {
-    let composed = compose_realm("/tmp/kontor-op04-promotion").await;
+async fn unpinned_promotion_refuses_while_pinned_epic_native_recovery_remains_idempotent() {
+    let composed = compose_catalogued_realm("/tmp/kontor-op04-promotion").await;
     let world = &composed.world;
     let project = &composed.project;
     adopt_session_base(world, project, composed.project_revision).await;
@@ -51424,7 +55769,8 @@ async fn a_promotion_creates_one_epic_and_hands_the_work_to_its_lsa() {
         previewed.body
     );
 
-    let body = promotion_apply_body(&preview_hash);
+    let mut body = promotion_apply_body(&preview_hash);
+    body["execution_scope"]["external_epic_key"] = serde_json::json!("ASMA-9002");
     let applied = Call::post(
         format!("/v1/projects/{project}/quick-sessions/{session}/promotion:apply"),
         &body,
@@ -51433,13 +55779,9 @@ async fn a_promotion_creates_one_epic_and_hands_the_work_to_its_lsa() {
     .with_key("promote-once")
     .send(world)
     .await;
-    assert_eq!(applied.status, 200, "{}", applied.body);
-    let epic = applied.json()["epic_id"]
-        .as_str()
-        .expect("an epic")
-        .to_owned();
+    assert_unpinned_promotion(world, project, &session, &applied);
+    let epic = pinned_runtime_epic(world, project, "Pinned runtime recovery").await;
     confirm_promoted_epic_identity(world, project, &epic, "PROMO", "ASMA-9001");
-    assert_eq!(applied.json()["quick_session_id"], session.as_str());
 
     // The epic carries the roster it was staffed from, with its seats filled.
     let roster = Call::get(format!(
@@ -52310,14 +56652,8 @@ async fn a_promotion_creates_one_epic_and_hands_the_work_to_its_lsa() {
     .with_key("promote-once")
     .send(world)
     .await;
-    assert_eq!(again.status, 200, "{}", again.body);
-    assert_eq!(
-        again.json()["epic_id"],
-        epic.as_str(),
-        "the retry promoted to a second epic: {}",
-        again.body
-    );
-    assert_eq!(again.json()["receipt"]["applied"], "unchanged");
+    assert_unpinned_promotion(world, project, &session, &again);
+    assert_eq!(world.fake.calls().len(), calls_after_handoff);
 
     // MUT-8196-3. The route correction earlier in this regression replaces a TPM, and TPM seeds no
     // persona -- so dropping the role prompt from the *successor* launch cannot
@@ -52681,7 +57017,7 @@ async fn a_promotion_creates_one_epic_and_hands_the_work_to_its_lsa() {
 
 /// A later project edit does not touch an epic already staffed.
 #[tokio::test]
-async fn a_later_core_team_edit_leaves_a_promoted_epic_frozen() {
+async fn a_later_core_team_edit_leaves_a_domain_pinned_epic_frozen() {
     let composed = compose_realm("/tmp/kontor-op04-frozen").await;
     let world = &composed.world;
     let project = &composed.project;
@@ -52693,44 +57029,7 @@ async fn a_later_core_team_edit_leaves_a_promoted_epic_frozen() {
     )
     .await;
 
-    let opened = Call::post(
-        format!("/v1/projects/{project}/quick-sessions:ensure"),
-        &serde_json::json!({
-            "role": {
-                "catalog_revision": {"id": SEEDED_CATALOG, "version": 1},
-                "role_code": "SA",
-            },
-            "purpose": "Freeze me",
-        }),
-    )
-    .signed_as(world, "operator")
-    .with_key("quick-frozen")
-    .send(world)
-    .await;
-    assert_eq!(opened.status, 200, "{}", opened.body);
-    let session = opened.json()["quick_session_id"]
-        .as_str()
-        .expect("id")
-        .to_owned();
-
-    let previewed = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{session}/promotion:preview"),
-        &serde_json::json!({}),
-    )
-    .signed_as(world, "operator")
-    .send(world)
-    .await;
-    assert_eq!(previewed.status, 200, "{}", previewed.body);
-    let applied = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{session}/promotion:apply"),
-        &promotion_apply_body(previewed.json()["preview_hash"].as_str().expect("hash")),
-    )
-    .signed_as(world, "operator")
-    .with_key("promote-frozen")
-    .send(world)
-    .await;
-    assert_eq!(applied.status, 200, "{}", applied.body);
-    let epic = applied.json()["epic_id"].as_str().expect("epic").to_owned();
+    let epic = pinned_runtime_epic(world, project, "Freeze me").await;
 
     // The project adds a role after the epic was staffed.
     let previewed = Call::post(
@@ -52746,7 +57045,7 @@ async fn a_later_core_team_edit_leaves_a_promoted_epic_frozen() {
         &serde_json::json!({
             "seats": [seat("SA", "default", true), seat("QA", "default", false)],
             "preview_hash": previewed.json()["preview_hash"].as_str().expect("hash"),
-            "expected_revision": 2,
+            "expected_revision": current_core_team_revision(world, project),
         }),
     )
     .signed_as(world, "admin")
@@ -52782,7 +57081,7 @@ async fn a_later_core_team_edit_leaves_a_promoted_epic_frozen() {
     // The explicit upgrade is how it moves, and it adds only the new role.
     let previewed = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/roster:upgrade-preview"),
-        &serde_json::json!({"target": {"id": SEEDED_CATALOG, "version": 2}}),
+        &serde_json::json!({"target": {"id": SEEDED_CATALOG, "version": current_core_team_revision(world, project) - 1}}),
     )
     .signed_as(world, "admin")
     .send(world)
@@ -52888,7 +57187,7 @@ async fn a_legacy_epic_bootstraps_one_frozen_roster_and_one_leadership_pair() {
     let previewed = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/roster:upgrade-preview"),
         &serde_json::json!({
-            "target": {"id": SEEDED_CATALOG, "version": 1},
+            "target": {"id": SEEDED_CATALOG, "version": current_core_team_revision(world, project) - 1},
         }),
     )
     .signed_as(world, "admin")
@@ -53013,6 +57312,28 @@ async fn a_legacy_epic_bootstraps_one_frozen_roster_and_one_leadership_pair() {
 // subject permanently: neither row has a delete, an abort or a reset.
 // ---------------------------------------------------------------------------
 
+fn assert_unpinned_promotion(world: &World, project: &str, session: &str, answer: &Answer) {
+    assert_eq!(answer.status, 400, "{}", answer.body);
+    assert!(answer.body.contains("operational_domain_unpinned"));
+    world.daemon.state().with_store(|store| {
+        let promotion = store
+            .get_promotion(QuickSessionId::parse(session).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            promotion.completed_at.is_none()
+                && promotion.handoff.is_none()
+                && promotion.lsa_seat_binding_id.is_none()
+        );
+        assert!(
+            store
+                .list_topology_nodes(project_id_of(project), Some(promotion.mini_project_id))
+                .unwrap()
+                .is_empty()
+        );
+    });
+}
+
 /// Open one Quick session and answer with its id and the preview of promoting it.
 async fn quick_session_ready_to_promote(
     world: &World,
@@ -53063,7 +57384,8 @@ async fn quick_session_ready_to_promote(
 /// resume that cannot read what it needs is not a retryable error — it is a
 /// Quick session that can never be promoted, by any caller, ever.
 #[tokio::test]
-async fn a_promotion_interrupted_after_authorization_resumes_to_completion() {
+async fn an_unpinned_promotion_interrupted_after_authorization_retains_intent_without_granting_effects()
+ {
     let composed = compose_realm("/tmp/kontor-op04-resume-promotion").await;
     let world = &composed.world;
     let project = &composed.project;
@@ -53125,40 +57447,29 @@ async fn a_promotion_interrupted_after_authorization_resumes_to_completion() {
     .with_key("promote-resume")
     .send(world)
     .await;
+    assert_unpinned_promotion(world, project, &session, &resumed);
     assert_eq!(
-        resumed.status, 200,
-        "an interrupted promotion could not be resumed: {}",
-        resumed.body
+        world
+            .daemon
+            .state()
+            .with_store(|store| store.get_promotion(quick_session_id))
+            .unwrap()
+            .unwrap()
+            .mini_project_id,
+        epic_id
     );
-    assert_eq!(
-        resumed.json()["epic_id"],
-        epic_id.to_string().as_str(),
-        "the resume built a second epic: {}",
-        resumed.body
-    );
-
-    // And it is a real epic, with the seats the frozen roster called for.
+    let before = world.fake.calls().len();
     let materialized = Call::post(
         format!("/v1/projects/{project}/epics/{epic_id}/core-team/seats:materialize"),
-        &serde_json::json!({"expected_revision": 1}),
+        &serde_json::json!({"expected_revision":1}),
     )
     .signed_as(world, "admin")
     .with_key("materialize-resumed")
     .send(world)
     .await;
-    assert_eq!(materialized.status, 200, "{}", materialized.body);
-    let answered = materialized.json();
-    let lsa = answered["core_team"]["seats"]
-        .as_array()
-        .expect("seats")
-        .iter()
-        .find(|entry| entry["role"]["role_code"] == "LSA")
-        .expect("an LSA seat");
-    assert!(
-        lsa["seat_binding_id"].as_str().is_some(),
-        "the resumed epic never seated its LSA: {}",
-        materialized.body
-    );
+    assert_eq!(materialized.status, 400, "{}", materialized.body);
+    assert!(materialized.body.contains("operational_domain_unpinned"));
+    assert_eq!(world.fake.calls().len(), before);
 }
 
 /// An ensure interrupted after its row was written completes the placement.
@@ -53659,7 +57970,7 @@ async fn a_refused_first_advance_creates_no_completion_run_and_no_receipt() {
 /// ticket gate keeps OP-01 evidence plumbing out of the assertions.
 #[tokio::test]
 async fn advance_and_remediate_judge_the_key_before_the_revision() {
-    let composed = compose_realm("/tmp/kontor-op06-machine").await;
+    let composed = compose_catalogued_realm("/tmp/kontor-op06-machine").await;
     let world = &composed.world;
     let project = &composed.project;
     adopt_session_base(world, project, composed.project_revision).await;
@@ -53669,21 +57980,7 @@ async fn advance_and_remediate_judge_the_key_before_the_revision() {
         serde_json::json!([seat("SA", "default", true)]),
     )
     .await;
-    let (session, hash) =
-        quick_session_ready_to_promote(world, project, "Drive completion", "op06-quick").await;
-    let promoted = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{session}/promotion:apply"),
-        &promotion_apply_body(&hash),
-    )
-    .signed_as(world, "operator")
-    .with_key("op06-promote")
-    .send(world)
-    .await;
-    assert_eq!(promoted.status, 200, "{}", promoted.body);
-    let epic = promoted.json()["epic_id"]
-        .as_str()
-        .expect("an epic")
-        .to_owned();
+    let epic = pinned_runtime_epic(world, project, "Drive completion").await;
     confirm_promoted_epic_identity(world, project, &epic, "PROMO", "ASMA-9001");
 
     let materialized = Call::post(
@@ -53712,6 +58009,7 @@ async fn advance_and_remediate_judge_the_key_before_the_revision() {
     };
     let lsa = seat_of("LSA");
     let tpm = seat_of("TPM");
+    let sa = seat_of("SA");
 
     let epic_id = MiniProjectId::parse(&epic).expect("an epic id");
     let project_id = ProjectId::parse(project).expect("a project id");
@@ -53806,6 +58104,549 @@ async fn advance_and_remediate_judge_the_key_before_the_revision() {
             .is_empty(),
         "materializing the native is not itself a completion transition"
     );
+    // The native leadership seats must be able to read the exact CAS state
+    // that their remediation writes consume, without realm-wide observer power.
+    let scoped_completion =
+        |actor: SeatBindingId, generation: u64, target_project: &str, target_epic: &str| {
+            Call::get(format!(
+                "/v1/projects/{target_project}/epics/{target_epic}/completion"
+            ))
+            .with_token(
+                world
+                    .daemon
+                    .state()
+                    .credentials()
+                    .seat_credential_for_generation(actor, generation),
+            )
+        };
+    let completion_reads_db =
+        rusqlite::Connection::open(world.directory.path().join("kontor.db")).unwrap();
+    let read_receipts = || {
+        completion_reads_db
+            .query_row("SELECT count(*) FROM command_receipts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let receipts_before_reads = read_receipts();
+    let calls_before_reads = world.fake.calls();
+    let shared_completion = Call::get(format!("/v1/projects/{project}/epics/{epic}/completion"))
+        .signed_as(world, "observer")
+        .send(world)
+        .await;
+    assert_eq!(shared_completion.status, 200, "{}", shared_completion.body);
+    for actor in [lsa, tpm] {
+        let read = scoped_completion(actor, 1, project, &epic)
+            .send(world)
+            .await;
+        assert_eq!(
+            read.status, 200,
+            "scoped leadership must read its own completion: {}",
+            read.body
+        );
+        assert_eq!(read.json(), shared_completion.json());
+    }
+    for tier in ["operator", "admin"] {
+        let read = Call::get(format!("/v1/projects/{project}/epics/{epic}/completion"))
+            .signed_as(world, tier)
+            .send(world)
+            .await;
+        assert_eq!(read.status, 200, "{}", read.body);
+        assert_eq!(read.json(), shared_completion.json());
+    }
+    let wrong_role = scoped_completion(sa, 1, project, &epic).send(world).await;
+    assert_eq!(wrong_role.status, 403, "{}", wrong_role.body);
+    let tpm_title: String = completion_reads_db
+        .query_row(
+            "SELECT standard_title FROM seat_bindings WHERE id=?1",
+            [tpm.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // Even a materialized native loses this read authority when its persisted
+    // role ceases to be leadership; its bearer and occupancy remain unchanged.
+    completion_reads_db
+        .execute(
+            "UPDATE seat_bindings SET role_code='AUD', standard_title='AUD' WHERE id=?1",
+            [tpm.to_string()],
+        )
+        .unwrap();
+    let role_drift = scoped_completion(tpm, 1, project, &epic).send(world).await;
+    assert_eq!(role_drift.status, 403, "{}", role_drift.body);
+    assert!(role_drift.json().get("phase").is_none());
+    completion_reads_db
+        .execute(
+            "UPDATE seat_bindings SET role_code='TPM', standard_title=?2 WHERE id=?1",
+            [&tpm.to_string(), &tpm_title],
+        )
+        .unwrap();
+    let no_global_observer = Call::get(format!("/v1/projects/{project}/completion-profiles"))
+        .with_token(
+            world
+                .daemon
+                .state()
+                .credentials()
+                .seat_credential_for_generation(lsa, 1),
+        )
+        .send(world)
+        .await;
+    assert_eq!(
+        no_global_observer.status, 403,
+        "scoped access cannot widen Caller::require: {}",
+        no_global_observer.body
+    );
+    assert_eq!(
+        world.fake.calls(),
+        calls_before_reads,
+        "completion reads cause no native operation"
+    );
+    assert_eq!(
+        read_receipts(),
+        receipts_before_reads,
+        "completion reads create no receipt"
+    );
+
+    // Another real epic has a durable completion to leak if scope is bypassed.
+    // Materialize its control plane first, so its own LSA and TPM seats exist
+    // and the refusal below is the epic-membership fence rather than "this
+    // epic has no control plane".
+    let other_epic_read = Call::get(format!("/v1/projects/{project}/epics/{}", composed.epic))
+        .signed_as(world, "observer")
+        .send(world)
+        .await;
+    assert_eq!(other_epic_read.status, 200, "{}", other_epic_read.body);
+    let other_materialized = Call::post(
+        format!(
+            "/v1/projects/{project}/epics/{}/core-team/seats:materialize",
+            composed.epic
+        ),
+        &serde_json::json!({"expected_revision": other_epic_read.json()["revision"]}),
+    )
+    .signed_as(world, "admin")
+    .with_key("op06-other-epic-materialize")
+    .send(world)
+    .await;
+    assert_eq!(
+        other_materialized.status, 200,
+        "{}",
+        other_materialized.body
+    );
+    let other_seats = other_materialized.json()["core_team"]["seats"]
+        .as_array()
+        .expect("core seats")
+        .clone();
+    for role in ["LSA", "TPM"] {
+        let other_seat = SeatBindingId::parse(
+            other_seats
+                .iter()
+                .find(|entry| entry["role"]["role_code"] == role)
+                .unwrap_or_else(|| panic!("the other epic's {role} seat"))["seat_binding_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("a bound {role} seat")),
+        )
+        .expect("a seat binding id");
+        assert_ne!(
+            other_seat,
+            seat_of(role),
+            "the other epic must hold its own {role}"
+        );
+    }
+    let mut other_completion = seed(&ticket_phase);
+    other_completion.mini_project_id = MiniProjectId::parse(&composed.epic).unwrap();
+    world
+        .daemon
+        .state()
+        .with_store(|store| store.create_epic_completion(&other_completion))
+        .unwrap();
+    let other_read = Call::get(format!(
+        "/v1/projects/{project}/epics/{}/completion",
+        composed.epic
+    ))
+    .signed_as(world, "observer")
+    .send(world)
+    .await;
+    assert_eq!(other_read.status, 200, "{}", other_read.body);
+    for actor in [lsa, tpm] {
+        let cross_epic = scoped_completion(actor, 1, project, &composed.epic)
+            .send(world)
+            .await;
+        assert_eq!(
+            cross_epic.status, 403,
+            "another epic's leadership must not read this completion: {}",
+            cross_epic.body
+        );
+        assert_eq!(cross_epic.code(), "forbidden");
+        assert!(cross_epic.json().get("phase").is_none());
+    }
+    // The other epic's TPM seat retires. The membership check refuses this
+    // reader before any of that epic's staffing is read, so its unbound role
+    // is never reported.
+    let other_tpm = SeatBindingId::parse(
+        other_seats
+            .iter()
+            .find(|entry| entry["role"]["role_code"] == "TPM")
+            .expect("the other epic's TPM seat")["seat_binding_id"]
+            .as_str()
+            .expect("a bound TPM seat"),
+    )
+    .expect("a seat binding id");
+    completion_reads_db
+        .execute(
+            "UPDATE seat_bindings SET lifecycle='retired' WHERE id=?1",
+            [other_tpm.to_string()],
+        )
+        .unwrap();
+    let unbound_role = scoped_completion(tpm, 1, project, &composed.epic)
+        .send(world)
+        .await;
+    assert_eq!(
+        unbound_role.status, 403,
+        "an unbound role in another epic is that epic's staffing: {}",
+        unbound_role.body
+    );
+    assert_eq!(unbound_role.code(), "forbidden");
+    assert!(unbound_role.json().get("phase").is_none());
+    let foreign_project = ensure_project(
+        world,
+        "completion-read-foreign-project",
+        "Other project",
+        "/tmp/kontor-completion-read-foreign",
+    )
+    .await;
+    assert_eq!(foreign_project.status, 200, "{}", foreign_project.body);
+    let foreign_project_id = foreign_project.json()["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for actor in [lsa, tpm] {
+        let cross_project = scoped_completion(actor, 1, &foreign_project_id, &epic)
+            .send(world)
+            .await;
+        assert_eq!(cross_project.status, 403, "{}", cross_project.body);
+        assert!(cross_project.json().get("phase").is_none());
+    }
+    // The epic-id form resolves without any store lookup. A Jira key does not:
+    // the resolver reads the addressed project's binding tables first, and the
+    // store tells a missing key, an unconfirmed one and a task-kind one apart.
+    // A seat of another project must be refused before any of that is read.
+    let foreign_epic_key = test_jira_key("foreign completion epic");
+    let foreign_task_key = test_jira_key("foreign completion task");
+    let absent_key = test_jira_key("foreign completion absent");
+    let mut foreign_body = epic_body(
+        foreign_project.json()["revision"]
+            .as_u64()
+            .expect("a foreign project revision"),
+        "Foreign completion epic",
+        &first_category(world).await,
+        serde_json::json!([{"title": "A foreign task"}]),
+    );
+    foreign_body["execution_scope"]["external_epic_key"] = serde_json::json!(foreign_epic_key);
+    foreign_body["tasks"][0]["ticket_links"] = serde_json::json!([{
+        "connector": "connector.jira",
+        "external_issue_key": foreign_task_key,
+    }]);
+    let foreign_applied = Call::post(
+        format!("/v1/projects/{foreign_project_id}/epics:apply"),
+        &foreign_body,
+    )
+    .signed_as(world, "admin")
+    .with_key("completion-read-foreign-epic")
+    .send(world)
+    .await;
+    assert_eq!(foreign_applied.status, 200, "{}", foreign_applied.body);
+    let foreign_epic = foreign_applied.json()["epic_id"]
+        .as_str()
+        .expect("a foreign epic id")
+        .to_owned();
+    // The open-question and remediation routes resolve the same selector, so a
+    // foreign seat must be refused there before the binding tables are read.
+    let foreign_question = serde_json::json!({
+        "question_id": kontor_core::id::OpenQuestionId::generate(),
+        "expected_revision": 0,
+        "action": {
+            "action": "raise",
+            "subject": "A foreign project binding probe",
+            "scope": "architecture",
+            "attachment": {"record": {"kind": "mini_project", "mini_project_id": foreign_epic}},
+            "why_ambiguous": "A seat of another project must not learn this project's binding state.",
+            "options": ["First answer", "Second answer"]
+        }
+    });
+    let foreign_remediation = serde_json::json!({
+        "expected_revision": 1,
+        "action": {
+            "action": "lsa_proposal",
+            "round": 1,
+            "failed_round_evidence": ContentHash::of(b"foreign-probe-evidence").as_str(),
+            "proposal": ContentHash::of(b"foreign-probe-proposal").as_str()
+        }
+    });
+    let foreign_seat = |actor: SeatBindingId| {
+        world
+            .daemon
+            .state()
+            .credentials()
+            .seat_credential_for_generation(actor, 1)
+    };
+    async fn assert_foreign_seat_refused(
+        world: &World,
+        project: &str,
+        key: &str,
+        token: String,
+        question: &serde_json::Value,
+        remediation: &serde_json::Value,
+    ) {
+        let listed = Call::get(format!("/v1/projects/{project}/epics/{key}/open-questions"))
+            .with_token(token.clone())
+            .send(world)
+            .await;
+        assert_eq!(
+            listed.status, 403,
+            "a seat of another project must not learn an open-question binding state: {}",
+            listed.body
+        );
+        assert_eq!(listed.code(), "forbidden");
+        let recorded = Call::post(
+            format!("/v1/projects/{project}/epics/{key}/open-questions:record"),
+            question,
+        )
+        .with_token(token.clone())
+        .with_key(format!("foreign-open-question-{key}"))
+        .send(world)
+        .await;
+        assert_eq!(
+            recorded.status, 403,
+            "a seat of another project must not record into its question ledger: {}",
+            recorded.body
+        );
+        assert_eq!(recorded.code(), "forbidden");
+        let remediated = Call::post(
+            format!("/v1/projects/{project}/epics/{key}/completion:remediate"),
+            remediation,
+        )
+        .with_token(token.clone())
+        .with_key(format!("foreign-remediate-{key}"))
+        .send(world)
+        .await;
+        assert_eq!(
+            remediated.status, 403,
+            "a seat of another project must not remediate its completion: {}",
+            remediated.body
+        );
+        assert_eq!(remediated.code(), "forbidden");
+        let invoked = Call::post(
+            format!("/v1/projects/{project}/epics/{key}/planning-pair-runs:invoke"),
+            &serde_json::json!({
+                "protocol": "planning_pair@1",
+                "profile": {
+                    "id": "planning_pair",
+                    "version": 1,
+                    "definition_hash": ContentHash::of(b"foreign-planning-pair-profile").as_str()
+                },
+                "topic": "A foreign project binding probe",
+                "question": "A seat of another project must not learn this project's binding state.",
+                "members": [
+                    {"slot": "seat-a", "binding_key": "seat-a"},
+                    {"slot": "seat-b", "binding_key": "seat-b"}
+                ],
+                "expected_revision": 1
+            }),
+        )
+        .with_token(token)
+        .with_key(format!("foreign-planning-pair-{key}"))
+        .send(world)
+        .await;
+        assert_eq!(
+            invoked.status, 403,
+            "a seat of another project must not invoke its planning pair: {}",
+            invoked.body
+        );
+        assert_eq!(invoked.code(), "forbidden");
+    }
+    for actor in [lsa, tpm] {
+        for key in [absent_key.as_str(), foreign_epic_key.as_str()] {
+            let probe = scoped_completion(actor, 1, &foreign_project_id, key)
+                .send(world)
+                .await;
+            assert_eq!(
+                probe.status, 403,
+                "a seat of another project must not learn a binding state: {}",
+                probe.body
+            );
+            assert_eq!(probe.code(), "forbidden");
+            assert!(probe.json().get("phase").is_none());
+            assert_foreign_seat_refused(
+                world,
+                &foreign_project_id,
+                key,
+                foreign_seat(actor),
+                &foreign_question,
+                &foreign_remediation,
+            )
+            .await;
+        }
+    }
+    confirm_test_epic_identity_as(
+        world,
+        &foreign_project_id,
+        &foreign_epic,
+        None,
+        &foreign_epic_key,
+    );
+    for actor in [lsa, tpm] {
+        for key in [foreign_task_key.as_str(), foreign_epic_key.as_str()] {
+            let task_key_probe = scoped_completion(actor, 1, &foreign_project_id, key)
+                .send(world)
+                .await;
+            assert_eq!(
+                task_key_probe.status, 403,
+                "a key in another project is not this reader's to resolve: {}",
+                task_key_probe.body
+            );
+            assert_eq!(task_key_probe.code(), "forbidden");
+            assert!(task_key_probe.json().get("phase").is_none());
+            assert_foreign_seat_refused(
+                world,
+                &foreign_project_id,
+                key,
+                foreign_seat(actor),
+                &foreign_question,
+                &foreign_remediation,
+            )
+            .await;
+        }
+    }
+    // A real epic that was never applied has no control plane at all. The
+    // membership fence refuses a seat of another epic before any placement is
+    // read, so the reader learns neither its staffing nor its advice.
+    let ungoverned_epic = MiniProjectId::generate();
+    world
+        .daemon
+        .state()
+        .with_store(|store| {
+            store.create_mini_project(&NewMiniProject {
+                id: ungoverned_epic,
+                project_id,
+                name: name("Unapplied epic"),
+                created_at: at("2026-08-18T09:00:00Z"),
+            })
+        })
+        .expect("the unapplied epic is created");
+    let ungoverned_epic = ungoverned_epic.to_string();
+    for actor in [lsa, tpm] {
+        let ungoverned_read = scoped_completion(actor, 1, project, &ungoverned_epic)
+            .send(world)
+            .await;
+        assert_eq!(
+            ungoverned_read.status, 403,
+            "an unapplied epic's placement is not this reader's to learn: {}",
+            ungoverned_read.body
+        );
+        assert_eq!(ungoverned_read.code(), "forbidden");
+        assert!(ungoverned_read.json().get("phase").is_none());
+    }
+    // A second epic of this project is applied, so it has its own control
+    // plane, its own leadership and no completion run.
+    let project_read = Call::get(format!("/v1/projects/{project}"))
+        .signed_as(world, "observer")
+        .send(world)
+        .await;
+    assert_eq!(project_read.status, 200, "{}", project_read.body);
+    let second_epic = Call::post(
+        format!("/v1/projects/{project}/epics:apply"),
+        &epic_body(
+            project_read.json()["revision"]
+                .as_u64()
+                .expect("a project revision"),
+            "Second epic",
+            &first_category(world).await,
+            serde_json::json!([{"title": "A task whose completion has not started"}]),
+        ),
+    )
+    .signed_as(world, "admin")
+    .with_key("op06-second-epic")
+    .send(world)
+    .await;
+    assert_eq!(second_epic.status, 200, "{}", second_epic.body);
+    let second_epic = second_epic.json()["epic_id"]
+        .as_str()
+        .expect("an epic id")
+        .to_owned();
+    let second_epic_id = MiniProjectId::parse(&second_epic).expect("an epic id");
+    let second_lsa = world.daemon.state().with_store(|store| {
+        let domain = kontor_profiles::bundled_operational_domain().expect("the bundled domain");
+        let control = store
+            .list_topology_nodes(project_id, Some(second_epic_id))
+            .expect("the second epic's nodes read")
+            .into_iter()
+            .find(|node| node.kind == domain.delivery.control_kind)
+            .expect("the applied epic has a control plane");
+        store
+            .list_seat_bindings(project_id, control.id)
+            .expect("the second epic's seats read")
+            .into_iter()
+            .find(|seat| seat.role.role_code.as_str() == "LSA")
+            .expect("the applied epic has an LSA")
+            .id
+    });
+    // Its own LSA resolves an epic that exists but never started completion.
+    // The daemon reports that absence, and writes no receipt for the refusal.
+    let receipts_before_unstarted = read_receipts();
+    let unstarted = Call::post(
+        format!("/v1/projects/{project}/epics/{second_epic}/completion:remediate"),
+        &foreign_remediation,
+    )
+    .with_token(
+        world
+            .daemon
+            .state()
+            .credentials()
+            .seat_credential_for_generation(second_lsa, 1),
+    )
+    .with_key("op06-remediate-unstarted")
+    .send(world)
+    .await;
+    assert_eq!(
+        unstarted.status, 404,
+        "an epic with no completion run has nothing to remediate: {}",
+        unstarted.body
+    );
+    assert_eq!(unstarted.code(), "not_found");
+    assert!(unstarted.json().get("receipt_id").is_none());
+    assert_eq!(
+        read_receipts(),
+        receipts_before_unstarted,
+        "a refused remediation writes no receipt"
+    );
+    // A seat of the first epic is refused before the second epic's run is
+    // looked up, so it learns nothing about whether that run exists.
+    let cross_epic_remediate = Call::post(
+        format!("/v1/projects/{project}/epics/{second_epic}/completion:remediate"),
+        &foreign_remediation,
+    )
+    .with_token(
+        world
+            .daemon
+            .state()
+            .credentials()
+            .seat_credential_for_generation(lsa, 1),
+    )
+    .with_key("op06-remediate-cross-epic")
+    .send(world)
+    .await;
+    assert_eq!(
+        cross_epic_remediate.status, 403,
+        "another epic's leadership must not remediate this epic: {}",
+        cross_epic_remediate.body
+    );
+    assert_eq!(cross_epic_remediate.code(), "forbidden");
+    assert!(cross_epic_remediate.json().get("receipt_id").is_none());
+    assert_eq!(
+        read_receipts(),
+        receipts_before_unstarted,
+        "a refused remediation writes no receipt"
+    );
+
     let calls_before_advance_replay = world.fake.calls().len();
 
     // The same key and the same expected revision replay to the same receipt and
@@ -54034,6 +58875,51 @@ async fn advance_and_remediate_judge_the_key_before_the_revision() {
             )
         })
         .expect("the LSA occupancy is replaced");
+
+    let stale_read = scoped_completion(lsa, 1, project, &epic).send(world).await;
+    assert_eq!(stale_read.status, 409, "{}", stale_read.body);
+    assert_eq!(stale_read.code(), "stale_binding");
+    assert!(stale_read.json().get("phase").is_none());
+    let successor_read = scoped_completion(lsa, 2, project, &epic).send(world).await;
+    assert_eq!(successor_read.status, 200, "{}", successor_read.body);
+
+    // A reader of its own epic keeps the true refusal when that epic's staffing
+    // cannot be read. Break the pinned Team Definition hash so the control
+    // plane lookup fails, and check the failure is reported as a placement
+    // error rather than as "not this epic's leadership".
+    let pinned_definition_hash: String = completion_reads_db
+        .query_row(
+            "SELECT canonical_hash FROM mini_project_team_definition_snapshots \
+             WHERE project_id=?1 AND mini_project_id=?2",
+            [&project_id.to_string(), &epic],
+            |row| row.get(0),
+        )
+        .expect("the epic's leadership definition is pinned");
+    let mut broken_hash = pinned_definition_hash.clone().into_bytes();
+    broken_hash[0] = if broken_hash[0] == b'a' { b'b' } else { b'a' };
+    let broken_hash = String::from_utf8(broken_hash).expect("the hash stays ASCII");
+    completion_reads_db
+        .execute(
+            "UPDATE mini_project_team_definition_snapshots SET canonical_hash=?1 \
+             WHERE project_id=?2 AND mini_project_id=?3",
+            [&broken_hash, &project_id.to_string(), &epic],
+        )
+        .unwrap();
+    let unreadable_staffing = scoped_completion(lsa, 2, project, &epic).send(world).await;
+    assert_eq!(
+        unreadable_staffing.status, 409,
+        "a broken leadership definition is this epic's placement failure: {}",
+        unreadable_staffing.body
+    );
+    assert_eq!(unreadable_staffing.code(), "placement_blocked");
+    assert!(unreadable_staffing.json().get("phase").is_none());
+    completion_reads_db
+        .execute(
+            "UPDATE mini_project_team_definition_snapshots SET canonical_hash=?1 \
+             WHERE project_id=?2 AND mini_project_id=?3",
+            [&pinned_definition_hash, &project_id.to_string(), &epic],
+        )
+        .unwrap();
 
     let stale_predecessor = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/completion:remediate"),
@@ -54454,6 +59340,29 @@ async fn advance_and_remediate_judge_the_key_before_the_revision() {
         recorded_recovery["authorization"]["lsa_actor"]["seat_binding_id"],
         recorded_recovery["authorization"]["tpm_actor"]["seat_binding_id"]
     );
+    let tpm_binding = world
+        .daemon
+        .state()
+        .with_store(|store| store.get_seat_binding(project_id, tpm))
+        .unwrap()
+        .unwrap();
+    let retired=Call::post(format!("/v1/projects/{project}/seat-bindings/{tpm}/retire"),
+        &serde_json::json!({"expected_revision":tpm_binding.revision,"reason":"Complete the scoped reader retirement regression"}))
+        .signed_as(world,"operator").with_key("completion-read-retire-tpm").send(world).await;
+    assert_eq!(retired.status, 200, "{}", retired.body);
+    let retired_read = scoped_completion(tpm, 1, project, &epic).send(world).await;
+    assert_eq!(retired_read.status, 403, "{}", retired_read.body);
+    assert!(retired_read.json().get("phase").is_none());
+    // A legacy archived row without a release timestamp is still historical.
+    completion_reads_db
+        .execute(
+            "UPDATE seat_bindings SET lifecycle='archived', released_at=NULL WHERE id=?1",
+            [tpm.to_string()],
+        )
+        .unwrap();
+    let archived_read = scoped_completion(tpm, 1, project, &epic).send(world).await;
+    assert_eq!(archived_read.status, 403, "{}", archived_read.body);
+    assert!(archived_read.json().get("phase").is_none());
 }
 
 /// Integration advances on a typed operator receipt, and only the right one.
@@ -54474,21 +59383,7 @@ async fn integration_advances_only_on_a_well_formed_operator_receipt() {
         serde_json::json!([seat("SA", "default", true)]),
     )
     .await;
-    let (session, hash) =
-        quick_session_ready_to_promote(world, project, "Drive integration", "op06-int-quick").await;
-    let promoted = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{session}/promotion:apply"),
-        &promotion_apply_body(&hash),
-    )
-    .signed_as(world, "operator")
-    .with_key("op06-int-promote")
-    .send(world)
-    .await;
-    assert_eq!(promoted.status, 200, "{}", promoted.body);
-    let epic = promoted.json()["epic_id"]
-        .as_str()
-        .expect("an epic")
-        .to_owned();
+    let epic = pinned_runtime_epic(world, project, "Drive integration").await;
     let materialized = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/core-team/seats:materialize"),
         &serde_json::json!({"expected_revision": 1}),
@@ -54730,21 +59625,7 @@ async fn the_closeout_receipts_carry_an_epic_to_done() {
         serde_json::json!([seat("SA", "default", true)]),
     )
     .await;
-    let (session, hash) =
-        quick_session_ready_to_promote(world, project, "Drive closeout", "op06-close-quick").await;
-    let promoted = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{session}/promotion:apply"),
-        &promotion_apply_body(&hash),
-    )
-    .signed_as(world, "operator")
-    .with_key("op06-close-promote")
-    .send(world)
-    .await;
-    assert_eq!(promoted.status, 200, "{}", promoted.body);
-    let epic = promoted.json()["epic_id"]
-        .as_str()
-        .expect("an epic")
-        .to_owned();
+    let epic = pinned_runtime_epic(world, project, "Drive closeout").await;
     let materialized = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/core-team/seats:materialize"),
         &serde_json::json!({"expected_revision": 1}),
@@ -54921,9 +59802,10 @@ async fn the_closeout_receipts_carry_an_epic_to_done() {
     );
 }
 
-/// `:remediate` on an epic that never started completion is an absence.
+/// A seat credential that names no seat of the addressed project is refused
+/// before any epic or completion is looked up, and leaves no receipt.
 #[tokio::test]
-async fn remediate_on_an_unstarted_completion_run_refuses_without_a_receipt() {
+async fn remediate_with_a_foreign_seat_refuses_without_a_receipt() {
     let world = World::open().await;
     let project = world.project;
     let epic = MiniProjectId::generate();
@@ -54946,7 +59828,8 @@ async fn remediate_on_an_unstarted_completion_run_refuses_without_a_receipt() {
     .with_key("op06-remediate-nothing")
     .send(&world)
     .await;
-    assert_eq!(answer.status, 404, "{}", answer.body);
+    assert_eq!(answer.status, 403, "{}", answer.body);
+    assert_eq!(answer.code(), "forbidden");
     assert!(
         answer.json().get("receipt_id").is_none(),
         "a refusal must not carry a receipt: {}",
@@ -54957,9 +59840,25 @@ async fn remediate_on_an_unstarted_completion_run_refuses_without_a_receipt() {
 /// The outage regression: the seeded Committee service must create real
 /// read-only seats, hold the Judge until both independent findings are durable,
 /// recompute the conjunction, settle, and replay without another native launch.
+fn initial_recovery_fixture_catalog() -> &'static str {
+    "schema_version: 1\n\
+         domains:\n  claude: { provider: claude, accounts: [claude-b, claude-a] }\n  codex: { provider: codex, accounts: [codex-b, codex-a, codex] }\n  opencode: { provider: opencode, accounts: [opencode] }\n\
+         models:\n  opus: { domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [high, xhigh] }\n  sol: { domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [high, xhigh] }\n  deepseek: { domain: opencode, id: deepseek/deepseek-v4-flash, vendor: deepseek, efforts: [max] }\n\
+         chains: {}\n\
+         bindings: {}\n"
+}
+
 #[tokio::test]
 async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayable() {
-    let composed = compose_realm("/tmp/kontor-committee-initial-recovery").await;
+    let recovery_fleet = initial_recovery_fixture_catalog();
+    let composed = compose_realm_options(
+        "/tmp/kontor-committee-initial-recovery",
+        false,
+        false,
+        true,
+        Some(recovery_fleet),
+    )
+    .await;
     let world = &composed.world;
     let project = &composed.project;
     adopt_session_base(world, project, composed.project_revision).await;
@@ -54969,26 +59868,7 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
         serde_json::json!([seat("SA", "default", true)]),
     )
     .await;
-    let (quick, preview_hash) = quick_session_ready_to_promote(
-        world,
-        project,
-        "Committee initial recovery",
-        "committee-initial-recovery-quick",
-    )
-    .await;
-    let promoted = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{quick}/promotion:apply"),
-        &promotion_apply_body(&preview_hash),
-    )
-    .signed_as(world, "operator")
-    .with_key("committee-initial-recovery-promote")
-    .send(world)
-    .await;
-    assert_eq!(promoted.status, 200, "{}", promoted.body);
-    let epic = promoted.json()["epic_id"]
-        .as_str()
-        .expect("an epic id")
-        .to_owned();
+    let epic = pinned_runtime_epic(world, project, "Initial recovery committee").await;
     confirm_promoted_epic_identity(world, project, &epic, "PROMO", "ASMA-9001");
     let materialized = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/core-team/seats:materialize"),
@@ -55010,10 +59890,10 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
 
     let mut accounts = std::collections::BTreeMap::new();
     for (label, provider) in [
-        ("Claude Work", "claude-work"),
-        ("Claude Personal", "claude-personal"),
-        ("Codex Work", "codex-work"),
-        ("Codex Personal", "codex-personal"),
+        ("Claude Work", "claude-b"),
+        ("Claude Personal", "claude-a"),
+        ("Codex Work", "codex-b"),
+        ("Codex Personal", "codex-a"),
         ("Paseo Local", "opencode"),
     ] {
         let ensured = Call::post(
@@ -55039,7 +59919,7 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
                 .to_owned(),
         );
     }
-    for provider in ["claude-work", "claude-personal"] {
+    for provider in ["claude-b", "claude-a"] {
         let exhausted = Call::post(
             format!("/v1/projects/{project}/provider-quota-states:record"),
             &serde_json::json!({
@@ -55063,14 +59943,7 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
     // below and binds no Committee slot, so the accepted recovery routes keep
     // their own ordinals: reviewer A takes OpenCode DeepSeek and the judge
     // Codex Sol, both at recovery rung 1, while Claude is exhausted.
-    write_fleet(
-        world,
-        "schema_version: 1\n\
-         domains:\n  claude: { provider: claude, accounts: [claude-work, claude-personal] }\n  codex: { provider: codex, accounts: [codex-work, codex-personal] }\n  opencode: { provider: opencode, accounts: [opencode] }\n\
-         models:\n  opus: { domain: claude, id: claude-opus-5, vendor: anthropic }\n  sol: { domain: codex, id: gpt-5.6-sol, vendor: openai }\n  deepseek: { domain: opencode, id: deepseek/deepseek-v4-flash, vendor: deepseek }\n\
-         chains: {}\n\
-         bindings: {}\n",
-    );
+    activate_through_the_registry(world, recovery_fleet, "initial-recovery-catalog").await;
     let epic_read = Call::get(format!("/v1/projects/{project}/epics/{epic}"))
         .signed_as(world, "observer")
         .send(world)
@@ -55086,12 +59959,12 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
                 {"provider": "opencode", "model": "deepseek/deepseek-v4-flash", "effort": "max"}
             ]},
             {"role_slot_id": "reviewer-b", "ordered_routes": [
-                {"provider": "codex-work", "model": "gpt-5.6-sol", "effort": "xhigh"},
-                {"provider": "codex-personal", "model": "gpt-5.6-sol", "effort": "xhigh"}
+                {"provider": "codex-b", "model": "gpt-5.6-sol", "effort": "xhigh"},
+                {"provider": "codex-a", "model": "gpt-5.6-sol", "effort": "xhigh"}
             ]},
             {"role_slot_id": "judge", "ordered_routes": [
-                {"provider": "codex-work", "model": "gpt-5.6-sol", "effort": "high"},
-                {"provider": "codex-personal", "model": "gpt-5.6-sol", "effort": "high"}
+                {"provider": "codex-b", "model": "gpt-5.6-sol", "effort": "high"},
+                {"provider": "codex-a", "model": "gpt-5.6-sol", "effort": "high"}
             ]}
         ]
     });
@@ -55109,7 +59982,7 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
     no_route_body["initial_recovery_profiles"] = serde_json::json!([{
         "role_slot_id": "reviewer-a",
         "ordered_routes": [
-            {"provider": "claude-work", "model": "claude-opus-5", "effort": "xhigh"}
+            {"provider": "claude-b", "model": "claude-opus-5", "effort": "xhigh"}
         ]
     }]);
     let no_route = Call::post(
@@ -55136,8 +60009,56 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
         "admission must fail before creating a native-less Committee run"
     );
 
-    // An operator-accepted OpenCode initial fallback is not automatically an
-    // accepted SeatRecoveryProfile. Prove that credential-propagation recovery
+    // Historical profile-only OpenCode permissions cannot create new work.
+    let before_missing_pin = world.fake.calls().len();
+    let missing_pin = Call::post(
+        format!("/v1/projects/{project}/epics/{epic}/committee-runs:invoke"),
+        &invoke_body,
+    )
+    .signed_as(world, "admin")
+    .with_key("committee-initial-permission-unpinned")
+    .send(world)
+    .await;
+    assert_eq!(
+        missing_pin.code(),
+        "placement_blocked",
+        "{}",
+        missing_pin.body
+    );
+    assert_eq!(world.fake.calls().len(), before_missing_pin);
+    assert!(
+        world
+            .daemon
+            .state()
+            .with_store(|store| store.list_consultation_runs(
+                ProjectId::parse(project).unwrap(),
+                MiniProjectId::parse(&epic).unwrap(),
+                ConsultationFamily::Committee
+            ))
+            .unwrap()
+            .is_empty()
+    );
+    // Preserve all fencing/recovery assertions with the supported explicitly activated route.
+    let mut permitted: serde_yaml_ng::Value = serde_yaml_ng::from_str(recovery_fleet).unwrap();
+    permitted["schema_version"] = 2.into();
+    permitted["models"]["deepseek"]["efforts"] = serde_yaml_ng::to_value(["max"]).unwrap();
+    permitted["models"]["opus"]["efforts"] = serde_yaml_ng::to_value(["xhigh"]).unwrap();
+    permitted["chains"]["pinned-recovery"] =
+        serde_yaml_ng::to_value([vec!["deepseek@max"], vec!["opus@xhigh"]]).unwrap();
+    permitted["bindings"][committee_fleet_key("reviewer-a")] = "pinned-recovery".into();
+    permitted["models"]["deepseek"]["permission_eligible"] = true.into();
+    permitted["consultation_permissions"] =
+        serde_yaml_ng::from_str("- {account: opencode, model: deepseek, effort: max, mode: plan}")
+            .unwrap();
+    let permitted_hash = activate_through_the_registry(
+        world,
+        &serde_yaml_ng::to_string(&permitted).unwrap(),
+        "initial-exact-permission",
+    )
+    .await;
+
+    // A fleet-permitted OpenCode filler is not automatically an accepted
+    // SeatRecoveryProfile. Prove that credential-propagation recovery
     // validates that new provenance before it fences the logical generation or
     // archives the already-running filler.
     let mut active_invoke_body = invoke_body.clone();
@@ -55361,12 +60282,19 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
             .canonical_cwd
             .expect("the recovered container has a canonical directory")
     });
-    // The stable consultation directory is keyed by the node and, since
-    // ASMA-8101, carries the epic's confirmed Jira key as a canonical branch.
+    // The selected managed root, confirmed epic key and durable node own this path.
+    let source_root = world
+        .daemon
+        .state()
+        .with_store(|store| store.get_project(ProjectId::parse(project).unwrap()))
+        .unwrap()
+        .unwrap()
+        .root_path;
     assert_eq!(
         recovered_cwd.as_str(),
         format!(
-            "/tmp/kontor-committee-initial-recovery/.worktrees/chore/ASMA-9001-consultation-{stuck_node}"
+            "{}/managed/trees/consultations/asma-9001/{stuck_node}",
+            source_root.as_str()
         ),
         "generic topology recovery placed the Committee outside its stable consultation directory"
     );
@@ -55395,7 +60323,7 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
         "expected_model_route": stuck_seat["model_route"],
         "reason": "permission_mode_unsupported",
         "recovery_profile": [{
-            "provider": "claude-work", "model": "claude-opus-5", "effort": "xhigh"
+            "provider": "claude-b", "model": "claude-opus-5", "effort": "xhigh"
         }]
     });
     let reroute_intent = CanonicalDocument::from_value(&serde_json::json!({
@@ -55426,7 +60354,7 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
 
     let mut same_family = reroute_body.clone();
     same_family["recovery_profile"] = serde_json::json!([{
-        "provider": "codex-personal", "model": "gpt-5.6-sol", "effort": "xhigh"
+        "provider": "codex-a", "model": "gpt-5.6-sol", "effort": "xhigh"
     }]);
     let diversity_refused = Call::post(
         format!(
@@ -55444,12 +60372,12 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
     let available = Call::post(
         format!("/v1/projects/{project}/provider-quota-states:record"),
         &serde_json::json!({
-            "account_profile_id": accounts["claude-work"], "provider": "claude-work",
+            "account_profile_id": accounts["claude-b"], "provider": "claude-b",
             "state": "available", "expected_revision": 1
         }),
     )
     .signed_as(world, "admin")
-    .with_key("committee-claude-work-reset")
+    .with_key("committee-claude-b-reset")
     .send(world)
     .await;
     assert_eq!(available.status, 200, "{}", available.body);
@@ -55475,9 +60403,9 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
                 observation: ProviderUsageObservation {
                     id: ProviderUsageObservationId::generate(),
                     project_id: ProjectId::parse(project).expect("the project"),
-                    account_profile_id: AccountProfileId::parse(&accounts["claude-work"])
+                    account_profile_id: AccountProfileId::parse(&accounts["claude-b"])
                         .expect("the Claude account"),
-                    provider: "claude-work".to_owned(),
+                    provider: "claude-b".to_owned(),
                     evidence_hash: provider_report_evidence.clone(),
                     state: ProviderQuotaKind::Available,
                     resets_at: None,
@@ -55486,9 +60414,9 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
                 },
                 quota_state: Some(NewProviderQuotaState {
                     project_id: ProjectId::parse(project).expect("the project"),
-                    account_profile_id: AccountProfileId::parse(&accounts["claude-work"])
+                    account_profile_id: AccountProfileId::parse(&accounts["claude-b"])
                         .expect("the Claude account"),
-                    provider: "claude-work".to_owned(),
+                    provider: "claude-b".to_owned(),
                     state: ProviderQuotaKind::Available,
                     resets_at: None,
                     windows: Vec::new(),
@@ -55534,9 +60462,9 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
         store
             .set_provider_quota_state(&NewProviderQuotaState {
                 project_id: ProjectId::parse(project).expect("the project"),
-                account_profile_id: AccountProfileId::parse(&accounts["claude-work"])
+                account_profile_id: AccountProfileId::parse(&accounts["claude-b"])
                     .expect("the Claude account"),
-                provider: "claude-work".to_owned(),
+                provider: "claude-b".to_owned(),
                 state: ProviderQuotaKind::Available,
                 resets_at: None,
                 windows: projection_windows.clone(),
@@ -55575,9 +60503,9 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
                 observation: ProviderUsageObservation {
                     id: ProviderUsageObservationId::generate(),
                     project_id: ProjectId::parse(project).expect("the project"),
-                    account_profile_id: AccountProfileId::parse(&accounts["claude-work"])
+                    account_profile_id: AccountProfileId::parse(&accounts["claude-b"])
                         .expect("the Claude account"),
-                    provider: "claude-work".to_owned(),
+                    provider: "claude-b".to_owned(),
                     evidence_hash: mismatched_projection_evidence.clone(),
                     state: ProviderQuotaKind::Available,
                     resets_at: None,
@@ -55604,15 +60532,16 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
             predecessor,
             expected_revision: stuck.revision,
             successor_model_rung: ModelRung {
-                provider: ProviderRef("claude-work".to_owned()),
+                provider: ProviderRef("claude-b".to_owned()),
                 model: ModelRef("claude-opus-5".to_owned()),
                 effort: Some(EffortLevel::Xhigh),
-            },
+            }
+            .into(),
             reason: "permission_mode_unsupported".to_owned(),
             recovery_profile: CanonicalDocument::from_value(&serde_json::json!({
                 "schema_version": 1,
                 "ordered_routes": [{
-                    "provider": "claude-work",
+                    "provider": "claude-b",
                     "model": "claude-opus-5",
                     "effort": "xhigh"
                 }]
@@ -55697,9 +60626,9 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
                 observation: ProviderUsageObservation {
                     id: ProviderUsageObservationId::generate(),
                     project_id: ProjectId::parse(project).expect("the project"),
-                    account_profile_id: AccountProfileId::parse(&accounts["claude-work"])
+                    account_profile_id: AccountProfileId::parse(&accounts["claude-b"])
                         .expect("the Claude account"),
-                    provider: "claude-work".to_owned(),
+                    provider: "claude-b".to_owned(),
                     evidence_hash: mismatched_projection_evidence,
                     state: ProviderQuotaKind::Available,
                     resets_at: None,
@@ -55718,21 +60647,55 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
     // never perform a second generation swap.
     let reroute_key =
         IdempotencyKey::parse("committee-native-less-reroute").expect("the reroute key");
+    let successor_rung = ModelRung {
+        provider: ProviderRef("claude-b".to_owned()),
+        model: ModelRef("claude-opus-5".to_owned()),
+        effort: Some(EffortLevel::Xhigh),
+    };
+    let activated = kontor_fleet_activation::load(world.directory.path()).unwrap();
+    let manifest = &activated.bundle.as_ref().unwrap().manifest;
+    let matrix =
+        kontor_fleet_activation::routes::read_matrix(world.directory.path(), manifest).unwrap();
+    let qualifications = kontor_fleet_activation::routes::read_qualifications(
+        world.directory.path(),
+        manifest,
+        &activated.policy,
+        &activated.record,
+    )
+    .unwrap();
+    let host = kontor_fleet::host_routes::HostRoutes::parse(
+        &std::fs::read_to_string(
+            world
+                .directory
+                .path()
+                .join("selected config with spaces/host.yml"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let successor_route = kontor_core::launch_route::StoredLaunchRoute::resolved(
+        host.resolve(
+            &activated.policy,
+            &successor_rung,
+            &matrix,
+            qualifications.as_ref(),
+            kontor_api::now(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
     let crash_boundary_lineage = world.daemon.state().with_store(|store| {
         store
             .reroute_unmaterialized_consultation_seat(&NewConsultationMaterializationReroute {
                 project_id: ProjectId::parse(project).expect("the project"),
                 predecessor: unchanged_seat,
                 expected_revision: stuck.revision,
-                successor_model_rung: ModelRung {
-                    provider: ProviderRef("claude-work".to_owned()),
-                    model: ModelRef("claude-opus-5".to_owned()),
-                    effort: Some(EffortLevel::Xhigh),
-                },
+                successor_model_rung: successor_route.clone(),
                 reason: "permission_mode_unsupported".to_owned(),
                 recovery_profile: CanonicalDocument::from_value(&serde_json::json!({
                     "schema_version": 1,
                     "ordered_routes": reroute_body["recovery_profile"],
+                    "consultation_permission_policy": {"source":"fleet_configuration", "policy_hash":permitted_hash},
                 }))
                 .expect("the recovery profile canonicalizes"),
                 request_intent_hash: reroute_intent.hash().clone(),
@@ -55795,11 +60758,11 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
     );
     assert_eq!(
         rerouted.json()["active_model_route"]["provider"],
-        "claude-work"
+        "claude-b"
     );
     assert_eq!(
         rerouted.json()["headroom_account_profile_id"],
-        accounts["claude-work"]
+        accounts["claude-b"]
     );
     assert_eq!(
         rerouted.json()["headroom_observation_id"],
@@ -55897,7 +60860,7 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
             )
         })
         .collect();
-    assert_eq!(routes["reviewer-a"], "claude-work");
+    assert_eq!(routes["reviewer-a"], "claude-b");
     assert!(routes["reviewer-b"].starts_with("codex"));
     assert!(routes["judge"].starts_with("codex"));
 
@@ -55947,7 +60910,7 @@ async fn initial_committee_recovery_is_admin_fenced_diverse_frozen_and_replayabl
 
 #[tokio::test]
 async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
-    let composed = compose_realm("/tmp/kontor-op05-committee").await;
+    let composed = compose_native_consultation_realm("/tmp/kontor-op05-committee", false).await;
     let world = &composed.world;
     let project = &composed.project;
     adopt_session_base(world, project, composed.project_revision).await;
@@ -55957,22 +60920,8 @@ async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
         serde_json::json!([seat("SA", "default", true)]),
     )
     .await;
-    let (quick, preview_hash) =
-        quick_session_ready_to_promote(world, project, "Committee fixture", "committee-quick")
-            .await;
-    let promoted = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{quick}/promotion:apply"),
-        &promotion_apply_body(&preview_hash),
-    )
-    .signed_as(world, "operator")
-    .with_key("committee-promote")
-    .send(world)
-    .await;
-    assert_eq!(promoted.status, 200, "{}", promoted.body);
-    let epic = promoted.json()["epic_id"]
-        .as_str()
-        .expect("an epic id")
-        .to_owned();
+    let epic = pinned_runtime_epic(world, project, "Committee fixture").await;
+    activate_catalog_for_epic(world, project, &epic, "pinned-control-catalog").await;
     confirm_promoted_epic_identity(world, project, &epic, "PROMO", "ASMA-9001");
     let materialized = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/core-team/seats:materialize"),
@@ -56014,8 +60963,8 @@ async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
         &serde_json::json!({
             "label": "Codex recovery",
             "harness": "fake.runtime",
-            "credential_alias": "codex-work",
-            "selectable_providers": ["codex-work"],
+            "credential_alias": "codex-b",
+            "selectable_providers": ["codex-b"],
             "enabled": true
         }),
     )
@@ -56290,18 +61239,14 @@ async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
     .await;
     prepare_fake_provider_headroom(world, project).await;
     let compliant_fleet =
-        committee_fleet_yaml(&[(&committee_fleet_key("judge"), "judge-recovery")]).replace(
-            "bindings:\n",
-            "  judge-recovery:\n    - [grok]\n    - [sol@xhigh]\n\nbindings:\n",
-        );
-    let compliant_fleet = compliant_fleet
-        .replace(
-            "id: gpt-5.6-sol, vendor: openai",
-            "id: gpt-5.6-sol, vendor: openai, efforts: [xhigh]",
-        )
-        .replace("[sol]", "[sol@xhigh]");
-    assert!(kontor_fleet::FleetSnapshot::parse(&compliant_fleet).is_ok());
-    write_fleet(world, &compliant_fleet);
+        permitted_committee_fleet_yaml(&[(&committee_fleet_key("judge"), "judge-recovery")])
+            .replace("models:\n", "models:\n  fable: {domain: claude, id: claude-fable-5, vendor: anthropic, efforts: [xhigh]}\n")
+            .replace(
+                "bindings:\n",
+                "  judge-recovery:\n    - [grok@xhigh]\n    - [sol@xhigh]\n\nbindings:\n",
+            );
+    assert!(kontor_fleet::FleetSnapshot::parse_policy(&compliant_fleet).is_ok());
+    activate_through_the_registry(world, &compliant_fleet, "seeded-committee-permission").await;
     let mut legacy_template = kontor_profiles::seeds::bundled_consultation_presets()
         .expect("the bundled presets load")
         .committee_templates
@@ -56602,8 +61547,8 @@ async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
             )
         })
         .collect();
-    assert_eq!(ordinary_routes["reviewer-a"], "claude-work");
-    assert_eq!(ordinary_routes["reviewer-b"], "codex-work");
+    assert_eq!(ordinary_routes["reviewer-a"], "claude-b");
+    assert_eq!(ordinary_routes["reviewer-b"], "codex-b");
     // The explicit fixture gives the Judge Cursor R1, then Sol R2 for recovery.
     assert_eq!(ordinary_routes["judge"], "cursor");
     let reviewer_ids: Vec<String> = seats
@@ -56789,7 +61734,7 @@ async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
         "expected_native_id": predecessor_native.clone(),
         "reason": "credential_propagation",
         "recovery_profile": [{
-            "provider": "codex-work", "model": "gpt-5.6-sol", "effort": "xhigh"
+            "provider": "codex-b", "model": "gpt-5.6-sol", "effort": "xhigh"
         }],
     });
     let recovered = Call::post(
@@ -57127,7 +62072,7 @@ async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
         .and_then(|seat| seat["observed_binding"]["native_id"].as_str())
         .expect("the launched Judge predecessor")
         .to_owned();
-    world.fake.provider_outage("claude-personal", None);
+    world.fake.provider_outage("claude-a", None);
     let recovered_judge = Call::post(
         format!("/v1/projects/{project}/committee-runs/{run}/seats/{judge_id}/recover"),
         &serde_json::json!({
@@ -57135,8 +62080,8 @@ async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
             "expected_native_id": judge_native,
             "reason": "provider_unavailable",
             "recovery_profile": [
-                {"provider": "claude-personal", "model": "claude-fable-5", "effort": "xhigh"},
-                {"provider": "codex-work", "model": "gpt-5.6-sol", "effort": "xhigh"}
+                {"provider": "claude-a", "model": "claude-fable-5", "effort": "xhigh"},
+                {"provider": "codex-b", "model": "gpt-5.6-sol", "effort": "xhigh"}
             ]
         }),
     )
@@ -57147,7 +62092,7 @@ async fn a_seeded_committee_runs_and_settles_instead_of_returning_503() {
     assert_eq!(recovered_judge.status, 200, "{}", recovered_judge.body);
     assert_eq!(
         recovered_judge.json()["active_model_route"]["provider"],
-        "codex-work"
+        "codex-b"
     );
     let judge_generation = recovered_judge.json()["committee"]["seats"]
         .as_array()
@@ -58692,7 +63637,7 @@ async fn a_provider_account_profile_can_be_relabelled_and_taken_out_of_service()
         format!("/v1/projects/{project}/provider-account-profiles:ensure"),
         &serde_json::json!({
             "label": "Codex · Pro personal", "harness": "fake.runtime",
-            "credential_alias": "codex-personal", "enabled": true
+            "credential_alias": "codex-a", "enabled": true
         }),
     )
     .signed_as(&world, "admin")
@@ -58772,7 +63717,7 @@ async fn a_provider_account_profile_can_be_relabelled_and_taken_out_of_service()
         "the retirement is what a reader sees"
     );
     assert!(
-        !listed.body.contains("codex-personal"),
+        !listed.body.contains("codex-a"),
         "an alias must not appear in a response: {}",
         listed.body
     );
@@ -58823,8 +63768,8 @@ async fn a_provider_quota_probe_is_operator_fenced_exact_and_atomic_on_failure()
         &serde_json::json!({
             "label": "Claude Work",
             "harness": "fake.runtime",
-            "credential_alias": "claude-work",
-            "selectable_providers": ["claude-work"],
+            "credential_alias": "claude-b",
+            "selectable_providers": ["claude-b"],
             "enabled": true
         }),
     )
@@ -58839,7 +63784,7 @@ async fn a_provider_quota_probe_is_operator_fenced_exact_and_atomic_on_failure()
         .to_owned();
     let exact_uri =
         format!("/v1/projects/{first_project}/provider-account-profiles/{account_id}/quota:probe");
-    let body = serde_json::json!({"provider": "claude-work"});
+    let body = serde_json::json!({"provider": "claude-b"});
 
     let observer = Call::post(&exact_uri, &body)
         .signed_as(&world, "observer")
@@ -58858,14 +63803,11 @@ async fn a_provider_quota_probe_is_operator_fenced_exact_and_atomic_on_failure()
     .await;
     assert_eq!(cross_project.status, 404, "{}", cross_project.body);
 
-    let wrong_route = Call::post(
-        &exact_uri,
-        &serde_json::json!({"provider": "claude-personal"}),
-    )
-    .signed_as(&world, "operator")
-    .with_key("quota-probe-wrong-route")
-    .send(&world)
-    .await;
+    let wrong_route = Call::post(&exact_uri, &serde_json::json!({"provider": "claude-a"}))
+        .signed_as(&world, "operator")
+        .with_key("quota-probe-wrong-route")
+        .send(&world)
+        .await;
     assert_eq!(wrong_route.status, 422, "{}", wrong_route.body);
     assert_eq!(wrong_route.code(), "provider_unsupported");
 
@@ -58921,7 +63863,7 @@ async fn a_provider_quota_probe_is_operator_fenced_exact_and_atomic_on_failure()
         );
         assert!(
             store
-                .latest_provider_usage_observation(project_id, account_profile_id, "claude-work",)
+                .latest_provider_usage_observation(project_id, account_profile_id, "claude-b",)
                 .expect("usage evidence is readable")
                 .is_none(),
             "typed probe failures cannot create immutable success evidence"
@@ -58970,8 +63912,8 @@ async fn a_global_probe_key_serializes_first_use_and_replays_before_any_second_p
             &serde_json::json!({
                 "label": label,
                 "harness": "fake.runtime",
-                "credential_alias": "claude-work",
-                "selectable_providers": ["claude-work"],
+                "credential_alias": "claude-b",
+                "selectable_providers": ["claude-b"],
                 "enabled": true
             }),
         )
@@ -59004,7 +63946,7 @@ async fn a_global_probe_key_serializes_first_use_and_replays_before_any_second_p
     let second_uri = format!(
         "/v1/projects/{second_project}/provider-account-profiles/{second_account_id}/quota:probe"
     );
-    let body = serde_json::json!({"provider": "claude-work"});
+    let body = serde_json::json!({"provider": "claude-b"});
 
     let left = Call::post(&first_uri, &body)
         .signed_as(&world, "operator")
@@ -59077,7 +64019,7 @@ async fn a_global_probe_key_serializes_first_use_and_replays_before_any_second_p
                 .latest_provider_usage_observation(
                     second_project_id,
                     second_account_id,
-                    "claude-work",
+                    "claude-b",
                 )
                 .expect("the second observation reads")
                 .is_none(),
@@ -59114,8 +64056,8 @@ async fn typed_provider_probe_failures_call_once_each_and_write_nothing() {
         &serde_json::json!({
             "label": "Claude failures",
             "harness": "fake.runtime",
-            "credential_alias": "claude-work",
-            "selectable_providers": ["claude-work"],
+            "credential_alias": "claude-b",
+            "selectable_providers": ["claude-b"],
             "enabled": true
         }),
     )
@@ -59134,7 +64076,7 @@ async fn typed_provider_probe_failures_call_once_each_and_write_nothing() {
         ("quota-unreachable", 503, "provider_unreachable"),
         ("quota-unsupported", 422, "provider_unsupported"),
     ] {
-        let answer = Call::post(&uri, &serde_json::json!({"provider": "claude-work"}))
+        let answer = Call::post(&uri, &serde_json::json!({"provider": "claude-b"}))
             .signed_as(&world, "operator")
             .with_key(key)
             .send(&world)
@@ -59154,7 +64096,7 @@ async fn typed_provider_probe_failures_call_once_each_and_write_nothing() {
         );
         assert!(
             store
-                .latest_provider_usage_observation(project_id, account_id, "claude-work")
+                .latest_provider_usage_observation(project_id, account_id, "claude-b")
                 .expect("the evidence reads")
                 .is_none()
         );
@@ -59166,7 +64108,7 @@ async fn typed_provider_probe_failures_call_once_each_and_write_nothing() {
 // ---------------------------------------------------------------------------
 
 /// The incident pack rerouted onto the two Codex account aliases: every slot
-/// walks `codex-work` before `codex-personal` on the same model, so the only
+/// walks `codex-b` before `codex-a` on the same model, so the only
 /// thing that moves a launch between them is recorded quota state.
 fn codex_account_pack() -> serde_json::Value {
     const TEMPLATE: &str = "01936f5a-0000-7000-8000-0000000000aa";
@@ -59182,8 +64124,8 @@ fn codex_account_pack() -> serde_json::Value {
     pack["teams"][0]["template_id"] = serde_json::json!(TEMPLATE);
     let chain = serde_json::json!({
         "rungs": [
-            {"provider": "codex-work", "model": "gpt-5.6-sol", "effort": "high"},
-            {"provider": "codex-personal", "model": "gpt-5.6-sol", "effort": "high"}
+            {"provider": "codex-b", "model": "gpt-5.6-sol", "effort": "high"},
+            {"provider": "codex-a", "model": "gpt-5.6-sol", "effort": "high"}
         ]
     });
     for slot in pack["teams"][0]["slots"].as_array_mut().expect("slots") {
@@ -59246,10 +64188,7 @@ async fn codex_alias_epic_with_pin(
     let revision = created.json()["revision"].as_u64().expect("revision");
 
     let mut ids = Vec::new();
-    for (label, alias) in [
-        ("Codex Work", "codex-work"),
-        ("Codex Personal", "codex-personal"),
-    ] {
+    for (label, alias) in [("Codex Work", "codex-b"), ("Codex Personal", "codex-a")] {
         let declared: Vec<&str> = if declare_aliases {
             vec![alias]
         } else {
@@ -59283,7 +64222,7 @@ async fn codex_alias_epic_with_pin(
             format!("/v1/projects/{project}/provider-quota-states:record"),
             &serde_json::json!({
                 "account_profile_id": work,
-                "provider": "codex-work",
+                "provider": "codex-b",
                 "state": "exhausted",
                 "resets_at": "2099-01-01T00:00:00Z",
                 "expected_revision": 1
@@ -59420,7 +64359,7 @@ async fn a_seat_launch_claims_the_account_the_headroom_walk_selected() {
             .fake
             .launched_model(run)
             .expect("the launched route is observable");
-        assert_eq!(model.provider.0, "codex-work", "{seat}");
+        assert_eq!(model.provider.0, "codex-b", "{seat}");
         assert_eq!(model.model.0, "gpt-5.6-sol");
         assert_eq!(
             world
@@ -59493,7 +64432,7 @@ async fn an_exhausted_account_reroutes_the_launch_to_the_second_codex_alias() {
             .launched_model(run)
             .expect("the launched route is observable");
         assert_eq!(
-            model.provider.0, "codex-personal",
+            model.provider.0, "codex-a",
             "the exhausted account keeps no new seats: {seat}"
         );
         assert_eq!(model.model.0, "gpt-5.6-sol", "same model, other account");
@@ -59515,7 +64454,14 @@ async fn an_exhausted_account_reroutes_the_launch_to_the_second_codex_alias() {
 /// consultation still claims no pin its runtime cannot attest.
 #[tokio::test]
 async fn a_consultation_freezes_the_alias_rung_with_headroom_not_the_first_rung() {
-    let composed = compose_realm("/tmp/kontor-advisor-alias").await;
+    let composed = compose_realm_options(
+        "/tmp/kontor-advisor-alias",
+        false,
+        false,
+        true,
+        Some(&unbound_fixture_catalog()),
+    )
+    .await;
     let world = &composed.world;
     let project = &composed.project;
     adopt_session_base(world, project, composed.project_revision).await;
@@ -59527,10 +64473,7 @@ async fn a_consultation_freezes_the_alias_rung_with_headroom_not_the_first_rung(
     .await;
 
     let mut accounts = Vec::new();
-    for (label, alias) in [
-        ("Codex Work", "codex-work"),
-        ("Codex Personal", "codex-personal"),
-    ] {
+    for (label, alias) in [("Codex Work", "codex-b"), ("Codex Personal", "codex-a")] {
         let account = Call::post(
             format!("/v1/projects/{project}/provider-account-profiles:ensure"),
             &serde_json::json!({
@@ -59556,7 +64499,7 @@ async fn a_consultation_freezes_the_alias_rung_with_headroom_not_the_first_rung(
         format!("/v1/projects/{project}/provider-quota-states:record"),
         &serde_json::json!({
             "account_profile_id": accounts[0],
-            "provider": "codex-work",
+            "provider": "codex-b",
             "state": "exhausted",
             "resets_at": "2099-01-01T00:00:00Z",
             "expected_revision": 1
@@ -59568,24 +64511,7 @@ async fn a_consultation_freezes_the_alias_rung_with_headroom_not_the_first_rung(
     .await;
     assert_eq!(recorded.status, 200, "{}", recorded.body);
 
-    // An epic freezes its roster at promotion, so the Advisor's caller seat
-    // comes from a promoted Quick session exactly as the Committee tests do.
-    let (quick, preview_hash) =
-        quick_session_ready_to_promote(world, project, "Advisor alias fixture", "advisor-quick")
-            .await;
-    let promoted = Call::post(
-        format!("/v1/projects/{project}/quick-sessions/{quick}/promotion:apply"),
-        &promotion_apply_body(&preview_hash),
-    )
-    .signed_as(world, "operator")
-    .with_key("advisor-promote")
-    .send(world)
-    .await;
-    assert_eq!(promoted.status, 200, "{}", promoted.body);
-    let epic = promoted.json()["epic_id"]
-        .as_str()
-        .expect("an epic id")
-        .to_owned();
+    let epic = pinned_runtime_epic(world, project, "Advisor fixture").await;
     confirm_promoted_epic_identity(world, project, &epic, "PROMO", "ASMA-9001");
 
     let materialized = Call::post(
@@ -59610,8 +64536,8 @@ async fn a_consultation_freezes_the_alias_rung_with_headroom_not_the_first_rung(
     advisor["allowed_caller_roles"] = serde_json::json!(["lsa"]);
     advisor["models"] = serde_json::json!({
         "rungs": [
-            {"provider": "codex-work", "model": "gpt-5.6-sol", "effort": "high"},
-            {"provider": "codex-personal", "model": "gpt-5.6-sol", "effort": "high"}
+            {"provider": "codex-b", "model": "gpt-5.6-sol", "effort": "high"},
+            {"provider": "codex-a", "model": "gpt-5.6-sol", "effort": "high"}
         ]
     });
     let preview = Call::post(
@@ -59659,7 +64585,7 @@ async fn a_consultation_freezes_the_alias_rung_with_headroom_not_the_first_rung(
                     .set_provider_quota_state(&NewProviderQuotaState {
                         project_id,
                         account_profile_id: personal,
-                        provider: "codex-personal".to_owned(),
+                        provider: "codex-a".to_owned(),
                         state: ProviderQuotaKind::Available,
                         resets_at: None,
                         windows: Vec::new(),
@@ -59697,7 +64623,7 @@ async fn a_consultation_freezes_the_alias_rung_with_headroom_not_the_first_rung(
                     id: ProviderUsageObservationId::generate(),
                     project_id,
                     account_profile_id: personal,
-                    provider: "codex-personal".to_owned(),
+                    provider: "codex-a".to_owned(),
                     evidence_hash: digest,
                     state: ProviderQuotaKind::Available,
                     resets_at: None,
@@ -59735,7 +64661,7 @@ async fn a_consultation_freezes_the_alias_rung_with_headroom_not_the_first_rung(
         .consultation_route(seat)
         .expect("the consultation launched on an observable route");
     assert_eq!(
-        route.provider.0, "codex-personal",
+        route.provider.0, "codex-a",
         "the chain was walked against quota, not truncated to its first rung"
     );
     assert_eq!(route.model.0, "gpt-5.6-sol");
@@ -59756,8 +64682,8 @@ async fn an_account_profile_freezes_its_declared_provider_aliases_at_ensure() {
     let uri = format!("/v1/projects/{project}/provider-account-profiles:ensure");
     let body = serde_json::json!({
         "label": "Codex Work", "harness": "fake.runtime",
-        "credential_alias": "codex-work",
-        "selectable_providers": [" codex-work "],
+        "credential_alias": "codex-b",
+        "selectable_providers": [" codex-b "],
         "enabled": true
     });
 
@@ -59784,8 +64710,8 @@ async fn an_account_profile_freezes_its_declared_provider_aliases_at_ensure() {
         &uri,
         &serde_json::json!({
             "label": "Codex Work", "harness": "fake.runtime",
-            "credential_alias": "codex-work",
-            "selectable_providers": ["codex-work"],
+            "credential_alias": "codex-b",
+            "selectable_providers": ["codex-b"],
             "enabled": true
         }),
     )
@@ -59803,8 +64729,8 @@ async fn an_account_profile_freezes_its_declared_provider_aliases_at_ensure() {
         &uri,
         &serde_json::json!({
             "label": "Codex Work", "harness": "fake.runtime",
-            "credential_alias": "codex-work",
-            "selectable_providers": ["codex-personal"],
+            "credential_alias": "codex-b",
+            "selectable_providers": ["codex-a"],
             "enabled": true
         }),
     )
@@ -59832,175 +64758,118 @@ async fn an_account_profile_freezes_its_declared_provider_aliases_at_ensure() {
     assert_eq!(blank.status, 400, "{}", blank.body);
 }
 
-/// A route can only be described and validated against an account if the alias
-/// is a provider the catalog advertises.
+/// The catalog describes exact declared account/native-model pairs, never a
+/// compiled family's account aliases, friendly labels or invented defaults.
 #[tokio::test]
-async fn the_model_catalog_advertises_every_route_used_by_operational_seats() {
+async fn the_model_catalog_advertises_every_route_in_the_selected_fleet() {
     let world = World::open().await;
+    let yaml = include_str!("../../../tests/fixtures/config/consultation-permissions.yml");
+    let hash = activate_through_the_registry(&world, yaml, "catalog-selected").await;
     let catalog = Call::get("/v1/catalog")
         .signed_as(&world, "observer")
         .send(&world)
         .await;
     assert_eq!(catalog.status, 200, "{}", catalog.body);
     let body = catalog.json();
-    let providers: Vec<&str> = body["providers"]
-        .as_array()
-        .expect("providers")
-        .iter()
-        .map(|entry| entry["id"].as_str().expect("an id"))
-        .collect();
-    for alias in ["codex-work", "codex-personal"] {
-        assert!(providers.contains(&alias), "{}", catalog.body);
-        assert!(
-            body["models"]
-                .as_array()
-                .expect("models")
+    let providers = body["providers"].as_array().unwrap();
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(providers.len(), 4);
+    assert_eq!(models.len(), 6);
+    for (account, family, ids) in [
+        ("cursor", "cursor", vec!["review-model"]),
+        ("cursor-secondary", "cursor", vec!["review-model"]),
+        (
+            "opencode",
+            "opencode",
+            vec!["example/review", "example/default"],
+        ),
+        (
+            "opencode-secondary",
+            "opencode",
+            vec!["example/review", "example/default"],
+        ),
+    ] {
+        assert_eq!(providers.iter().filter(|p| p["id"] == account).count(), 1);
+        for id in ids {
+            let rows: Vec<_> = models
                 .iter()
-                .any(|model| model["provider"] == alias && model["id"] == "gpt-5.6-sol"),
-            "the alias serves the same routes as its family: {}",
-            catalog.body
-        );
+                .filter(|m| m["provider"] == account && m["id"] == id)
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["providerFamily"], family);
+            assert_eq!(rows[0]["policyHash"], hash);
+            assert_eq!(
+                rows[0]["isDefault"], false,
+                "the policy declares no default"
+            );
+            assert!(
+                rows[0]["contextWindow"]["value"].is_null(),
+                "no invented context limit"
+            );
+        }
     }
-    for alias in ["claude-work", "claude-personal"] {
-        assert!(providers.contains(&alias), "{}", catalog.body);
-        assert!(
-            body["models"]
-                .as_array()
-                .expect("models")
-                .iter()
-                .any(|model| model["provider"] == alias
-                    && model["id"] == "claude-opus-5"
-                    && model["isDefault"] == true),
-            "the Claude account alias advertises its governed default: {}",
-            catalog.body
-        );
-        assert!(
-            body["models"]
-                .as_array()
-                .expect("models")
-                .iter()
-                .any(|model| model["provider"] == alias && model["id"] == "claude-fable-5-1"),
-            "the Claude account alias advertises Fable 5.1: {}",
-            catalog.body
-        );
-    }
-    assert!(
-        body["models"]
-            .as_array()
-            .expect("models")
-            .iter()
-            .any(|model| model["provider"] == "claude"
-                && model["id"] == "claude-fable-5-1"
-                && model["label"] == "Claude Fable 5.1"),
-        "the Claude catalog advertises Fable 5.1: {}",
-        catalog.body
-    );
-    assert!(
-        !body["models"]
-            .as_array()
-            .expect("models")
-            .iter()
-            .any(|model| model["id"] == "claude-fable-5"),
-        "the previous Fable release is removed from active routing: {}",
-        catalog.body
-    );
-    assert!(providers.contains(&"opencode"), "{}", catalog.body);
-    assert!(
-        body["models"]
-            .as_array()
-            .expect("models")
-            .iter()
-            .any(
-                |model| model["provider"] == "opencode" && model["id"] == "deepseek/deepseek-flash"
-            ),
-        "the catalog describes the route used by OpenCode seats: {}",
-        catalog.body
-    );
+    assert!(!providers.iter().any(|p| p["id"] == "cursor-guessed"));
+    assert!(!models.iter().any(|m| m["id"] == "auto-smart"));
 }
 
-/// ASMA-8237: advertise the exact verified provider-native routes. In particular,
-/// "highest reasoning" must not become an invented Nemotron `max` option.
+/// Efforts and capabilities come from exact immutable fleet bytes. Authoring or
+/// publishing another policy does not replace the selected catalog.
 #[tokio::test]
-async fn the_model_catalog_preserves_watchdog_route_and_effort_boundaries() {
+async fn the_model_catalog_preserves_selected_route_and_effort_boundaries() {
     let world = World::open().await;
+    let absent = Call::get("/v1/catalog")
+        .signed_as(&world, "observer")
+        .send(&world)
+        .await;
+    assert_ne!(absent.status, 200);
+    assert!(
+        absent.body.contains("fleet_catalog_unpinned"),
+        "{}",
+        absent.body
+    );
+    let yaml = include_str!("../../../tests/fixtures/config/consultation-permissions.yml");
+    let hash = activate_through_the_registry(&world, yaml, "catalog-efforts").await;
+    let altered = yaml.replace("review-model", "next-review-model");
+    write_fleet(&world, &altered);
+    publish_through_the_registry(&world, &altered, "catalog-unactivated").await;
     let catalog = Call::get("/v1/catalog")
         .signed_as(&world, "observer")
         .send(&world)
         .await;
     assert_eq!(catalog.status, 200, "{}", catalog.body);
     let body = catalog.json();
-    let providers = body["providers"].as_array().expect("providers");
-    let models = body["models"].as_array().expect("models");
-    for (provider, id, efforts) in [
-        (
-            "codex",
-            "gpt-5.6-luna",
-            vec!["low", "medium", "high", "xhigh", "max"],
-        ),
-        (
-            "codex-work",
-            "gpt-5.6-luna",
-            vec!["low", "medium", "high", "xhigh", "max"],
-        ),
-        (
-            "codex-personal",
-            "gpt-5.6-luna",
-            vec!["low", "medium", "high", "xhigh", "max"],
-        ),
-        (
-            "opencode",
-            "openrouter/z-ai/glm-5.3-flash",
-            vec!["low", "high", "max"],
-        ),
-        (
-            "cursor",
-            "auto-smart",
-            vec!["low", "medium", "high", "xhigh"],
-        ),
-        (
-            "opencode",
-            "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-            vec!["medium", "high"],
-        ),
+    let models = body["models"].as_array().unwrap();
+    for (account, id, efforts) in [
+        ("cursor-secondary", "review-model", vec!["high", "xhigh"]),
+        ("opencode", "example/review", vec!["max"]),
+        ("opencode-secondary", "example/default", vec![]),
     ] {
-        assert_eq!(providers.iter().filter(|p| p["id"] == provider).count(), 1);
-        let matches: Vec<_> = models
+        let row = models
             .iter()
-            .filter(|m| m["provider"] == provider && m["id"] == id)
-            .collect();
-        assert_eq!(matches.len(), 1, "one exact {provider}/{id} route");
-        assert_eq!(matches[0]["efforts"]["value"], serde_json::json!(efforts));
-        assert_eq!(
-            matches[0]["efforts"]["provenance"]["reviewRef"],
-            "ASMA-8237"
-        );
-        assert!(
-            matches[0]["contextWindow"]["value"].is_null(),
-            "no invented context limit"
-        );
+            .find(|m| m["provider"] == account && m["id"] == id)
+            .unwrap();
+        assert_eq!(row["efforts"]["value"], serde_json::json!(efforts));
+        assert_eq!(row["efforts"]["provenance"]["policyHash"], hash);
+        assert_eq!(row["efforts"]["provenance"]["state"], "configured");
+        assert_eq!(row["permissionEligible"], true);
+        assert_eq!(row["vision"], false);
+        assert_eq!(row["calibrated"], false);
     }
-    for guessed in ["glm-5.3-flash", "nemotron-3-ultra:free", "cursor-auto"] {
-        assert!(
-            !models.iter().any(|m| m["id"] == guessed),
-            "no guessed alias {guessed}"
-        );
-    }
-    for provider in [
-        "codex",
-        "codex-work",
-        "codex-personal",
-        "opencode",
-        "cursor",
-    ] {
-        assert_eq!(
-            models
-                .iter()
-                .filter(|m| m["provider"] == provider && m["isDefault"] == true)
-                .count(),
-            1,
-            "additions preserve one default for {provider}"
-        );
-    }
+    assert!(!models.iter().any(|m| m["id"] == "next-review-model"));
+    let next = activate_through_the_registry(&world, &altered, "catalog-next").await;
+    let catalog = Call::get("/v1/catalog")
+        .signed_as(&world, "observer")
+        .send(&world)
+        .await;
+    assert_eq!(catalog.status, 200, "{}", catalog.body);
+    assert_ne!(next, hash);
+    assert!(
+        catalog.json()["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "next-review-model" && m["policyHash"] == next)
+    );
 }
 
 /// A seat launched on an evidenced account loses its provider, and its
@@ -60028,7 +64897,7 @@ async fn a_replacement_seat_walks_onto_the_other_evidenced_account() {
             .expect("the frozen route")
             .provider
             .0,
-        "codex-work",
+        "codex-b",
         "the first evidenced account freezes its declared alias"
     );
     assert_eq!(
@@ -60045,7 +64914,7 @@ async fn a_replacement_seat_walks_onto_the_other_evidenced_account() {
             .expect("the run exists")
     });
     let binding = run.binding.as_ref().expect("the seat is bound");
-    world.fake.provider_outage("codex-work", None);
+    world.fake.provider_outage("codex-b", None);
     let view = Call::get(format!("/v1/projects/{project}/epics/{epic}"))
         .signed_as(&world, "observer")
         .send(&world)
@@ -60064,7 +64933,7 @@ async fn a_replacement_seat_walks_onto_the_other_evidenced_account() {
             "unavailable_provider": {
                 "runtime_binding_id": binding.id,
                 "native_id": binding.identity.native_id,
-                "provider": "codex-work",
+                "provider": "codex-b",
             },
         }),
     )
@@ -60084,7 +64953,7 @@ async fn a_replacement_seat_walks_onto_the_other_evidenced_account() {
         .launched_model(successor_id)
         .expect("the successor route");
     assert_eq!(
-        model.provider.0, "codex-personal",
+        model.provider.0, "codex-a",
         "the successor walked past the outage onto the clear account"
     );
     assert_eq!(
@@ -60185,7 +65054,9 @@ async fn an_unregistered_delivery_slot_is_refused_before_any_effect() {
 /// exact native title of every delivery slot at launch and migration time.
 #[tokio::test]
 async fn delivery_names_follow_the_exact_team_definition_when_legacy_bindings_disagree() {
-    let world = World::open_empty_with_a_plane().await;
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
     let created = ensure_project_raw(
@@ -60227,18 +65098,17 @@ async fn delivery_names_follow_the_exact_team_definition_when_legacy_bindings_di
     .await;
     assert_eq!(account.status, 200, "{}", account.body);
     let category = first_category(&world).await;
-    let applied = Call::post(
-        format!("/v1/projects/{project}/epics:apply"),
+    let applied = apply_fixture_epic(
+        &world,
+        &project,
         &epic_body(
             project_revision,
             "Definition-owned delivery names",
             &category,
             serde_json::json!([{"title": "Use exact configured slot names"}]),
         ),
+        "definition-owned-delivery-epic",
     )
-    .signed_as(&world, "admin")
-    .with_key("definition-owned-delivery-epic")
-    .send(&world)
     .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
     let epic = applied.json()["epic_id"]
@@ -60284,25 +65154,24 @@ async fn delivery_names_follow_the_exact_team_definition_when_legacy_bindings_di
     .signed_as(&world, "operator")
     .send(&world)
     .await;
-    assert_eq!(planned.status, 200, "{}", planned.body);
-    let started = Call::post(
-        format!("/v1/projects/{project}/epics/{epic}/scheduler:start"),
-        &serde_json::json!({"plan_hash": planned.json()["plan_hash"]}),
+    assert_eq!(planned.status, 400, "{}", planned.body);
+    assert!(planned.body.contains("operational_domain_unpinned"));
+    let fixture_seats = harness::historical_runtime::seated_team(
+        &world,
+        project_id_of(&project),
+        MiniProjectId::parse(&epic).unwrap(),
+        kontor_core::id::AccountProfileId::parse(
+            account.json()["account_profile_id"].as_str().unwrap(),
+        )
+        .unwrap(),
     )
-    .signed_as(&world, "operator")
-    .with_key("definition-owned-delivery-start")
-    .send(&world)
     .await;
-    assert_eq!(started.status, 200, "{}", started.body);
-    let seats = started.json()["started"]
-        .as_array()
-        .expect("the five delivery seats")
-        .clone();
+    let seats = fixture_seats.as_array().unwrap().clone();
     let seat_for = |slot: &str| {
         seats
             .iter()
             .find(|seat| seat["role_slot"] == slot)
-            .unwrap_or_else(|| panic!("the {slot} seat started: {}", started.body))
+            .unwrap_or_else(|| panic!("the {slot} historical seat exists: {seats:?}"))
     };
     let builder = seat_for("builder");
     let tester = seat_for("tester");
@@ -60520,8 +65389,10 @@ fn bound_delivery_runs(
 /// One historical ticket materialization receipt repairs delivery bindings on
 /// same-key replay without replacing any native session.
 #[tokio::test]
-async fn same_key_materialization_repairs_the_calibrated_legacy_four_and_upgrade_censuses_them() {
-    let world = World::open_empty_with_a_plane().await;
+async fn unpinned_materialization_refuses_repair_and_historical_four_remain_censused() {
+    let world = World::open_empty_with_a_plane()
+        .await
+        .with_historical_epics();
     world.script(HISTORY_LIVE);
     assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
 
@@ -60539,18 +65410,17 @@ async fn same_key_materialization_repairs_the_calibrated_legacy_four_and_upgrade
         .to_owned();
     let project_revision = created.json()["revision"].as_u64().expect("a revision");
     let category = first_category(&world).await;
-    let applied = Call::post(
-        format!("/v1/projects/{project}/epics:apply"),
+    let applied = apply_fixture_epic(
+        &world,
+        &project,
         &epic_body(
             project_revision,
             "Legacy delivery repair",
             &category,
             serde_json::json!([{"title": "Repair four delivery seats"}]),
         ),
+        "legacy-delivery-repair-epic",
     )
-    .signed_as(&world, "admin")
-    .with_key("legacy-delivery-repair-epic")
-    .send(&world)
     .await;
     assert_eq!(applied.status, 200, "{}", applied.body);
     let epic = applied.json()["epic_id"]
@@ -60575,10 +65445,18 @@ async fn same_key_materialization_repairs_the_calibrated_legacy_four_and_upgrade
     .with_key("legacy-delivery-repair-materialize")
     .send(&world)
     .await;
-    assert_eq!(first.status, 200, "{}", first.body);
-    let first_receipt = receipt_for(&world, "legacy-delivery-repair-materialize")
-        .expect("the first materialization receipt exists")
-        .id;
+    assert_eq!(first.status, 400, "{}", first.body);
+    assert!(first.body.contains("operational_domain_unpinned"));
+    assert!(receipt_for(&world, "legacy-delivery-repair-materialize").is_none());
+    materialize_execution_topology_only(
+        &world,
+        &project,
+        project_revision,
+        &epic,
+        &task,
+        "historical-calibrated-four",
+    )
+    .await;
 
     let project_id = ProjectId::parse(&project).expect("a project id");
     let task_id = TaskId::parse(&task).expect("a task id");
@@ -60671,32 +65549,62 @@ async fn same_key_materialization_repairs_the_calibrated_legacy_four_and_upgrade
     .with_key("legacy-delivery-repair-materialize")
     .send(&world)
     .await;
-    assert_eq!(repaired.status, 200, "{}", repaired.body);
-    assert_eq!(
-        receipt_for(&world, "legacy-delivery-repair-materialize")
-            .expect("the replay keeps the receipt")
-            .id,
-        first_receipt,
-        "same-key repair reuses the historical receipt"
-    );
-    // The replay re-proves the bound container by exact id and mutates
-    // nothing. Both halves are asserted: a replay that skipped the proof would
-    // repair logical state against a container nobody checked, and a replay
-    // that mutated would break idempotency.
+    assert_eq!(repaired.status, 400, "{}", repaired.body);
+    assert!(repaired.body.contains("operational_domain_unpinned"));
+    assert!(receipt_for(&world, "legacy-delivery-repair-materialize").is_none());
     assert!(
-        world
-            .fake
-            .calls()
-            .iter()
-            .any(|call| matches!(call, AdapterCall::InspectContainer(_))),
-        "logical repair re-proves the bound container by exact id: {:?}",
-        world.fake.calls()
+        world.fake.calls().is_empty(),
+        "refusal precedes even runtime readback"
     );
-    assert!(
-        native_mutations(&world).is_empty(),
-        "logical repair performs no native mutation: {:?}",
-        native_mutations(&world)
-    );
+    world.daemon.state().with_store(|store| {
+        assert!(
+            store
+                .list_seat_bindings(project_id, task_node_id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            bound_delivery_runs(store, project_id, team_run_id),
+            runs_before
+        );
+        // Explicitly model the already-repaired pre-boundary shape for the
+        // original historical census/recovery assertions below. No API repair
+        // may manufacture these bindings from today's project selection.
+        let catalog = kontor_profiles::bundled_operational_domain()
+            .unwrap()
+            .role_catalogs
+            .remove(0);
+        for (slot, code) in [
+            ("scope", "SA"),
+            ("implement", "SWE"),
+            ("verify", "QA"),
+            ("audit", "AUD"),
+        ] {
+            let code = RoleCode::parse(code).unwrap();
+            store
+                .create_seat_binding(&NewSeatBinding {
+                    id: SeatBindingId::generate(),
+                    project_id,
+                    topology_node_id: task_node_id,
+                    role_slot_id: RoleSlotId::parse(slot).unwrap(),
+                    role: CatalogRoleRef {
+                        catalog_id: catalog.catalog_id,
+                        catalog_revision: catalog.version,
+                        standard_title: catalog.role(&code).unwrap().standard_title.clone(),
+                        role_code: code,
+                        custom_display_name: None,
+                    },
+                    task_id: Some(task_id),
+                    team_run_id: Some(team_run_id),
+                    attach_deadline: kontor_api::now()
+                        .checked_add(jiff::SignedDuration::from_secs(600))
+                        .unwrap(),
+                    parent_seat_binding_id: None,
+                    created_at: kontor_api::now(),
+                })
+                .unwrap();
+        }
+    });
 
     let (seats_after_first, runs_after_first) = world.daemon.state().with_store(|store| {
         let seats: BTreeMap<_, _> = store
@@ -60739,7 +65647,8 @@ async fn same_key_materialization_repairs_the_calibrated_legacy_four_and_upgrade
     .with_key("legacy-delivery-repair-materialize")
     .send(&world)
     .await;
-    assert_eq!(replayed_again.status, 200, "{}", replayed_again.body);
+    assert_eq!(replayed_again.status, 400, "{}", replayed_again.body);
+    assert!(replayed_again.body.contains("operational_domain_unpinned"));
     let seats_after_second = world.daemon.state().with_store(|store| {
         store
             .list_seat_bindings(project_id, task_node_id)
@@ -61552,6 +66461,53 @@ fn ensure_governed_project(world: &World, root_path: &str) -> String {
     project
 }
 
+/// Publication examples activate their own explicit policy, through the normal
+/// immutable bundle writer. The historic identifiers below grant nothing alone.
+fn activate_publication_policy(world: &World, project: &str) {
+    let mut orchestration: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&kontor_daemon::orchestration::propose_orchestration().unwrap())
+            .unwrap();
+    orchestration["project"] = serde_yaml_ng::to_value(serde_json::json!({
+        "project_id": project,
+        "forge": {
+            "repositories": ["Carasent-ASMA/asma-modules", "Carasent-ASMA/asma-rs-kontor"],
+            "base_branch": "master",
+        },
+        "publication": {
+            "root_repository": "Carasent-ASMA/asma-modules",
+            "module_repositories": {"_tools/asma-rs-kontor": "Carasent-ASMA/asma-rs-kontor"},
+        },
+    }))
+    .unwrap();
+    let catalog = bundled_role_catalog();
+    let bundle = kontor_daemon::orchestration::resolve_bundle(
+        &kontor_daemon::orchestration::BundleSources {
+            orchestration: &serde_yaml_ng::to_string(&orchestration).unwrap(),
+            fleet: include_str!("../../../config/examples/orchestration/fleet.yml"),
+            core_team: &kontor_daemon::orchestration::propose_core_team(
+                &catalog,
+                &kontor_profiles::bundled_operational_domain().unwrap(),
+            )
+            .unwrap(),
+        },
+        &catalog,
+        &kontor_profiles::bundled_operational_domain().unwrap(),
+    )
+    .unwrap();
+    let source = kontor_daemon::fleet::FleetSource::at(world.directory.path());
+    let published = source.publish_bundle(&bundle).unwrap();
+    let standing = kontor_fleet_activation::read_activation(world.directory.path()).ok();
+    source
+        .activate_bundle(
+            &published.bundle_hash,
+            &kontor_daemon::fleet::ActivationFence {
+                policy_hash: standing.as_ref().map(|record| record.policy_hash.clone()),
+                source_bundle_hash: standing.and_then(|record| record.source_bundle_hash),
+            },
+        )
+        .unwrap();
+}
+
 async fn keyed_epic(world: &World, key: &str) -> KeyedEpic {
     keyed_epic_full(world, key, None, None).await
 }
@@ -61577,6 +66533,7 @@ async fn keyed_epic_full(
     ungoverned_root: Option<&str>,
     module: Option<&str>,
 ) -> KeyedEpic {
+    activate_publication_policy(world, GOVERNED_PROJECT_ID);
     let project = match ungoverned_root {
         Some(root) => ensure_project(world, key, "Kontor", root).await.json()["project_id"]
             .as_str()
@@ -61773,6 +66730,7 @@ async fn a_branch_key_resolving_to_an_epic_and_task_is_refused_as_ambiguous() {
         .as_str()
         .expect("id")
         .to_owned();
+    activate_publication_policy(&world, &project);
     let revision = created.json()["revision"].as_u64().expect("revision");
     let category = first_category(&world).await;
     let mut body = epic_body(
@@ -61948,7 +66906,11 @@ async fn a_publication_merge_without_a_github_app_is_refused_as_unsupported() {
     .send(&world)
     .await;
     assert_eq!(refused.code(), "unsupported_capability", "{}", refused.body);
-    assert!(refused.body.contains("github-app.json"), "{}", refused.body);
+    assert!(
+        refused.body.contains("forge/github-app.yml"),
+        "{}",
+        refused.body
+    );
 }
 /// Progress is derived from durable seats, not from what a start reported.
 ///
@@ -62480,7 +67442,7 @@ async fn description_world(
     // operation on the epic: the selection is by entity kind and frozen
     // profile, and falling back to whatever is bundled is refused.
     world.daemon.state().with_store(|store| {
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -63088,6 +68050,7 @@ async fn jira_configured_world(
             })
             .expect("the project is created");
     });
+    register_mvp_delivery_slots(&world, &project_id.to_string());
     world
 }
 
@@ -63484,7 +68447,7 @@ async fn seed_confirmed_epic_binding(world: &World, project_id: ProjectId, epic_
             .expect("the binding confirms");
     });
     world.daemon.state().with_store(|store| {
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -63712,6 +68675,7 @@ async fn seed_confirmed_task_binding(
             .revision
             .get()
     });
+    harness::DomainSelectionFixture::bind(world, project_id);
     let category = first_category(world).await;
     let mut body = epic_body(
         revision,
@@ -63836,7 +68800,7 @@ async fn seed_confirmed_task_binding(
             .confirm_jira_materialization_batch(project_id, &batch_id, now)
             .expect("the task-only batch confirms");
 
-        let spec = kontor_jira::jira::SpecCatalog::bundled()
+        let spec = tracker_fixtures::catalog()
             .expect("the Jira catalog loads")
             .workflow_specs()
             .iter()
@@ -65056,7 +70020,7 @@ async fn bound_titles(world: &World, project: &str, epic: &str) -> BTreeMap<Stri
 /// a required key with no confirmed binding refuses before any native effect.
 #[tokio::test]
 async fn jira_key_containers_render_the_confirmed_binding_of_their_own_subject() {
-    let composed = compose_realm("/tmp/kontor-asma8117-jira-key-containers").await;
+    let composed = compose_legacy_realm("/tmp/kontor-asma8117-jira-key-containers").await;
     let world = &composed.world;
     let project = &composed.project;
     let epic = &composed.epic;
@@ -65086,30 +70050,15 @@ async fn jira_key_containers_render_the_confirmed_binding_of_their_own_subject()
         "the fixture must be able to tell the two subjects apart"
     );
 
-    let control = Call::post(
-        format!("/v1/projects/{project}/topology:materialize"),
-        &serde_json::json!({
-            "target": {"scope": "epic_control", "epic_id": epic},
-            "expected_revision": composed.project_revision
-        }),
+    materialize_execution_topology_only(
+        world,
+        project,
+        composed.project_revision,
+        epic,
+        &task_id.to_string(),
+        "jira-key-historical",
     )
-    .signed_as(world, "operator")
-    .with_key("asma8117-materialize-control")
-    .send(world)
     .await;
-    assert_eq!(control.status, 200, "{}", control.body);
-    let materialized = Call::post(
-        format!("/v1/projects/{project}/topology:materialize"),
-        &serde_json::json!({
-            "target": {"scope": "ticket", "task_id": task_id.to_string()},
-            "expected_revision": composed.project_revision
-        }),
-    )
-    .signed_as(world, "operator")
-    .with_key("asma8117-materialize-ticket")
-    .send(world)
-    .await;
-    assert_eq!(materialized.status, 200, "{}", materialized.body);
 
     // Before the upgrade the epic still renders from its pinned item-code
     // template, which is exactly the compatibility this change must not break.
@@ -65161,6 +70110,15 @@ async fn jira_key_containers_render_the_confirmed_binding_of_their_own_subject()
             );
         }
     }
+
+    // New effects use an explicitly selected v4 domain; the historical epic above stays unpinned.
+    let fresh = jira_key_consultation_fixture("/tmp/kontor-jira-key-withdrawal").await;
+    let world = &fresh.composed.world;
+    let project = &fresh.composed.project;
+    let epic = &fresh.composed.epic;
+    let task_id = fresh.task_id;
+    let task_key = fresh.task_key;
+    let after = bound_titles(world, project, epic).await;
 
     // A required Jira-key token whose confirmed binding is gone must refuse
     // before any native effect, rather than reaching for the item code, the
@@ -65228,7 +70186,9 @@ async fn jira_key_containers_render_the_confirmed_binding_of_their_own_subject()
     assert_eq!(mutating.status, 409, "{}", mutating.body);
     assert_eq!(mutating.code(), "placement_blocked");
     assert!(
-        mutating.body.contains("confirmed Jira binding"),
+        mutating
+            .body
+            .contains("checkout.binding_unconfirmed_or_ambiguous"),
         "the mutating route names the missing confirmed binding: {}",
         mutating.body
     );
@@ -65264,7 +70224,7 @@ struct ConsultationFixture {
 }
 
 async fn jira_key_consultation_fixture(root: &str) -> ConsultationFixture {
-    let composed = compose_realm(root).await;
+    let composed = compose_native_consultation_realm(root, true).await;
     let world = &composed.world;
     let project = &composed.project;
     let epic = &composed.epic;
@@ -65318,8 +70278,6 @@ async fn jira_key_consultation_fixture(root: &str) -> ConsultationFixture {
         .await;
         assert_eq!(materialized.status, 200, "{scope}: {}", materialized.body);
     }
-
-    pin_jira_key_successor(world, project, epic, "asma8117-consultation").await;
 
     // The one caller for both consultations sits in the epic's control plane.
     // It belongs to no task, so if the subject ever came from the caller the
@@ -65411,27 +70369,25 @@ async fn committee_containers_follow_their_recorded_subject_not_their_caller() {
     let (task_id, epic_key, task_key, caller) =
         (*task_id, epic_key.clone(), task_key.clone(), caller.clone());
 
-    // The preset is published through the store because this suite does not
-    // exercise the Committee authoring routes.
+    // Read back the exact preset explicitly installed by the selected fixture.
     let presets = kontor_profiles::seeds::bundled_consultation_presets().expect("the presets load");
     let template = presets.committee_templates[0].clone();
     let document = template.canonicalize().expect("the template canonicalizes");
     let committee_profile = template.template_id.to_string();
     world.daemon.state().with_store(|store| {
-        store
-            .publish_consultation_profile_revision(&StoredConsultationProfileRevision {
-                project_id,
-                family: ConsultationFamily::Committee,
-                profile_id: committee_profile.clone(),
-                version: template.version,
-                name: template.name.clone(),
-                definition: document.json().to_owned(),
-                definition_hash: document.hash().clone(),
-                published_at: kontor_api::now(),
+        let stored = store
+            .list_consultation_profile_revisions(project_id, ConsultationFamily::Committee)
+            .unwrap()
+            .into_iter()
+            .find(|stored| {
+                stored.profile_id == committee_profile && stored.version == template.version
             })
-            .expect("the Committee preset publishes");
+            .expect("the fixture explicitly published its Committee preset");
+        assert_eq!(&stored.definition_hash, document.hash());
+        assert_eq!(stored.definition, document.json());
     });
-    write_fleet(world, &formal_review_fleet_yaml());
+    activate_through_the_registry(world, &formal_review_fleet_yaml(), "formal-fixture-policy")
+        .await;
 
     let invoke_committee = |topic: &'static str, task: Option<String>, key: &'static str| {
         let caller = caller.clone();
@@ -65658,28 +70614,26 @@ async fn a_legacy_item_code_is_forbidden_in_a_topic_even_when_the_template_does_
     );
     let bad_topic = format!("{item_code} operational completion");
 
-    // The Committee preset is published through the store because this suite
-    // does not exercise the Committee authoring routes.
+    // Read back the exact preset explicitly installed by the selected fixture.
     let presets = kontor_profiles::seeds::bundled_consultation_presets().expect("the presets load");
     let template = presets.committee_templates[0].clone();
     let document = template.canonicalize().expect("the template canonicalizes");
     let committee_profile = template.template_id.to_string();
     world.daemon.state().with_store(|store| {
-        store
-            .publish_consultation_profile_revision(&StoredConsultationProfileRevision {
-                project_id,
-                family: ConsultationFamily::Committee,
-                profile_id: committee_profile.clone(),
-                version: template.version,
-                name: template.name.clone(),
-                definition: document.json().to_owned(),
-                definition_hash: document.hash().clone(),
-                published_at: kontor_api::now(),
+        let stored = store
+            .list_consultation_profile_revisions(project_id, ConsultationFamily::Committee)
+            .unwrap()
+            .into_iter()
+            .find(|stored| {
+                stored.profile_id == committee_profile && stored.version == template.version
             })
-            .expect("the Committee preset publishes");
+            .expect("the fixture explicitly published its Committee preset");
+        assert_eq!(&stored.definition_hash, document.hash());
+        assert_eq!(stored.definition, document.json());
     });
     // Match the supported formal-review admission used by the subject fixture.
-    write_fleet(world, &formal_review_fleet_yaml());
+    activate_through_the_registry(world, &formal_review_fleet_yaml(), "formal-fixture-policy")
+        .await;
     prepare_fake_provider_headroom(world, project).await;
 
     let read_epic_revision = || async {
@@ -65824,21 +70778,20 @@ async fn a_fresh_key_cannot_freeze_the_same_semantic_consultation_concurrently()
     let document = template.canonicalize().expect("the template canonicalizes");
     let committee_profile = template.template_id.to_string();
     world.daemon.state().with_store(|store| {
-        store
-            .publish_consultation_profile_revision(&StoredConsultationProfileRevision {
-                project_id,
-                family: ConsultationFamily::Committee,
-                profile_id: committee_profile.clone(),
-                version: template.version,
-                name: template.name.clone(),
-                definition: document.json().to_owned(),
-                definition_hash: document.hash().clone(),
-                published_at: kontor_api::now(),
+        let stored = store
+            .list_consultation_profile_revisions(project_id, ConsultationFamily::Committee)
+            .unwrap()
+            .into_iter()
+            .find(|stored| {
+                stored.profile_id == committee_profile && stored.version == template.version
             })
-            .expect("the Committee preset publishes");
+            .expect("the fixture explicitly published its Committee preset");
+        assert_eq!(&stored.definition_hash, document.hash());
+        assert_eq!(stored.definition, document.json());
     });
     // Match the supported formal-review admission used by the subject fixture.
-    write_fleet(world, &formal_review_fleet_yaml());
+    activate_through_the_registry(world, &formal_review_fleet_yaml(), "formal-fixture-policy")
+        .await;
 
     for family in [ConsultationFamily::Advisor, ConsultationFamily::Committee] {
         let family_label = match family {
@@ -65987,18 +70940,16 @@ async fn concurrent_daemon_insert_losers_render_the_exact_sequential_envelope() 
     let document = template.canonicalize().expect("the template canonicalizes");
     let committee_profile = template.template_id.to_string();
     world.daemon.state().with_store(|store| {
-        store
-            .publish_consultation_profile_revision(&StoredConsultationProfileRevision {
-                project_id,
-                family: ConsultationFamily::Committee,
-                profile_id: committee_profile.clone(),
-                version: template.version,
-                name: template.name.clone(),
-                definition: document.json().to_owned(),
-                definition_hash: document.hash().clone(),
-                published_at: kontor_api::now(),
+        let stored = store
+            .list_consultation_profile_revisions(project_id, ConsultationFamily::Committee)
+            .unwrap()
+            .into_iter()
+            .find(|stored| {
+                stored.profile_id == committee_profile && stored.version == template.version
             })
-            .expect("the Committee preset publishes");
+            .expect("the fixture explicitly published its Committee preset");
+        assert_eq!(&stored.definition_hash, document.hash());
+        assert_eq!(stored.definition, document.json());
     });
 
     let (epic_node, topology) = world.daemon.state().with_store(|store| {
@@ -66206,7 +71157,14 @@ async fn concurrent_daemon_insert_losers_render_the_exact_sequential_envelope() 
 /// epic that happens to contain it.
 #[tokio::test]
 async fn a_consultation_with_no_recorded_subject_refuses_to_be_named() {
-    let composed = compose_realm("/tmp/kontor-asma8117-absent-subject").await;
+    let composed = compose_realm_options(
+        "/tmp/kontor-asma8117-absent-subject",
+        false,
+        true,
+        true,
+        Some(&unbound_fixture_catalog()),
+    )
+    .await;
     let world = &composed.world;
     let project = &composed.project;
     let epic = &composed.epic;
@@ -66257,7 +71215,6 @@ async fn a_consultation_with_no_recorded_subject_refuses_to_be_named() {
         .await;
         assert_eq!(materialized.status, 200, "{scope}: {}", materialized.body);
     }
-    pin_jira_key_successor(world, project, epic, "asma8117-absent").await;
 
     publish_core_team(
         world,
@@ -66695,7 +71652,7 @@ async fn another_project_does_not_inherit_the_governed_repositories() {
         assert_eq!(refused.status, 200, "{}", refused.body);
         assert_eq!(
             refused.json()["reasons"],
-            serde_json::json!(["repository_mismatch"]),
+            serde_json::json!(["publication_project_mismatch"]),
             "{repository} must not be authorized for an ungoverned project: {}",
             refused.body
         );
@@ -66719,6 +71676,12 @@ async fn hosted_tpm_seat(root: &str, key: &str) -> (Composed, String, ExternalId
     .await;
     let project = composed.project.clone();
     let epic = composed.epic.clone();
+    activate_through_the_registry(
+        &composed.world,
+        &native_fixture_catalog(),
+        "hosted-fixture-catalog",
+    )
+    .await;
     let control = Call::post(
         format!("/v1/projects/{project}/epics/{epic}/core-team/seats:materialize"),
         &serde_json::json!({
@@ -66942,7 +71905,7 @@ async fn a_never_bound_prepared_launch_intent_is_superseded_in_place() {
             .expect("the intent still exists");
         // Superseded in place: same seat, same generation, still prepared, so
         // the launch that follows is the first launch of this occupancy.
-        assert_eq!(intent.model_rung.provider.0, "codex");
+        assert_eq!(intent.model_rung.canonical_rung().provider.0, "codex");
         assert_eq!(intent.state, HostedSeatLaunchIntentState::Prepared);
         assert!(intent.observed_native_id.is_none());
         assert!(intent.installed_at.is_none());
@@ -67227,9 +72190,13 @@ async fn a_launch_intent_supersession_is_exactly_once_under_replay_and_drift() {
             .get_hosted_seat_launch_intent(project_id, binding_id, 1)
             .expect("the intent reads")
             .expect("the intent exists");
-        assert_eq!(intent.model_rung.provider.0, "codex");
+        assert_eq!(intent.model_rung.canonical_rung().provider.0, "codex");
         assert_eq!(
-            intent.model_rung.effort.map(|e| e.as_str().to_owned()),
+            intent
+                .model_rung
+                .canonical_rung()
+                .effort
+                .map(|e| e.as_str().to_owned()),
             Some("xhigh".to_owned())
         );
     });
@@ -69533,6 +74500,7 @@ async fn epic_with_missing_roster_seats(slug: &str) -> (World, String, String, u
         .expect("a project id")
         .to_owned();
     let project_revision = created.json()["revision"].as_u64().expect("a revision");
+    harness::DomainSelectionFixture::bind(&world, ProjectId::parse(&project).unwrap());
     let category = first_category(&world).await;
 
     // A roster wider than the mandatory pair. Every epic is born with `LSA` and
@@ -70304,7 +75272,7 @@ async fn route_apply_refuses_a_container_missing_after_preview_through_lineage()
 /// merely documented is an ordering the next caller gets to disagree with.
 #[tokio::test]
 async fn an_epic_root_archives_last_and_only_when_its_completion_is_done() {
-    let composed = compose_realm("/tmp/kontor-8204-root-closeout").await;
+    let composed = compose_catalogued_realm("/tmp/kontor-8204-root-closeout").await;
     let world = &composed.world;
     let project = ProjectId::parse(&composed.project).expect("project");
     let epic = MiniProjectId::parse(&composed.epic).expect("epic");
@@ -70911,7 +75879,9 @@ async fn artifact_recovery_of_a_closed_legacy_producer_replays_after_daemon_rest
     drop(daemon);
     fake.rebuild_adapter_state();
     let restarted = Daemon::start(
-        DaemonConfig::at(directory.path()).with_port(0),
+        DaemonConfig::at(directory.path())
+            .with_port(0)
+            .with_connector_specs(tracker_fixtures::catalog().expect("test catalog")),
         RuntimeRegistry::new().with(
             fake_family(),
             Arc::clone(&fake) as Arc<dyn kontor_runtime::adapter::RuntimeAdapter>,
@@ -71166,7 +76136,7 @@ async fn wedged_successor_launch_intent(archive: bool) -> (Composed, String, ser
     enable_provider_account(
         &composed.world,
         &composed.project,
-        "codex-personal",
+        "codex-a",
         "8190-approved",
     )
     .await;
@@ -71213,11 +76183,32 @@ async fn wedged_successor_launch_intent(archive: bool) -> (Composed, String, ser
     body["occupancy_generation"] = serde_json::json!(2);
     body["expected_model_route"] =
         serde_json::json!({"provider": "codex", "model": "gpt-5.6-sol", "effort": "xhigh"});
-    body["desired_model_route"] = serde_json::json!({"provider": "codex-personal", "model": "gpt-5.6-sol", "effort": "xhigh"});
+    body["desired_model_route"] =
+        serde_json::json!({"provider": "codex-a", "model": "gpt-5.6-sol", "effort": "xhigh"});
     body["expected_prepared_at"] = serde_json::json!(prepared_at);
     body["expected_predecessor_native_id"] = serde_json::json!(native);
     body["expected_predecessor_generation"] = serde_json::json!(generation);
     body["expected_predecessor_archived_at"] = serde_json::json!(archived_at.to_string());
+    // This fixture selects another account, then proves a high-effort successor.
+    // Publish the exact account and effort capabilities explicitly.
+    let mut policy: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&native_fixture_catalog()).unwrap();
+    policy["domains"]["codex"]["accounts"]
+        .as_sequence_mut()
+        .unwrap()
+        .push(
+            body["desired_model_route"]["provider"]
+                .as_str()
+                .unwrap()
+                .into(),
+        );
+    policy["models"]["sol"]["efforts"] = serde_yaml_ng::to_value(["high", "xhigh"]).unwrap();
+    activate_through_the_registry(
+        &composed.world,
+        &serde_yaml_ng::to_string(&policy).unwrap(),
+        "inert-successor-explicit-capabilities",
+    )
+    .await;
     (composed, binding, body)
 }
 
@@ -71267,7 +76258,7 @@ async fn an_inert_successor_intent_can_supersede_an_archived_predecessor() {
             .get_hosted_seat_launch_intent(project_id, binding_id, 2)
             .unwrap()
             .unwrap();
-        assert_eq!(intent.model_rung.provider.0, "codex-personal");
+        assert_eq!(intent.model_rung.canonical_rung().provider.0, "codex-a");
         assert_eq!(intent.state, HostedSeatLaunchIntentState::Prepared);
         assert!(intent.observed_native_id.is_none());
     });
@@ -71523,9 +76514,9 @@ async fn an_inert_successor_intent_recovers_a_receipt_after_cas_commit_and_succe
                     .unwrap(),
                     occupancy_generation: 2,
                     archived_predecessor: Some(predecessor),
-                    expected_model_rung: expected_model,
+                    expected_model_rung: (expected_model).into(),
                     expected_prepared_at: prepared_at,
-                    replacement_model_rung: replacement_model,
+                    replacement_model_rung: (replacement_model).into(),
                     recorded_at: kontor_api::now(),
                 },
             )
@@ -71583,7 +76574,7 @@ async fn an_inert_successor_intent_recovers_a_receipt_after_cas_commit_and_succe
 /// Stop the second launch after binding, either before intent installation
 /// or before attachment recording. Recovery must reconcile both boundaries.
 async fn core_team_with_unattached_bound_intent(installed: bool) -> (Composed, SeatBindingId) {
-    let composed = compose_realm("/tmp/kontor-remat-interrupted-install").await;
+    let composed = compose_catalogued_realm("/tmp/kontor-remat-interrupted-install").await;
     let world = &composed.world;
     let project = ProjectId::parse(&composed.project).unwrap();
     let epic = MiniProjectId::parse(&composed.epic).unwrap();
@@ -71837,7 +76828,7 @@ async fn materializing_refuses_a_prepared_intent_with_divergent_authority() {
 /// team containing a replaced seat at all.
 #[tokio::test]
 async fn materializing_a_replaced_seat_reuses_its_current_occupancy() {
-    let composed = compose_realm("/tmp/kontor-remat-after-route").await;
+    let composed = compose_catalogued_realm("/tmp/kontor-remat-after-route").await;
     let world = &composed.world;
     let project = ProjectId::parse(&composed.project).expect("project");
     let epic = MiniProjectId::parse(&composed.epic).expect("epic");
@@ -72092,6 +77083,7 @@ async fn materializing_a_replaced_seat_reuses_its_current_occupancy() {
 async fn a_claim_superseding_a_launched_occupancy_reports_a_null_roster_persona() {
     let composed = compose_realm("/tmp/kontor-claim-persona-truth").await;
     let world = &composed.world;
+    activate_through_the_registry(world, &native_fixture_catalog(), "claim-persona-catalog").await;
     let project = ProjectId::parse(&composed.project).expect("project");
     let epic = MiniProjectId::parse(&composed.epic).expect("epic");
     let materialized = Call::post(
@@ -72297,5 +77289,736 @@ async fn a_claim_superseding_a_launched_occupancy_reports_a_null_roster_persona(
         occupancies[0]["role_persona"]["prompt_hash"],
         launched_persona.prompt_hash.as_str(),
         "the retired launched occupancy must retain its frozen persona"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// ASMA-8641 — an explicit operator takeover through the same route correction.
+//
+// A live idle or failed seat on its unchanged route is neither a route change
+// nor stale, so nothing replaced it. The takeover flag asks for that
+// replacement explicitly, through the same preview, claim, retirement, launch
+// and committed readback as every other Core Team succession.
+// ---------------------------------------------------------------------------
+
+/// The refusal a takeover answers for a predecessor it may not replace.
+const TAKEOVER_REFUSAL: &str = "a Core Team takeover requires its exact predecessor idle or failed, with no pending permission and no other live native on the seat";
+
+/// Preview one explicit takeover of the seat on its unchanged route, answering
+/// with the preview and the body an apply needs.
+async fn previewed_takeover(
+    world: &World,
+    project: &str,
+    epic: &str,
+    binding: &str,
+    native: &ExternalId,
+    generation: u64,
+) -> (Answer, serde_json::Value) {
+    let mut body = serde_json::json!({
+        "expected_revision": 1,
+        "seat_binding_id": binding,
+        "expected_native_id": native,
+        "expected_generation": generation,
+        "desired_model_route": {
+            "provider": "codex", "model": "gpt-5.6-sol", "effort": "xhigh"
+        },
+        "takeover": true,
+    });
+    let preview = Call::post(
+        format!("/v1/projects/{project}/epics/{epic}/core-team/routes:preview"),
+        &body,
+    )
+    .signed_as(world, "admin")
+    .send(world)
+    .await;
+    if preview.status == 200 {
+        body["preview_hash"] = preview.json()["preview_hash"].clone();
+    }
+    (preview, body)
+}
+
+/// How many retirements and launches the fake recorded for a seat, its
+/// materialization included.
+fn hosted_effects(world: &World, binding_id: SeatBindingId) -> (usize, usize) {
+    let calls = world.fake.calls();
+    let retired = calls
+        .iter()
+        .filter(|call| matches!(call, AdapterCall::RetireHostedSeat(id) if *id == binding_id))
+        .count();
+    let launched = calls
+        .iter()
+        .filter(|call| matches!(call, AdapterCall::LaunchHostedSeat(id) if *id == binding_id))
+        .count();
+    (retired, launched)
+}
+
+/// An idle or failed seat on its unchanged route is replaced only when the
+/// operator asks. The ordinary preview still replaces nothing; the takeover
+/// pins its own hash, retires once and launches one distinct successor under
+/// that successor's own generation-scoped grant. A second fresh key converges.
+#[tokio::test]
+async fn an_operator_takeover_replaces_an_idle_or_failed_seat_on_its_unchanged_route() {
+    use kontor_core::durable_seat::DurableSeatActivity;
+    for (case, activity) in [
+        ("idle", DurableSeatActivity::Idle),
+        ("failed", DurableSeatActivity::Errored),
+    ] {
+        let (composed, binding, native, generation) = hosted_tpm_seat(
+            &format!("/tmp/kontor-8641-takeover-{case}"),
+            &format!("asma-8641-takeover-{case}-seats"),
+        )
+        .await;
+        let world = &composed.world;
+        let project = &composed.project;
+        let epic = &composed.epic;
+        let project_id = ProjectId::parse(project).expect("a canonical project id");
+        let binding_id = SeatBindingId::parse(&binding).expect("a canonical SeatBinding id");
+        world.fake.set_hosted_seat_activity(&native, activity);
+
+        let ordinary = Call::post(
+            format!("/v1/projects/{project}/epics/{epic}/core-team/routes:preview"),
+            &serde_json::json!({
+                "expected_revision": 1,
+                "seat_binding_id": binding,
+                "expected_native_id": native,
+                "expected_generation": generation,
+                "desired_model_route": {
+                    "provider": "codex", "model": "gpt-5.6-sol", "effort": "xhigh"
+                },
+            }),
+        )
+        .signed_as(world, "admin")
+        .send(world)
+        .await;
+        assert_eq!(ordinary.status, 200, "{case}: {}", ordinary.body);
+        assert_eq!(
+            ordinary.json()["would_replace_native"],
+            false,
+            "{case}: an ordinary preview of a live seat on its own route replaces nothing"
+        );
+
+        let (preview, body) =
+            previewed_takeover(world, project, epic, &binding, &native, generation).await;
+        assert_eq!(preview.status, 200, "{case}: {}", preview.body);
+        assert_eq!(preview.json()["would_replace_native"], true, "{case}");
+        assert_ne!(
+            preview.json()["preview_hash"],
+            ordinary.json()["preview_hash"],
+            "{case}: the takeover is pinned in its preview"
+        );
+
+        let minted_before = world.fake.minted_natives();
+        let (retired, launched) = hosted_effects(world, binding_id);
+        let applied = apply_succession(
+            world,
+            project,
+            epic,
+            &body,
+            &format!("asma-8641-takeover-{case}"),
+        )
+        .await;
+        assert_eq!(applied.status, 200, "{case}: {}", applied.body);
+        let outcome = applied.json();
+        let successor = outcome["successor_native_id"]
+            .as_str()
+            .expect("a successor")
+            .to_owned();
+        assert_ne!(
+            successor,
+            native.as_str(),
+            "{case}: the predecessor was recovered as its own successor"
+        );
+        assert_eq!(outcome["receipt"]["applied"], "updated", "{case}");
+        assert_eq!(
+            outcome["readback"]["predecessor"]["native_id"],
+            native.as_str()
+        );
+        assert_eq!(
+            outcome["readback"]["successor"]["native_id"],
+            successor.as_str()
+        );
+        assert_eq!(outcome["readback"]["successor"]["occupancy_generation"], 2);
+        assert_eq!(
+            outcome["readback"]["grant_subject"]["generation"], 2,
+            "{case}: the successor derives its own generation's grant"
+        );
+        assert_eq!(world.fake.minted_natives(), minted_before + 1, "{case}");
+        let (active, history, occupancy) = succession_shape(world, project_id, binding_id);
+        assert_eq!(active, successor, "{case}");
+        assert_eq!(history, vec![native.as_str().to_owned()], "{case}");
+        assert_eq!(occupancy, 2, "{case}");
+
+        let again = apply_succession(
+            world,
+            project,
+            epic,
+            &body,
+            &format!("asma-8641-takeover-{case}-again"),
+        )
+        .await;
+        assert_eq!(again.status, 200, "{case}: {}", again.body);
+        assert_eq!(again.json()["successor_native_id"], successor.as_str());
+        assert_eq!(again.json()["receipt"]["applied"], "unchanged", "{case}");
+        assert_eq!(world.fake.minted_natives(), minted_before + 1, "{case}");
+        assert_eq!(
+            hosted_effects(world, binding_id),
+            (retired + 1, launched + 1),
+            "{case}"
+        );
+    }
+}
+
+/// A takeover replaces only an idle or failed predecessor that alone carries
+/// the seat. Anything else refuses at the preview, and again at the apply's
+/// re-plan of a preview taken while it qualified, before the claim: no
+/// retirement, no launch, no ledger row.
+#[tokio::test]
+async fn an_operator_takeover_refuses_a_busy_or_contradicted_seat_before_its_claim() {
+    use kontor_core::durable_seat::{DurableSeatActivity, DurableSeatCarrier};
+    for case in [
+        "working",
+        "awaiting-permission",
+        "unknown",
+        "second-live-native",
+        "archived-and-live",
+        "census-omits-predecessor",
+    ] {
+        let (composed, binding, native, generation) = hosted_tpm_seat(
+            &format!("/tmp/kontor-8641-refuse-{case}"),
+            &format!("asma-8641-refuse-{case}-seats"),
+        )
+        .await;
+        let world = &composed.world;
+        let project = &composed.project;
+        let epic = &composed.epic;
+        let project_id = ProjectId::parse(project).expect("a canonical project id");
+        let binding_id = SeatBindingId::parse(&binding).expect("a canonical SeatBinding id");
+        let (qualified, body) =
+            previewed_takeover(world, project, epic, &binding, &native, generation).await;
+        assert_eq!(qualified.status, 200, "{case}: {}", qualified.body);
+
+        match case {
+            "working" => world
+                .fake
+                .set_hosted_seat_activity(&native, DurableSeatActivity::Working),
+            "awaiting-permission" => world
+                .fake
+                .set_hosted_seat_activity(&native, DurableSeatActivity::AwaitingPermission),
+            "unknown" => world
+                .fake
+                .set_hosted_seat_activity(&native, DurableSeatActivity::Unknown),
+            "second-live-native" => world.fake.add_hosted_seat_carrier(
+                binding_id,
+                DurableSeatCarrier {
+                    native_id: ExternalId::parse("native-outside-kontor").expect("an id"),
+                    archived: false,
+                    activity: DurableSeatActivity::Idle,
+                },
+            ),
+            // Idle, so only its archived reading can refuse it.
+            "archived-and-live" => world.fake.add_hosted_seat_carrier(
+                binding_id,
+                DurableSeatCarrier {
+                    native_id: native.clone(),
+                    archived: true,
+                    activity: DurableSeatActivity::Idle,
+                },
+            ),
+            _ => world.fake.omit_from_hosted_census(&native),
+        }
+        let (refused_preview, _) =
+            previewed_takeover(world, project, epic, &binding, &native, generation).await;
+        assert_eq!(
+            refused_preview.status, 409,
+            "{case}: {}",
+            refused_preview.body
+        );
+        assert_eq!(refused_preview.json()["action"], TAKEOVER_REFUSAL, "{case}");
+
+        let minted_before = world.fake.minted_natives();
+        let effects_before = hosted_effects(world, binding_id);
+        let key = format!("asma-8641-refuse-{case}");
+        let refused = apply_succession(world, project, epic, &body, &key).await;
+        assert_eq!(refused.status, 409, "{case}: {}", refused.body);
+        assert_eq!(refused.json()["action"], TAKEOVER_REFUSAL, "{case}");
+        assert_eq!(hosted_effects(world, binding_id), effects_before, "{case}");
+        assert_eq!(world.fake.minted_natives(), minted_before, "{case}");
+        assert!(
+            world
+                .daemon
+                .state()
+                .with_store(|store| store
+                    .get_core_team_route_succession(&IdempotencyKey::parse(&key).expect("a key")))
+                .expect("the ledger reads")
+                .is_none(),
+            "{case}: the refused takeover took a claim"
+        );
+        let (active, history, occupancy) = succession_shape(world, project_id, binding_id);
+        assert_eq!(active, native.as_str(), "{case}");
+        assert!(history.is_empty(), "{case}");
+        assert_eq!(occupancy, 1, "{case}");
+    }
+}
+
+/// A takeover that lost its retirement acknowledgement resumes under the same
+/// preview. The predecessor it archived is no longer live when the replay
+/// re-plans, and the takeover pin keeps that from moving the hash. Meanwhile a
+/// fresh key refuses at the claim, having retired and launched nothing.
+#[tokio::test]
+async fn a_takeover_that_lost_its_retirement_acknowledgement_resumes_under_its_own_preview() {
+    let (composed, binding, native, generation) =
+        hosted_tpm_seat("/tmp/kontor-8641-retire-ack", "asma-8641-retire-ack-seats").await;
+    let world = &composed.world;
+    let project = &composed.project;
+    let epic = &composed.epic;
+    let project_id = ProjectId::parse(project).expect("a canonical project id");
+    let binding_id = SeatBindingId::parse(&binding).expect("a canonical SeatBinding id");
+    let key = IdempotencyKey::parse("asma-8641-retire-ack").expect("a key");
+    let (preview, body) =
+        previewed_takeover(world, project, epic, &binding, &native, generation).await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+
+    let minted_before = world.fake.minted_natives();
+    let (retired, launched) = hosted_effects(world, binding_id);
+    world.fake.lose_next_hosted_retire_ack(binding_id);
+    let lost = apply_succession(world, project, epic, &body, key.as_str()).await;
+    assert_ne!(lost.status, 200, "{}", lost.body);
+    assert_eq!(hosted_effects(world, binding_id), (retired + 1, launched));
+    assert_eq!(world.fake.minted_natives(), minted_before);
+    let claimed = world
+        .daemon
+        .state()
+        .with_store(|store| store.get_core_team_route_succession(&key))
+        .expect("the ledger reads")
+        .expect("the claim survived the loss");
+    assert!(claimed.route_committed_at.is_none());
+
+    let intruder =
+        apply_succession(world, project, epic, &body, "asma-8641-retire-ack-other").await;
+    assert_ne!(intruder.status, 200, "{}", intruder.body);
+    assert_eq!(hosted_effects(world, binding_id), (retired + 1, launched));
+    assert_eq!(world.fake.minted_natives(), minted_before);
+
+    let resumed = apply_succession(world, project, epic, &body, key.as_str()).await;
+    assert_eq!(resumed.status, 200, "{}", resumed.body);
+    assert_eq!(world.fake.minted_natives(), minted_before + 1);
+    assert_eq!(
+        hosted_effects(world, binding_id),
+        (retired + 1, launched + 1)
+    );
+    let (active, history, occupancy) = succession_shape(world, project_id, binding_id);
+    assert_eq!(
+        active,
+        resumed.json()["successor_native_id"].as_str().unwrap()
+    );
+    assert_eq!(history, vec![native.as_str().to_owned()]);
+    assert_eq!(occupancy, 2);
+    world.daemon.state().with_store(|store| {
+        let settled = store
+            .get_core_team_route_succession(&key)
+            .expect("the ledger reads")
+            .expect("the succession exists");
+        assert!(settled.is_complete());
+        assert!(settled.receipt_id.is_some());
+    });
+}
+
+/// On an unchanged route the predecessor wears the successor's launch labels.
+/// Reopened after its retirement, the launch recovers it as its own successor;
+/// the takeover refuses that before the route commit and leaves the native, the
+/// claim and the seat as they are.
+#[tokio::test]
+async fn a_takeover_never_commits_its_reopened_predecessor_as_the_successor() {
+    let (composed, binding, native, generation) =
+        hosted_tpm_seat("/tmp/kontor-8641-reopened", "asma-8641-reopened-seats").await;
+    let world = &composed.world;
+    let project = &composed.project;
+    let epic = &composed.epic;
+    let project_id = ProjectId::parse(project).expect("a canonical project id");
+    let binding_id = SeatBindingId::parse(&binding).expect("a canonical SeatBinding id");
+    let key = IdempotencyKey::parse("asma-8641-reopened").expect("a key");
+    let (preview, body) =
+        previewed_takeover(world, project, epic, &binding, &native, generation).await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+
+    let minted_before = world.fake.minted_natives();
+    let pause = world.fake.pause_next_hosted_launch();
+    let apply = apply_succession(world, project, epic, &body, key.as_str());
+    let reopen = async {
+        pause.entered().await;
+        world.fake.reopen_hosted_seat(&native);
+        pause.release();
+    };
+    let (refused, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(apply, reopen)
+    })
+    .await
+    .expect("the takeover settles");
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(
+        refused.json()["action"],
+        "the launch answered with the predecessor it was to replace"
+    );
+    assert_eq!(world.fake.minted_natives(), minted_before);
+    let claimed = world
+        .daemon
+        .state()
+        .with_store(|store| store.get_core_team_route_succession(&key))
+        .expect("the ledger reads")
+        .expect("the claim stays with its owner");
+    assert!(claimed.route_committed_at.is_none());
+    let (active, history, occupancy) = succession_shape(world, project_id, binding_id);
+    assert_eq!(active, native.as_str());
+    assert!(history.is_empty());
+    assert_eq!(occupancy, 1);
+}
+#[tokio::test]
+async fn epic_domain_preview_apply_receipt_and_replay_keep_the_exact_target_hash() {
+    let world = World::open_empty().await;
+    let created = ensure_project(
+        &world,
+        "epic-domain-project",
+        "Domain project",
+        "/tmp/epic-domain-project",
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    let project = created.json()["project_id"].as_str().unwrap().to_owned();
+    let category = first_category(&world).await;
+    let mut body = epic_body(
+        created.json()["revision"].as_u64().unwrap(),
+        "Pinned domain epic",
+        &category,
+        serde_json::json!([{"title":"Pinned task"}]),
+    );
+    let preview = Call::post(format!("/v1/projects/{project}/epics:preview"), &body)
+        .signed_as(&world, "admin")
+        .send(&world)
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    let domain = preview.json()["operational_domain_bundle_hash"].clone();
+    assert!(domain.as_str().is_some());
+    body["expected_operational_domain_bundle_hash"] =
+        serde_json::json!(kontor_core::id::ContentHash::of(b"stale epic domain"));
+    let refused = Call::post(format!("/v1/projects/{project}/epics:apply"), &body)
+        .signed_as(&world, "admin")
+        .with_key("epic-domain-stale")
+        .send(&world)
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(
+        refused
+            .body
+            .contains("operational_domain_epic_target_moved")
+    );
+    assert!(
+        world
+            .daemon
+            .state()
+            .with_store(|store| store.list_mini_projects(ProjectId::parse(&project).unwrap()))
+            .unwrap()
+            .is_empty()
+    );
+    body["expected_operational_domain_bundle_hash"] = domain.clone();
+    let applied = Call::post(format!("/v1/projects/{project}/epics:apply"), &body)
+        .signed_as(&world, "admin")
+        .with_key("epic-domain-apply")
+        .send(&world)
+        .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    assert_eq!(applied.json()["operational_domain_bundle_hash"], domain);
+    let replay = Call::post(format!("/v1/projects/{project}/epics:apply"), &body)
+        .signed_as(&world, "admin")
+        .with_key("epic-domain-apply")
+        .send(&world)
+        .await;
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    assert_eq!(replay.json()["bundle_hash"], applied.json()["bundle_hash"]);
+    assert_eq!(replay.json()["operational_domain_bundle_hash"], domain);
+    assert_eq!(replay.json()["epic_id"], applied.json()["epic_id"]);
+    let receipt = world.daemon.state().with_store(|store| {
+        let receipt = store
+            .get_receipt_by_key(&IdempotencyKey::parse("epic-domain-apply").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt.state,
+            kontor_core::receipt::CommandReceiptState::Confirmed
+        );
+        assert_eq!(
+            serde_json::json!(
+                store
+                    .epic_domain_creation_result(&receipt)
+                    .unwrap()
+                    .operational_domain_bundle_hash
+            ),
+            domain
+        );
+        receipt
+    });
+    body = epic_body(
+        current_project_revision(&world, &project).await,
+        "Concurrent domain epic",
+        &category,
+        serde_json::json!([{"title":"Concurrent pinned task"}]),
+    );
+    body["expected_operational_domain_bundle_hash"] = domain.clone();
+    let first = Call::post(format!("/v1/projects/{project}/epics:apply"), &body)
+        .signed_as(&world, "admin")
+        .with_key("epic-domain-concurrent");
+    let second = Call::post(format!("/v1/projects/{project}/epics:apply"), &body)
+        .signed_as(&world, "admin")
+        .with_key("epic-domain-concurrent");
+    let (first, second) = tokio::join!(first.send(&world), second.send(&world));
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert_eq!(first.json()["epic_id"], second.json()["epic_id"]);
+    assert_eq!(first.json()["operational_domain_bundle_hash"], domain);
+    assert_ne!(first.json()["epic_id"], applied.json()["epic_id"]);
+    world.daemon.state().with_store(|store| {
+        assert_eq!(
+            store
+                .list_mini_projects(ProjectId::parse(&project).unwrap())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            store
+                .get_receipt_by_key(&receipt.idempotency_key)
+                .unwrap()
+                .unwrap(),
+            receipt
+        );
+    });
+}
+
+/// The original positive readback/repair assertions run on an explicitly pinned epic.
+/// The historical unpinned counterpart above refuses before any effect.
+#[tokio::test]
+async fn pinned_same_key_materialization_preserves_legacy_four_native_readback_and_replay_fences() {
+    let world = World::open_empty_with_a_plane().await;
+    world.script(HISTORY_LIVE);
+    assert_eq!(world.daemon.reconcile().await, BarrierState::Open);
+
+    let created = ensure_project_raw(
+        &world,
+        "legacy-delivery-repair",
+        "Kontor",
+        "/tmp/kontor-legacy-delivery-repair",
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    let project = created.json()["project_id"]
+        .as_str()
+        .expect("a project id")
+        .to_owned();
+    let project_revision = created.json()["revision"].as_u64().expect("a revision");
+    register_mvp_delivery_slots(&world, &project);
+    let category = first_category(&world).await;
+    let applied = apply_fixture_epic(
+        &world,
+        &project,
+        &epic_body(
+            project_revision,
+            "Legacy delivery repair",
+            &category,
+            serde_json::json!([{"title": "Repair four delivery seats"}]),
+        ),
+        "legacy-delivery-repair-epic",
+    )
+    .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    let epic = applied.json()["epic_id"]
+        .as_str()
+        .expect("an epic id")
+        .to_owned();
+    let task = applied.json()["tasks"][0]["task_id"]
+        .as_str()
+        .expect("a task id")
+        .to_owned();
+    confirm_test_epic_identity(&world, &project, &epic);
+
+    let materialize_body = serde_json::json!({
+        "target": {"scope": "ticket", "task_id": task},
+        "expected_revision": project_revision,
+    });
+    let first = Call::post(
+        format!("/v1/projects/{project}/topology:materialize"),
+        &materialize_body,
+    )
+    .signed_as(&world, "operator")
+    .with_key("legacy-delivery-repair-materialize")
+    .send(&world)
+    .await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let first_receipt = receipt_for(&world, "legacy-delivery-repair-materialize")
+        .expect("the first materialization receipt exists")
+        .id;
+
+    let project_id = ProjectId::parse(&project).expect("a project id");
+    let task_id = TaskId::parse(&task).expect("a task id");
+    let (revision, snapshot) = calibrated_delivery_template();
+    let team_run_id = TeamRunId::generate();
+    let (task_node_id, runs_before) = world.daemon.state().with_store(|store| {
+        store
+            .insert_team_template(project_id, &revision)
+            .expect("the calibrated template publishes");
+        store
+            .create_team_run(&NewTeamRun {
+                id: team_run_id,
+                project_id,
+                task_id,
+                snapshot,
+                created_at: at("2026-08-30T21:00:00Z"),
+            })
+            .expect("the legacy TeamRun is durable");
+        for (ordinal, slot) in ["scope", "implement", "verify", "audit"]
+            .into_iter()
+            .enumerate()
+        {
+            let agent_run_id = AgentRunId::generate();
+            store
+                .create_agent_run(&NewAgentRun {
+                    id: agent_run_id,
+                    project_id,
+                    team_run_id,
+                    parent_agent_run_id: None,
+                    role: RoleSlotId::parse(slot)
+                        .expect("a calibrated slot")
+                        .into_role_key(),
+                    account_profile_id: None,
+                    binding: Some(RuntimeBinding {
+                        id: RuntimeBindingId::generate(),
+                        agent_run_id,
+                        identity: NativeRuntimeIdentity {
+                            runtime_kind: fake_family(),
+                            host: name("legacy-delivery-host"),
+                            generation: 1,
+                            native_id: ExternalId::parse(&format!("legacy-{ordinal}-{slot}"))
+                                .expect("a native id"),
+                        },
+                        bound_at: at("2026-08-30T21:01:00Z"),
+                    }),
+                    created_at: at("2026-08-30T21:01:00Z"),
+                })
+                .expect("the bound legacy AgentRun is durable");
+        }
+        let node = store
+            .get_task_topology_node(project_id, task_id)
+            .expect("the task node reads")
+            .expect("the first materialization created the TSW");
+        assert!(
+            store
+                .list_seat_bindings(project_id, node.id)
+                .expect("the legacy seat gap reads")
+                .is_empty(),
+            "the live legacy shape has bound AgentRuns and zero SeatBindings"
+        );
+        (node.id, bound_delivery_runs(store, project_id, team_run_id))
+    });
+    assert_eq!(runs_before.len(), 4);
+
+    // The old native/team rows now have an explicitly qualified frozen domain.
+    // Keep the pin: same-key readback/repair cannot borrow current project policy.
+    world.fake.take_calls();
+    let repaired = Call::post(
+        format!("/v1/projects/{project}/topology:materialize"),
+        &materialize_body,
+    )
+    .signed_as(&world, "operator")
+    .with_key("legacy-delivery-repair-materialize")
+    .send(&world)
+    .await;
+    assert_eq!(repaired.status, 200, "{}", repaired.body);
+    assert_eq!(
+        receipt_for(&world, "legacy-delivery-repair-materialize")
+            .expect("the replay keeps the receipt")
+            .id,
+        first_receipt,
+        "same-key repair reuses the historical receipt"
+    );
+    // The replay re-proves the bound container by exact id and mutates
+    // nothing. Both halves are asserted: a replay that skipped the proof would
+    // repair logical state against a container nobody checked, and a replay
+    // that mutated would break idempotency.
+    assert!(
+        world
+            .fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, AdapterCall::InspectContainer(_))),
+        "logical repair re-proves the bound container by exact id: {:?}",
+        world.fake.calls()
+    );
+    assert!(
+        native_mutations(&world).is_empty(),
+        "logical repair performs no native mutation: {:?}",
+        native_mutations(&world)
+    );
+
+    let (seats_after_first, runs_after_first) = world.daemon.state().with_store(|store| {
+        let seats: BTreeMap<_, _> = store
+            .list_seat_bindings(project_id, task_node_id)
+            .expect("the repaired seats read")
+            .into_iter()
+            .filter(|seat| seat.team_run_id == Some(team_run_id))
+            .map(|seat| {
+                (
+                    seat.role_slot_id.as_str().to_owned(),
+                    (seat.id, seat.role.role_code.as_str().to_owned()),
+                )
+            })
+            .collect();
+        (seats, bound_delivery_runs(store, project_id, team_run_id))
+    });
+    assert_eq!(
+        seats_after_first
+            .iter()
+            .map(|(slot, (_, code))| (slot.as_str(), code.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("audit", "AUD"),
+            ("implement", "SWE"),
+            ("scope", "SA"),
+            ("verify", "QA"),
+        ]
+    );
+    assert_eq!(
+        runs_after_first, runs_before,
+        "native identities are unchanged"
+    );
+
+    world.fake.take_calls();
+    let replayed_again = Call::post(
+        format!("/v1/projects/{project}/topology:materialize"),
+        &materialize_body,
+    )
+    .signed_as(&world, "operator")
+    .with_key("legacy-delivery-repair-materialize")
+    .send(&world)
+    .await;
+    assert_eq!(replayed_again.status, 200, "{}", replayed_again.body);
+    let seats_after_second = world.daemon.state().with_store(|store| {
+        store
+            .list_seat_bindings(project_id, task_node_id)
+            .expect("the replayed seats read")
+            .into_iter()
+            .filter(|seat| seat.team_run_id == Some(team_run_id))
+            .map(|seat| (seat.role_slot_id.as_str().to_owned(), seat.id))
+            .collect::<BTreeMap<_, _>>()
+    });
+    assert_eq!(
+        seats_after_second,
+        seats_after_first
+            .iter()
+            .map(|(slot, (id, _))| (slot.clone(), *id))
+            .collect(),
+        "a second replay preserves every deterministic SeatBinding identity"
+    );
+    assert!(
+        native_mutations(&world).is_empty(),
+        "a second replay mutates nothing natively: {:?}",
+        native_mutations(&world)
     );
 }

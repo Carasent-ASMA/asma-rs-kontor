@@ -21,14 +21,18 @@
 //!   reads either version and is what activation uses.
 
 mod allocation;
+pub mod host_routes;
 mod leadership;
+mod permissions;
+mod providers;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kontor_core::id::{ContentHash, RoleSlotId};
+use kontor_core::id::{ContentHash, RoleSlotId, SignedDuration, Timestamp};
 use kontor_core::spec::{EffortLevel, ModelRef, ModelRung, ProviderRef};
 use kontor_core::{DomainError, DomainResult};
 use serde::{Deserialize, Serialize};
+use serde_yaml_ng::Value as YamlValue;
 
 pub use allocation::{
     AllocationCandidate, AllocationConstraints, AllocationDiversity, AllocationExclusion,
@@ -38,6 +42,8 @@ pub use allocation::{
     allocate, allocate_constrained, committee_constraints, committee_template_of,
 };
 pub use leadership::LeadershipKey;
+pub use permissions::ConsultationPermissions;
+pub use providers::{normalize_provider, provider_family};
 
 /// Largest fleet document this build accepts, in bytes.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
@@ -52,7 +58,8 @@ pub const MAX_ROUTES: usize = 64;
 ///
 /// `F04` and `V01`–`V30` are Appendix B of the live-fleet plan, verbatim. `V31`
 /// and `V32` are the schema_version 2 successor's; `L01`–`L03` refuse a
-/// leadership key whose pinned Core Team seat cannot be proved.
+/// leadership key whose pinned Core Team seat cannot be proved; `N01`–`N09`
+/// refuse a named chain opportunity for a durable seat.
 #[allow(
     missing_docs,
     reason = "each Appendix B constant is documented by the verbatim text it holds"
@@ -76,7 +83,6 @@ pub mod rule {
     pub const V11: &str = "a model vendor must be a lowercase slug";
     pub const V12: &str = "a model effort is not in the runtime effort vocabulary";
     pub const V13: &str = "a model lists an effort twice";
-    pub const V14: &str = "a model route failed route validation";
     pub const V15: &str = "a chain name must be a lowercase slug";
     pub const V16: &str = "a chain must have 1 to 16 non-empty steps";
     pub const V17: &str = "a chain entry names an unknown model";
@@ -119,11 +125,22 @@ pub mod rule {
     /// The seat's role is not the frozen role snapshot the revision pins.
     pub const L03: &str =
         "a leadership seat's role must match the frozen role snapshot of its slot";
+    pub const N01: &str =
+        "N01 the named-chain overlay is at most MAX_FILE_BYTES bytes and hashes to its pin";
+    pub const N02: &str = "N02 the named-chain overlay is one YAML mapping without duplicate keys, holding only nonempty domains, models, chains, bindings and rules.independent_of sections of exact text keys and well-formed entries";
+    pub const N03: &str = "N03 no named-chain overlay key names, or differs only in ASCII case from, an entry of the same base section";
+    pub const N04: &str =
+        "N04 the durable seat declaration is at most MAX_FILE_BYTES bytes and hashes to its pin";
+    pub const N05: &str = "N05 the durable seat declaration is one YAML mapping without duplicate keys whose durable_seats sequence holds only exact name, workspace, role, model_chain, skill, decided_by and date rows, each name at most once across the whole roster";
+    pub const N06: &str = "N06 exactly one durable seat row matches the requested name, workspace, role and model_chain";
+    pub const N07: &str = "N07 a named chain is exactly one base chain, even in ASCII case, and no overlay binding names it";
+    pub const N08: &str = "N08 every slot of a named chain resolves to one model, domain, account and effort, once, at ordinals that fit";
+    pub const N09: &str = "N09 a durable seat row's selection is one fleet-order-v1 mapping of nonempty routes, each an exactly stated domain, provider, harness and mode with an included or after_exhaustion condition, one per domain even in ASCII case";
 }
 
 use rule::{
-    A09, F04, P07, V01, V02, V03, V04, V05, V06, V07, V08, V09, V10, V11, V12, V13, V14, V15, V16,
-    V17, V18, V19, V20, V21, V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33,
+    A09, F04, P07, V01, V02, V03, V04, V05, V06, V07, V08, V09, V10, V11, V12, V13, V15, V16, V17,
+    V18, V19, V20, V21, V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33,
 };
 
 /// Why a fleet document could not be used as written.
@@ -188,6 +205,17 @@ impl Schema {
     }
 }
 
+/// Whether `key` has a shape a schema version 2 policy accepts as a binding
+/// key: `team/<template>/<slot>`, `committee/<template>/<seat>`,
+/// `advisor/<profile>` or `leadership/<core-team-revision-hash>/<role-slot-id>`.
+///
+/// Pure: it reads no policy and says nothing about whether any policy binds
+/// `key`. No schema version 1 or 2 policy can bind a key it refuses.
+#[must_use]
+pub fn is_binding_key_shape(key: &str) -> bool {
+    Schema::V2.accepts_key(key)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FleetDocument {
@@ -201,6 +229,8 @@ struct FleetDocument {
     bindings: BTreeMap<String, String>,
     #[serde(default)]
     rules: RulesSpec,
+    #[serde(default)]
+    consultation_permissions: Vec<permissions::PermissionSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,6 +254,8 @@ struct ModelSpec {
     vision: bool,
     #[serde(default)]
     calibrated: bool,
+    #[serde(default)]
+    permission_eligible: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -302,6 +334,16 @@ pub enum ExclusionReason {
     AccountUnavailableNow,
     /// The seat must avoid the model's vendor for this selection.
     VendorExcluded,
+    /// Route health was stated and no observation covers this route.
+    RouteUnobserved,
+    /// The route's health is unknown: the read could not tell, several
+    /// observations cover the route, or the one that does is dated after the
+    /// selection.
+    RouteHealthUnknown,
+    /// The route's observation is older than the stated maximum age.
+    RouteHealthStale,
+    /// The route was observed unable to take a seat now.
+    RouteUnavailableNow,
 }
 
 /// One chain entry, or one of its accounts, that the policy removed.
@@ -332,6 +374,167 @@ pub struct Eligibility {
     pub excluded_vendors: BTreeSet<String>,
 }
 
+/// The longest [`RouteHealth::max_age_seconds`] a caller may state.
+pub const MAX_ROUTE_HEALTH_AGE_SECONDS: u32 = 3600;
+
+/// What one host read said about one route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteHealthState {
+    /// The read positively showed the route can take a seat.
+    Available,
+    /// The read showed the route cannot take a seat.
+    Unavailable,
+    /// The read could not tell.
+    Unknown,
+}
+
+/// One observation of one exact route: its account, model and effort, under
+/// the permission mode the seat would keep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteObservation {
+    /// The account alias the route runs on.
+    pub account: String,
+    /// The provider-native model id.
+    pub model: String,
+    /// The raw effort, or none when the route exposes no lever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<EffortLevel>,
+    /// The permission mode the read holds for, or none when it is not
+    /// mode-specific.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// What the read said.
+    pub state: RouteHealthState,
+    /// When the read was made.
+    pub observed_at: Timestamp,
+    /// The host evidence the read came from, so it can be traced.
+    pub revision: String,
+}
+
+/// Positive per-route health for one selection, as the caller observed it.
+///
+/// Without it a selection is negative-only: every route the [`Eligibility`]
+/// does not exclude is admitted. With it, a route is admitted only on exactly
+/// one observation of its account, model, effort and `mode` that says
+/// `available` and is at most `max_age_seconds` old at `as_of`. No
+/// observation, several, an `unknown` one, a stale one or one dated after
+/// `as_of` is not availability, and neither is an empty exclusion set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteHealth {
+    /// The instant the selection is judged at. It is stated, never read from
+    /// a clock, so the receipt reproduces the choice.
+    pub as_of: Timestamp,
+    /// How old, in seconds before `as_of`, an observation may be and still
+    /// count.
+    pub max_age_seconds: u32,
+    /// The permission mode the seat keeps; only an observation of this mode
+    /// counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The observations, in any order.
+    pub observations: Vec<RouteObservation>,
+}
+
+impl RouteHealth {
+    /// Why the observations do not admit `rung`, or `None` when they do.
+    #[must_use]
+    pub fn verdict(&self, rung: &ModelRung) -> Option<ExclusionReason> {
+        self.admit(rung).err()
+    }
+
+    /// The one observation that covers `rung` exactly — its account, model
+    /// and effort, under this health's mode — with its index, or why there is
+    /// not exactly one. Every lookup of a route's evidence goes through here.
+    pub fn observation_of(
+        &self,
+        rung: &ModelRung,
+    ) -> Result<(usize, &RouteObservation), ExclusionReason> {
+        let mut covering = self
+            .observations
+            .iter()
+            .enumerate()
+            .filter(|(_, observation)| {
+                observation.account == rung.provider.0
+                    && observation.model == rung.model.0
+                    && observation.effort == rung.effort
+                    && observation.mode == self.mode
+            });
+        match (covering.next(), covering.next()) {
+            (Some(found), None) => Ok(found),
+            (None, _) => Err(ExclusionReason::RouteUnobserved),
+            (Some(_), Some(_)) => Err(ExclusionReason::RouteHealthUnknown),
+        }
+    }
+
+    /// The validity of the one observation that covers `rung` when it says
+    /// `available`, is not dated after `as_of` and is at most
+    /// `max_age_seconds` old there: the admission every selection shares.
+    ///
+    /// # Errors
+    ///
+    /// Why the route is not admitted: no observation, several, a future or
+    /// stale one, or one that says `unavailable` or `unknown`.
+    pub fn admit(&self, rung: &ModelRung) -> Result<RouteValidity, ExclusionReason> {
+        let observation = self.fresh(rung)?;
+        match observation.state {
+            RouteHealthState::Available => self.validity(observation),
+            RouteHealthState::Unavailable => Err(ExclusionReason::RouteUnavailableNow),
+            RouteHealthState::Unknown => Err(ExclusionReason::RouteHealthUnknown),
+        }
+    }
+
+    /// The validity of the one fresh observation that covers `rung` and says
+    /// `unavailable`: explicit evidence that the route cannot take a seat now.
+    /// No observation, several, a future, stale, `available` or `unknown` one
+    /// is never that evidence.
+    #[must_use]
+    pub fn unavailable_until(&self, rung: &ModelRung) -> Option<RouteValidity> {
+        let observation = self.fresh(rung).ok()?;
+        if observation.state == RouteHealthState::Unavailable {
+            self.validity(observation).ok()
+        } else {
+            None
+        }
+    }
+
+    /// The one observation that covers `rung`, when it is not dated after
+    /// `as_of` and is at most `max_age_seconds` old there.
+    fn fresh(&self, rung: &ModelRung) -> Result<&RouteObservation, ExclusionReason> {
+        let (_, observation) = self.observation_of(rung)?;
+        let age = self.as_of.duration_since(observation.observed_at);
+        if age.is_negative() {
+            Err(ExclusionReason::RouteHealthUnknown)
+        } else if age > SignedDuration::from_secs(i64::from(self.max_age_seconds)) {
+            Err(ExclusionReason::RouteHealthStale)
+        } else {
+            Ok(observation)
+        }
+    }
+
+    /// From `observation`'s instant to `max_age_seconds` after it.
+    fn validity(&self, observation: &RouteObservation) -> Result<RouteValidity, ExclusionReason> {
+        Ok(RouteValidity {
+            observed_at: observation.observed_at,
+            valid_until: observation
+                .observed_at
+                .checked_add(SignedDuration::from_secs(i64::from(self.max_age_seconds)))
+                .map_err(|_| ExclusionReason::RouteHealthUnknown)?,
+        })
+    }
+}
+
+/// Inclusive validity of the exact positive observation admitted by the selector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouteValidity {
+    /// The selected observation's instant, before which it is not evidence.
+    pub observed_at: Timestamp,
+    /// Last instant at which this observation admits the route, without another selection.
+    pub valid_until: Timestamp,
+}
+
 /// One route a selection considered, and why it was passed over if it was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConsideredRoute {
@@ -354,12 +557,678 @@ pub struct FleetSelection {
     pub provenance: FleetProvenance,
     /// The eligibility the choice was made under.
     pub eligibility: Eligibility,
+    /// The route health the choice was made under, when one was stated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_health: Option<RouteHealth>,
     /// The chosen route, or `None` when nothing is eligible.
     pub selected: Option<FleetRoute>,
+    /// Bound to the selected positive observation; absent for blocked or negative-only selections.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_validity: Option<RouteValidity>,
     /// Every resolved route, in chain order, with its verdict.
     pub considered: Vec<ConsideredRoute>,
     /// What the policy removed before any selection.
     pub excluded_by_policy: Vec<PolicyExclusion>,
+}
+
+/// Untrusted document bytes and the canonical content hash they must have.
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedDocument<'a> {
+    /// The exact bytes the caller read.
+    pub bytes: &'a str,
+    /// The canonical content hash the bytes must hash to.
+    pub pin: &'a str,
+}
+
+impl<'a> PinnedDocument<'a> {
+    /// The bytes and their hash, when they are at most [`MAX_FILE_BYTES`] long
+    /// and hash to the pin.
+    fn verified(self) -> Option<(&'a str, ContentHash)> {
+        let bounded = u64::try_from(self.bytes.len()).is_ok_and(|length| length <= MAX_FILE_BYTES);
+        if !bounded {
+            return None;
+        }
+        let hash = ContentHash::of(self.bytes.as_bytes());
+        (hash.as_str() == self.pin).then_some((self.bytes, hash))
+    }
+}
+
+/// The durable seat a named chain is asked for: the exact identity one
+/// declaration row must match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableSeatRequest {
+    /// The seat's name.
+    pub name: String,
+    /// The workspace the seat belongs to.
+    pub workspace: String,
+    /// The seat's role.
+    pub role: String,
+    /// The base chain the seat asks to walk.
+    pub model_chain: String,
+}
+
+/// One row of a durable seat declaration, as declared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct DurableSeat {
+    /// The seat's name.
+    pub name: String,
+    /// The workspace the seat belongs to.
+    pub workspace: String,
+    /// The seat's role.
+    pub role: String,
+    /// The base chain the seat may walk.
+    pub model_chain: String,
+    /// The skill the seat runs.
+    pub skill: String,
+    /// Who decided the seat is durable.
+    pub decided_by: String,
+    /// When that was decided, as declared.
+    pub date: String,
+    /// The fleet order this seat opts into, when its row selects one. A row
+    /// without it keeps the original grammar. A requested constraint only, it
+    /// grants nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<FleetOrder>,
+}
+
+impl DurableSeat {
+    fn is_well_formed(&self) -> bool {
+        [
+            &self.name,
+            &self.workspace,
+            &self.role,
+            &self.model_chain,
+            &self.skill,
+            &self.decided_by,
+            &self.date,
+        ]
+        .into_iter()
+        .map(String::as_str)
+        .all(is_stated_text)
+    }
+
+    fn answers(&self, request: &DurableSeatRequest) -> bool {
+        self.name == request.name
+            && self.workspace == request.workspace
+            && self.role == request.role
+            && self.model_chain == request.model_chain
+    }
+}
+
+/// The only fleet order grammar version.
+pub const FLEET_ORDER_V1: &str = "fleet-order-v1";
+
+/// A durable seat's opt-in to walking its whole named chain under one rule
+/// per exact domain. It is a requested constraint, never authority: every
+/// slot still needs its host route, evidence and every check, and nothing
+/// here launches, funds or authorizes anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct FleetOrder {
+    /// The grammar version, exactly [`FLEET_ORDER_V1`].
+    pub version: String,
+    /// One rule per exact domain, in any order; the chain keeps its own.
+    pub routes: Vec<RouteRule>,
+}
+
+/// What every slot of one exact domain requires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct RouteRule {
+    /// The exact policy domain the rule applies to.
+    pub domain: String,
+    /// The provider that both the slot's canonical domain and its resolved
+    /// host route must name.
+    pub provider: String,
+    /// The working harness the resolved host route must name.
+    pub harness: String,
+    /// The actual permission mode the route's evidence must be observed under.
+    pub mode: String,
+    /// When a slot of the domain may be walked.
+    pub condition: RouteCondition,
+}
+
+/// When a fleet order walks a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteCondition {
+    /// In chain order, on included coverage.
+    Included,
+    /// Only once every earlier slot's exhaustion is explicitly proved.
+    AfterExhaustion,
+}
+
+impl FleetOrder {
+    /// The rule for exactly `domain`, if the order states one.
+    #[must_use]
+    pub fn rule_for(&self, domain: &str) -> Option<&RouteRule> {
+        self.routes.iter().find(|rule| rule.domain == domain)
+    }
+
+    /// Version v1, at least one route, every text stated exactly, and one rule
+    /// per domain even in ASCII case.
+    fn is_well_formed(&self) -> bool {
+        self.version == FLEET_ORDER_V1
+            && !self.routes.is_empty()
+            && self.routes.iter().enumerate().all(|(index, rule)| {
+                [&rule.domain, &rule.provider, &rule.harness, &rule.mode]
+                    .into_iter()
+                    .map(String::as_str)
+                    .all(is_stated_text)
+                    && !self
+                        .routes
+                        .iter()
+                        .take(index)
+                        .any(|earlier| earlier.domain.eq_ignore_ascii_case(&rule.domain))
+            })
+    }
+}
+/// One slot of a named chain: every account of every model entry, blocked
+/// ones included, at its original ordinals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ChainSlot {
+    /// The native route: the account alias, exact model id and effort; the
+    /// step from one; the sub-step from one across the step's entries
+    /// model-major, then accounts, counting every account; and the vendor.
+    pub route: FleetRoute,
+    /// The account's position in its domain's declared accounts, from one.
+    pub account_ordinal: u16,
+    /// The model's alias in the policy, as the chain entry names it.
+    pub alias: String,
+    /// The model's domain.
+    pub domain: String,
+    /// The domain's provider, as the validated policy states it.
+    pub provider: String,
+    /// Why the policy itself blocks this slot, if it does: an unavailable
+    /// domain or account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<ExclusionReason>,
+}
+
+/// Which documents and which declaration row produced a named chain
+/// opportunity. No binding key is involved: a named chain never forges one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct NamedChainProvenance {
+    /// SHA-256 of exactly the base policy bytes that were validated.
+    pub policy_hash: ContentHash,
+    /// The schema the base policy was validated under.
+    pub schema_version: u32,
+    /// SHA-256 of exactly the overlay bytes, equal to their pin.
+    pub overlay_hash: ContentHash,
+    /// SHA-256 of exactly the declaration bytes, equal to their pin.
+    pub declaration_hash: ContentHash,
+    /// The one declaration row that matched; its `model_chain` is the chain.
+    pub seat: DurableSeat,
+}
+
+/// The named chain opportunity of one durable seat: the verified base chain
+/// its declaration row names, projected slot by slot. Only
+/// [`FleetSnapshot::named_chain`] builds one, so its slots are the policy's,
+/// in the policy's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedChainResolution {
+    provenance: NamedChainProvenance,
+    slots: Vec<ChainSlot>,
+}
+
+impl NamedChainResolution {
+    /// Which documents and which declaration row produced this opportunity.
+    #[must_use]
+    pub fn provenance(&self) -> &NamedChainProvenance {
+        &self.provenance
+    }
+
+    /// Every slot of the chain in chain order, blocked ones included: the
+    /// projection an adapter's ordered slots are checked against.
+    #[must_use]
+    pub fn projection(&self) -> &[ChainSlot] {
+        &self.slots
+    }
+
+    /// Choose the first slot, in chain order, that the policy does not block,
+    /// the eligibility admits, `guard` passes and a stated `health` admits,
+    /// through the same walk as [`FleetResolution::select_with_guard`].
+    ///
+    /// The guard can only exclude: a slot blocked or excluded before it never
+    /// reaches it, and every slot is recorded with its verdict.
+    #[must_use]
+    pub fn select_with_guard(
+        &self,
+        eligibility: &Eligibility,
+        health: Option<&RouteHealth>,
+        guard: impl FnMut(&FleetRoute) -> Result<(), ExclusionReason>,
+    ) -> NamedChainSelection {
+        let routes: Vec<FleetRoute> = self.slots.iter().map(|slot| slot.route.clone()).collect();
+        let blocked = |index: usize| self.slots.get(index).and_then(|slot| slot.blocked);
+        let choice = choose(&routes, blocked, eligibility, health, guard);
+        NamedChainSelection {
+            provenance: self.provenance.clone(),
+            eligibility: eligibility.clone(),
+            route_health: health.cloned(),
+            selected: choice
+                .selected
+                .and_then(|index| self.slots.get(index))
+                .cloned(),
+            selected_validity: choice.validity,
+            considered: self
+                .slots
+                .iter()
+                .zip(choice.considered)
+                .map(|(slot, considered)| ConsideredSlot {
+                    slot: slot.clone(),
+                    excluded: considered.excluded,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// One slot a named selection considered, and why it was passed over if it was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ConsideredSlot {
+    /// The slot, in chain order.
+    pub slot: ChainSlot,
+    /// `None` for the slot selected or any eligible slot after it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<ExclusionReason>,
+}
+
+/// A named chain's choice for one durable seat: a typed proposal only, which
+/// authorizes nothing. `selected` is `None` for the defined block result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NamedChainSelection {
+    provenance: NamedChainProvenance,
+    eligibility: Eligibility,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route_health: Option<RouteHealth>,
+    selected: Option<ChainSlot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_validity: Option<RouteValidity>,
+    considered: Vec<ConsideredSlot>,
+}
+
+impl NamedChainSelection {
+    /// The documents and declaration row the choice came from.
+    #[must_use]
+    pub fn provenance(&self) -> &NamedChainProvenance {
+        &self.provenance
+    }
+
+    /// The eligibility the choice was made under.
+    #[must_use]
+    pub fn eligibility(&self) -> &Eligibility {
+        &self.eligibility
+    }
+
+    /// The route health the choice was made under, when one was stated.
+    #[must_use]
+    pub fn route_health(&self) -> Option<&RouteHealth> {
+        self.route_health.as_ref()
+    }
+
+    /// The chosen slot, or `None` when nothing is eligible.
+    #[must_use]
+    pub fn selected(&self) -> Option<&ChainSlot> {
+        self.selected.as_ref()
+    }
+
+    /// Bound to the selected positive observation, when one was stated.
+    #[must_use]
+    pub fn selected_validity(&self) -> Option<&RouteValidity> {
+        self.selected_validity.as_ref()
+    }
+
+    /// Every slot, in chain order, with its verdict.
+    #[must_use]
+    pub fn considered(&self) -> &[ConsideredSlot] {
+        &self.considered
+    }
+}
+
+/// What one walk over ordered routes chose: the index of the first admitted
+/// route, its positive validity, and every route's verdict in order.
+struct Choice {
+    selected: Option<usize>,
+    validity: Option<RouteValidity>,
+    considered: Vec<ConsideredRoute>,
+}
+
+/// The one selection walk every path shares. A route is passed over, in this
+/// order, when `blocked` names a reason for its index, the eligibility
+/// excludes it, `guard` refuses it, or a stated `health` does not admit it.
+/// `guard` sees each route nothing before it excluded, once, in order, also
+/// after a route is selected, so the considered list stays complete.
+fn choose(
+    routes: &[FleetRoute],
+    blocked: impl Fn(usize) -> Option<ExclusionReason>,
+    eligibility: &Eligibility,
+    health: Option<&RouteHealth>,
+    mut guard: impl FnMut(&FleetRoute) -> Result<(), ExclusionReason>,
+) -> Choice {
+    let mut selected = None;
+    let mut validity = None;
+    let considered = routes
+        .iter()
+        .enumerate()
+        .map(|(index, route)| {
+            let admission = if let Some(reason) = blocked(index) {
+                Err(reason)
+            } else if eligibility
+                .unavailable_accounts
+                .contains(&route.rung.provider.0)
+            {
+                Err(ExclusionReason::AccountUnavailableNow)
+            } else if eligibility.excluded_vendors.contains(&route.vendor) {
+                Err(ExclusionReason::VendorExcluded)
+            } else if let Err(reason) = guard(route) {
+                Err(reason)
+            } else {
+                health.map(|health| health.admit(&route.rung)).transpose()
+            };
+            if let Ok(admitted) = &admission
+                && selected.is_none()
+            {
+                selected = Some(index);
+                validity = admitted.clone();
+            }
+            ConsideredRoute {
+                route: route.clone(),
+                excluded: admission.err(),
+            }
+        })
+        .collect();
+    Choice {
+        selected,
+        validity,
+        considered,
+    }
+}
+
+impl FleetSnapshot {
+    /// The named chain opportunity of one durable seat, against this validated
+    /// base policy.
+    ///
+    /// `overlay` is the separately pinned overlay an external adapter accepts
+    /// beside the base. It is verified, never merged: it must be bounded, hash
+    /// to its pin, be one YAML mapping without duplicate keys, and hold only
+    /// nonempty `domains`, `models`, `chains`, `bindings` and
+    /// `rules.independent_of` sections whose keys are disjoint from the base's,
+    /// even in ASCII case, and none of whose bindings names the chain.
+    /// `declaration` is the separately pinned durable seat declaration; exactly
+    /// one of its well-formed `durable_seats` rows must match `request`. The
+    /// chain must be exactly one base chain. Nothing here reads a file, grants
+    /// a permission or makes a binding.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::Invalid`] naming the first failed rule: `V10` first, for a
+    /// base model whose `id` the document did not write as a string with text
+    /// in it, at whatever step a chain names the model; then, in the order
+    /// `N01`–`N03` and `N07` for the overlay, where a model entry needs such an
+    /// `id` too; `N04`, then `N09` and `N05` row by row, then `N06` for the
+    /// declaration; `N07` for the chain and `N08` for its slots. A row's
+    /// `selection`, when present, is one requested fleet order; it grants
+    /// nothing. [`FleetError::PolicyDocument`] when the base bytes are not one
+    /// YAML value without duplicate keys.
+    pub fn named_chain(
+        &self,
+        overlay: PinnedDocument<'_>,
+        declaration: PinnedDocument<'_>,
+        request: &DurableSeatRequest,
+    ) -> Result<NamedChainResolution, FleetError> {
+        self.verify_model_ids()?;
+        let (overlay, overlay_hash) = overlay.verified().ok_or_else(|| invalid(rule::N01))?;
+        self.verify_overlay(overlay, &request.model_chain)?;
+        let (declaration, declaration_hash) =
+            declaration.verified().ok_or_else(|| invalid(rule::N04))?;
+        let seat = durable_seat(declaration, request)?;
+        let chain = self.base_chain(&seat.model_chain)?;
+        let slots = self.chain_slots(chain)?;
+        Ok(NamedChainResolution {
+            provenance: NamedChainProvenance {
+                policy_hash: self.hash.clone(),
+                schema_version: self.document.schema_version,
+                overlay_hash,
+                declaration_hash,
+                seat,
+            },
+            slots,
+        })
+    }
+
+    /// Hold every base model's `id` to how the document wrote it: an actual
+    /// YAML string with text in it. The typed reader coerces a plain `17`,
+    /// `true`, `null` or `~` into text, so the written value is read here,
+    /// before the overlay or any slot, whichever step names the model.
+    fn verify_model_ids(&self) -> Result<(), FleetError> {
+        let root: YamlValue =
+            serde_yaml_ng::from_str(&self.raw).map_err(|_| FleetError::PolicyDocument)?;
+        let written = root
+            .get("models")
+            .and_then(YamlValue::as_mapping)
+            .is_some_and(|models| {
+                models
+                    .values()
+                    .all(|model| model.get("id").is_some_and(is_model_id))
+            });
+        if written { Ok(()) } else { Err(invalid(V10)) }
+    }
+
+    fn verify_overlay(&self, overlay: &str, chain: &str) -> Result<(), FleetError> {
+        let malformed = || invalid(rule::N02);
+        let root: YamlValue = serde_yaml_ng::from_str(overlay).map_err(|_| malformed())?;
+        let sections = root
+            .as_mapping()
+            .filter(|sections| !sections.is_empty())
+            .ok_or_else(malformed)?;
+        let base = &self.document;
+        for (section, entries) in sections {
+            match section.as_str() {
+                Some("domains") => overlay_section(entries, &base.domains, is_entry_mapping)?,
+                Some("models") => overlay_section(entries, &base.models, is_entry_model)?,
+                Some("chains") => overlay_section(entries, &base.chains, is_entry_chain)?,
+                Some("bindings") => {
+                    overlay_section(entries, &base.bindings, is_entry_text)?;
+                    let binds_chain = entries.as_mapping().is_some_and(|bindings| {
+                        bindings
+                            .values()
+                            .any(|target| target.as_str() == Some(chain))
+                    });
+                    if binds_chain {
+                        return Err(invalid(rule::N07));
+                    }
+                }
+                Some("rules") => {
+                    let independent_of = entries
+                        .as_mapping()
+                        .filter(|rules| rules.len() == 1)
+                        .and_then(|rules| rules.get("independent_of"))
+                        .ok_or_else(malformed)?;
+                    overlay_section(independent_of, &base.rules.independent_of, is_entry_text)?;
+                }
+                _ => return Err(malformed()),
+            }
+        }
+        Ok(())
+    }
+
+    fn base_chain(&self, name: &str) -> Result<&[Vec<String>], FleetError> {
+        let chains = &self.document.chains;
+        let alike = chains
+            .keys()
+            .filter(|chain| chain.eq_ignore_ascii_case(name))
+            .count();
+        match chains.get(name) {
+            Some(chain) if alike == 1 => Ok(chain.as_slice()),
+            _ => Err(invalid(rule::N07)),
+        }
+    }
+
+    /// Every slot of `chain`, blocked ones included, at original ordinals.
+    fn chain_slots(&self, chain: &[Vec<String>]) -> Result<Vec<ChainSlot>, FleetError> {
+        let broken = || invalid(rule::N08);
+        let document = &self.document;
+        let mut slots: Vec<ChainSlot> = Vec::new();
+        for (index, step) in chain.iter().enumerate() {
+            let step_number = index
+                .checked_add(1)
+                .and_then(|number| u16::try_from(number).ok())
+                .ok_or_else(broken)?;
+            let mut sub_step = 0u16;
+            for entry in step {
+                let (name, effort_text) = entry_parts(entry);
+                let model = document.models.get(name).ok_or_else(broken)?;
+                let domain = document.domains.get(&model.domain).ok_or_else(broken)?;
+                let domain_blocked = document.unavailable.domains.contains(&model.domain);
+                let mut account_ordinal = 0u16;
+                for account in &domain.accounts {
+                    sub_step = sub_step.checked_add(1).ok_or_else(broken)?;
+                    account_ordinal = account_ordinal.checked_add(1).ok_or_else(broken)?;
+                    let rung = ModelRung {
+                        provider: ProviderRef(account.clone()),
+                        model: ModelRef(model.id.clone()),
+                        effort: effort_text
+                            .map(parse_effort)
+                            .transpose()
+                            .map_err(|_| broken())?,
+                    };
+                    if slots.iter().any(|slot| slot.route.rung == rung) {
+                        return Err(broken());
+                    }
+                    let blocked = if domain_blocked {
+                        Some(ExclusionReason::UnavailableDomain)
+                    } else if document.unavailable.accounts.contains(account) {
+                        Some(ExclusionReason::UnavailableAccount)
+                    } else {
+                        None
+                    };
+                    slots.push(ChainSlot {
+                        route: FleetRoute {
+                            rung,
+                            step: step_number,
+                            sub_step,
+                            vendor: model.vendor.clone(),
+                        },
+                        account_ordinal,
+                        alias: name.to_owned(),
+                        domain: model.domain.clone(),
+                        provider: domain.provider.clone(),
+                        blocked,
+                    });
+                }
+            }
+        }
+        Ok(slots)
+    }
+}
+
+/// The one row of a verified durable seat declaration that answers
+/// `request`. The declaration's other top-level keys are not read.
+fn durable_seat(
+    declaration: &str,
+    request: &DurableSeatRequest,
+) -> Result<DurableSeat, FleetError> {
+    let malformed = || invalid(rule::N05);
+    let root: YamlValue = serde_yaml_ng::from_str(declaration).map_err(|_| malformed())?;
+    let rows = root
+        .get("durable_seats")
+        .and_then(YamlValue::as_sequence)
+        .ok_or_else(malformed)?;
+    let mut seats: Vec<DurableSeat> = Vec::with_capacity(rows.len());
+    for row in rows {
+        // A selection is checked on its own: an explicit null, an unknown
+        // field, another version, a blank text or an ambiguous domain is
+        // refused by its own rule. A row without one keeps the original grammar.
+        if let Some(selection) = row.get("selection") {
+            let order: Option<FleetOrder> = serde_yaml_ng::from_value(selection.clone()).ok();
+            if !order.as_ref().is_some_and(FleetOrder::is_well_formed) {
+                return Err(invalid(rule::N09));
+            }
+        }
+        let seat: DurableSeat = serde_yaml_ng::from_value(row.clone()).map_err(|_| malformed())?;
+        // A name is a seat's identity across the whole roster, whatever its
+        // workspace or role, and a repeat is refused before any row is matched.
+        let same_name = |other: &DurableSeat| other.name == seat.name;
+        if !seat.is_well_formed() || seats.iter().any(same_name) {
+            return Err(malformed());
+        }
+        seats.push(seat);
+    }
+    let mut answering = seats.into_iter().filter(|seat| seat.answers(request));
+    match (answering.next(), answering.next()) {
+        (Some(seat), None) => Ok(seat),
+        _ => Err(invalid(rule::N06)),
+    }
+}
+
+/// One overlay section: a nonempty mapping of exact text keys, each holding
+/// an entry `admits`, none naming an entry of the same base section or
+/// differing from one only in ASCII case.
+fn overlay_section<V>(
+    entries: &YamlValue,
+    base: &BTreeMap<String, V>,
+    admits: fn(&YamlValue) -> bool,
+) -> Result<(), FleetError> {
+    let entries = entries
+        .as_mapping()
+        .filter(|entries| !entries.is_empty())
+        .ok_or_else(|| invalid(rule::N02))?;
+    for (key, entry) in entries {
+        let name = key
+            .as_str()
+            .filter(|name| is_stated_text(name) && admits(entry))
+            .ok_or_else(|| invalid(rule::N02))?;
+        if base.keys().any(|taken| taken.eq_ignore_ascii_case(name)) {
+            return Err(invalid(rule::N03));
+        }
+    }
+    Ok(())
+}
+
+/// A nonempty mapping entry, such as a domain.
+fn is_entry_mapping(entry: &YamlValue) -> bool {
+    entry.as_mapping().is_some_and(|fields| !fields.is_empty())
+}
+
+/// A model entry: a nonempty mapping whose `id` is written as text. Its other
+/// fields are the overlay's own and are not read here.
+fn is_entry_model(entry: &YamlValue) -> bool {
+    is_entry_mapping(entry) && entry.get("id").is_some_and(is_model_id)
+}
+
+/// A model id as YAML wrote it: an actual string, never a number, boolean or
+/// null the typed reader would coerce into text, and not only whitespace.
+fn is_model_id(id: &YamlValue) -> bool {
+    id.as_str().is_some_and(|id| !id.trim().is_empty())
+}
+
+/// An exact text entry, such as a binding's chain or a seat it is independent of.
+fn is_entry_text(entry: &YamlValue) -> bool {
+    entry.as_str().is_some_and(is_stated_text)
+}
+
+/// A chain entry: nonempty steps of nonempty entry lists, written as text.
+fn is_entry_chain(entry: &YamlValue) -> bool {
+    entry.as_sequence().is_some_and(|steps| {
+        !steps.is_empty()
+            && steps.iter().all(|step| {
+                step.as_sequence()
+                    .is_some_and(|entries| !entries.is_empty() && entries.iter().all(is_entry_text))
+            })
+    })
+}
+
+/// Text stated as itself: not empty, without surrounding whitespace.
+fn is_stated_text(text: &str) -> bool {
+    !text.is_empty() && text.trim() == text
 }
 
 impl FleetResolution {
@@ -370,35 +1239,49 @@ impl FleetResolution {
     /// else is read.
     #[must_use]
     pub fn select(&self, eligibility: &Eligibility) -> FleetSelection {
-        let mut selected = None;
-        let considered = self
-            .routes
-            .iter()
-            .map(|route| {
-                let excluded = if eligibility
-                    .unavailable_accounts
-                    .contains(&route.rung.provider.0)
-                {
-                    Some(ExclusionReason::AccountUnavailableNow)
-                } else if eligibility.excluded_vendors.contains(&route.vendor) {
-                    Some(ExclusionReason::VendorExcluded)
-                } else {
-                    None
-                };
-                if excluded.is_none() && selected.is_none() {
-                    selected = Some(route.clone());
-                }
-                ConsideredRoute {
-                    route: route.clone(),
-                    excluded,
-                }
-            })
-            .collect();
+        self.select_observed(eligibility, None)
+    }
+
+    /// [`Self::select`], where a route the eligibility admits must also be
+    /// admitted by `health` when one is stated.
+    ///
+    /// Equally deterministic: `health` carries its own `as_of`, and nothing
+    /// reads a clock.
+    #[must_use]
+    pub fn select_observed(
+        &self,
+        eligibility: &Eligibility,
+        health: Option<&RouteHealth>,
+    ) -> FleetSelection {
+        self.select_with_guard(eligibility, health, |_| Ok(()))
+    }
+
+    /// [`Self::select_observed`], where a route the eligibility admits must
+    /// also pass `guard` before `health` is consulted.
+    ///
+    /// The guard can only exclude, with the reason it returns: a route the
+    /// eligibility excludes never reaches it, and a route it passes must still
+    /// pass `health`. It sees every other route once, in chain order, also
+    /// after a route is selected, so the considered list stays complete.
+    /// Deterministic when the guard is: nothing else is read.
+    #[must_use]
+    pub fn select_with_guard(
+        &self,
+        eligibility: &Eligibility,
+        health: Option<&RouteHealth>,
+        guard: impl FnMut(&FleetRoute) -> Result<(), ExclusionReason>,
+    ) -> FleetSelection {
+        let choice = choose(&self.routes, |_| None, eligibility, health, guard);
         FleetSelection {
             provenance: self.provenance.clone(),
             eligibility: eligibility.clone(),
-            selected,
-            considered,
+            route_health: health.cloned(),
+            selected: choice
+                .selected
+                .and_then(|index| self.routes.get(index))
+                .cloned(),
+            selected_validity: choice.validity,
+            considered: choice.considered,
             excluded_by_policy: self.excluded.clone(),
         }
     }
@@ -415,6 +1298,29 @@ impl FleetResolution {
     }
 }
 
+/// One exact account/model entry; catalog recognition grants no placement or permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FleetModel {
+    /// Exact declared account slot.
+    pub account: String,
+    /// Normalized provider declared by the model domain.
+    pub provider: String,
+    /// Symbolic policy model key.
+    pub model: String,
+    /// Native model id.
+    pub id: String,
+    /// Model maker, independent of its serving account.
+    pub vendor: String,
+    /// Explicit supported effort vocabulary.
+    pub efforts: Vec<String>,
+    /// Model supports vision.
+    pub vision: bool,
+    /// Model has been calibrated.
+    pub calibrated: bool,
+    /// Model is eligible for an explicit consultation permission allowance.
+    pub permission_eligible: bool,
+}
+
 /// A validated, hashed view of one fleet document.
 #[derive(Debug)]
 pub struct FleetSnapshot {
@@ -424,6 +1330,11 @@ pub struct FleetSnapshot {
 }
 
 impl FleetSnapshot {
+    /// Exact consultation exceptions from these validated policy bytes.
+    #[must_use]
+    pub fn consultation_permissions(&self) -> ConsultationPermissions {
+        permissions::resolve(self.hash(), &self.document)
+    }
     /// Parse and fully validate a schema_version 1 document.
     ///
     /// This is the unmigrated `fleet.yml` reader, and it reads no successor:
@@ -500,10 +1411,11 @@ impl FleetSnapshot {
             (_, Reader::Policy) => return Err(invalid(V31)),
             (_, Reader::Fleet) => return Err(invalid(V01)),
         };
-        parsed.validate(schema)?;
         if reader == Reader::Policy {
+            // Keep credential refusal ahead of stricter account-id normalization.
             parsed.validate_publishable()?;
         }
+        parsed.validate(schema)?;
         Ok(Self {
             document: parsed,
             raw: document.to_owned(),
@@ -666,6 +1578,37 @@ impl FleetSnapshot {
             .is_some_and(|effort| model.efforts.iter().any(|listed| listed == effort.as_str()))
     }
 
+    /// Whether this snapshot lists a family-level runtime fallback.
+    ///
+    /// Runtime settings name a provider family, while placement names one of
+    /// that family's logical accounts. The selected fleet remains the model and
+    /// effort authority for both forms.
+    #[must_use]
+    pub fn lists_family_route(&self, rung: &ModelRung) -> bool {
+        let Some(provider) = normalize_provider(&rung.provider.0) else {
+            return false;
+        };
+        let mut matches = self.document.models.values().filter(|model| {
+            model.id == rung.model.0
+                && self
+                    .document
+                    .domains
+                    .get(&model.domain)
+                    .is_some_and(|domain| domain.provider == provider)
+        });
+        let Some(model) = matches.next() else {
+            return false;
+        };
+        if matches.next().is_some() {
+            return false;
+        }
+        if model.efforts.is_empty() {
+            return rung.effort.is_none();
+        }
+        rung.effort
+            .is_some_and(|effort| model.efforts.iter().any(|listed| listed == effort.as_str()))
+    }
+
     /// The model's maker for a route the snapshot lists, if any.
     #[must_use]
     pub fn vendor_of(&self, rung: &ModelRung) -> Option<&str> {
@@ -683,43 +1626,75 @@ impl FleetSnapshot {
     }
 
     fn model_of(&self, rung: &ModelRung) -> Option<&ModelSpec> {
-        self.document.models.values().find(|model| {
+        let mut matches = self.document.models.values().filter(|model| {
             model.id == rung.model.0
                 && self
                     .document
                     .domains
                     .get(&model.domain)
                     .is_some_and(|domain| {
-                        domain
-                            .accounts
-                            .iter()
-                            .any(|account| account == &rung.provider.0)
+                        normalize_provider(&rung.provider.0) == Some(domain.provider.as_str())
+                            && domain.accounts.contains(&rung.provider.0)
                     })
-        })
+        });
+        let model = matches.next()?;
+        matches.next().is_none().then_some(model)
+    }
+
+    /// Account-keyed model metadata from these exact validated policy bytes.
+    #[must_use]
+    pub fn model_catalog(&self) -> Vec<FleetModel> {
+        self.document
+            .models
+            .iter()
+            .flat_map(|(name, model)| {
+                let domain = &self.document.domains[&model.domain];
+                domain
+                    .accounts
+                    .iter()
+                    .filter(move |account| {
+                        self.model_of(&ModelRung {
+                            provider: ProviderRef((*account).clone()),
+                            model: ModelRef(model.id.clone()),
+                            effort: None,
+                        })
+                        .is_some()
+                    })
+                    .map(move |account| FleetModel {
+                        account: account.clone(),
+                        provider: domain.provider.clone(),
+                        model: name.clone(),
+                        id: model.id.clone(),
+                        vendor: model.vendor.clone(),
+                        efforts: model.efforts.clone(),
+                        vision: model.vision,
+                        calibrated: model.calibrated,
+                        permission_eligible: model.permission_eligible,
+                    })
+            })
+            .collect()
     }
 }
 
 impl FleetDocument {
     fn validate(&self, schema: Schema) -> Result<(), FleetError> {
-        self.validate_domains()?;
+        self.validate_domains(schema)?;
         self.validate_models()?;
         self.validate_chains()?;
         self.validate_bindings(schema)?;
         self.validate_unavailable()?;
-        self.validate_rules()
+        self.validate_rules()?;
+        permissions::validate(self, schema)
     }
 
-    fn validate_domains(&self) -> Result<(), FleetError> {
+    fn validate_domains(&self, schema: Schema) -> Result<(), FleetError> {
         for name in self.domains.keys() {
             if !is_generic_slug(name) {
                 return Err(invalid(V02));
             }
         }
         for domain in self.domains.values() {
-            if !matches!(
-                domain.provider.as_str(),
-                "claude" | "codex" | "cursor" | "opencode"
-            ) {
+            if !providers::fleet_domain_provider(&domain.provider) {
                 return Err(invalid(V03));
             }
         }
@@ -730,10 +1705,16 @@ impl FleetDocument {
         }
         for domain in self.domains.values() {
             for account in &domain.accounts {
-                let named = account == &domain.provider
-                    || account
-                        .strip_prefix(domain.provider.as_str())
-                        .is_some_and(|suffix| suffix.starts_with('-'));
+                let named = if schema == Schema::V1 {
+                    // Preserve the historical reader's data shape; route lookup still
+                    // requires normalized identity and publication rejects sensitive values.
+                    account == &domain.provider
+                        || account
+                            .strip_prefix(domain.provider.as_str())
+                            .is_some_and(|suffix| suffix.starts_with('-'))
+                } else {
+                    normalize_provider(account) == Some(domain.provider.as_str())
+                };
                 if !named {
                     return Err(invalid(V05));
                 }
@@ -768,6 +1749,14 @@ impl FleetDocument {
     }
 
     fn validate_models(&self) -> Result<(), FleetError> {
+        let mut native_ids = BTreeSet::new();
+        for model in self.models.values() {
+            if !native_ids.insert((&model.domain, &model.id)) {
+                return Err(invalid(
+                    "models contain a duplicate native model id within one domain",
+                ));
+            }
+        }
         for name in self.models.keys() {
             if !is_model_slug(name) {
                 return Err(invalid(V08));
@@ -791,7 +1780,7 @@ impl FleetDocument {
             }
         }
         for model in self.models.values() {
-            if !is_generic_slug(&model.vendor) {
+            if !is_vendor_id(&model.vendor) {
                 return Err(invalid(V11));
             }
         }
@@ -808,21 +1797,6 @@ impl FleetDocument {
             let unique: BTreeSet<&str> = model.efforts.iter().map(String::as_str).collect();
             if unique.len() != model.efforts.len() {
                 return Err(invalid(V13));
-            }
-        }
-        for model in self.models.values() {
-            let Some(domain) = self.domains.get(&model.domain) else {
-                return Err(invalid(V09));
-            };
-            for account in &domain.accounts {
-                let rung = ModelRung {
-                    provider: ProviderRef(account.clone()),
-                    model: ModelRef(model.id.clone()),
-                    effort: None,
-                };
-                if rung.validate().is_err() {
-                    return Err(invalid(V14));
-                }
             }
         }
         Ok(())
@@ -1091,26 +2065,11 @@ pub fn independence_key(rung: &ModelRung, fleet: Option<&FleetSnapshot>) -> Opti
             Some(vendor.to_owned())
         };
     }
-    match provider_family(&rung.provider.0) {
+    match normalize_provider(&rung.provider.0)? {
         "claude" => Some("anthropic".to_owned()),
         "codex" => Some("openai".to_owned()),
         other => Some(other.to_owned()),
     }
-}
-
-/// The built-in family behind a selectable Paseo account alias.
-#[must_use]
-pub fn provider_family(provider: &str) -> &str {
-    for family in ["claude", "codex", "copilot", "opencode", "pi", "omp"] {
-        if provider == family
-            || provider
-                .strip_prefix(family)
-                .is_some_and(|suffix| suffix.starts_with('-'))
-        {
-            return family;
-        }
-    }
-    provider
 }
 
 /// Parse one effort in the runtime effort vocabulary.
@@ -1150,6 +2109,15 @@ fn effort_matches(effort: Option<&str>, model_efforts: &[String]) -> bool {
         (Some(entry), false) => model_efforts.iter().any(|listed| listed == entry),
         _ => false,
     }
+}
+
+/// Whether `vendor` is a canonical vendor id, the form rule V11 requires of
+/// every model's `vendor`: a lowercase ASCII letter, then lowercase ASCII
+/// letters, digits and hyphens, 32 bytes at most. A caller naming a vendor to
+/// exclude checks it here, so no other spelling can evade the exclusion.
+#[must_use]
+pub fn is_vendor_id(vendor: &str) -> bool {
+    is_generic_slug(vendor)
 }
 
 fn is_generic_slug(name: &str) -> bool {
@@ -1233,4 +2201,88 @@ fn same_team_template(first: &str, second: &str) -> bool {
 }
 
 #[cfg(test)]
+mod prestart_tests;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod named_chain_tests {
+    use super::{DurableSeat, DurableSeatRequest, FleetError, durable_seat, rule};
+
+    /// One declaration row: name, workspace and role.
+    type Row<'a> = (&'a str, &'a str, &'a str);
+
+    /// A declaration with one row per `(name, workspace, role)`, all on one chain.
+    fn roster(rows: &[(&str, &str, &str)]) -> String {
+        let rows: String = rows
+            .iter()
+            .map(|(name, workspace, role)| {
+                format!(
+                    "  - {{ name: {name}, workspace: {workspace}, role: {role}, model_chain: lsa-direct, skill: delivery, decided_by: operator, date: '2026-12-01' }}\n"
+                )
+            })
+            .collect();
+        format!("owner: synthetic\ndurable_seats:\n{rows}")
+    }
+
+    fn refused_by(result: Result<DurableSeat, FleetError>, expected: &str) -> bool {
+        matches!(result, Err(FleetError::Invalid { rule: found }) if found == expected)
+    }
+
+    #[test]
+    fn durable_seat_names_are_unique_across_the_whole_roster() {
+        let request = DurableSeatRequest {
+            name: "lsa-a".to_owned(),
+            workspace: "LSA".to_owned(),
+            role: "LSA".to_owned(),
+            model_chain: "lsa-direct".to_owned(),
+        };
+        let unique = roster(&[
+            ("lsa-a", "LSA", "LSA"),
+            ("lsa-b", "LSA", "LSA"),
+            ("tpm-a", "TPM", "TPM"),
+        ]);
+        let found = durable_seat(&unique, &request)
+            .ok()
+            .map(|seat| (seat.name, seat.workspace, seat.role, seat.model_chain));
+        let expected = (
+            "lsa-a".to_owned(),
+            "LSA".to_owned(),
+            "LSA".to_owned(),
+            "lsa-direct".to_owned(),
+        );
+        assert_eq!(found, Some(expected));
+        let duplicates: [(&str, &[Row<'_>]); 5] = [
+            (
+                "exact duplicate",
+                &[("lsa-a", "LSA", "LSA"), ("lsa-a", "LSA", "LSA")],
+            ),
+            (
+                "other workspace",
+                &[("lsa-a", "LSA", "LSA"), ("lsa-a", "TPM", "LSA")],
+            ),
+            (
+                "other role",
+                &[("lsa-a", "LSA", "LSA"), ("lsa-a", "LSA", "TPM")],
+            ),
+            (
+                "other workspace and role",
+                &[("lsa-a", "LSA", "LSA"), ("lsa-a", "TPM", "TPM")],
+            ),
+            (
+                "elsewhere in the roster",
+                &[
+                    ("lsa-a", "LSA", "LSA"),
+                    ("tpm-a", "TPM", "TPM"),
+                    ("tpm-a", "QA", "QA"),
+                ],
+            ),
+        ];
+        for (case, rows) in duplicates {
+            assert!(
+                refused_by(durable_seat(&roster(rows), &request), rule::N05),
+                "{case}"
+            );
+        }
+    }
+}

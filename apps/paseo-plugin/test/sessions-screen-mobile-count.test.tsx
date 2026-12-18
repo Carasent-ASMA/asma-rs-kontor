@@ -35,8 +35,9 @@ const { harness, fake } = vi.hoisted(() => {
   };
 });
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), useContext: () => null, memo: (component: unknown) => component,
-  useCallback: harness.useCallback, useEffect: harness.useEffect, useLayoutEffect: harness.useEffect, useMemo: harness.useMemo, useRef: harness.useRef, useState: harness.useState }));
-vi.mock("react-native", () => ({
+  useCallback: harness.useCallback, useEffect: harness.useEffect, useLayoutEffect: harness.useEffect, useMemo: harness.useMemo, useRef: harness.useRef, useState: harness.useState,
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read() }));
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
   AccessibilityInfo: { addEventListener: () => ({ remove: () => undefined }), isReduceMotionEnabled: async () => false, isScreenReaderEnabled: async () => false, setAccessibilityFocus: () => undefined },
   ActivityIndicator: "ActivityIndicator", Animated: { Value: class { setValue() {} stopAnimation() {} }, View: "Animated.View", timing: () => ({ start: (done?: () => void) => done?.(), stop: () => undefined }) },
   BackHandler: { addEventListener: () => ({ remove: () => undefined }) }, findNodeHandle: () => null,
@@ -52,6 +53,7 @@ vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => (
 
 import { ClearFiltersButton, matchingCount, SessionsScreen } from "../client/sessions-screen";
 import type { DirectoryState } from "../client/session-directory";
+import { backgroundUnavailable } from "../client/session-state-counts";
 import { MobileFiltersPage } from "../client/mobile-filters";
 import { MobileQuickToolbar } from "../client/mobile-quick-toolbar";
 import { SessionLayoutControl } from "../client/session-layout-control";
@@ -61,6 +63,8 @@ import { responsibilitySchema } from "../shared/responsibility";
 import { QUICK_STATUS_FILTERS, MORE_STATUS_FILTERS } from "../client/session-view";
 import type { SessionStateCount } from "../client/session-state-counts";
 import { clearSessionViews, patchSessionView } from "../client/session-view-store";
+import { DenseSessionRow } from "../client/dense-session-row";
+import type { SessionAction } from "../client/session-actions-menu";
 
 type Element = { readonly type?: unknown; readonly props: Record<string, unknown> };
 const walk = (node: unknown): Element[] => {
@@ -81,7 +85,7 @@ const ENTRIES = [
   sessionEntry("alpha-archived", { title: "Alpha archived", status: "closed", archivedAt: "2026-10-20T10:00:00.000Z" }),
   sessionEntry("gamma-input", { title: "Gamma", status: "running", pendingPermissionCount: 1 }),
 ];
-const ready = (patch: Partial<DirectoryState> = {}): DirectoryState => ({ entries: ENTRIES, status: "ready", live: true, error: null, staleReason: null, pages: 1, lastUpdatedAt: 0, inventoryComplete: true, includeArchived: false, ...patch });
+const ready = (patch: Partial<DirectoryState> = {}): DirectoryState => ({ entries: ENTRIES, status: "ready", live: true, error: null, staleReason: null, pages: 1, lastUpdatedAt: 0, inventoryComplete: true, includeArchived: false, labelsComplete: true, ...patch });
 
 function mount(props: Partial<Parameters<typeof SessionsScreen>[0]> = {}) {
   harness.render(() => SessionsScreen({ host: { id: "host-a", label: "Fixture host" }, layout: { compact: true, platform: "ios" },
@@ -108,7 +112,7 @@ function expectCount(ids: readonly string[]) {
   back(); expect(listedIds().sort()).toEqual([...ids].sort()); open();
 }
 
-beforeEach(() => { clearSessionViews(); patchSessionView("host-a", { layout: "flat" }); fake.state = ready(); fake.hostStatus = "online"; fake.refresh = vi.fn(); });
+beforeEach(() => { clearSessionViews({ status: "current" }); patchSessionView("host-a", { layout: "flat" }); fake.state = ready(); fake.hostStatus = "online"; fake.refresh = vi.fn(); });
 afterEach(() => harness.unmount());
 
 describe("mobile Filters & view matching count", () => {
@@ -125,7 +129,10 @@ describe("mobile Filters & view matching count", () => {
     (all().find((element) => element.type === ClearFiltersButton)!.props.onPress as () => void)(); harness.flush();
     expectCount(["alpha-idle", "beta-running", "alpha-closed", "delta-error", "gamma-input"]);
     press("sessions-reset-view");
-    // Reset returns to collapsed Grouped: the list draws group rows, the count still names the sessions.
+    // Reset lands on Recent, which is empty until a session is opened from Kontor; it never falls back to Current.
+    expect(header()).toEqual({ text: "0 matching sessions", label: "0 matching sessions" });
+    press("sessions-filter-current");
+    // Current after Reset is collapsed Grouped: the list draws group rows, the count still names the sessions.
     expect(header()).toEqual({ text: "3 matching sessions", label: "3 matching sessions" });
     back(); expect(listedIds()).toEqual([]);
     layout("flat"); open();
@@ -181,7 +188,8 @@ describe("mobile Filters & view matching count", () => {
     };
     mount(); await settle();
     const list = byTestID("sessions-list")[0]!, item = (list.props.data as ListRow[]).find((candidate) => candidate.entry?.id === "beta-running")!;
-    (((list.props.renderItem as (info: { item: unknown }) => Element)({ item }).props.lifecycleAction as Element).props.onPress as () => void)(); await settle();
+    const dense = walk((list.props.renderItem as (info: { item: unknown }) => Element)({ item })).find((element) => element.type === DenseSessionRow)!;
+    ((dense.props.mode as { actions: Element }).actions.props.actions as SessionAction[]).find((action) => action.key === "archive")!.perform(); await settle();
     open();
     expectCount(["alpha-idle", "gamma-input"]);
     expect(fake.refresh).not.toHaveBeenCalled();
@@ -198,10 +206,21 @@ describe("matchingCount", () => {
   it("is exact only for a live, complete read of the membership in view", () => {
     const count = (patch: Partial<DirectoryState>, includeArchived = false, freshness = "Live") => matchingCount({ count: 1, state: ready(patch), includeArchived, freshness, blocked: null }).text;
     expect(count({})).toBe("1 matching session");
+    expect(count({ includeArchived: true })).toBe("1 matching session");
+    expect(count({ includeArchived: true }, true)).toBe("1 matching session");
     expect(count({}, true)).toBe("…");
-    expect(count({ includeArchived: true, status: "error", lastUpdatedAt: null })).toBe("…");
+    expect(count({ includeArchived: true, status: "error", lastUpdatedAt: null })).toBe("—");
     expect(count({ inventoryComplete: undefined })).toBe("1 matching session · partial");
     expect(count({}, false, "Reconnecting")).toBe("1 matching session · reconnecting");
+  });
+
+  it("shows a count the chosen state cannot assert as unavailable, never as 0", () => {
+    const silent = ready({ entries: [sessionEntry("idle")] });
+    const unavailable = backgroundUnavailable(silent);
+    expect(matchingCount({ count: 0, state: silent, includeArchived: false, freshness: "Live", blocked: null, unavailable }))
+      .toEqual({ text: "—", label: "Matching sessions unavailable: no session in this read carries a background-work summary, so this host may not report it" });
+    const reported = ready({ entries: [sessionEntry("idle", { backgroundWork: { count: 0 } })] });
+    expect(matchingCount({ count: 0, state: reported, includeArchived: false, freshness: "Live", blocked: null, unavailable: backgroundUnavailable(reported) }).text).toBe("0 matching sessions");
   });
 });
 
@@ -214,7 +233,7 @@ describe("state ratios and applied-filter readback", () => {
     patchSessionView("host-a", { status: "running", work: "all", query: "alpha" });
     mount({ projectId: "prj_1" });
     expect(counts().running!.text).toBe("0/2"); expect(counts().current!.text).toBe("1/3"); expect(counts().all!.text).toBe("2/5");
-    expect(summary()!.props.children).toBe("“alpha”");
+    expect(summary()!.props.children).toBe("Running • “alpha”");
     expect(summary()!.props.accessibilityLabel).toContain("0 matching sessions");
     // Active state never zeroes the alternatives; changing layout does not change either side.
     const before = counts(); layout("grouped"); expect(counts()).toEqual(before); layout("flat");
@@ -225,6 +244,18 @@ describe("state ratios and applied-filter readback", () => {
     open(); press("sessions-reset-view"); back();
     expect(counts().current!.text).toBe("3"); expect(summary()!.props.children).toBe("My work");
     expect(byTestID("sessions-mobile-count")).toHaveLength(0);
+  });
+
+  it("reads Background tasks back as unavailable, not 0, when no row carries a summary", () => {
+    fake.state = ready();
+    patchSessionView("host-a", { status: "background", work: "all" });
+    mount({ projectId: "prj_1" });
+    expect(counts().background!.text).toBe("—");
+    expect(summary()!.props.accessibilityLabel).toContain("Matching sessions unavailable: no session in this read carries a background-work summary");
+    expect(summary()!.props.accessibilityLabel).not.toContain("0 matching sessions");
+    const empty = walk(all().find((element) => element.props.ListEmptyComponent)!.props.ListEmptyComponent)
+      .filter((element) => element.type === "Text").map((element) => String(element.props.children));
+    expect(empty).toContain("No Background tasks shown: no session in this read carries a background-work summary, so this host may not report it.");
   });
 
   it("combines search, person, association, task, desk and epic with one membership/route universe", () => {
@@ -241,8 +272,8 @@ describe("state ratios and applied-filter readback", () => {
     mount({ projectId: "prj_1", responsibility: { status: "ready", projection, revision: "r1", readAt: "2026-10-21", diagnostics: [] } });
     expect(counts().all!.text).toBe("1/4"); expect(counts().running!.text).toBe("1/1"); expect(counts().idle!.text).toBe("0/3");
     const text = String(summary()!.props.children);
-    for (const part of ["My work", "Assigned to Alex Example", "“Review topic”", "DEMO-2", "alpha", "DEMO-1"]) expect(text).toContain(part);
-    expect(text).not.toMatch(/Current|matching sessions|Grouped|Flat/);
+    for (const part of ["My work", "Current", "Assigned to Alex Example", "“Review topic”", "DEMO-2", "alpha", "DEMO-1"]) expect(text).toContain(part);
+    expect(text).not.toMatch(/Running|Last activity|Active|matching sessions|Grouped|Flat/);
     // The archive and other project's sessions cannot enter the denominator.
     expect(counts().all!.label).toContain("1 of 4 sessions");
     for (const status of [...QUICK_STATUS_FILTERS, ...MORE_STATUS_FILTERS]) expect(counts()[status]).toBeDefined();

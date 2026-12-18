@@ -1,20 +1,22 @@
 import { sessionStatusInk } from "./session-status-ink";
-import { useEffect, useImperativeHandle, useRef, useState, type ComponentRef, type Ref, type RefObject } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type ComponentRef, type ReactNode, type Ref, type RefObject } from "react";
 import { Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
-import { useControlHelp } from "./control-help";
+import { useActionHelp, useControlHelp } from "./control-help";
 import { focusControl } from "./mobile-filters";
 import { type Colors } from "./page-controls";
 import { quickFilterLabel, QUICK_FILTER_ICONS, QUICK_FILTER_MEANINGS, visibleQuickFilters } from "./mobile-quick-filter-options";
+import { ComposerPulse } from "./composer-pulse";
 import type { SessionStateCount } from "./session-state-counts";
-import { type StatusFilter } from "./session-view";
+import { MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 
-/** One existing pressable owns activation and shared pointer/keyboard help. Touch learns the icons in More. */
-export function QuickToolbarButton({ label, help = label, icon, iconColor, colors, onPress, selected, expanded, count, caption, testID, target = 44, ref }: {
-  label: string; help?: string; icon: string; iconColor?: string; colors: Colors; onPress(): void;
+/** One existing pressable owns activation and shared help: hover, focus, or a long hold on touch. */
+export function QuickToolbarButton({ label, help = label, icon, iconNode, iconColor, colors, onPress, selected, expanded, count, caption, testID, target = 44, ref }: {
+  label: string; help?: string; icon: string; iconNode?: ReactNode; iconColor?: string; colors: Colors; onPress(): void;
   selected?: boolean; expanded?: boolean; count?: SessionStateCount; caption?: string; testID?: string; target?: number; ref?: Ref<View>;
 }) {
-  const controlHelp = useControlHelp(help, ref);
+  const controlHelp = useActionHelp(help, ref);
+  const glyph = iconNode ?? <Icon name={icon} size={18} color={iconColor ?? (selected ? colors.accent : colors.foreground)} />;
   return <Pressable {...controlHelp.bindings} testID={testID} accessibilityRole="button" accessibilityLabel={label}
     accessibilityState={{ ...(selected === undefined ? {} : { selected }), ...(expanded === undefined ? {} : { expanded }) }}
     aria-pressed={selected} aria-expanded={expanded}
@@ -23,71 +25,122 @@ export function QuickToolbarButton({ label, help = label, icon, iconColor, color
       alignItems: "center", justifyContent: "center", gap: 1, borderRadius: 7, borderWidth: selected || focused ? 2 : 1,
       borderColor: selected || focused ? colors.accent : colors.border, backgroundColor: pressed || selected ? colors.surface2 : colors.surface1 })}>
     {count?.denominator !== undefined ? <View testID="session-state-ratio" style={{ flexDirection: "row", alignItems: "center", gap: 1 }}>
-      <Icon name={icon} size={18} color={iconColor ?? colors.foreground} />
-      <View style={{ alignItems: "stretch" }}>
-        <Text style={{ textAlign: "center", color: colors.foreground, fontSize: 10, lineHeight: 13, fontVariant: ["tabular-nums"], borderBottomWidth: 1, borderBottomColor: colors.foregroundMuted }}>{count.numerator}</Text>
-        <Text style={{ textAlign: "center", color: colors.foregroundMuted, fontSize: 10, lineHeight: 13, fontVariant: ["tabular-nums"] }}>{count.denominator}</Text>
-      </View>
+      {iconNode ?? <Icon name={icon} size={18} color={iconColor ?? colors.foreground} />}
+      <StateRatio count={count} colors={colors} />
     </View> : <>
-      <Icon name={icon} size={18} color={iconColor ?? (selected ? colors.accent : colors.foreground)} />
+      {glyph}
       {count !== undefined || caption ? <Text numberOfLines={1} style={{ maxWidth: "100%", color: colors.foregroundMuted, fontSize: 10, lineHeight: 13 }}>{caption ?? count?.text}</Text> : null}
     </>}
     {selected ? <View importantForAccessibility="no" accessibilityElementsHidden style={{ position: "absolute", top: 1, right: 1 }}><Icon name="Check" size={10} color={colors.foreground} /></View> : null}
   </Pressable>;
 }
 
-type ToolbarProps = {
-  colors: Colors; width: number; query: string; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>;
-  activeCount: number; searchInputRef: RefObject<ComponentRef<typeof TextInput> | null>;
-  filtersTriggerRef: RefObject<View | null>; chooserRef: RefObject<View | null>; chooserOpen: boolean;
-  helpDismissRef: Ref<() => void>;
-  onQuery(query: string): void; onStatus(status: StatusFilter): void; onFilters(): void; onChooser(): void;
+/** Filtered over total, split by a rule, once another filter narrows a state; the exact counts stay in the label. */
+export function StateRatio({ count, colors }: { count: SessionStateCount; colors: Pick<Colors, "foreground" | "foregroundMuted"> }) {
+  return <View testID="session-state-ratio-count" style={{ alignItems: "stretch" }}>
+    <Text style={{ textAlign: "center", color: colors.foreground, fontSize: 10, lineHeight: 13, fontVariant: ["tabular-nums"], borderBottomWidth: 1, borderBottomColor: colors.foregroundMuted }}>{count.numerator}</Text>
+    <Text style={{ textAlign: "center", color: colors.foregroundMuted, fontSize: 10, lineHeight: 13, fontVariant: ["tabular-nums"] }}>{count.denominator}</Text>
+  </View>;
+}
+
+type SearchProps = {
+  colors: Colors; query: string; searchInputRef: RefObject<ComponentRef<typeof TextInput> | null>; onQuery(query: string): void;
 };
 
-/** Expandable search leaves a useful editing width; narrow rows explicitly overflow into the named seven-choice legend. */
-export function MobileQuickToolbar(props: ToolbarProps) {
-  const { colors, query, status, counts, width, searchInputRef, filtersTriggerRef, chooserRef } = props;
+/**
+ * Compact Search, first in the row with Select and layout. Open, it takes a full line of its own with Clear or Close, so the
+ * controls stay underneath and closing returns focus to the trigger.
+ */
+export function CompactSearch({ colors, query, searchInputRef, onQuery }: SearchProps) {
   const { fontScale } = useWindowDimensions();
-  const [searchOpen, setSearchOpen] = useState(false);
+  const [open, setOpen] = useState(false);
   const help = useControlHelp("");
-  useImperativeHandle(props.helpDismissRef, () => help.dismiss, [help.dismiss]);
-  const searchTriggerRef = useRef<View | null>(null);
+  const triggerRef = useRef<View | null>(null);
   const target = Math.max(44, Math.ceil(36 * fontScale));
-  const choices = visibleQuickFilters(width || 296, status, target);
-  // Larger text gets a dedicated editing line rather than a squeezed input.
-  const stackedSearch = width > 0 && width < 136 * fontScale + 3 * (target + 4);
   useEffect(() => {
-    if (!searchOpen) return;
+    if (!open) return;
     const timer = setTimeout(() => searchInputRef.current?.focus(), 0);
     return () => clearTimeout(timer);
-  }, [searchOpen, searchInputRef]);
-  const closeSearch = () => {
-    searchInputRef.current?.blur(); setSearchOpen(false);
-    setTimeout(() => { focusControl(searchTriggerRef.current); help.dismiss(); }, 0);
+  }, [open, searchInputRef]);
+  const close = () => {
+    searchInputRef.current?.blur(); setOpen(false);
+    setTimeout(() => { focusControl(triggerRef.current); help.dismiss(); }, 0);
   };
-  const search = <TextInput ref={searchInputRef} testID="sessions-search" value={query} onChangeText={props.onQuery}
-    accessibilityLabel="Search sessions by topic, role or ticket" placeholder="Search sessions…" placeholderTextColor={colors.foregroundMuted}
-    autoCapitalize="none" autoCorrect={false} returnKeyType="search" onSubmitEditing={closeSearch}
-    style={{ flex: 1, minWidth: 0, minHeight: target, fontSize: 16, color: colors.foreground, backgroundColor: colors.surface1,
-      borderWidth: 1, borderColor: colors.border, borderRadius: 7, paddingHorizontal: 10, paddingVertical: 6 }} />;
-  return <View testID="sessions-mobile-toolbar" style={{ gap: 4 }}>
-    {searchOpen && stackedSearch ? <View style={{ flexDirection: "row", gap: 4 }}>{search}</View> : null}
-    <View testID="sessions-mobile-quick-row" style={{ flexDirection: "row", flexWrap: width > 0 && width < 4 * (target + 4) ? "wrap" : "nowrap", alignItems: "center", gap: 4 }}>
-      {searchOpen && !stackedSearch ? search : null}
-      {searchOpen ? <QuickToolbarButton label={query ? "Clear search" : "Close search"} icon={query ? "X" : "ChevronLeft"} colors={colors} target={target}
-        onPress={() => { if (query) { props.onQuery(""); searchInputRef.current?.focus(); } else closeSearch(); }} /> : <>
-        <QuickToolbarButton ref={searchTriggerRef} testID="sessions-mobile-search-trigger" label={query ? `Search sessions, current search: ${query}` : "Search sessions"}
-          icon="Search" caption={query ? "Edit" : undefined} expanded={false} colors={colors} target={target} onPress={() => setSearchOpen(true)} />
-        {choices.map((choice) => <QuickToolbarButton key={choice} testID={`sessions-quick-${choice}`} icon={QUICK_FILTER_ICONS[choice]} iconColor={sessionStatusInk(choice, colors)} colors={colors} target={target}
-          label={`${quickFilterLabel(choice)}, ${counts[choice].label}`} help={`${quickFilterLabel(choice)}. ${counts[choice].label}. ${QUICK_FILTER_MEANINGS[choice]}`} count={counts[choice]} selected={status === choice} onPress={() => props.onStatus(choice)} />)}
-      </>}
-      <View style={{ flex: searchOpen ? 0 : 1 }} />
-      <QuickToolbarButton ref={chooserRef} testID="sessions-mobile-quick-chooser-trigger" label={`All 8 quick filters and icon meanings, current: ${quickFilterLabel(status)}`}
-        icon="ListFilter" caption="More" expanded={props.chooserOpen} colors={colors} target={target} onPress={props.onChooser} />
-      <QuickToolbarButton ref={filtersTriggerRef} testID="sessions-mobile-filters-trigger"
-        label={props.activeCount ? `Filters and view, ${props.activeCount} active filters or view choices` : "Filters and view"}
-        help="Filters and view. Opens the full filter page. Choices apply immediately; Back keeps them."
-        icon="SlidersHorizontal" caption="Filters" colors={colors} target={target} onPress={props.onFilters} />
+  if (!open) return <QuickToolbarButton ref={triggerRef} testID="sessions-mobile-search-trigger" label={query ? `Search sessions, current search: ${query}` : "Search sessions"}
+    icon="Search" caption={query ? "Edit" : undefined} expanded={false} colors={colors} target={target} onPress={() => setOpen(true)} />;
+  return <View testID="sessions-mobile-search" style={{ flexBasis: "100%", flexDirection: "row", alignItems: "center", gap: 4 }}>
+    <TextInput ref={searchInputRef} testID="sessions-search" value={query} onChangeText={onQuery}
+      accessibilityLabel="Search sessions by topic, role or ticket" placeholder="Search sessions…" placeholderTextColor={colors.foregroundMuted}
+      autoCapitalize="none" autoCorrect={false} returnKeyType="search" onSubmitEditing={close}
+      style={{ flex: 1, minWidth: 0, minHeight: target, fontSize: 16, color: colors.foreground, backgroundColor: colors.surface1,
+        borderWidth: 1, borderColor: colors.border, borderRadius: 7, paddingHorizontal: 10, paddingVertical: 6 }} />
+    <QuickToolbarButton label={query ? "Clear search" : "Close search"} icon={query ? "X" : "ChevronLeft"} colors={colors} target={target}
+      onPress={() => { if (query) { onQuery(""); searchInputRef.current?.focus(); } else close(); }} />
+  </View>;
+}
+
+type Utility = Omit<Parameters<typeof QuickToolbarButton>[0], "colors" | "target">;
+const GAP = 4;
+
+/** The running shortcut keeps its Play shape and animates the shared rainbow whenever visible (D6). */
+const stateGlyph = (choice: StatusFilter, colors: Colors, size = 18) => choice === "running"
+  ? <ComposerPulse colors={colors} size={size} name="Play" />
+  : undefined;
+
+/**
+ * The state toolbar Kontor's compact Sessions and Start or switch both draw. Its measured row holds as many whole state
+ * tiles as fit, Last visited first, with a chosen state past them in the last tile; More and the caller's trailing action
+ * keep their own room at the end. Nothing scrolls or wraps, and More reaches every state.
+ */
+export function StateToolbar({ testID, stateTestID, colors, status, counts, onStatus, more, trailing, chosenRef, tileSize }: {
+  testID: string; stateTestID: string; colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>;
+  onStatus(status: StatusFilter): void; more: Utility; trailing: Utility;
+  /** The tile showing `status`, so a caller can return focus to it. */
+  chosenRef?: Ref<View>;
+  /** A mouse-only surface narrower than the phone row, such as Paseo's sidebar, may ask for smaller tiles so every state still fits. */
+  tileSize?: number;
+}) {
+  const { fontScale } = useWindowDimensions();
+  const [width, setWidth] = useState(0);
+  const target = tileSize ?? Math.max(44, Math.ceil(36 * fontScale));
+  // Until the row is measured, the narrowest supported phone row stands in, so the first frame never overflows.
+  const choices = visibleQuickFilters(width || 296, status, target, GAP);
+  // ASMA-8851-D3: the tiles ask their container for no more than that phone row holds, so the measured width never props
+  // itself up: a shrink-to-fit popover widened by its open grid returns to compact once the grid closes. Wider rows still fill.
+  const held = Math.min(choices.length, visibleQuickFilters(296, status, target, GAP).length);
+  return <View testID={testID} role="toolbar" accessibilityLabel="Session states" onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
+    style={{ flexDirection: "row", alignItems: "center", gap: GAP }}>
+    <View style={{ flex: 1, width: 0, minWidth: Math.max(0, held * (target + GAP) - GAP), flexDirection: "row", gap: GAP }}>
+      {choices.map((choice) => <QuickToolbarButton key={choice} ref={choice === status ? chosenRef : undefined} testID={`${stateTestID}${choice}`} icon={QUICK_FILTER_ICONS[choice]} iconNode={stateGlyph(choice, colors)} iconColor={sessionStatusInk(choice, colors)} colors={colors} target={target}
+        label={`${quickFilterLabel(choice)}, ${counts[choice].label}`} help={`${quickFilterLabel(choice)}. ${counts[choice].label}. ${QUICK_FILTER_MEANINGS[choice]}`} count={counts[choice]} selected={status === choice} onPress={() => onStatus(choice)} />)}
     </View>
+    <QuickToolbarButton {...more} colors={colors} target={target} />
+    <QuickToolbarButton {...trailing} colors={colors} target={target} />
+  </View>;
+}
+
+type ToolbarProps = {
+  colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>;
+  activeCount: number; filtersTriggerRef: RefObject<View | null>; chooserRef: RefObject<View | null>; chooserOpen: boolean;
+  helpDismissRef: Ref<() => void>;
+  onStatus(status: StatusFilter): void; onFilters(): void; onChooser(): void;
+};
+
+/** Kontor's compact state toolbar: More opens the nine shortcuts' chooser and Filters the full filter page, which holds the other states. */
+export function MobileQuickToolbar(props: ToolbarProps) {
+  const { colors, status, counts } = props;
+  const help = useControlHelp("");
+  useImperativeHandle(props.helpDismissRef, () => help.dismiss, [help.dismiss]);
+  // A state chosen in Filters shows on the Filters trigger, as the switcher's More shows its own; it never adds a shortcut.
+  const extra = MORE_STATUS_FILTERS.includes(status) ? status : null;
+  return <View testID="sessions-mobile-toolbar" style={{ gap: 4 }}>
+    <StateToolbar testID="sessions-mobile-quick-row" stateTestID="sessions-quick-" colors={colors} status={status} counts={counts} onStatus={props.onStatus}
+      more={{ ref: props.chooserRef, testID: "sessions-mobile-quick-chooser-trigger", label: `All ${QUICK_STATUS_FILTERS.length} quick filters and icon meanings, current: ${quickFilterLabel(status)}`,
+        icon: "ListFilter", caption: "More", expanded: props.chooserOpen, onPress: props.onChooser }}
+      trailing={{ ref: props.filtersTriggerRef, testID: "sessions-mobile-filters-trigger",
+        label: ["Filters and view", extra ? `state: ${quickFilterLabel(extra)}, ${counts[extra].label}` : null, props.activeCount ? `${props.activeCount} active filters or view choices` : null].filter(Boolean).join(", "),
+        help: "Filters and view. Opens the full filter page. Choices apply immediately; Back keeps them.",
+        icon: extra ? QUICK_FILTER_ICONS[extra] : "SlidersHorizontal", iconNode: extra ? stateGlyph(extra, colors) : undefined, iconColor: extra ? sessionStatusInk(extra, colors) : undefined, caption: extra ? undefined : "Filters",
+        count: extra ? counts[extra] : undefined, selected: extra ? true : undefined, onPress: props.onFilters }} />
   </View>;
 }

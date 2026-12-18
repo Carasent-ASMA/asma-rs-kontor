@@ -790,6 +790,12 @@ impl ConsultationLaunchGate {
 
 #[derive(Debug)]
 struct FakeState {
+    /// Test simulation, off by default: a launch given a recording gate calls
+    /// it before making its session, and a recorded attempt can be read back.
+    frame_delivery: bool,
+    /// Test simulation: the next frame launch makes its session and then
+    /// reports its delivery unconfirmed, as when its reply is lost.
+    lost_frame_reply: bool,
     /// Whether this runtime holds a plane-level container, and whether it has
     /// been prepared yet.
     plane: PlaneRequirement,
@@ -854,7 +860,7 @@ struct FakeState {
     succession_summaries: VecDeque<String>,
     /// Every governed summary dispatch this runtime was asked to execute.
     succession_summary_calls: Vec<(ModelRung, AccountProfileId, String)>,
-    consultation_routes: BTreeMap<SeatBindingId, ModelRung>,
+    consultation_routes: BTreeMap<SeatBindingId, kontor_core::launch_route::StoredLaunchRoute>,
     consultation_route_provenances: BTreeMap<SeatBindingId, &'static str>,
     retired_consultations: BTreeMap<ExternalId, ConsultationSeatRetireRequest>,
     unavailable_providers: BTreeSet<String>,
@@ -920,6 +926,9 @@ struct FakeState {
     /// The error every hosted-seat census answers with. Sticky, like the
     /// inspection rule: a reconciliation reads the census more than once.
     hosted_census_refusal: Option<RuntimeError>,
+    /// Natives a census leaves out although this fake holds them: a census
+    /// that contradicts the exact read.
+    hosted_census_omitted: BTreeSet<ExternalId>,
     /// The predecessors the latest launch of each binding named as fenced.
     hosted_launch_fences: BTreeMap<SeatBindingId, Vec<ExternalId>>,
     /// Consultation seats keyed by their durable SeatBinding identity.
@@ -1572,6 +1581,54 @@ pub struct ScriptedFakeRuntime {
 }
 
 impl ScriptedFakeRuntime {
+    /// Test simulation of frame delivery: from now on a create given a
+    /// recording gate records its attempt through it before the session is
+    /// made, and `lookup_launch_attempt` proves a recorded attempt when its run
+    /// has exactly one session, under the attempt's own binding.
+    pub fn delivering_frames(&self) {
+        self.lock().frame_delivery = true;
+    }
+
+    /// Test simulation: the next frame launch makes its session and then
+    /// reports its delivery unconfirmed, as a lost reply does.
+    pub fn losing_next_frame_reply(&self) {
+        self.lock().lost_frame_reply = true;
+    }
+
+    /// Test simulation of a process restart: a fresh runtime over this one's
+    /// simulated plane and switches, its adapter state rebuilt, that does not
+    /// yet see `run`'s session. Returns that session's native id and a closure
+    /// that makes it visible again; this runtime is left empty.
+    ///
+    /// # Panics
+    /// Panics if `run` has no session.
+    pub fn restarted_withholding(
+        &self,
+        run: AgentRunId,
+    ) -> (Self, String, impl FnOnce(&Self) + use<>) {
+        let cold = Self::new(self.lock().capabilities.clone());
+        std::mem::swap(&mut *self.lock(), &mut *cold.lock());
+        cold.rebuild_adapter_state();
+        let mut state = cold.lock();
+        let native = state
+            .sessions
+            .iter()
+            .find(|(_, session)| session.agent_run_id == run)
+            .map(|(native, _)| native.clone())
+            .expect("the run has a session");
+        let session = state.sessions.remove(&native).expect("the session is held");
+        let title = state.seat_titles.remove(&native);
+        drop(state);
+        let shown = native.as_str().to_owned();
+        (cold, shown, move |runtime: &Self| {
+            let mut state = runtime.lock();
+            state.sessions.insert(native.clone(), session);
+            if let Some(title) = title {
+                state.seat_titles.insert(native, title);
+            }
+        })
+    }
+
     /// A fake declaring `capabilities`, in generation 1 and content epoch 1.
     ///
     /// # Panics
@@ -1581,6 +1638,8 @@ impl ScriptedFakeRuntime {
     pub fn new(capabilities: RuntimeCapabilities) -> Self {
         Self {
             state: Mutex::new(FakeState {
+                frame_delivery: false,
+                lost_frame_reply: false,
                 plane: PlaneRequirement::NotRequired,
                 canonical_root: None,
                 unlaunchable: BTreeSet::new(),
@@ -1640,6 +1699,7 @@ impl ScriptedFakeRuntime {
                 hosted_activity: BTreeMap::new(),
                 extra_hosted_carriers: BTreeMap::new(),
                 hosted_census_refusal: None,
+                hosted_census_omitted: BTreeSet::new(),
                 hosted_launch_fences: BTreeMap::new(),
                 consultations: BTreeMap::new(),
                 consultation_runs: BTreeMap::new(),
@@ -2597,6 +2657,12 @@ impl ScriptedFakeRuntime {
         self.lock().hosted_census_refusal = None;
     }
 
+    /// Leave one native out of every hosted-seat census while exact reads
+    /// still find it.
+    pub fn omit_from_hosted_census(&self, native_id: &ExternalId) {
+        self.lock().hosted_census_omitted.insert(native_id.clone());
+    }
+
     /// The predecessors the latest launch of this binding named as fenced.
     #[must_use]
     pub fn hosted_launch_fence(&self, seat_binding_id: SeatBindingId) -> Option<Vec<ExternalId>> {
@@ -2734,6 +2800,23 @@ impl ScriptedFakeRuntime {
         }
     }
 
+    /// Reproduce an archived hosted native reopened outside Kontor: the
+    /// inverse of [`Self::archive_hosted_seat`].
+    pub fn reopen_hosted_seat(&self, native_id: &ExternalId) {
+        let mut state = self.lock();
+        let found = state
+            .archived_hosted_seats
+            .iter()
+            .find_map(|(binding, seat)| {
+                (&seat.identity.native_id == native_id).then_some((*binding, seat.clone()))
+            });
+        if let Some((binding, seat)) = found {
+            state.archived_hosted_seats.remove(&binding);
+            state.hosted_seats.insert(binding, seat);
+            state.archived_seats.remove(native_id);
+        }
+    }
+
     /// Reproduce a native archive for any persistent hosted or consultation
     /// seat while retaining its immutable title and placement history.
     pub fn archive_persistent_seat(&self, native_id: &ExternalId) {
@@ -2841,6 +2924,18 @@ impl ScriptedFakeRuntime {
     /// The route a consultation seat was launched on.
     #[must_use]
     pub fn consultation_route(&self, seat: SeatBindingId) -> Option<ModelRung> {
+        self.lock()
+            .consultation_routes
+            .get(&seat)
+            .map(kontor_core::launch_route::StoredLaunchRoute::canonical_rung)
+    }
+
+    /// The complete private launch intent received by the simulated native surface.
+    #[must_use]
+    pub fn consultation_launch_route(
+        &self,
+        seat: SeatBindingId,
+    ) -> Option<kontor_core::launch_route::StoredLaunchRoute> {
         self.lock().consultation_routes.get(&seat).cloned()
     }
 
@@ -3221,6 +3316,14 @@ fn build_events(scripts: &[EventScript], epoch: u64) -> RuntimeResult<Vec<Sessio
 
 #[async_trait]
 impl RuntimeAdapter for ScriptedFakeRuntime {
+    fn validate_launch_route(
+        &self,
+        route: &kontor_core::launch_route::ResolvedRoute,
+    ) -> RuntimeResult<()> {
+        route.validate()?;
+        Ok(())
+    }
+
     fn validate_consultation_model_rung(
         &self,
         rung: &ModelRung,
@@ -4217,6 +4320,81 @@ impl RuntimeAdapter for ScriptedFakeRuntime {
         outcome
     }
 
+    async fn launch_attempt(
+        &self,
+        request: &LaunchRequest,
+        gate: Option<&crate::adapter::LaunchAttemptGate<'_>>,
+    ) -> RuntimeResult<LaunchOutcome> {
+        // Only an opted-in create is a simulated frame; every other launch
+        // ignores the gate and leaves the caller's record unclaimed.
+        let attempt = {
+            let state = self.lock();
+            (state.frame_delivery
+                && request.expected_existing_native_id().is_none()
+                && !state.unlaunchable.contains(request.role_slot_id().as_str()))
+            .then(|| {
+                let digest = |text: String| kontor_core::id::ContentHash::of(text.as_bytes());
+                crate::adapter::LaunchAttempt {
+                    binding_id: request.binding_id(),
+                    keyed: false,
+                    generation: state.generation,
+                    intent_digest: digest(format!("intent:{}", request.agent_run_id())),
+                    prompt_digest: digest(format!("prompt:{}", request.binding_id())),
+                    context_digest: digest(format!(
+                        "context:{}:{}",
+                        request.team_run_id(),
+                        request.role_slot_id().as_str()
+                    )),
+                }
+            })
+        };
+        let (Some(gate), Some(attempt)) = (gate, attempt) else {
+            return self.launch(request).await;
+        };
+        gate(&attempt)?;
+        let outcome = self.launch(request).await?;
+        if std::mem::take(&mut self.lock().lost_frame_reply) {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "the simulated frame made its session and its reply was lost",
+            });
+        }
+        Ok(outcome)
+    }
+
+    async fn lookup_launch_attempt(
+        &self,
+        _team_run_id: kontor_core::id::TeamRunId,
+        agent_run_id: kontor_core::id::AgentRunId,
+        _role_slot_id: &kontor_core::id::RoleSlotId,
+        attempt: &crate::adapter::LaunchAttempt,
+    ) -> RuntimeResult<kontor_core::state::NativeRuntimeIdentity> {
+        let state = self.lock();
+        if !state.frame_delivery {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "this runtime cannot read a recorded launch attempt back passively, so it stays unresolved",
+            });
+        }
+        // The simulated passive read: the run's sole session, under the
+        // attempt's own binding, or nothing proved.
+        let mut seats = state
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.agent_run_id == agent_run_id);
+        if let (Some((native, session)), None) = (seats.next(), seats.next())
+            && session.binding_id == attempt.binding_id
+        {
+            return Ok(kontor_core::state::NativeRuntimeIdentity {
+                runtime_kind: state.runtime_kind.clone(),
+                host: state.host.clone(),
+                generation: attempt.generation,
+                native_id: kontor_core::id::ExternalId::parse(native.as_str())?,
+            });
+        }
+        Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: "the simulated plane does not prove the recorded attempt's sole session",
+        })
+    }
+
     async fn launch_consultation(
         &self,
         request: &ConsultationLaunchRequest,
@@ -4281,9 +4459,20 @@ impl RuntimeAdapter for ScriptedFakeRuntime {
         state
             .calls
             .push(AdapterCall::LaunchConsultation(request.seat_binding_id));
+        let launch_route = request
+            .resolved_route
+            .clone()
+            .map(kontor_core::launch_route::StoredLaunchRoute::resolved)
+            .transpose()?
+            .unwrap_or_else(|| request.model_rung.clone().into());
+        if state.consultations.contains_key(&request.seat_binding_id)
+            && state.consultation_routes.get(&request.seat_binding_id) != Some(&launch_route)
+        {
+            return Err(RuntimeError::CorrelationFailed);
+        }
         state
             .consultation_routes
-            .insert(request.seat_binding_id, request.model_rung.clone());
+            .insert(request.seat_binding_id, launch_route);
         state.consultation_route_provenances.insert(
             request.seat_binding_id,
             request.route_provenance.source.as_str(),
@@ -4553,7 +4742,17 @@ impl RuntimeAdapter for ScriptedFakeRuntime {
             },
         )?;
         if held.identity != request.identity
-            || state.consultation_routes.get(&request.seat_binding_id) != Some(&request.model_rung)
+            || state
+                .consultation_routes
+                .get(&request.seat_binding_id)
+                .map(kontor_core::launch_route::StoredLaunchRoute::canonical_rung)
+                .as_ref()
+                != Some(&request.model_rung)
+            || state
+                .consultation_routes
+                .get(&request.seat_binding_id)
+                .and_then(kontor_core::launch_route::StoredLaunchRoute::frozen)
+                != request.resolved_route.as_ref()
         {
             return Err(RuntimeError::CorrelationFailed);
         }
@@ -4725,6 +4924,7 @@ impl RuntimeAdapter for ScriptedFakeRuntime {
         if let Some(extra) = state.extra_hosted_carriers.get(&request.seat_binding_id) {
             carriers.extend(extra.iter().cloned());
         }
+        carriers.retain(|carrier| !state.hosted_census_omitted.contains(&carrier.native_id));
         Ok(HostedSeatCensus {
             carriers,
             observed_at: request.requested_at,
@@ -4813,6 +5013,18 @@ impl RuntimeAdapter for ScriptedFakeRuntime {
             .get(&request.claimant_native_id)
             .cloned()
             .ok_or(RuntimeError::CorrelationFailed)?;
+        let model_rung = if let Some(route) = &request.resolved_route {
+            route.validate()?;
+            if model_rung.provider.0 != route.native_alias
+                || model_rung.model.0 != route.route_model_id
+                || model_rung.effort != route.canonical_effort
+            {
+                return Err(RuntimeError::CorrelationFailed);
+            }
+            route.canonical_rung()
+        } else {
+            model_rung
+        };
         let current = state.hosted_seats.get(&request.seat_binding_id).cloned();
         let predecessor = request.expected_predecessor.clone();
         match (&current, &predecessor) {
@@ -6322,6 +6534,7 @@ mod retitle_seat_generation_tests {
             .expect("the native refusal is recorded");
         let observation = runtime
             .inspect(&InspectRequest {
+                resolved_route: None,
                 binding: snapshot.clone(),
                 requested_at: observed_at,
             })
@@ -6449,6 +6662,7 @@ mod retitle_seat_generation_tests {
             },
         );
         let request = HostedSeatInspectRequest {
+            resolved_route: None,
             seat_binding_id,
             identity: identity.clone(),
             model_rung: ModelRung {
@@ -6482,6 +6696,7 @@ mod retitle_seat_generation_tests {
         );
         runtime
             .retire_hosted_seat(&HostedSeatRetireRequest {
+                resolved_route: None,
                 placement: None,
                 seat_binding_id: request.seat_binding_id,
                 identity: request.identity.clone(),
@@ -6506,6 +6721,7 @@ mod retitle_seat_generation_tests {
         );
         runtime
             .retire_hosted_seat(&HostedSeatRetireRequest {
+                resolved_route: None,
                 placement: None,
                 seat_binding_id: request.seat_binding_id,
                 identity: request.identity.clone(),
@@ -6541,6 +6757,7 @@ mod retitle_seat_generation_tests {
             },
         );
         let request = HostedSeatMessageRequest {
+            resolved_route: None,
             seat_binding_id,
             identity: predecessor.clone(),
             message_id: MessageId::parse("0193f000-0000-7000-8000-000000000070")
@@ -6585,6 +6802,7 @@ mod retitle_seat_generation_tests {
             },
         );
         let successor_request = HostedSeatMessageRequest {
+            resolved_route: None,
             identity: successor,
             ..request.clone()
         };

@@ -262,6 +262,70 @@ const FLEET_PLANNING_PAIR: &[FieldSpec] = &[field(
     "Exactly two members, seat-a then seat-b.",
 )];
 
+/// One route observation of single-mode route health (`kontor_fleet_policy_resolve`).
+const FLEET_ROUTE_OBSERVATION: &[FieldSpec] = &[
+    field(
+        "account",
+        ArgType::Text,
+        "The account alias the route runs on.",
+    ),
+    field("model", ArgType::Text, "The provider-native model id."),
+    optional_field(
+        "effort",
+        ArgType::Enum(&[
+            "off",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "ultracode",
+        ]),
+        "The raw effort; omitted when the route exposes no lever.",
+    ),
+    optional_field(
+        "mode",
+        ArgType::Text,
+        "The permission mode the read holds for; omitted when it is not mode-specific.",
+    ),
+    field(
+        "state",
+        ArgType::Enum(&["available", "unavailable", "unknown"]),
+        "What the read said. Only available admits the route.",
+    ),
+    field("observed_at", ArgType::Timestamp, "When the read was made."),
+    field(
+        "revision",
+        ArgType::Text,
+        "The host evidence the read came from.",
+    ),
+];
+
+/// Single-mode positive route health (`kontor_fleet_policy_resolve`).
+const FLEET_ROUTE_HEALTH: &[FieldSpec] = &[
+    field(
+        "as_of",
+        ArgType::Timestamp,
+        "The instant the selection is judged at; stated so the receipt reproduces.",
+    ),
+    field(
+        "max_age_seconds",
+        ArgType::U32,
+        "How old an observation may be at as_of and still count, 1 to 3600.",
+    ),
+    optional_field(
+        "mode",
+        ArgType::Text,
+        "The permission mode the seat keeps; only observations of it count.",
+    ),
+    field(
+        "observations",
+        ArgType::ObjectArray(FLEET_ROUTE_OBSERVATION),
+        "At most one per route. A route with none, several, an unknown, stale or later-dated one is passed over.",
+    ),
+];
+
 /// The exact published planning pair document an invocation pins.
 const PLANNING_PAIR_PROFILE_REF: &[FieldSpec] = &[
     field(
@@ -602,7 +666,7 @@ const EPIC_EXECUTION_SCOPE: &[FieldSpec] = &[
     field(
         "external_epic_key",
         ArgType::ExternalId,
-        "The external tracker key, such as `ASMA-7869`.",
+        "The confirmed external tracker key.",
     ),
     field(
         "short_title",
@@ -1015,6 +1079,11 @@ pub static SERVE_PROFILES: &[ServeProfile] = &[
             "kontor_task_get",
             "kontor_run_get",
             "kontor_realm_get",
+            "kontor_work_catalog_status",
+            "kontor_work_catalog_sources",
+            "kontor_work_catalog_entries",
+            "kontor_work_catalog_native_status",
+            "kontor_work_catalog_native_inventory",
             "kontor_code_help_get",
             "kontor_intake_receipt_get",
             "kontor_ticket_comments_list",
@@ -1071,6 +1140,11 @@ pub static SERVE_PROFILES: &[ServeProfile] = &[
     ServeProfile {
         name: "leadership",
         tools: &[
+            "kontor_work_catalog_status",
+            "kontor_work_catalog_sources",
+            "kontor_work_catalog_entries",
+            "kontor_work_catalog_native_status",
+            "kontor_work_catalog_native_inventory",
             "kontor_completion_get",
             "kontor_completion_remediate",
             "kontor_open_questions_list",
@@ -1502,6 +1576,120 @@ pub static REGISTRY: &[ToolSpec] = &[
         kind: OpKind::Read,
         args: &[],
         about: "This realm's identity, locality and freshness.",
+    },
+    // TASK-004: the host-local observational catalog. These are reads only and
+    // never reach a runtime, a store write or the governed model catalog at
+    // `/v1/catalog`.
+    ToolSpec {
+        name: "kontor_work_catalog_status",
+        tier: CallerTier::Observer,
+        execution: Execution::Http {
+            method: Method::Get,
+            path: "/v1/work-catalog/status",
+        },
+        kind: OpKind::Read,
+        args: &[],
+        about: "The plan catalog's generation, coverage, errors and conflicts.",
+    },
+    ToolSpec {
+        name: "kontor_work_catalog_sources",
+        tier: CallerTier::Observer,
+        execution: Execution::Http {
+            method: Method::Get,
+            path: "/v1/work-catalog/sources",
+        },
+        kind: OpKind::Read,
+        args: &[],
+        about: "Per-source freshness, coverage, errors, retry deadlines and conflicts across plan, Jira and native observations.",
+    },
+    ToolSpec {
+        name: "kontor_work_catalog_entries",
+        tier: CallerTier::Observer,
+        execution: Execution::Http {
+            method: Method::Get,
+            path: "/v1/work-catalog/entries",
+        },
+        kind: OpKind::Read,
+        args: &[
+            opt(
+                "kind",
+                Place::Query,
+                ArgType::Enum(&["plan", "execution_unit"]),
+                "Only this entry kind.",
+            ),
+            opt(
+                "scope",
+                Place::Query,
+                ArgType::Text,
+                "A repository id, root, path prefix, logical plan id or workstream key.",
+            ),
+            opt(
+                "include_removed",
+                Place::Query,
+                ArgType::Bool,
+                "Include tombstoned entries.",
+            ),
+            opt(
+                "limit",
+                Place::Query,
+                ArgType::U32,
+                "Maximum entries per page.",
+            ),
+            opt(
+                "cursor",
+                Place::Query,
+                ArgType::Text,
+                "A continuation from the prior page; it may not cross catalog generations.",
+            ),
+        ],
+        about: "One generation-consistent page of catalog entries.",
+    },
+    ToolSpec {
+        name: "kontor_work_catalog_native_status",
+        tier: CallerTier::Observer,
+        execution: Execution::Http {
+            method: Method::Get,
+            path: "/v1/work-catalog/native/status",
+        },
+        kind: OpKind::Read,
+        args: &[],
+        about: "The native Paseo census's generation, per-runtime coverage and retry deadline.",
+    },
+    ToolSpec {
+        name: "kontor_work_catalog_native_inventory",
+        tier: CallerTier::Observer,
+        execution: Execution::Http {
+            method: Method::Get,
+            path: "/v1/work-catalog/native/inventory",
+        },
+        kind: OpKind::Read,
+        args: &[
+            opt(
+                "include_removed",
+                Place::Query,
+                ArgType::Bool,
+                "Include observations removed at the active generation.",
+            ),
+            opt(
+                "instance",
+                Place::Query,
+                ArgType::Text,
+                "Only this stable runtime instance.",
+            ),
+            opt(
+                "limit",
+                Place::Query,
+                ArgType::U32,
+                "Maximum rows per collection.",
+            ),
+            opt(
+                "cursor",
+                Place::Query,
+                ArgType::Text,
+                "A continuation from the prior page; it may not cross native generations.",
+            ),
+        ],
+        about: "One generation-consistent native inventory of projects, workspaces and sessions.",
     },
     ToolSpec {
         name: "kontor_run_get",
@@ -2189,6 +2377,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 ArgType::ProjectId,
                 "The owning project.",
             ),
+            opt(
+                "expected_operational_domain_bundle_hash",
+                Place::Body,
+                ArgType::Text,
+                "The operational-domain bundle hash the caller read; a different selected or pinned domain is refused.",
+            ),
             req(
                 "expected_revision",
                 Place::Body,
@@ -2274,6 +2468,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 "The owning project.",
             ),
             IDEMPOTENCY,
+            opt(
+                "expected_operational_domain_bundle_hash",
+                Place::Body,
+                ArgType::Text,
+                "The operational-domain bundle hash the caller read; a different selected or pinned domain is refused.",
+            ),
             req(
                 "expected_revision",
                 Place::Body,
@@ -6873,6 +7073,18 @@ pub static REGISTRY: &[ToolSpec] = &[
                 "Single mode: the canonical binding team/<template>/<slot>, committee/<template>/<seat>, advisor/<profile> or leadership/<core-team-revision-hash>/<role-slot-id>. Exactly one of binding_key, allocation and planning_pair.",
             ),
             opt(
+                "pending_role",
+                Place::Body,
+                ArgType::Text,
+                "Pre-start mode, opt-in, with binding_key: the value stdin reads one pending role intent (at most 128 KiB of JSON, carrying its own positive route evidence) from standard input and answers a proposal that never authorizes a start. Refuses allocation, planning_pair and route_health.",
+            ),
+            opt(
+                "named_chain",
+                Place::Body,
+                ArgType::Text,
+                "Named chain preview, opt-in and alone. The value stdin reads one request from standard input (at most 2 MiB of JSON: the base policy, overlay, durable seat declaration, host and runtime matrix, each as its own exact YAML beside its lowercase SHA-256 pin, and route evidence) and answers a first-step proposal for one declared durable LSA seat. The value fleet-order-v1 reads the same request with per-route evidence, and walks the whole chain in policy order under the per-domain rules the seat's declaration row selects. Either answer is a proposal that never authorizes a start and verifies no effective placement. Refuses every other argument and reads no activation.",
+            ),
+            opt(
                 "unavailable_accounts",
                 Place::Body,
                 ArgType::TextArray,
@@ -6883,6 +7095,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 Place::Body,
                 ArgType::TextArray,
                 "Single mode only: vendors the seat must avoid, such as the vendor of the seat it must be independent of.",
+            ),
+            opt(
+                "route_health",
+                Place::Body,
+                ArgType::Object(FLEET_ROUTE_HEALTH),
+                "Single mode only: positive per-route health as observed by the caller. When stated, a route is eligible only on one fresh available observation of its account, model, effort and mode; empty exclusions are not availability.",
             ),
             opt(
                 "allocation",
@@ -6898,6 +7116,67 @@ pub static REGISTRY: &[ToolSpec] = &[
             ),
         ],
         about: "Resolve one binding, allocate one Committee jointly, or place one planning_pair@1 pair, against the activated fleet policy in --state-root, with no daemon: the policy's choice under the stated eligibility and its provenance. Refuses anything unverifiable; never reads fleet.yml.",
+    },
+    ToolSpec {
+        name: "kontor_provider_marker_preview",
+        tier: CallerTier::Admin,
+        execution: Execution::Http {
+            method: Method::Post,
+            path: "/v1/provider-markers:preview",
+        },
+        kind: OpKind::Read,
+        args: &[
+            req(
+                "runtime_family",
+                Place::Body,
+                ArgType::OpenKey,
+                "The runtime family key naming the configured setting.",
+            ),
+            req(
+                "provider",
+                Place::Body,
+                ArgType::OpenKey,
+                "The provider whose unavailability marker would be removed.",
+            ),
+        ],
+        about: "What removing one provider from one runtime setting's unavailable list would do. Commits nothing.",
+    },
+    ToolSpec {
+        name: "kontor_provider_marker_apply",
+        tier: CallerTier::Admin,
+        execution: Execution::Http {
+            method: Method::Post,
+            path: "/v1/provider-markers:apply",
+        },
+        kind: OpKind::Write,
+        args: &[
+            IDEMPOTENCY,
+            req(
+                "runtime_family",
+                Place::Body,
+                ArgType::OpenKey,
+                "The runtime family key naming the configured setting.",
+            ),
+            req(
+                "provider",
+                Place::Body,
+                ArgType::OpenKey,
+                "The provider whose unavailability marker is removed.",
+            ),
+            req(
+                "expected_revision",
+                Place::Body,
+                ArgType::Text,
+                "The runtime settings document revision the preview read.",
+            ),
+            req(
+                "preview_hash",
+                Place::Body,
+                ArgType::Text,
+                "The hash the preview answered with.",
+            ),
+        ],
+        about: "Remove one provider from one runtime setting's unavailable list under compare-and-swap.",
     },
     ToolSpec {
         name: "kontor_capacity_get",
@@ -7319,6 +7598,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 ArgType::Object(RUNTIME_MODEL_ROUTE),
                 "The approved provider/model/effort route for the same logical seat.",
             ),
+            opt(
+                "takeover",
+                Place::Body,
+                ArgType::Bool,
+                "Explicit operator takeover: replace an idle or failed native even on its unchanged route.",
+            ),
         ],
         about: "Preview an exact Core Team native route correction without changing identity.",
     },
@@ -7373,6 +7658,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 Place::Body,
                 ArgType::Object(RUNTIME_MODEL_ROUTE),
                 "The approved provider/model/effort route for the same logical seat.",
+            ),
+            opt(
+                "takeover",
+                Place::Body,
+                ArgType::Bool,
+                "The takeover the route preview was asked for.",
             ),
             req(
                 "preview_hash",
@@ -9738,8 +10029,8 @@ mod tests {
         // a tool to a seat's surface stays a decision rather than a side effect.
         assert_eq!(
             worker.tools.len(),
-            26,
-            "worker includes artifact recovery, question and gap reporting, and readback"
+            31,
+            "worker includes the observational catalog, artifact recovery, question and gap reporting, and readback"
         );
         assert!(worker.allows("kontor_turn_observe"));
         assert!(worker.allows("kontor_memory_search"));
@@ -9937,6 +10228,11 @@ mod tests {
         assert_eq!(
             leadership.tools,
             [
+                "kontor_work_catalog_status",
+                "kontor_work_catalog_sources",
+                "kontor_work_catalog_entries",
+                "kontor_work_catalog_native_status",
+                "kontor_work_catalog_native_inventory",
                 "kontor_completion_get",
                 "kontor_completion_remediate",
                 "kontor_open_questions_list",
@@ -9948,8 +10244,57 @@ mod tests {
         );
     }
 
+    /// TASK-004: the observer catalog reads are read-only, at observer tier,
+    /// and deliberately served to the working and leadership surfaces.
     #[test]
-    fn the_allowlist_names_two_routes_no_tool_also_claims() {
+    fn the_observer_catalog_reads_are_reads_and_served_where_expected() {
+        for (name, path) in [
+            ("kontor_work_catalog_status", "/v1/work-catalog/status"),
+            ("kontor_work_catalog_sources", "/v1/work-catalog/sources"),
+            ("kontor_work_catalog_entries", "/v1/work-catalog/entries"),
+            (
+                "kontor_work_catalog_native_status",
+                "/v1/work-catalog/native/status",
+            ),
+            (
+                "kontor_work_catalog_native_inventory",
+                "/v1/work-catalog/native/inventory",
+            ),
+        ] {
+            let tool = ToolSpec::find(name).expect("the observer catalog tool");
+            assert_eq!(tool.tier, CallerTier::Observer);
+            assert_eq!(tool.kind, OpKind::Read);
+            assert_eq!(tool.route(), Some((Method::Get, path)));
+            assert_eq!(
+                tool.args_in(Place::Header).count(),
+                0,
+                "{name} is a read, not a committed write"
+            );
+            for profile in ["worker", "leadership"] {
+                assert!(
+                    ServeProfile::find(profile)
+                        .expect("a declared profile")
+                        .allows(name),
+                    "{profile} should read the observational catalog"
+                );
+            }
+            for profile in [
+                "consultation",
+                kontor_core::planning_pair::MEMBER_SERVE_PROFILE,
+                kontor_core::planning_pair::CALLER_SERVE_PROFILE,
+            ] {
+                assert!(
+                    !ServeProfile::find(profile)
+                        .expect("a declared profile")
+                        .allows(name),
+                    "{profile} is a consultation surface, not a catalog browser"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_allowlist_names_only_routes_no_tool_also_claims() {
         assert_eq!(NON_AGENT_ROUTES.len(), 2);
         for route in NON_AGENT_ROUTES {
             assert!(

@@ -113,15 +113,14 @@ use kontor_runtime::workspace::{
 use crate::client::{PaseoCommand, PaseoRpc, PaseoTransport, ensure_frame_bounded, paseo_mode};
 use crate::mcp::{PaseoMcp, RENAME_WORKSPACE_TOOL};
 use crate::wire::{
-    MAX_DIRECTORY_PAGE, MAX_DIRECTORY_PAGES, MAX_HISTORY_PAGE, MAX_MESSAGE_BYTES,
-    PASEO_APP_VERSION, PaseoAgent, PaseoAgentAnswer, PaseoAgentPage, PaseoAgentStatus,
-    PaseoCliAgentReloaded, PaseoCliAgentStarted, PaseoCliAgentUpdated, PaseoCliArchived,
-    PaseoCliStopped, PaseoCliWorkspaceCreated, PaseoDirection, PaseoPermissionResolved,
-    PaseoProject, PaseoProjectAdded, PaseoProjectList, PaseoProjectRenamed, PaseoProjection,
-    PaseoSendAccepted, PaseoServerInfo, PaseoStreamFrame, PaseoSubscriptionAck,
-    PaseoTimelineCursor, PaseoTimelineEntry, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceKind,
-    PaseoWorkspacePage, covers_window, expand_to_sequences, label, normalize_entry,
-    stream_permission_external_id,
+    MAX_DIRECTORY_PAGE, MAX_DIRECTORY_PAGES, MAX_HISTORY_PAGE, MAX_MESSAGE_BYTES, PaseoAgent,
+    PaseoAgentAnswer, PaseoAgentPage, PaseoAgentStatus, PaseoCliAgentReloaded,
+    PaseoCliAgentStarted, PaseoCliAgentUpdated, PaseoCliArchived, PaseoCliStopped,
+    PaseoCliWorkspaceCreated, PaseoDirection, PaseoPermissionResolved, PaseoProject,
+    PaseoProjectAdded, PaseoProjectList, PaseoProjectRenamed, PaseoProjection, PaseoSendAccepted,
+    PaseoServerInfo, PaseoStreamFrame, PaseoSubscriptionAck, PaseoTimelineCursor,
+    PaseoTimelineEntry, PaseoTimelinePage, PaseoWorkspace, PaseoWorkspaceKind, PaseoWorkspacePage,
+    covers_window, expand_to_sequences, label, normalize_entry, stream_permission_external_id,
 };
 
 /// Map this plane's wire vocabulary onto the runtime-neutral container shape.
@@ -1031,6 +1030,229 @@ const PROVIDER_ORIGIN_ITEM_TYPES: &[&str] = &["assistant_message"];
 /// The native item type that ends one turn and begins the next.
 const TURN_BOUNDARY_ITEM_TYPE: &str = "user_message";
 
+/// Whether one page of a first-turn walk runs in native order, so that its
+/// array position may stand for chronology. Every entry counts, user or not:
+/// each spans an ordered range and meets the next with neither a hole nor an
+/// overlap, the page's cursors sit at its first and last sequence in its own
+/// epoch, and a page read before `before` ends exactly where that newer page
+/// began. The tail read must leave nothing newer unread, and only a whole
+/// history may be empty: an empty older page, or an empty tail that claims
+/// older content, could hide the very turns it stands for.
+fn in_native_order(page: &PaseoTimelinePage, before: Option<&PaseoTimelineCursor>) -> bool {
+    if before.is_none() && page.has_newer {
+        return false;
+    }
+    let (Some(first), Some(last)) = (page.entries.first(), page.entries.last()) else {
+        return before.is_none() && !page.has_older;
+    };
+    let at = |cursor: Option<&PaseoTimelineCursor>, seq: u64| {
+        cursor.is_none_or(|cursor| cursor.epoch == page.epoch && cursor.seq == seq)
+    };
+    page.entries
+        .iter()
+        .all(|entry| entry.seq_start <= entry.seq_end)
+        && page
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].seq_end.checked_add(1) == Some(pair[1].seq_start))
+        && at(page.start_cursor.as_ref(), first.seq_start)
+        && at(page.end_cursor.as_ref(), last.seq_end)
+        && before.is_none_or(|before| last.seq_end.checked_add(1) == Some(before.seq))
+}
+
+/// Why a first-turn walk refuses a response that is not the canonical
+/// projection.
+const FIRST_TURN_NOT_CANONICAL: &str =
+    "the timeline did not answer in the canonical projection, so this first turn cannot be proved";
+
+/// Why a first-turn walk refuses a page numbered apart from the walk's first.
+const FIRST_TURN_RENUMBERED: &str =
+    "the timeline was renumbered mid-scan, so these pages are not one transcript";
+
+/// Why a first-turn walk refuses pages that do not read as one ordered history.
+const FIRST_TURN_OUT_OF_ORDER: &str = "the timeline does not read as one contiguous, ordered history back from its tail, so this first turn cannot be proved";
+
+/// Why a first-turn walk refuses a page that claims older content but names
+/// no start, the only cursor onward to it.
+const FIRST_TURN_NO_ONWARD: &str =
+    "the timeline offers no cursor onward, so this first turn cannot be proved";
+
+/// Whether one raw page of a first-turn walk, exactly as the daemon sent it,
+/// is the canonical projection and agrees with the native window its own
+/// cursors name. Reconstruction keeps only the first page's projection and
+/// replaces a folded page's cursors with computed ones, so this runs on every
+/// page a read is built from, its hole fills included, before either can
+/// erase a contradiction.
+///
+/// The window is Paseo's own. A tail ends at the last sequence any entry
+/// reaches, which may be an earlier anchor's; a page read before `before` ends
+/// one sequence short of it, even where that position is a hole an older
+/// anchor fills. Entries are anchored at their first sequence in strictly
+/// ascending order, the first anchor is where the page starts, and no anchor
+/// lies past where it ends, although an anchored entry may reach beyond it.
+/// Either cursor may be absent, except the start of a page claiming older
+/// content, which is the only way onward. `epoch` is the numbering the walk
+/// has fixed, if any. An empty page is never rebuilt, so the walk judges it as
+/// sent.
+///
+/// # Errors
+/// [`RuntimeError::DeliveryConfirmationUnknown`] when the page is not the
+/// canonical projection or is renumbered, a cursor is in another epoch or off
+/// the window, the anchors are out of order or past its end, or a page
+/// claiming older content names no start.
+fn first_turn_window(
+    page: &PaseoTimelinePage,
+    before: Option<&PaseoTimelineCursor>,
+    epoch: Option<&str>,
+) -> RuntimeResult<()> {
+    // Merging a fill keeps only the first page's projection, so each response
+    // is held to canonical as sent, before an empty page returns early.
+    if page.projection != PaseoProjection::Canonical {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_NOT_CANONICAL,
+        });
+    }
+    if epoch.is_some_and(|epoch| epoch != page.epoch) {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_RENUMBERED,
+        });
+    }
+    let entries = &page.entries;
+    let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+        return Ok(());
+    };
+    let end = match before {
+        None => entries.iter().map(|entry| entry.seq_end).max(),
+        Some(before) => before.seq.checked_sub(1),
+    };
+    let at = |cursor: Option<&PaseoTimelineCursor>, seq: Option<u64>| {
+        cursor.is_none_or(|cursor| cursor.epoch == page.epoch && Some(cursor.seq) == seq)
+    };
+    let anchored = entries.iter().all(|entry| entry.seq_start <= entry.seq_end)
+        && entries
+            .windows(2)
+            .all(|pair| pair[0].seq_start < pair[1].seq_start)
+        && end.is_some_and(|end| last.seq_start <= end);
+    if !anchored
+        || !at(page.start_cursor.as_ref(), Some(first.seq_start))
+        || !at(page.end_cursor.as_ref(), end)
+    {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_OUT_OF_ORDER,
+        });
+    }
+    if page.has_older && page.start_cursor.is_none() {
+        return Err(RuntimeError::DeliveryConfirmationUnknown {
+            rule: FIRST_TURN_NO_ONWARD,
+        });
+    }
+    Ok(())
+}
+
+/// What a canonical walk that reached the origin says about a launch's first
+/// turn. `turns` are the timeline's user turns newest first, each as whether it
+/// carries the launch's message id and whether it carries the exact prompt the
+/// create sent. Only a single original turn that is also the oldest user turn
+/// and carries that prompt proves it; later ordinary turns change nothing.
+fn first_turn_verdict(turns: &[(bool, bool)]) -> RuntimeResult<()> {
+    let originals = turns.iter().filter(|(original, _)| *original).count();
+    let rule = match (originals, turns.last()) {
+        (1, Some((true, true))) => return Ok(()),
+        (0, _) => {
+            "this launch's first turn is not on the agent's timeline; it was created but never told anything"
+        }
+        (1, Some((true, false))) => {
+            "the user turn carrying this launch's message id does not carry its exact prompt, so it cannot be proved this launch's own"
+        }
+        (1, _) => {
+            "another user turn precedes this launch's message on the agent's timeline, so it was not this agent's first turn"
+        }
+        _ => {
+            "this launch's message id is on more than one user turn, so its first turn is ambiguous"
+        }
+    };
+    Err(RuntimeError::DeliveryConfirmationUnknown { rule })
+}
+
+/// The resource kind a delivery creation is journaled as.
+const CREATION_KIND: &str = "agent";
+
+/// The refusal of a create whose answer came back but did not resolve.
+const UNUSABLE_CREATE_ANSWER: &str = "the create was sent and its answer was refused, misrouted, of another type or not a valid frame; it is held, never settled by another read or a second create";
+
+/// Whether a keyed create's answer states something that contradicts binding
+/// this launch: an error, a failed or unconfirmable outcome, or a key, kind or
+/// native that is not this launch's. Such an answer is held as it stands; no
+/// later read may override it.
+fn keyed_answer_conflicts(
+    answer: &crate::wire::PaseoAgentCreateAnswer,
+    delivery: &crate::client::DeliveryCreateRequest,
+) -> bool {
+    let key = delivery.idempotency_key.as_deref();
+    let foreign_agent = answer
+        .agent
+        .as_ref()
+        .is_some_and(|agent| !is_keyed_native(delivery, agent));
+    let conflicting_creation = answer.creation.as_ref().is_some_and(|creation| {
+        let named = creation.agent_id.as_deref();
+        creation.error.is_some()
+            || creation.outcome_unknown
+            || creation.phase == crate::wire::PaseoCreationSnapshot::FAILED
+            || key.is_some_and(|key| {
+                creation.kind != CREATION_KIND
+                    || creation.idempotency_key != key
+                    || named.is_some_and(|named| named != key)
+            })
+            || named
+                .zip(answer.agent.as_ref())
+                .is_some_and(|(named, agent)| named != agent.id)
+    });
+    answer.error.is_some() || foreign_agent || conflicting_creation
+}
+
+/// The native a durable creation snapshot proves for `key`: a completed,
+/// error-free record of this key and resource kind that names the native the
+/// key claims. Anything else proves nothing.
+fn trusted_creation<'a>(
+    snapshot: &'a crate::wire::PaseoCreationSnapshot,
+    key: &str,
+) -> Option<&'a str> {
+    snapshot.completed_agent_id().filter(|agent_id| {
+        snapshot.error.is_none()
+            && snapshot.kind == CREATION_KIND
+            && snapshot.idempotency_key == key
+            && *agent_id == key
+    })
+}
+
+/// Whether `agent` can be the native a delivery create claims.
+///
+/// A keyed create supplies the native id it journals under its launch key
+/// (the 0.11.2 contract pins the two as one value), so an agent under any
+/// other id is not its effect, whatever labels it carries. An unkeyed create
+/// names no native in advance.
+fn is_keyed_native(delivery: &crate::client::DeliveryCreateRequest, agent: &PaseoAgent) -> bool {
+    delivery
+        .idempotency_key
+        .as_ref()
+        .is_none_or(|key| agent.id == *key)
+}
+
+/// A failure to settle a delivery effect that may already exist.
+///
+/// It keeps the seat claim as an unknown outcome, and a precise unknown
+/// refusal is kept as it is. Used only where an effect may exist, never to
+/// mask a refusal before an attempt.
+fn unsettled(error: RuntimeError, rule: &'static str) -> RuntimeError {
+    match error {
+        unknown @ RuntimeError::DeliveryConfirmationUnknown { .. } => unknown,
+        other => {
+            tracing::warn!(error = %other, rule, "a read that would settle a delivery did not prove it");
+            RuntimeError::DeliveryConfirmationUnknown { rule }
+        }
+    }
+}
+
 /// The most timeline items one refusal probe reads.
 ///
 /// A transport bound, not a content bound. It caps the page; it never truncates
@@ -1104,6 +1326,38 @@ fn within(cwd: &str, root: &WorkspaceRoot) -> bool {
         }
     }
 }
+
+/// Whether an exact readback proves a replaced predecessor no longer executes.
+///
+/// Paseo writes `archivedAt` before it closes the runtime, and records a
+/// running turn as idle while doing so; a failed close leaves the stamp beside
+/// a live runtime. So the stamp alone proves nothing. After this operation's
+/// own archive acknowledgement — which Paseo sends only once the close
+/// succeeded — the readback must still be archived, not working and not
+/// waiting on a permission. An archive this operation did not perform (a lost
+/// acknowledgement, an operator's manual archive) is evidence only with the
+/// `closed` status a successful close persists. A host that never reports
+/// `closed` for an archived agent therefore blocks the replacement; it never
+/// proceeds on the stamp.
+fn retired_without_execution(agent: &PaseoAgent, acknowledged: bool) -> bool {
+    agent.is_archived()
+        && agent.pending_permissions.is_empty()
+        && if acknowledged {
+            !matches!(
+                agent.status,
+                PaseoAgentStatus::Running
+                    | PaseoAgentStatus::Initializing
+                    | PaseoAgentStatus::Unknown
+            )
+        } else {
+            matches!(agent.status, PaseoAgentStatus::Closed)
+        }
+}
+
+/// The refusal for an archive [`retired_without_execution`] does not accept.
+const ARCHIVE_WITHOUT_CLOSE: RuntimeError = RuntimeError::ReplacementNotEvidenced {
+    rule: "the predecessor reads back unarchived, without a closed runtime, working or waiting on a permission",
+};
 
 fn provider_originated(item_type: &str) -> bool {
     PROVIDER_ORIGIN_ITEM_TYPES.contains(&item_type)
@@ -1195,6 +1449,28 @@ impl PaseoAdapter {
             });
         }
         Ok(())
+    }
+
+    fn ensure_frozen_provider_available(
+        &self,
+        canonical: &ModelRung,
+        route: Option<&kontor_core::launch_route::ResolvedRoute>,
+    ) -> RuntimeResult<()> {
+        crate::launch_route::validate(canonical, route)?;
+        if route.is_some_and(|route| {
+            self.config
+                .unavailable_providers
+                .contains(&route.native_alias)
+                || self
+                    .config
+                    .unavailable_providers
+                    .contains(&route.route_provider)
+        }) {
+            return Err(RuntimeError::ProviderUnavailable {
+                provider: canonical.provider.0.clone(),
+            });
+        }
+        self.ensure_provider_available(&canonical.provider.0)
     }
 
     /// Build an adapter for `config` over `transport`, rehydrated from
@@ -1476,6 +1752,146 @@ impl PaseoAdapter {
             generation,
             native_id,
         }
+    }
+
+    /// The identity labels a launch attempt's context digest covers, exactly as
+    /// `labels` carries them; every one is required.
+    fn attempt_labels(
+        labels: &BTreeMap<String, String>,
+    ) -> RuntimeResult<BTreeMap<String, String>> {
+        const KEYS: [&str; 9] = [
+            label::AGENT_RUN,
+            label::TEAM_RUN,
+            label::ROLE,
+            label::ROLE_SLOT,
+            label::PROJECT_ID,
+            label::TICKET,
+            label::WORKSPACE_ID,
+            label::WORKTREE,
+            label::LAUNCH_INTENT,
+        ];
+        KEYS.iter()
+            .map(|key| {
+                let value = labels.get(*key).ok_or(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "a launch attempt's identity labels are incomplete, so it is not proved",
+                })?;
+                Ok(((*key).to_owned(), value.clone()))
+            })
+            .collect()
+    }
+
+    /// The digest of the host, runtime, generation, native project, workspace
+    /// and identity labels one launch attempt is placed under.
+    fn attempt_context(
+        &self,
+        generation: u64,
+        project_id: &str,
+        workspace_id: &str,
+        labels: &BTreeMap<String, String>,
+    ) -> ContentHash {
+        let context = serde_json::json!({
+            "host": self.config.host_key,
+            "runtime_kind": self.config.runtime_kind.as_str(),
+            "generation": generation,
+            "project": project_id,
+            "workspace": workspace_id,
+            "labels": labels,
+        });
+        ContentHash::of(context.to_string().as_bytes())
+    }
+
+    /// The digest-only identity of the frame `delivery` is about to send for
+    /// `request`, once that frame is proved to carry exactly this launch's
+    /// binding, message id, key, workspace and identity labels.
+    fn launch_attempt_of(
+        &self,
+        request: &LaunchRequest,
+        delivery: &crate::client::DeliveryCreateRequest,
+        generation: u64,
+        project_id: &str,
+        workspace_id: &str,
+    ) -> RuntimeResult<kontor_runtime::adapter::LaunchAttempt> {
+        let binding = request.binding_id().to_string();
+        let message = &delivery.rpc.message;
+        let text = |key: &str| message.get(key).and_then(serde_json::Value::as_str);
+        let keyed = delivery.idempotency_key.is_some();
+        let mut wanted = self.slot_labels(request.team_run_id(), request.role_slot_id());
+        wanted.insert(
+            label::AGENT_RUN.to_owned(),
+            CorrelationLabel::for_run(request.agent_run_id()).to_string(),
+        );
+        wanted.insert(label::WORKSPACE_ID.to_owned(), workspace_id.to_owned());
+        wanted.insert(
+            label::LAUNCH_INTENT.to_owned(),
+            delivery.intent_digest.clone(),
+        );
+        let exact = delivery.client_message_id == binding
+            && text("clientMessageId") == Some(binding.as_str())
+            && text("workspaceId") == Some(workspace_id)
+            && message.get("labels") == Some(&serde_json::json!(delivery.labels))
+            && wanted
+                .iter()
+                .all(|(key, value)| delivery.labels.get(key) == Some(value))
+            && (!keyed
+                || (delivery.idempotency_key.as_deref() == Some(binding.as_str())
+                    && text("idempotencyKey") == Some(binding.as_str())
+                    && text("agentId") == Some(binding.as_str())));
+        let (true, Some(prompt)) = (exact, text("initialPrompt")) else {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "the frame about to be sent does not carry exactly this launch's identity, so it is not sent",
+            });
+        };
+        Ok(kontor_runtime::adapter::LaunchAttempt {
+            binding_id: request.binding_id(),
+            keyed,
+            generation,
+            intent_digest: ContentHash::parse(&delivery.intent_digest)?,
+            prompt_digest: crate::wire::body_digest(prompt),
+            context_digest: self.attempt_context(
+                generation,
+                project_id,
+                workspace_id,
+                &Self::attempt_labels(&delivery.labels)?,
+            ),
+        })
+    }
+
+    /// The native project of the one workspace `workspace_id` names, read
+    /// passively and held to the placement rules a launch is held to: exactly
+    /// one row across every project, in its own project, at the pinned
+    /// worktree, a registered worktree and not one Paseo provisioned itself.
+    /// The project binding it is judged against is ephemeral: nothing is
+    /// settled into this adapter, and no account or quota is read.
+    async fn verified_workspace_project(
+        &self,
+        workspace_id: &str,
+        sent: &BTreeMap<String, String>,
+    ) -> RuntimeResult<ExternalId> {
+        let mut found = Vec::new();
+        for project in self.fetch_projects().await? {
+            for workspace in self.fetch_workspaces(&project.id).await? {
+                if workspace.id == workspace_id && workspace.project_id == project.id {
+                    found.push((project.id.clone(), project.display_name.clone(), workspace));
+                }
+            }
+        }
+        let mut found = found.into_iter();
+        let (Some((project_id, observed_name, workspace)), None) = (found.next(), found.next())
+        else {
+            return Err(RuntimeError::WorkspaceMismatch {
+                rule: "the recorded attempt's workspace is not exactly one native workspace",
+            });
+        };
+        let pinned = |key: &str| sent.get(key).ok_or(RuntimeError::CorrelationFailed);
+        let binding = PaseoProjectBinding {
+            mini_project_id: ExternalId::parse(pinned(label::PROJECT_ID)?)?,
+            host_key: self.config.host_key.clone(),
+            project_id: ExternalId::parse(&project_id)?,
+            observed_name,
+        };
+        let expected_root = WorkspaceRoot::parse(pinned(label::WORKTREE)?)?;
+        self.verify_workspace_placement(&workspace, &binding, &expected_root)?;
+        Ok(binding.project_id)
     }
 
     /// Refuse an operation this plane cannot perform, before anything is
@@ -2211,7 +2627,13 @@ impl PaseoAdapter {
             return Err(RuntimeError::CorrelationFailed);
         }
         if !agent.is_archived() {
-            Self::verify_agent_route(&agent, &request.model_rung, request.autonomy)?;
+            Self::verify_frozen_agent_route(
+                &agent,
+                &request.model_rung,
+                None,
+                request.autonomy,
+                request.resolved_route.as_ref(),
+            )?;
         }
         Ok(Some(agent))
     }
@@ -2763,13 +3185,25 @@ impl PaseoAdapter {
         Ok(())
     }
 
-    fn verify_agent_route_with_mode(
+    fn verify_frozen_agent_route(
         agent: &PaseoAgent,
         requested: &ModelRung,
         consultation_provenance: Option<&ConsultationRouteProvenance>,
         autonomy: SeatAutonomy,
+        resolved_route: Option<&kontor_core::launch_route::ResolvedRoute>,
     ) -> RuntimeResult<()> {
-        if agent.provider != requested.provider.0 || agent.model != requested.model.0 {
+        crate::launch_route::validate(requested, resolved_route)?;
+        if let Some(route) = resolved_route
+            && (agent.label(label::HOSTED_SEAT) == Some("true")
+                || agent.label(label::CONSULTATION_RUN).is_some())
+            && agent.label(label::LAUNCH_INTENT)
+                != Some(crate::launch_route::digest(route)?.as_str())
+        {
+            return Err(RuntimeError::CorrelationFailed);
+        }
+        let native = crate::launch_route::native_rung(requested, resolved_route);
+        let family = crate::launch_route::family(requested, resolved_route);
+        if agent.provider != native.provider.0 || agent.model != native.model.0 {
             return Err(RuntimeError::CorrelationFailed);
         }
         if let Some(effort) = requested.effort
@@ -2778,9 +3212,11 @@ impl PaseoAdapter {
             return Err(RuntimeError::CorrelationFailed);
         }
         let expected_mode = if let Some(provenance) = consultation_provenance {
-            super::client::consultation_route_permission_mode(requested, provenance)?
+            super::client::consultation_route_permission_for_provider(
+                requested, provenance, family,
+            )?
         } else {
-            paseo_mode(&requested.provider.0, autonomy)?
+            paseo_mode(family, autonomy)?
         };
         if agent.current_mode_id.as_deref() != expected_mode {
             return Err(RuntimeError::PermissionModeMismatch {
@@ -2790,14 +3226,6 @@ impl PaseoAdapter {
             });
         }
         Ok(())
-    }
-
-    fn verify_agent_route(
-        agent: &PaseoAgent,
-        requested: &ModelRung,
-        autonomy: SeatAutonomy,
-    ) -> RuntimeResult<()> {
-        Self::verify_agent_route_with_mode(agent, requested, None, autonomy)
     }
 
     // -- Evidence -----------------------------------------------------------
@@ -2855,7 +3283,6 @@ impl PaseoAdapter {
             .map_err(|_| DomainError::invalid("PaseoAgent", "is not serializable as JSON"))?;
         CanonicalDocument::from_value(&serde_json::json!({
             "schema_version": 1,
-            "paseo_version": PASEO_APP_VERSION,
             "raw_digest": ContentHash::of(raw.as_bytes()).as_str(),
             "read": {
                 "agent_id": agent.id,
@@ -3419,12 +3846,43 @@ impl PaseoAdapter {
         let binding = crate::checkout::ManagedBranchBinding::from_scopes(
             request.scope.iter().chain(effective.iter()),
         );
-        crate::checkout::prepare_managed_worktree(
-            &self.config.scope.project_root_cwd,
-            cwd,
-            &binding,
-        )
-        .await?;
+        if let Some(pin) = request
+            .scope
+            .as_ref()
+            .and_then(ExecutionScope::consultation_checkout)
+        {
+            crate::checkout::verify_selected_consultation(
+                &self.config.scope.project_root_cwd,
+                cwd,
+                pin,
+                request.topology_node_id,
+                request.container_binding_id,
+                request
+                    .scope
+                    .as_ref()
+                    .expect("the consultation pin belongs to its scope"),
+            )
+            .await?;
+        } else if let Some(selected) = request
+            .scope
+            .as_ref()
+            .and_then(ExecutionScope::task_checkout)
+        {
+            crate::checkout::verify_selected_task(
+                &self.config.scope.project_root_cwd,
+                cwd,
+                selected,
+                &binding,
+            )
+            .await?;
+        } else {
+            crate::checkout::prepare_managed_worktree(
+                &self.config.scope.project_root_cwd,
+                cwd,
+                &binding,
+            )
+            .await?;
+        }
         let existing = self.fetch_workspaces(project_id.as_str()).await?;
         let same_path = existing
             .iter()
@@ -3767,12 +4225,43 @@ impl PaseoAdapter {
         limit: u32,
         projection: PaseoProjection,
     ) -> RuntimeResult<PaseoTimelinePage> {
+        self.fetch_canonical_checked(
+            agent_id,
+            direction,
+            cursor,
+            limit,
+            projection,
+            |_, _| Ok(()),
+        )
+        .await
+    }
+
+    /// [`Self::fetch_canonical`], with `raw` judging every page the read is
+    /// built from exactly as the daemon sent it, together with the cursor that
+    /// page was read from, before reconstruction can replace its cursors or
+    /// keep only the first page's projection. The hole-filling pages are judged
+    /// too, once their epoch is matched. There is one expansion: a caller that
+    /// must hold the daemon to its own responses passes a check, and every
+    /// other caller passes none.
+    ///
+    /// # Errors
+    /// Everything [`Self::fetch_canonical`] refuses, and whatever `raw` does.
+    async fn fetch_canonical_checked(
+        &self,
+        agent_id: &str,
+        direction: PaseoDirection,
+        cursor: Option<&PaseoTimelineCursor>,
+        limit: u32,
+        projection: PaseoProjection,
+        raw: impl Fn(&PaseoTimelinePage, Option<&PaseoTimelineCursor>) -> RuntimeResult<()>,
+    ) -> RuntimeResult<PaseoTimelinePage> {
         let gap = || RuntimeError::TimelineRefetchRequired {
             reason: TimelineBreak::SequenceGap,
         };
         let page = self
             .fetch_timeline_page(agent_id, direction, cursor, limit, projection)
             .await?;
+        raw(&page, cursor)?;
         let collapsed = page.entries.iter().any(|entry| !entry.is_single_sequence());
         if !collapsed && direction != PaseoDirection::Before {
             return Ok(page);
@@ -3824,6 +4313,7 @@ impl PaseoAdapter {
                     reason: TimelineBreak::EpochChanged,
                 });
             }
+            raw(&older, Some(&older_cursor))?;
             let older_lo = older
                 .entries
                 .iter()
@@ -4649,16 +5139,23 @@ impl PaseoAdapter {
     /// Separate from [`RuntimeAdapter::launch`] so one place decides what a
     /// failure costs: every `?` here happens after the seat was claimed, and all
     /// of them are answered by the single release at the call site.
+    ///
+    /// `frame_effect` is raised while a frame delivery seat this launch may own
+    /// exists unbound: from a proved earlier seat or a returned create until it
+    /// is bound and occupied. Only a compensation read back terminal lowers it
+    /// again. The call site holds the claim while it is raised.
     async fn launch_admitted(
         &self,
         request: &LaunchRequest,
         declared: &RuntimeCapabilities,
         generation: u64,
         posture: &crate::posture::SeatPosture,
+        gate: Option<&kontor_runtime::adapter::LaunchAttemptGate<'_>>,
+        frame_effect: &mut bool,
     ) -> RuntimeResult<LaunchOutcome> {
         let expected_existing_native_id = request.expected_existing_native_id();
         let adoption_only = expected_existing_native_id.is_some();
-        self.ensure_provider_available(request.model_rung().provider.0.as_str())?;
+        self.ensure_frozen_provider_available(request.model_rung(), request.resolved_route())?;
         // The posture arrives already resolved, from `launch` — see there for why
         // it has to be decided before this function is reachable at all.
         let effective_scope = self.effective_scope(request.scope())?;
@@ -4715,6 +5212,7 @@ impl PaseoAdapter {
                 .map(|configured| configured.permission_overrides)
                 .unwrap_or_default();
             let created = PaseoRpc::delivery_agent_create(crate::client::DeliveryCreate {
+                resolved_route: request.resolved_route(),
                 request_id: &self.next_request_id(),
                 workspace_id: &workspace_id,
                 canonical_cwd: task_scope.worktree.as_str(),
@@ -4785,6 +5283,14 @@ impl PaseoAdapter {
             match exact.as_slice() {
                 [agent] if !agent.is_archived() => Some((*agent).clone()),
                 [] => None,
+                // Several agents carry one frame delivery's exact intent: its
+                // earlier effect is ambiguous, and releasing would license
+                // another. A CLI launch keeps its plain refusal.
+                [_, _, ..] if delivery.is_some() => {
+                    return Err(RuntimeError::DeliveryConfirmationUnknown {
+                        rule: "several agents carry this launch intent; the plane has diverged",
+                    });
+                }
                 _ => return Err(RuntimeError::CorrelationFailed),
             }
         };
@@ -4797,6 +5303,18 @@ impl PaseoAdapter {
             return Err(RuntimeError::SlotAlreadyAdmitted {
                 rule: "a live Paseo agent already carries this role slot's labels",
             });
+        }
+        // An exact-intent seat in this attempt's census, before any effect of
+        // this attempt, is an earlier attempt's effect. Labels prove a create
+        // happened, not that it is this launch's or that its turn arrived, so it
+        // is proved before capacity, composition, binding or compensation can
+        // touch it. Anything unproved holds the claim.
+        if let (Some(agent), Some(delivery)) = (recovered.as_ref(), delivery.as_ref()) {
+            self.prove_prior_delivery(delivery, agent, &live_slot)
+                .await?;
+            // This launch's own seat now exists unbound: every refusal until it
+            // is bound and occupied holds the claim.
+            *frame_effect = true;
         }
 
         // Capacity means processes executing now, not persistent seat
@@ -4843,7 +5361,7 @@ impl PaseoAdapter {
         if !adoption_only {
             crate::seat_mcp::compose_for_delivery_seat(
                 self.config.seat_mcp.as_ref(),
-                request.model_rung().provider.0.as_str(),
+                crate::launch_route::family(request.model_rung(), request.resolved_route()),
                 posture,
                 std::path::Path::new(task_scope.worktree.as_str()),
             )
@@ -4862,7 +5380,7 @@ impl PaseoAdapter {
         let command = PaseoCommand::agent_run(
             &workspace_id,
             task_scope.worktree.as_str(),
-            request.model_rung(),
+            &crate::launch_route::family_rung(request.model_rung(), request.resolved_route()),
             request.autonomy(),
             request.display_name().as_str(),
             &labels,
@@ -4870,10 +5388,13 @@ impl PaseoAdapter {
             request.prompt().as_str(),
         )?;
 
+        // Whether this launch recorded its attempt before the create: the
+        // durable claim then outlives any later refusal.
+        let mut recorded = false;
         let agent = match (recovered, delivery.as_ref()) {
-            // A frame-delivered seat this launch already made, found by its
-            // exact launch intent. The census snapshot is this attempt's own
-            // read.
+            // A frame-delivered seat an earlier attempt made, found by its exact
+            // launch intent and proved this launch's own before anything above
+            // could touch it. The census snapshot is this attempt's own read.
             (Some(agent), Some(_)) => agent,
             // An adoption-only recovery binds the complete census snapshot. It
             // never starts or prompts another native and does not need a second
@@ -4883,8 +5404,28 @@ impl PaseoAdapter {
             // and every placement rule is decided from a session readback.
             (Some(agent), None) => self.fetch_agent(&agent.id).await?,
             // One create carrying permission, MCP, prompt and message id, and the
-            // snapshot it answers with is what the seat is judged from.
-            (None, Some(delivery)) => self.create_frame_seat(delivery).await?,
+            // snapshot it answers with is what the seat is judged from. Once it
+            // returns, the seat exists unbound until it is bound and occupied.
+            (None, Some(delivery)) => {
+                // A recording caller fixes this attempt's digest-only identity
+                // before the create can send it. Once it is recorded, no later
+                // failure of this launch releases the claim.
+                if let Some(gate) = gate {
+                    let attempt = self.launch_attempt_of(
+                        request,
+                        delivery,
+                        generation,
+                        project.project_id.as_str(),
+                        &workspace_id,
+                    )?;
+                    gate(&attempt)?;
+                    recorded = true;
+                    *frame_effect = true;
+                }
+                let agent = self.create_frame_seat(delivery).await?;
+                *frame_effect = true;
+                agent
+            }
             (None, None) => {
                 let native_id = match self.transport.run(&command).await {
                     Ok(output) => {
@@ -4921,7 +5462,7 @@ impl PaseoAdapter {
         let verdict = self
             .verify_agent_placement(&agent, &workspace_id, &labels)
             .and_then(|()| {
-                Self::verify_agent_route(&agent, request.model_rung(), request.autonomy())
+                Self::verify_frozen_agent_route(&agent, request.model_rung(), None, request.autonomy(), request.resolved_route())
             })
             .and_then(|()| {
                 if !frame_delivery.requires_applied_posture || agent.provider_options_applied() {
@@ -4935,6 +5476,17 @@ impl PaseoAdapter {
         if let Err(invalid) = verdict {
             if delivery.is_some() {
                 self.compensate_invalid_seat(&agent.id).await?;
+                // A recorded attempt's durable claim outlives the archived
+                // seat, so the in-memory claim stays held with it and nothing
+                // of this launch is sent again.
+                if recorded {
+                    return Err(RuntimeError::DeliveryConfirmationUnknown {
+                        rule: "the recorded launch attempt's invalid seat was archived and its claim stays held",
+                    });
+                }
+                // Read back terminal: no seat of this launch is left, so its
+                // refusal releases the claim.
+                *frame_effect = false;
             }
             return Err(invalid);
         }
@@ -5057,7 +5609,7 @@ impl PaseoAdapter {
     /// [`RuntimeError::LaunchNotAdmitted`] when the daemon does not advertise the
     /// feature, or when the provider cannot express the declared posture.
     fn frame_delivery_gate(&self, request: &LaunchRequest) -> RuntimeResult<FrameDelivery> {
-        let provider = request.model_rung().provider.0.as_str();
+        let provider = crate::launch_route::family(request.model_rung(), request.resolved_route());
         match crate::client::built_in_provider(provider) {
             "codex" | "cursor" => {
                 // The frame carries the worker MCP and the provider-native mode.
@@ -5091,7 +5643,7 @@ impl PaseoAdapter {
                 })
             }
             _ => Ok(FrameDelivery {
-                create: false,
+                create: request.resolved_route().is_some(),
                 requires_applied_posture: false,
             }),
         }
@@ -5112,8 +5664,10 @@ impl PaseoAdapter {
     /// * the daemon says `agent_create_failed` — historical implementations
     ///   disagree about whether an effect could remain, so reconciliation
     ///   settles it like every other non-created answer;
-    /// * the answer is lost or unrecognised, and reconciliation decides, never a
-    ///   second create.
+    /// * the answer is lost or carries an unrecognised status, and
+    ///   reconciliation decides, never a second create; a frame that does not
+    ///   resolve, or a keyed answer that contradicts this launch, is held as
+    ///   unknown and never re-read.
     async fn create_frame_seat(
         &self,
         delivery: &crate::client::DeliveryCreateRequest,
@@ -5128,38 +5682,55 @@ impl PaseoAdapter {
             Err(other) => return Err(other),
         };
         if delivery.rpc.response_type == "agent.create.response" {
-            let answer: crate::wire::PaseoAgentCreateAnswer =
-                frame.resolve(&delivery.rpc, "PaseoAgentCreateAnswer")?;
-            // A keyed answer may carry a partially provisioned agent alongside
-            // a failed or unresolved creation. Only a completed, provable
-            // creation is a bind target; everything else is reconciled.
-            let completed = answer.creation.as_ref().is_none_or(|creation| {
-                creation.phase == crate::wire::PaseoCreationSnapshot::COMPLETED
-                    && !creation.outcome_unknown
-            });
+            // The create was sent and a frame came back. One that does not
+            // resolve is contradictory or unusable rather than lost, so it is
+            // held as unknown and never settled by another read.
+            let answer: crate::wire::PaseoAgentCreateAnswer = frame
+                .resolve(&delivery.rpc, "PaseoAgentCreateAnswer")
+                .map_err(|_| RuntimeError::DeliveryConfirmationUnknown {
+                    rule: UNUSABLE_CREATE_ANSWER,
+                })?;
+            // A stated conflict is held as it stands; no later read may
+            // override it.
+            if keyed_answer_conflicts(&answer, delivery) {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the keyed create's answer states an error, a failed or unconfirmable outcome, or another key, kind or native; it is held, never re-read or replayed",
+                });
+            }
+            // With nothing contradicting it, a completed answer binds: its
+            // agent alone, or beside a completed snapshot that names it. An
+            // answer that is merely incomplete is settled from the durable
+            // journal as before.
             if let Some(agent) = answer.agent
-                && completed
+                && answer
+                    .creation
+                    .as_ref()
+                    .is_none_or(|creation| creation.completed_agent_id().is_some())
             {
                 return Ok(agent);
             }
             tracing::warn!(
-                error = answer.error.as_deref().unwrap_or("none"),
                 phase = answer
                     .creation
                     .as_ref()
                     .map(|creation| creation.phase.as_str())
                     .unwrap_or("none"),
-                outcome_unknown = answer
-                    .creation
-                    .as_ref()
-                    .is_some_and(|creation| creation.outcome_unknown),
-                "keyed delivery create did not return an agent; consulting its durable snapshot"
+                "keyed delivery create did not return a completed agent; consulting its durable snapshot"
             );
             return self.reconcile_delivery_create_after_attempt(delivery).await;
         }
-        let answer: crate::wire::PaseoAgentCreated =
-            frame.resolve(&delivery.rpc, "PaseoAgentCreated")?;
+        let answer: crate::wire::PaseoAgentCreated = frame
+            .resolve(&delivery.rpc, "PaseoAgentCreated")
+            .map_err(|_| RuntimeError::DeliveryConfirmationUnknown {
+                rule: UNUSABLE_CREATE_ANSWER,
+            })?;
         if let Some(agent) = answer.created() {
+            // Success beside an error is a contradiction, never a bind target.
+            if answer.error.is_some() {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the create answered agent_created alongside an error; a contradictory success is held, never bound",
+                });
+            }
             return Ok(agent.clone());
         }
         // Everything that is not a correlated `agent_created` goes to the census,
@@ -5196,7 +5767,55 @@ impl PaseoAdapter {
             unconfirmed_compensation = answer.status == crate::wire::PaseoAgentCreated::UNRESOLVED,
             "delivery create did not return a correlated agent; reconciling"
         );
-        self.reconcile_delivery_create(delivery).await
+        self.reconcile_delivery_create_after_attempt(delivery).await
+    }
+
+    /// Prove that the exact-intent agent this attempt's census found is this
+    /// launch's own earlier delivery, before anything is done with it.
+    ///
+    /// It must be the role slot's only live agent, the native a keyed create
+    /// claims, unbound, and carry this launch's original first turn. Every
+    /// check is about an effect that already exists, so a read that fails holds
+    /// the claim like any other unproved answer: a seat this launch cannot
+    /// account for licenses neither a fresh create nor compensation. Nothing
+    /// here is a create, a send, an archive or a journal subscription.
+    async fn prove_prior_delivery(
+        &self,
+        delivery: &crate::client::DeliveryCreateRequest,
+        agent: &PaseoAgent,
+        live_slot: &[&PaseoAgent],
+    ) -> RuntimeResult<()> {
+        if !matches!(live_slot, [only] if only.id == agent.id) {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "an earlier delivery seat is not this role slot's only live agent, so it cannot be proved this launch's own",
+            });
+        }
+        if !is_keyed_native(delivery, agent) {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "an earlier delivery seat is not the native its keyed create claims under its launch key",
+            });
+        }
+        if self.is_bound_native(&agent.id) {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "an agent carrying this launch intent is already bound to a run",
+            });
+        }
+        self.first_turn_proved(&agent.id, delivery)
+            .await
+            .map_err(|error| match error {
+                RuntimeError::TimelineRefetchRequired { .. } => {
+                    RuntimeError::DeliveryConfirmationUnknown {
+                        rule: "the earlier delivery seat's timeline declares a reset, a stale cursor or dropped entries, so its first turn cannot be proved",
+                    }
+                }
+                RuntimeError::CorrelationFailed => RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the earlier delivery seat's timeline answered for another agent or direction, so its first turn cannot be proved",
+                },
+                other => unsettled(
+                    other,
+                    "the earlier delivery seat's first turn could not be read, so it cannot be proved this launch's own",
+                ),
+            })
     }
 
     /// Read the durable creation journal for one launch key.
@@ -5211,15 +5830,23 @@ impl PaseoAdapter {
         let frame = self.transport.request(&rpc).await?;
         let answer: crate::wire::PaseoCreationSubscription =
             frame.resolve(&rpc, "PaseoCreationSubscription")?;
+        // An error-bearing answer is never evidence, whatever snapshot rides
+        // beside it.
+        if answer.error.is_some() {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "the durable creation journal answered with an error, so it settles nothing",
+            });
+        }
         Ok(answer.snapshot)
     }
 
     /// Reconcile a create whose attempt may already have landed.
     ///
     /// A read failure here is not a channel fact about an untouched runtime; it
-    /// is a failure to settle an effect that may exist. It must keep the seat
-    /// claim, so it is typed as an unknown outcome rather than a plain
-    /// transport error.
+    /// is a failure to settle an effect that may exist, and so is a read that
+    /// does not decode or a snapshot that does not answer for this launch. Each
+    /// must keep the seat claim, so it is typed as an unknown outcome; a precise
+    /// unknown refusal from reconciliation is kept as it is.
     async fn reconcile_delivery_create_after_attempt(
         &self,
         delivery: &crate::client::DeliveryCreateRequest,
@@ -5230,7 +5857,10 @@ impl PaseoAdapter {
                 RuntimeError::Transport { .. } => RuntimeError::DeliveryConfirmationUnknown {
                     rule: "the create was attempted and the read that would settle it did not answer; a second create would duplicate the seat",
                 },
-                other => other,
+                other => unsettled(
+                    other,
+                    "the create was attempted and what would settle it did not prove its outcome; a second create would duplicate the seat",
+                ),
             })
     }
 
@@ -5264,12 +5894,6 @@ impl PaseoAdapter {
         if let Some(key) = &delivery.idempotency_key {
             match self.creation_snapshot(key).await {
                 Ok(Some(snapshot)) => {
-                    if let Some(agent_id) = snapshot.completed_agent_id() {
-                        let agent = self.fetch_agent(agent_id).await?;
-                        self.first_turn_proved(agent_id, &delivery.client_message_id)
-                            .await?;
-                        return Ok(agent);
-                    }
                     if snapshot.outcome_unknown
                         || snapshot.phase == crate::wire::PaseoCreationSnapshot::FAILED
                     {
@@ -5277,6 +5901,27 @@ impl PaseoAdapter {
                             rule: "the keyed create reports an outcome the daemon could not confirm; it is never replayed as a second create",
                         });
                     }
+                    // Only a completed, error-free record of this key and kind,
+                    // naming the native the key claims, is evidence. It is
+                    // checked before the agent is fetched, and anything else is
+                    // held: never re-read, never settled by labels.
+                    let Some(agent_id) = trusted_creation(&snapshot, key) else {
+                        return Err(RuntimeError::DeliveryConfirmationUnknown {
+                            rule: "the durable creation snapshot is not a completed, error-free record of this launch key's own native, so it settles nothing",
+                        });
+                    };
+                    // The fetch itself refuses an answer for another native.
+                    let agent = self.fetch_agent(agent_id).await?;
+                    if agent.is_archived()
+                        || !agent.matches_labels(&delivery.labels)
+                        || self.is_bound_native(agent_id)
+                    {
+                        return Err(RuntimeError::DeliveryConfirmationUnknown {
+                            rule: "the agent the durable creation journal names is not this launch's unbound live seat, so it is never bound",
+                        });
+                    }
+                    self.first_turn_proved(agent_id, delivery).await?;
+                    return Ok(agent);
                 }
                 Ok(None) => {}
                 // The durable read is the settling evidence. If it cannot be
@@ -5304,6 +5949,11 @@ impl PaseoAdapter {
         match matches.len() {
             1 => {
                 let agent = matches.remove(0);
+                if !is_keyed_native(delivery, &agent) {
+                    return Err(RuntimeError::DeliveryConfirmationUnknown {
+                        rule: "an agent carrying this launch intent is not the native its keyed create claims under its launch key",
+                    });
+                }
                 if self.is_bound_native(&agent.id) {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
                         rule: "an agent carrying this launch intent is already bound to a run",
@@ -5315,8 +5965,7 @@ impl PaseoAdapter {
                 // never have been told anything. Binding it would seat a run on a
                 // session that will sit idle forever, and the launch would report
                 // success. The turn has to be found on the agent's own timeline.
-                self.first_turn_proved(&agent.id, &delivery.client_message_id)
-                    .await?;
+                self.first_turn_proved(&agent.id, delivery).await?;
                 Ok(agent)
             }
             0 => Err(RuntimeError::DeliveryConfirmationUnknown {
@@ -5328,7 +5977,12 @@ impl PaseoAdapter {
         }
     }
 
-    /// Prove the launch's first turn is on this agent's canonical timeline.
+    /// Prove the launch's first turn is on this agent's canonical timeline: the
+    /// original `user_message` carrying its deterministic client message id and
+    /// the exact prompt the delivery's create sent, as the agent's first user
+    /// turn and the only one under that id. Later ordinary turns change nothing;
+    /// an earlier user turn, a repeat of the id, or another or no body is not
+    /// this launch's delivery.
     ///
     /// Recovery adopts an agent it did not watch being created, so "the labels
     /// match" is only half the question. The create sends the prompt after the
@@ -5348,20 +6002,69 @@ impl PaseoAdapter {
     /// first page fixes it and any later page that disagrees refuses, so two
     /// halves of two different transcripts are never read as one.
     ///
+    /// The walk runs to the origin even after the turn is found: only the whole
+    /// bounded history shows that no older page contradicts it. Array position
+    /// stands for chronology only on pages whose native sequence says so, as
+    /// `in_native_order` checks before any turn on a page is read. Before that,
+    /// every raw page a read is built from, its hole fills included, is held to
+    /// the canonical projection and to the window its own cursors name, as
+    /// `first_turn_window` checks, because reconstruction keeps only the first
+    /// page's projection and replaces a folded page's cursors with computed
+    /// ones.
+    ///
     /// # Errors
-    /// [`RuntimeError::DeliveryConfirmationUnknown`] when the id is absent, the
-    /// enumeration does not finish, the epoch changes mid-scan, or the daemon
-    /// reports a gap. Every one of them means "do not bind, do not create".
+    /// [`RuntimeError::DeliveryConfirmationUnknown`] when the turn is absent,
+    /// carries another or no body, repeats, or follows another user turn, a raw
+    /// page is not the canonical projection or disagrees with its own window,
+    /// the pages do not run in contiguous native order, the enumeration does
+    /// not finish, the epoch changes mid-scan, or the daemon reports a gap.
+    /// Every one of them means "do not bind, do not create".
     async fn first_turn_proved(
         &self,
         native_id: &str,
-        client_message_id: &str,
+        delivery: &crate::client::DeliveryCreateRequest,
     ) -> RuntimeResult<()> {
+        // The exact body this create sent, compared as the delivery ledger
+        // compares retries: by digest, never by keeping transcript text.
+        let Some(prompt) = delivery
+            .rpc
+            .message
+            .get("initialPrompt")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "the delivery carries no first-turn prompt, so its first turn cannot be proved",
+            });
+        };
+        self.first_turn_proved_by(
+            native_id,
+            delivery.client_message_id.as_str(),
+            &crate::wire::body_digest(prompt),
+        )
+        .await
+    }
+
+    /// [`Self::first_turn_proved`] by the message id and the digest of the exact
+    /// prompt the create sent, so a recorded attempt is proved by the same
+    /// canonical readback without its prompt ever being kept.
+    async fn first_turn_proved_by(
+        &self,
+        native_id: &str,
+        client_message_id: &str,
+        prompt: &ContentHash,
+    ) -> RuntimeResult<()> {
+        // The user turns the walk meets, newest first: whether each carries the
+        // original id, and whether it carries the original body.
+        let mut turns: Vec<(bool, bool)> = Vec::new();
         let mut before: Option<crate::wire::PaseoTimelineCursor> = None;
         let mut epoch: Option<String> = None;
         for _ in 0..RECONCILE_PAGE_BUDGET {
+            // Every page a read is built from, its hole fills included, is first
+            // held to the canonical projection and the window the daemon itself
+            // sent: reconstruction keeps only the first page's projection and
+            // would replace a contradictory cursor with a computed one.
             let page = self
-                .fetch_canonical(
+                .fetch_canonical_checked(
                     native_id,
                     if before.is_some() {
                         PaseoDirection::Before
@@ -5371,8 +6074,16 @@ impl PaseoAdapter {
                     before.as_ref(),
                     MAX_HISTORY_PAGE,
                     PaseoProjection::Canonical,
+                    |raw, cursor| first_turn_window(raw, cursor, epoch.as_deref()),
                 )
                 .await?;
+            // A display projection may collapse entries, so a turn found there
+            // proves nothing; only the canonical projection itself is read.
+            if page.projection != PaseoProjection::Canonical {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: FIRST_TURN_NOT_CANONICAL,
+                });
+            }
             if page.gap {
                 return Err(RuntimeError::DeliveryConfirmationUnknown {
                     rule: "the daemon reports dropped timeline entries, so this first turn cannot be proved",
@@ -5383,27 +6094,44 @@ impl PaseoAdapter {
                 Some(fixed) if *fixed == page.epoch => {}
                 Some(_) => {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "the timeline was renumbered mid-scan, so these pages are not one transcript",
+                        rule: FIRST_TURN_RENUMBERED,
                     });
                 }
             }
-            if page
-                .entries
-                .iter()
-                .any(|entry| entry.item.client_message_id.as_deref() == Some(client_message_id))
-            {
-                return Ok(());
+            // Array position stands for chronology only once the native
+            // sequence says so, on this page and where it meets the last one.
+            if !in_native_order(&page, before.as_ref()) {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: FIRST_TURN_OUT_OF_ORDER,
+                });
             }
+            // Only a user message is a turn. The same id copied onto another
+            // item type is an echo, not a delivery, and a non-user item neither
+            // proves nor contradicts one.
+            turns.extend(
+                page.entries
+                    .iter()
+                    .rev()
+                    .filter(|entry| entry.item.item_type == TURN_BOUNDARY_ITEM_TYPE)
+                    .map(|entry| {
+                        let original =
+                            entry.item.client_message_id.as_deref() == Some(client_message_id);
+                        let prompted = entry
+                            .item
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| crate::wire::body_digest(text) == *prompt);
+                        (original, prompted)
+                    }),
+            );
+            // A found turn does not end the walk: an older page may still hold
+            // an earlier user turn or another copy of the id.
             match (page.has_older, page.start_cursor) {
                 (true, Some(start)) => before = Some(start),
-                (false, _) => {
-                    return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "this launch's first turn is not on the agent's timeline; it was created but never told anything",
-                    });
-                }
+                (false, _) => return first_turn_verdict(&turns),
                 (true, None) => {
                     return Err(RuntimeError::DeliveryConfirmationUnknown {
-                        rule: "the timeline offers no cursor onward, so this first turn cannot be proved",
+                        rule: FIRST_TURN_NO_ONWARD,
                     });
                 }
             }
@@ -5568,7 +6296,11 @@ impl PaseoAdapter {
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))
         .collect();
-        if crate::client::built_in_provider(&request.model_rung.provider.0) == "opencode" {
+        if crate::client::built_in_provider(crate::launch_route::family(
+            &request.model_rung,
+            request.resolved_route.as_ref(),
+        )) == "opencode"
+        {
             labels.insert(
                 label::OPERATOR_ACCEPTED_FALLBACK.to_owned(),
                 request.route_provenance.evidence_hash.as_str().to_owned(),
@@ -5579,6 +6311,7 @@ impl PaseoAdapter {
         if let Some(provenance) = &request.fleet_provenance {
             labels.extend(crate::wire::fleet_provenance_labels(provenance)?);
         }
+        crate::launch_route::bind_labels(&mut labels, request.resolved_route.as_ref())?;
         Ok(labels)
     }
 
@@ -5637,13 +6370,20 @@ impl PaseoAdapter {
         &self,
         request: &ConsultationLaunchRequest,
     ) -> RuntimeResult<ConsultationLaunchOutcome> {
+        self.validate_consultation_launch_route(
+            &request.model_rung,
+            &request.route_provenance,
+            request.resolved_route.as_ref(),
+        )?;
         self.require_session_permissions(
             &[crate::wire::PASEO_PERMISSION_WORKSPACE_READ],
             RuntimeCapability::Inspect,
         )
         .await?;
-        self.validate_consultation_model_rung(&request.model_rung, &request.route_provenance)?;
-        self.ensure_provider_available(request.model_rung.provider.0.as_str())?;
+        self.ensure_frozen_provider_available(
+            &request.model_rung,
+            request.resolved_route.as_ref(),
+        )?;
         let declared = self.declared().await?;
         let effective_scope = self.effective_scope(&request.scope)?;
         let project = self.require_project_for(&effective_scope)?;
@@ -5687,6 +6427,17 @@ impl PaseoAdapter {
                 rule: "this is not the consultation container this runtime prepared",
             });
         }
+        if let Some(pin) = request.scope.consultation_checkout() {
+            crate::checkout::verify_selected_consultation(
+                &self.config.scope.project_root_cwd,
+                &request.cwd,
+                pin,
+                request.container.topology_node_id(),
+                request.container.binding.id,
+                &request.scope,
+            )
+            .await?;
+        }
         let workspace_id = prepared.binding.identity.native_id.as_str().to_owned();
         let workspace = self.fetch_workspace_in(&project, &workspace_id).await?;
         self.verify_workspace_placement(&workspace, &project, &request.cwd)?;
@@ -5716,7 +6467,11 @@ impl PaseoAdapter {
                 // its `kontor-mcp` child inherits this consultation seat's
                 // already-scoped KONTOR_AUTH instead of the operator console's
                 // ambient MCP authority. The config contains no credential.
-                if crate::client::built_in_provider(&request.model_rung.provider.0) == "claude" {
+                if crate::client::built_in_provider(crate::launch_route::family(
+                    &request.model_rung,
+                    request.resolved_route.as_ref(),
+                )) == "claude"
+                {
                     let seat_mcp =
                         self.config
                             .seat_mcp
@@ -5736,7 +6491,7 @@ impl PaseoAdapter {
                         rule: "seat MCP composition failed in the consultation worktree",
                     }
                 })?;
-                let mut creation = PaseoRpc::consultation_agent_create(
+                let mut creation = PaseoRpc::consultation_agent_create_bound(
                     self.next_request_id(),
                     &workspace_id,
                     request.cwd.as_str(),
@@ -5746,6 +6501,7 @@ impl PaseoAdapter {
                     &labels,
                     request.prompt.as_str(),
                     request.credential.expose_secret(),
+                    request.resolved_route.as_ref(),
                 )?;
                 if let Some(seat_mcp) = self.config.seat_mcp.as_ref() {
                     creation.with_consultation_mcp(seat_mcp);
@@ -5780,11 +6536,12 @@ impl PaseoAdapter {
         };
         let agent = self.fetch_agent(&native_id).await?;
         self.verify_agent_placement(&agent, &workspace_id, &labels)?;
-        Self::verify_agent_route_with_mode(
+        Self::verify_frozen_agent_route(
             &agent,
             &request.model_rung,
             Some(&request.route_provenance),
             SeatAutonomy::Advisory,
+            request.resolved_route.as_ref(),
         )?;
         Ok(ConsultationLaunchOutcome {
             identity: self.identity(ExternalId::parse(&agent.id)?, generation),
@@ -5858,6 +6615,7 @@ impl PaseoAdapter {
         if let Some(provenance) = &request.fleet_provenance {
             labels.extend(crate::wire::fleet_provenance_labels(provenance)?);
         }
+        crate::launch_route::bind_labels(&mut labels, request.resolved_route.as_ref())?;
         Ok(labels)
     }
 
@@ -6059,7 +6817,19 @@ impl PaseoAdapter {
             });
         }
         self.verify_agent_location(&claimant, workspace_id, &request.cwd)?;
-        self.ensure_provider_available(&claimant.provider)?;
+        if let Some(route) = &request.resolved_route {
+            crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
+            if claimant.provider != route.native_alias
+                || claimant.model != route.route_model_id
+                || route.canonical_effort.is_some_and(|effort| {
+                    claimant.effective_thinking_option_id.as_deref() != Some(effort.as_str())
+                })
+            {
+                return Err(RuntimeError::CorrelationFailed);
+            }
+        } else {
+            self.ensure_provider_available(&claimant.provider)?;
+        }
         if claimant.provider.is_empty() || claimant.model.is_empty() {
             return Err(RuntimeError::CorrelationFailed);
         }
@@ -6091,7 +6861,11 @@ impl PaseoAdapter {
                 })
                 .transpose()?,
         };
-        let claimant_labels = match &scope {
+        let model_rung = request
+            .resolved_route
+            .as_ref()
+            .map_or(model_rung, |route| route.canonical_rung());
+        let mut claimant_labels = match &scope {
             Some(scope) => self.hosted_labels(
                 request.seat_binding_id,
                 &request.role_slot_id,
@@ -6107,6 +6881,7 @@ impl PaseoAdapter {
                 &request.cwd,
             ),
         };
+        crate::launch_route::bind_labels(&mut claimant_labels, request.resolved_route.as_ref())?;
         if Self::claimant_has_foreign_ownership(&claimant, &claimant_labels) {
             return Err(RuntimeError::SlotAlreadyAdmitted {
                 rule: "the claimant already belongs to another Kontor or native seat",
@@ -6248,12 +7023,16 @@ impl PaseoAdapter {
         &self,
         request: &HostedSeatLaunchRequest,
     ) -> RuntimeResult<ConsultationLaunchOutcome> {
+        crate::launch_route::validate(&request.model_rung, request.resolved_route.as_ref())?;
         self.require_session_permissions(
             &[crate::wire::PASEO_PERMISSION_WORKSPACE_READ],
             RuntimeCapability::Inspect,
         )
         .await?;
-        self.ensure_provider_available(request.model_rung.provider.0.as_str())?;
+        self.ensure_frozen_provider_available(
+            &request.model_rung,
+            request.resolved_route.as_ref(),
+        )?;
         let declared = self.declared().await?;
         let project = match &request.scope {
             HostedSeatScope::Epic(scope) => {
@@ -6351,7 +7130,13 @@ impl PaseoAdapter {
             Some(native_id) => {
                 let agent = self.fetch_agent(native_id).await?;
                 self.verify_agent_placement(&agent, &workspace_id, &labels)?;
-                Self::verify_agent_route(&agent, &request.model_rung, request.autonomy)?;
+                Self::verify_frozen_agent_route(
+                    &agent,
+                    &request.model_rung,
+                    None,
+                    request.autonomy,
+                    request.resolved_route.as_ref(),
+                )?;
                 Some(agent)
             }
             None => None,
@@ -6373,7 +7158,7 @@ impl PaseoAdapter {
                 )) {
             crate::seat_mcp::compose_for_hosted_seat(
                 self.config.seat_mcp.as_ref(),
-                request.model_rung.provider.0.as_str(),
+                crate::launch_route::family(&request.model_rung, request.resolved_route.as_ref()),
                 std::path::Path::new(request.cwd.as_str()),
                 composition_mode,
             )
@@ -6383,7 +7168,7 @@ impl PaseoAdapter {
         ) {
             crate::seat_mcp::validate_recovered_hosted_directory(
                 self.config.seat_mcp.as_ref(),
-                request.model_rung.provider.0.as_str(),
+                crate::launch_route::family(&request.model_rung, request.resolved_route.as_ref()),
                 std::path::Path::new(request.cwd.as_str()),
             )
         } else {
@@ -6398,7 +7183,7 @@ impl PaseoAdapter {
         let (native_id, created) = match recovered_id {
             Some(native_id) => (native_id, false),
             None => {
-                let mut creation = PaseoRpc::hosted_seat_agent_create(
+                let mut creation = PaseoRpc::hosted_seat_agent_create_bound(
                     self.next_request_id(),
                     &workspace_id,
                     request.cwd.as_str(),
@@ -6409,6 +7194,7 @@ impl PaseoAdapter {
                     request.role_prompt.as_ref().map(BoundedText::as_str),
                     request.credential.expose_secret(),
                     request.autonomy,
+                    request.resolved_route.as_ref(),
                 )?;
                 if let Some(seat_mcp) = self.config.seat_mcp.as_ref() {
                     creation.with_leadership_mcp(seat_mcp);
@@ -6444,7 +7230,13 @@ impl PaseoAdapter {
         // The readback asserts the autonomy the launch asked for, which is what
         // makes the pair evidence: a seat that came back in another mode fails
         // correlation instead of quietly running under it.
-        Self::verify_agent_route(&agent, &request.model_rung, request.autonomy)?;
+        Self::verify_frozen_agent_route(
+            &agent,
+            &request.model_rung,
+            None,
+            request.autonomy,
+            request.resolved_route.as_ref(),
+        )?;
         // A lost create acknowledgement can leave the exact SeatBinding agent
         // attached while its provider thread never initialized. Re-enter that
         // same native identity and reload only the failed pre-thread state;
@@ -6465,7 +7257,13 @@ impl PaseoAdapter {
             }
             agent = self.fetch_agent(&native_id).await?;
             self.verify_agent_placement(&agent, &workspace_id, &labels)?;
-            Self::verify_agent_route(&agent, &request.model_rung, request.autonomy)?;
+            Self::verify_frozen_agent_route(
+                &agent,
+                &request.model_rung,
+                None,
+                request.autonomy,
+                request.resolved_route.as_ref(),
+            )?;
         }
         if agent.provider_session_id().is_none() {
             return Err(RuntimeError::LaunchNotAdmitted {
@@ -6491,12 +7289,34 @@ impl PaseoAdapter {
 
 #[async_trait]
 impl RuntimeAdapter for PaseoAdapter {
+    fn validate_launch_route(
+        &self,
+        route: &kontor_core::launch_route::ResolvedRoute,
+    ) -> RuntimeResult<()> {
+        self.ensure_frozen_provider_available(&route.canonical_rung(), Some(route))
+    }
+
     fn validate_consultation_model_rung(
         &self,
         rung: &ModelRung,
         provenance: &ConsultationRouteProvenance,
     ) -> RuntimeResult<()> {
         super::client::consultation_route_permission_mode(rung, provenance).map(|_| ())
+    }
+
+    fn validate_consultation_launch_route(
+        &self,
+        rung: &ModelRung,
+        provenance: &ConsultationRouteProvenance,
+        route: Option<&kontor_core::launch_route::ResolvedRoute>,
+    ) -> RuntimeResult<()> {
+        self.ensure_frozen_provider_available(rung, route)?;
+        super::client::consultation_route_permission_for_provider(
+            rung,
+            provenance,
+            crate::launch_route::family(rung, route),
+        )
+        .map(|_| ())
     }
 
     fn validate_planning_pair_member_surface(
@@ -7030,14 +7850,17 @@ impl RuntimeAdapter for PaseoAdapter {
         let before = self.fetch_agent_including_archived(native_id).await?;
         let expected_seat = request.seat_binding_id.to_string();
         let fallback_hash = request.route_provenance.evidence_hash.as_str();
-        let restriction_matches =
-            if crate::client::built_in_provider(&request.model_rung.provider.0) == "opencode" {
-                before.label(label::READ_ONLY).is_none()
-                    && before.label(label::OPERATOR_ACCEPTED_FALLBACK) == Some(fallback_hash)
-            } else {
-                before.label(label::READ_ONLY) == Some("true")
-                    && before.label(label::OPERATOR_ACCEPTED_FALLBACK).is_none()
-            };
+        let restriction_matches = if crate::client::built_in_provider(crate::launch_route::family(
+            &request.model_rung,
+            request.resolved_route.as_ref(),
+        )) == "opencode"
+        {
+            before.label(label::READ_ONLY).is_none()
+                && before.label(label::OPERATOR_ACCEPTED_FALLBACK) == Some(fallback_hash)
+        } else {
+            before.label(label::READ_ONLY) == Some("true")
+                && before.label(label::OPERATOR_ACCEPTED_FALLBACK).is_none()
+        };
         if before.label(label::SEAT_BINDING) != Some(expected_seat.as_str())
             || before.label(label::CONSULTATION_RUN).is_none()
             || !restriction_matches
@@ -7045,6 +7868,9 @@ impl RuntimeAdapter for PaseoAdapter {
             return Err(RuntimeError::CorrelationFailed);
         }
         if before.is_archived() {
+            if !retired_without_execution(&before, false) {
+                return Err(ARCHIVE_WITHOUT_CLOSE);
+            }
             return Ok(ConsultationSeatRetireOutcome {
                 identity: request.identity.clone(),
                 archived_at: request.requested_at,
@@ -7053,8 +7879,11 @@ impl RuntimeAdapter for PaseoAdapter {
         // Recovery retires an exact idle predecessor; its obsolete permission
         // mode must not prevent replacing it with the current guarded posture.
         // Route identity still has to match the frozen predecessor.
-        if before.provider != request.model_rung.provider.0
-            || before.model != request.model_rung.model.0
+        crate::launch_route::validate(&request.model_rung, request.resolved_route.as_ref())?;
+        let native_route =
+            crate::launch_route::native_rung(&request.model_rung, request.resolved_route.as_ref());
+        if before.provider != native_route.provider.0
+            || before.model != native_route.model.0
             || request.model_rung.effort.is_some_and(|effort| {
                 before.effective_thinking_option_id.as_deref() != Some(effort.as_str())
             })
@@ -7079,11 +7908,14 @@ impl RuntimeAdapter for PaseoAdapter {
             return Err(RuntimeError::CorrelationFailed);
         }
         let after = self.fetch_agent_including_archived(native_id).await?;
-        if after.id != before.id
-            || after.label(label::SEAT_BINDING) != Some(expected_seat.as_str())
-            || !after.is_archived()
+        if after.id != before.id || after.label(label::SEAT_BINDING) != Some(expected_seat.as_str())
         {
             return Err(RuntimeError::CorrelationFailed);
+        }
+        // The exact predecessor reading back unarchived after the
+        // acknowledgement was reopened; that is no retirement, never absence.
+        if !retired_without_execution(&after, true) {
+            return Err(ARCHIVE_WITHOUT_CLOSE);
         }
         Ok(ConsultationSeatRetireOutcome {
             identity: request.identity.clone(),
@@ -7344,6 +8176,7 @@ impl RuntimeAdapter for PaseoAdapter {
             .ok_or(RuntimeError::CorrelationFailed)?;
         let agent = self
             .hosted_seat_agent(&HostedSeatInspectRequest {
+                resolved_route: request.resolved_route.clone(),
                 seat_binding_id: request.seat_binding_id,
                 identity: request.identity.clone(),
                 model_rung: request.model_rung.clone(),
@@ -7352,10 +8185,10 @@ impl RuntimeAdapter for PaseoAdapter {
             })
             .await?
             .ok_or(RuntimeError::CorrelationFailed)?;
-        if !agent.is_archived() || !agent.pending_permissions.is_empty() {
-            return Err(RuntimeError::ReplacementNotEvidenced {
-                rule: "launch-intent supersession requires an archived predecessor without pending permissions",
-            });
+        // Supersession performs no archive of its own, so only close evidence
+        // proves the predecessor stopped before a successor writer launches.
+        if !retired_without_execution(&agent, false) {
+            return Err(ARCHIVE_WITHOUT_CLOSE);
         }
         if agent.workspace_id.as_deref() != Some(placement.workspace_native_id.as_str())
             || WorkspaceRoot::parse(&agent.cwd)? != placement.canonical_cwd
@@ -7375,9 +8208,13 @@ impl RuntimeAdapter for PaseoAdapter {
         let census = self.fetch_agents(&labels, true).await?;
         let mut matching = census.iter().filter(|candidate| candidate.id == agent.id);
         let confirmed = matching.next().ok_or(RuntimeError::CorrelationFailed)?;
+        // The census is a second readback of the same native; one that shows
+        // it unarchived or no longer closed contradicts the proof.
+        if !retired_without_execution(confirmed, false) {
+            return Err(ARCHIVE_WITHOUT_CLOSE);
+        }
         if matching.next().is_some()
             || confirmed.archived_at != agent.archived_at
-            || !confirmed.pending_permissions.is_empty()
             || confirmed.workspace_id != agent.workspace_id
             || WorkspaceRoot::parse(&confirmed.cwd)? != placement.canonical_cwd
             || confirmed.provider_session_id() != agent.provider_session_id()
@@ -7418,6 +8255,7 @@ impl RuntimeAdapter for PaseoAdapter {
         preflight(&declared, &OperationContext::new(RuntimeCapability::Retire))?;
         let native_id = request.identity.native_id.as_str();
         let inspect = HostedSeatInspectRequest {
+            resolved_route: request.resolved_route.clone(),
             seat_binding_id: request.seat_binding_id,
             identity: request.identity.clone(),
             model_rung: request.model_rung.clone(),
@@ -7425,9 +8263,8 @@ impl RuntimeAdapter for PaseoAdapter {
             requested_at: request.requested_at,
         };
         let Some(before) = self.hosted_seat_agent(&inspect).await? else {
-            return Ok(HostedSeatRetireOutcome {
-                identity: request.identity.clone(),
-                archived_at: request.requested_at,
+            return Err(RuntimeError::ReplacementNotEvidenced {
+                rule: "the missing hosted native has no archive confirmation",
             });
         };
         if let Some(placement) = &request.placement
@@ -7444,25 +8281,31 @@ impl RuntimeAdapter for PaseoAdapter {
                 rule: "the hosted retirement target changed workspace, directory or provider conversation",
             });
         }
-        // An archive stamp is the terminal readback this operation exists to
-        // prove. Older hosted seats may carry a permission mode that no longer
+        // An archive this call did not perform settles the retirement only
+        // with close evidence; the stamp alone may sit beside a live runtime.
+        // Older hosted seats may carry a permission mode that no longer
         // matches the current supervised policy; requiring a live route match
         // before accepting their already-archived state wedges the logical
         // seat permanently. Exact native identity and seat labels above still
         // correlate the predecessor without treating it as driveable.
         if before.is_archived() {
+            if !retired_without_execution(&before, false) {
+                return Err(ARCHIVE_WITHOUT_CLOSE);
+            }
             return Ok(HostedSeatRetireOutcome {
                 identity: request.identity.clone(),
                 archived_at: request.requested_at,
             });
         }
+        // A closed native has already stopped; archiving it is the retirement
+        // proof it lacks, and the readback below must still show no execution.
         if !matches!(
             before.status,
-            PaseoAgentStatus::Idle | PaseoAgentStatus::Error
+            PaseoAgentStatus::Idle | PaseoAgentStatus::Error | PaseoAgentStatus::Closed
         ) || !before.pending_permissions.is_empty()
         {
             return Err(RuntimeError::ReplacementNotEvidenced {
-                rule: "Core Team route correction requires an idle or failed predecessor with no pending permission",
+                rule: "Core Team route correction requires an idle, failed or closed predecessor with no pending permission",
             });
         }
         let output = self
@@ -7475,11 +8318,14 @@ impl RuntimeAdapter for PaseoAdapter {
         }
         let expected_seat = request.seat_binding_id.to_string();
         let after = self.fetch_agent_including_archived(native_id).await?;
-        if after.id != before.id
-            || after.label(label::SEAT_BINDING) != Some(expected_seat.as_str())
-            || !after.is_archived()
+        if after.id != before.id || after.label(label::SEAT_BINDING) != Some(expected_seat.as_str())
         {
             return Err(RuntimeError::CorrelationFailed);
+        }
+        // The exact predecessor reading back unarchived after the
+        // acknowledgement was reopened; that is no retirement, never absence.
+        if !retired_without_execution(&after, true) {
+            return Err(ARCHIVE_WITHOUT_CLOSE);
         }
         Ok(HostedSeatRetireOutcome {
             identity: request.identity.clone(),
@@ -7513,6 +8359,7 @@ impl RuntimeAdapter for PaseoAdapter {
         {
             return Err(RuntimeError::CorrelationFailed);
         }
+        crate::launch_route::verify_agent(&agent, request.resolved_route.as_ref())?;
         // Hosted seats are deliberately absent from the ordinary issued-binding
         // registry, so their delivery evidence cannot live in that registry's
         // in-memory message ledger. Always settle the stable clientMessageId
@@ -7529,7 +8376,9 @@ impl RuntimeAdapter for PaseoAdapter {
                 position,
             });
         }
-        self.ensure_provider_available(&agent.provider)?;
+        if request.resolved_route.is_none() {
+            self.ensure_provider_available(&agent.provider)?;
+        }
         let declared = self.declared().await?;
         preflight(
             &declared,
@@ -7608,6 +8457,7 @@ impl RuntimeAdapter for PaseoAdapter {
         {
             return Err(RuntimeError::CorrelationFailed);
         }
+        crate::launch_route::verify_agent(&agent, request.resolved_route.as_ref())?;
         let rpc = PaseoRpc::send_message(
             self.next_request_id(),
             native_id,
@@ -7654,6 +8504,7 @@ impl RuntimeAdapter for PaseoAdapter {
         {
             return Err(RuntimeError::CorrelationFailed);
         }
+        crate::launch_route::verify_agent(&agent, request.resolved_route.as_ref())?;
         let mut pending_permissions = agent
             .pending_permissions
             .iter()
@@ -7687,6 +8538,7 @@ impl RuntimeAdapter for PaseoAdapter {
         )?;
         let inspection = self
             .inspect_consultation_permissions(&ConsultationPermissionInspectRequest {
+                resolved_route: request.resolved_route.clone(),
                 run_id: request.run_id,
                 seat_binding_id: request.seat_binding_id,
                 identity: request.identity.clone(),
@@ -7718,6 +8570,7 @@ impl RuntimeAdapter for PaseoAdapter {
         }
         let after = self
             .inspect_consultation_permissions(&ConsultationPermissionInspectRequest {
+                resolved_route: request.resolved_route.clone(),
                 run_id: request.run_id,
                 seat_binding_id: request.seat_binding_id,
                 identity: request.identity.clone(),
@@ -8010,6 +8863,27 @@ impl RuntimeAdapter for PaseoAdapter {
         request: &ContainerInspectRequest,
     ) -> RuntimeResult<ContainerInspection> {
         request.validate()?;
+        if let Some(scope) = request.scope.as_ref()
+            && let Some(pin) = scope.consultation_checkout()
+        {
+            let target =
+                request
+                    .binding
+                    .root
+                    .as_ref()
+                    .ok_or(RuntimeError::WorkspacePreparationFailed {
+                        rule: "consultation.runtime_root_missing",
+                    })?;
+            crate::checkout::verify_selected_consultation(
+                &self.config.scope.project_root_cwd,
+                target,
+                pin,
+                request.binding.topology_node_id,
+                request.binding.id,
+                scope,
+            )
+            .await?;
+        }
         let declared = self.declared().await?;
         if !declared.supports(RuntimeCapability::Inspect) {
             return Err(self.refuse(RuntimeCapability::Inspect, &declared));
@@ -8501,12 +9375,24 @@ impl RuntimeAdapter for PaseoAdapter {
                 rule: "the requested root is not the task's durable canonical worktree",
             });
         }
-        crate::checkout::prepare_managed_worktree(
-            &self.config.scope.project_root_cwd,
-            &request.root,
-            &crate::checkout::ManagedBranchBinding::from_scopes([&request.scope, &effective_scope]),
-        )
-        .await?;
+        let binding =
+            crate::checkout::ManagedBranchBinding::from_scopes([&request.scope, &effective_scope]);
+        if let Some(selected) = request.scope.task_checkout() {
+            crate::checkout::verify_selected_task(
+                &self.config.scope.project_root_cwd,
+                &request.root,
+                selected,
+                &binding,
+            )
+            .await?;
+        } else {
+            crate::checkout::prepare_managed_worktree(
+                &self.config.scope.project_root_cwd,
+                &request.root,
+                &binding,
+            )
+            .await?;
+        }
         let project = self.require_project_for(&effective_scope)?;
 
         let workspace_title = request.display_name.as_str();
@@ -8582,6 +9468,91 @@ impl RuntimeAdapter for PaseoAdapter {
     }
 
     async fn launch(&self, request: &LaunchRequest) -> RuntimeResult<LaunchOutcome> {
+        self.launch_attempt(request, None).await
+    }
+
+    async fn lookup_launch_attempt(
+        &self,
+        team_run_id: TeamRunId,
+        agent_run_id: AgentRunId,
+        role_slot_id: &RoleSlotId,
+        attempt: &kontor_runtime::adapter::LaunchAttempt,
+    ) -> RuntimeResult<NativeRuntimeIdentity> {
+        // Strictly passive: these reads never create, prompt, archive, relabel,
+        // subscribe, claim, settle a project or bind, and nothing they find is
+        // adopted. Anything not proved exactly as recorded stays unresolved.
+        let unproved = |rule| RuntimeError::DeliveryConfirmationUnknown { rule };
+        // A positive passive read grant comes before any native is asked about:
+        // an identity that cannot be read, or that grants no workspace reads,
+        // proves nothing.
+        self.require_session_permissions(
+            &[crate::wire::PASEO_PERMISSION_WORKSPACE_READ],
+            RuntimeCapability::Inspect,
+        )
+        .await?;
+        let mut wanted = self.slot_labels(team_run_id, role_slot_id);
+        let slot = self.fetch_agents(&wanted, true).await?;
+        wanted.insert(
+            label::AGENT_RUN.to_owned(),
+            CorrelationLabel::for_run(agent_run_id).to_string(),
+        );
+        wanted.insert(
+            label::LAUNCH_INTENT.to_owned(),
+            attempt.intent_digest.to_string(),
+        );
+        let binding = attempt.binding_id.to_string();
+        let agent = match slot.as_slice() {
+            [] => {
+                return Err(unproved(
+                    "no seat of the recorded launch attempt is on the plane, which does not prove it was never sent",
+                ));
+            }
+            [agent]
+                if agent.matches_labels(&wanted)
+                    && !agent.is_archived()
+                    && (!attempt.keyed || agent.id == binding) =>
+            {
+                agent
+            }
+            _ => {
+                return Err(unproved(
+                    "the recorded launch attempt is not provably its slot's sole live seat",
+                ));
+            }
+        };
+        let bound = self.lock().bindings.snapshots().any(|snapshot| {
+            snapshot.agent_run_id() == agent_run_id
+                || snapshot.identity().native_id.as_str() == agent.id
+        });
+        if bound {
+            return Err(unproved(
+                "the recorded launch attempt's run or native is already bound here",
+            ));
+        }
+        let workspace_id = agent
+            .workspace_id
+            .as_deref()
+            .ok_or(RuntimeError::WorkspaceBindingRequired)?;
+        let sent = Self::attempt_labels(&agent.labels)?;
+        let project_id = self.verified_workspace_project(workspace_id, &sent).await?;
+        if self.attempt_context(attempt.generation, project_id.as_str(), workspace_id, &sent)
+            != attempt.context_digest
+        {
+            return Err(unproved(
+                "the native's host, project, workspace or identity labels are not the recorded attempt's",
+            ));
+        }
+        self.verify_agent_placement(agent, workspace_id, &sent)?;
+        self.first_turn_proved_by(&agent.id, &binding, &attempt.prompt_digest)
+            .await?;
+        Ok(self.identity(ExternalId::parse(&agent.id)?, attempt.generation))
+    }
+
+    async fn launch_attempt(
+        &self,
+        request: &LaunchRequest,
+        gate: Option<&kontor_runtime::adapter::LaunchAttemptGate<'_>>,
+    ) -> RuntimeResult<LaunchOutcome> {
         // First of all, and deliberately: before the transport is touched and
         // before the seat is claimed. `declared()` below asks the transport for
         // its gated server identity, which can establish a connection, and the
@@ -8599,7 +9570,7 @@ impl RuntimeAdapter for PaseoAdapter {
             .map(|configured| configured.permission_overrides)
             .unwrap_or_default();
         let posture = crate::posture::seat_posture(
-            request.model_rung().provider.0.as_str(),
+            crate::launch_route::family(request.model_rung(), request.resolved_route()),
             request.autonomy(),
             &allowances,
         )?;
@@ -8629,24 +9600,36 @@ impl RuntimeAdapter for PaseoAdapter {
             state.generation
         };
 
+        let mut frame_effect = false;
         let outcome = self
-            .launch_admitted(request, &declared, generation, &posture)
+            .launch_admitted(
+                request,
+                &declared,
+                generation,
+                &posture,
+                gate,
+                &mut frame_effect,
+            )
             .await;
         // A failed launch gives the seat back — except when it is not known
         // whether a native seat exists. Releasing there would let the next
         // attempt claim the slot and create a *second* agent for the same run,
         // which is the one outcome the reconciliation claim exists to prevent.
-        // The claim is held until a census can settle it.
-        if matches!(
-            outcome,
-            Err(RuntimeError::DeliveryConfirmationUnknown { .. })
-        ) {
-            return outcome;
+        // The claim is held until a census can settle it. A frame delivery seat
+        // this launch may own that is not yet bound is exactly that, whichever
+        // later step refused, so that refusal is held as unknown; a precise
+        // unknown is kept as it came.
+        match outcome {
+            Ok(outcome) => Ok(outcome),
+            Err(unknown @ RuntimeError::DeliveryConfirmationUnknown { .. }) => Err(unknown),
+            Err(_) if frame_effect => Err(RuntimeError::DeliveryConfirmationUnknown {
+                rule: "a frame delivery seat this launch may own exists unbound and a later step refused; the claim is held until a census settles it",
+            }),
+            Err(error) => {
+                self.lock().admissions.release(request);
+                Err(error)
+            }
         }
-        if outcome.is_err() {
-            self.lock().admissions.release(request);
-        }
-        outcome
     }
 
     async fn resume(&self, request: &ResumeRequest) -> RuntimeResult<ControlPlaneObservation> {
@@ -8679,8 +9662,21 @@ impl RuntimeAdapter for PaseoAdapter {
 
         let native_id = binding.identity().native_id.as_str().to_owned();
         let fresh = self.fetch_agent(&native_id).await?;
+        if let Some(route) = &request.resolved_route {
+            crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
+            if fresh.provider != route.native_alias
+                || fresh.model != route.route_model_id
+                || route.canonical_effort.is_some_and(|effort| {
+                    fresh.effective_thinking_option_id.as_deref() != Some(effort.as_str())
+                })
+            {
+                return Err(RuntimeError::CorrelationFailed);
+            }
+        }
         self.verify_seat_placement(&binding, &fresh).await?;
-        self.ensure_provider_available(&fresh.provider)?;
+        if request.resolved_route.is_none() {
+            self.ensure_provider_available(&fresh.provider)?;
+        }
         self.observe_permissions(binding.binding_id(), &fresh);
 
         if fresh.is_archived() {
@@ -9499,6 +10495,17 @@ impl RuntimeAdapter for PaseoAdapter {
         let agent = self
             .fetch_agent_with_archive(&native_id, &correlation)
             .await?;
+        if let Some(route) = &request.resolved_route {
+            crate::launch_route::validate(&route.canonical_rung(), Some(route))?;
+            if agent.provider != route.native_alias
+                || agent.model != route.route_model_id
+                || route.canonical_effort.is_some_and(|effort| {
+                    agent.effective_thinking_option_id.as_deref() != Some(effort.as_str())
+                })
+            {
+                return Err(RuntimeError::CorrelationFailed);
+            }
+        }
         // An inspect is also the cheapest honest look at the permission
         // lifecycle, which on this wire lives in the agent snapshot rather than
         // in the transcript.
@@ -10802,10 +11809,16 @@ mod task_scope_tests {
         let workspace = PaseoWorkspace {
             id: "wks_ecp".to_owned(),
             project_id: "prj_epic".to_owned(),
+            project_display_name: None,
+            project_custom_name: None,
+            project_root_path: None,
+            project_kind: None,
             workspace_directory: "/repo".to_owned(),
             workspace_kind: PaseoWorkspaceKind::Directory,
             name: "ECP · ASMA-7869 · Kontor Operational MVP".to_owned(),
             title: None,
+            archiving_at: None,
+            worktree_slug: None,
             git_runtime: None,
         };
 
@@ -10831,10 +11844,16 @@ mod task_scope_tests {
         let workspace = PaseoWorkspace {
             id: "wks_existing".to_owned(),
             project_id: "prj_epic".to_owned(),
+            project_display_name: None,
+            project_custom_name: None,
+            project_root_path: None,
+            project_kind: None,
             workspace_directory: "/repo/op-01".to_owned(),
             workspace_kind: PaseoWorkspaceKind::Worktree,
             name: "TSW · ASMA-7870 · OP-01".to_owned(),
             title: None,
+            archiving_at: None,
+            worktree_slug: None,
             git_runtime: Some(crate::wire::PaseoGitRuntime {
                 is_paseo_owned_worktree: true,
             }),
@@ -11208,23 +12227,36 @@ mod governed_pin_tests {
     #[test]
     fn a_launch_that_returns_a_different_provider_alias_fails_correlation() {
         let requested = ModelRung {
-            provider: ProviderRef("codex-work".to_owned()),
+            provider: ProviderRef("codex-b".to_owned()),
             model: ModelRef("gpt-5.6-sol".to_owned()),
             effort: None,
         };
-        let mut agent = agent_on_route("codex-work", "gpt-5.6-sol");
+        let mut agent = agent_on_route("codex-b", "gpt-5.6-sol");
         assert!(
-            PaseoAdapter::verify_agent_route(&agent, &requested, SeatAutonomy::standard()).is_ok(),
+            PaseoAdapter::verify_frozen_agent_route(
+                &agent,
+                &requested,
+                None,
+                SeatAutonomy::standard(),
+                None
+            )
+            .is_ok(),
             "the alias that was asked for is the alias that must be reported"
         );
         // The other Codex login. Same provider family — `built_in_provider`
         // normalizes both aliases to `codex`, so the permission mode and every
         // family-level rule still agree — and yet a different account. The
         // readback is the only thing that can tell them apart.
-        agent.provider = "codex-personal".to_owned();
+        agent.provider = "codex-a".to_owned();
         assert!(
             matches!(
-                PaseoAdapter::verify_agent_route(&agent, &requested, SeatAutonomy::standard()),
+                PaseoAdapter::verify_frozen_agent_route(
+                    &agent,
+                    &requested,
+                    None,
+                    SeatAutonomy::standard(),
+                    None
+                ),
                 Err(RuntimeError::CorrelationFailed)
             ),
             "a launch on another account's alias is not this account's launch"

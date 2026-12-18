@@ -14,6 +14,18 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+crate::closed_enum! {
+    /// Authority resolved from delivery selectors and frozen with a roster.
+    CoreTeamSeatPurpose, "CoreTeamSeatPurpose" {
+        /// Closes architecture and product questions.
+        ArchitectureCloser => "architecture_closer",
+        /// Closes process and routing questions.
+        ProcessCloser => "process_closer",
+        /// Owns the epic's delivery seats.
+        Control => "control",
+    }
+}
+
 use crate::naming::{NameSeparator, NativeNameTemplate, NativeNameToken};
 
 /// Raw reasoning-effort ids exposed by supported runtimes.
@@ -79,29 +91,11 @@ pub struct ModelRung {
 
 impl ModelRung {
     /// Validate one route independently of a live provider catalog.
-    ///
-    /// The DeepSeek V4 Pro family is denied at the domain boundary. It was
-    /// previously reachable through a runtime-only fallback even though the
-    /// governed catalog did not expose it, so catalog omission alone was not a
-    /// sufficient exclusion.
     pub fn validate(&self) -> crate::DomainResult<()> {
         if self.provider.0.trim().is_empty() || self.model.0.trim().is_empty() {
             return Err(crate::DomainError::invalid(
                 "ModelRung",
                 "a model rung must name both provider and model",
-            ));
-        }
-        let normalized: String = self
-            .model
-            .0
-            .chars()
-            .filter(|character| character.is_ascii_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect();
-        if normalized.contains("deepseekv4pro") {
-            return Err(crate::DomainError::invalid(
-                "ModelRung",
-                "the model route is excluded by deployment policy",
             ));
         }
         Ok(())
@@ -2184,8 +2178,6 @@ pub struct BudgetBounds {
 
 impl BudgetBounds {
     /// The largest integer the authorization table can store.
-    ///
-    /// ponytail: SQLite INTEGER is signed; `u64::MAX` would clamp on write.
     const STORABLE_MAX: u64 = i64::MAX as u64;
 
     /// No per-run ceiling. Quota headroom and capacity, not this row, govern.
@@ -2202,7 +2194,7 @@ impl BudgetBounds {
         }
     }
 
-    /// Whether this is the omitted-arm sentinel, not a caller-stated ceiling.
+    /// Whether this matches the reserved storage tuple. A receipt must separately prove omission.
     #[must_use]
     pub fn is_unconstrained(self) -> bool {
         self == Self::unconstrained()
@@ -2223,6 +2215,44 @@ impl BudgetBounds {
             return Err(DomainError::invalid(
                 "BudgetBounds",
                 "every bound must be positive",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate that the bounds fit SQLite's signed integer columns without loss.
+    ///
+    /// # Errors
+    /// Rejects zero bounds and values outside the storage range.
+    pub fn validate_storable(&self) -> DomainResult<()> {
+        self.validate()?;
+        if [
+            self.max_tokens,
+            self.max_commands,
+            self.max_duration_seconds,
+            self.max_cost.minor_units,
+        ]
+        .into_iter()
+        .any(|bound| bound > Self::STORABLE_MAX)
+        {
+            return Err(DomainError::invalid(
+                "BudgetBounds",
+                "every bound must fit a signed 64-bit integer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a caller-stated arming budget.
+    ///
+    /// # Errors
+    /// Rejects bounds that cannot be stored and the tuple reserved for omission.
+    pub fn validate_explicit_arming(&self) -> DomainResult<()> {
+        self.validate_storable()?;
+        if self.is_unconstrained() {
+            return Err(DomainError::invalid(
+                "BudgetBounds",
+                "the omitted-budget values are reserved for omission",
             ));
         }
         Ok(())

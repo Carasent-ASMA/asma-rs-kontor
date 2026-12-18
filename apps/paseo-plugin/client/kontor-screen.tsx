@@ -1,3 +1,5 @@
+import { ProjectSettings } from "./project-panel";
+import { Capacity } from "./ai-capacity";
 import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useHosts } from "@getpaseo/plugin/client";
@@ -12,46 +14,51 @@ import { useOrganizationSettings } from "./use-organization-settings";
 import { useKeyboardSettings } from "./use-keyboard-settings";
 import { useBackShortcut } from "./keyboard-shortcuts";
 import { KeyboardSettingsCard } from "./keyboard-settings-card";
+import { useHostMonitorSettings } from "./use-host-monitor-settings";
+import { HostMonitorSettingsCard } from "./host-monitor-settings-card";
 import { useReadSources } from "./use-read-sources";
 import { useResponsibility } from "./use-responsibility";
 import { useKontorStatus } from "./use-kontor-status";
-import { kontordLine, kontordSentence } from "./kontord-copy";
+import { kontordSentence } from "./kontord-copy";
+import { KontordBanner } from "./kontord-banner";
 import { projectEpicKeys, sourceEpic, sourceInProject } from "./source-scope";
-import { useSessionDirectory } from "./use-session-directory";
-import type { DirectoryEntry } from "./session-directory";
+import { useSharedInventory } from "./shared-inventory";
+import { useSessionRetirementProjection } from "./use-session-lifecycle";
+import { emptyDirectoryState, type DirectoryEntry } from "./session-directory";
 import { clearSessionFilterPatch, patchSessionView, readSessionView, sessionViewTransition } from "./session-view-store";
-import { DESTINATIONS, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
+import { DeskPanel, initialDeskView } from "./pr-desk-panel";
+import { DESTINATIONS, INITIAL_ROUTE, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
-import { Action, Copy, IconButton, type Colors } from "./page-controls";
+import { Action, DisclosureChevron, IconButton, type Colors } from "./page-controls";
 import { ReadOnlyPage } from "./read-only-pages";
 import { DEFAULT_PLAN_VIEW } from "./plan-reader";
 import { DEFAULT_TEAMS_VIEW } from "./teams-source-page";
+import { initialLookup } from "./source-lookup";
 import { OrganizationSettingsPage } from "./organization-settings-page";
-import { openCreatedSession, openSessionById } from "./session-actions";
+import { openCreatedSession, openTakeoverSuccessor, openHandOff, openSessionById, pendingHandOffHost, withdrawHandOff } from "./session-actions";
 import { confirmedEpic, jiraCapture, jiraIssueUrl, withJiraCapture } from "./page-data";
 import { linkedPlans } from "./navigation-state";
-import { useWorkspaceDirectory } from "./use-workspace-directory";
 import { GraphPage } from "./graph-page";
 import { contextPlanSources, resolveContextPlan, refreshContextSource } from "./navigation-state";
 import { NativeFreshnessPill } from "./native-freshness";
 import { StartSwitchSheet, SWITCH_SHEET } from "./start-switch-sheet";
+import type { LeadSource } from "./new-lead-source";
+import { switchViewPatch, type SwitchView } from "./session-state-shortcuts";
 import { configureRecentStorage } from "./recent-sessions";
 import { deviceProfileStorage } from "./viewer-profile";
 import { resolvePlanLink, safeHttpsUrl } from "./plan-links";
 import { declaredPlanWorkstream, planWorkstreamMappings } from "./plan-workstreams";
 import { taskTeamReader } from "./task-team-source";
+import { TokenomicsPage } from "./tokenomics-page";
+import { tokenomicsQuerySchema } from "../shared/tokenomics";
+import { appearanceColors } from "./kontor-appearance";
 
 // One device store; Recent uses a separate key for each host.
 configureRecentStorage(deviceProfileStorage(() => ({ platform: Platform.OS, settings: Settings })));
 
-const PRIMARY_MOBILE: Destination[] = ["Sessions", "Overview", "Plan", "Board"];
-const PRIMARY_DESKTOP: Destination[] = ["Sessions", "Overview", "Plan", "Board", "Graph", "Delivery"];
+const PRIMARY_MOBILE = DESTINATIONS.slice(0, 4);
+const PRIMARY_DESKTOP = DESTINATIONS.slice(0, 6);
 const ICONS: Partial<Record<Destination, string>> = { Sessions: "List", Overview: "LayoutDashboard", Plan: "BookOpen", Board: "Columns3", Graph: "GitBranch", Delivery: "GitPullRequest" };
-function appearanceColors(colors: Colors, appearance: string): Colors {
-  if (appearance === "system") return colors;
-  if (appearance === "dark") return { ...colors, foreground: "#ecedf0", foregroundMuted: "#a8adb7", surface0: "#15171c", surface1: "#1f222a", surface2: "#2e333e", border: "#414754", accent: "#9cbfff" };
-  return { ...colors, foreground: "#20242c", foregroundMuted: "#5e6570", surface0: "#ffffff", surface1: "#f5f6f8", surface2: "#e6ebf2", border: "#c7cdd7", accent: "#245bba" };
-}
 /** Exact sources a page demands; Sessions reads none and never triggers Markdown, a graph or records. */
 export function demandedSourceIdsFor(route: Pick<KontorRoute, "tab" | "sourceId">, sources: readonly ReadSourceSummary[], associationIds: readonly string[] | null): string[] {
   if (route.tab === "Plan" || route.tab === "Board" || route.tab === "Graph") return [...new Set([route.sourceId, ...(associationIds ?? [])].filter((id): id is string => id !== null))];
@@ -62,6 +69,10 @@ export function KontorScreen(props: PluginScreenProps) {
   // Remount all host-local hooks on a host switch; routes remain host-scoped.
   return <HostScreen key={props.host.id} {...props} />;
 }
+/** Stable empty inputs: retirement is a Sessions read, so other pages must not recompute or read it. */
+const NO_SESSION_ENTRIES: readonly DirectoryEntry[] = [];
+const NO_SESSION_DIRECTORY = emptyDirectoryState();
+
 function HostScreen(props: PluginScreenProps) {
   const { host, layout } = props;
   const hosts = useHosts();
@@ -70,9 +81,13 @@ function HostScreen(props: PluginScreenProps) {
   const saved = organization.state.status === "ready" ? organization.state.values : DEFAULT_ORGANIZATION_SETTINGS;
   const colors = appearanceColors(props.theme.colors, saved.appearance);
   const keyboard = useKeyboardSettings();
+  const hostMonitor = useHostMonitorSettings();
   const [route, setRoute] = useState(() => hostNavigation(host.id).route);
   const [sessionsRevision, setSessionsRevision] = useState(0);
   const [menu, setMenu] = useState<"more" | "context" | "switch" | null>(null);
+  // Attach summary's New lead opens the switcher's New lead with that source pinned; any other open starts clean.
+  const [leadSource, setLeadSource] = useState<LeadSource | null>(null);
+  useEffect(() => { if (menu !== "switch") setLeadSource(null); }, [menu]);
   const [pickerQuery, setPickerQuery] = useState("");
   const [rootSize, setRootSize] = useState({ width: 0, height: 0 });
   const rootRef = useRef<View | null>(null), moreRef = useRef<View | null>(null), contextRef = useRef<View | null>(null), switchRef = useRef<View | null>(null);
@@ -80,8 +95,14 @@ function HostScreen(props: PluginScreenProps) {
   const [includeArchived, setIncludeArchived] = useState(() => readSessionView(sessionScopeKey(host.id, route)).includeArchived);
   // The Teams page is controlled by its view in the navigation store, which does not render by itself.
   const [, setTeamsViewRevision] = useState(0);
-  const native = useSessionDirectory({ hostId: host.id, hostStatus, includeArchived });
+  // One shared inventory adapter feeds Sessions, Overview, Search, Activity, Board/Graph links,
+  // project/workspace selectors and Start/Switch; no view enumerates native state on its own.
+  // Sessions always requests the archive-inclusive inventory for its retention projection; the
+  // Sessions view filters membership itself, and other pages keep the operator's archive choice.
+  const inventory = useSharedInventory({ hostId: host.id, hostStatus, includeArchived: route.tab === "Sessions" || includeArchived });
+  const native = inventory.directory;
   const sourceState = useReadSources(host.id, hostStatus);
+  const workCatalog = inventory.catalog;
   const responsibility = useResponsibility(host.id, hostStatus);
   // kontord is optional: its line never changes the native host status, and Sessions never waits for it.
   const kontorStatus = useKontorStatus(host.id, hostStatus);
@@ -91,14 +112,20 @@ function HostScreen(props: PluginScreenProps) {
   const captureRevisions = Object.values(sourceState.reads).flatMap((read) => read.source.kind === "jira" && read.status === "ready" ? [`${read.source.id}@${read.revision}`] : []).sort().join(" ");
   const jira = useMemo(() => jiraCapture(Object.values(sourceState.reads)), [captureRevisions]);
   const linked = useMemo(() => new WeakMap<DirectoryEntry, DirectoryEntry>(), [jira]);
-  const directory = useMemo(() => ({ refresh: native.refresh, state: { ...native.state, entries: withJiraCapture(native.state.entries, jira, linked) } }),
-    [native.refresh, native.state, jira, linked]);
+  const directory = useMemo(() => ({ refresh: native.refresh, retry: native.retry, state: { ...native.state, entries: withJiraCapture(native.state.entries, jira, linked) } }),
+    [native.refresh, native.retry, native.state, jira, linked]);
   const projectEpics = useMemo(() => projectEpicKeys(route.projectId, directory.state.entries), [route.projectId, directory.state.entries]);
   const taskTeams = useMemo(() => taskTeamReader(sourceState.sources, sourceState.teamsSnapshots), [sourceState.sources, sourceState.teamsSnapshots]);
-  const workspaces = useWorkspaceDirectory(host.id, hostStatus === "online");
+  const workspaces = inventory.workspaces;
   const planMappings = useMemo(() => planWorkstreamMappings(sourceState.sources, sourceState.reads, directory.state.entries,
-    workspaces.entries.map((workspace) => ({ id: workspace.id, name: workspace.title ?? workspace.name, projectKey: workspace.projectId, projectName: workspace.projectCustomName ?? workspace.projectDisplayName })), saved.displayMappings, saved.planAssociations),
-    [sourceState.sources, sourceState.reads, directory.state.entries, workspaces.entries, saved.displayMappings, saved.planAssociations]);
+    workspaces.entries.map((workspace) => ({ id: workspace.id, name: workspace.title ?? workspace.name, projectKey: workspace.projectId, projectName: workspace.projectCustomName ?? workspace.projectDisplayName })), saved.displayMappings, saved.planAssociations, sourceState.registry),
+    [sourceState.sources, sourceState.reads, directory.state.entries, workspaces.entries, saved.displayMappings, saved.planAssociations, sourceState.registry]);
+  // New session starts on the desk of the project or epic context the sheet was opened in.
+  const switchScope = useMemo(() => {
+    const epic = route.epicKey?.trim().toLocaleLowerCase();
+    const projectId = route.projectId ?? (epic ? workspaces.entries.find((workspace) => saved.displayMappings[`workspace:${workspace.id}`]?.epic?.trim().toLocaleLowerCase() === epic)?.projectId : undefined);
+    return projectId ? { projectId } : {};
+  }, [route.projectId, route.epicKey, workspaces.entries, saved.displayMappings]);
   const presentation = sourceState.error && !sourceState.available
     ? { ...organization, state: { ...organization.state, status: "error" as const, error: "Plugin source service unavailable; organization preferences are not current." } }
     : organization;
@@ -109,6 +136,20 @@ function HostScreen(props: PluginScreenProps) {
     prepare?.(next);
     setRoute({ ...next }); setQuery(readRouteView(host.id, next).query); setMenu(null);
   }, [host.id]);
+  // Ordinary entry is a navigation event. Subsequent tab choices stay put until the next open.
+  const showOverview = () => visit(INITIAL_ROUTE);
+  const bareEntry = Object.keys(props.params).length === 0;
+  useEffect(() => {
+    if (bareEntry || props.params.tab === "Overview") showOverview();
+  }, [host.id, bareEntry, props.params.tab, props.params.at]);
+  // Only an explicit list request replaces the Sessions filters.
+  const showView = (view: SwitchView) => visit({ tab: "Sessions", ...NO_SCOPE }, undefined, (next) => {
+    const scope = sessionScopeKey(host.id, next);
+    const current = readSessionView(scope);
+    patchSessionView(scope, sessionViewTransition(current, switchViewPatch(current, view)));
+    // Sessions keeps a local view snapshot, so the same route must read the replacement too.
+    setSessionsRevision((revision) => revision + 1);
+  });
   useEffect(() => {
     if (props.params.tab === "Plan") visit({ tab: "Plan", projectId: null, epicKey: null, sourceId: props.params.sourceId ?? null, originAgentId: props.params.agentId ?? null });
   }, [props.params.tab, props.params.sourceId, props.params.agentId, visit]);
@@ -116,6 +157,20 @@ function HostScreen(props: PluginScreenProps) {
   useEffect(() => {
     if (props.params.sheet === SWITCH_SHEET) setMenu("switch");
   }, [props.params.sheet, props.params.at]);
+  // A composer popover hands its open to this screen by a one-shot key. A used, replaced or foreign key opens
+  // nothing and says nothing: this screen is already where to choose again. A sidebar tile also names the host it
+  // showed, so a screen opened on another host explains the mismatch instead of swallowing the tile as stale.
+  useEffect(() => {
+    const shownHostId = props.params.handoffHost;
+    if (props.params.target && shownHostId && shownHostId !== host.id && pendingHandOffHost(props.params.target) === shownHostId) {
+      withdrawHandOff(props.params.target);
+      const shown = hosts.find((candidate) => candidate.serverId === shownHostId)?.label ?? shownHostId;
+      toast.error(`This Kontor sidebar shows ${shown}; the full Kontor screen opens on ${host.label} only. Use the sidebar rows for ${shown}, or open Kontor on ${host.label}.`);
+      return;
+    }
+    const result = openHandOff({ hostId: host.id, key: props.params.target, entries: directory.state.entries, navigation: props.navigation, onOverview: showOverview, onView: showView });
+    if (result && !result.ok && result.reason !== "stale") toast.error(result.message);
+  }, [props.params.target, props.params.handoffHost]);
   useEffect(() => {
     if (routeViewKey(hostNavigation(host.id).route) !== routeViewKey(route)) return;
     const resolved = resolveContextPlan(route, sourceState.sources, sourceState.reads, route.originAgentId ? saved.planAssociations[route.originAgentId] ?? [] : null, projectEpics);
@@ -130,12 +185,12 @@ function HostScreen(props: PluginScreenProps) {
     }
   }, [host.id, route, sourceState.sources, sourceState.reads, saved.planAssociations, projectEpics]);
   const projects = useMemo(() => {
-    const names = new Map((workspaces.projects ?? []).map((project) => [project.projectId, project.projectCustomName ?? project.projectDisplayName]));
+    const names = new Map(workspaces.projects.map((project) => [project.projectId, project.projectCustomName ?? project.projectDisplayName]));
     for (const entry of directory.state.entries) if (entry.projectKey && !names.has(entry.projectKey)) names.set(entry.projectKey, entry.projectName ?? entry.projectKey);
     for (const workspace of workspaces.entries) if (!names.has(workspace.projectId)) names.set(workspace.projectId, workspace.projectCustomName ?? workspace.projectDisplayName);
     return [...names];
   }, [directory.state.entries, workspaces.entries, workspaces.projects]);
-  const projectRoots = useMemo(() => new Map([...workspaces.entries.map((workspace) => [workspace.projectId, workspace.projectRootPath] as const), ...(workspaces.projects ?? []).map((project) => [project.projectId, project.projectRootPath] as const)]), [workspaces.entries, workspaces.projects]);
+  const projectRoots = useMemo(() => new Map([...workspaces.entries.map((workspace) => [workspace.projectId, workspace.projectRootPath] as const), ...workspaces.projects.map((project) => [project.projectId, project.projectRootPath] as const)]), [workspaces.entries, workspaces.projects]);
   const selectedPlan = route.sourceId ? sourceState.sources.find((source) => source.id === route.sourceId && source.kind === "plan") : undefined;
   const scopedEpic = selectedPlan ? sourceEpic(selectedPlan, sourceState.reads[selectedPlan.id]) : route.epicKey;
   const entries = useMemo(() => directory.state.entries.filter((entry) => (route.projectId === null || entry.projectKey === route.projectId)
@@ -149,6 +204,17 @@ function HostScreen(props: PluginScreenProps) {
   const linkedContext = ["Plan", "Graph", "Board"].includes(route.tab) && associationIds !== null;
   const sources = linkedContext ? sourcesInContext.filter((source) => source.kind !== "plan" || associationIds!.includes(source.id)) : sourcesInContext;
   const reads = Object.fromEntries(Object.entries(sourceState.reads).filter(([id]) => sources.some((source) => source.id === id)));
+  // Read-only retention is a Sessions projection over the shared archive-inclusive directory and the
+  // already-read source/receipt evidence. Other pages neither read nor project it.
+  const projecting = route.tab === "Sessions";
+  const retirement = useSessionRetirementProjection(host.id, {
+    entries: projecting ? directory.state.entries : NO_SESSION_ENTRIES,
+    directory: projecting ? directory.state : NO_SESSION_DIRECTORY,
+    sources: projecting ? sourcesInContext : undefined,
+    reads: projecting ? sourceState.reads : undefined,
+    associations: projecting ? saved.planAssociations : undefined,
+    enabled: projecting,
+  });
   // Pages demand exact reads for their own context: the selected plan and its linked associations on Plan,
   // Board and Graph; the context sources on the recorded and overview pages; none on Sessions.
   const demandedSourceIds = useMemo(() => demandedSourceIdsFor(route, sources, associationIds),
@@ -218,7 +284,7 @@ function HostScreen(props: PluginScreenProps) {
   const moreActive = !primary.includes(route.tab);
   const navigationItems = <>
       {primary.map((tab) => <Action key={tab} tab stacked={layout.compact} colors={colors} icon={ICONS[tab]} label={tab} selected={route.tab === tab} onPress={() => tabPress(tab)} />)}
-      <Action ref={moreRef} stacked={layout.compact} colors={colors} icon="Ellipsis" label="More" trailing={layout.compact ? undefined : "⌄"} accessibilityLabel={`More Kontor views${moreActive ? `, current: ${route.tab}` : ""}`} expanded={menu === "more"} selected={moreActive} onPress={() => toggle("more")} />
+      <Action ref={moreRef} stacked={layout.compact} colors={colors} icon="Ellipsis" label="More" trailing={layout.compact ? undefined : <DisclosureChevron open={menu === "more"} colors={colors} />} accessibilityLabel={`More Kontor views${moreActive ? `, current: ${route.tab}` : ""}`} expanded={menu === "more"} selected={moreActive} onPress={() => toggle("more")} />
     </>;
   // A desktop strip inside the context row and a five-column compact bottom bar, as in the prototype.
   const navigation = layout.compact
@@ -259,34 +325,48 @@ function HostScreen(props: PluginScreenProps) {
       {planChoices.length ? group(linkedContext ? "Plans linked to this conversation" : "Configured plans") : null}
       {planChoices.map((source) => { const key = sourceEpic(source, sourceState.reads[source.id]); return <MenuItem key={`source:${source.id}`} label={source.title} detail={[key && jiraIssueUrl(key) ? key : null, declaredPlanWorkstream(source, sourceState.reads[source.id])].filter(Boolean).join(" · ") || null} accessibilityLabel={`Plan: ${source.title}${key ? `, ${key}` : ""}`} tall={layout.compact} selected={route.sourceId === source.id} colors={colors} onPress={() => selectSource(source.id)} />; })}
       {epicChoices.length ? group("Epics without a configured plan") : null}
-      {epicChoices.map((epicKey) => { const count = directory.state.entries.filter((entry) => confirmedEpic(entry) === epicKey).length; return <MenuItem key={`epic:${epicKey}`} label={epicKey} detail={`${count} session${count === 1 ? "" : "s"}`} tall={layout.compact} selected={route.sourceId === null && route.epicKey === epicKey} colors={colors} onPress={() => visitContext({ projectId: null, epicKey, sourceId: null, sourceRevision: null, originAgentId: null })} />; })}
+      {epicChoices.map((epicKey) => { const count = directory.state.entries.filter((entry) => confirmedEpic(entry) === epicKey).length; const detail = directory.state.labelsComplete === true ? `${count} session${count === 1 ? "" : "s"}` : "session count unknown: shared catalog rows carry no labels"; return <MenuItem key={`epic:${epicKey}`} label={epicKey} detail={detail} tall={layout.compact} selected={route.sourceId === null && route.epicKey === epicKey} colors={colors} onPress={() => visitContext({ projectId: null, epicKey, sourceId: null, sourceRevision: null, originAgentId: null })} />; })}
       {projectChoices.length ? group("Native projects") : null}
       {projectChoices.map(([id, name]) => <MenuItem key={`project:${id}`} label={name} tall={layout.compact} selected={route.projectId === id && route.epicKey === null && route.sourceId === null} colors={colors} onPress={() => visit({ projectId: id, epicKey: null, sourceId: null, originAgentId: null })} />)}
       {!sourceState.sources.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 10 }}>{sourceChoiceNote}</Text> : null}
       {!planChoices.length && !epicChoices.length && !projectChoices.length && needle ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 10 }}>No plan, epic or project matches “{pickerQuery.trim()}”.</Text> : null}
     </ScrollView>
-  </AnchoredMenu> : menu === "switch" ? <StartSwitchSheet anchor={switchRef} root={rootRef} rootSize={rootSize} compact={layout.compact} colors={colors} hostId={host.id} hostStatus={hostStatus} directory={directory.state}
+  </AnchoredMenu> : menu === "switch" ? <StartSwitchSheet anchor={switchRef} root={rootRef} rootSize={rootSize} compact={layout.compact} colors={colors} hostId={host.id} hostStatus={hostStatus} directory={directory.state} initialScope={switchScope} initialSource={leadSource}
     canOpen={!!props.navigation} onClose={() => setMenu(null)} onOpen={(entry) => { setMenu(null); open(entry); }}
+    onOpenTakeover={(outcome) => { const result = openTakeoverSuccessor({ outcome, serverId: host.id, navigation: props.navigation }); if (result.ok) setMenu(null); else toast.error(result.message); return result; }}
     onOpenCreated={(outcome) => { const result = openCreatedSession({ outcome, serverId: host.id, navigation: props.navigation }); if (result.ok) setMenu(null); return result; }}
-    onShowAll={(text) => visit({ tab: "Sessions", ...NO_SCOPE }, undefined, (next) => {
-      const scope = sessionScopeKey(host.id, next);
-      const current = readSessionView(scope);
-      patchSessionView(scope, sessionViewTransition(current, { ...clearSessionFilterPatch(current), query: text, membership: "sessions", includeArchived: false, scrollOffset: 0 }));
-      // Sessions keeps a local view snapshot, so the same route must read the replacement too.
-      setSessionsRevision((revision) => revision + 1);
-    })} /> : null;
+    onOverview={showOverview} onShowView={showView} /> : null;
+  const capacity = <Capacity directory={directory.state.live ? directory.state.entries : []}
+    onOpen={props.navigation && directory.state.live ? open : undefined} initialOpen={route.tab === "Overview"} hostId={host.id} online={hostStatus === "online"} colors={colors} />;
   let page;
-  if (route.tab === "Sessions") page = <SessionsScreen key={`${sessionScopeKey(host.id, route)}:${sessionsRevision}`} viewScope={sessionScopeKey(host.id, route)} {...props} theme={{ ...props.theme, colors }} directory={directory} organization={presentation} projectId={route.projectId} epicKey={route.epicKey} onIncludeArchived={setIncludeArchived}
+  if (route.tab === "Tokenomics") page = <TokenomicsPage key={routeViewKey(route)} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact}
+    initialQuery={readPageView(host.id, route, tokenomicsQuerySchema.parse({}))} onQuery={(value) => writePageView(host.id, route, value)} onCopy={copyText}
+    initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })} />;
+  else if (route.tab === "Sessions") page = <SessionsScreen key={`${sessionScopeKey(host.id, route)}:${sessionsRevision}`} viewScope={sessionScopeKey(host.id, route)} {...props} theme={{ ...props.theme, colors }} directory={directory} retirement={retirement} organization={presentation} projectId={route.projectId} epicKey={route.epicKey} onIncludeArchived={setIncludeArchived}
+    onNewLead={(source) => { setLeadSource(source); setMenu("switch"); }}
     scopeLabel={route.epicKey ?? (route.projectId === null ? null : projectName ?? "Project unavailable")} onClearScope={() => visit({ ...NO_SCOPE })}
     planMappings={planMappings} workstreamRegistry={sourceState.registry} workstreamSources={sourcesInContext} workstreamReads={sourceState.reads} responsibility={responsibility}
     workstreamNote={sourceState.error ?? (sourceState.registry?.diagnostics.join(" ") || null)}
     planSources={planSources} onEpicTab={(tab, epicKey, sourceId) => visitContext({ tab, epicKey, sourceId, sourceRevision: sourceId ? sourceState.reads[sourceId]?.revision ?? null : null, originAgentId: null })}
     projects={projects.map(([id, name]) => ({ id, name, root: projectRoots.get(id) }))}
     workspaces={workspaces.entries.filter((workspace) => (route.projectId === null || workspace.projectId === route.projectId) && (route.epicKey === null || saved.displayMappings[`workspace:${workspace.id}`]?.epic?.trim().toLocaleLowerCase() === route.epicKey.trim().toLocaleLowerCase())).map((workspace) => ({ id: workspace.id, name: workspace.title ?? workspace.name, projectKey: workspace.projectId, projectName: workspace.projectCustomName ?? workspace.projectDisplayName }))}
-    workspaceNote={[workspaces.error ?? (workspaces.readAt ? `Empty workspaces from the workspace list read ${new Date(workspaces.readAt).toLocaleTimeString()}` : "Reading the workspace list…"), workspaces.projectError ?? (workspaces.projectsReadAt ? `Projects read ${new Date(workspaces.projectsReadAt).toLocaleTimeString()}` : "Reading the project list…")].join(" · ")} />;
+    workspaceNote={[workspaces.error ?? (workspaces.readAt ? `${workspaces.source === "catalog" ? "Shared catalog" : workspaces.source === "catalog-snapshot" ? "Shared catalog snapshot" : "Workspace list"} read ${new Date(workspaces.readAt).toLocaleTimeString()}` : "Reading the workspace list…"), workspaces.projectError ?? (workspaces.projectsReadAt ? `Projects read ${new Date(workspaces.projectsReadAt).toLocaleTimeString()}` : "Reading the project list…")].join(" · ")} />;
   else if (route.tab === "Settings") page = <OrganizationSettingsPage colors={colors} state={presentation.state} entries={directory.state.entries} workspaces={workspaces.entries.map((workspace) => ({ id: workspace.id, name: workspace.title ?? workspace.name }))} sources={sourceState.sources} reads={sourceState.reads} teamsSnapshots={sourceState.teamsSnapshots} teamsErrors={sourceState.teamsErrors} sourcesAvailable={sourceState.available} sourceError={sourceState.error} kontord={kontord} refresh={() => { void sourceState.refresh(); }}
+    capacity={capacity}
+    initialOffset={readRouteView(host.id, route).offset} onScroll={offset => writeRouteView(host.id, route, { offset })}
+    lookup={{ initialLookup: readPageView(host.id, route, initialLookup), onLookup: view => writePageView(host.id, route, view),
+      planIds: sourcesInContext.filter(source => source.kind === "plan").map(source => source.id),
+      openPlan: id => {
+        const plan = sourcesInContext.find(s => s.kind === "plan" && s.id === id);
+        const read = sourceState.reads[id];
+        if (!plan || !sourceState.available || !read || read.status === "unavailable") return;
+        visit({ tab: "Plan", sourceId: id, sourceRevision: plan.expectedSha256 ?? read.revision,
+          projectId: plan.projectId ?? route.projectId, epicKey: sourceEpic(plan, read), originAgentId: null });
+      } }}
     onOpenTeams={() => visit({ tab: "AI teams & sessions", ...tabScope(host.id, "AI teams & sessions") }, undefined, (next) => writePageView(host.id, next, { ...readPageView(host.id, next, DEFAULT_TEAMS_VIEW), configured: true }))}
-    keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />} />;
+    projects={<ProjectSettings hostId={host.id} hostLabel={host.label} online={hostStatus === "online"} colors={colors} state={presentation.state} />}
+    keyboard={<KeyboardSettingsCard state={keyboard.state} save={keyboard.save} colors={colors} web={layout.platform === "web"} root={rootRef} copy={copy} />}
+    hostMonitor={<HostMonitorSettingsCard state={hostMonitor.state} save={hostMonitor.save} colors={colors} />} />;
   else if (route.tab === "Board" || route.tab === "Graph") page = <GraphPage key={routeViewKey(route)} mode={route.tab} hostId={host.id} theme={{ ...props.theme, colors }} compact={layout.compact} sources={sources} selectedId={route.sourceId} reads={reads} available={sourceState.available} error={sourceState.error} epicKey={scopedEpic} onBoard={() => visit({ tab: "Board" })}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })}
     onChooseSource={() => toggle("context")} onCopy={copy}
@@ -303,12 +383,14 @@ function HostScreen(props: PluginScreenProps) {
         const scope = sessionScopeKey(host.id, next);
         patchSessionView(scope, sessionViewTransition(readSessionView(scope), { task, query: "", status: "all", scrollOffset: 0 }));
       }) }} taskTeams={taskTeams} />;
-  else page = <ReadOnlyPage key={routeViewKey(route)} compact={layout.compact} onChooseSource={() => toggle("context")} onDocumentLink={openDocumentLink} onCopy={copy} onExternalLink={openExternalLink} contextLabel={route.sourceId ? selectedPlan?.title ?? "Source unavailable" : projectLabel} tab={route.tab} colors={colors} entries={entries} directory={directory.state} sources={sources} reads={reads} sourceId={route.sourceId}
+  else page = <ReadOnlyPage capacity={capacity} desk={unscoped && route.tab === "Overview" ?
+    <DeskPanel key={host.id} initial={readPageView(host.id, route, initialDeskView)} onView={view => writePageView(host.id, route, view)} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact} onLink={openExternalLink} /> : null}
+    key={routeViewKey(route)} compact={layout.compact} onChooseSource={() => toggle("context")} onDocumentLink={openDocumentLink} onCopy={copy} onExternalLink={openExternalLink} contextLabel={route.sourceId ? selectedPlan?.title ?? "Source unavailable" : projectLabel} tab={route.tab} colors={colors} entries={entries} directory={directory.state} sources={sources} reads={reads} sourceId={route.sourceId}
     teamsSources={sourceState.sources.filter((source) => source.kind === "teams")} teamsJsonReads={Object.fromEntries(Object.entries(sourceState.reads).filter(([, read]) => read.source.kind === "teams"))}
-    teamsSnapshots={sourceState.teamsSnapshots} teamsErrors={sourceState.teamsErrors} teamsBindingDiagnostics={sourceState.teamsBindingDiagnostics} teamsAvailable={sourceState.available}
+    teamsSnapshots={sourceState.teamsSnapshots} teamsErrors={sourceState.teamsErrors} teamsBindingDiagnostics={sourceState.teamsBindingDiagnostics} teamsAvailable={sourceState.available} catalog={workCatalog}
     sourceError={sourceState.error} kontord={kontord} query={query} setQuery={setSearch} onSource={(sourceId) => selectSource(sourceId, "Plan")} onOpen={open} onTab={(tab) => visit({ tab, originAgentId: null })}
     onEpicTab={(tab, epicKey, sourceId) => visitContext({ tab, epicKey, sourceId, sourceRevision: sourceId ? sourceState.reads[sourceId]?.revision ?? null : null, originAgentId: null })}
-    scoped={!unscoped} onGraph={() => visit({ tab: "Graph" })}
+    scoped={!unscoped} epicScoped={scopedEpic !== null} onGraph={() => visit({ tab: "Graph" })}
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
     teamsView={readPageView(host.id, route, DEFAULT_TEAMS_VIEW)} onTeamsView={(view) => { writePageView(host.id, route, view); setTeamsViewRevision((revision) => revision + 1); }}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => { writeRouteView(host.id, route, { offset }); }} />;
@@ -335,7 +417,7 @@ function HostScreen(props: PluginScreenProps) {
       </View>
     </View>}
     {layout.compact && conversationReturn ? <View testID="kontor-conversation-return-row" style={{ minHeight: 44, flexDirection: "row", justifyContent: "flex-end" }}>{conversationReturn}</View> : null}
-    {route.tab === "Sessions" ? null : <View testID="kontor-kontord-line" style={{ paddingHorizontal: layout.compact ? 8 : 12, paddingVertical: 3 }}><Copy colors={colors} muted small>{kontordLine(kontorStatus)}</Copy></View>}
+    {route.tab === "Sessions" ? null : <KontordBanner status={kontorStatus} compact={layout.compact} colors={colors} />}
     <View style={{ flex: 1 }}>{page}</View>
     {layout.compact ? navigation : null}
     {menus}

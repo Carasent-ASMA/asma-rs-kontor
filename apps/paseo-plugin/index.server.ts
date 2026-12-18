@@ -1,5 +1,11 @@
+import { readProjectFolder, readProjectHost } from "./shared/project-folders";
+import { inspectFolder } from "./server/project-folders";
+import { contributeProceduralTakeover } from "./server/procedural-takeover";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { contribute } from "./server/hooks";
+import { contributeVendorUsage } from "./server/vendor-usage";
+import { contributeCapacity } from "./server/ai-capacity";
+import { contributeHostMonitor } from "./server/host-monitor/contribute";
+import { contribute, contributePlacement } from "./server/hooks";
 import { readFloor, reportFloor } from "./server/floor";
 import { organizationSettings } from "./shared/organization";
 import { keyboardSettings } from "./shared/keyboard";
@@ -8,16 +14,55 @@ import { createTeamsSourceAdapter } from "./server/teams-source-adapter";
 import { readTeamsSource } from "./shared/teams-source-snapshot";
 import { sourceCatalog, contributeReadSources } from "./server/read-sources";
 import { contributeSessionLifecycle } from "./server/session-lifecycle";
+import { contributeSessionQuestions } from "./server/session-questions";
+import { contributePinnedPermissionDisposition } from "./server/pinned-permission-disposition";
 import { contributeSessionCreate } from "./server/session-create";
+import { contributeSessionRename } from "./server/session-rename";
+import { contributeSessionSwitch } from "./server/session-switch";
+import { readConfig } from "./server/config";
+import { contributeSessionPromotion } from "./server/session-promotion";
 import { contributeResponsibility } from "./server/responsibility";
 import { contributeKontorStatus } from "./server/kontor-status";
+import { contributeTokenomics } from "./server/tokenomics";
+import { contributeDesk } from "./server/pr-desk";
+import { readInstalledNavigatorCapabilities } from "./server/session-navigator";
+import { contributeSessionSummaries } from "./server/session-summaries";
+import { contributeWorkCatalog } from "./server/work-catalog";
 
 export default function plugin(server: PluginServerContext): () => void {
+  contributeTokenomics(server);
+  contributeDesk(server);
   contributeSessionLifecycle(server);
+  contributeSessionQuestions(server);
+  const stopPinnedPermissions = contributePinnedPermissionDisposition(server);
+  contributeProceduralTakeover(server);
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
-  contributeSessionCreate(server);
   const settings = server.registerSettings(organizationSettings);
+  server.handle(readProjectHost, async (_, { paseo }) => (await paseo.hosts.list()).self.serverId);
+  server.handle(readProjectFolder, async (input, { paseo }) => {
+    if (input.hostId !== (await paseo.hosts.list()).self.serverId) throw new Error("Choose a folder on the current Paseo host.");
+    if (input.action !== "verify") return inspectFolder(input.hostId, input.path, input.action);
+    const state = await settings.read();
+    if (state.status !== "ready") throw new Error("Project settings are unavailable. Reopen the project picker.");
+    return inspectFolder(input.hostId, input.path, input.action, state.values.projectLibrary);
+  });
+  const stopChatTitles = contributeSessionCreate(server, async () => {
+    const state = await settings.read();
+    if (state.status !== "ready") throw new Error("New lead settings are unavailable.");
+    return state.values.newLeadDefault ?? null;
+  }, async () => {
+    const state = await settings.read();
+    return state.status === "ready" ? state.values.projectLibrary : undefined;
+  });
+  contributeSessionPromotion(server);
+  const sessionConfig = readConfig();
+  contributeSessionRename(server, sessionConfig);
+  const stopSwitch = contributeSessionSwitch(server, sessionConfig);
+  contributeVendorUsage(server);
+  const stopCapacity = contributeCapacity(server);
+  contributeSessionSummaries(server, { capabilities: (paseo) => readInstalledNavigatorCapabilities(paseo, sessionConfig.paseoHost) });
   server.registerSettings(keyboardSettings);
+  const stopHostMonitor = contributeHostMonitor(server);
   server.handle(readTeamsSource, (input) => {
     const catalog = sourceCatalog();
     const bindings = teamsSourceBindings(catalog.sources);
@@ -25,11 +70,14 @@ export default function plugin(server: PluginServerContext): () => void {
   });
   const stopSources = contributeReadSources(server, settings, sourceCatalog);
   contributeResponsibility(server);
-  // The operator's floor.json is read once per worker start; off registers none of the three hooks.
+  // The operator's floor.json is read once per worker start; off registers neither seat hook.
   const floor = readFloor();
   reportFloor(floor);
   // Registered whatever the floor; the floor is only reported, as whether new agents get kontor-observer.
   const stopStatus = contributeKontorStatus(server, floor.enabled);
+  const stopCatalog = contributeWorkCatalog(server);
   const stopHooks = floor.enabled ? contribute(server) : () => {};
-  return () => { stopSources(); stopStatus(); stopHooks(); };
+  // Registered whatever the floor; each creation reads placement.json, and absent follows the floor.
+  const stopPlacement = contributePlacement(server, floor.enabled);
+  return () => { stopChatTitles(); stopSwitch(); stopSources(); stopStatus(); stopCatalog(); stopHooks(); stopPlacement(); stopPinnedPermissions(); stopCapacity(); stopHostMonitor(); };
 }

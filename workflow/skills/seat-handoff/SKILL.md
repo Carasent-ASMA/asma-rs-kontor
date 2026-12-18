@@ -67,6 +67,21 @@ record before advancing. **Observed** — what a supported runtime/API actually
 persisted or read back; absence of observed proof blocks claims of durable
 transition even when the procedure was followed in chat.
 
+## Admission gate-evidence dry-run
+
+Before claiming gate readiness or spending a review round, SWE runs a dry-run
+in its admitted checkout within its existing tool profile. SWE checks the exact
+verification commands, the required tools, and minimum credential availability
+without inspecting or disclosing secrets. SWE records each expected artifact,
+its destination storage path, and its intended reader, and runs a safe,
+authorized, non-destructive check proving each artifact can be produced at that
+destination and read by that reader. Never overwrite existing evidence, never
+inspect credentials, and never infer readiness from command exit alone.
+Missing, denied, or unproven readiness holds handoff and review spend with the
+prerequisite, its owner, and the needed remedy, without adding any new
+mechanism, permission, grant, or unowned install. Gate measurement stays with
+its existing owner.
+
 ## Normal handoff procedure
 
 1. Verify source phase complete and required artifacts present (commit SHA or
@@ -74,10 +89,15 @@ transition even when the procedure was followed in chat.
 2. Verify target phase eligible under the **selected workflow revision** (not
    "latest" implicitly).
 3. Identify exact receiver seat and occupant (reuse idle persistent seat when
-   eligible).
+   eligible). Apply
+   [selected fleet enforcement](../epic-orchestration/references/fleet-selection.md)
+   to its role binding and effective runtime route before receiver task effects;
+   a previously idle occupant is not automatically eligible.
 4. Assemble the **common evidence envelope** plus: fulfilled and **unverified**
    criteria, findings, next action, instruction references by path (not full
-   policy text).
+   policy text). Quote restored briefs, historical findings and outside text
+   using the [replay reference](references/replay-reference.md). State the
+   currently authorized next action separately.
 5. Deliver handoff package; require receiver **acknowledgement of the exact
    artifact revision** before the receiver starts verification work.
 6. Source stops claiming the target phase; remains reusable idle for its own role.
@@ -117,6 +137,33 @@ New commits invalidate affected acceptance evidence; change-impact rules decide
 which tests/reviews repeat. Round limits come from the **selected workflow**, not
 a universal number in this skill.
 
+### Parked gate and bounded disposition
+
+When a gate rejection parks the work under the selected workflow's parking
+rule, apply [review and gates](../../../docs/WORKFLOW.md#35-review-and-gates).
+Do not hard-code a universal rejection threshold in this skill. Keep the parked
+gate, the same independent gate, retained provenance, history, all failed
+findings, and all rejection and retry counters across sessions, takeovers, and
+replays.
+
+- Keep selected workflow reviewer eligibility and any explicit original-signer
+  requirement under existing policy. Where existing policy does not require the
+  same named person, allow only an already authorized independent successor
+  under the existing successor contract, and never revive a parked run.
+- Before any authorized send to an existing qualified bounded advisor route,
+  write one durable record tied to the parked decision and artifact revision.
+  Reconcile uncertain delivery before acting, and reuse that record on replay
+  so at most one disposition runs.
+- Advice grants nothing. Only fresh evidence addressing the rejected findings
+  on a verified revision can return the work to the same independent gate under
+  existing or explicit authority.
+- If that existing bounded route is unavailable, unqualified, or unauthorized,
+  routing stays procedural only and the original gate stays parked.
+- When escalating to a human, send one actionable brief naming the missing
+  evidence, the owner, the decision needed, and the resume trigger.
+- Add no new mechanism, profile, permission, or grant. Gate measurement stays
+  with its existing owner.
+
 ## Remediation procedure
 
 When completion review rejects the epic candidate:
@@ -129,6 +176,24 @@ When completion review rejects the epic candidate:
 4. TPM dispatches remediation tasks through [agent-dispatch](../agent-dispatch/SKILL.md).
 5. Corrected evidence receives a **clean independent re-review**.
 6. Exhausted rounds follow the owning workflow escalation, not session replacement.
+
+## Conditional ADHOC promotion
+
+Promotion into an epic is not a brain change by default.
+
+- If authoritative discovery finds no canonical epic LSA, promote the same native
+  ADHOC LSA in place. Preserve its ID, history, model and operator title; bind the
+  epic context and project the logical LSA node while retaining and reporting the
+  native `ADHOC` origin. Do not claim a workspace move and do not create a seat.
+- If a distinct canonical epic LSA exists, use the normal handoff procedure with
+  the durable summary, decisions, artifacts and revisions, fulfilled and unverified
+  criteria, findings and next action. Require that exact receiver's exact-revision
+  acknowledgement before releasing the source; create no second lead.
+- Unknown, incomplete or ambiguous discovery is not evidence of absence. A legacy
+  fixed persona that forbids promotion needs supported same-ID refresh; otherwise
+  report the legacy gap and do not substitute a fresh session.
+- Promotion grants no tracker, runtime or scheduler authority beyond the receiving
+  role's existing boundaries, and does not inherit stale grants.
 
 <a id="brain-change-handoff"></a>
 
@@ -143,6 +208,11 @@ special recovery rules are added.
 
 A planned brain change follows this rule:
 
+First apply [selected fleet enforcement](../epic-orchestration/references/fleet-selection.md).
+Select the target route from the receiving role's fleet binding and verify its
+effective readback before task effects. A handoff or promotion cannot authorize
+an off-fleet model; preserve identity and work while resolving a mismatch.
+
 - **Same vendor:** change the model of the same session at a clear boundary.
   Keep the native identity; do not create a seat.
 - **Different vendors:** do a phase handoff at plan approval, before any child
@@ -151,8 +221,9 @@ A planned brain change follows this rule:
 - [seat-takeover](../seat-takeover/SKILL.md) handles same-work recovery or explicitly authorized
   replacement. The planned phase-boundary brain change above uses handoff.
 
-New brainstorm work uses this handoff: the premium brainstorm Adam hands the
-approved plan to the coordinator Adam and stops.
+A new epic's brainstorm is not a handoff when no canonical epic LSA exists: the
+same ADHOC LSA is promoted in place under the conditional promotion rule.
+For the ADHOC-to-epic promotion case only, use this handoff when a distinct canonical epic LSA already exists; the planned provider/brain-change procedure above remains governed by its own conditions.
 
 ## Refuse premature closure
 

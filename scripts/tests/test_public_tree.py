@@ -171,24 +171,14 @@ class AccountAliasTests(unittest.TestCase):
             codes("docs/evidence/X/log.gz", packed), [public_tree.CODE_ACCOUNT_ALIAS]
         )
 
-    def test_the_code_exemption_lists_exact_files(self) -> None:
-        exempt = [
+    def test_refuses_aliases_in_formerly_exempt_paths(self) -> None:
+        formerly_exempt = [
             "crates/kontor-daemon/src/applications.rs",
             "crates/kontor-teams/fixtures/mvp-team-pack.json",
             "crates/kontor-api/contract/openapi.json",
             "apps/console/public/tokenomics/index.html",
         ]
-        for path in exempt:
-            with self.subTest(path=path):
-                self.assertEqual(codes(path, f'"{WORK_ALIAS}"'), [])
-        not_exempt = [
-            "crates/kontor-daemon/src/new_module.rs",
-            "crates/kontor-daemon/src/applications.rs.orig",
-            "crates/kontor-daemon/src",
-            "apps/console/src/state/teams.ts",
-            "docs/crates/kontor-daemon/src/applications.rs",
-        ]
-        for path in not_exempt:
+        for path in formerly_exempt:
             with self.subTest(path=path):
                 self.assertEqual(
                     codes(path, f'"{WORK_ALIAS}"'), [public_tree.CODE_ACCOUNT_ALIAS]
@@ -262,12 +252,6 @@ class TreeTests(unittest.TestCase):
             ["docs/a.md:2", public_tree.CODE_ACCOUNT_ALIAS],
         )
 
-    def test_every_exempt_file_still_names_an_alias(self) -> None:
-        for path in sorted(public_tree.ALIAS_CODE_EXEMPTION):
-            with self.subTest(path=path):
-                content = (REPO_ROOT / path).read_bytes()
-                self.assertIsNotNone(public_tree._ACCOUNT_ALIAS_RE.search(content))
-
     def test_the_repository_tree_passes(self) -> None:
         scanned, refusals = public_tree.tree_refusals(REPO_ROOT)
         self.assertGreater(scanned, 1000)
@@ -275,30 +259,28 @@ class TreeTests(unittest.TestCase):
 
 
 class VerifyTreeTests(unittest.TestCase):
-    def test_verify_tree_runs_the_check_and_its_tests_first(self) -> None:
+    def test_verifier_keeps_public_tree_as_first_check(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "verify_tree", SCRIPTS_DIR / "verify-tree.py"
         )
         assert spec is not None and spec.loader is not None
-        verify_tree = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verify_tree)
-        commands: list[list[str]] = []
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        commands = []
 
-        def first_two_gates(cmd: list[str], cwd: Path) -> None:
+        def stop(cmd, log, stream, cwd):
             commands.append(cmd)
-            if len(commands) == 2:
-                raise SystemExit("stop after the second gate")
+            raise SystemExit("stop before execution")
 
-        verify_tree.run = first_two_gates
-        with self.assertRaises(SystemExit):
-            verify_tree.run_gates(Path("/nonexistent-tree"))
-        self.assertEqual(
-            commands,
-            [
-                [sys.executable, "scripts/public_tree.py", "."],
-                [sys.executable, "-B", "-m", "unittest", "discover", "-s", "scripts/tests"],
-            ],
-        )
+        verifier.lanes.run_streaming = stop
+        verifier.export_fingerprint = lambda *_: {}
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit):
+                verifier.run_gates(Path(tmp), {"checks": [], "tree": "synthetic"},
+                                   Path(tmp) / "receipt.json", "archive")
+        self.assertEqual(commands, [[
+            sys.executable, "-B", "scripts/public_tree.py", "."
+        ]])
 
 
 if __name__ == "__main__":

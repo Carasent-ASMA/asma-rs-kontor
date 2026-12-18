@@ -1,0 +1,4 @@
+# Public logical namespace only; no host paths, ports, URLs or credentials.
+schema_version: 1
+launchd:
+  namespace: com.example.kontor

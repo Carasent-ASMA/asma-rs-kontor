@@ -5,12 +5,726 @@ the KR-11 foundation of the Kontor relaunch plan (ASMA-8507): the decided
 binding hooks plus the `before("workspace.create")` placement guard. The
 navigator reads Paseo directly and works without `kontord`.
 
+The manifest requires Paseo `>=0.19.1`, with no upper version bound. Older
+versions are unsupported. Features still require their runtime capabilities;
+meeting the version floor alone does not qualify every feature.
+
+## AI capacity
+
+**Overview → AI capacity** covers all projects on the current host. **More →
+Settings** opens the same card. Expand an account for its observed time, used
+and remaining percentages, reset times and measured balances. **Refresh** asks
+for a new snapshot. It does not force manual sources to refresh in Paseo.
+
+- A window at zero is at its limit. A window with up to 10% left is low.
+  A model-specific limit alone cannot establish that a session is blocked.
+  Reports may overlap. Never add a Paseo report to a ZeroSub account.
+- Cached readings, reports at least 15 minutes old and passed resets suppress
+  current amounts. Missing or future timestamps leave freshness unknown.
+  The card ages locally without polling. A dash means the value is unknown
+  or does not apply. Report numbers and account letters apply to one snapshot.
+- The optional public Node connector uses the configured loopback
+  `paseoHost` and checks server identity before and after reading
+  `listUsageReports`. The host-only `providers.listUsage()` fallback is partial.
+  Unknown sources and malformed rows are flagged as gaps. The card accepts
+  up to 100 reports with 32 windows and 32 balances each. Z.ai quota windows
+  and reported plan credits remain separate from cash balances.
+- Optional ZeroSub v1 accounts appear first. **Other reports** retains the
+  Paseo rows. Affected sessions require a recent, unambiguous route to a
+  restricted account and an exact match in the live directory. Pending moves
+  are excluded. Expand the count for up to five sessions per page and choose
+  **Details**. Missing routes or an unavailable directory leave impact unknown.
+- **Session account** in Sessions and Start or switch uses the exact agent
+  filter. A pending move and the last 100 canonical timeline entries can add
+  switch history. A continuation requires an explicit `continuedIn.agentId`
+  and a matching session. Session token totals remain separate.
+- A busy host can take 18 seconds or more to answer `zerosub.state`. Host-wide
+  route reads therefore allow 50 seconds connected, a 54-second server outer
+  bound and a 56-second client deadline; session-scoped route reads keep their
+  short bounds. The capacity summary, controls and History read independently.
+
+### History
+
+Select **History** for used-quota observations over local calendar time. The
+chart shares one time axis and one 0–100% used axis; lines break at resets and
+at gaps with no observation, and the first single observation renders even when
+its timestamp precedes collection coverage. Dense series omit point markers and
+share tap targets without hiding points; distinguish them by colour and line
+pattern. Legend and tap labels use the same live Accounts name plus a short
+stable opaque tag, and never invent a letter for an offline account.
+`limitedUntil` remains an account block estimate, never a proven human wait.
+
+- **Last** days, weeks or months is rolling from now. **Days**,
+  **Weeks**, **Months** presets, **Custom** dates and **Apply** use the
+  inclusive local calendar: each preset ends at exclusive local midnight
+  after its last day, with the next day's UTC offset across a DST change.
+  The range is capped at 400 days. Invalid dates are rejected, not clamped.
+- **Weekly**, **5 hours**, **Models** and **All windows** pick the window
+  kind and reset the selected series; provider and account filters narrow it
+  further. The default is one plain weekly series per account (filling to eight
+  only when weekly series are absent or fewer), and separate model windows stay
+  separate series. A live snapshot still shows the current route in
+  **Session account**; a changed route is never inferred as a switch.
+- The exact table under **Coverage, gaps and exact values** pages 40
+  observations at a time. Coverage is the union of continuous observed
+  intervals in the selected series, not the sum of account or source coverage
+  and not the first-to-last distance. A reading gap above twice the sampling
+  cadence (capped at one hour), an unknown/stale/cached/future reading or a
+  reset change breaks the interval. A late contradictory reading also clears
+  any carried span that crosses it, including downstream points; the graph
+  uses the same cadence rule and never interpolates over a break. Sampler
+  heartbeats alone never claim coverage. A sparse series can still have few
+  readings inside that union.
+- **Limit episodes** lists observed transitions into and out of a limited
+  account state. **Account block estimates** shows only what a source reported
+  as the blocked-until time. **Recurring use** requires fully elapsed,
+  independent reset cycles whose actual observed union covers at least 70% of
+  the cycle, with observations near the start and reset, no hole above a
+  quarter of the cycle, no current or clipped cycle and no mixed downgrade.
+  Eight weekly readings one day apart therefore establish nothing, while
+  dense weekly history keeps its evidence through seven-day compaction. Reset
+  drift up to five minutes still counts as one cycle.
+
+#### History storage and sampling
+
+History is private to this host and bounded. It lives under
+`<paseoHome>/plugin-state/kontor/capacity-history-v1/history.json` with private
+permissions and atomic replacement, and restarts from the same file. A
+persisted HMAC salt under `capacity-identity-v1/salt` derives stable opaque
+report/account and window keys, namespaced so a native source and a ZeroSub
+family with the same local id cannot collide; account ids, labels, chat and
+secrets are never keys. Known model and window labels are canonicalized before
+keying and persistence.
+The store keeps 400 days, full resolution for seven days, hourly peak plus
+latest from 7–90 days, then daily. Each compacted point keeps a validated
+`observedFrom` start for its continuous observed interval, so dense weekly
+evidence survives compaction without inferring coverage from an hourly or
+daily point alone. The store is capped at 40,000 points and 8,192 per series,
+8 MiB, 512 series, 2,000 coverage segments and 2,000 limit events; one read
+returns at most 128 series, 4,096 points per series and 1,000 limit
+transitions. Truncation, reduced resolution and a partial limit set are
+labelled in the view.
+
+The background sampler calls only the loopback `zerosub.state {}` endpoint
+every ten minutes (configurable from one minute to one day through
+`KONTOR_PLUGIN_CAPACITY_SAMPLE_MS`). Its passive read has a 50-second inner
+bound and each sample a 54-second outer deadline. It never lists reports,
+forces a vendor refresh or reads OpenCode stats, keeps one sample outstanding,
+does not retry or overlap runs and stops on cleanup.
+Native Paseo and ZeroSub report observations are stored only as a byproduct of
+an existing host-wide capacity read, after the host self-check; a
+session-scoped read is never recorded. A duplicate reading at the same
+observation instant is deduplicated, and a conflicting duplicate is discarded
+rather than overwritten. The 54-second outer sample deadline owns the record:
+a reply or connection that finishes later is closed and never stored. A store
+is validated before atomic replacement; unsafe individual provider or window
+metadata is skipped and the previous valid file is preserved on failure.
+
+### OpenCode usage
+
+Select **OpenCode usage** for today, seven days (default) or 30 days in host
+time. Switch the comparison bars between total input, output, estimated cost
+and cache reads. Counts use K for thousands, M for millions and B for
+billions. Choose **Exact counts** for the full totals and expand a provider
+to read exact provider and model counts. Total input
+includes new input, cache reads and cache writes. Cached input is the fraction
+of that total served by reads. Reasoning appears separately from output.
+
+**API-equivalent cost** sums only positive model estimates in USD. OpenCode
+does not establish billed spend. Missing and zero rates remain unpriced.
+Incomplete model coverage or unpriced rows make the estimate partial. Global
+token counters come directly from the report. Provider totals cover only the
+listed rows. **Remaining** shows each provider’s current host balance or
+its setup state. Changing the period leaves balances and their observation
+times alone. Historical estimates never reduce a displayed balance.
+
+The server uses OpenCode 2.4.5 public CLI metadata from
+`auth list --format json` (only top-level integration IDs) and
+`stats --days 0|7|30 --models --cost --json --limit 100`. A connection means
+listed on the host, without testing access. History can remain after a
+connection disappears. The model catalog cannot prove a connection.
+Unknown names receive worker-local opaque references. The plugin does not
+read credential files, export authentication or run project commands.
+It uses the first installed OpenCode executable in the Homebrew, local system,
+system or default user OpenCode bin directories, from the filesystem root
+with a restricted environment. Custom project settings and alternate data
+homes are outside this view. Each command has an eight-second deadline and
+a 512 KiB output cap. Concurrent requests for the same read share one run.
+
+### Optional provider balances
+
+Balances are off by default. Only an authorized host administrator can opt in
+through the plugin server environment. Keep secrets in the host's secret
+management system. Do not enter keys in Kontor or provide inference
+credentials to enable these reads. Leave a source disabled unless an
+appropriate dedicated secret is already available.
+
+| Source | Host opt-in | Host secret reference | Measure |
+| --- | --- | --- | --- |
+| [DeepSeek](https://api-docs.deepseek.com/api/get-user-balance/) | `KONTOR_PLUGIN_DEEPSEEK_BALANCE=1` | `KONTOR_PLUGIN_DEEPSEEK_BALANCE_KEY` | Reported USD or CNY total by currency and API availability |
+| [OpenRouter](https://openrouter.ai/docs/api/api-reference/credits/get-credits) | `KONTOR_PLUGIN_OPENROUTER_BALANCE=1` | `KONTOR_PLUGIN_OPENROUTER_BALANCE_KEY` | Management key only. USD credits less usage |
+
+Expand a provider for setup help or its individual read time. **Disabled**
+means the host has not opted in. **Not configured** means the opt-in lacks
+a usable dedicated key. **Unavailable** covers denied access, timeouts,
+invalid responses and a clock ahead of the client. **Unsupported** means
+there is no balance reader. **Quota only** points to Accounts for any
+reported Z.ai Coding Plan windows or credits. A history-only row has a
+dash when there is no independent balance evidence.
+
+Each successful balance read preserves zero and the reported currencies.
+At 15 minutes it becomes **Stale**. Only current readings can show an
+insufficient balance warning. Choose **Refresh** to read again. The balance
+belongs to the configured host key. A provider match cannot establish which
+account funded a session.
+
+The plugin issues only fixed HTTPS GET requests to the documented endpoints.
+Redirects are rejected. Each read has a four-second deadline and 16 KiB
+response limit. No credentials, raw responses or service errors are returned
+to the client or passed to OpenCode. The plugin makes no account, purchase,
+sign-in or routing changes.
+
+## Host monitor
+
+**More → Settings → Host monitor** adds an optional sidebar footer line for the
+machine running the Paseo daemon: CPU, RAM, system disk and, when selected on
+macOS, one external drive. Press the line for a popover with uptime, load
+average, memory pressure/cache detail and around three minutes of history for
+CPU, memory and system/external disk throughput. The footer stays out of the
+sidebar until **On** is saved for this host.
+
+- **Host-scoped settings.** The `host-monitor` settings document is shared by
+  every client of the host and is off by default. It stores only the enable
+  switch, the selected external volume's UUID and an optional short label. The
+  selected short label is shown next to the external-drive icon in the footer
+  and in the popover.
+- **On-demand discovery.** The Settings card does not list or discover drives
+  until **Add drive** or **Change drive** is pressed, or an absolute mount path
+  is submitted with **Add by mount path**. Discovery and `diskutil` reads run on
+  the host and never probe arbitrary paths; raw volume UUIDs are not shown in
+  the UI. Selecting a different drive clears the previous drive's throughput
+  history and rates.
+- **macOS counters.** Memory details read `vm_stat` and
+  `sysctl kern.memorystatus_vm_pressure_level`; CPU uses host CPU times. System
+  and external throughput read
+  `ioreg -r -c IOBlockStorageDriver -a -l -d 3` and `plutil` converts plist
+  output from stdin (no shell, bounded output buffer and 5 s total
+  command-plus-`plutil` deadline). Capacity comes from `statfs`. External
+  volume listing accepts both APFS containers (`APFSVolumes`) and non-APFS
+  formatted `Partitions`, skipping non-volume partitions such as EFI.
+  `diskutil info -plist` is checked freshly
+  for the selected volume UUID, `Internal: false` and mount path before its
+  counters are attributed, so a reused mount cannot hand another volume's I/O
+  to the selected drive. Shared or ambiguous physical stores (for example
+  multi-store APFS containers) are not attributed to the external drive.
+- **Honest states.** A successfully discovered list that lacks the selected
+  volume (or reports it unmounted) shows **Offline**; a failed discovery shows
+  **Unavailable** and keeps the last valid measurement without presenting it as
+  online; an unselected drive is **Unselected**. The footer never replaces a
+  valid measurement with an empty zero on a settings read or sample tick. A
+  missing counter reports no rate rather than zero.
+- **Sampling bounds.** System samples run every two seconds and disk discovery
+  every thirty seconds; a transient disk discovery or command timeout retries
+  once near-term, while an identity mismatch is not retried, and system and
+  external disk reads run independently. History holds 90 samples in memory and
+  resets when the plugin reloads, the host restarts, the monitor is disabled or
+  the selected drive changes. Samples never overlap: an in-flight sample or disk
+  read is reused, command failures and rejections are contained, and stopping
+  the plugin clears timers so a late result cannot restart sampling.
+- **Live macOS check (opt-in).** Ordinary test runs keep the live test skipped.
+  On macOS only, opt in explicitly with
+  `KONTOR_HOST_MONITOR_LIVE=1 pnpm --filter @carasent/kontor-paseo-plugin exec vitest run test/host-monitor-live-macos.test.ts`.
+- **Privacy.** Only local system counters and local external-volume metadata are
+  read, and only while configured. Statistics and the selected drive label are
+  shown to every Paseo client connected to the host, including remote ones. The
+  plugin contacts no other service. macOS is required for external disks and
+  throughput; CPU, RAM and system disk capacity also work on other systems
+  where those counters are available.
+
+## Native Tokenomics reports
+
+Open **More → Tokenomics** in the existing Kontor screen. This read-only native
+destination reads reports already produced on the selected host. It does not
+collect transcripts, schedule work, price usage or require `kontord` or a central
+ledger. Kontor's project/epic header does not filter the report; its own controls do.
+
+Configure the host-owned `$PASEO_HOME/plugin-config/kontor/tokenomics.json`:
+
+```json
+{ "root": "/srv/example-tokenomics-report" }
+```
+
+The root must be absolute. `KONTOR_PLUGIN_TOKENOMICS_ROOT`, when present, takes
+precedence; invalid configuration fails visibly. Clients cannot supply paths.
+The configured native read RPC reports `sourceKind` as `environment`, `config`,
+`unconfigured` or `invalid`. Older responses and direct harness roots have no
+attested category. This identifies selection precedence, not the root itself;
+installed verification also binds the configuration, current report revision
+and released source to the completed reload.
+The reader accepts `data.json` (`consumption/data@2`, at most 32 MiB) and the
+optional private `_stats/live.js` (at most 16 MiB). The latter must contain only
+`window.ASMA_LIVE = <JSON object>;`; no JavaScript runs. Reads require regular
+files, reject file symlinks, check size/change during reading and close descriptors.
+The source stays outside this repository. Use synthetic data for public fixtures.
+
+| Group | Native pages | Accounting and controls |
+| --- | --- | --- |
+| Tokenomics | Overview; Progress between checks; Activity; Roles & models; Pivot; All usage; Coverage & prices | Periods in Oslo time; workstream lifecycle and multi-select dimensions; revision cuts and re-cut deltas; captured progression; timeline metrics/range, parallel work, flags and dates; role shares, Adam lifecycle, model cost splits; four-level pivot with drill-down/presets; local-store categories, epic/Unknown ledger and coverage; original price bases. |
+| Code Review | Overview; Fix rate; Submitters; Repositories; PRs | Period only, live desk state; findings/outcomes, decided-finding fix-rate floor, reviewer/file breakdown, review/fix/coordination costs and finding details. |
+| Delivery | Overview; People; Repositories; Jira vs GitHub; Bugs & code quality; Pull requests | Period only, live collection; bot exclusion, default-branch lines, test/doc shares, merge times, churn/rework, Jira/PR joins, SZZ attribution and trace details. |
+
+Progress uses each captured check's aggregates; other Tokenomics pages re-cut the
+current extract at the selected cut. All usage ignores the main filters and
+revision. Live analytics ignore the revision and other filters. Unknown epic/role,
+missing evidence, coverage floors and unpriced tokens remain explicit. Cost bases
+stay those of the collector, including billed and blended rows.
+
+Native tables and inline SVG preserve the report’s chart families, time axes,
+stacking, legends and hierarchy. The supported SDK validates each SVG against
+its 64 KiB limit. An over-limit chart is composed from lossless layers on the same
+scale; the composition is bounded to 32 MiB and refuses visibly rather than
+omitting data. Pointer/touch inspection and selectable chart data expose exact
+values. All ordinary selectors float in anchored overlays, including choices
+inside filter sheets; short lists omit search. Phone navigation and grouped
+filters keep data visible, and contextual info controls hold secondary prose.
+The surrounding Paseo chrome stays host-owned. Tables fetch bounded 50-row chunks
+continuously after full aggregation; search and sorting cover the full result.
+CSV exports include every matching row, independently of loaded display chunks.
+Pivot exports leaves, excluding duplicated subtotals. CSV includes generation,
+revision, selection and coverage/cost qualifiers; unpriced zero cells are not
+known zero costs. On desktop, **Export CSV…** opens the existing sheet without a
+read or file action. **Prepare CSV** validates the complete snapshot, then a
+separate **Download CSV** gesture hands those bytes to the Web/Electron download
+manager. This path never opens the native save picker. Closing or changing the
+selection, observed source or connection discards prepared/in-flight results.
+Cancelling before preparation makes no export request; cancelling preparation
+ignores its already-issued read. A later browser cancellation cannot undo that
+read and triggers no further request. Dispatch reports only **Download requested**;
+the browser owns save/cancel/write completion.
+**Copy complete CSV** remains available; native iOS/Android additionally offer
+Share CSV text, with truthful cancel/error outcomes. No export writes a daemon
+host file. Spreadsheet formulas in text are escaped. Exports are refused when
+their source is unavailable, and a changed content hash requires a refresh.
+
+Reports older than 48 hours, absent/malformed live data, partial collection and
+offline/failed reads remain visible. An offline retained snapshot is marked stale
+and cannot be refreshed/exported. This is prototype support; browser rendering in
+the review harness does not qualify a physical phone or an installed Paseo build.
+The existing `apps/kontor-prototype` harness exposes synthetic `tokenomics` and
+`tokenomics-offline` scenarios without installation.
+
+## Saved session summaries on stock Paseo
+
+Summarize & copy uses Paseo's agent creation, timeline and finish APIs.
+It reads a bounded tail of up to 48 source history items and 24,000 message
+characters, then runs a separate, visible summary helper session. The helper's
+route is an available provider and model from the host catalogue with a
+supported non-dangerous mode, or the host's `summary` agent profile when one is
+configured, independently of the source provider. No read-only sandbox is
+claimed. It never prompts the source or a destination. A working source must
+finish first. Provider execution and installed client behavior still need
+release-owner readback.
+
+Kontor saves immutable revisions in its own plugin state. Each new revision
+records the exact source ID, captured history epoch/sequence range and input
+hash. A changed source epoch creates a new revision rather than rewriting the
+old pin. Generation intent and worker identity are saved before dispatch. A
+retry reads the same uncertain worker; it does not send another prompt. A
+confirmed provider/parse failure permits an explicit new attempt. Before saving,
+Kontor verifies the worker's effective route, provider-session identity and
+complete canonical history: one exact initial prompt/client-message ID followed
+by the returned assistant text. Missing correlation, history gaps or another
+user turn stay held without resending. A source provider-session change during
+capture refuses generation. Older jobs without prompt correlation remain held.
+These files
+have one plugin worker as writer; multiple workers sharing a root are not
+qualified.
+
+The helper session runs in one operator-designated workspace, named in
+`$PASEO_HOME/plugin-config/kontor/summary.json` (default
+`~/.paseo/plugin-config/kontor/summary.json`) as
+`{"workspaceId": "…", "projectId": "…", "cwd": "/absolute/directory"}`. A new
+job reads that file, and the native workspace must read back with exactly that
+id, project and directory, not archiving, as a `directory` workspace in a
+`non_git` or `directory` project, before the job is recorded. A repository or
+worktree workspace is refused, and so is a directory with another active
+workspace beneath it (by path segment: `..checkout` is a name beneath it, and
+only a `..` segment leaves it), so a helper never runs above a checkout. A missing or invalid file holds the summary path
+(containment, below): nothing is written or started. A workspace that does not
+read back that way records no job, creates no helper and keeps the capture; the
+message names the workspace id. The job records the placement
+with `owned: false` before anything is sent; a retry reads the helper back
+against the recorded placement, not a changed file. The helper is
+created through the workspace's own create, so no job makes a project or
+workspace. The helper's own readback must match too, also on retry. A helper
+whose own readback does not match right after create is kept with its
+correlation, and its output stays held; nothing is resent. Cleanup archives only
+the helper and never closes the designated workspace.
+
+A `creating` job recorded by an earlier version has no placement and may
+already have been sent with a per-job directory under its helper's key. A helper
+that does not read back does not prove that create had no effect, so the job is
+held: it is never rewritten, never re-sent under that key, and no new helper is
+started. Earlier released versions keyed the same history differently: 2d5afed8
+on `[source id, boundary, source model]`, then `[source id, boundary]` until
+agent messages were captured (d29bd08d), both over user and assistant messages
+only. Before anything is dispatched, the generator looks up every former key
+for the same source and history, also when a row under the current key exists.
+Each unfinished row found there is an earlier attempt at this history:
+`creating`, `waiting`, or `failed` without a correlated completed response
+(below). It is qualified only when a recovery is recorded in it and its helper
+does not read back by its exact id. A helper that reads back never qualifies an
+attempt, whatever its status. In Paseo 0.16.2, archived, `closed` and with no
+active turn is also what a helper reads back as after a restart repair, after a
+repeated close that returned at once following a failed one (ACP, OMP and Pi)
+and after a Claude close whose kill timed out. That readback cannot show that
+the attempt's original work has stopped (AUD-A-R6-01). An
+unqualified row is never folded, rewritten or marked: it holds every path that
+could start a helper for this history, naming that row's file. It does not withhold a summary that is already
+complete under the current key, and it does not stop the generator reading the
+correlated result of the current key's own helper: neither starts a helper.
+Once every earlier attempt is qualified, each is
+kept byte for byte under `superseded/`, named in `previousWorkers` of the one job
+this history keeps, and removed; at most one new helper and key is made. Qualified attempts are
+folded only into a complete current row or into that new job, never into an
+unfinished current row. A `complete` former row, or a `failed` one that records
+a correlated completed response, is history and is left as it is.
+An unfinished row under a key the generator does not derive here,
+for example one 2d5afed8 keyed on a model the source no longer runs, may still
+be an earlier attempt at this history. It is set aside only on evidence that it
+belongs elsewhere: its capture names another source, or another history in the
+current boundary format, or, with no capture, its helper reads back labelled for
+another source. Otherwise, and when the row cannot be read or parsed, it holds every path
+that could start a helper, naming its file, until its helper no longer reads
+back and a recovery is recorded in it. A row with no capture whose helper does
+not read back therefore holds the summaries of every source, not only its own.
+Such a row is never folded, rewritten or marked, and its `creating` state keeps
+its container held in the dry run below.
+
+A capture that cannot be read or parsed is unavailable evidence, as if the row
+had none: it places the row nowhere and proves nothing (not another source or
+history, not completion, not a safe replacement), and the checks above decide
+(RB-1). That closure fix and the merge of master at the Paseo `>=0.17.4` floor
+leave the summary-placement and containment criteria C1–C5 unchanged. X1–X3
+stay BLOCKED: automatic recovery where the helper still reads back, the healthy
+exit (A-07), and a public native quiescence capability (AUD-A-R6-01). This is
+not a full slice-A recovery pass or ASMA-8580 completion.
+
+A fresh helper with a new key replaces a held job only when an operator records
+a recovery disposition in the job,
+`"recovery": {"disposition": "retire-legacy-create", "evidence": "…", "recordedAt": "…"}`,
+naming the reconciled evidence, and its helper does not read back by its exact
+id. That applies to a legacy `creating` job, to a placed `creating` job that an
+earlier call recorded (below), to a `waiting` job and to a `failed` job without
+a correlated completed response. The recovery is the operator's record: the plugin does not
+verify its evidence, and it is not native evidence that the earlier attempt had
+no effect. Without it such a job is held with a plain message; it is never
+re-keyed because its helper does not read back. On retirement the job's exact
+bytes are kept at `generation-jobs/superseded/<worker id>.json`, written once:
+an existing archive with the same bytes is a replay, and one with other bytes
+holds the job and is never replaced. Just before it retires anything, the
+generator reads each attempt again; its bytes must be unchanged and its helper
+must still not read back, or nothing is retired.
+
+Only a job the same call wrote sends its first create. A placed `creating` job
+an earlier call recorded, with no recovery, whose helper does not read back, is
+held: its create is never sent again, not even under its own key. Paseo 0.17.4
+runs a failed startup again under the same key when nothing registered before
+the failure, so a keyed repeat is not always the replay of a retained outcome,
+and an absent helper does not show that the first request had no effect
+(AUD-A-REL-03). That includes a create the host could not confirm
+(`agent_request_outcome_unknown`), one lost before it reached the host, and a
+call that stopped at its last binding check after writing its job. Named
+residual: Paseo records neither that a runtime which failed before registration
+was released, nor a retained unknown outcome for it. Until it does, such a job
+is released only by a recorded recovery.
+
+A job whose helper reads back is never retired, `closed` or not. That helper's
+correlated reply is still read: a valid reply completes the job. A correlated
+completed response that is not four nonempty sections marks the job failed
+with its origin and answer, `"failure": {"origin": "invalid-output",
+"responseHash": "…"}`, archives its helper and lets a retry start one new
+helper: the failed job's exact bytes, with its message id, prompt hash, route
+and session, are kept first at `generation-jobs/superseded/<worker id>.json`,
+written once and read again just before (AUD-A-REL-02). A correlated provider
+error marks the job failed and archives its helper, but holds the history: an
+archived readback cannot show that the helper's work stopped (AUD-A-REL-01). A
+`failed` job without `failure`, from a provider error or recorded by an earlier
+version (including the legacy-prompt failures an earlier version replaced), is
+held with its bytes unchanged under the current key, a former key or a key
+not derived here alike. Its archived helper reads back and the recovery
+recorder refuses it, so no supported route releases it; a later turn on the
+source is a new history and proceeds. Anything else holds the job with its
+bytes unchanged. An archived helper that never replied, for example one
+archived after the generator timed out, stays held: no new helper is started,
+nothing is resent, and the capture is kept. No supported route releases such a
+job today, and the recovery recorder refuses it. Releasing it needs a host
+signal that the attempt's work has stopped, which Paseo does not provide. Earlier
+versions recorded a `closed` readback in the job as `terminal`, keeping the
+earlier bytes at `generation-jobs/superseded/<worker id>.before-terminal.json`.
+That record grants nothing now and nothing writes it: a `creating` or `waiting`
+job that carries it is held with its bytes unchanged. A helper's session is
+recorded in its job only while the helper is not archived, so reading a held
+attempt does not rewrite it. A successful Claude close also does not prove that
+the OS process exited: it logs a kill timeout and goes on. These limits belong
+to the host, and the generator does not hide them.
+A legacy helper that reads back live keeps its per-job directory check. The
+host refuses a key it holds for a different request; the generator holds that
+job with a plain message, never shows the host's text, and never escapes the
+refusal with a new key.
+
+Record a recovery with the reconcile runner, never by hand:
+
+```sh
+bun scripts/summary-container-reconcile.ts <daemon-port> <summary-state-root> \
+  record-recovery <job-file> retire-legacy-create '<evidence reference>'          # dry run
+bun scripts/summary-container-reconcile.ts <daemon-port> <summary-state-root> \
+  record-recovery <job-file> retire-legacy-create '<evidence reference>' \
+  --apply <beforeSha256 from the dry run>
+```
+
+It accepts only a `creating` or `waiting` job that records no recovery yet and
+whose helper does not read back by its exact id. A job whose helper reads back
+takes no recovery and has no supported release (see above). The evidence is any
+non-blank reference: the runner checks that it is there, not what it shows. It
+is an operator's note, not native evidence. The job
+name, disposition and evidence are checked before the
+runner opens any connection. The dry run prints the job's `beforeSha256`;
+`--apply` must name it, and a job whose bytes have changed since is refused
+unchanged, so drift stops that job. An apply holds `<job-file>.lock`, created
+exclusively, from its final read to its replace, so two applies to one job never
+both succeed; inside it the job must still be the reviewed bytes. The lock
+records the apply's PID. A lock left by an interrupted apply refuses every later
+apply to that job, which stays held, and nothing removes the lock automatically:
+there is no expiry or reaping. The installation runbook's stale-lock procedure is
+its only sanctioned removal. In an exclusive recovery window for that one job,
+it keeps the exact regular lock file's bytes, hash and identity as evidence
+(never a symlink or a wildcard), and correlates the recorded PID by pid, comm
+and lstart with the interrupted apply. A live or ambiguous owner, an empty or
+invalid lock with no corroborating owner evidence, or any change holds. Age
+alone never decides, and no process is killed. Only an absent PID, or an
+original apply shown completed or dead, establishes that no apply owns the lock;
+that says nothing about the summary helper. The procedure rechecks the lock and
+removes only that file, then dry-runs the job again and applies it only with the
+fresh `beforeSha256`, under that job's existing authorization. If any condition
+cannot be established, the lock and the job stay held. No job, capture or
+receipt data is edited by hand. Before any change it keeps the job's exact
+original bytes at
+`generation-jobs/superseded/<worker id>.before-recovery.json`, written once.
+The active record is then rewritten with every value it had (including
+`promptHash` and `clientMessageId`) and only the `recovery` object added, by an
+atomic replace; its whitespace and escape spelling may change, the archive keeps
+the original. A record the job schema does not accept is refused unchanged.
+Repeating the same evidence changes nothing. It never deletes a job, resends or
+writes to the host. It does not read the host's creation receipt or verify the
+evidence: the evidence must cite the installer's own receipt triage, and for a
+job with a placement it must show that the job's keyed create is terminal,
+because the fresh helper that replaces the job starts beside whatever that
+create did.
+
+**Takeover depends on it.** Taking over an idle session saves its handoff
+summary first. Without a valid `summary.json`, that summary cannot be generated,
+so every idle-source takeover answers "Its handoff summary could not be
+generated: …" and is not started, and Summarize & copy fails closed. For a
+running source, apply reads the designated workspace back before it stops the
+source; when that fails, the takeover is refused and the source keeps running.
+A later failure of the final summary itself, after the stop, still leaves the
+source stopped with no successor, and the takeover ends uncertain.
+
+The designated workspace is one singleton utility workspace named `SUMMARIES`
+in the `DESK • ADAM` desk project, on the directory `summaries` under that
+desk's root (by default `~/.local/share/paseo/desk-projects/ADAM/summaries`).
+It holds only summary helpers. It is not an orchestration role or seat, and a
+helper carries only its summary job and source labels. Its native ids live only
+in `summary.json`, never in source. Activation is one install step, in this
+order, before the plugin with this change is reloaded:
+
+1. Find the existing `SUMMARIES` workspace in `DESK • ADAM`, or create it
+   exactly once from that directory with the desk's explicit `projectId`. Read
+   back its id, project, title, kinds (`directory` workspace, `non_git` or
+   `directory` project) and directory. Another matching workspace, a path
+   collision or a foreign occupant stops activation; nothing existing is
+   renamed, moved or archived.
+2. Write `summary.json` with that `workspaceId`, `projectId` and `cwd`, keeping
+   the previous file (or recording that there was none), and read it back.
+3. Only then install or reload the plugin with this change. A failure in step 1
+   or 2 stops the install, so takeover never runs without a bound workspace.
+
+A row that holds every source (above) keeps every new summary, and so every
+idle-source takeover, held after the install until its own recovery is recorded.
+
+**Containment and forward recovery, not rollback.** Reinstalling an earlier
+plugin build is not a recovery of the summary path. The build installed before
+this change does not see an unfinished row under a key it does not derive and
+starts a helper beside it, and an older whole plugin would also remove any
+placement prevention installed since. The SR-03 runs recorded what such a
+downgrade does; they are evidence, not a procedure.
+
+To contain the summary path on this build, move `summary.json` aside with its
+bytes kept, `mv <paseo-home>/plugin-config/kontor/summary.json
+<paseo-home>/plugin-config/kontor/summary.json.contained`, and read back that it
+is absent. The plugin is not reloaded or disabled, so the placement guard and
+`placement.json` keep running unchanged. From then on every summary call holds
+before it writes or starts anything: no capture or job is written, no helper is
+created, archived or waited on, and nothing is sent. A complete summary whose
+prompt correlation matches is still returned, and saved as a revision as before
+if it was not saved yet; that is the only write. Saved summaries stay readable.
+Summarize & copy and idle-source takeover that need a new summary are refused,
+and a running source is not stopped. A call already running when the file moved
+stops at its last check before its create. One already waiting on its helper
+finishes reading that one helper, at most the generator's 120-second wait, and
+records that attempt's own result; it starts no other. Containment does not stop
+a helper's own work on the host, and nothing here shows that it stopped: an
+unfinished attempt stays in its row, and is read or held after recovery.
+
+To recover, install a gated forward fix, or reinstall a retained, qualified
+build of this change, with `summary.json` still aside, and read the installed
+build back. Then move the same bytes back and compare their sha256 with the
+saved file. Each held row resumes on its own path: a `waiting` row reads its
+helper's result, while a placed `creating` row whose helper does not read back
+(including one written by a call that stopped at its last check) and a row that
+holds every source stay held until their own recovery is recorded.
+Nothing is re-keyed or resent, and the workspace and existing saved summaries
+are never changed.
+
+Helpers created before this change made one project and workspace per job
+under `generation-jobs/<helper id>`. Nothing closes those automatically.
+`bun scripts/summary-container-reconcile.ts <daemon-port> [summary-state-root]`
+is a read-only dry run on `127.0.0.1:<daemon-port>`; the port must be a decimal
+integer from 1 to 65535. It lists each container with its proof: job state,
+confirmed helper archive, a saved revision of the job's own capture (same
+source, complete history boundary, cutoff and sections, not the input hash
+alone), the helper's own readback bound to that exact workspace and project,
+occupants and terminals. A matching directory only finds occupants; it never
+proves ownership, so a second workspace on the same directory is held. Only
+when every proof holds does a row name the supported
+`paseo workspace archive <workspace-id>` command. Jobs that record a designated
+placement (`owned: false`), waiting, creating, failed and unknown jobs, foreign
+occupants and open terminals are always held. Running the
+commands is a separate, gated operator step. An archived container leaves its
+per-job project: `paseo project delete` would delete it, so it is not proposed.
+
+Copy rereads the exact saved pin. Copy again uses that revision without
+regeneration. A failed read or clipboard write keeps the saved revision visible.
+Stock `copyText` confirms the write, not readback: paste into the sheet's
+verification field to compare with the saved text. This does not read the
+clipboard automatically.
+
+### R28-only source composition
+
+`contributeSessionSummaries(server)` registers navigator capabilities,
+summary save/read/latest and the read-only native summary-resource search. Its default capabilities keep usage totals, draft
+attachment and legacy Take over unsupported. The full repository entry passes
+its existing aggregate capabilities to preserve separately owned features.
+The summary module has no import of the attachment service and registers no
+attachment handler.
+
+For a baseline without summary server files, use complete source files rather
+than a delta requiring their preimages. The runtime closure is
+`server/session-summaries.ts`, `server/stock-summary-generator.ts`,
+`client/session-summary.tsx`, `shared/session-navigator.ts` and
+`paseo-plugin.json`, plus `shared/summary-attachments.ts` and
+`client/summary-attachments.tsx` for native resource discovery. Apply the bounded
+client entry/context, existing return-control/composer instruction and action
+changes from this change; preserve all unrelated baseline wiring. Never copy
+master's complete client/server entries onto an older installed composition. In that baseline's
+`index.server.ts`, import `contributeSessionSummaries` and replace the existing
+unsupported navigator-capabilities registration with
+`contributeSessionSummaries(server)`. Preserve its other registrations; do not
+copy the repository's full entry or add aggregate capabilities from another
+feature. Remove the unused capability-contract import if nothing else uses it.
+Do not include `server/session-summary-attach.ts`, its attachment test, or
+`server/session-navigator.ts` in this closure. The focused summary store,
+stock-generator and SummarySheet tests qualify this route; source entry tests
+also assert a single capability registration and no attachment handler.
+Composition still requires independent review before installation.
+
+### Native saved-summary attachments (R29)
+
+On the current Paseo release, **Choose summary attachment in destination** reads a saved
+revision and shows its exact search identifier. It never generates on Attach,
+writes a remote draft, starts a new lead or sends a turn. If no revision exists,
+use Summarize & copy first. Cancel closes this preparation without effects.
+
+Open the destination and check its title. In that composer's native **Attach**
+menu, choose **Kontor saved summary**, then select the exact source/revision and
+inspect its selected pill before sending. The existing Kontor composer pill
+also exposes these instructions. Closing the picker without selecting leaves
+existing attachments alone. Native selection toggles a duplicate off; do not
+select it again to confirm it. Draft text and other attachments stay host-owned.
+
+Kontor registers a stock attachment source whose read-only search returns the
+exact persisted text with a stable revision ID. It returns at most 50 matches;
+search the full identifier to find an older revision. Corrupt, empty or
+inconsistent stored summaries refuse search rather than serving an invented
+snapshot. Resource URNs identify revisions; they are not navigation endpoints.
+
+Only the user's native selection adds the attachment. Search has no destination
+context or selection receipt: preparation and copy must never claim attached,
+verified destination, remote insertion, atomic binding or exactly-once behavior.
+Query filtering is discovery, not per-target authorization. `draftAttach` stays
+false because its legacy meaning is remote insertion. Client API registration
+availability gates this distinct native route; unavailable apps explain why.
+No stopped attachment service/handler, host or SDK patch is used.
+
+The backend registers `sessions.summary-resources` alongside the existing R28
+RPCs, retaining one capabilities handler and the current usage/prepared routes.
+Installation still requires a fresh composition on the actual loaded baseline,
+preserving R11/R32/R14/R34/R13; never install the former R28-only offline tar.
+Stock/native picker, provider, clipboard and installed readback remain separate
+qualification work after independent source review.
+
+All three workflow/orchestration choices remain distinct: `kontor/kontor`,
+`kontor/paseo`, and `free/paseo`. Free is a workflow choice. Summary and attachment
+actions do not silently switch these choices; `free/kontor` is not another mode.
+
 ## Sessions navigator
 
-The plugin adds the **Kontor** screen, one sidebar entry, one global Command
-Center command and an in-session **← Kontor** composer pill for live agents with
-a workspace. The screen, sidebar and command are navigation affordances; the
-pill is the in-session return control where the composer supports it.
+The plugin adds the **Kontor** screen, one sidebar entry, one sidebar view,
+one global Command Center command and an in-session **← Kontor** composer pill
+for live agents with a workspace. The screen, sidebar and command are
+navigation affordances; the pill is the in-session return control where the
+composer supports it. The sidebar view puts the same Start or switch body
+between Paseo's own header and footer.
+
+### Sidebar view
+
+On each device, open **Settings → Sidebar → Sidebar view** and select
+**Kontor**. Keep the **Kontor** row on under **Settings → Sidebar → Header**:
+it connects the in-session **← Kontor** pill to this host. The other header
+rows may be switched off. Without the Kontor row the view still works, but
+chats show no pill. A row opens its native session while the view stays in
+place at desktop width. On a phone the drawer closes for the session, and
+reopening it shows Kontor again.
+
+**Projects on this host.** Open **All projects** above the sidebar filters,
+or use **Kontor → Settings → Organization and projects**. Add an existing folder
+by browsing the selected host or entering an absolute path or `~/` path.
+Choose a name, icon and color. Optionally add a discovery folder. Opening
+discovery or pressing **Scan now** suggests its immediate visible directories
+(up to 250 from 4,096 entries). It skips symlinks, never reads file contents
+and only adds folders you confirm. You can ignore suggestions and restore them.
+Removing a shortcut leaves the folder and its Paseo records intact.
+
+The host saves shortcuts and the selection with its organization settings.
+The most specific matching folder scopes the sidebar and Start or switch.
+All projects restores the complete list. Archive checks still use the full
+inventory. Project filters do not isolate credentials. Use separate Paseo
+hosts for separate organizations and accounts. Paseo offers a host picker
+in the main plugin screen when multiple installations contribute Kontor.
+A sidebar connected to the wrong installation blocks starts.
+
+With shortcuts saved, choose a project when starting from All projects.
+A selected folder needs an existing, unambiguous workspace for New chat
+or New lead. An adopted Adam desk uses its ADHOC workspace. An ordinary
+project uses its root workspace, a general prompt and a verified available
+model. An ESW project can use its ordinary root. Reserved workspaces, child
+workspaces and worktrees remain unavailable. New chat stays visible while
+Kontor checks the destination and loads models. Choose a model if the default is unavailable. Adding a shortcut
+never provisions a workspace. New chat waits briefly for a verified session
+to appear in the sidebar before offering manual open. For a separate desk
+start with uncertain workspace creation, check the original request and
+reconcile any late workspace with the operator before trying another start.
 
 - **Complete inventory, with honest partial reads.** The screen walks every
   page of the selected host's native agent directory (200 rows per page) before
@@ -46,6 +760,25 @@ pill is the in-session return control where the composer supports it.
   a stale badge. The badge is only as current as the host snapshot: a host that
   omits both public fields cannot be distinguished from a resolved permission.
   No question subtype is inferred.
+- **Background work.** Paseo 0.16 and later report how many background tasks
+  (background shells, monitors and other tasks that outlive a turn) a session
+  has. Paseo 0.17 adds a running split (and, from 0.17.1, heartbeats); it sends
+  only the total when every task counts as running. The plugin carries that summary into the
+  row note and its Details. It uses Paseo's own running test (`isAgentRunning`):
+  a session with background work still **running** counts as **Running**, while
+  reported work with nothing running (a heartbeat waiting for its next run, for
+  example) keeps the native state and says **waiting**. The plugin keeps its
+  own precedence: Needs input, then a native error, then Running, then
+  Attention. Paseo raises only an unread error above Running. **More →
+  Background tasks** lists every session with reported work, including ones
+  that show Needs input or Error, and work still running also matches
+  **Running**. Counts are live runtime state from the direct directory only. On
+  a shared-catalog read, or a read in which no session carries a summary, the
+  state count, the matching count and an empty list say unavailable rather
+  than zero, in Sessions and in the switcher. A summary is read as
+  strictly as Paseo validates it: a malformed one, or one the host stops
+  reporting, shows as not reported and is never carried forward. The manifest
+  requires Paseo `>=0.19.1`.
 - **Reconnect reconciliation.** A dropped host marks the visible rows stale and
   stops claiming to be live. A new subscription snapshot triggers a fresh page
   walk before the directory is current again. Failed refreshes keep the last
@@ -80,7 +813,15 @@ pill is the in-session return control where the composer supports it.
   replaced by older content. `sources.read` is unchanged. A source whose summary
   is present while its exact read is pending shows **Reading…**, distinctly from
   an unavailable source. Sessions demands no exact source read.
-- **Token counts.** Row input/output and separate cache-read counts use stable
+- **Compact rows.** Phone rows keep the human title, concise context, canonical
+  state icon, model and last-update time. Archived membership and actionable
+  warnings stay visible. Routine retirement/availability explanations, exact
+  model IDs and token reports remain in Details. The existing In tree action
+  uses a 44 pt icon target on compact layouts; opening and archive controls keep
+  their separate targets and exact-session behavior. Wide rows keep their layout
+  and, like compact ones, add only one retirement line for a conflict or a
+  needed review.
+- **Token counts.** Wide-row input/output and separate cache-read counts use stable
   compact units across device locales: K = 1,000 and M = 1,000,000, with at most
   one decimal (300K, 1.2M). Rounding carries across unit boundaries. The arrows,
   ≥ lower-bound mark, missing values and provider-report scope stay the same.
@@ -98,7 +839,7 @@ pill is the in-session return control where the composer supports it.
   (the context, search, Task, Archived history, Group and sort).
 - **Open the existing session.** Each row shows its native agent ID and opens
   by that ID through the host's navigation API. Duplicate titles never select
-  by name. Missing sessions, older hosts without plugin navigation and host
+  by name. Missing sessions, hosts that refuse plugin navigation and host
   failures produce a recoverable message instead of opening a different
   conversation.
 - **Return entry.** Opening a session uses the host's native workspace
@@ -111,8 +852,8 @@ pill is the in-session return control where the composer supports it.
   **Back to Kontor** does the same as **Open Kontor**; it is an agent-context
   command with the keywords back and return. The plugin SDK gives a command no
   key binding of its own. The
-  existing host-scoped view store is unchanged; physical restoration on this
-  candidate is not claimed and remains a pending device check. A live agent with
+  Sessions tab retains the host's saved list settings when you return through
+  Overview. A live agent with
   no workspace has no composer pill and keeps the sidebar and Command Center
   paths. The plugin does not add or control the native top-left Back button.
 - **Back shortcut (web and desktop).** Settings › **Keyboard** offers **Off**
@@ -154,21 +895,174 @@ The screen is a React Native plugin screen. It does not replace Paseo's native
 sidebar, footer, tab strip, session room or composer, and it does not embed the
 workshop HTML or depend on DOM, SVG, WebView or canvas imports.
 
+### Model lists follow each harness
+
+Every Kontor surface that shows a model list (the composer's model sheet, New
+chat, New lead and session operations) reads it through one server rule,
+`readProviderCatalog`, instead of Paseo's snapshot as-is:
+
+- **The harness's own list.** Codex is re-read through the daemon's provider
+  refresh before the list is served, so a daemon that has been up for days never
+  offers yesterday's Codex models. A host that cannot confirm that read offers no
+  Codex models rather than a stale list. Claude's list is Claude's own.
+- **The OpenCode configuration.** OpenCode's route keeps only the models its own
+  configuration opens for the desk's working directory: `enabled_providers`/
+  `disabled_providers`, then `provider.<id>.whitelist`/`blacklist`, loaded from
+  the system and user directories, `OPENCODE_CONFIG`, the project walk and
+  `OPENCODE_CONFIG_CONTENT` in OpenCode's order. A configuration that cannot be
+  read withholds the route; it never falls back to the whole catalogue. An
+  explicitly named source (`OPENCODE_CONFIG` or `OPENCODE_CONFIG_DIR`) that is
+  missing, malformed or of the wrong shape withholds the route too — a deliberate
+  fail-closed divergence from OpenCode's lenient missing-extra-file behaviour.
+- **Vendor exclusivity.** OpenAI's models are offered only through the Codex
+  harness and Anthropic's only through the Claude harness, decided from the
+  model's own id. No other vendor is exclusive: DeepSeek and GLM appear on their
+  own harnesses and on OpenCode, each route kept separate and each filtered by
+  its own rules.
+
+OpenCode 2.2.5 no longer filters its own `models`/`provider.list` output and
+treats the provider whitelist/blacklist as legacy settings, and Paseo's snapshot
+has no TTL; Kontor applies the rule at its own boundary and reports a withheld
+route in the form's notes and where its rows would be.
+
 ### Start or switch and Recent
 
+**New chat** on the Adam desk opens an ad hoc AI lead architect (LSA).
+Start with a question or describe an outcome. The same conversation can
+lead to a ticket through the project's normal handoff. The
+[adoption examples](../../_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md) show when to use advice,
+when to involve delivery roles and which decisions stay with you.
+**New lead** offers explicit setup, including a lead for a Jira issue.
+For an ordinary project shortcut, see the [workspace rules](#sessions-navigator).
+
 - **One sheet.** **Start or switch** in the Kontor context row (an icon button
-  on compact layouts) and the global Command Center item **Start or switch
-  Kontor session…** open one sheet. With no query it lists up to 8 Recent
-  sessions; typing matches every non-archived session by title, place and
-  labels, Recent first, at most 20 rows, and **Show all N in Sessions** hands
-  the query to Sessions unscoped. A row opens by native ID through the same
-  path as Sessions. Rows carry no archive control.
+  on compact layouts), the global Command Center item **Start or switch
+  Kontor session…** and the chat's composer pill open one switcher: **Start or
+  switch session** for **This host**. When creation is enabled, **+ New chat**
+  starts a conversation and the arrow beside it opens **New lead** for custom setup.
+- **States filter in place.** The strip under the heading has **Last visited**,
+  **Last activity**, **Running**, **Questions** and **Errors**, each an icon over
+  its count, then **More** and **Kontor** (Building2). Hold or hover a state for
+  what it counts. Counts follow this host's non-archived sessions and the search;
+  partial, stale or unavailable reads show updating or unknown counts. **More**
+  lists All, Current, Idle, Favorites, Attention, Starting, Closed, Earlier
+  errors, Background tasks and Provider blocked with their counts, plus **Archived sessions**,
+  which Kontor lists. Provider blocked needs exact refusal evidence, so unchecked
+  errors are never counted blocked or reported as a verified zero; the switcher
+  never probes providers and opens that state in Kontor, which reads the
+  evidence. Choosing any other state filters the list here; search narrows it.
+  **Last visited** keeps its own order: the first 8 visits, or at most 20 of
+  its matches with a search, never sessions this device has not opened.
+  **Last activity**
+  orders by the newest prompt or running turn start and never by metadata
+  updates, attention or Mark as unread. Other states show at most 20 matches.
+  The footer reads **N of M**; **Clear recent** appears on **Last visited**.
+- **Return to Overview.** **Kontor** in the sidebar, composer popover or
+  switcher opens **Overview** for all projects, as do **Open Kontor** and
+  **Back to Kontor**. To carry the current filter and search into the full
+  session list, choose **Filter → Open in Sessions**. **Archived sessions**
+  shows the host total before search. Opening Filter reads the difference
+  between two first-page totals, with and without archived sessions. It shows
+  **…** while reading and **—** if unavailable. Selecting it keeps the search.
+- **Layout.** ListTree (grouped) and List (flat) sit beside the search and use
+  the saved Sessions layout; the tree is Kontor's own organization tree with its
+  groups opened. **Last visited** and **Last activity** are always one list and
+  leave the saved layout unchanged.
+- **Rows.** Each session is one dense row: state on the left, title and opened
+  age, then origin (role, scope, desk, workspace, metadata age), then the
+  model's vendor mark, alias and effort with qualified usage. Exact-thread
+  Codex CLI 0.160.0 or newer 0.x snapshots read **reported ↓ … ↑ …**; Details
+  identifies them as provider cumulative values, with historical completeness
+  and child-thread inclusion unverified. Other or unqualified sources read
+  ↓ — ↑ —; a latest
+  turn report is never shown as a total. Tapping a row opens the session by native ID through
+  the same path as Sessions; the session the switcher was opened from is marked.
+  The trailing **…** opens the row's actions: **Add to favorites** or **Remove
+  from favorites**, **Copy exact session ID** (reported copied only after the
+  clipboard accepted it) and **Archive**, which uses the same exact-ID archive
+  preflight and action as Sessions. Pending and refusal/result feedback stays in
+  the switcher; uncertain outcomes stay visible for review in Sessions and are
+  never called success. Opening the switcher adds no archive or inventory read.
+- **Swipe to archive and child sessions.** On a phone, in the sheet, the
+  composer popover and the sidebar, a deliberate right-to-left swipe on a row
+  runs the same **Archive** as its menu. A short, rightward, vertical or
+  cancelled drag does nothing, and the swipe rests while selecting. A session
+  with no active children archives as before. When the host's exact preview
+  finds active children, nothing is sent and a confirmation lists them, nested
+  ones included, naming running ones. Both choices show as soon as it opens.
+  While the children are being read, after a failed read and while the host
+  is offline, Archive children too stays disabled and neither choice sends
+  anything.
+  - **Archive children too** re-reads that exact branch in one host review. Any
+    change to its sessions, identities or child sets refuses with nothing
+    archived and shows the new list for a fresh choice. If that re-read fails,
+    or the host goes offline before it answers, nothing is archived and both
+    choices stay disabled until the session is archived again; closing the
+    confirmation first also archives nothing. Otherwise the existing batch
+    archives it children first, with its receipts. Archive stops active work,
+    so running children are stopped.
+  - **Keep children alive** stays visible and unavailable. Paseo 0.17.4 and
+    0.18.0 archive a parent's children in a cascade read after the parent stops,
+    so a child started after the review could still be archived. No
+    detach-first route is offered.
+  - **Cancel** or Escape changes nothing.
+- **Vendor-native usage boundary.** Both Sessions and Start or switch use the
+  same read-only usage RPC. It joins public Paseo persistence native handles or
+  thread IDs to an exact Codex `session_meta.id` in the host's explicit
+  `CODEX_HOME` or default Codex store. It does not search account/profile homes,
+  infer identity from titles, sum cumulative snapshots, start/resume providers,
+  or read credential files. Forked/inherited cumulative values, reset, ambiguous,
+  unsupported, missing and incomplete sources stay unknown. Exact child response
+  records may independently supply **Recorded child response usage**, excluding
+  parent history; completeness and billing remain unverified. Reads are bounded
+  and on demand; numeric counters, exact identity, offsets and hashed response
+  IDs are cached privately without transcript text. Budget-limited scans continue;
+  a partial final record waits for append or a usage revision. Claude and other
+  native providers have no qualified session-usage importer here. This adds no
+  account-quota or historical billing claim.
+
+#### Fork and inherited cumulative qualification
+
+For the supported Codex CLI 0.160.0 or newer 0.x format, a recoverable numeric
+parent snapshot is insufficient to qualify a lifetime total. The
+[versioned provider protocol](https://github.com/openai/codex/blob/rust-v0.160.0/codex-rs/protocol/src/protocol.rs)
+distinguishes these fields and scopes:
+
+| Source | What it establishes | What it does not establish |
+| --- | --- | --- |
+| `history_base` thread, byte offset and exclusive ordinal | Physical inherited history prefix | An authoritative inherited token baseline |
+| `forked_from_id` and `forked_from_ordinal_exclusive` | Logical fork boundary, retained independently of the physical base after revert | Equality with the current physical prefix or its counters |
+| `event_msg` / `token_count` cumulative snapshot | Legacy accumulated report | Complete response accounting; these events can be estimated or replayed |
+| `token_usage_record.usage` with exact thread/session and unique response ID | Best-effort recorded response usage | Complete lifetime usage or billing |
+
+The session metadata has no explicit inherited-token baseline contract. Parent
+references can still recover a numeric candidate baseline; absence of a scalar
+field does not prove reconstruction impossible. However, subtracting that
+candidate from legacy snapshots may disagree with uniquely identified child response records.
+The importer therefore preserves unknown cumulative values and returns a
+specific inherited-counter-contract refusal. It never chooses the larger
+counter, sums cumulative snapshots, or substitutes the child metric as a total.
+
+Lifting this boundary requires a version-pinned counter-family and inheritance
+rule covering fork, revert, resume, reset and replay, plus bounded source/identity
+and coverage evidence for the inherited prefix and child records. The offline
+`fork cumulative qualification boundary` tests include a readable parent
+baseline, disagreeing counter families, a different physical base after revert,
+and inherited legacy reports without child response records. Public examples
+use synthetic data; session-specific readback evidence stays outside the tree.
+
 - **Recently viewed (supported scope).** A user opening a session
   through Kontor's native navigation records that exact session ID and time.
-  Most recent opens come first, one row per session; A → B → A shows A, B.
+  While Kontor's sidebar view is shown, the session in the focused pane is
+  recorded the same way when the view mounts and whenever that session changes,
+  whatever opened it: the parent pill above the composer, a child from the
+  subagents chip or a session tab. Nothing is recorded while another sidebar
+  view is selected or the sidebar is collapsed, and on the compact layout a
+  subagent opens as a sheet over its parent, so the parent stays the shown session.
+  Most recent visits come first, one row per session; A → B → A shows A, B.
   The saved sequence determines order even when wall times tie or the clock moves
   backwards. Recorded times are used only for age and retention; Clear empties
-  the sequence without filtering later opens against its wall time.
+  the sequence without filtering later visits against its wall time.
   Prompts, worker activity, creation/change times, **← Kontor** and **Back to
   Kontor** never add or reorder visits. Storage is scoped by the surface's
   `host.id` and the local app/browser storage profile (iOS settings or web local
@@ -176,21 +1070,34 @@ workshop HTML or depend on DOM, SVG, WebView or canvas imports.
   This is local user storage, not a detected signed-in identity; **Working as**
   is an assignment filter and never determines ownership of visits. People
   sharing one app/browser profile share its history.
-  It keeps 20 visits for 14 days, pruned on reads and writes. Archived and
-  absent sessions are hidden while their unexpired visits are kept, including
-  during partial/offline reads. **Clear recent on this device** clears the
+  It keeps the last 500 distinct sessions visited, with no age limit; visits an
+  older build trimmed are not recoverable. Archived and absent sessions are
+  hidden while their visits are kept, including during partial/offline reads. **Clear recent on this device** clears the
   selected host only. Without a device store it lasts until Paseo restarts;
   an unreadable new record stays untouched until Clear; the sheet says which.
   Source and install evidence: [Unreleased release note](../../CHANGELOG.md#unreleased).
-- **Saved history.** The old `kontor.recent@1` value mixed opens and returns
+- **Recent in Sessions.** **Recent** is the first state filter and where a view
+  first read in an app session, and **Reset view**, land, even when Recent is
+  empty or was just cleared: the empty list says so and offers **Show Current**
+  and **Show All**, never falling back on its own. A state chosen in the app
+  session is kept. Recent lists every kept visit that search, scope and
+  filters leave, in open order, as one list; the saved Grouped/Flat choice stays
+  checked but disabled, and its help says why. An explicit sort reorders it and
+  the applied filters add "not open order". Below the list Recent states what
+  it keeps, how many are shown, hidden by search, scope or filters, or not found
+  in this host's current list, and where it is remembered.
+- **Saved entries.** The old `kontor.recent@1` value mixed opens and returns
   without recording their source or host. Its bytes are preserved, including
-  on Clear. **Show saved history** exposes its session IDs separately, with
-  unknown original host and opening times. Old timestamps are never imported
-  as opens or used to order Recently viewed. No earlier opening times can be
+  on Clear. Sessions lists its IDs under Recent, after the kept visits, as
+  **Saved entries · visit time and host unknown**, in stored order: an entry in
+  this host's list opens like any row and records a real visit; the others are
+  named as not found in this host's current list. Saved entries are never
+  counted, timed or ordered as visits. No earlier opening times can be
   recovered from this record.
 - **DEFERRED FUTURE WORK — native Paseo session views (Igor, 2026-10-23).**
-  Openings through the native sidebar or other Paseo screens are outside the
-  supported Kontor-initiated scope. This enhancement is not completed and is
+  Openings through the native sidebar or other Paseo screens are recorded only as
+  the focused-pane session while Kontor's sidebar view is shown (above); otherwise
+  they are outside the supported scope. This enhancement is not completed and is
   not a release prerequisite for the delivered personal Recently viewed list.
   As of 2026-10-23, the Paseo 0.12.0 plugin contract and the
   [public plugin reference](https://paseo.sh/docs/plugins/reference#screens-and-sidebar-items)
@@ -214,7 +1121,86 @@ workshop HTML or depend on DOM, SVG, WebView or canvas imports.
   privacy and cross-device acceptance. A Paseo change is not automatically
   required to synchronize visits initiated through Kontor. Native views from
   outside Kontor still need the separate view-event capability above.
-- **New LSA (bounded create).** Available by default when
+- **New chat.** Start one ad hoc LSA in the Adam desk and open its verified
+  session. It uses the saved New lead provider, model, effort and model
+  settings, or the Codex catalog default if none was saved. The provider
+  supplies the mode. A fresh Adam chat receives the role, desk, project,
+  workspace, checkout and requested model settings at creation. The open
+  hook adds the native session ID where supported. Other providers keep
+  the bootstrap path. Greetings and brainstorming can proceed directly.
+  Requested work, evidence and handoffs still require the applicable checks.
+- **Fallback for this chat.** An unavailable default can use the first
+  eligible model on the same account and mode in the activated LSA chain.
+  The configured operator source must belong to this state root. Its
+  project ID must match the Adam desk, or the operator must explicitly
+  choose the unscoped profile for this chat. The activated roster must
+  identify one ad hoc LSA and the policy must bind that exact revision.
+  The host rechecks settings, placement, route health and selection before
+  dispatch. A notice names the actual fallback and why it was used.
+  Missing evidence, incompatible settings or another account require a
+  choice in the picker. No preference changes. An uncertain creation offers
+  **Check** and never submits a replacement.
+- **Change title** in a session's menu edits that exact session's title in
+  place, on its own host, with the current title prefilled. Case and Unicode
+  stay as typed; blank and multi-line titles are refused. A title that moved
+  while the editor was open is shown, never overwritten, and a duplicate save
+  is answered from the verified readback instead of being sent twice. Only
+  the name changes. For titles with two bullet separators, the first two
+  fields appear above the editor as read-only text. Only the topic is
+  editable. Plain titles cannot assign system identifiers. Manual and
+  automatic writes are serialized per session on the
+  server and each revalidates inside that queue, so an automatic write that
+  lands second stands down instead of overwriting the manual title.
+  Archived sessions keep their recorded title.
+- **Take over** changes providers in the same session, including after a
+  quota error. Kontor checks the paired host when you open the picker and
+  again before sending. Choose another provider and its operating mode.
+  Your Paseo session, title and history stay in place. The switch
+  starts a turn, so it then asks for your own message and sends it as the
+  first turn on the new model; Kontor never drafts that message. Listed
+  model settings cannot carry into a switch and are refused explicitly
+  rather than dropped. A running turn, a pending permission request, active
+  background work, or a session that moved since the picker opened refuses
+  without sending; a queued switch is reported as queued and an unconfirmed
+  one as uncertain — never as switched. The host rejects same-provider
+  direct switches, so same-vendor model changes stay with the session's own
+  controls and are never claimed through this path. **Replace session…** is
+  the separate, explicit replacement path: its picker states the archive
+  consequence and confirms before any effect, with no silent fallback
+  between the two.
+- **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
+  start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. The session's own
+  model can wait for clarification and propose the purpose in three to six
+  uppercase words. On Adam it may also improve a typed opening topic when a
+  shorter name conveys the intent more clearly. There is no separate model job.
+  With no usable proposal or missing tool support the original title stays.
+  Kontor checks the window when the tool is called. It covers the first three
+  meaningful user messages, however long they take. A complete
+  opening history must identify the human message that began the active turn.
+  A relay cannot start a rename. A provider switched in place keeps the
+  opening eligible: the live session and its timeline must agree on the
+  current provider, not the original creation route. Kontor applies an
+  eligible proposal during the tool call so the topic is visible while the
+  reply is still in progress.
+  It rechecks the active turn, session, creation receipt and original name,
+  then records one attempt before sending the name and label together.
+  Cancellation before dispatch stops the write. Later messages, cancellation
+  after dispatch and the end of the turn never trigger a retry or undo a name.
+  Only a separate confirmation after exact title and label readback lets
+  takeover recognize that automatic change. Earlier attempts without
+  confirmation still need reconciliation. Later manual titles take precedence. Paseo has no atomic conditional rename,
+  so an edit between the final read and the update can still race the write.
+  Jira and handoff starts keep their existing names.
+- **A separate topic.** Refining the original goal stays in this chat.
+  For an independent goal without an owner or issue, the Adam LSA can
+  offer a new topic with the decisions, constraints, open questions and next
+  step. **Continue here** keeps this chat. **Start new LSA** uses the New
+  lead default and the existing Adam ADHOC workspace, with the displayed
+  handoff as context. The original conversation remains available. Repeated
+  clicks use the same creation request. **Check** reads an uncertain result.
+  Existing work follows the canonical lead and handoff rules. Keep secrets
+  out of titles and summaries.
+- **New lead (bounded create).** Available by default when
   `$PASEO_HOME/plugin-config/kontor/create.json`
   (default `~/.paseo/plugin-config/kontor/create.json`) is absent on the host
   computer. The operator can write exactly `{"create":"off"}` to disable it
@@ -222,21 +1208,34 @@ workshop HTML or depend on DOM, SVG, WebView or canvas imports.
   unreadable path (including a dangling symlink in any component) keeps it off.
   The sheet says why. The file is read on every request and never written by
   the plugin.
-  Submitting **New LSA** creates one Adam tab in a desk's `ADAM` workspace (in a
-  project named `DESK • <name>`), titled `LSA • ADHOC • <topic>`. A topic has 3
-  to 48 characters after NFC normalization and never contains `•`, `·` or a
-  control character. The labels are `role=LSA`, `title.auto=<title>`,
-  `persona=kontor-lsa-adhoc@<hash>` and `create.request=<request ID>`; never a
-  `kontor.*` or orchestration label. Provider, model, effort and mode default
-  to the host's `LSA` agent profile, else the provider's own defaults; a
-  dangerous mode is marked. The provider catalog is read from the selected
-  desk's working directory. Pickers show only enabled, ready providers and
-  their selectable models. Loading, unknown, unavailable and failed reads
-  have separate messages and a **Refresh choices** action. An empty catalog
-  blocks creation. A saved or selected choice that disappears stays invalid
-  until the operator chooses again; refresh never silently substitutes it.
-  Submit revalidates workspace, catalog and duplicate title before recording
-  intent. No first prompt is sent.
+  When the opening workspace or project has no desk, New lead loads the
+  models for the first listed desk shown in the form. An explicit choice
+  of desk never falls back to another desk.
+  Submitting **New lead** creates one Adam lead in the desk's lead
+  workspace. Ad hoc is LSA-only and lands in `ADHOC`; From Jira ticket puts an
+  `LSA` or `TPM` in `LSA` or `TPM`. A missing lead workspace is created on the
+  desk and read back before the session is dispatched. The title is
+  `<ROLE> • <KEY|ADHOC> • <topic>`; a topic has 3 to 48 characters after NFC
+  normalization and never contains `•`, `·` or a control character. A From
+  Jira topic comes from the issue summary, cut to the title budget. Labels are
+  `role`, `epic` or `ticket` for a bound lead, `title.auto`, a versioned
+  `persona` and `create.request`; never a `kontor.*` or orchestration label.
+  `DESK • ADAM` offers epics only, `DESK • TICKETS` offers non-epic issues with
+  no active parent epic (an issue under one is refused, naming the epic), and
+  `DESK • PR REVIEW` offers ad hoc only, keeping the existing PR desk creation
+  path. The server re-reads the issue at create time; a mismatched desk and
+  issue type, a Done or unknown issue, or an unavailable Jira refuses without
+  creating anything. The form uses the same model defaults as New chat and
+  marks dangerous modes.
+  The provider catalog is read from the selected desk's working directory.
+  Pickers show only enabled, ready providers and their selectable models.
+  Loading, unknown, unavailable and failed reads have separate messages and a
+  **Refresh choices** action. An empty catalog blocks creation. A saved or
+  selected choice that disappears stays invalid until the operator chooses
+  again; refresh never silently substitutes it. Submit revalidates workspace,
+  catalog and duplicate title before recording intent. A named source session's
+  last assistant message is read as its handoff summary and is refused when
+  absent; it is given to the new lead before its first task.
 - **Truthful outcome.** The request is recorded on the host, under
   `$PASEO_HOME/plugin-state/kontor/session-create-v1/`, before one idempotent
   native create. Success is claimed only from an exact readback: **Created and
@@ -249,31 +1248,215 @@ workshop HTML or depend on DOM, SVG, WebView or canvas imports.
   otherwise the operator must reconcile it on the host. An unsettled or
   unreadable record blocks the next create until it is settled. **Created and
   verified** and **Created with differences** show the exact returned native
-  session ID and an explicit **Open session** button. Creating alone never
-  navigates or records Recently viewed. Open uses supported app navigation
+  session ID and an explicit **Open session** button. Only **New chat**
+  opens a matching verified result automatically. Open uses supported app navigation
   without waiting for the full session directory; differences stay visible. If
   opening fails, the created ID stays visible with **Open session** to retry;
   retrying Open never creates another session. Closing the form or changing
   hosts invalidates old Open actions and late replies; it cannot cancel an
   already dispatched create. Recently viewed is recorded by the existing
-  device-local helper only after a successful user-initiated Open of that exact
+  device-local helper only after a successful Open of that exact
   host and session ID. The SDK does not acknowledge that a native conversation
   finished rendering. When the app lacks plugin navigation, use Sessions to
   find the displayed ID. Nothing is
   created while the host is offline.
-- **Persona and rename.** The LSA persona goes in the system prompt. Its
-  delivery is confirmed only for Claude and Codex; other providers show
-  "Persona delivery unverified". A plugin cannot rename a session, so the
-  persona tells the session to rename itself with Paseo MCP `update_agent`, and
-  only while its title equals `title.auto`. It renames once, to
-  `LSA • <KEY> • <topic>`, when it has a confirmed epic key, and sets `epic` and
-  `title.auto`. It changes the topic only at a checkpoint. Once its title
-  differs from `title.auto`, which means the operator renamed it, it never
-  renames again.
+- **Personas, Jira duty and the wall protocol.** There are three persona
+  roles in four versioned kinds: the ad-hoc LSA has conversation (`lsa-chat`)
+  and general (`lsa-ad-hoc`) templates, alongside the bound LSA and bound TPM.
+  Each kind is versioned by its own hash. None renames itself. The ad-hoc LSA
+  writes a handoff summary when a key is confirmed and asks the operator to
+  start the bound lead with it named as the source. The bound personas carry
+  the Jira duty (create ASMA issues when the work needs them and move them
+  through their states) and the wall protocol (stop, comment with evidence and
+  options, record a hold, ask one A/B/C question, then continue). Every lead
+  prompt permits a session the lead creates to carry the orchestration label
+  its owning workflow prescribes, while reserving `kontor.*` labels and the
+  lead's own labels and title. Every lead prompt also carries the release
+  coordination boundary: coordinate authorized releases through the assigned
+  delivery SWE; lead status gives no installation authority; no release grant
+  authorizes scheduler changes; and when a release stops, record the failed
+  step, evidence, owner, lift condition and review date, resuming only the
+  affected step after confirming the condition. The existing tool profile
+  keeps tracker and runtime access read-only unless the owning workflow grants
+  a specific write, and keeps package, hook and scheduler writes prohibited.
+  Lead role cards keep tracker writes conditional on owning-workflow
+  authorization and leave separately governed scheduler duties with their
+  owning workflow outside any release grant.
+  It also states that an existing authorized release operation must support
+  the requested action, approval must be independently verified, missing
+  authority is logged and never assumed, PR desk work including fixes remains
+  read-only for installation, and policy instructions grant no runtime
+  permission. For each blocked attempt it carries the actionable refusal record
+  (issue, revision or digest, intended target, step, reason, observed effects,
+  evidence reference, owner, lift condition and review date) through the
+  existing hold and gap process, with secrets redacted; a seat with no tracker
+  write passes the redacted record to the owning authorized writer and claims
+  persistence only after readback, and an unpersisted record is reported as
+  unsaved. This is prompt policy only; it enables no
+  installation permission or runtime guard. The persona goes in the system
+  prompt for Claude and Codex. For every other provider it is sent as one
+  labelled bootstrap prompt with no task; its `persona` label carries
+  `+bootstrap`. A supported takeover successor reissues the current prompt
+  revision from the same verified persona label, title and workspace,
+  including the prior ASMA-9520 and pre-ASMA-9520 hash-only revisions; unknown
+  or mismatched revisions refuse. No previous prompt text is retained or
+  issued, and no stored transcript or creation record is rewritten.
+
+  **Existing-session rollout and protected scope.** Active sessions keep their
+  stored prompt until a supported successor. For a verified New-session lead,
+  including one promoted in place to an epic, supported takeover reconciles
+  only the current valid operator display title and the session's current
+  readable provider, model, mode and effort route. The immutable verified
+  creation record still pins workspace, checkout, parent/supervisor, record
+  identity and creation labels. Protected labels are `role`, `epic`, `task`,
+  `ticket`, `title.auto`, `persona`, `create.request`, `orchestration`,
+  `workflow`, `paseo.parent-agent-id`, `supervisor`, `write.scope` and every
+  `kontor.*`; presence and value are checked in both directions at creation
+  readback, apply preflight and successor readback. A session whose host
+  snapshot reports `background: true` — including verified bound or promoted
+  leads — is refused at creation readback, source reconciliation and every
+  successor readback before canonical transfer or task release; an absent or
+  false optional flag is foreground. Unexpected protected
+  labels or protected top-level creation fields fail closed before any task
+  effect. Harmless host metadata (for example repeated takeover routing or
+  parent-server keys) is tolerated only as unprotected extra metadata and is
+  never carried as authority; a verified successor carries only the trusted
+  protected provenance from its creation record. `title.auto` and `role` must
+  agree, and a display title never grants another role or scope. The observed
+  title and route are pinned into the review and revalidated before any
+  effect, so a later change refuses with no side effects. The operator's
+  chosen display title is kept exactly on the native successor and review,
+  but it is untrusted data: reissued system instructions use only the
+  verified automatic title (`title.auto` or validated historical structured
+  title), and the bootstrap prompt never interpolates the live display title.
+  Confirmed opening-topic and auto-topic receipts remain bound to the exact
+  creation and accepted title; an unrecorded `epic`, `ticket` or `task`, a
+  non-LSA role or a newly backgrounded chat/lead is refused with no canonical
+  interference. Takeover for a session without creation provenance keeps its
+  existing guards unchanged.
+
+  **Verified previous and historical revisions.** Twenty-one observed older
+  labels are recognized with exact provenance: the eight ASMA-9520 labels for
+  `lsa-chat@1c0e8f6e6ee6`, `lsa-adhoc@6897453290bd`,
+  `lsa-bound@a7fb22855cd9` and `tpm-bound@c7fe2396c1ac` (each supported and
+  `+bootstrap`), the eight pre-ASMA-9520 labels for
+  `lsa-chat@6eec3c52d7f6`, `lsa-adhoc@af322735f939`,
+  `lsa-bound@221f330876c5` and `tpm-bound@f2dd71d1af35` (each supported and
+  `+bootstrap`), plus these five historical `lsa-ad-hoc` labels derived from
+  the git trees at their commits:
+  - `kontor-lsa-adhoc@0b42ad887dd2` and
+    `kontor-lsa-adhoc+bootstrap@0b42ad887dd2` from commit
+    `bf560440370457ef508e609554300eb8e4025afd` (ASMA-8703): issue accepted
+    only in the `ADHOC` workspace, role-v2 10-field creation request with
+    optional `featureValues`, `sourceSummary` and `bootstrapPrompt`, and old
+    9-key verification outcome.
+  - `kontor-lsa-adhoc@79da7ff9c079` and
+    `kontor-lsa-adhoc+bootstrap@79da7ff9c079` from commit
+    `bc9425200b442da4db6502604d61017bd468ab84` (ASMA-8636): issue accepted
+    only in the `ADHOC` workspace, role-v1 10-field creation request and old
+    9-key verification outcome.
+  - `kontor-lsa-adhoc@c9784085c889` from commit
+    `14974094aeb1e9e8a7eee8ec0ac2e704b0049461` (ASMA-8541): supported label
+    only (never `+bootstrap`), historical `ADAM` workspace on the same Adam
+    desk, adam-v1 11-key creation request (with matching `topic`) and old
+    9-key verification outcome. The old host always issued this supported
+    label even when the outcome persona was `unverified`.
+  The historical hashes come from those commits' actual prompt and record
+  code, not retained copies of old prompt text. Unknown, crossed or
+  malformed hashes refuse; earlier verified labels upgrade only through a
+  qualified supported takeover that reissues the current prompt. For the
+  `c9784085c889` shape the old self-promotion rule allowed a matching keyed
+  `title.auto` (`LSA • <KEY> • <topic>`) and `epic` label; those raw labels
+  are a claim only, never authority. Takeover requires an existing settled,
+  promoted canonical binding owned by this exact session for that epic, a
+  clean canonical binding check and exclusive discovery naming only this
+  session. Missing, competing, other-owner or drifted ownership refuses with
+  zero effects and recovery guidance; takeover never manufactures a
+  promotion, drops an existing binding, duplicates a lead or infers ownership
+  from labels. When all checks pass, the existing authoritative binding is
+  preserved and transferred to the verified successor.
+
+  A current `lsa-ad-hoc` successor in the same historical `ADAM` workspace
+  may continue that legacy placement only through the positive receipt chain,
+  never by a workspace-name exception or mutable live labels. Takeover walks
+  the creation receipt's `takeover.predecessor` back to the verified
+  `c9784085c889` root, requiring at every link the archived predecessor
+  session at the same workspace and checkout, a verified creation receipt at
+  that exact placement, live protected labels matching the receipt, the
+  succeeded successor marker, the sealed ready takeover review receipt and a
+  succeeded `done` operation receipt naming the exact successor and request.
+  The historical root must still be the verified adam-v1 receipt, retired at
+  the same placement, with only the exact self-promotion keyed-label shape
+  differing from its recorded labels and only when its own settled promoted
+  canonical binding and persona still establish it. Any
+  claimed epic or active promotion binding also requires a settled promoted
+  canonical binding owned by the exact current session, a clean binding check
+  and exclusive canonical discovery naming only that session. A missing,
+  forged, altered or mismatched marker, review, operation, creation receipt,
+  root session, label or canonical binding refuses with zero effects before
+  any retirement. An ordinary current `lsa-ad-hoc` session in `ADAM` without
+  that authoritative chain refuses; no second ADAM successor may be created
+  from a chain that cannot prove its continuation.
+
+  **Promotion and bootstrap.** Previous `lsa-chat` and `lsa-ad-hoc` revisions,
+  supported and `+bootstrap`, remain legacy ADHOC-workspace personas for
+  promotion: handoff to an existing canonical epic LSA works, while in-place
+  new-lead promotion refuses with the legacy gap because promotion does not
+  rewrite stored instructions. The three historical `lsa-ad-hoc` labels grant
+  no new promotion rights: the two ADHOC revisions (`79da7ff9c079` and
+  `0b42ad887dd2`) retain that handoff-only behavior, while the historical
+  ADAM `c9784085c889` shape uses the authoritative-binding takeover path above
+  (never an inferred promotion), or supported operator reconciliation or a
+  fresh bound lead. Existing promoted records whose effective persona names a
+  previous revision stay valid, and a supported takeover of that lead
+  upgrades it to the current prompt and version. A previous `+bootstrap`
+  label is likewise upgraded only through a supported takeover on a qualified
+  route; an unqualified route still refuses with the role-card bootstrap gap.
+  In-place promotion keeps the same native ID, history, model, operator title
+  and native ADHOC workspace, records the logical epic LSA binding, and does
+  not itself migrate the prompt; a later supported takeover reissues the
+  current prompt and transfers canonical ownership. No stored transcript,
+  prompt or creation receipt is rewritten, and old prompt text is not issued.
+
+  **Rollout, recovery and rollback limits.** Rollout installs and reloads the
+  accepted build, then reads back the installed revision and effective prompt;
+  existing sessions are not rewritten. Operator recovery paths:
+  - Unknown, crossed or malformed persona labels, a mismatched historical
+    workspace/receipt/title/role/hash, or a route that cannot reissue: the
+    session cannot adopt through takeover and is refused with no effects. The
+    operator reconciles the exact host record and route, or starts a fresh
+    supported session/handoff under the task rules; manual label edits do not
+    create provenance and are refused.
+  - Legacy `c9784085c889` self-promotion with missing, competing or drifted
+    canonical ownership: reconcile the legacy epic through the owning
+    workflow's supported promotion/handoff so one settled promoted binding is
+    owned by the exact session, or hand off to the existing canonical lead,
+    or start a fresh bound lead. Resolve competing active LSAs before any
+    takeover; do not edit labels or promotion state by hand, and do not
+    create a duplicate lead.
+  - A continued historical `ADAM` succession with a missing, forged, altered
+    or mismatched successor marker, review/operation/creation receipt, retired
+    root session or current promoted ownership refuses before any retirement,
+    with zero effects. Reconcile the verified upgrade chain on its host or
+    start a fresh lead through New session; do not reconstruct receipts or
+    edit labels/promotion state by hand.
+  - Older sessions with creation records that fail the strict historical
+    shape/receipt checks remain unchanged on the host; preserve their records
+    and use a fresh session or supported handoff rather than rewriting state.
+  - Rolling the plugin back to a pre-ASMA-9552 host does not restore old
+    prompts or downgrade persona labels: that host refuses to reissue any
+    ASMA-9552 persona revision, supported or `+bootstrap`, fail-closed, so an
+    upgraded session cannot be taken over under the old host. A pre-ASMA-9520
+    host likewise refuses ASMA-9520 revisions. A supported rollback for
+    upgraded seats, a census and an automated recovery procedure are not
+    provided by this change; the old host's refusals are not a working
+    rollback. Keep upgraded seats on the current host (or retire/handoff them
+    through supported workflows) until an operator-approved rollback procedure
+    exists.
 
 ## Organization and read-only pages
 
-The plugin body has Sessions, Overview, Plan, Board and More on compact clients.
+The plugin body has Overview, Sessions, Plan, Board and More on compact clients.
 Desktop also exposes Graph and Delivery directly. More contains the remaining
 destinations, including Inbox, Search and Settings. The compact context picker
 offers All projects, observed native projects, confirmed epic keys and configured
@@ -370,10 +1553,13 @@ never durable desk configuration.
 An exact desk choice uses the native project ID, distinguishing identical names;
 workstream choices keep canonical association keys, and epic choices use the same
 label/mapping/Jira-capture resolver as Details. Conflicting or missing epic
-evidence matches **Epic unknown**, never a title-derived epic. All three scope
+evidence matches **No epic linked**, never a title-derived epic. All three scope
 dimensions compose with the other filters. Active scopes remain visible above
 the list, can be removed individually, and **Clear scope** removes just these
 dimensions. Empty selections and unavailable keys stay explicit until cleared.
+
+In My work the selector counts the registered and plan-only choices it leaves
+out, without listing them, and offers Show in All work.
 
 The workstream association choices list only values resolved from sessions in the
 current scope: session mapping, workspace mapping, `desk` label, `workstream`
@@ -381,10 +1567,10 @@ label, native DESK project fallback, then Other work, in that order. These choic
 are neither a native project inventory nor a complete registry of workstreams.
 Native projects/workspaces have their own context scope and native IDs. Sessions
 of non-desk projects without declarations remain under Other work and their
-epic, or Epic unknown; no workstream is inferred from their titles.
+epic, or No epic linked; no workstream is inferred from their titles.
 
 A native project whose sessions settle different epics shows one row per epic.
-Its Epic unknown row follows the project's last recognised row when both are in
+Its rows without a known epic follow the project's last recognised row when both are in
 one workstream, and stays in place when they are not. Either way the rows name
 each other: how many of the project's sessions have no known epic, how many of
 its workspaces have no sessions, and in which workstreams. Rows match by native
@@ -392,7 +1578,9 @@ project ID, never by name. Projects whose sibling rows read alike, directly or
 through another such project, are named together: one folder of each project's
 root, the last one where the roots differ and below any home folder, or their
 position when the roots cannot tell them apart safely or a name would make a row
-read like any other sibling. Compact rows
+read like any other sibling. A row's project and folder lead its secondary line
+and never become part of its label, so no project or checkout name reads as an
+epic. Compact rows
 show a group's detail under its label, in up to two lines. No session moves,
 merges or hides, and no epic or workstream is assigned.
 
@@ -488,6 +1676,30 @@ ASMA-8548 component without editing its owned files: nodes start visible; native
 dependency navigation, centre-selected and the wave-list alternate are available.
 Graph controls: − / + zoom, 100% Reset, Fit graph, and Fit as wave list. Pinch is not implemented; device, keyboard, text-scale and runtime qualification remains open.
 
+The all-projects Overview starts with session input, an Inbox shortcut, recorded
+decisions and delivery evidence. The epic portfolio opens on request in groups
+of eight. A scoped Overview goes straight to the portfolio.
+
+On a host with a configured Tokenomics root, Overview reads the local PR desk
+through `pr-desk.read` once per minute while mounted. The server accepts no
+client path or mutation. It resolves `PR_DESK_DIR` or the PR-REVIEW folder
+under the XDG data home. Set the same override for the watchdog, report job
+and plugin when moving the desk. A missing, invalid or over-limit snapshot
+(64 MiB or 500 PRs) shows an unavailable state. Desk observations older than
+15 minutes or more than five minutes ahead suppress readiness. Only a desk
+mark matching the current commit and base can identify a PR for owner merge.
+A merge order alone cannot. Alerts match open requests on the current commit
+and round. The 24-hour quiet filter measures time since the last desk event
+and cannot establish whether a reviewer is running. Changes compare current
+PRs with the previous visit on this host in this app session.
+
+The seven Oslo days count distinct PRs per day. Retained stage records and
+dated findings provide lower bounds for reviews. Fixed findings and merged
+corrections provide lower bounds for corrections. Delivery supplies observed
+merges of PRs seen by the desk and median calendar days from creation to
+merge. Days outside the observation window stay unknown. No merge counts as
+a release. The panel never answers, retries, acknowledges or merges work.
+
 Overview separates native runtime/attention from task progress, lifecycle,
 decisions and delivery. The canonical export supplies task declarations but no
 completion numerator. A configured historical Jira projection may supply captured
@@ -522,9 +1734,46 @@ Teams snapshot to that catalog's source identity and re-reads the catalog
 identity before publishing; a catalog changed during the refresh fails that
 refresh rather than mixing bindings, replacement paths or snapshots. Failed
 requests retain previous client reads with a stale warning; invalid or missing
-catalogs return their own diagnostics and no sources. The plugin never writes the catalog or accepts its path from a client.
+catalogs return their own diagnostics and no sources. The plugin never writes the source catalog or accepts its path from a client.
 Presentation settings do not store catalog paths or source contents. This file
 only declares read sources; it does not activate teams or grant execution.
+
+### Shared observational catalog and daemon outage
+
+The plugin also reads the host-local Kontor work catalog through the existing
+observer `kontor-mcp` boundary (`--credential-tier observer`; no credential is
+forwarded). `work-catalog.read` takes the exact host `serverId`, asks for the
+composite per-source status, the native status, up to six bounded native
+inventory pages and up to three bounded entry pages. The Overview **Sources and coverage** disclosure
+shows each source's state, generation, source `asOf`, coverage, retry deadline,
+conflicts and pending verification.
+
+The RPC answers one of three modes:
+
+- `catalog`: the observer answered; the plugin atomically writes its own
+  `$PASEO_HOME/plugin-config/kontor/work-catalog-snapshot.json`
+  (`kontor/plugin-work-catalog@2`, version 2). Version 2 is bound to the exact
+  host and adds its native inventory; a different host refuses it. A v1 snapshot
+  remains readable for plan summaries and carries no native inventory.
+- `snapshot`: the observer is absent, restarting or incompatible; the last-known
+  snapshot is shown, labelled as such, with its source `asOf`.
+- `unavailable`: there is no usable answer and no snapshot; the direct readers
+  below remain active.
+
+The shared inventory adapter (`client/shared-inventory.ts`) prefers a ready,
+live, complete direct directory, then a database-backed complete live catalog,
+then the labelled snapshot. A `catalog` answer whose native view source is
+`snapshot` is the daemon's fallback, not live: direct wins when usable. Native rows are mapped
+by exact session id; live labels, permissions, attention, telemetry and
+availability overlay only for that exact id. A complete exact-empty catalog is
+empty; a truncated inventory or a missing archived scope is visibly partial.
+Native send/stop/open actions stay direct Paseo operations.
+
+The plugin never opens `catalog.db`, never presents its own check time as source
+freshness, and never rewrites the source catalog, source IDs, approved hashes or
+pins, favorites, explicit operator mappings or settings. Exact source content,
+graph export (`asma plan export`), Teams snapshots and native operations stay on
+the existing direct readers during a catalog outage.
 
 Each entry has a unique `id`, `title`, `kind` (`plan`, `teams`,
 `delivery`, `decisions` or `jira`) and absolute `path`. Optional fields are `workstream`,
@@ -569,7 +1818,7 @@ Markdown, a graph or records. Every exact `sources.read` parses the same exact
 file bytes. This repairs omitted catalog metadata in both projections without
 editing the catalog. A catalog/frontmatter workstream conflict disables automatic
 association and appears in Source details. The registry is read separately from
-`config/orchestration/workstreams.json` in `KONTOR_PLUGIN_ASMA_WORKSPACE` on each
+`config/orchestration/workstreams.yml` in `KONTOR_PLUGIN_ASMA_WORKSPACE` on each
 catalog refresh. Missing registry configuration is reported; no roster is hard-coded.
 
 The operator can configure registry resolution without changing the daemon environment:
@@ -622,9 +1871,16 @@ Settings › Presentation and associations can map it or link a plan. No project
 session name links a session.
 
 Display precedence is: saved session mapping, saved workspace mapping, desk label,
-workstream label, native desk classification, then an unambiguous declared-plan
-fallback through an exact epic or explicit session-to-plan association. Explicit
-plan project bindings constrain that fallback. Missing, unavailable or conflicting
+workstream label, native desk classification — except a registry desk marked
+`match: fallback`, whose `paseo_project` sessions continue — then an applicable
+ready plan declaring the workstream of the session's epic, then that epic's `ws:`
+label in a ready Jira capture. An applicable ready plan and a label that disagree
+link nothing, and Details says the sources disagree. An explicit session-to-plan
+association uses plans alone. These associations drive workstream filters and
+counts. The unfiltered tree keeps each native desk project's sessions under that
+desk; under a workstream filter, sessions group by workstream and epic, one epic
+row across projects. Details names the plans or capture behind a derived
+workstream. Explicit plan project bindings constrain that fallback. Missing, unavailable or conflicting
 plans do not attach arbitrarily. Derived mappings remain in memory and never write
 preferences or native labels. Plan context includes the declaration and exact source
 revision; graphless plans have no task graph or inferred lifecycle. Historical,
@@ -638,14 +1894,32 @@ epic labels on sessions in each project. An explicit source `projectId` constrai
 it to that project.
 
 A session's epic is its display mapping, else what its `epic`, `jira.epic`,
-`origin.epic` and `asma.epic` labels name together with the historical Jira
-projection's epic for each key those labels or its `jira.issue`, `task` or
-`asma.task` label name. Every named epic must agree. When they disagree, or
-nothing names one, the epic is unknown and shows as Epic unknown, never as "no
-epic": no source here shows that a task has no parent. Session details name the
-sources and the capture's observation time, or why the epic is unknown. A
-workspace carries no labels, so a project's unmapped workspaces without sessions form an
-Epic unknown group that says so beside the project's known epics. A capture
+`origin.epic` and `asma.epic` labels name together with the epic of each key
+those labels or its `jira.issue`, `task`, `asma.task` or `ticket` label name.
+That epic comes from the current Jira identity export when it answered for the
+key, else from the historical Jira projection, which says when it was observed.
+A key the identity asked Jira for and got no answer is never filled from the
+projection: a task named only that way stays at **No epic linked** with the
+reason, and an epic label stays the epic with a note that Jira did not verify
+it. A key Jira now returns under another is that same issue, never a second
+epic. Every named epic must agree. When they disagree, the
+session shows as **Epic sources disagree** and nothing below applies. A task
+label that no source files under an epic keeps the session at **No epic linked**,
+with the reason, and nothing below applies. Otherwise a session Kontor created (it carries `create.request`) shows as **Ticket
+<KEY>** when Kontor wrote its `ticket` label after checking the issue in Jira, or
+as **Ad hoc** when its `persona` label starts `kontor-lsa-adhoc@` or
+`kontor-lsa-adhoc+bootstrap@`; the hash after `@` is never read. Anything else
+shows as **No epic linked**, never as "no epic". Only the identity export can
+show that an issue has no epic above it; the session then stays at **No epic
+linked** and says so, and an epic label naming that issue is a disagreement. A `ticket` or persona label without `create.request`, a parent
+session, a title, a project or a workspace never settles any of these. Each kind
+has its own row and icon, apart from the epic flag, and a workstream counts each
+distinct epic it shows once, under a filter too. Session details name the
+association and its sources: the capture's observation time, or why the epic is
+unknown; a key the capture does not hold is
+not covered by it, which is not the same as having no epic. A
+workspace carries no labels, so a project's unmapped workspaces without sessions form a
+No epic linked group that says so beside the project's known epics. A capture
 cannot see a later move in Jira, so a label and a capture that agree can both be
 stale. Other label keys, project names, titles and sibling labels never assign
 an epic. The tree, results, Overview counts, the context picker and project
@@ -737,6 +2011,12 @@ bun apps/paseo-plugin/scripts/export-jira-history.ts /srv/captures/consumption-d
 
 This explicit offline exporter is separate from the consumption pipeline and
 writes only the bounded JSON to stdout. The plugin retains its 2 MiB read cap.
+The projection keeps each selected epic's `ws:<key>` label as `ws`. Select Epic
+keys only: a key that is both a selected entry and another entry's child is
+rejected as ambiguous. A plugin older than this change rejects a projection
+carrying `ws`, so install before repointing the source. This capture is the
+resolver's dated epic source; the current identity export below is preferred
+for every key it covers.
 The projection retains the original observation time, source hash and selected
 keys; reading it later never makes it live. Exact parent/issue keys supply
 historical workflow observations in Overview, Board and Graph, and the epic of a
@@ -746,6 +2026,38 @@ canonical plan, including missing/unbound tasks. Neither capture coverage nor a
 known-child count establishes complete Jira inventory, current completion,
 readiness, delivery or epic acceptance. The source's total captured epic count
 is provenance, not a completeness promise. Conflicting observations stay Unknown.
+
+### Current Jira identity export
+
+A `jira` source may instead hold a `kontor/epic-identity@1` export: the current
+Jira identity of a configured scope and of every key a session label declared
+when it was read. It is the resolver's one current epic input, `EpicIdentitySource`,
+until the shared work catalog serves the same answers behind it. Collect it
+read-only with the same Jira adapter as the responsibility projection below:
+
+```bash
+python3 apps/paseo-plugin/scripts/export-epic-identity.py \
+  --scope-jql 'project = ASMA AND issuetype = Epic' > /srv/exports/epic-identity.json
+```
+
+The script reads the scope with `/search/jql`, then every key the resolver's
+labels name on the Paseo agent records under `--paseo-home` (default
+`$PASEO_HOME`, else `~/.paseo`; archived records included, read-only) and any
+explicit keys, in batches; Jira rejects a batch holding a key it does not
+return, and each key of that batch is then read alone with `/issue/{key}`. It
+follows parents up to the epic. Each issue keeps its ID, key, type and level,
+parent, labels, status, update time and summary with its observation time. The
+document records the scope, provenance, coverage (keys declared, found, not
+returned, outside the project, or with a parent not read), moved keys and an
+`order`; the plugin uses the export with the highest order only. A parent named
+by a key Jira now returns under another is that issue, read once. The plugin
+refuses a document in which a declared key has no issue, move or not-returned
+entry. Coverage does not depend on `ws:` labels, so an epic only Jira knows is covered too. A key
+declared after the export is not covered, and Jira answers alike for a deleted
+issue and one the account may not read, so a key not returned is never read as
+deleted. Nothing is written to Jira, Paseo or disk. A plugin older than this
+change rejects the document, so install before configuring it. `--self-check`
+runs the offline check on synthetic data.
 
 ### My work and assignment (responsibility projection)
 
@@ -774,8 +2086,8 @@ never turns on a filter. While the projection is loading or unavailable it is
 kept, never shown as unset; **Forget on this device** removes it. A change of
 Working as ends an Assigned to me or Unknown assignment **Show in tree**.
 **Clear filters** returns to All work and Any assignment and keeps Working as,
-the sort, layout and grouping; **Reset view** returns to My work, Any assignment,
-Current order and the saved layout/grouping, keeping Working as. Layout is an
+the sort, layout and grouping; **Reset view** returns to Recent, My work, Any
+assignment, Current order and the saved layout/grouping, keeping Working as. Layout is an
 optional field in the existing version 1 host organization document. Legacy
 Flat grouping reads as Flat with Desks & workstreams remembered; reading it
 does not migrate the stored document. Settings retains its draft/revision
@@ -863,7 +2175,7 @@ they never authorize a filesystem path or a workflow action.
 Observed on this workstation:
 
 - Paseo app and daemon/CLI `0.11.4` observed. The plugin development/SDK pin
-  is `0.11.4`; the manifest declares `paseo >= 0.11.4`. Only `0.11.4` is
+  was `0.11.4`; the manifest then declared `paseo >= 0.11.4`. Only `0.11.4` was
   runtime-qualified (see the compatibility range below). The SDK client
   contracts used here are identical between `0.11.2` and `0.11.4`.
 - The native directory API supports a complete page walk, a subscribed
@@ -898,10 +2210,11 @@ Observed on this workstation:
   were inspected: the plugin screen is popped rather than left under the
   session, so the composer pill, sidebar and Command Center are the return
   paths. Open-by-ID behavior is pinned by unit tests.
-- **Compatibility range:** the manifest declares `paseo >= 0.11.4`. Only
-  0.11.4 is runtime-qualified on this workstation. The 0.11.2 SDK client
+- **Compatibility range:** the manifest then declared `paseo >= 0.11.4`. Only
+  0.11.4 was runtime-qualified on this workstation. The 0.11.2 SDK client
   contracts were inspected and are identical for the used surface, but 0.11.2
-  is not runtime-qualified.
+  was not runtime-qualified. The current manifest requires Paseo `>=0.19.1`,
+  with no upper version bound; runtime qualifications remain version-specific.
 - **Native client bundle:** Paseo evaluates the client bundle with
   `globalThis.eval` on Hermes. The React Native 0.81.5 Hermes compiler (HBC96)
   used by the native app rejects ES6 class syntax, so the client source is
@@ -972,6 +2285,10 @@ Desktop steps:
 7. In an authorized controlled/disposable check, disconnect and reconnect the
    host. Confirm the rows first show stale/not-live, then a complete reconciled
    inventory with no missing or duplicated rows.
+8. Under **Settings → Sidebar → Sidebar view**, select **Kontor** (with the
+   Kontor header row on), open a row, and confirm the sidebar stays beside the
+   session at desktop width. Repeat at phone width in the drawer. Switching the
+   Kontor header row off removes the composer pill; that is expected.
 
 iPhone steps:
 
@@ -999,6 +2316,10 @@ Evidence checklist:
       expansion and scroll position on desktop.
 - [ ] Pill, sidebar and Command Center returns preserve search, filter,
       expansion and scroll position on iPhone.
+- [ ] Kontor is selected as the sidebar view on desktop and phone; opening a
+      row keeps it beside the session at desktop width and in the phone drawer.
+- [ ] The **← Kontor** pill shows in a session opened from the view, with the
+      Kontor header row on.
 - [ ] A pending permission shows **Needs input** with an amber indicator and is
       included in the attention filter; after resolution/cancel it clears.
 - [ ] On compact layouts the full toolbar collapses on deliberate downward
@@ -1017,12 +2338,21 @@ Evidence checklist:
 | --- | --- |
 | `before("agent.create")` | Adds one stable system-prompt line and the `kontor-observer` MCP server at **observer** authority. A server already named `kontor` is preserved, so Kontor-composed seats are untouched. |
 | `before("agent.session_open")` | Reads the session's own labels from the local daemon and sets `KONTOR_SEAT` from the keys Kontor actually writes (`kontor.seat_binding_id`, `kontor.role_slot_id`, or `kontor.agent-run`), or `KONTOR_SEAT=unbound`. A failed or slow read sets `KONTOR_SEAT=unresolved`. The key is rewritten on every open, so an old seat never survives a resume. It never blocks the open. |
-| `before("workspace.create")` | Refuses a guarded seat's explicit workspace creation outside Kontor placement. A seat with any `kontor.*` label gets full binding enforcement: its bound project and canonical worktree. A Paseo-direct-only seat (`orchestration=paseo-direct` without `kontor.*`) gets only the checks that do not need a binding. Both the initial agent's labels and the caller carried on the request (`agent.callerAgentId`) are checked. Interactive and unlabelled sessions are unchanged, and an unreadable caller lookup with no seat labels on the request fails open. |
+| `before("workspace.create")` | Placement guard. Scope comes from the client-reported caller (`callerAgentId`, top-level in 0.16.2 or on the initial agent), read back natively: its own workspace and project. The 0.17.4 CLI copies that id from its own `PASEO_AGENT_ID`, and the daemon passes it on unchanged and checks only that the agent exists, so a process that sets another live agent's id gets that agent's scope (the borrowed-caller residual below). A caller in a desk or epic project, or one whose labels or whose initial agent's labels claim workflow work, is held to its own project. Only an SDK request carries an initial agent: the 0.17.4 CLI sends none on `workspace.create`, so a CLI request is classified by its caller alone. Nothing widens that: no source the hook can read proves a desk caller's assignment to an epic (an `epic` label, a key's syntax or a project's name is not one), so a desk caller cannot place into an epic project through a guarded route. A caller with a Kontor binding is held to that binding, which must name the workspace it runs in, and a binding holds only when the bound workspace reads back with a checkout directory equal to `kontor.worktree`. A caller without a binding is held to its project and refused there too: no source the hook can read names its target checkout, and a matching project is not evidence of it, so a guarded workflow creation needs a Kontor binding that names its target checkout, read back natively: the caller's own, or the requested initial agent's, in which case an unbound caller's project must still match (B-5, AUD-B-R10-01). That binding is client-reported: its readback proves the checkout exists, not that the requester is assigned to it (the copied-binding row below). Without one it is a refused capability; the caller's own directory is not that evidence. For a caller in a desk or epic project the scope comes from that native placement, so removing its labels does not remove it; a caller anywhere else is in scope only through a workflow claim on its own labels or on the requested initial agent's labels: its request becomes unguarded only when neither the caller nor the requested initial agent keeps a workflow claim and no other independently known scope applies (the residual below). Labels alone never widen a scope beyond the caller's project. An unreadable caller is refused. With no caller, a Kontor binding on the initial agent is enforced and any other workflow claim is refused. A request with no caller and no workflow claim, and a request from a caller outside any desk or epic project when neither the caller nor the requested initial agent keeps a workflow claim and no other independently known scope applies, are unclassified: the host gives no provenance that tells them from an operator's request, so they are left unguarded, which is an unsupported case, not operator work. Every scope also requires a directory source (no worktree creation) with an explicit `projectId` and an absolute path outside Paseo's own worktree root and, when placement roots are configured, inside one of them. |
+| `on("workspace.created")` | Placement detection. Reads the created workspace and logs one `kontor.placement.detected` line when it is a git project rooted at a linked worktree or a directory under Paseo's own worktree root. It never archives, renames or moves anything. |
 
-The plugin registers these three hooks unless the operator turns the floor off
-with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
+The plugin registers the first two hooks unless the operator turns the floor
+off with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
+The placement guard and detection are registered whatever the floor, and each
+creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
+While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
+to eligible chats and `offer_new_lsa` to fresh Adam chats. The topic tool
+can apply a name through the configured Paseo CLI while the turn is active.
+Only an offer waits for `agent.turn.after` to report a successful turn
+before appearing on the timeline. Neither tool creates a session. Only an
+operator choosing **Start new LSA** sends the offer to the creation service.
 
-The hooks add no menu and no agent-creation path. The navigator adds the
+The navigator adds the
 Kontor screen, sidebar row, the **Open Kontor** and **Back to Kontor** Command
 Center commands and the per-agent **← Kontor** composer pill described above.
 
@@ -1032,12 +2362,30 @@ A seat with any `kontor.*` label may register an existing directory only inside
 its own binding: the native project its own workspace belongs to and the
 canonical worktree named by its `kontor.worktree` label. The binding is read
 from the seat's `kontor.workspace_id` and `kontor.worktree` labels plus a
-read-only Paseo workspace read.
+read-only Paseo workspace read. That read must return the workspace's project
+and a checkout directory equal to `kontor.worktree`. A workspace that reads back
+without a checkout directory resolves no binding, and the seat is refused: the
+label never stands in for the native readback.
 
-Kontor never binds a Paseo-direct seat (`orchestration=paseo-direct` without a
-`kontor.*` label). The guard still owns that seat, but applies only the checks
-that need no binding. A seat that carries both label sets gets the full binding
-enforcement.
+Kontor never binds a Paseo-direct seat (`orchestration=paseo` or
+`paseo-direct` without a `kontor.*` label). The guard holds that seat to its own
+native project, read back from the caller. It admits the creation only when
+the request's initial agent carries a Kontor binding that reads back natively
+and names the requested checkout in that project (AUD-B-R10-01). Otherwise it
+refuses: no other source the hook can read names the seat's target checkout,
+and a matching project is not evidence of it (B-5). A guarded workspace creation
+by an unbound Paseo-direct caller without that binding is therefore a refused
+capability. The missing evidence is a qualified Kontor binding, on the caller or
+on the requested initial agent: one issued for that checkout by the owning
+assignment of the seat it labels, and read back natively with that checkout. The
+remedy is for the owning workflow to reconcile the seat's assigned target and its
+qualified binding. The native readback validates the named checkout; it does not
+authenticate an owning assignment. Labels copied from another workspace do not
+establish assignment authority, even though this route can accept them (B2-1,
+the copied-binding row below). The caller's own directory is not that evidence, since it
+need not be the checkout the new workspace is for. An unguarded route is not a
+supported way around the refusal. A seat that carries both label sets gets the
+full binding enforcement.
 
 Every guarded seat is refused for:
 
@@ -1045,7 +2393,9 @@ Every guarded seat is refused for:
 - a directory without an explicit `projectId` (Paseo would infer a project);
 - a relative directory path;
 - a directory inside Paseo's own `~/.paseo/worktrees` root;
-- a directory outside `KONTOR_PLUGIN_PLACEMENT_ROOTS`, when configured.
+- a directory outside `KONTOR_PLUGIN_PLACEMENT_ROOTS`, when configured;
+- a target checkout no Kontor binding names, the caller's or the requested
+  initial agent's: an unbound seat is refused in its own project too (B-5).
 
 A seat with a `kontor.*` label is additionally refused for:
 
@@ -1086,11 +2436,13 @@ error is never read, and it is killed after the answer, 64 KiB of output
 The RPC is registered whatever `floor.json` says, and nothing else waits for it:
 Sessions, Paseo-direct work and the hooks work the same without a realm.
 
-The Kontor screen shows the observation, the composition and the check time in
-one line on every view except Sessions. Each place that names a governed
+On every view except Sessions, the Kontor screen shows a status banner: a plain
+title, the check time and an info button whose details, opened by tap or
+keyboard, explain the composition. Only `ready` says `Kontor connected`, and only
+`ready` with `floor-off` adds `Navigation-only mode`; `mcp-off` says
+`Kontor not checked`, with no time. Each place that names a governed
 feature says it is not shown here and gives the same observation. An offline
-host, an unread status or a failed read shows `unknown`, with no composition or
-time. The native host status is never changed.
+host, an unread status or a failed read shows `unknown`, with no mode or time. The native host status is never changed.
 
 ## Install and uninstall
 
@@ -1117,8 +2469,10 @@ apps/paseo-plugin/scripts/closure-suite.sh
 It starts a disposable daemon home on a free loopback port with
 `KONTOR_PLUGIN_MCP=off`, installs the plugin from this directory, proves the
 native session subscription and complete page walk against that daemon, proves
-the guard and the interactive path, removes the plugin, and proves the refused
-create succeeds again. No `kontord` process or Kontor credential is present.
+the guard and the interactive path, requires the guard to refuse
+`paseo workspace create` and `paseo run --new-workspace` from a labelled seat's
+environment (the suite fails if either creates a workspace), removes the
+plugin, and proves the refused create succeeds again. No `kontord` process or Kontor credential is present.
 
 ### Running without kontord
 
@@ -1155,7 +2509,7 @@ archive scope, session count and pages read).
    before the screen reports **Live** again.
 5. The notices at the top (source, navigation, settings and unconfirmed
    archives) form one tray with a **Hide notices** button. Hidden notices leave
-   one status button beside **Resume** (in the count row before **Grouped /
+   one status button at the start of the toolbar row (in the count row before **Grouped /
    Flat** on compact, and where the tray was on compact **Filters**) that names them and shows the tray again. Hiding runs nothing
    and resolves nothing; any new or changed notice opens the tray again, and so
    does a notice that returns after a completed read reported it gone, while one
@@ -1189,6 +2543,11 @@ All values are optional and read from the daemon environment:
 | --- | --- | --- |
 | `KONTOR_PLUGIN_STATE_ROOT` | `~/.local/state/kontor/asma` | State root argument passed to `kontor-mcp`. |
 | `KONTOR_PLUGIN_MCP_COMMAND` | `kontor-mcp` | Command used for the composed server. |
+| `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Local fleet selection command for New chat fallback and native takeover (`fleet-policy-resolve`). |
+| `KONTOR_PLUGIN_ASMA_COMMAND` | none | Absolute installed `asma` executable for Jira and plan-export reads. When absent, the plugin resolves `~/.local/bin/asma`, the configured workspace's `.venv/bin/asma`, and standard absolute install locations; it never runs a shell or a caller-supplied command. |
+| `KONTOR_PLUGIN_PASEO_COMMAND` | `paseo` | Installed public Paseo CLI used only for the bounded exact-source stop and schedule-read adapter. |
+| `KONTOR_PLUGIN_PASEO_HOME` | `PASEO_HOME`, else none | Optional `--home` passed to that public CLI, which takes one daemon selector, so the home wins over the host; never from a review or UI caller. |
+| `KONTOR_PLUGIN_PASEO_HOST` | `daemon.listen` from `<Paseo home>/config.json` when it is `host:port` (every all-zero IPv4/IPv6 wildcard spelling mapped to loopback), else none | Optional `--host` passed to that public CLI only when no Paseo home is configured (the CLI refuses `--home` with `--host`), and always the paired host connection for the complete schedule inventory; required for live wake proof when `schedules.forAgent` is absent. The variable always wins; the Paseo home is the configured one, else `~/.paseo`; a socket or unreadable listen leaves none. Never read from a review or UI caller. |
 | `KONTOR_PLUGIN_MCP` | on | `off` skips the MCP server; the hooks and guard stay active. |
 | `KONTOR_PLUGIN_SERVE_PROFILE` | none | Optional `--serve-profile` narrowing. |
 | `KONTOR_PLUGIN_PLACEMENT_ROOTS` | none | Comma-separated extra containment roots. |
@@ -1196,8 +2555,8 @@ All values are optional and read from the daemon environment:
 
 ### Installation mode (floor.json)
 
-The three hooks above are the floor. An operator can install the navigator
-without them by writing `$PASEO_HOME/plugin-config/kontor/floor.json` (default
+The two seat hooks above (`agent.create` and `agent.session_open`) are the
+floor. An operator can install the navigator without them by writing `$PASEO_HOME/plugin-config/kontor/floor.json` (default
 `~/.paseo/plugin-config/kontor/floor.json`) with owner-only permissions, then
 installing or reloading the plugin:
 
@@ -1229,16 +2588,17 @@ changes it. The daemon environment is not read for this switch.
 - A file that is present but cannot be opened, read or closed also keeps the
   floor on, with the diagnostic. A failed close counts even when the bytes read
   say off.
-- When the file is off, none of `agent.create`, `agent.session_open` or
-  `workspace.create` is registered. New agents get no system-prompt line and no
-  `kontor-observer` server, opened sessions get no `KONTOR_SEAT`, and workspace
-  creation is not guarded. The navigator, settings and read-only pages work as
+- When the file is off, neither `agent.create` nor `agent.session_open` is
+  registered. New agents get no system-prompt line and no `kontor-observer`
+  server, and opened sessions get no `KONTOR_SEAT`. Workspace creation is
+  guarded only when `placement.json` says on; absent, it follows the floor, so
+  off leaves it unguarded. The navigator, settings and read-only pages work as
   before, and existing sessions, workspaces and labels are not changed. An agent
   created while the floor was on keeps the `kontor-observer` server and prompt
   line stored in its config, so its session still starts with them when it is
   reopened while off; it just gets no `KONTOR_SEAT`.
 - Off wins over `KONTOR_PLUGIN_MCP`. `KONTOR_PLUGIN_MCP=off` alone still keeps
-  all three hooks.
+  both seat hooks.
 - The mode line goes to stdout and the invalid-value diagnostic to stderr. Each
   is one JSON line, `{"event":"kontor.floor.mode","floor":"enabled"|"disabled",
   "reason":…,"file":…}` and `{"event":"kontor.floor.invalid","floor":"enabled",
@@ -1252,7 +2612,157 @@ changes it. The daemon environment is not read for this switch.
   off. To stop the hooks on such a release, disable the plugin
   (`paseo plugin disable kontor`); its settings and native sessions stay.
 
+### Placement switch (placement.json)
+
+`$PASEO_HOME/plugin-config/kontor/placement.json` turns the placement guard and
+detection on or off without touching the floor. Unlike `floor.json`, it is read
+on every workspace creation, so a change takes effect on the next creation with
+no reload. The plugin never writes it.
+
+| `placement.json` | Placement | Worker log |
+| --- | --- | --- |
+| absent | follows the floor read at start | mode line, reason `not-configured` |
+| exactly `{"placement":"on"}` | enforced | mode line, reason `explicit-on` |
+| exactly `{"placement":"off"}` | **off** | mode line, reason `explicit-off` |
+| anything else | enforced | mode line, reason `invalid`, with the error |
+
+The value rules are the same as `floor.json`'s. The mode line,
+`{"event":"kontor.placement.mode","placement":"enforced"|"off","reason":…,"file":…}`,
+goes to stdout once at start and again whenever the mode changes. When off, every
+creation is left untouched and nothing is detected.
+
+The guard and the detector run in the kontor plugin worker, and the host calls
+them only while that worker is loaded (Paseo 0.17.4
+`server/plugins/runtime.js:470-481`, 84b8336a). A stop or reload
+(`:243-252`), an exit (`:1217-1226`) or a failed start (`:203-218`) leaves it
+out of the running set. Until it is loaded again, every creation is unguarded
+and undetected, whatever `placement.json` says, and the worker writes no mode
+line about it. The plugin status shows it: `paseo plugin ls --json` reports
+kontor `failed` instead of `running` (`plugins/index.js:15-19`, 18f7841c), and
+the host adds its own stop, exit or load-failure line to the plugin log. Monitor
+that status; the mode line alone does not show it.
+
+The hook is registered whatever the floor and the switch, so the host waits for
+this worker's answer on every workspace creation, even with placement off. A
+worker that does not answer within the host's 30 s request timeout fails that
+creation (`runtime.js:16`, `:150-158`, `:682-704`). A worker that is stopped or
+exits fails the creations it has not answered yet (`:249`, `:1224`). Any hook
+failure fails the creation (`:503-508`).
+
+Activation, with the floor off:
+
+1. Install this build with `placement.json` absent. Placement follows the floor,
+   so the guard leaves every creation untouched; the hook coupling above still
+   applies. Read back `paseo plugin ls --json`, with kontor `running`, and the
+   worker's mode line: `placement: "off"`, reason `not-configured`, with the
+   expected file.
+2. Write `{"placement":"on"}` with owner-only permissions. Read back the
+   mode line, `placement: "enforced"`, reason `explicit-on`, and kontor still
+   `running`. The next creation is guarded while the worker stays loaded.
+3. Rollback: write `{"placement":"off"}` (or remove the file while the floor is
+   off). The next creation is untouched; no reload or reinstall.
+
+`scripts/placement-qualification.mjs` runs each route before (absent), after
+(on) and on rollback (off) against a disposable daemon in a temporary home on a
+free port, with synthetic desk and epic projects and agents that never get a
+prompt. With placement on, it also drives the stock summary helper's creation
+call for two jobs, with the generator's own fields and per-job `cwd` but no
+prompt, so no model turn runs. Each job must still be created; the project and
+workspace each one adds are recorded as the open summary-route gap below, not
+as correct placement. It records the candidate head and base, the installed
+plugin, the Paseo release and the app archive hash, archives every agent and
+workspace it made, stops the daemon and removes the home.
+
+It runs only inside a no-live-provider envelope, which it builds itself and
+checks before it starts anything (macOS, `sandbox-exec`):
+
+- Every child gets an explicit environment: an isolated OS `HOME`, XDG roots
+  and `TMPDIR` in a new directory, and nothing else from the caller's
+  environment. Provider config roots and executable overrides (for example
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_COMMAND`) are therefore unset and fall
+  back under that `HOME` and `PATH`. The isolated daemon config holds no
+  provider setting.
+- `PATH` is a directory of stubs, then the system directories only. Each
+  provider executable the installed Paseo can launch has a stub that answers
+  `--version` and refuses anything else. `security`, which the Claude usage
+  source bundled with Paseo 0.17 uses to read the Keychain, is always refused.
+  Every stub call is logged in the report.
+- A sandbox refuses every connection that is not loopback.
+
+If any part is missing, it refuses with "the no-live-provider envelope is not
+in place" and starts nothing. `--paseo <cli>` names the Paseo CLI to qualify;
+`--envelope-only` checks the envelope and stops.
+
+The harness builds and checks its stubs from the same lists, so a name dropped
+from them would pass that check. The required set, traced in Paseo 0.17.4 as
+the 13 provider executables and `security`, is therefore pinned separately in
+`test/placement-qualification-envelope.test.ts`, which fails when the lists,
+the stub builder or the check no longer cover it. It also pins, in the
+harness's active code, the stub template (a provider answers `--version` alone;
+every other call is logged and refused), the environment allow-list, and the
+environment, `HOME`, sandbox-witness and network checks. Not covered: an exit
+by other means (an alias of `process.exit`, a signal, a hang), a change to
+`faults` itself, and the `boxEnv` and `sandbox` builders, which the outer run
+and the checks share.
+
+Before the floor, or `placement.json`, is turned on for the live host:
+
+- this build is installed, `paseo plugin ls --json` shows kontor `running`, and
+  its placement mode line reads back from the expected file;
+- the qualification passes at the installed build and Paseo release;
+- a read-only census compares every live seat's native placement with its
+  confirmed assignment: every workflow seat reads back with its own workspace
+  and project, every seat with a Kontor binding runs in the workspace its
+  `kontor.workspace_id` names, and legacy-misplaced and unclassified seats are
+  counted separately. A valid project id is not proof of the intended project,
+  and no readback mismatch is not no placement gap;
+- desk and epic projects keep their exact names (`DESK • <name>`,
+  `ESW • <KEY>`), and each epic key names one project;
+- the summary-route gap `ASMA-8580-summary-placement-pending` is recorded as
+  open. Its owner is the TPM who owns the activation plan. It is reviewed by
+  2026-12-02 (Europe/Oslo).
+  - Effect: the stock summary helper creates each job by `cwd` import, a route
+    this build neither guards nor detects, so summary jobs can keep adding one
+    project and one workspace each while placement is enforced.
+  - Scope: `placement.json` only, with the floor off. It may be turned on
+    without a summary-placement fix only after all four of these:
+    1. this build's own gates pass (exact-head QA and AUD, its independent
+       review, merge, installation, the census and the tested rollback);
+    2. the qualification above passes at the installed build and Paseo
+       release, including its summary case;
+    3. the census and its dispositions are complete;
+    4. the gap is recorded with its owner, review date and counts.
+  - Lifted only by all of this (the decision's words): "A separately gated
+    and installed summary-placement fix binds the approved SUMMARIES utility
+    under DESK • ADAM and repeated installed summary jobs add no project and
+    no per-job workspace. Saved summaries and correlation remain intact, and
+    only owned helper sessions are archived."
+  - Not lifted by any of: "A source merge alone", "A local-only fixture pass",
+    "A status/terminal cache", "The passage of the review date", "Renaming or
+    hiding the generated containers".
+  - Monitoring: the installer evidence keeps the before and after native
+    inventory and explicit coverage counts. No new scheduler is added, and no
+    detector is claimed to cover summary imports;
+- the detect-only routes below are accepted as residuals.
+
+Turning `placement.json` on does not stop all unwanted workspace creation: it
+prevents only the routes marked prevent below.
+
+The floor's seat hooks have their own conditions, which this switch does not
+cover. Turning the floor on with `placement.json` absent also enforces
+placement.
+
 ## Tests
+
+Sessions cancels pending native row measurements when its screen unmounts, so
+late geometry replies cannot compensate the departed list's scroll position.
+The scroll-anchor regression covers delayed capture and restate replies,
+repeated Flat unmounts and measurement reuse after cleanup. This lifecycle
+coverage does not establish the cause or resolution of a native app exit;
+physical-device verification remains separate.
+On native devices, disabled and already-selected layout choices keep their
+radio labels and accessibility hints but suppress their tooltip measurement.
+This targeted mitigation does not establish a cause or cure for the iPhone exit.
 
 ```bash
 pnpm --filter @carasent/kontor-paseo-plugin typecheck
@@ -1260,10 +2770,20 @@ pnpm --filter @carasent/kontor-paseo-plugin test
 apps/paseo-plugin/scripts/closure-suite.sh
 ```
 
-`test/session-create.test.ts` pins New LSA availability with no switch or
+`test/session-create.test.ts` pins New session availability with no switch or
 explicit `on`, refusal for explicit `off` or invalid/unreadable switches,
 and the workspace, provider, duplicate-request, intent and readback guards.
 Availability alone never creates a session or sends a first prompt.
+
+Offline dispatch-safety and completion-notification evidence is pinned without
+a live launch: `test/hooks.test.ts` covers the workspace-guard placement and
+rejection matrix, including a delivery `kontor.role_slot_id` seat and
+Paseo-direct workflow callers, with no dispatch and an unchanged request on
+refusal. `test/background-reader.test.ts` covers terminal `<task-notification>`
+completion records with `origin.kind` `task-notification` and fail-closed
+treatment of unfinished work. A live disposable delivery-child dispatch and its
+completion notification remain external pre-release qualification, not claimed
+by these offline checks.
 
 `test/plan-workstreams.test.ts` reconciles every workstream choice with the tree:
 desk-held sessions are named, each session counts once, and choosing a choice shows
@@ -1310,13 +2830,13 @@ the repeated-member rule and both log lines. `test/floor-growth.test.ts` covers 
 file that grows past 2 MiB after it is opened, and `test/floor-close.test.ts` a
 failed read or close of the file, including a server start under a failed
 close. `test/sessions-notice-tray.test.tsx` covers hiding and showing the top
-notices on the wide, slim and 320/390 compact layouts: placement beside
-Resume or in the compact count row, no RPC or toast on hide, persistence across a remount, reopening for a
+notices on the wide, slim and 320/390 compact layouts: placement at the
+start of the toolbar row or in the compact count row, no RPC or toast on hide, persistence across a remount, reopening for a
 new archive or read error, continuous presence through in-flight and failed reads,
 reopening when the same notice returns after a completed read without it, focus
 moves, Escape and touch targets. `test/server-entry.test.ts` starts
-the server entry for each file state and checks which hooks it registers: none
-when off, the same settings and RPCs as when on, `KONTOR_PLUGIN_MCP` precedence,
+the server entry for each file state and checks which hooks it registers: only
+the placement guard when off, the same settings and RPCs as when on, `KONTOR_PLUGIN_MCP` precedence,
 that `KONTOR_PLUGIN_FLOOR` has no effect, one read per start, and that the file
 is never changed.
 
@@ -1344,26 +2864,169 @@ does not invent a row or a workspace. When the host returns an archived row,
 `archivedAt` is shown separately from the native `closed` status. The default
 non-archived inventory is not affected.
 
-The guard covers an explicit `workspace.create` request whose initial agent
-carries Kontor labels, and the caller carried as `agent.callerAgentId` on
-that request. Paths that carry neither a labelled
-agent nor a caller still bypass the guard:
+Returned sessions keep their native workspace ID even when workspace metadata is
+unavailable. The tree and result provenance show `Workspace <id>` when the host
+provides no workspace name; a project name is not used as the workspace name.
+This identifies the parent without asserting that it is archived. The public
+workspace list and workspace-handle refresh do not distinguish an archived
+workspace from another absent workspace. `archivingAt` describes an archive in
+progress, not confirmed archive membership. Classifying a session solely from
+its parent requires a supported exact-workspace archive observation; the plugin
+cannot supply that from list omission or recover rows the host omits.
 
-- the Paseo MCP `create_workspace` tool does not run the `workspace.create`
-  hook at all; `create_workspace` in the tool host calls the provisioning
-  service directly (`packages/server/src/server/agent/tools/paseo-tools.ts`
-  and `bootstrap.ts`), so the plugin never runs for that path.
-- `paseo run --new-workspace` creates the workspace before it creates the
-  agent, with no agent and no caller on the `workspace.create` request.
-- `paseo workspace create` creates a workspace with no agent and no caller.
+Placement routes on installed Paseo 0.17.4 (`app.asar` 74294de5…, read, and
+the qualification above, which ran on it). Rows first classified on 0.16.2 were
+traced again on 0.17.4; rows marked "0.17.4 trace" are new, and their 0.16.2
+behaviour is not verified. Citations are to the server's `dist/server/server`
+files, with the first eight characters of each file's SHA-256.
 
-The same three paths remain in Paseo 0.11.4. Until Paseo supplies a caller on
-every workspace creation and routes the MCP tool through the hook, a labelled
-seat can still bypass the guard with the MCP `create_workspace` tool or either
-CLI path. That residual is recorded in the
-ASMA-8507 evidence with the widened upstream action; G-20 is not closed by the
-hook alone.
+The guard runs only where the host runs `workspace.create.before`.
+`workspace.created` is emitted only when a new workspace record is made
+(`workspace-provisioning-service.js:134-213`, 0d343734), so the detector sees
+new records only, and reports only the two kinds below. A workspace that comes
+back from archive, by path or by id, emits no event and is not seen.
 
+| Route | Class | Evidence |
+| --- | --- | --- |
+| `paseo workspace create` (local) from an agent | prevent, for a seat running the CLI in its own environment | The CLI sends `callerAgentId` from `PASEO_AGENT_ID` when that agent is on the target daemon (`cli/dist/utils/caller-agent.js:4-15`, 8e7e12c2; `cli/dist/commands/workspace/create.js:114-120`, e9ff4a33); the id is client-reported (see the borrowed-caller row). Qualification cases. |
+| `paseo workspace create --isolation worktree` from an agent | prevent | Worktree creation is refused for any workflow scope; qualification case. |
+| `paseo run --new-workspace` from an agent | prevent when the caller is scoped: refused for the missing `projectId` | The request carries the caller and a directory source with no `projectId` (`cli/dist/commands/agent/run.js:61-75`, `:405-409`, 9266ac26; `cli/dist/commands/workspace/create.js:12-27`), so a caller held to a project is refused for the missing project. The run's labels go only to the agent it creates afterwards (`run.js:455-468`, `:510-523`) and never reach the guard, so a caller that is not scoped (unlabelled, outside any desk or epic project) is unguarded whatever labels the run carries. Qualification case. |
+| `paseo workspace create` / `run --new-workspace` with no caller | unclassified, unguarded (unsupported), whatever labels a run carries | The 0.17.4 CLI sends no initial agent (`workspace/create.js:115-120`, `run.js:405-409`), so the guard sees no caller and no claim. With no `projectId` the daemon finds or creates a project for the directory (`workspace-provisioning-service.js:137-140`, 0d343734). No caller and no claim looks the same from an operator and from an automated client. Qualification case (c), and the no-caller `run --new-workspace` case: created, with the workflow labels on its agent. |
+| A caller id borrowed from another live agent (`PASEO_AGENT_ID` set to that agent's id) | scoped to the borrowed agent (unsupported residual) | The CLI copies the id from its environment (`caller-agent.js:4-15`), and the daemon passes it to the hook unchanged and checks only that the agent exists (`session.js:5621-5631`, `:5654-5657`, `:5670`, 7c0988e2). The request gets that agent's scope. Unit test. |
+| An initial agent's binding copied from a registered workspace (SDK `workspaces.create` whose initial agent carries another workspace's `kontor.workspace_id` and `kontor.worktree`, from an unbound caller in that workspace's project or with no caller) | admitted at that checkout (open residual, B2-1) | The binding is client-reported: the guard reads the initial agent's labels from the request and resolves them by native readback alone (`server/placement-binding.ts`). A client can copy a registered sibling workspace's labels; the readback proves only that the directory exists, not that the requester is assigned to it. This route can then register another workspace at that checkout, a sibling seat's included: the daemon makes a new record without deduplicating by path (`workspace-provisioning-service.js:141-166`, 0d343734). A matching readback is neither deduplication nor requester authorization, and copying labels is not a remedy for missing target evidence. On 0.17.4 an archiving workspace still reads back; an archived one, or one in an archived project, does not (`workspace-directory.js:55-57`, `:104`, `:121`, 326c8e5f). Unit test (residual pin). |
+| A desk caller placing into an epic project (CLI, `run --new-workspace` or SDK with a caller) | refused (blocked capability) | No source the hook can read proves the assignment; the supported paths are below. Qualification case. |
+| A workflow seat in a misplaced legacy project (neither desk nor epic) | held to that project while a workflow claim remains on the caller or the requested initial agent; unguarded only when neither the caller nor the requested initial agent keeps a workflow claim and no other independently known scope applies (unsupported) | The host keeps no label-independent provenance for it. Qualification cases. |
+| SDK `workspaces.create` with a labelled initial agent and no caller | prevent | A workflow claim without a Kontor binding is refused as a workflow creation with no caller; qualification case. A Kontor binding on the initial agent is enforced to exactly its checkout (see the copied-binding row). Only an SDK request carries an initial agent. |
+| Plugin New LSA/TPM/ADHOC/RSW and takeover successors | allowed by construction | The session-create service resolves the configured desk or epic project and directory (ASMA-8530 selected config), creates any workspace with no caller and creates the agent inside it. |
+| Summary helper | open gap (`ASMA-8580-summary-placement-pending`): unguarded and not detected | It creates each job by `cwd` under the plugin state root, an import with no before hook, and neither detected kind covers that directory. Each job can add one project and one workspace while placement is enforced; qualification cases. A separate summary-placement fix is needed. |
+| Procedural takeover | no workspace creation | Workspace-scoped agent create in the admission's workspace. |
+| MCP `create_workspace` (agent tool) | detect | Calls the provisioning service directly, so `workspace.create.before` never runs. Not driven here: the agent MCP route needs an injected capability token. Upstream request: getpaseo/paseo#10302 (open). |
+| MCP `create_agent`, SDK `agents.create` or `paseo run` with only a `cwd` | detect | Creates a new workspace for the directory, in a project found or created for it, with no before hook (`workspace-provisioning-service.js:263-273`, 0d343734; `session.js:3741-3750`, 7c0988e2; `bootstrap.js:816-826`, e1f58a39). The published hook contract excludes import and lookup. A separate gap from #10302; the missing target and caller fields are discussed in getpaseo/paseo Discussions #8017 and #9979. Qualification case (a linked worktree is detected). |
+| Import of a provider session (`import_agent_request`) with only a `cwd`; desktop "open project" | 0.17.4 trace: find-or-create by path. Lookup, reuse and unarchive select public (non-background) workspaces only. An active public workspace at the path is reused (no creation); otherwise a new one is created (detect); but an archived public workspace at that path, in a project that is not archived, is unarchived together with its archived agents: unguarded and not detected. A background-only match is not selected and falls through to creation (detect) | `agent/import-sessions.js:94` (8af211c3) → `workspace-provisioning-service.js:35-75` (a new workspace is removed again if the import fails); `session.js:5731-5748` (7c0988e2); find-or-create `workspace-provisioning-service.js:244-262`, public records only `:249`, unarchive `:287-343` (0d343734). Source-traced, not dynamically qualified. |
+| Restore of an archived workspace by id (workspace recovery restore, archive undo) | 0.17.4 trace: unguarded and not detected. The workspace returns to the project it already had, which is unarchived too if needed; a missing Paseo worktree checkout can be recreated at its path | `session.js:2521`, `:4952-4956`, `:6290-6292`, `:6319-6331`, `:401-403` (7c0988e2); `workspace-recovery-service.js:66-92` (75014ef2); `workspace-provisioning-service.js:287-343` (0d343734). Source-traced, not dynamically qualified. |
+| Schedule runs with a new-agent target | 0.17.4 trace: detect. Each run creates a new workspace with no before hook and no caller (local: a new directory workspace; worktree: a Paseo worktree), then the agent inside it. A schedule that targets an existing agent creates nothing | `schedule/service.js:760-830`, `:885-894` (699f2e8d) → `bootstrap.js:1037-1054` (e1f58a39). Source-traced, not dynamically qualified. |
+| Hub executions | 0.17.4 trace: detect, as the `cwd`-only route above: a new workspace for the `cwd`, or a Paseo worktree when the execution names one | `hub/daemon-executions.js:97-125` (01e80faa) → `bootstrap.js:947-949`, `:1027-1035` (e1f58a39). Needs a hub connection; source-traced, not dynamically qualified. |
+| Consultation, committee and advisor agents | as the route they use | They create agents through MCP `create_agent`: inside an existing workspace there is no creation, and with only a `cwd` it is the import route. |
+| `kontord` launches | unclassified and unguarded without a caller; with an inherited caller, decided by that caller (see the evidence); `kontord`'s own project readback applies | Provisioning and launch are separate requests. The container is created by `paseo workspace create --isolation local --path … --project … --title …`, with no label and no initial agent (`crates/kontor-runtime-paseo/src/client.rs:399-416`, used at `adapter.rs:3546-3548`); the agent is launched into it afterwards (`client.rs:1158-1184`). The transport sets no `PASEO_AGENT_ID` for that command and does not clear an inherited one (`client.rs:2291-2303`). So a `kontord` started without it sends no caller, and the request is unguarded. One that inherited it from an agent's shell on that daemon sends that agent as its caller, and the guard decides by that caller alone, because the request carries no initial agent (`server/hooks.ts`, `guardWorkspaceCreate`): a caller that cannot be read back is refused by the caller readback; a readable caller outside workflow scope (neither in a desk or epic project nor carrying a workflow claim) leaves the request unguarded, as with no caller; a scoped caller without a Kontor binding is refused for missing target evidence (B-5), unless a project or path check refuses it first; and a scoped bound caller is held to the exact project and checkout of its binding. An unguarded request is unclassified, not proven operator work. Whether a running `kontord` inherits the variable is unverified; the activation preconditions require launching `kontord` with it excluded. `kontord` then reads the container back and refuses one outside the bound project (`adapter.rs:3563-3566`). Not run live. |
+| Desktop app: new workspace | unclassified, unguarded; detect | No caller on the request. "Open project" is the find-or-create row above. |
+
+Detection covers exactly two kinds of new workspace record: a git project
+rooted at a linked worktree and a directory under Paseo's own worktree root.
+A workspace restored from archive is never seen. Any other misplacement on a
+detect-only or unguarded route is unsupported, so these residuals bound what
+this guard delivers; they do not close the placement problem. A caller id is
+never a label, and an unlabelled caller in a desk or epic project is still
+enforced. Two residuals hold on the guarded routes too. A caller id borrowed
+from another live agent gets that agent's scope. And an initial agent's binding
+is client-reported (B2-1, open): a client can copy a registered sibling
+workspace's `kontor.workspace_id` and `kontor.worktree`, the native readback
+proves only that the directory exists, not that the requester is assigned to
+it, and the route can then register another workspace at that checkout. A
+matching readback is neither deduplication nor requester authorization. A
+caller without a Kontor binding is refused rather than held to its project,
+unless its request's initial agent carries one that names the target in the
+caller's project (B-5, otherwise a refused capability: the missing evidence is
+a qualified Kontor binding that names its target checkout; copying another
+workspace's labels is not a remedy). While
+the kontor worker is not loaded, no route is guarded or detected (see the
+placement switch).
+
+A desk caller (an epic lead in `DESK • ADAM`, for example) cannot create a
+workspace in an epic project through a guarded route while placement is
+enforced and, without a Kontor binding (its own or its request's initial
+agent's), not in its own project either (B-5).
+The supported creations that remain send no caller: the session-create
+service, which resolves the configured project and directory, and the operator
+in the app. MCP `create_workspace`, which the hook does not see, is a
+detect-only residual, not a supported way around the refusal. Guarded
+desk-to-epic delegation needs an authoritative assignment source the hook can
+read, such as an ASMA-8530 route identity that carries the lead's confirmed
+epic.
+
+What Paseo would need to provide before these routes could be prevented:
+authoritative caller provenance and the resolved target project and workspace
+on every mutating provisioning route, before any project, workspace, worktree
+or agent side effect; a refusal that prevents the container as well as the
+agent (a notification after creation is detection, not prevention); an import
+that registers a new container kept distinct from lookup or reuse of an
+existing workspace; an event when an archived workspace is restored; and genuine operator creation preserved, with unknown
+provenance kept explicit.
+
+
+### Procedural takeover backend on stock Paseo
+
+**Prepared procedural takeover…** is a separate single-session row action. It
+imports an owner-prepared admission using its absolute host path and exact SHA-256.
+The server binds the admission to that selected session before preparing it. Read
+the exact source, reserved successor, configuration, mode and limitations, then
+confirm once. A lost reply offers Check for the same operation. Closing retains
+client recovery state; after an app restart, import the same admission to recover
+its durable receipt. An existing execution claim never offers a new confirmation.
+This action does not generate admissions or accounting. It does not enable legacy
+Take over, bulk takeover or manual route selection. LSA/canonical and governed
+refusals remain server-owned, and installed/native qualification is separate.
+
+
+This bounded route refuses every LSA-role session and every session named by a
+promotion or canonical handoff record, including pending or unreadable promotion
+state. It rechecks that absence before retirement and during reconciliation.
+Canonical lead takeover needs the existing persona/title contract and durable
+binding transfer; this backend does not implement that support.
+
+The backend exposes `sessions.procedural-takeover.prepare`, `.execute` and
+`.check` for a reviewed, plugin-owned procedure. These RPCs do not enable the
+legacy **Take over** control. They use the public Paseo SDK; no patched host,
+SDK, native adoption API or provider-private store is involved.
+
+Specify both workflow and orchestration. The valid pairs are `kontor` +
+`kontor`, `kontor` + `paseo`, and `free` + `paseo`. The governed pair is
+recognized but refused by this direct executor: its transitions belong to
+`kontord`. Direct Kontor work requires its existing coordinator. Free work
+has no inferred coordinator. Governed native labels always block this route,
+even when the supplied admission claims another mode.
+
+Preparation takes a SHA-256 reference to an operator/owner-prepared admission
+(`shared/procedural-takeover.ts`). It binds the exact source, local host
+annotation, mode, coordinator, configuration, placement, checkout and expiring
+handoff/authority/plan/history/accounting references. The host annotation is
+owner-supplied; the selected plugin connection owns the native reads. Preparation
+also preserves a bounded public timeline tail. Complete available history is an
+owner-prepared reference; provider-private conversation state is not migrated.
+Schedule and background-worker accounting must name reviewed paused/completed
+schedules, no running schedule claims, and finished/checkpointed workers, with
+source references and a finite reporting owner. This is procedural accounting,
+not a host-certified complete inventory. Effective provider account identity
+remains unverified. Confirmation explicitly accepts these limits.
+
+The operation reserves one successor UUID and creation idempotency key. It
+shares the plugin's existing lifecycle intent namespace with Archive, preserves
+reviewed children by detach/readback, then requires the exact predecessor's
+archived/closed/no-turn observation before creating or prompting its successor.
+Creation keeps the existing workspace and original title, without a task prompt.
+Bootstrap verifies effective configuration, placement, native session identity,
+authority and checkout before continuation. Success requires a correlated public
+prompt ID, provider, turn and successor response. `active` means task continuation
+was observed, never that the task or its delivery criteria completed.
+
+Immutable intents precede effects. A lost reply or interrupted worker retains
+its operation and claims; nothing steals them by elapsed age. Repeating execute
+returns the existing operation without dispatch. Check reads the exact recorded
+IDs and timeline; it can persist observed continuation evidence without resending.
+Successful execution and correlated check share child-claim settlement using the
+exact persisted operation tokens; a restart can finish interrupted cleanup.
+Foreign or unreadable claims are preserved, and the predecessor tombstone stays.
+Configured governed state/placement roots refuse direct admission even when seat
+labels are missing. Earlier partial phases stay held for the existing owner's reconciliation. No
+second successor, automatic predecessor revival, schedule target/history transfer,
+or new scheduler is created. An interrupted procedure can leave local lifecycle
+claims requiring owner reconciliation; do not remove them to trigger a retry.
+
+Other clients and background senders are not fenced. Child creation, native
+state or checkout changes can race the last read. The procedure detects observed
+changes and holds, but cannot promise an atomic cutover or globally exact-once
+execution on stock Paseo. The existing creation operator-off switch also blocks
+this route. Native/installed qualification and independent review remain separate
+from contract tests; no UI success claim follows from a create/send acknowledgement.
 
 ### Native availability and manual lifecycle actions
 
@@ -1374,6 +3037,16 @@ a null record on the selected host, and an unknown/error reply. They do not load
 provider history or verify that a provider conversation can continue. Reviews and
 receipts keep that distinction: a row whose exact read failed is shown by its ID
 and stays unknown, never missing.
+
+The public SDK has no exact-session, read-only provider-history existence result.
+A persistence session ID is a reference, not proof that history exists, and a
+timeline read may load the provider runtime. Availability checks therefore keep
+history `unverified` or `not-reported`; they do not fetch history automatically
+or remove old readable sessions or failed/unknown reads from Attention. History
+can be inspected deliberately in the native session, but opening it is not a
+no-load availability check. An accessibility filter requires a supported reader
+that distinguishes available, absent and unknown/error for the exact host,
+agent and provider session without starting or hydrating its runtime.
 
 The per-session X performs one exact-session Archive after native preflight.
 Native archive requests cancellation and closes the runtime, including an active
@@ -1395,14 +3068,17 @@ reload; a readable, unknown, timeout, authentication or wrong-ID reply cannot
 hide a present session. Availability evidence still expires after one minute;
 a settled action reconciles its exact stale list snapshot until it changes.
 The action outcome remains visible when its row disappears.
-The Current default is part of the combined Sessions view.
+The Current filter and the Recent default are part of the combined Sessions view.
 
-**Select** shares a wrapping row with the mutually exclusive **Grouped** and
-**Flat** layout choices. The row uses icons with accessible names and
+The **⋯** actions entry for the sessions shown, where Resume stood, shares a
+wrapping row with the mutually exclusive **Grouped** and
+**Flat** layout choices. On compact layouts **Search** comes first in that row,
+so the quick filter row keeps its space for states; opened, the search field
+takes a line of its own with Clear or Close. The row uses icons with accessible names and
 long-press, hover and keyboard help;
 all three targets are at least 44 pt. The layout group uses a subtle fill and
-check mark, with no enclosing frame. **Select** enters bulk
-archive selection on desktop and mobile; a row long press
+check mark, with no enclosing frame. **⋯ → Select sessions** enters bulk
+selection on desktop and mobile; a row long press
 also enters selection. Checkboxes draw a 22 px box inside a 44-point target:
 an outlined box when clear and a filled box with a check mark when selected,
 at least 3:1 against every Paseo surface in light and dark themes. They support
@@ -1437,7 +3113,21 @@ and parent archive may be archived by the host with its parent, even if unselect
 The host exposes no atomic precondition to prevent this concurrent-child cascade.
 
 Requests remain sequential, with the existing durable per-session fences and
-exact-ID readback.
+exact-ID readback. Preview and reconcile are bounded to 20 seconds and execute
+items to 26 seconds, inside the host's 30-second plugin request limit. Preview
+reads selected sessions with at most four exact reads in flight; a read that
+has not finished by the wall is returned as unknown, not verified and not
+eligible, and is never dispatched. Execute keeps its exact pre-dispatch reads
+and its own 26-second wall because it reads the session twice before dispatch.
+Preview walks the active inventory once. Execute checks the active inventory
+again for each item, including each link in a selected parent chain. Paseo's
+label filter misses children linked only by the parent field, and a session
+can gain a child between items. Any remaining child blocks dispatch. Selected
+children must finish first. If a new child appears, review the selection again.
+The host cannot make this check and archive atomic, so a child attached after
+the final check can still be affected. A native archive that outlives the wall returns
+`uncertain`, which **Refresh status** reconciles, and nothing is written after
+the handler answers.
 **Stop before next session** lets the current request settle; it does not undo
 or retry it. Pending rows stay visible, uncertain outcomes offer a metadata-only
 **Refresh status**, and blocked rows keep their reasons. One summary distinguishes archived,
@@ -1453,7 +3143,8 @@ blocked**, which changes only the selection, and **Dismiss**. Blocked sessions
 stay ordinary live sessions and are never counted as archived.
 There is no whole-host bulk archive or automatic provider-history load.
 
-Archive does not require provider history. Resume requires its separate history
-and route preflight. Provider-history
+Archive does not require provider history. The toolbar Resume and its
+same-session resume flow were removed; an old Resume receipt stays readable as
+history and nothing re-sends it. Provider-history
 existence is unverified unless an authorized operation supplies that evidence;
 no bulk provider launch or permanent-death inference is performed.

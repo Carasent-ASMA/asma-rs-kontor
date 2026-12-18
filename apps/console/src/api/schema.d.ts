@@ -3292,7 +3292,7 @@ export interface paths {
         /**
          * Catch a stalled workflow up to the phase its own durable evidence proves.
          * @description The advance is normally computed as a side effect of recording a gate or
-         *     settling a turn. When that moment is missed — ASMA-8205 passed its
+         *     settling a turn. When that moment is missed — a task passed its
          *     `high-verification-gate` at sequence 2 and the stored phase never moved —
          *     nothing re-derives it afterwards, and the workflow stalls with complete and
          *     unambiguous evidence sitting in front of it.
@@ -3825,6 +3825,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/provider-markers:apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Remove one setting's provider-unavailability marker under compare-and-swap. */
+        post: operations["apply_provider_marker"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/provider-markers:preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** What removing one setting's provider-unavailability marker would do. */
+        post: operations["preview_provider_marker"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/realm": {
         parameters: {
             query?: never;
@@ -4141,6 +4175,91 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/work-catalog/entries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One generation-consistent entries answer. */
+        get: operations["entries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/work-catalog/native/inventory": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One generation-consistent native inventory. */
+        get: operations["native_inventory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/work-catalog/native/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The native census's freshness, coverage and counts. */
+        get: operations["native_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/work-catalog/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Per-source freshness, coverage, errors, retry deadlines and conflicts. */
+        get: operations["sources"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/work-catalog/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The catalog's freshness, coverage, ownership and conflicts. */
+        get: operations["status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -4365,6 +4484,20 @@ export interface components {
             /** @description Dedicated ASW node. */
             topology_node_id: string;
         };
+        /** @description A known identity of one logical plan. */
+        Alias: {
+            /** @description Why this alias exists. */
+            kind: components["schemas"]["AliasKind"];
+            /** @description When the alias was observed. */
+            observed_at: string;
+            /** @description The prior or explicit value. */
+            value: string;
+        };
+        /**
+         * @description The kind of a retained identity.
+         * @enum {string}
+         */
+        AliasKind: "renamed_from" | "source_id" | "explicit_id";
         /**
          * @description What `provider-account-profiles/{id}:amend` is asked for.
          *
@@ -4522,6 +4655,8 @@ export interface components {
             epic_id: string;
             execution_scope?: null | components["schemas"]["EpicExecutionScopeDto"];
             initial_hold?: null | components["schemas"]["AuthorizationProjectionDto"];
+            /** @description Exact immutable domain bundle bound to this epic operation. */
+            operational_domain_bundle_hash?: string | null;
             /** @description The project. */
             project_id: string;
             /** @description The Realm it belongs to. */
@@ -4576,6 +4711,8 @@ export interface components {
         };
         /** @description Newly selected default plus its durable receipt. */
         AppliedProjectTeamDefinitionSelectionDto: {
+            /** @description Exact selected domain context, absent only on historical readback. */
+            operational_domain_bundle_hash?: string | null;
             /** @description Durable apply/replay receipt. */
             receipt: components["schemas"]["MutationReceiptDto"];
             /** @description Exact selected default. */
@@ -4688,6 +4825,11 @@ export interface components {
             epic_backlog_code?: string | null;
             execution_scope?: null | components["schemas"]["EpicExecutionScopeDto"];
             /**
+             * @description Optional preview precondition. A different selected/pinned domain refuses.
+             *     Omission resolves the explicitly selected project domain at apply time.
+             */
+            expected_operational_domain_bundle_hash?: string | null;
+            /**
              * Format: int64
              * @description The revision the caller read the project at.
              */
@@ -4786,6 +4928,36 @@ export interface components {
             /** @description Pinned workflow whose declared artifact this satisfies. */
             workflow_id: string;
         };
+        /** @description One operator or plan association. */
+        Association: {
+            /** @description Whether the associated plan is removed or the source vanished. */
+            dangling: boolean;
+            /** @description Which authority stated it. */
+            kind: components["schemas"]["AssociationKind"];
+            /** @description A structural note, never file content. */
+            note?: string | null;
+            /** @description The relation named. */
+            relation: components["schemas"]["AssociationRelation"];
+            /** @description The operator source id when `kind` is explicit. */
+            source_id?: string | null;
+            /** @description The relation's value: a workstream key, an epic key or a project id. */
+            value: string;
+            /**
+             * @description Always `false` in contract version 1. A later verified join must not
+             *     reuse this field without an evidence contract.
+             */
+            verified: boolean;
+        };
+        /**
+         * @description Who stated an association.
+         * @enum {string}
+         */
+        AssociationKind: "explicit_operator" | "plan_declaration";
+        /**
+         * @description What an association relates.
+         * @enum {string}
+         */
+        AssociationRelation: "workstream" | "epic" | "project";
         Attest: {
             /** Format: int64 */
             expected_revision: number;
@@ -5224,6 +5396,172 @@ export interface components {
              */
             account_profile_ids?: string[];
         };
+        /** @description Current counts, all derived from the active generation. */
+        CatalogCounts: {
+            /** @description Conflicts at the active generation. */
+            conflicts: number;
+            /** @description Distinct content revisions retained. */
+            content_revisions: number;
+            /** @description Explicit associations whose plan or source is no longer present. */
+            dangling_associations: number;
+            /** @description Diagnostics at the active generation. */
+            diagnostics: number;
+            /** @description Logical plans, including removed ones. */
+            logical_plans: number;
+            /** @description Active occurrences. */
+            occurrences: number;
+            /** @description Removed logical plans retained as history. */
+            tombstones: number;
+        };
+        /** @description One logical plan with all its occurrences and associations. */
+        CatalogEntry: {
+            /** @description Known aliases, including an unambiguous rename predecessor. */
+            aliases: components["schemas"]["Alias"][];
+            /** @description Every association, operator-explicit or declared. */
+            associations: components["schemas"]["Association"][];
+            /** @description Entry-level conflicts. */
+            conflicts: components["schemas"]["Conflict"][];
+            /** @description Entry-level diagnostics. */
+            diagnostics: components["schemas"]["Diagnostic"][];
+            /** @description When the logical plan was first observed. */
+            first_seen: string;
+            /** @description A plan or a QNR execution unit. */
+            kind: components["schemas"]["EntryKind"];
+            /** @description When it was last observed in a complete sweep. */
+            last_seen: string;
+            /** @description The stable logical plan id. */
+            logical_plan_id: string;
+            /** @description Every occurrence at the active generation. */
+            occurrences: components["schemas"]["Occurrence"][];
+            /** @description Whether it is live or retained as removed history. */
+            state: components["schemas"]["EntryState"];
+            /** @description The current display title. */
+            title: string;
+        };
+        /**
+         * @description One source of observations in the shared catalog.
+         * @enum {string}
+         */
+        CatalogSource: "plan" | "jira" | "native";
+        /** @description One conflict observed at a source. */
+        CatalogSourceConflict: {
+            /** @description A stable conflict kind. */
+            kind: string;
+            /** @description A structural description. */
+            message: string;
+            /** @description When the conflict was observed, when the source records it. */
+            observed_at?: string | null;
+            /** @description The plan, issue or runtime the conflict is about. */
+            subject?: string | null;
+        };
+        /** @description One bounded coverage line for a source. */
+        CatalogSourceCoverage: {
+            /** @description A bounded structural detail, never file bytes or a credential. */
+            detail: string;
+            /** @description The stable state spelling for this line. */
+            state: string;
+            /** @description What the line covers, such as a repository or a sweep mode. */
+            subject: string;
+        };
+        /**
+         * @description The state of one source's latest attempt.
+         * @enum {string}
+         */
+        CatalogSourceState: "not_configured" | "never_collected" | "complete" | "incomplete" | "failed";
+        /** @description Freshness, coverage, errors and conflicts for one source. */
+        CatalogSourceStatus: {
+            /**
+             * @description The instant the latest complete generation finished. Never the request
+             *     instants or the instant this status was read.
+             */
+            as_of?: string | null;
+            /**
+             * Format: int64
+             * @description How far collection has attempted; may be ahead of `generation`.
+             */
+            attempted_generation: number;
+            /** @description Bounded visible conflicts. */
+            conflicts: components["schemas"]["CatalogSourceConflict"][];
+            /** @description Bounded coverage lines. */
+            coverage: components["schemas"]["CatalogSourceCoverage"][];
+            /** @description The latest structural failure, never source content. */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description The last complete generation, or `0` before the first one.
+             */
+            generation: number;
+            /**
+             * @description Associations this source has not verified. The frozen v1 association
+             *     contract cannot claim verification, so plan declarations remain pending
+             *     until a collector with its own evidence contract proves them.
+             */
+            pending_verification: number;
+            /** @description The earliest instant this source will retry, when it named one. */
+            retry_at?: string | null;
+            /** @description Which source this describes. */
+            source: components["schemas"]["CatalogSource"];
+            /** @description The latest attempt's state. */
+            state: components["schemas"]["CatalogSourceState"];
+        };
+        /** @description The per-source observer status across every catalog source. */
+        CatalogSourcesView: {
+            /**
+             * Format: int32
+             * @description The contract version.
+             */
+            schema_version: number;
+            /** @description One row per source, in plan, Jira, native order. */
+            sources: components["schemas"]["CatalogSourceStatus"][];
+        };
+        /**
+         * @description The observer status of the whole work catalog.
+         *
+         *     It answers freshness, coverage and collector ownership together because a
+         *     caller that reads only `entries` cannot tell a healthy empty catalog from a
+         *     collector that never ran.
+         */
+        CatalogStatus: {
+            /** @description The instant the latest complete generation finished, if any. */
+            as_of?: string | null;
+            /**
+             * Format: int64
+             * @description How far collection has attempted; may be ahead of `generation`.
+             */
+            attempted_generation: number;
+            /** @description A host-local catalog identity, stable across restarts of this database. */
+            catalog_id: string;
+            /** @description The latest collection attempt and its coverage. */
+            collection: components["schemas"]["CollectionStatus"];
+            /** @description Whether an owner currently holds the collector lease. */
+            collector: components["schemas"]["CollectorStatus"];
+            /** @description Effective operator configuration provenance. */
+            config: components["schemas"]["ConfigStatus"];
+            /** @description Conflicts that are not attached to one entry, or all current conflicts. */
+            conflicts: components["schemas"]["Conflict"][];
+            /** @description Current work-item counts at the active generation. */
+            counts: components["schemas"]["CatalogCounts"];
+            /** @description Dangling explicit associations retained across removal. */
+            dangling_associations: components["schemas"]["DanglingAssociation"][];
+            /** @description Diagnostics that are not attached to one entry. */
+            diagnostics: components["schemas"]["Diagnostic"][];
+            /**
+             * Format: int64
+             * @description The most recent complete generation, or `0` before the first one.
+             */
+            generation: number;
+            /** @description Current registry projection, including diagnostics. */
+            registry: components["schemas"]["RegistryStatus"];
+            /**
+             * Format: int32
+             * @description The contract version this body satisfies.
+             */
+            schema_version: number;
+            /** @description Whether the atomic fallback snapshot is present and at which generation. */
+            snapshot: components["schemas"]["SnapshotStatus"];
+            /** @description Whether this answer came from the database or the fallback snapshot. */
+            source: components["schemas"]["ReadSource"];
+        };
         /** @description Close one pull request's review. */
         ClosePrReviewRequest: {
             /**
@@ -5301,6 +5639,58 @@ export interface components {
              * @description The position this read is consistent with.
              */
             snapshot_cursor: number;
+        };
+        /**
+         * @description The state of the latest collection attempt.
+         * @enum {string}
+         */
+        CollectionState: "never_collected" | "complete" | "incomplete" | "failed";
+        /** @description One collection attempt, complete or not. */
+        CollectionStatus: {
+            /** @description Per-repository coverage for this attempt. */
+            coverage: components["schemas"]["RepositoryCoverage"][];
+            /**
+             * @description Attempt-level structural diagnostics. Unknown registry keys are not
+             *     registry entries and appear here as diagnostics, never as work.
+             */
+            diagnostics: string[];
+            /**
+             * Format: int64
+             * @description Measured wall-clock duration in milliseconds.
+             */
+            duration_ms?: number | null;
+            /** @description Plan documents observed. */
+            entries_observed: number;
+            /** @description A structural failure, never file content and never a credential. */
+            error?: string | null;
+            /** @description Tracked and untracked Markdown files considered. */
+            files_seen: number;
+            /** @description When the attempt finished. */
+            finished_at?: string | null;
+            /**
+             * Format: int64
+             * @description The generation this attempt would have produced.
+             */
+            generation: number;
+            /** @description Configured repository count. */
+            repositories_configured: number;
+            /** @description Repositories read in this attempt. */
+            repositories_scanned: number;
+            /** @description When the attempt started. */
+            started_at?: string | null;
+            /** @description The attempt's own state. */
+            state: components["schemas"]["CollectionState"];
+        };
+        /** @description The collector lease, which makes one owner per scope explicit. */
+        CollectorStatus: {
+            /** @description The last collection failure, structurally redacted. */
+            last_error?: string | null;
+            /** @description When the current lease is allowed to be taken over. */
+            lease_until?: string | null;
+            /** @description The current owner, if a live lease exists. */
+            owner?: string | null;
+            /** @description Whether this process is the current owner. */
+            owner_here: boolean;
         };
         /** @description A bounded page of SHA-256-verified UTF-8 bytes from a registered immutable Git blob. */
         CommitteeArtifactContentDto: {
@@ -5905,6 +6295,42 @@ export interface components {
             seat_binding_id: string;
         };
         /**
+         * @description Where the effective configuration came from.
+         * @enum {string}
+         */
+        ConfigOrigin: "catalog_file" | "migrated_plugin_env" | "migrated_plugin_file" | "none";
+        /** @description Effective configuration provenance. */
+        ConfigStatus: {
+            /** @description Structural diagnostics from resolution. */
+            diagnostics: string[];
+            /** @description Imported explicit operator sources. */
+            explicit_sources: number;
+            /** @description When a migrated configuration was materialized. */
+            imported_at?: string | null;
+            /** @description How this configuration was obtained. */
+            origin: components["schemas"]["ConfigOrigin"];
+            /** @description Configured repositories. */
+            repositories: number;
+            /** @description The SHA-256 of the effective settings document. */
+            revision?: string | null;
+        };
+        /** @description A visible identity or content conflict. */
+        Conflict: {
+            /** @description The kind of conflict. */
+            kind: components["schemas"]["ConflictKind"];
+            /** @description The logical plan it belongs to, when a single plan is implicated. */
+            logical_plan_id?: string | null;
+            /** @description A structural description. */
+            message: string;
+            /** @description When it was observed. */
+            observed_at: string;
+        };
+        /**
+         * @description The conflicts this contract can expose.
+         * @enum {string}
+         */
+        ConflictKind: "divergent_worktree" | "ambiguous_rename" | "duplicate_explicit_id" | "duplicate_epic" | "pin_mismatch" | "association_conflict";
+        /**
          * @description One connector specification revision this build can serve.
          *
          *     `installed` distinguishes "this deployment ships the mapping" from "this
@@ -6164,6 +6590,29 @@ export interface components {
              */
             expected_revision: number;
         };
+        /**
+         * @description How a file was found.
+         * @enum {string}
+         */
+        ContentKind: "tracked" | "untracked_draft" | "external_source";
+        /** @description One exact content revision. */
+        ContentRevision: {
+            /**
+             * Format: int64
+             * @description The byte length read.
+             */
+            byte_length: number;
+            /** @description The declared epic, when unambiguous. */
+            epic?: string | null;
+            /** @description The file's modification time. */
+            modified_at: string;
+            /** @description The SHA-256 of the exact bytes. */
+            revision_id: string;
+            /** @description The title taken from the first H1, or the path. */
+            title: string;
+            /** @description The declared workstream, when valid. */
+            workstream?: string | null;
+        };
         ContextMemoryBinding: {
             /** Format: date-time */
             bound_at: string;
@@ -6422,7 +6871,7 @@ export interface components {
         };
         /**
          * @description A proposed Core Team composition: the caller's seats, or the Core Team
-         *     revision one published orchestration bundle declares (ASMA-8280 S-3).
+         *     revision one published orchestration bundle declares.
          *     Exactly one of the two.
          */
         CoreTeamPreviewRequest: {
@@ -6454,6 +6903,8 @@ export interface components {
             preview_hash: string;
             /** @description Logical SeatBinding that must be preserved. */
             seat_binding_id: string;
+            /** @description The takeover the preview was asked for. */
+            takeover?: boolean;
         };
         /** @description Which trailing effects of a committed succession have landed. */
         CoreTeamRouteEffectsDto: {
@@ -6470,7 +6921,7 @@ export interface components {
          *     recorded is the subject the grant is scoped to — the logical seat and the
          *     occupancy generation — and a digest over exactly that public pair. A reader
          *     can therefore prove which generation-scoped grant the successor derived
-         *     without the record ever having held anything secret (ASMA-8187).
+         *     without the record ever having held anything secret.
          */
         CoreTeamRouteGrantSubjectDto: {
             /**
@@ -6559,7 +7010,10 @@ export interface components {
             /** @description Whether a native archive/launch is required. */
             would_replace_native: boolean;
         };
-        /** @description Exact in-place route correction or stale-native recovery for one persistent Core Team seat. */
+        /**
+         * @description Exact in-place route correction, stale-native recovery or operator takeover for one
+         *     persistent Core Team seat.
+         */
         CoreTeamRoutePreviewRequest: {
             /** @description Provider/model/effort that should fill the same logical seat afterwards. */
             desired_model_route: components["schemas"]["RuntimeModelRouteRequest"];
@@ -6577,6 +7031,12 @@ export interface components {
             expected_revision: number;
             /** @description Logical SeatBinding that must be preserved. */
             seat_binding_id: string;
+            /**
+             * @description Explicit operator takeover: replace the native even when it is live
+             *     and its route is unchanged. Only an idle or failed predecessor with no
+             *     pending permission and no other live native on the seat qualifies.
+             */
+            takeover?: boolean;
         };
         /**
          * @description The complete durable evidence one Core Team succession produced.
@@ -6697,6 +7157,8 @@ export interface components {
             native_seat?: null | components["schemas"]["CoreTeamNativeSeatDto"];
             /** @description When a concrete epic materializes it. */
             presence: string;
+            /** @description Frozen purposes derived by the server; legacy empty is non-granting. Never accepted as authored seat selections. */
+            purposes?: ("architecture_closer" | "process_closer" | "control")[];
             /** @description The role, as the server resolved it. */
             role: components["schemas"]["ResolvedRoleRefDto"];
             role_persona?: null | components["schemas"]["CoreTeamSeatPersonaDto"];
@@ -6737,7 +7199,7 @@ export interface components {
          *     Exactly one of `model_route` and `eligibility`: the caller's exact route,
          *     which the activated fleet policy may admit or refuse but never replaces, or
          *     — when the caller names none — the policy's own choice under the
-         *     eligibility the caller states (ASMA-8280).
+         *     eligibility the caller states.
          */
         CoreTeamSeatRouteRequest: {
             eligibility?: null | components["schemas"]["FleetEligibilityRequest"];
@@ -6793,6 +7255,19 @@ export interface components {
              * @description The floor new work may not eat into, in the same minor units.
              */
             reserve_minor_units: number;
+        };
+        /** @description A retained explicit association whose plan or source is gone. */
+        DanglingAssociation: {
+            /** @description When it was last seen attached. */
+            last_seen: string;
+            /** @description The removed logical plan, when one was identified. */
+            logical_plan_id?: string | null;
+            /** @description The relation. */
+            relation: components["schemas"]["AssociationRelation"];
+            /** @description The operator source id that stated it. */
+            source_id?: string | null;
+            /** @description The value. */
+            value: string;
         };
         /** @description Declare one long-lived seat a desk holds. */
         DeclareDurableSeatRequest: {
@@ -6940,8 +7415,8 @@ export interface components {
         DesiredBindingDto: {
             /** @description The projection capabilities the adapter must support, in declared order. */
             projection_capabilities: string[];
-            /** @description The runtime family this node's container must come from. */
-            runtime_kind: string;
+            /** @description The runtime family this node's container must come from, or null when no family is configured. */
+            runtime_kind: string | null;
         };
         /** @description What a desk Adam handoff produced. */
         DeskAdamHandoffDto: {
@@ -7021,6 +7496,26 @@ export interface components {
             /** @description The subject's topology node. */
             topology_node_id: string;
         };
+        /** @description A one-line diagnostic with no file content. */
+        Diagnostic: {
+            /** @description A stable machine code. */
+            code: string;
+            /** @description The logical plan it belongs to, when known. */
+            logical_plan_id?: string | null;
+            /** @description A structural message that never contains source bytes or credentials. */
+            message: string;
+            /** @description When it was observed. */
+            observed_at: string;
+            /** @description How severe it is. */
+            severity: components["schemas"]["DiagnosticSeverity"];
+            /** @description The occurrence or source the diagnostic is about. */
+            subject?: string | null;
+        };
+        /**
+         * @description Diagnostic severity.
+         * @enum {string}
+         */
+        DiagnosticSeverity: "info" | "warning" | "error";
         /**
          * @description What `execution:disarm` is asked for.
          *
@@ -7157,8 +7652,8 @@ export interface components {
             label: string;
             /**
              * @description The runtime provider aliases this account is addressable under, when the
-             *     deployment has registered one alias per login — `codex-work` for one
-             *     Codex account, `codex-personal` for the other. Frozen into the profile's
+             *     deployment has registered one alias per login — `codex-b` for one
+             *     Codex account, `codex-a` for the other. Frozen into the profile's
              *     immutable routing document at creation, because a pin that could move
              *     under a running seat would not be a pin. Empty means the account is not
              *     addressable per provider and no quota walk will select it, which is
@@ -7190,6 +7685,43 @@ export interface components {
             /** @description The standard role the session's seat fills. */
             role: components["schemas"]["RoleSelectionDto"];
         };
+        /** @description The generation-consistent entries answer. */
+        EntriesView: {
+            /** @description The instant that generation completed. */
+            as_of?: string | null;
+            /** @description The matching entries. */
+            entries: components["schemas"]["CatalogEntry"][];
+            /**
+             * Format: int64
+             * @description The active complete generation this answer describes.
+             */
+            generation: number;
+            /**
+             * @description An opaque continuation for the next page, bound to this generation and
+             *     filter. A reader that presents it after the generation advanced is
+             *     refused rather than shown a page from a mix of generations.
+             */
+            next_cursor?: string | null;
+            /**
+             * Format: int32
+             * @description The contract version.
+             */
+            schema_version: number;
+            /** @description Whether the answer came from the database or the fallback snapshot. */
+            source: components["schemas"]["ReadSource"];
+            /** @description Whether a further page exists. Equivalent to `next_cursor.is_some()`. */
+            truncated: boolean;
+        };
+        /**
+         * @description What a catalog entry is.
+         * @enum {string}
+         */
+        EntryKind: "plan" | "execution_unit";
+        /**
+         * @description Whether an entry is currently observed.
+         * @enum {string}
+         */
+        EntryState: "active" | "removed";
         /** @description Apply request bound to the exact code-correction preview. */
         EpicBacklogCodeCorrectionApplyRequest: {
             /** @description Correct project-unique value to make effective. */
@@ -7313,7 +7845,7 @@ export interface components {
         EpicExecutionScopeDto: {
             /** @description Immutable two-keyword summary captured at intake. */
             ai_short_name?: string | null;
-            /** @description The external tracker key, e.g. `ASMA-7869`. */
+            /** @description The confirmed external tracker key. */
             external_epic_key: string;
             /** @description Immutable Kontor backlog identity used by the built-in epic templates. */
             kontor_backlog_code?: string | null;
@@ -7634,6 +8166,20 @@ export interface components {
             model_route?: null | components["schemas"]["RuntimeModelRouteRequest"];
             /** @description Why the operator is completing this admitted team's missing seat. */
             reason: string;
+            /**
+             * @description Optional Admin-signed consent for future assessment of this exact owed
+             *     review only. It is never a grant, a retry or a fill of its own.
+             */
+            review_mandate?: null | {
+                /** @description The execution authorization the root admission ran under. */
+                execution_authorization_id: string;
+                /** @description When the consent lapses; inside that grant's window. */
+                expires_at: string;
+                /** @description The handoff message that turn derived for this slot. */
+                message_id: string;
+                /** @description The settled source turn whose handoff owes the review. */
+                settled_turn_id: string;
+            };
         };
         /** @description The preserved admission, its filled seat and the durable delivery readback. */
         FilledTeamRunSeatDto: {
@@ -7707,7 +8253,7 @@ export interface components {
             source_bundle_hash: string;
         };
         /**
-         * @description The Realm's orchestration bundle selection (ASMA-8280 S-1).
+         * @description The Realm's orchestration bundle selection.
          *
          *     The same single activation pointer [`FleetPolicyDto`] reports, read for its
          *     bundle: a schema_version 1 record names a policy alone; a schema_version 2
@@ -7733,6 +8279,7 @@ export interface components {
         FleetBundleManifestDto: {
             /** @description The bundle's canonical Core Team revision. */
             core_team_revision_hash: string;
+            operational_domain?: null | components["schemas"]["OperationalDomainPinDto"];
             /** @description The bundle's policy. */
             policy_hash: string;
             /**
@@ -7740,6 +8287,7 @@ export interface components {
              * @description The schema that policy validates under.
              */
             policy_schema_version: number;
+            publication_policy?: null | components["schemas"]["FleetPublicationPolicyDto"];
             /** @description The resolver that produced the bundle. */
             resolver: string;
             /** @description The role catalog the Core Team revision was resolved against. */
@@ -7775,7 +8323,7 @@ export interface components {
             /** @description The exact bytes of `orchestration.yml`. */
             orchestration: string;
         };
-        /** @description A proposed initial orchestration bundle for review (ASMA-8280 S-2). */
+        /** @description A proposed initial orchestration bundle for review. */
         FleetBundleProposalDto: {
             /** @description The proposed `teams/core-team.yml` bytes: the mandatory roles alone. */
             core_team: string;
@@ -7841,7 +8389,7 @@ export interface components {
             realm_id: string;
         };
         /**
-         * @description The Realm's fleet policy selection (ASMA-8280).
+         * @description The Realm's fleet policy selection.
          *
          *     Exactly one source decides fleet routing: an activation record naming one
          *     published policy by content hash, or — when none exists — the unmigrated
@@ -7914,6 +8462,33 @@ export interface components {
          * @enum {string}
          */
         FleetPolicySelectionDto: "activation" | "fleet_yml";
+        /** @description The project's narrowing of the shared core grammar. */
+        FleetProjectBranchRulesDto: {
+            /** @description Anchored commit template; not evidence of an observed commit message. */
+            commit_pattern: string;
+            /** @description Anchored branch template. */
+            pattern: string;
+            /** @description Exact public tracker project key. */
+            project_key: string;
+            /** @description Allowed conventional branch types. */
+            types: string[];
+        };
+        /** @description The explicit project publication policy pinned by an orchestration bundle. */
+        FleetPublicationPolicyDto: {
+            /** @description The only permitted publication base branch. */
+            base_branch: string;
+            branch_rules?: null | components["schemas"]["FleetProjectBranchRulesDto"];
+            /** @description Exact durable Task.module keys and their additional repository. */
+            module_repositories: {
+                [key: string]: string;
+            };
+            /** @description The internal existing Kontor project this policy governs. */
+            project_id: string;
+            /** @description The project allowlist; membership alone grants no access. */
+            repositories: string[];
+            /** @description The repository every confirmed binding in the project may publish to. */
+            root_repository: string;
+        };
         /** @description The exact role catalog revision a bundle pins. */
         FleetRoleCatalogPinDto: {
             /** @description The catalog's stable identity. */
@@ -8441,11 +9016,11 @@ export interface components {
          * @enum {string}
          */
         JiraBindingStatusDto: "awaiting_jira_binding" | "confirmed";
-        /** @description A confirmed Jira materialization and ASMA activation receipt. */
+        /** @description A confirmed Jira materialization and epic activation receipt. */
         JiraMaterializationAppliedDto: {
             /** @description Whether the whole required binding set is activated. */
             activated: boolean;
-            /** @description The separate ASMA activation command receipt. */
+            /** @description The separate epic activation command receipt. */
             activation_receipt_id: string;
             /** @description Stable batch identity. */
             batch_id: string;
@@ -8751,6 +9326,95 @@ export interface components {
          * @enum {string}
          */
         NativeBindingStateDto: "attached" | "detached" | "retired";
+        /** @description The native census's freshness, coverage and counts. */
+        NativeCatalogStatus: {
+            /** @description When the last complete native generation finished. */
+            as_of?: string | null;
+            /**
+             * Format: int64
+             * @description The latest attempted native generation.
+             */
+            attempted_generation: number;
+            /** @description The latest native attempt and its coverage. */
+            collection: components["schemas"]["NativeCollectionStatus"];
+            /** @description The collector lease. */
+            collector: components["schemas"]["CollectorStatus"];
+            /** @description Current native counts. */
+            counts: components["schemas"]["NativeCounts"];
+            /**
+             * Format: int64
+             * @description The last complete native generation.
+             */
+            generation: number;
+            /**
+             * Format: int32
+             * @description The native census document version.
+             */
+            schema_version: number;
+            /** @description Whether the native fallback snapshot is present and at which generation. */
+            snapshot: components["schemas"]["SnapshotStatus"];
+            /** @description Whether this answer came from the database or the fallback snapshot. */
+            source: components["schemas"]["ReadSource"];
+        };
+        /** @description Checkout facts carried by one directory entry. */
+        NativeCheckout: {
+            /** @description Checked-out branch. */
+            branch?: string | null;
+            /** @description Working directory. */
+            cwd?: string | null;
+            /** @description Whether the directory is a Git checkout. */
+            is_git?: boolean | null;
+            /** @description Whether Paseo provisioned the worktree itself. */
+            is_paseo_owned_worktree?: boolean | null;
+            /** @description Linked worktree root. */
+            worktree_root?: string | null;
+        };
+        /** @description The latest native collection attempt. */
+        NativeCollectionStatus: {
+            /** @description Archived sessions observed in this attempt. */
+            archived_sessions: number;
+            /**
+             * Format: int64
+             * @description The latest attempted generation, which may be ahead.
+             */
+            attempt_generation: number;
+            /** @description Per-runtime coverage. */
+            coverage: components["schemas"]["NativeRuntimeCoverage"][];
+            /** @description Attempt-level diagnostics. */
+            diagnostics: string[];
+            /**
+             * Format: int64
+             * @description Measured wall-clock duration.
+             */
+            duration_ms?: number | null;
+            /** @description A structural failure, never a credential. */
+            error?: string | null;
+            /** @description When the attempt finished. */
+            finished_at?: string | null;
+            /**
+             * Format: int64
+             * @description The last complete native generation.
+             */
+            generation: number;
+            /** @description Whether archive scope was requested. */
+            include_archived: boolean;
+            /** @description Projects observed in this attempt. */
+            projects_observed: number;
+            /** @description The earliest instant this catalog will retry after a failure. */
+            retry_at?: string | null;
+            /** @description Runtime instances read to completion. */
+            runtimes_complete: number;
+            /** @description Runtime instances configured for this attempt. */
+            runtimes_configured: number;
+            /** @description Sessions observed in this attempt. */
+            sessions_observed: number;
+            /** @description When the attempt started. */
+            started_at?: string | null;
+            /** @description The attempt's own state. */
+            state: components["schemas"]["CollectionState"];
+            /** @description Workspaces observed in this attempt. */
+            workspaces_observed: number;
+        };
         /** @description Complete native parent identity reported for a child container. */
         NativeContainerParentDto: {
             /**
@@ -8764,6 +9428,51 @@ export interface components {
             native_id: string;
             /** @description Runtime family. */
             runtime_kind: string;
+        };
+        /** @description Counts at the active native generation. */
+        NativeCounts: {
+            /** @description Active sessions carrying an archive stamp. */
+            archived_sessions: number;
+            /** @description Active native projects. */
+            projects: number;
+            /** @description Active native sessions, archived included. */
+            sessions: number;
+            /** @description Removed native observations visible at this generation. */
+            tombstones: number;
+            /** @description Active native workspaces. */
+            workspaces: number;
+        };
+        /** @description One generation-consistent native inventory. */
+        NativeInventoryView: {
+            /** @description Whether the walk that produced this generation requested archived sessions. */
+            archive_scope: boolean;
+            /** @description When that generation finished. */
+            as_of?: string | null;
+            /**
+             * Format: int64
+             * @description The active complete generation.
+             */
+            generation: number;
+            /**
+             * @description An opaque continuation bound to this generation and filter. It carries
+             *     one offset per collection, so a page never mixes generations.
+             */
+            next_cursor?: string | null;
+            /** @description Native projects. */
+            projects: components["schemas"]["NativeProjectRecord"][];
+            /**
+             * Format: int32
+             * @description The native census document version.
+             */
+            schema_version: number;
+            /** @description Native sessions. */
+            sessions: components["schemas"]["NativeSessionRecord"][];
+            /** @description Whether this answer came from the database or the fallback snapshot. */
+            source: components["schemas"]["ReadSource"];
+            /** @description Whether a further page exists. Equivalent to `next_cursor.is_some()`. */
+            truncated: boolean;
+            /** @description Native workspaces. */
+            workspaces: components["schemas"]["NativeWorkspaceRecord"][];
         };
         /**
          * @description One subject in an epic-wide native-name plan.
@@ -8850,6 +9559,82 @@ export interface components {
              */
             expected_revision: number;
         };
+        /** @description One native observation with catalog state and history. */
+        NativeProjectRecord: {
+            /** @description Raw custom name. */
+            custom_name?: string | null;
+            /** @description Resolved display name. */
+            display_name: string;
+            /** @description When this project was first observed. */
+            first_seen: string;
+            /** @description When it was last observed in a complete census. */
+            last_seen: string;
+            /** @description Native project id. */
+            project_id: string;
+            /** @description Project key as the daemon reports it. */
+            project_key?: string | null;
+            /** @description Native project kind. */
+            project_kind?: string | null;
+            /** @description Project root path. */
+            root_path: string;
+            /** @description Stable runtime instance identity. */
+            runtime_instance: string;
+            /** @description Active or removed at this generation. */
+            state: components["schemas"]["EntryState"];
+        };
+        /** @description One runtime instance's coverage in the latest attempt. */
+        NativeRuntimeCoverage: {
+            /** @description Archived sessions observed. */
+            archived_sessions: number;
+            /** @description Persistent connection identity. */
+            client_id: string;
+            /** @description Runtime-specific diagnostics. */
+            diagnostics: string[];
+            /** @description A structural failure for this runtime only. */
+            error?: string | null;
+            /** @description Advertised runtime features. */
+            features: {
+                [key: string]: boolean;
+            };
+            /** @description Whether archive scope was requested. */
+            include_archived: boolean;
+            /** @description Semantic permissions on the connection. */
+            permissions?: string[] | null;
+            /**
+             * Format: int32
+             * @description Project list pages.
+             */
+            project_pages: number;
+            /** @description Projects observed. */
+            projects: number;
+            /**
+             * Format: int32
+             * @description The requested session protocol version.
+             */
+            protocol_version: number;
+            /** @description Stable runtime instance identity. */
+            runtime_instance: string;
+            /** @description The runtime's boot identity. */
+            server_id?: string | null;
+            /** @description The runtime application version. */
+            server_version?: string | null;
+            /**
+             * Format: int32
+             * @description Session pages.
+             */
+            session_pages: number;
+            /** @description Sessions observed. */
+            sessions: number;
+            /** @description What happened to this runtime. */
+            state: components["schemas"]["NativeRuntimeState"];
+            /**
+             * Format: int32
+             * @description Workspace pages.
+             */
+            workspace_pages: number;
+            /** @description Workspaces observed. */
+            workspaces: number;
+        };
         /**
          * @description A closed, non-secret refusal emitted by a native session runtime.
          *
@@ -8862,6 +9647,90 @@ export interface components {
             caller_agent_id: string;
             /** @enum {string} */
             kind: "caller_agent_not_found";
+        };
+        /**
+         * @description Whether one runtime was read.
+         * @enum {string}
+         */
+        NativeRuntimeState: "scanned" | "incomplete" | "failed";
+        /** @description One native session observation. */
+        NativeSessionRecord: {
+            /** @description The archive stamp. */
+            archived_at?: string | null;
+            /** @description Paseo's attention hint. */
+            attention_reason?: string | null;
+            checkout?: null | components["schemas"]["NativeCheckout"];
+            /** @description Native creation instant. */
+            created_at?: string | null;
+            /** @description Working directory. */
+            cwd: string;
+            /** @description When this session was first observed. */
+            first_seen: string;
+            /** @description When it was last observed in a complete census. */
+            last_seen: string;
+            /** @description Last user-message instant. */
+            last_user_message_at?: string | null;
+            /** @description Model name. */
+            model?: string | null;
+            /** @description Native parent session. */
+            parent_session_id?: string | null;
+            /** @description Native project id. */
+            project_id?: string | null;
+            /** @description Project display name. */
+            project_name?: string | null;
+            /** @description Provider name. */
+            provider: string;
+            /** @description Stable runtime instance identity. */
+            runtime_instance: string;
+            /** @description Native session id. */
+            session_id: string;
+            /** @description Active or removed at this generation. */
+            state: components["schemas"]["EntryState"];
+            /** @description Native lifecycle status. */
+            status: string;
+            /** @description Display title. */
+            title?: string | null;
+            /** @description Native update instant. */
+            updated_at?: string | null;
+            /** @description Native workspace id. */
+            workspace_id?: string | null;
+            /** @description Workspace display name. */
+            workspace_name?: string | null;
+        };
+        /** @description One native workspace observation. */
+        NativeWorkspaceRecord: {
+            /** @description Archive intent. */
+            archiving_at?: string | null;
+            /** @description Absolute working directory. */
+            directory: string;
+            /** @description When this workspace was first observed. */
+            first_seen: string;
+            /** @description Native workspace kind. */
+            kind: string;
+            /** @description When it was last observed in a complete census. */
+            last_seen: string;
+            /** @description Resolved display name. */
+            name: string;
+            /** @description Project custom name. */
+            project_custom_name?: string | null;
+            /** @description Project display name. */
+            project_display_name?: string | null;
+            /** @description Native project id. */
+            project_id: string;
+            /** @description Project kind. */
+            project_kind?: string | null;
+            /** @description Project root path. */
+            project_root_path?: string | null;
+            /** @description Stable runtime instance identity. */
+            runtime_instance: string;
+            /** @description Active or removed at this generation. */
+            state: components["schemas"]["EntryState"];
+            /** @description Raw title override. */
+            title?: string | null;
+            /** @description Native workspace id. */
+            workspace_id: string;
+            /** @description Paseo-owned worktree basename. */
+            worktree_slug?: string | null;
         };
         /**
          * @description The mandatory context a `needs_human` completion carries.
@@ -8940,6 +9809,35 @@ export interface components {
              */
             timeline_epoch: number;
         };
+        /** @description One exact file in one checkout or worktree. */
+        Occurrence: {
+            /** @description The exact bytes' revision. */
+            content: components["schemas"]["ContentRevision"];
+            /** @description How the file was found. */
+            content_kind: components["schemas"]["ContentKind"];
+            /** @description The operator's expected hash, when one was declared. */
+            expected_sha256?: string | null;
+            /** @description When this occurrence was first observed. */
+            first_seen: string;
+            /** @description When it was last observed in a complete sweep. */
+            last_seen: string;
+            /** @description The occurrence's stable id. */
+            occurrence_id: string;
+            /** @description Whether the declared pin matches the bytes read. `None` without a pin. */
+            pin_matches?: boolean | null;
+            /** @description The path relative to the repository root. */
+            relative_path: string;
+            /** @description The repository identity (shared across worktrees of one repository). */
+            repository_id: string;
+            /** @description The configured or derived worktree root. */
+            repository_root: string;
+            /** @description The operator's declared revision intent. */
+            revision_kind: components["schemas"]["RevisionKind"];
+            /** @description The explicit source ids that name this occurrence. */
+            source_ids: string[];
+            /** @description Whether the occurrence is live at the active generation. */
+            state: components["schemas"]["EntryState"];
+        };
         /**
          * @description One approved memory revision a Context Pack could not carry.
          *
@@ -8960,8 +9858,8 @@ export interface components {
              */
             expected_revision: number;
             /**
-             * @description The exact confirmed external tracker key the review is opened under,
-             *     e.g. `ASMA-8449`: an epic's, or one of its tasks'. It must authorize
+             * @description The exact confirmed external tracker key of the epic or one of its tasks.
+             *     It must authorize
              *     the pull request's repository.
              */
             external_key: string;
@@ -8975,6 +9873,13 @@ export interface components {
             } | null;
             /** @description The pull request. */
             pull_request: components["schemas"]["PullRequestRequest"];
+        };
+        /** @description Folder-relative authoring provenance and exact immutable domain byte identity. */
+        OperationalDomainPinDto: {
+            /** @description Selected-folder-relative YAML path; never a runtime lookup path. */
+            source: string;
+            /** @description SHA-256 of the exact authored UTF-8 bytes. */
+            source_hash: string;
         };
         /** @description One durable operational-gap record, as it was written. */
         OperationalGapDto: {
@@ -9414,6 +10319,8 @@ export interface components {
             epic_id?: string | null;
             execution_scope?: null | components["schemas"]["EpicExecutionScopeDto"];
             initial_hold?: null | components["schemas"]["InitialExecutionHoldPreviewDto"];
+            /** @description Exact immutable domain bundle bound to this epic operation. */
+            operational_domain_bundle_hash?: string | null;
             /** @description The owning project. */
             project_id: string;
             /** @description The Realm that judged the graph. */
@@ -9720,6 +10627,8 @@ export interface components {
         /** @description Exact comparison used to select the default for future epics. */
         ProjectTeamDefinitionSelectionPreviewDto: {
             current_definition?: null | components["schemas"]["PinnedTeamDefinitionDto"];
+            /** @description Current domain context, absent on historical selections. */
+            current_operational_domain_bundle_hash?: string | null;
             /** @description Apply-bound comparison hash. */
             preview_hash: string;
             /** @description Owning project. */
@@ -9733,6 +10642,8 @@ export interface components {
             snapshot_cursor: number;
             /** @description Exact published target. */
             target_definition: components["schemas"]["PinnedTeamDefinitionDto"];
+            /** @description Verified activated bundle bound to this proposed selection. */
+            target_operational_domain_bundle_hash?: string | null;
         };
         /** @description What moving a project's default Team Definition is previewed against. */
         ProjectTeamDefinitionSelectionPreviewRequest: {
@@ -9901,6 +10812,89 @@ export interface components {
             /** @description The source inside that layer. */
             source_id: string;
         };
+        /** @description Remove one setting's provider-unavailability marker under compare-and-swap. */
+        ProviderMarkerApplyRequest: {
+            /** @description The document revision the preview read. */
+            expected_revision: string;
+            /** @description The hash the preview answered with. */
+            preview_hash: string;
+            /** @description The provider whose marker is removed. */
+            provider: string;
+            /** @description The runtime family key naming the configured setting. */
+            runtime_family: string;
+        };
+        /** @description One setting's provider-unavailability marker after a correction. */
+        ProviderMarkerDto: {
+            /** @description The setting's unavailable providers after the call. */
+            after: string[];
+            /** @description The setting's unavailable providers before the call. */
+            before: string[];
+            /** @description Whether this call rewrote the document. */
+            changed: boolean;
+            /** @description What the correction effected, in a stable order. */
+            effects: components["schemas"]["ProviderMarkerEffectDto"][];
+            /** @description The non-secret host key the addressed setting is bound under. */
+            host_key: string;
+            /** @description Which of the three stable outcomes this call was. */
+            outcome: components["schemas"]["ProviderMarkerOutcomeDto"];
+            /** @description The provider whose marker was removed. */
+            provider: string;
+            /** @description The Realm it was applied in. */
+            realm_id: string;
+            /** @description The document revision after the call. */
+            revision: string;
+            /** @description The runtime family addressed. */
+            runtime_family: string;
+        };
+        /**
+         * @description One effect a marker correction would have.
+         * @enum {string}
+         */
+        ProviderMarkerEffectDto: "marker_removed" | "restart_required";
+        /**
+         * @description The typed outcome of one marker correction.
+         * @enum {string}
+         */
+        ProviderMarkerOutcomeDto: "cleared" | "already_cleared" | "replayed";
+        /**
+         * @description What removing one setting's provider-unavailability marker would do.
+         *
+         *     A preview is a read: it takes no idempotency key, rewrites nothing and
+         *     touches no seat. The `revision` it reports is the exact document revision it
+         *     was computed against, and the hash the apply must name.
+         */
+        ProviderMarkerPreviewDto: {
+            /** @description The same set with the named provider removed. */
+            after: string[];
+            /** @description The setting's unavailable providers, as the document stands. */
+            before: string[];
+            /** @description Whether applying would rewrite the document. */
+            changed: boolean;
+            /** @description What the correction would effect, in a stable order. */
+            effects: components["schemas"]["ProviderMarkerEffectDto"][];
+            /** @description The non-secret host key the addressed setting is bound under. */
+            host_key: string;
+            /** @description The hash the corresponding apply must name. */
+            preview_hash: string;
+            /** @description The provider whose marker would be removed. */
+            provider: string;
+            /** @description The Realm that computed it. */
+            realm_id: string;
+            /** @description The document revision this preview was computed against. */
+            revision: string;
+            /** @description The runtime family addressed. */
+            runtime_family: string;
+        };
+        /** @description One runtime setting's provider-unavailability marker, addressed for removal. */
+        ProviderMarkerPreviewRequest: {
+            /** @description The provider whose marker would be removed. */
+            provider: string;
+            /**
+             * @description The runtime family key naming the configured setting. It is unique per
+             *     realm: two settings may not claim one family.
+             */
+            runtime_family: string;
+        };
         /** @description One account's quota state for one provider, as a projection reports it. */
         ProviderQuotaStateDto: {
             /** @description The account the state is about. */
@@ -9985,6 +10979,8 @@ export interface components {
             replayed: boolean;
             /** @description The forge repository, as observed. */
             repository: string;
+            /** @description The immutable activated authorization bundle read for this judgement. */
+            source_bundle_hash?: string | null;
             /** @description The task the branch key resolved to, when the branch names a task. */
             task_id?: string | null;
             /** @description The pull-request title, when one exists. */
@@ -10320,6 +11316,11 @@ export interface components {
              */
             used_percent: number;
         };
+        /**
+         * @description Where a read answer came from.
+         * @enum {string}
+         */
+        ReadSource: "database" | "snapshot";
         /** @description One task the planner would admit, and what it would run under. */
         ReadyTaskDto: {
             /** @description The account profile it is pinned to, if any. */
@@ -10750,6 +11751,24 @@ export interface components {
             pack: Record<string, never>;
         };
         /**
+         * @description Whether the registry was read.
+         * @enum {string}
+         */
+        RegistryState: "absent" | "ready" | "invalid";
+        /** @description The selected workstream registry's projection. */
+        RegistryStatus: {
+            /** @description Structural diagnostics. Unknown plan keys never add entries here. */
+            diagnostics: string[];
+            /** @description The file read, if one was configured. */
+            path?: string | null;
+            /** @description The SHA-256 of the exact registry bytes. */
+            revision?: string | null;
+            /** @description Whether a registry was absent, readable or refused. */
+            state: components["schemas"]["RegistryState"];
+            /** @description The registered workstream count. Always zero when absent or invalid. */
+            workstreams: number;
+        };
+        /**
          * @description Record one epic's remediation authority.
          *
          *     The same ordered LSA/TPM pair may recover a terminal `needs_human` state
@@ -10897,6 +11916,25 @@ export interface components {
             /** @description The preserved team run. */
             team_run_id: string;
         };
+        /** @description One configured repository's coverage in the latest attempt. */
+        RepositoryCoverage: {
+            /** @description Plan documents observed in this root. */
+            entries_observed: number;
+            /** @description A structural failure for this root only. */
+            error?: string | null;
+            /** @description Files considered in this root. */
+            files_seen: number;
+            /** @description Whether `.github/plans` was explicitly permitted for this root. */
+            github_plans_permitted: boolean;
+            /** @description The checked-out commit at scan time. */
+            head?: string | null;
+            /** @description The repository identity derived from the git common directory. */
+            repository_id?: string | null;
+            /** @description The configured root, as resolved on this host. */
+            root: string;
+            /** @description What happened to this root. */
+            state: components["schemas"]["RepositoryState"];
+        };
         /**
          * @description One repository's integration outcome.
          *
@@ -10931,6 +11969,11 @@ export interface components {
             /** @description The root-pointer revision, for a module that has one. */
             root_pointer_revision?: string | null;
         };
+        /**
+         * @description Whether one configured root was read.
+         * @enum {string}
+         */
+        RepositoryState: "scanned" | "partial" | "not_reached" | "failed";
         /** @description The caller's one clarification question. */
         RequestPlanningPairClarificationRequest: {
             /** @description One or both members, each once. */
@@ -11044,6 +12087,11 @@ export interface components {
         };
         /** @enum {string} */
         RetrievalMode: "semantic" | "lexical_degraded" | "none";
+        /**
+         * @description The operator's declared revision intent, preserved from the source catalog.
+         * @enum {string}
+         */
+        RevisionKind: "working_copy" | "saved_draft" | "approved_revision";
         /** @description One immutable specification revision, as a caller pins it. */
         RevisionRefDto: {
             /** @description The specification's stable id. */
@@ -11874,6 +12922,22 @@ export interface components {
                 updated_at: string;
             };
         };
+        /** @description Whether the fallback snapshot matches the active generation. */
+        SnapshotStatus: {
+            /** @description Whether it is the same generation a reader would get from the database. */
+            current: boolean;
+            /** @description Why it could not be read, when it exists but is unusable. */
+            error?: string | null;
+            /**
+             * Format: int64
+             * @description The generation inside it.
+             */
+            generation?: number | null;
+            /** @description Whether a snapshot file exists. */
+            present: boolean;
+            /** @description When it was written. */
+            written_at?: string | null;
+        };
         /** @description What `scheduler:start` is asked for. */
         StartRequest: {
             /**
@@ -12404,7 +13468,7 @@ export interface components {
              *
              *     Content is part of this answer deliberately. Reporting `true` while an
              *     issue's description still held only `Kontor <kind> <uuid>: <title>` is
-             *     the defect ASMA-8123 fixes: a caller asking whether a ticket is
+             *     a content-projection defect: a caller asking whether a ticket is
              *     reconciled must not be told yes while its reader sees an internal UUID.
              */
             converged: boolean;
@@ -13001,7 +14065,7 @@ export interface components {
              * @description Commit instant recorded in the immutable audit row.
              */
             corrected_at: string;
-            /** @description Catalog module whose repository the target names. */
+            /** @description Exact durable task module used to render the target. */
             module: string;
             /** @description Exact replacement claim read from immutable evidence. */
             new_worktree: string;
@@ -13041,7 +14105,7 @@ export interface components {
         WorktreeClaimCorrectionPreviewDto: {
             /** @description Jira-key publication branch the supported materializer must create. */
             branch: string;
-            /** @description Catalog module whose repository the target names. */
+            /** @description Exact durable task module used to render the target. */
             module: string;
             /** @description Exact derived replacement. */
             new_worktree: string;
@@ -13070,7 +14134,7 @@ export interface components {
              * @description Exact task revision the caller inspected.
              */
             expected_revision: number;
-            /** @description Exact deterministic ASMA catalog-module target. */
+            /** @description Exact deterministic target rendered from the selected layout and durable module. */
             new_worktree: string;
             /** @description Exact currently stored claim; a mismatch refuses rather than overwrites. */
             old_worktree: string;
@@ -17140,6 +18204,12 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -23996,6 +25066,121 @@ export interface operations {
             };
         };
     };
+    apply_provider_marker: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The caller's stable key */
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderMarkerApplyRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderMarkerDto"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    preview_provider_marker: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProviderMarkerPreviewRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderMarkerPreviewDto"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     realm: {
         parameters: {
             query?: never;
@@ -24553,6 +25738,235 @@ export interface operations {
                 content?: never;
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    entries: {
+        parameters: {
+            query?: {
+                /** @description `plan` or `execution_unit`. */
+                kind?: string;
+                /** @description A repository id, worktree root, path prefix, logical plan id or workstream key. */
+                scope?: string;
+                /** @description Include tombstoned entries. Defaults to false. */
+                include_removed?: boolean;
+                /** @description A bounded row limit. */
+                limit?: number;
+                /** @description An opaque continuation from the prior page. Bound to its generation and filter. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EntriesView"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    native_inventory: {
+        parameters: {
+            query?: {
+                /** @description Include native observations removed at the active generation. */
+                include_removed?: boolean;
+                /** @description Only this stable runtime instance. */
+                instance?: string;
+                /** @description A bounded row limit per collection. */
+                limit?: number;
+                /** @description An opaque continuation from the prior page. Bound to its generation and filter. */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativeInventoryView"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    native_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativeCatalogStatus"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogSourcesView"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CatalogStatus"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

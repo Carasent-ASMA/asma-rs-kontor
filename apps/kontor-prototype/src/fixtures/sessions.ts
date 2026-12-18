@@ -30,6 +30,8 @@ export type FixtureAgent = NativeTelemetry & {
   model: string | null;
   parentAgentId?: string | null;
   labels: Record<string, string>;
+  /** The listed settings, such as Speed and Plan, with the values this seat holds; a creation readback reads these. */
+  features?: import("../../../paseo-plugin/shared/session-create").CreateFeature[];
 };
 export type FixtureProject = { projectKey: string; projectName: string; workspaceName: string | null };
 export type FixtureSession = { agent: FixtureAgent; project: FixtureProject | null };
@@ -79,7 +81,8 @@ function session(seed: Seed): FixtureSession {
       archivedAt: seed.archived ? at(seed.minutes - 1) : null,
       createdAt: at(seed.minutes + 240), updatedAt: at(seed.minutes),
       cwd: workspace?.directory ?? `/work/scratch/${seed.id}`, workspaceId: workspace?.id ?? null,
-      provider: "claude", model: seed.model ?? "claude-opus-5-5", parentAgentId: null, labels: seed.labels ?? {},
+      // Every synthetic seat runs at Claude's default permissions, so a takeover has a reported mode to keep.
+      provider: "claude", model: seed.model ?? "claude-opus-5-5", currentModeId: "default", parentAgentId: null, labels: seed.labels ?? {},
     },
     project: project ? { ...project, workspaceName: workspace?.name ?? null } : null,
   };
@@ -144,6 +147,21 @@ export function scrollSessions(): FixtureSession[] {
     const role = ["swe", "qa", "aud"][index % 3]!;
     extra.push(session({ id: `agt_bulk_${index}`, title: `${role.toUpperCase()} • ${epic} batch ${index + 1}`, ws: null, status: index % 7 === 0 ? "running" : "idle", minutes: 100 + index,
       labels: { workstream: index % 2 ? "Kontor" : "Platform", epic, role } }));
+  }
+  return [...baseSessions(), ...extra];
+}
+
+const LONG_WORDS = ["sessions", "navigator", "scroll", "anchor", "archive", "recovery", "projection", "composer", "reconnect", "receipt", "evidence", "review", "filters", "workspace"];
+/** A long day of work: 412 more sessions whose titles run from one word to three lines, under nine epics. */
+export function longSessions(): FixtureSession[] {
+  const extra: FixtureSession[] = [];
+  for (let index = 0; index < 412; index += 1) {
+    const epic = `ASMA-${99120 + (index % 9)}`;
+    const role = ["swe", "qa", "aud", "tpm", "lsa"][index % 5]!;
+    const words = Array.from({ length: (index * 7) % 15 }, (_, word) => LONG_WORDS[(index + word * 5) % LONG_WORDS.length]).join(" ");
+    extra.push(session({ id: `agt_long_${index}`, title: `${role.toUpperCase()} • ${epic} ${words || "check"} ${index + 1}`, ws: index % 4 ? null : WORKSPACES[index % 7]!.id,
+      status: index % 13 === 0 ? "running" : index % 29 === 0 ? "closed" : "idle", attention: index % 31 === 0 ? "finished" : undefined, minutes: 20 + index * 3,
+      labels: { workstream: ["Kontor", "Platform", "Mobile"][index % 3]!, epic, role } }));
   }
   return [...baseSessions(), ...extra];
 }

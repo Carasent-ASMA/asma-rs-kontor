@@ -9,6 +9,7 @@ export type HostEvent = {
   readonly kind:
     | "settings.save"
     | "keyboard.save"
+    | "host-monitor.save"
     | "navigation.openAgent"
     | "navigation.openWorkspace"
     | "openScreen"
@@ -19,9 +20,17 @@ export type HostEvent = {
     | "simulated.update"
     | "simulated.review"
     | "simulated.lifecycle"
+    | "simulated.summary"
+    | "simulated.attach"
+    | "simulated.takeover"
+    | "simulated.switch"
     | "sources.summaries"
     | "sources.read"
-    | "paseo.unsupported";
+    | "paseo.unsupported"
+    | "captured.loaded"
+    | "captured.missing"
+    | "composer.pill"
+    | "host.header";
   readonly detail: string;
 };
 

@@ -30,16 +30,16 @@ decision, not this runbook's.
 | Pre-upgrade snapshot | the `snapshot` named in `<backup-dir>/deployment.json`, taken by the installed daemon during `replace` |
 
 The schema generation is the one the candidate build writes
-(`SCHEMA_VERSION` in `crates/kontor-store/src/migrations.rs`; `134` at this
-revision). A snapshot can be restored only by the build whose generation it
-carries. That is what makes the binary rollback in section 5 an ordered pair:
+(`SCHEMA_VERSION` in `crates/kontor-store/src/migrations.rs`, 145 here).
+Set `EXPECTED_SCHEMA` to that constant from the exact source commit before
+readback. Restore only with the generation the snapshot carries. In section 5
 the old binaries and the pre-upgrade snapshot go back together.
 
 ## 2. Build the candidates and record their source
 
 Build the three binaries from the exact commit that is being deployed. Record
-the commit and tree beside them immediately; the `0.2.1` version string names no
-source on its own.
+the commit and tree beside them immediately. The version string alone does
+not identify the source.
 
 ```sh
 cargo build --release --locked \
@@ -57,8 +57,8 @@ binary name, its SHA-256, the source commit and the source tree. Use the hashes
 printed by this command (or the qualified build receipt, never a fresh hash of
 a copied artifact) as the `--expected-sha256` values below.
 
-Keep the build receipt outside the repository. `record-build` is also the record
-step for the *installed* binaries after a deploy (section 3, step 6).
+Keep the qualified receipt outside the repository. For each binary, compare its name, SHA-256 and source commit with that receipt and its `sourceTree` with both the receipt and `git rev-parse "$commit^{tree}"`.
+Refuse missing or mismatched fields. `verify-build --commit` alone does not check the tree. Section 3, step 6 records the installed binaries separately.
 
 ## 3. Deploy
 
@@ -163,7 +163,7 @@ value that does not match the installed binary (see section 3, step 2).
 ```sh
 python3 operations/scripts/kontor-ops.py readback \
   --state-root "$STATE_ROOT" --base-url "http://127.0.0.1:$PORT" \
-  --expected-realm "$REALM_ID" --expected-schema 134 \
+  --expected-realm "$REALM_ID" --expected-schema "$EXPECTED_SCHEMA" \
   --install-dir "$INSTALL_DIR" \
   --expected-sha256 "kontor-daemon=$DAEMON_SHA256" \
   --expected-sha256 "kontor=$CLI_SHA256" \
@@ -174,9 +174,9 @@ python3 operations/scripts/kontor-ops.py readback \
 
 | Check | What is proved |
 |---|---|
-| Health | `GET /v1/health` answers with the observer credential, `live` is true, the realm id is the expected one and `schema_version` is the persisted generation (`134`). The answer also records the reconciliation barrier and `scheduling_open`; after a restore the barrier may stay shut until startup reconciliation finishes, and that is not a failure of this readback. |
+| Health | `GET /v1/health` answers with the observer credential, `live` is true, the realm id is the expected one and `schema_version` matches the generation from the candidate commit. The answer also records the reconciliation barrier and `scheduling_open`. After a restore the barrier may stay shut until startup reconciliation finishes. |
 | `realm-get` | `kontor realm-get` against the same base URL returns `status` 200 and the same realm id. |
-| Schema | `/v1/health` and, for an offline cross-check, `sqlite3 -readonly "$STATE_ROOT/kontor.db" 'PRAGMA user_version;'` both report `134`; `PRAGMA quick_check;` reports `ok`. |
+| Schema | `/v1/health` and, for an offline cross-check, `sqlite3 -readonly "$STATE_ROOT/kontor.db" 'PRAGMA user_version;'` both report `$EXPECTED_SCHEMA` from the verified commit. `PRAGMA quick_check;` reports `ok`. |
 | Binary hashes | Each installed binary matches the hash in `deployment.json` and the hash in its `.build-commit.json` sidecar. |
 | MCP parity canary | A real `kontor-mcp` stdio session at observer tier serves `kontor_realm_get`; the call returns the same realm id as `/v1/realm`, `/v1/health` and the CLI. |
 

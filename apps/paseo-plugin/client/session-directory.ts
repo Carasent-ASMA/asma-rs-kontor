@@ -1,4 +1,5 @@
-import { freshAvailability } from "../shared/session-lifecycle";
+import { refusalKind } from "../shared/provider-block";
+import { freshAvailability, nativeArchiveMembership } from "../shared/session-lifecycle";
 import type {
   OwnedSubscription,
   PaseoAgentListOptions,
@@ -6,8 +7,9 @@ import type {
   PaseoAgentUpdate,
   PaseoApi,
 } from "@getpaseo/client";
+import type { EpicIdentity } from "../shared/read-sources";
 import type { SessionAvailability } from "../shared/session-lifecycle";
-import type { SessionTelemetry } from "./session-usage";
+import { modelPresentation, rowModel, type SessionTelemetry, type SessionUsageEntry } from "./session-usage";
 
 export const SESSION_STATUSES = [
   "initializing",
@@ -28,6 +30,7 @@ export const DIRECTORY_MAX_PAGES = 1_000;
 export const PENDING_UPDATE_LIMIT = 256;
 export const DEFAULT_RETRY_DELAY_MS = 500;
 export const DEFAULT_MAX_RETRY_DELAY_MS = 30_000;
+export const DIRECTORY_REQUEST_TIMEOUT_MS = 30_000;
 
 /**
  * Structured labels that carry workflow identifiers and PR references. They are
@@ -50,6 +53,21 @@ const AGENT_SORT: NonNullable<PaseoAgentListOptions["sort"]> = [
   { key: "updated_at", direction: "desc" },
 ];
 
+/**
+ * The background work one Paseo host reports for a session: background shells,
+ * monitors and other tasks that keep running behind a finished turn. It is live
+ * runtime state, not history: the host reports only what is still there.
+ * `runningCount` is the host's running split. Paseo omits it when every task counts
+ * as running, and Paseo 0.16 never sends it; either way Paseo's own rule
+ * counts the total as running. A heartbeat waiting for its next run is reported but
+ * not running. An absent summary means the host did not report background work at
+ * all, which is not the same as zero.
+ */
+export type BackgroundWork = {
+  readonly count: number;
+  readonly runningCount?: number;
+};
+
 export type DirectoryEntry = {
   /** Exact-ID read evidence; absent or probe failure is unknown, never dead by age. */
   readonly availability?: SessionAvailability;
@@ -70,12 +88,20 @@ export type DirectoryEntry = {
   readonly updatedAt: string;
   /** When the last prompt was submitted; absent from entries built before it was read. */
   readonly lastUserMessageAt?: string | null;
+  /** Native active-turn presence, including a turn whose startedAt Paseo no longer reports. */
+  readonly activeTurn?: boolean;
   /** When the running turn started; Paseo loses it on a restart. */
   readonly activeTurnStartedAt?: string | null;
+  /** Live background work the host reports; absent means it reported none at all. */
+  readonly backgroundWork?: BackgroundWork;
   readonly cwd: string;
   readonly workspaceId: string | null;
+  /** A display hint only. The review must read the same blocked revision. */
+  readonly providerBlocked?: boolean;
   readonly provider: string;
   readonly model: string | null;
+  /** The permission mode the session runs with, as Paseo reports it; null when it reports none. */
+  readonly mode?: string | null;
   /** Latest native fields. No accumulated totals or inferred usage/model association. */
   readonly telemetry?: SessionTelemetry;
   readonly parentAgentId: string | null;
@@ -87,6 +113,8 @@ export type DirectoryEntry = {
   readonly searchText: string;
   /** The screen's Jira capture, for epic resolution; never native. Absent means none was read. */
   readonly jira?: JiraCapture;
+  /** When this row was kept only from the shared catalog, its completion instant; absent for direct or replaced rows. */
+  readonly catalogCopyAt?: string | null;
 };
 
 /** Epics as the ready historical Jira captures record them: evidence of an observation time, not live Jira. */
@@ -95,6 +123,32 @@ export type JiraCapture = {
   readonly epics: ReadonlyMap<string, string | null>;
   /** Observation time of each ready capture; empty when none is ready. */
   readonly observed: readonly string[];
+  /** Current identity of the keys it covers, preferred to the captures for each of them; absent when none is read. */
+  readonly identity?: EpicIdentitySource;
+};
+
+/**
+ * The one current epic identity input: today the newest identity export, later the shared work catalog.
+ * A key it does not cover leaves the epic to the dated captures.
+ */
+export type EpicIdentitySource = {
+  /** When Jira was observed, and the order a later observation exceeds. */
+  readonly asOf: string;
+  readonly order: number;
+  /** The tracker realm, the configured scope and the collector that read it. */
+  readonly provenance: { readonly realm: string; readonly scope: string; readonly collector: string };
+  /** The keys it was asked for and how many it answered. */
+  readonly coverage: EpicIdentity["coverage"];
+  /** Each observed key, or an older key Jira now returns as another, to its current issue. */
+  readonly issues: ReadonlyMap<string, IdentityIssue>;
+  /** Keys it looked up without an answer, with the reason, for example "Jira did not return ASMA-1". */
+  readonly unanswered: ReadonlyMap<string, string>;
+};
+
+/** One issue as the identity observed it; the ID is immutable across key moves, and `epic` is null when none is above it. */
+export type IdentityIssue = {
+  readonly id: string; readonly key: string; readonly type: string; readonly parent: string | null;
+  readonly epic: string | null; readonly updated: string; readonly observedAt: string;
 };
 
 /** An unread error notice can outlive the native error state after recovery or close. */
@@ -104,8 +158,7 @@ export function hasEarlierError(entry: DirectoryEntry): boolean {
 
 /** Only native archive metadata or a fresh exact-ID read can establish archive membership. */
 export function isArchivedSession(entry: DirectoryEntry): boolean {
-  const evidence = freshAvailability(entry);
-  return (entry.archivedAt ?? null) !== null || evidence?.state === "readable" && !!evidence.archivedAt;
+  return nativeArchiveMembership(entry).archived;
 }
 
 /** Retained error history does not create a current Attention signal. */
@@ -115,6 +168,13 @@ export function hasSessionAttention(entry: DirectoryEntry): boolean {
 }
 
 export type DirectoryStatus = "idle" | "loading" | "ready" | "stale" | "error";
+
+/** A label-derived fact is either observed or unavailable; never a bare zero that pretends to be known. */
+export type Known<T> = { readonly known: true; readonly value: T } | { readonly known: false };
+
+export function knownWhen<T>(labelsComplete: boolean | undefined, value: T): Known<T> {
+  return labelsComplete === true ? { known: true, value } : { known: false };
+}
 
 export type DirectoryState = {
   readonly entries: readonly DirectoryEntry[];
@@ -127,6 +187,16 @@ export type DirectoryState = {
   /** Whether rows came from a walk with live updates attached; absent means unknown for older consumers. */
   readonly inventoryComplete?: boolean;
   readonly includeArchived: boolean;
+  /** Which inventory supplied the rows; absent means the older direct reader. */
+  readonly source?: "direct" | "catalog" | "catalog-snapshot" | "unavailable";
+  /** Whether every row carries the session labels task/desk joins need; absent means unknown. */
+  readonly labelsComplete?: boolean;
+  /** The source completion instant the rows are as of, when a catalog supplied them. */
+  readonly sourceAsOf?: string | null;
+  /** The host-stamped instant through which direct was complete; absent means direct cannot prove a row absent. */
+  readonly directKnownThrough?: number | null;
+  readonly catalogGeneration?: number | null;
+  readonly catalogRuntimeInstance?: string | null;
 };
 
 export type DirectoryClient = Pick<PaseoApi, "agents">;
@@ -162,6 +232,8 @@ export function emptyDirectoryState(includeArchived = false): DirectoryState {
     lastUpdatedAt: null,
     inventoryComplete: false,
     includeArchived,
+    labelsComplete: true,
+    directKnownThrough: null,
   };
 }
 
@@ -190,6 +262,72 @@ export function deriveNeedsInput(input: {
   );
 }
 
+/**
+ * Paseo's own rule (its `agent-state-bucket`): a host that reports no running
+ * split reports one total, so every task it reports counts as running. An absent
+ * summary means the host reported no background work to count.
+ */
+export function runningBackgroundWork(
+  entry: Pick<DirectoryEntry, "backgroundWork">,
+): number {
+  const work = entry.backgroundWork;
+  if (work === undefined) {
+    return 0;
+  }
+  return work.runningCount ?? work.count;
+}
+
+/** Reported background work of any kind: what the Background filter lists. */
+export function hasBackgroundWork(
+  entry: Pick<DirectoryEntry, "backgroundWork">,
+): boolean {
+  return (entry.backgroundWork?.count ?? 0) > 0;
+}
+
+/** Reported background work still running: Paseo counts such a session as Running. */
+export function hasRunningBackgroundWork(
+  entry: Pick<DirectoryEntry, "backgroundWork">,
+): boolean {
+  return runningBackgroundWork(entry) > 0;
+}
+
+/**
+ * Paseo's own running test (`agent-state-bucket`): a native turn, or reported
+ * background work that is still running. One helper keeps the badge, the sort
+ * rank and the Running filter from disagreeing about the same session.
+ */
+export function isSessionRunning(
+  entry: Pick<DirectoryEntry, "status" | "backgroundWork">,
+): boolean {
+  return entry.status === "running" || hasRunningBackgroundWork(entry);
+}
+
+/** A whole, non-negative task count, as Paseo's own wire schema requires. */
+function isTaskCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/**
+ * Reads the wire summary as strictly as Paseo's own client validates it. A host
+ * that does not send it, or sends any part this plugin cannot trust (a fraction,
+ * a non-number split, a split larger than the total), is "not reported": the row
+ * must not claim zero, or running, background work out of a field it never read.
+ */
+function readBackgroundWork(agent: unknown): BackgroundWork | undefined {
+  const reported = (agent as { backgroundWork?: unknown }).backgroundWork;
+  if (reported === null || typeof reported !== "object") {
+    return undefined;
+  }
+  const { count, runningCount } = reported as { count?: unknown; runningCount?: unknown };
+  if (!isTaskCount(count)) {
+    return undefined;
+  }
+  if (runningCount === undefined) {
+    return { count };
+  }
+  return isTaskCount(runningCount) && runningCount <= count ? { count, runningCount } : undefined;
+}
+
 function text(value: string | null | undefined): string | null {
   if (typeof value !== "string") {
     return null;
@@ -198,17 +336,20 @@ function text(value: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function searchTextOf(input: {
+export function searchTextOf(input: {
   readonly title: string;
   readonly workspaceName: string | null;
   readonly projectName: string | null;
   readonly projectKey: string | null;
   readonly cwd: string;
   readonly labels: Readonly<Record<string, string>>;
+  readonly usage: SessionUsageEntry;
 }): string {
   const labelValues = SEARCH_LABEL_KEYS.map((key) => input.labels[key]).filter(
     (value): value is string => typeof value === "string" && value.trim().length > 0,
   );
+  // Every model ID the session reports and what its row shows for it: the alias, the route and the provider.
+  const presentation = modelPresentation(input.usage), shown = rowModel(input.usage);
   return [
     input.title,
     input.workspaceName,
@@ -216,6 +357,13 @@ function searchTextOf(input: {
     input.projectKey,
     input.cwd,
     ...labelValues,
+    presentation.configured,
+    presentation.selection,
+    presentation.model,
+    presentation.model === null ? null : shown.full,
+    presentation.model === null ? null : shown.alias,
+    shown.route,
+    input.usage.provider,
   ]
     .filter((part): part is string => part !== null)
     .join("\n")
@@ -234,11 +382,23 @@ export function toDirectoryEntry(
   const cwd = agent.cwd || previous?.cwd || "";
   const labels = agent.labels ?? {};
   const pendingPermissionCount = agent.pendingPermissions?.length ?? 0;
+  const usage = {
+    provider: agent.provider,
+    model: agent.model ?? null,
+    telemetry: {
+      runtimeInfo: agent.runtimeInfo,
+      lastUsage: agent.lastUsage,
+      thinkingOptionId: agent.thinkingOptionId,
+      effectiveThinkingOptionId: agent.effectiveThinkingOptionId,
+    },
+  };
   const attentionReason = agent.attentionReason ?? null;
+  const backgroundWork = readBackgroundWork(agent);
   return {
     id: agent.id,
     title,
     status: agent.status,
+    ...(!agent.archivedAt && (agent.status === "error" || agent.status === "running") && refusalKind(agent) ? { providerBlocked: true } : {}),
     requiresAttention: agent.requiresAttention === true,
     attentionReason,
     attentionTimestamp: agent.attentionTimestamp ?? null,
@@ -248,23 +408,19 @@ export function toDirectoryEntry(
     createdAt: agent.createdAt,
     updatedAt: agent.updatedAt,
     lastUserMessageAt: agent.lastUserMessageAt ?? null,
+    activeTurn: agent.activeTurn !== null && agent.activeTurn !== undefined,
     activeTurnStartedAt: agent.activeTurn?.startedAt ?? null,
+    ...(backgroundWork === undefined ? {} : { backgroundWork }),
     cwd,
     workspaceId: agent.workspaceId ?? null,
-    provider: agent.provider,
-    model: agent.model ?? null,
-    telemetry: {
-      runtimeInfo: agent.runtimeInfo,
-      lastUsage: agent.lastUsage,
-      thinkingOptionId: agent.thinkingOptionId,
-      effectiveThinkingOptionId: agent.effectiveThinkingOptionId,
-    },
+    ...usage,
+    mode: (agent as { currentModeId?: string | null }).currentModeId ?? agent.runtimeInfo?.modeId ?? null,
     parentAgentId: (agent as { parentAgentId?: string | null }).parentAgentId ?? null,
     labels,
     projectKey,
     projectName,
     workspaceName,
-    searchText: searchTextOf({ title, workspaceName, projectName, projectKey, cwd, labels }),
+    searchText: searchTextOf({ title, workspaceName, projectName, projectKey, cwd, labels, usage }),
   };
 }
 
@@ -273,9 +429,22 @@ function timestampOf(value: string): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+/** The newest host-stamped instant on these rows, or null when none can be read. */
+function latestHostTime(rows: Iterable<{ readonly updatedAt: string; readonly createdAt: string }>): number | null {
+  let latest: number | null = null;
+  for (const row of rows) {
+    for (const value of [row.updatedAt, row.createdAt]) {
+      const parsed = Date.parse(value);
+      if (!Number.isNaN(parsed) && (latest === null || parsed > latest)) latest = parsed;
+    }
+  }
+  return latest;
+}
+
 /**
  * Current needs input, error, running, attention, then other sessions.
  * Retained error notices stay in history and never promote the current state.
+ * Running includes reported background work, as Paseo's own state bucket does.
  */
 function stateBucketRank(entry: DirectoryEntry): number {
   if (entry.needsInput) {
@@ -284,7 +453,7 @@ function stateBucketRank(entry: DirectoryEntry): number {
   if (entry.status === "error") {
     return 1;
   }
-  if (entry.status === "running") {
+  if (isSessionRunning(entry)) {
     return 2;
   }
   if (hasSessionAttention(entry)) {
@@ -314,6 +483,33 @@ function filterOptions(includeArchived: boolean): NonNullable<PaseoAgentListOpti
   return includeArchived ? { includeArchived: true } : { includeArchived: false };
 }
 
+function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(new Error("The session directory read was superseded."));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => {
+      cleanup();
+      reject(new Error("The session directory read was superseded."));
+    };
+    const cleanup = () => signal.removeEventListener("abort", abort);
+    signal.addEventListener("abort", abort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * Reads every page of the native agent directory. The loop never stops on a
  * visible page count and rejects a repeated or malformed cursor instead of
@@ -333,14 +529,19 @@ export async function collectDirectory(
     if (signal?.aborted) {
       throw new Error("Directory walk aborted.");
     }
-    const result = await client.agents.list({
-      filter: filterOptions(includeArchived),
-      sort: AGENT_SORT,
-      page: {
-        limit: DIRECTORY_PAGE_LIMIT,
-        ...(cursor === undefined ? {} : { cursor }),
-      },
-    });
+    const result = await abortable(
+      client.agents.list({
+        filter: filterOptions(includeArchived),
+        sort: AGENT_SORT,
+        page: {
+          limit: DIRECTORY_PAGE_LIMIT,
+          ...(cursor === undefined ? {} : { cursor }),
+        },
+        signal,
+        timeout: DIRECTORY_REQUEST_TIMEOUT_MS,
+      }),
+      signal,
+    );
     pages += 1;
     for (const entry of result.entries) {
       if (!includeArchived && (entry.agent.archivedAt ?? null) !== null) {
@@ -379,8 +580,10 @@ export async function collectDirectory(
  */
 export interface SessionDirectory {
   getState(): DirectoryState;
+  hasPendingConnection(): boolean;
   start(): Promise<void>;
   reconnect(): Promise<void>;
+  retry(): Promise<void>;
   markHostOffline(reason?: string): void;
   setIncludeArchived(includeArchived: boolean): Promise<void>;
   refresh(reason?: string): Promise<void>;
@@ -413,6 +616,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
   let staleReason: string | null = null;
   let pages = 0;
   let lastUpdatedAt: number | null = null;
+  let directKnownThrough: number | null = null;
   let inventoryComplete = false;
   let includeArchived = options.includeArchived;
   let disposed = false;
@@ -424,6 +628,8 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
   let subscription: OwnedSubscription<PaseoAgentListResult> | null = null;
   let unsubscribe: (() => void) | null = null;
   let subscriptionActive = false;
+  let subscriptionEpoch = 0;
+  let refreshSubscriptionEpoch = -1;
   let pendingUpdates: PendingUpdate[] = [];
   let pendingOverflow = false;
   let hostOnline = false;
@@ -445,7 +651,8 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     readonly generation: number;
     readonly promise: Promise<void>;
   } | null = null;
-  const directoryAbort = new AbortController();
+  let refreshAbort: AbortController | null = null;
+  let subscriptionAbort: AbortController | null = null;
 
   function getState(): DirectoryState {
     return {
@@ -458,6 +665,8 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       lastUpdatedAt,
       inventoryComplete,
       includeArchived,
+      labelsComplete: true,
+      directKnownThrough,
     };
   }
 
@@ -468,7 +677,25 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     options.onChange(getState());
   }
 
-  function releaseSubscription(): void {
+  function hasPendingConnection(): boolean {
+    return !disposed && (subscriptionAttempt !== null || refreshing);
+  }
+
+  function abortRefresh(): void {
+    refreshAbort?.abort();
+    refreshAbort = null;
+  }
+
+  function abortSubscriptionAttempt(): void {
+    subscriptionAbort?.abort();
+    subscriptionAbort = null;
+  }
+
+  function releaseSubscription(expectedGeneration: number = generation): void {
+    if (expectedGeneration !== generation) {
+      return;
+    }
+    subscriptionActive = false;
     const currentUnsubscribe = unsubscribe;
     unsubscribe = null;
     if (currentUnsubscribe) {
@@ -525,20 +752,24 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       return;
     }
     if (!includeArchived && (update.agent.archivedAt ?? null) !== null) {
+      // The archive event is still host-stamped evidence: the row leaves this
+      // scope, but direct is known complete through its instant.
+      const observed = latestHostTime([update.agent]);
+      if (observed !== null) directKnownThrough = Math.max(directKnownThrough ?? observed, observed);
       entries.delete(update.agent.id);
       return;
     }
     const previous = entries.get(update.agent.id);
-    entries.set(
-      update.agent.id,
-      toDirectoryEntry(
-        {
-          agent: update.agent,
-          project: update.project ?? null,
-        },
-        previous,
-      ),
+    const entry = toDirectoryEntry(
+      {
+        agent: update.agent,
+        project: update.project ?? null,
+      },
+      previous,
     );
+    entries.set(update.agent.id, entry);
+    const observed = latestHostTime([entry]);
+    if (observed !== null) directKnownThrough = Math.max(directKnownThrough ?? observed, observed);
   }
 
   function applyPendingUpdates(): void {
@@ -573,12 +804,16 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     }
     const runGeneration = generation;
     const runEpoch = readEpoch;
+    const runSubscriptionEpoch = subscriptionEpoch;
+    refreshSubscriptionEpoch = runSubscriptionEpoch;
+    const controller = new AbortController();
+    refreshAbort = controller;
     let collected: CollectedDirectory;
     try {
       collected = await collectDirectory(
         options.client(),
         includeArchived,
-        directoryAbort.signal,
+        controller.signal,
       );
     } catch (refreshError) {
       if (runGeneration !== generation || runEpoch !== readEpoch || disposed) {
@@ -596,6 +831,10 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       emit();
       scheduleRetry();
       return;
+    } finally {
+      if (refreshAbort === controller) {
+        refreshAbort = null;
+      }
     }
     if (runGeneration !== generation || runEpoch !== readEpoch || disposed) {
       return;
@@ -607,14 +846,20 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     }
     applyPendingUpdates();
     pages = collected.pages;
+    // The walk is complete through the newest host-stamped fact it observed.
+    // Paseo does not stamp the response itself; this is a conservative host
+    // lower bound, never the plugin client's Date.now().
+    const walkedThrough = latestHostTime(entries.values());
+    if (walkedThrough !== null) directKnownThrough = Math.max(directKnownThrough ?? walkedThrough, walkedThrough);
     lastUpdatedAt = Date.now();
-    inventoryComplete = subscriptionActive;
+    const observedLive = subscriptionActive && subscriptionEpoch === runSubscriptionEpoch;
+    inventoryComplete = observedLive;
     error = null;
-    staleReason = subscriptionActive
+    staleReason = observedLive
       ? null
       : "Live updates are unavailable; the inventory may be incomplete.";
     status = "ready";
-    live = subscriptionActive;
+    live = observedLive;
     if (pendingOverflow) {
       pendingOverflow = false;
       refreshQueued = true;
@@ -643,11 +888,42 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     }
   }
 
+  function startSubscription(expectedGeneration: number): void {
+    if (disposed || expectedGeneration !== generation || subscriptionActive) {
+      return;
+    }
+    const attempt = subscriptionAttempt;
+    if (attempt && attempt.generation === expectedGeneration) {
+      return;
+    }
+    void openSubscription(expectedGeneration).catch(() => undefined);
+  }
+
+  function handleSubscriptionActivated(expectedGeneration: number): void {
+    if (disposed || expectedGeneration !== generation) {
+      return;
+    }
+    subscriptionEpoch += 1;
+    if (refreshing) {
+      if (refreshSubscriptionEpoch === subscriptionEpoch) {
+        return;
+      }
+      readEpoch += 1;
+      abortRefresh();
+      refreshQueued = true;
+      return;
+    }
+    if (status === "ready" && live && inventoryComplete && staleReason === null) {
+      return;
+    }
+    void refresh("Reconciling the full session directory after live updates became available.");
+  }
+
   async function openSubscriptionOnce(expectedGeneration: number): Promise<void> {
     if (disposed || expectedGeneration !== generation) {
       return;
     }
-    releaseSubscription();
+    releaseSubscription(expectedGeneration);
     let result: PaseoAgentListResult & {
       subscriptionId: string;
       subscription: OwnedSubscription<PaseoAgentListResult>;
@@ -655,22 +931,43 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     // Only a cold directory hydrates from a larger first page. Every later
     // subscription keeps the minimal page; its rows come from the walk instead.
     const hydrationLimit = entries.size === 0 ? bootstrapLimit : 1;
+    const controller = new AbortController();
+    subscriptionAbort = controller;
     try {
-      result = await options.client().agents.list({
-        filter: filterOptions(includeArchived),
-        sort: AGENT_SORT,
-        page: { limit: hydrationLimit },
-        subscribe: {},
-      });
+      result = await abortable(
+        options.client().agents.list({
+          filter: filterOptions(includeArchived),
+          sort: AGENT_SORT,
+          page: { limit: hydrationLimit },
+          subscribe: {},
+          signal: controller.signal,
+          timeout: DIRECTORY_REQUEST_TIMEOUT_MS,
+        }),
+        controller.signal,
+      );
+      if (subscriptionAbort === controller) {
+        subscriptionAbort = null;
+      }
     } catch (subscriptionError) {
+      if (subscriptionAbort === controller) {
+        subscriptionAbort = null;
+      }
       if (expectedGeneration !== generation || disposed) {
         return;
       }
       subscriptionActive = false;
       live = false;
-      error = describeDirectoryError(subscriptionError);
-      status = entries.size > 0 ? "stale" : "error";
-      staleReason = entries.size > 0 ? "Live updates are unavailable." : null;
+      if (entries.size === 0 && lastUpdatedAt === null && refreshAbort === null) {
+        error = describeDirectoryError(subscriptionError);
+        status = "error";
+        staleReason = null;
+      } else {
+        error = null;
+        staleReason = "Live updates are unavailable; the inventory may be incomplete.";
+        if (status === "idle" || status === "loading") {
+          status = entries.size > 0 ? "stale" : "loading";
+        }
+      }
       emit();
       scheduleRetry();
       return;
@@ -684,7 +981,12 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     subscriptionActive = true;
     // The page is evidence, not a completed inventory: render it now, keep the
     // status "loading" and lastUpdatedAt null until the full walk finishes.
-    if (hydrationLimit > 1 && result.entries.length > 0) {
+    if (
+      hydrationLimit > 1 &&
+      result.entries.length > 0 &&
+      entries.size === 0 &&
+      lastUpdatedAt === null
+    ) {
       for (const entry of result.entries) {
         if (!includeArchived && (entry.agent.archivedAt ?? null) !== null) {
           continue;
@@ -702,7 +1004,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
           }
           snapshots += 1;
           if (snapshots === 1) {
-            live = status === "ready";
+            live = status === "ready" && inventoryComplete;
             emit();
             return;
           }
@@ -711,6 +1013,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
           // over the reconciled inventory. The read epoch also fences a page
           // walk that started before this snapshot: it must not publish old
           // inventory as ready/live while the fresh reconciliation is pending.
+          abortRefresh();
           readEpoch += 1;
           pendingUpdates = [];
           pendingOverflow = false;
@@ -733,7 +1036,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
           live = false;
           // Buffered updates belong to the subscription that just failed. A
           // walk still in flight must not replay them over its fresh rows.
-          releaseSubscription();
+          releaseSubscription(expectedGeneration);
           error = describeDirectoryError(subscriptionError);
           status = entries.size > 0 ? "stale" : "error";
           staleReason = entries.size > 0 ? "Live updates stopped." : null;
@@ -741,6 +1044,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
           scheduleRetry();
         },
       });
+      handleSubscriptionActivated(expectedGeneration);
     } catch (subscriptionError) {
       subscriptionActive = false;
       live = false;
@@ -763,8 +1067,17 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     // Every connection attempt gets a new generation. A queued update from the
     // previous subscription and an in-flight page walk from before the
     // reconnect are both fenced by this value.
+    abortRefresh();
+    abortSubscriptionAttempt();
+    refreshQueued = false;
+    pendingUpdates = [];
+    pendingOverflow = false;
     generation += 1;
     const connectionGeneration = generation;
+    releaseSubscription(connectionGeneration);
+    live = false;
+    inventoryComplete = false;
+    error = null;
     if (entries.size === 0) {
       status = "loading";
       staleReason = null;
@@ -775,11 +1088,29 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       staleReason = "Reconnected to the Paseo host; reconciling the full directory.";
       emit();
     }
-    await openSubscription(connectionGeneration);
-    await refresh("Reconciling the full session directory.");
+    startSubscription(connectionGeneration);
+    await refreshNow("Reconciling the full session directory.", connectionGeneration);
+  }
+
+  async function refreshNow(reason: string, expectedGeneration = generation): Promise<void> {
+    const previous = refreshPromise;
+    if (previous) {
+      await previous.catch(() => undefined);
+    }
+    if (disposed || expectedGeneration !== generation) {
+      return;
+    }
+    if (status === "ready" && live && inventoryComplete && staleReason === null) {
+      return;
+    }
+    await refreshWith(reason, true);
   }
 
   async function refresh(reason = "Refreshing the session directory."): Promise<void> {
+    await refreshWith(reason, false);
+  }
+
+  async function refreshWith(reason: string, subscriptionAttempted: boolean): Promise<void> {
     if (disposed) {
       return;
     }
@@ -802,16 +1133,14 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       emit();
     }
     refreshPromise = (async () => {
-      if (!subscriptionActive) {
-        await openSubscription(generation);
-        if (disposed) {
-          return;
-        }
+      const refreshGeneration = generation;
+      if (!subscriptionActive && !subscriptionAttempted) {
+        startSubscription(refreshGeneration);
       }
       do {
         refreshQueued = false;
         await runRefresh();
-      } while (refreshQueued && !disposed);
+      } while (refreshQueued && !disposed && refreshGeneration === generation);
     })();
     try {
       await refreshPromise;
@@ -841,15 +1170,28 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     await connect();
   }
 
+  async function retry(): Promise<void> {
+    if (disposed) {
+      return;
+    }
+    if (!hostOnline) {
+      markHostOffline();
+      return;
+    }
+    await connect();
+  }
+
   function markHostOffline(
     reason = "The Paseo host is disconnected. Showing the last inventory.",
   ): void {
     hostOnline = false;
     clearRetryTimer();
+    abortRefresh();
+    abortSubscriptionAttempt();
     generation += 1;
     live = false;
     subscriptionActive = false;
-    releaseSubscription();
+    releaseSubscription(generation);
     if (entries.size > 0) {
       status = "stale";
       staleReason = reason;
@@ -868,6 +1210,8 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     }
     includeArchived = nextIncludeArchived;
     clearRetryTimer();
+    abortRefresh();
+    abortSubscriptionAttempt();
     // The new scope applies immediately, including while its replacement read waits or fails.
     if (!includeArchived) {
       for (const [id, entry] of entries) if (isArchivedSession(entry)) entries.delete(id);
@@ -878,7 +1222,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     error = null;
     live = false;
     subscriptionActive = false;
-    releaseSubscription();
+    releaseSubscription(generation);
     if (hostOnline) {
       inventoryComplete = false;
       status = entries.size > 0 ? "stale" : "loading";
@@ -890,6 +1234,7 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
     entries.clear();
     pages = 0;
     lastUpdatedAt = null;
+    directKnownThrough = null;
     inventoryComplete = false;
     status = "error";
     staleReason = null;
@@ -903,18 +1248,21 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       return;
     }
     disposed = true;
-    directoryAbort.abort();
+    abortRefresh();
+    abortSubscriptionAttempt();
     clearRetryTimer();
     generation += 1;
     live = false;
     subscriptionActive = false;
-    await releaseSubscription();
+    await releaseSubscription(generation);
   }
 
   const directory: SessionDirectory = {
     getState,
+    hasPendingConnection,
     start,
     reconnect,
+    retry,
     markHostOffline,
     setIncludeArchived,
     refresh,

@@ -30,19 +30,25 @@ export function groupStateScopeHelp(contextual: boolean): string {
   return "The denominator counts descendant sessions matching the current search and filters, including collapsed branches.";
 }
 
+/** How a group's state counts are taken: the row's accessible hint and the Sessions Legend both read it. */
+export const DISPLAYED_STATE_HELP = "Each session has one displayed state, in priority order: Needs input, Error, Running, Attention, Starting, Idle, Closed. Native lifecycle and attention signals can overlap; for example a running session that needs input is counted as Needs input here. These are displayed-state counts, not counts of every attention signal.";
+
 export function groupStateHelp(aggregate: OrganizationAggregate, contextual = false): string {
-  return `${groupStateSummary(aggregate)}. ${groupStateScopeHelp(contextual)} Each session has one displayed state, in priority order: Needs input, Error, Running, Attention, Starting, Idle, Closed. Native lifecycle and attention signals can overlap; for example a running session that needs input is counted as Needs input here. These are displayed-state counts, not counts of every attention signal. ${nativeCounts(aggregate)}`;
+  return `${groupStateSummary(aggregate)}. ${groupStateScopeHelp(contextual)} ${DISPLAYED_STATE_HELP} ${nativeCounts(aggregate)}`;
 }
 
 /** One primary state and its share, at every depth and width; the row owns focus and full help. */
-export function StateBadge({ state, aggregate, colors, compact, stale = false }: { state: OrganizationState | null; aggregate: OrganizationAggregate; colors: Colors; compact: boolean; stale?: boolean }) {
+export function StateBadge({ state, aggregate, colors, compact, stale }: { state: OrganizationState | null; aggregate: OrganizationAggregate; colors: Colors; compact: boolean; stale?: boolean }) {
+  // R1: the caller passes the same not-live condition its session rows gate on, so on the sessions
+  // screen this label matches the muting; the start-switch tree passes nothing and mutes through
+  // the surrounding context instead (drawing no label of its own).
   if (state === null) return <Text style={{ color: colors.foregroundMuted, fontSize: 9, opacity: 0.75 }}>No sessions</Text>;
   const count = leadingStates(aggregate, 1)[0]!.count;
   return <View testID="organization-state-counts" style={{ alignItems: "flex-end", flexShrink: 0 }}>
     {stale ? <Text style={{ color: colors.foregroundMuted, fontSize: 9 }}>Last known</Text> : null}
     <Text style={{ color: colors.foreground, fontSize: compact ? 11 : 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{`${aggregate.total} session${aggregate.total === 1 ? "" : "s"}`}</Text>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <SessionStateMarker state={state} colors={colors} />
+      <SessionStateMarker state={state} colors={colors} stale={stale} />
       <Text style={{ color: colors.foregroundMuted, fontSize: compact ? 10 : 11, fontVariant: ["tabular-nums"] }}>{`${STATE_LABELS[state]} ${count}`}</Text>
     </View>
   </View>;
@@ -69,7 +75,7 @@ export function groupDisplayLabel(group: OrganizationGroup): string {
   return group.kind === "workspace" && group.parentKey?.includes("/kind:") ? group.label.slice(group.label.indexOf("•") + 1).trim() : group.label;
 }
 
-export function OrganizationRowView({ row, colors, compact, children, details, lifecycleAction, disabled, arranging, selected, favorite, stale = false, contextual = false, actions, onFavorite, onToggle, onMove, onSelect }: {
+export function OrganizationRowView({ row, colors, compact, children, details, lifecycleAction, disabled, arranging, selected, favorite, stale, contextual = false, actions, onFavorite, onToggle, onMove, onSelect }: {
   row: OrganizationRow; colors: Colors; compact: boolean; children?: ReactNode;
   /** A session's own control beside its row button, never inside it. */
   details?: ReactNode;
@@ -77,15 +83,21 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
   /** Saved-preference writes are unavailable; disclosure still works. */
   disabled: boolean;
   arranging: boolean; selected: boolean; favorite: boolean;
-  /** The sessions were not read live; a Role header calls its states last known. */
+  /** The sessions were not read live; a Role header calls its states last known. Callers pass their
+   * not-live condition — on the sessions screen the same state.live its session rows gate on (R1);
+   * undefined defers to the surrounding SessionPulseContext liveness (start-switch mutes there). */
   stale?: boolean;
   /** Show in tree retains surrounding sessions outside the result filters. */
   contextual?: boolean;
   /** Contextual destinations shown under an expanded group. */
   actions?: ReactNode;
-  onFavorite: () => void; onToggle: () => void; onMove: (distance: number) => void; onSelect: () => void;
+  /** Absent hides the star, for a surface whose row menu owns favorites. */
+  onFavorite?: () => void; onToggle: () => void; onMove: (distance: number) => void; onSelect: () => void;
 }) {
-  const help = useControlHelp(row.kind === "group" ? `${stale ? "Last known. " : ""}${groupStateHelp(row.group.aggregate, contextual)}` : "");
+  // R1: callers pass their not-live condition — on the sessions screen the same state.live its rows
+  // gate on; undefined defers to the surrounding SessionPulseContext liveness.
+  // ASMA-8851-D1: hover shows the state counts only; the full explanation stays in the accessible hint and the Legend.
+  const help = useControlHelp(row.kind === "group" ? `${stale ? "Last known: " : ""}${groupStateSummary(row.group.aggregate)}` : "", undefined, { row: true });
   if (row.kind === "empty") {
     return <View style={{ minHeight: compact ? 36 : 30, justifyContent: "center", paddingLeft: indentOf(row.depth, compact) + 8 }}>
       <Guides depth={row.depth} compact={compact} colors={colors} />
@@ -119,10 +131,10 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
       <View style={{ flex: 1, minWidth: 0 }}>{children}</View>
       {details}
       {lifecycleAction}
-      <Pressable accessibilityRole="button" accessibilityLabel={`${favorite ? "Unfavorite" : "Favorite"} ${label}`} accessibilityState={{ selected: favorite, disabled }} aria-pressed={favorite} disabled={disabled} onPress={onFavorite}
+      {onFavorite ? <Pressable accessibilityRole="button" accessibilityLabel={`${favorite ? "Unfavorite" : "Favorite"} ${label}`} accessibilityState={{ selected: favorite, disabled }} aria-pressed={favorite} disabled={disabled} onPress={onFavorite}
         style={{ width: coarse ? 44 : 30, height: coarse ? 44 : 30, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.4 : 1 }}>
         <Text style={{ color: favorite ? colors.statusWarning : colors.foregroundMuted, fontSize: compact ? 18 : 16 }}>{favorite ? "★" : "☆"}</Text>
-      </Pressable>
+      </Pressable> : null}
     </View>;
   }
   const group = row.group;
@@ -132,7 +144,8 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
   const top = row.depth === 0;
   const height = 44;
   const roleView = group.kind === "role" && group.parentKey === ROLE_ROOT_KEY;
-  const name = roleView && group.shortCode === null ? label : `${KIND_NAMES[group.kind]} ${label}`;
+  // A row without a known epic is not an epic, so its label alone names it.
+  const name = (roleView && group.shortCode === null) || (group.kind === "epic" && group.epic === null) ? label : `${KIND_NAMES[group.kind]} ${label}`;
   const summary = `${stale ? "Last known: " : ""}${groupStateSummary(group.aggregate)}`;
   // Session visibility is already the badge's primary count. Workspaces and the prefilter total are different facts.
   const secondaryCount = group.unit === "workspaces" ? `${groupCount(group)} workspace${group.unitTotal === 1 ? "" : "s"}`

@@ -9,11 +9,11 @@ import { jiraHistorySchema, type ReadSourceSummary, type SourceRead } from "../s
 import type { TeamsSourceSnapshot } from "../shared/teams-source-snapshot";
 import { sessionEntry } from "./session-fixtures";
 const hooks = vi.hoisted(() => ({ values: [] as unknown[], cursor: 0 }));
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useRef: (current: unknown) => ({ current }), useState: <T,>(initial: T) => {
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: (effect: () => void) => effect(), useRef: (current: unknown) => ({ current }), useState: <T,>(initial: T) => {
   const index = hooks.cursor++; if (!(index in hooks.values)) hooks.values[index] = initial;
   return [hooks.values[index] as T, (value: T) => { hooks.values[index] = value; }];
 } }));
-vi.mock("react-native", () => ({ ScrollView: "ScrollView", View: "View", Text: "Text", Pressable: "Pressable" }));
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, ScrollView: "ScrollView", View: "View", Text: "Text", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
 import { OrganizationSettingsPage } from "../client/organization-settings-page";
 import { Card, Copy } from "../client/page-controls";
@@ -71,7 +71,7 @@ describe("Settings source catalog states", () => {
     const empty = mount().text();
     expect(empty).not.toContain("Read-only source catalog available."); expect(empty).toContain("No sources are configured on this host.");
     const offline = mount({ sourcesAvailable: false, sourceError: OFFLINE }).text();
-    expect(offline).toContain(OFFLINE);
+    expect(offline).toContain("Configured sources unavailable. Retained reads are stale.");
     expect(offline).not.toContain("No sources are configured on this host."); expect(offline).not.toContain("Reading configured sources…");
     // The catalog statement and the kontord line are one short disclosure, visible once opened.
     for (const overrides of [{ sourcesAvailable: false }, {}, { sourcesAvailable: false, sourceError: OFFLINE }, { kontord: "kontord on this host: not answering." }] as Partial<Props>[]) {
@@ -88,36 +88,56 @@ describe("Settings source catalog states", () => {
     const operator = { ...snapshots.operator!, status: "partial" as const, diagnostics: [{ code: "read-probe", pointer: "/chains/probe", message: "Definition unavailable in this snapshot" }] };
     const screen = mount({ sources: [...catalog.sources, decisions, plan], reads: { roadmap: planRead }, teamsSnapshots: { ...snapshots, operator } });
     const text = screen.text();
-    const headings = ["Plans (1)", "Decision records (1)", "Teams configuration (4)"];
-    expect(headings.map((heading) => text.indexOf(heading))).toEqual(headings.map((heading) => text.indexOf(heading)).toSorted((a, b) => a - b));
-    expect(headings.every((heading) => text.includes(heading))).toBe(true);
-    expect(text).not.toContain("Jira history ("); expect(text).not.toContain("Delivery records (");
-    expect(text).toContain("roadmap title"); expect(text).not.toContain("roadmap title · ready"); expect(text).not.toContain(planRead.readAt);
-    expect(screen.labels()).toContain(`roadmap title · ready · approved revision. Read ${planRead.readAt}`);
-    expect(text).toContain("adr-log title · Not read · observed time Unknown");
-    expect(text).toContain("operator · partial"); expect(text).not.toContain("authoring · ready");
-    for (const hidden of [plan.path, "plan diagnostic hidden until details", snapshots.operator!.source.path, "Definition unavailable in this snapshot"]) expect(text).not.toContain(hidden);
-    expect(screen.find("Source details: roadmap title").props.accessibilityState).toMatchObject({ expanded: false });
-    screen.press("Source details: roadmap title");
-    expect(screen.text()).toContain(plan.path); expect(screen.text()).toContain(`Read ${planRead.readAt}`); expect(screen.find("Source details: roadmap title").props.accessibilityState).toMatchObject({ expanded: true });
-    const teamDetails = () => screen.nodes().filter((node) => node.props.accessibilityLabel === "Source details");
-    expect(teamDetails().map((node) => (node.props.accessibilityState as { expanded: boolean }).expanded)).toEqual([false, false, false, false]);
-    (teamDetails()[1]!.props.onPress as () => void)();
-    const expanded = screen.text();
-    expect(expanded).toContain("read-probe · /chains/probe: Definition unavailable in this snapshot"); expect(expanded).toContain(snapshots.operator!.source.path);
-    expect(expanded).not.toContain(snapshots.authoring!.source.path);
+    for (const label of ["Plans (1)", "Decisions (1)", "Teams (4)", "Incomplete evidence", "No read recorded"]) expect(text).toContain(label);
+    expect(text.indexOf("operator")).toBeLessThan(text.indexOf("authoring"));
+    expect(text).not.toContain("roadmap title");
+    expect(screen.labels().filter(l => l.startsWith("Source details:"))).toHaveLength(5);
+    screen.press("Plans (1)");
+    const label = "Source details: roadmap title · Plans · Read";
+    expect(screen.find(label).props.accessibilityState).toMatchObject({ expanded: false });
+    screen.press(label);
+    expect(screen.text()).toContain("Read " + planRead.readAt);
+    expect(screen.find(label).props.accessibilityState).toMatchObject({ expanded: true });
+    expect(screen.text()).not.toContain(plan.path);
+    expect(screen.text()).not.toContain(planRead.diagnostics[0]!);
+    screen.press("Teams (4)");
+    screen.press("Source details: operator · Teams · Incomplete evidence");
+    expect(screen.text()).toContain(operator.sha256);
+    expect(screen.text()).not.toContain(operator.source.path);
+    expect(screen.text()).not.toContain("Definition unavailable in this snapshot");
   });
-  it("shows each source title exactly and adds the Jira capture day only when the title does not already name it", () => {
+  it("keeps capture dates distinct from read dates, omitting duplicates", () => {
     const history = jiraHistorySchema.parse(JSON.parse(readFileSync(new URL("./fixtures/jira-history.json", import.meta.url), "utf8")));
-    const titled = (id: string, kind: ReadSourceSummary["kind"], title: string) => ({ ...summary(id, kind), title });
-    const sources = [titled("stamped", "decisions", "ASMA-8539 decisions — captured 2026-10-19T10:59:22.131040+00:00"),
-      titled("jira-short", "jira", "Historical Jira · 18 Oct 2026"), titled("jira-iso", "jira", "Jira export 2026-10-18"), titled("jira-plain", "jira", "Historical Jira")];
-    const reads = Object.fromEntries(sources.map((source) => [source.id, { ...planRead, source, content: null, diagnostics: [], ...(source.kind === "jira" ? { jiraHistory: history } : {}) }]));
+    const sources = ["Historical Jira · 18 Oct 2026", "Jira export 2026-10-18", "Historical Jira"].map((title, i) => ({ ...summary(String(i), "jira"), title }));
+    const reads = Object.fromEntries(sources.map(source => [source.id, { ...planRead, source, content: null, diagnostics: [], jiraHistory: history }]));
     const screen = mount({ sources, reads });
-    const line = (source: ReadSourceSummary) => visible(screen.find(source.kind === "jira"
-      ? `${source.title} · ready · Historical Jira snapshot. Observed ${history.generated} · not live` : `${source.title} · ready · approved revision. Read ${planRead.readAt}`));
-    expect(sources.map(line)).toEqual([
-      "ASMA-8539 decisions — captured 2026-10-19T10:59:22.131040+00:00", "Historical Jira · 18 Oct 2026", "Jira export 2026-10-18", "Historical Jira · captured 18 Oct"]);
+    expect(screen.text().match(/Captured 18 Oct/g)).toHaveLength(1);
+    screen.press("Source details: Historical Jira · Jira · Read · Captured 18 Oct");
+    expect(screen.text()).toContain("Observed " + history.generated);
+    expect(screen.text()).toContain("Read " + planRead.readAt);
+    expect(screen.text()).not.toContain(history.provenance.path);
+  });
+  it("only opens a read plan within the current context and restores its title and key search", () => {
+    const sources = Array.from({ length: 160 }, (_, i) => ({ ...summary("example-" + i, "plan"), epic: "ASMA-" + (99000 + i) }));
+    const reads = Object.fromEntries(sources.map(source => [source.id, { ...planRead, source, content: null }]));
+    const openPlan = vi.fn(), onLookup = vi.fn();
+    const lookup = { openPlan, onLookup, planIds: ["example-159"] };
+    const screen = mount({ sources, reads, lookup });
+    expect(screen.labels().filter(l => l.startsWith("Source details:"))).toHaveLength(5);
+    (screen.find("Search title or issue key").props.onChangeText as (s: string) => void)("asma-99159");
+    const label = "Source details: example-159 title · Plans · ASMA-99159 · Summary only";
+    screen.press(label);
+    screen.press("Open plan");
+    expect(openPlan).toHaveBeenCalledWith("example-159");
+    expect(screen.props.refresh).not.toHaveBeenCalled();
+    const initialLookup = onLookup.mock.calls.at(-1)![0];
+    const back = mount({ sources, reads, lookup: { ...lookup, initialLookup } });
+    expect(back.find(label).props.accessibilityState).toMatchObject({ expanded: true });
+    expect(back.find("Search title or issue key").props.value).toBe("asma-99159");
+    const full = { ...reads, "example-159": { ...planRead, source: sources[159]! } };
+    expect(mount({ sources, reads: full, lookup: { ...lookup, initialLookup: { ...initialLookup, status: "Summary" } } }).text()).toContain("Read status changed");
+    expect(mount({ sources, reads, lookup: { ...lookup, initialLookup, planIds: [] } }).labels()).not.toContain("Open plan");
+    expect(mount({ sources, reads, sourcesAvailable: false, lookup: { ...lookup, initialLookup } }).labels()).not.toContain("Open plan");
   });
   it("offers the Teams browser only when the host can navigate there", () => {
     expect(mount().labels()).not.toContain("Browse configured teams & templates");

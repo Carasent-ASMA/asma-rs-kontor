@@ -393,6 +393,9 @@ fn authorization(snapshot: &SchedulingSnapshot, candidate: &Candidate) -> Refusa
     {
         return with(RejectionCode::AuthorizationExpired, evidence);
     }
+    if !authorization.budget.allows_effects() {
+        return with(RejectionCode::BudgetEvidenceMissing, evidence);
+    }
     None
 }
 

@@ -35,8 +35,9 @@ const { harness, fake } = vi.hoisted(() => {
   };
 });
 vi.mock("react", async (importOriginal) => ({ ...(await importOriginal<typeof import("react")>()), useContext: () => null, memo: (component: unknown) => component,
-  useCallback: harness.useCallback, useEffect: harness.useEffect, useLayoutEffect: harness.useEffect, useMemo: harness.useMemo, useRef: harness.useRef, useState: harness.useState }));
-vi.mock("react-native", () => ({
+  useCallback: harness.useCallback, useEffect: harness.useEffect, useLayoutEffect: harness.useEffect, useMemo: harness.useMemo, useRef: harness.useRef, useState: harness.useState,
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read() }));
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
   AccessibilityInfo: { addEventListener: () => ({ remove: () => undefined }), isReduceMotionEnabled: async () => false, isScreenReaderEnabled: async () => false },
   ActivityIndicator: "ActivityIndicator", Animated: { Value: class { setValue() {} stopAnimation() {} }, View: "Animated.View", timing: () => ({ start: (done?: () => void) => done?.(), stop: () => undefined }) },
   BackHandler: { addEventListener: () => ({ remove: () => undefined }) },
@@ -115,27 +116,21 @@ const sheet = () => all().find((element) => element.type === ArchiveRecoveryShee
 const count = (name: string) => fake.calls.filter(([called]) => called === name).length;
 const press = (element: Element | undefined) => (element!.props.onPress as () => void)();
 const button = (props: Record<string, unknown>) => (NoticesButton as unknown as (props: Record<string, unknown>) => Element)(props);
-const isResume = (element: Element) => element.props.accessibilityLabel === "Resume sessions";
 /**
- * Wide: the status button sits beside Resume in the same row (the slim row passes both to SlimToolbar), so it adds no row.
- * Compact: it sits in the count row before Grouped / Flat, and the Resume column holds only Resume.
+ * Wide: the status button sits in the toolbar row (the slim row passes it to SlimToolbar), so it adds no row.
+ * Compact: it sits in the count row before Grouped / Flat. No layout keeps a standalone Resume.
  */
 function placed(layout: Layout) {
-  const tree = all();
-  if (layout.startsWith("compact")) {
-    const bar = tree.find((element) => element.props.testID === "sessions-layout-bar");
-    const column = tree.find((element) => ([element.props.children].flat(2) as Element[]).some((kid) => !!kid && typeof kid === "object" && isResume(kid)));
-    return !!bar && walk(bar).some((element) => element.type === NoticesButton) && !walk(column).some((element) => element.type === NoticesButton);
-  }
-  const slim = tree.find((element) => element.type === SlimToolbar && (element.props.notice as Element | null)?.type === NoticesButton);
-  if (slim) return isResume(slim.props.action as Element);
-  return tree.some((element) => { const kids = ([element.props.children].flat(2) as Element[]).filter((kid) => !!kid && typeof kid === "object"); return kids.some((kid) => kid.type === NoticesButton) && kids.some(isResume); });
+  const tree = all(), within = (testID: string) => walk(tree.find((element) => element.props.testID === testID)).some((element) => element.type === NoticesButton);
+  if (tree.some((element) => element.props.accessibilityLabel === "Resume sessions")) return false;
+  if (layout.startsWith("compact")) return within("sessions-layout-bar");
+  return tree.some((element) => element.type === SlimToolbar && (element.props.notice as Element | null)?.type === NoticesButton) || within("sessions-full-toolbar");
 }
 
 describe.each(["full", "slim", "compact-320", "compact-390"] as const)("Notice tray on the %s layout", (layout) => {
   let unresolved: UnresolvedRef[];
   beforeEach(() => {
-    clearSessionViews(); patchSessionView("host-a", { layout: "flat" });
+    clearSessionViews({ status: "current" }); patchSessionView("host-a", { layout: "flat" });
     unresolved = [ref(SA)]; fake.calls = []; fake.refresh = vi.fn(() => new Promise(() => {}));
     fake.toast.show.mockReset(); fake.toast.error.mockReset();
     fake.state = { entries: [sessionEntry("fixture-row", { status: "idle" })], status: "ready", live: true, error: null, staleReason: null, pages: 1, lastUpdatedAt: 0, inventoryComplete: true, includeArchived: false };
@@ -148,7 +143,7 @@ describe.each(["full", "slim", "compact-320", "compact-390"] as const)("Notice t
   });
   afterEach(() => harness.unmount());
 
-  it("hides the unconfirmed archive behind one status button (beside Resume, or in the compact count row), with no action and no false success", async () => {
+  it("hides the unconfirmed archive behind one status button (in the toolbar row, or in the compact count row), with no action and no false success", async () => {
     mount(layout); await settle();
     expect(lineText()).toBe(ONE); expect(trigger()).toBeUndefined();
     const before = fake.calls.length;
@@ -224,16 +219,21 @@ describe.each(["full", "slim", "compact-320", "compact-390"] as const)("Notice t
     const style = (button(trigger()!.props).props.style as (state: object) => { minHeight: number; minWidth: number })({});
     expect(style.minHeight).toBeGreaterThanOrEqual(44); expect(style.minWidth).toBeGreaterThanOrEqual(44);
     if (layout.startsWith("compact")) {
-      // 320 and 390 keep the quick toolbar at its width; the button sits in the 80 pt Resume column and shows a count.
-      expect(all().find((element) => element.type === MobileQuickToolbar)?.props.width).toBe(Number(layout.slice(-3)) - 112);
+      // 320 and 390 give the quick toolbar a growing column it measures itself; only Attention's 80 pt Check IDs column takes room. The button shows a count.
+      const column = () => all().find((element) => (element.props.children as { type?: unknown } | undefined)?.type === MobileQuickToolbar)!;
+      expect(all().find((element) => element.type === MobileQuickToolbar)?.props).not.toHaveProperty("width");
+      expect(column().props.style).toEqual({ flex: 1, minWidth: 0 });
       expect(walk(button(trigger()!.props)).find((element) => element.type === "Text")?.props.children).toBe(1);
+      harness.unmount(); patchSessionView("host-a", { status: "attention" }); mount(layout); await settle();
+      expect(column().props.style).toEqual({ flex: 1, minWidth: 0 });
+      expect(all().find((element) => element.props.style && (element.props.style as { width?: number }).width === 80 && walk(element).some((child) => child.props.accessibilityLabel === "Check availability"))).toBeDefined();
     }
   });
 });
 
 describe("Notice tray with several notices", () => {
   beforeEach(() => {
-    clearSessionViews(); patchSessionView("host-a", { layout: "flat" });
+    clearSessionViews({ status: "current" }); patchSessionView("host-a", { layout: "flat" });
     fake.calls = []; fake.refresh = vi.fn(() => new Promise(() => {}));
     configureArchiveNoticeStorage(null);
     fake.rpc = { "sessions.lifecycle-review": async (input) => input.reviewId ? owner()(input) : latest([ref(SA)]), "sessions.lifecycle-dispositions": async () => ({}), "sessions.availability": async () => ({}) };
@@ -244,7 +244,7 @@ describe("Notice tray with several notices", () => {
 
   it("hides the source, navigation and archive notices with one Hide, and the button keeps the strongest tone", async () => {
     for (const status of ["stale", "error"] as const) {
-      harness.unmount(); clearSessionViews(); patchSessionView("host-a", { layout: "flat" }); fake.state = state(status);
+      harness.unmount(); clearSessionViews({ status: "current" }); patchSessionView("host-a", { layout: "flat" }); fake.state = state(status);
       mount("full", { navigation: false }); await settle();
       const ids = walk(tray()!.props.children).map((element) => element.props.testID).filter(Boolean);
       expect(ids).toEqual(expect.arrayContaining(["sessions-source-banner", "sessions-navigation-banner", "sessions-archive-recovery"]));
@@ -279,7 +279,7 @@ describe("Notice tray occurrences", () => {
   const hide = async () => { (tray()!.props.onHide as () => void)(); await settle(); expect(trays()).toHaveLength(0); };
   const remount = async () => { harness.unmount(); mount("full"); await settle(); };
   beforeEach(() => {
-    clearSessionViews(); patchSessionView("host-a", { layout: "flat" });
+    clearSessionViews({ status: "current" }); patchSessionView("host-a", { layout: "flat" });
     unresolved = [ref(SA)]; fake.calls = []; fake.refresh = vi.fn(() => new Promise(() => {})); fake.state = source("ready"); configureArchiveNoticeStorage(null);
     fake.rpc = { "sessions.lifecycle-review": async (input) => input.reviewId ? owner()(input) : latest([...unresolved]), "sessions.lifecycle-dispositions": async () => ({}), "sessions.availability": async () => ({}) };
   });
@@ -338,7 +338,7 @@ describe("Notice tray occurrences", () => {
     mount("full"); await settle(); await hide();
     expect(JSON.parse(values.get(hiddenArchivesKey("host-a"))!)).toEqual([archiveKey(SA)]); expect(readSessionView("host-a").noticesHidden).toEqual([]);
     // A restart: the view store is gone and the device store is read again.
-    harness.unmount(); clearSessionViews(); patchSessionView("host-a", { layout: "flat" }); configureArchiveNoticeStorage(device);
+    harness.unmount(); clearSessionViews({ status: "current" }); patchSessionView("host-a", { layout: "flat" }); configureArchiveNoticeStorage(device);
     mount("full"); await settle();
     expect(trays()).toHaveLength(0); expect(summaries(trigger())).toEqual([ONE]);
     press(trigger()); await settle(); press(action("Review archive")); await settle();

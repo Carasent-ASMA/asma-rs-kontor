@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/kontor-core",
     "crates/kontor-store",
+    "crates/kontor-catalog",
     "crates/kontor-runtime",
     "crates/kontor-runtime-paseo",
     "crates/kontor-runtime-ao",
@@ -30,7 +31,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT OR Apache-2.0"
@@ -52,8 +53,8 @@ all = "warn"
 # All requirements are exact direct pins (=X.Y.Z): caret/compatible semantics
 # are rejected here so resolution never drifts from the committed Cargo.lock
 # (CON-007; KON-MVP-02 owns this list).
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 toml_edit = "=0.25.13"
 serde_yaml_ng = "=0.10.0"
 uuid = { version = "=1.24.0", features = ["v7", "serde"] }
@@ -63,7 +64,7 @@ uuid = { version = "=1.24.0", features = ["v7", "serde"] }
 jiff = { version = "=0.2.35", features = ["serde", "tzdb-bundle-always"] }
 thiserror = "=2.0.20"
 # Safe bounded macOS credential pipe I/O; existing transitive lockfile version.
-rustix = { version = "=1.1.5", features = ["fs", "process"] }
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
 tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal", "process"] }
 async-trait = "=0.1.92"
@@ -83,14 +84,13 @@ tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt"] }
 
 reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls", "stream"] }
-rusqlite = { version = "=0.40.2", features = ["bundled", "backup"] }
+rusqlite = { version = "=0.41.1", features = ["bundled", "backup"] }
 
 clap = { version = "=4.6.6", features = ["derive"] }
 utoipa = "=5.5.0"
-utoipa-swagger-ui = "=9.0.2"
-rmcp = { version = "=3.1.2", features = ["server"] }
+rmcp = { version = "=3.9.0", features = ["server"] }
 
-url = "=2.5.8"
+url = "=2.5.9"
 bytes = "=1.12.1"
 # RSA signing for GitHub App JWTs (ASMA-8101). Already in the graph through
 # rustls; taking it as a direct dependency adds no new package.
@@ -101,6 +101,12 @@ hex = "=0.4.3"
 secrecy = "=0.10.3"
 zeroize = "=1.9.0"
 keyring = "=4.1.6"
+# Entries built with store modifiers (kontor-desktop: Windows Local persistence);
+# existing transitive lockfile version.
+keyring-core = "=1.0.0"
+# Read the OSStatus keyring wraps on macOS (kontor-desktop); existing transitive
+# lockfile version.
+security-framework = "=3.7.0"
 directories = "=6.0.0"
 fs4 = "=1.1.0"
 
@@ -115,10 +121,6 @@ wiremock = "=0.6.5"
 
 tauri = "=2.11.5"
 tauri-build = "=2.6.3"
-tauri-plugin-stronghold = "=2.3.1"
-# tinyvec 1.13.0 fails to compile without std through Stronghold's
-# unicode-normalization path. Keep the last verified transitive release exact.
-tinyvec = "=1.12.0"
 
 # Dev builds carry line tables only. Full DWARF debug info is the dominant cost
 # of target/ (the 1 TB dev disk filled to 94% on 2026-09-17, driven by parallel

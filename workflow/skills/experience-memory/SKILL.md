@@ -211,8 +211,12 @@ idempotency key). Read back with `kontor_memory_recall_get`. The response
 contains `recall.binding`, `recall.metadata`, `recall.canonical_block` and
 `recall.replayed`; metadata names include `intent_hash`, `mode`, `reason`,
 `memory_cursor`, `projection_cursor`, `projection_digest`, `identities`,
-`exclusions`, `block_hash` and `block_bytes`. Actual prompt readback must
-contain the exact frozen block for a launch-injection claim.
+`exclusions`, `block_hash` and `block_bytes`. For a launch-injection claim,
+verify the binding and the actual prompt's
+[replay reference](../seat-handoff/references/replay-reference.md) against the
+frozen block. Read exact canonical bytes from the binding if display
+replacement characters occur. Keep current instructions and binding metadata
+outside the reference.
 
 Replay loads the existing binding without a new projection or full-text query.
 Downstream handoffs cite that binding. Historical canonical payload hashes are

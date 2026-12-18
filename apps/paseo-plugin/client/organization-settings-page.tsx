@@ -1,33 +1,21 @@
-import { useState, type ReactNode } from "react";
-import { ScrollView, Text, View } from "react-native";
+import { useRef, useState, type ReactNode } from "react";
+import { ScrollView, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { organizationPresentation, type OrganizationSettings } from "../shared/organization";
 import type { ReadSourceSummary, SourceRead } from "../shared/read-sources";
 import type { TeamsSourceSnapshot } from "../shared/teams-source-snapshot";
-import { teamsSourceBindings } from "../shared/teams-source-bindings";
+import { SourceLookup, type LookupProps } from "./source-lookup";
 import type { DirectoryEntry } from "./session-directory";
 import type { OrganizationSettingsState } from "./use-organization-settings";
-import { SourceDetails } from "./source-details";
-import { TeamsSnapshotDetails } from "./teams-source-page";
 import { Action, Card, Copy, Disclosure, type Colors } from "./page-controls";
 import { kontordSentence } from "./kontord-copy";
 import { rebaseOrganizationDraft, setDisplayMappingField } from "./organization-draft";
-import { captureDay } from "./graph-page";
 import type { OrganizationWorkspace } from "./session-organization";
 
-const SOURCE_GROUPS: ReadonlyArray<readonly [ReadSourceSummary["kind"], string]> = [["plan", "Plans"], ["jira", "Jira history"], ["delivery", "Delivery records"], ["decisions", "Decision records"], ["teams", "Teams configuration"]];
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
 const catalogNote = (kontord: string) => `Read-only. Sources are configured on the server; no path, title or renamed ID is inferred. Governed scheduler, gates and team activation: not shown here. ${kontord} Console owns policy and administration.`;
-/** One visible line per configured source: its exact title, status only when not ready, and a capture cue for Jira unless the title names that day. */
-function sourceSummary(read: SourceRead, colors: Colors) {
-  const title = read.source.title;
-  const generated = read.jiraHistory?.generated ?? "Unknown";
-  const day = read.source.kind === "jira" ? captureDay(generated) : null;
-  const parts = [title, read.status === "ready" ? null : read.status, day && !title.includes(day) && !title.includes(generated.slice(0, 10)) ? `captured ${day}` : null];
-  const full = `${read.source.title} · ${read.status} · ${read.source.kind === "jira" ? "Historical Jira snapshot" : read.source.revisionKind}. ${read.source.kind === "jira" ? `Observed ${read.jiraHistory?.generated ?? "Unknown"} · not live` : `Read ${read.readAt}`}`;
-  return <Text selectable accessibilityLabel={full} style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>{parts.filter(Boolean).join(" · ")}</Text>;
-}
-export function OrganizationSettingsPage({ state, colors, entries, workspaces, sources, reads, sourceError, teamsSnapshots = {}, teamsErrors = {}, sourcesAvailable = false, refresh, onOpenTeams, keyboard, kontord = kontordSentence(null) }: {
+export function OrganizationSettingsPage({ lookup, initialOffset, onScroll, state, colors, entries, workspaces, sources, reads, sourceError, teamsSnapshots = {}, teamsErrors = {}, sourcesAvailable = false, refresh, onOpenTeams, projects, keyboard, capacity, hostMonitor, kontord = kontordSentence(null) }: {
+  lookup?: LookupProps; initialOffset?: number; onScroll?: (y: number) => void;
   state: OrganizationSettingsState; colors: Colors; entries: readonly DirectoryEntry[];
   sources: readonly ReadSourceSummary[]; sourceError: string | null; refresh: () => void;
   workspaces: readonly OrganizationWorkspace[];
@@ -38,7 +26,11 @@ export function OrganizationSettingsPage({ state, colors, entries, workspaces, s
   /** Opens the configured teams & templates browser; omitted when the host cannot navigate there. */
   onOpenTeams?: () => void;
   /** The Keyboard card, kept in its own settings document. */
+  projects?: ReactNode;
   keyboard?: ReactNode;
+  capacity?: ReactNode;
+  /** The Host monitor card, kept in its own host-scoped settings document. */
+  hostMonitor?: ReactNode;
   /** What kontor.status observed on this host; unknown when absent. */
   kontord?: string;
 }) {
@@ -49,14 +41,24 @@ export function OrganizationSettingsPage({ state, colors, entries, workspaces, s
   const [message, setMessage] = useState<string | null>(null);
   const values = draft?.values;
   const presentation = values ? organizationPresentation(values) : null;
-  const teamsFormats = teamsSourceBindings(sources).formats;
+
   // The source hook reports an error whenever it is offline or failed; without data or error it is still reading.
   const reading = !sourcesAvailable && sourceError === null;
   const plans = sources.filter((source) => source.kind === "plan");
   const update = (patch: Partial<OrganizationSettings>) => {
     if (draft) setDraft({ ...draft, values: { ...draft.values, ...patch } });
   };
-  return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 12, paddingBottom: 32, gap: 12, width: "100%", maxWidth: 820, alignSelf: "center" }}>
+  const scroller = useRef<ScrollView>(null);
+  const restore = useRef(initialOffset ?? 0);
+  return <ScrollView ref={scroller} scrollEventThrottle={100} onContentSizeChange={(_width, height) => {
+    if (restore.current && height > 0) {
+      scroller.current?.scrollTo({ y: restore.current, animated: false });
+      restore.current = 0;
+    }
+  }} onScrollBeginDrag={() => { restore.current = 0; }}
+    onScroll={event => { if (!restore.current) onScroll?.(Math.max(0, event.nativeEvent.contentOffset.y)); }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 12, paddingBottom: 32, gap: 12, width: "100%", maxWidth: 820, alignSelf: "center" }}>
+    {projects}
+    {capacity}
     <Card title="Presentation and associations" colors={colors}>
       <Copy colors={colors} muted small>Shared by every client of this host.{draft ? " Changes apply only after Save." : ""}</Copy>
       {/* Saved and not editing: the revision is in the summary's label; any other state is shown. */}
@@ -116,29 +118,14 @@ export function OrganizationSettingsPage({ state, colors, entries, workspaces, s
       </> : null}
     </Card>
     {keyboard}
+    {hostMonitor}
     <Card title="Configured sources" colors={colors}>
       <View testID="settings-catalog-note"><Disclosure small label="Read-only · configured on the server" colors={colors}><Copy colors={colors} muted small>{catalogNote(kontord)}</Copy></Disclosure></View>
-      {sourceError || reading ? <Copy colors={colors}>{sourceError ?? "Reading configured sources…"}</Copy> : null}
-      {!sources.length && sourcesAvailable ? <Copy colors={colors}>No sources are configured on this host.</Copy> : null}
-      {SOURCE_GROUPS.filter(([kind]) => sources.some((source) => source.kind === kind)).map(([kind, heading]) => <View key={kind} style={{ gap: 6 }}>
-        <Copy colors={colors} muted small>{heading} ({sources.filter((source) => source.kind === kind).length})</Copy>
-        {sources.filter((source) => source.kind === kind).map((source) => {
-          if (!teamsFormats[source.id]) return reads[source.id] ? <SourceDetails key={source.id} read={reads[source.id]!} colors={colors} summary={sourceSummary(reads[source.id]!, colors)} /> : <Copy key={source.id} colors={colors}>{source.title} · Not read · observed time Unknown</Copy>;
-          const snapshot = teamsSnapshots[source.id];
-          const error = teamsErrors[source.id];
-          const status = snapshot?.status ?? (error ? "unavailable" : "Not read");
-          const stale = snapshot && (!sourcesAvailable || error) ? " · retained snapshot stale" : "";
-          // One line per source; the configuration state, read time, observed time and activation are in Source details and the label.
-          const state = `${snapshot?.configurationState ?? teamsFormats[source.id]}`;
-          const times = `Read ${snapshot?.readAt ?? "Not captured"} · observed time Unknown · activation: ${snapshot?.activation ?? "not-attested"}`;
-          return <View key={source.id} style={{ gap: 2 }}>
-            <Text selectable accessibilityLabel={`${source.title} · ${status}${stale} · ${state}. ${times}`} style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}>{source.title}{status === "ready" && !stale ? "" : ` · ${status}`}{stale}</Text>
-            {snapshot ? null : <Copy colors={colors} muted small>{times}</Copy>}
-            {error ? <Copy colors={colors}>Adapter request failed: {error}</Copy> : null}
-            {snapshot ? <TeamsSnapshotDetails snapshot={snapshot} colors={colors} notes={<><Copy colors={colors}>{source.title} · {status}{stale} · {state}</Copy><Copy colors={colors}>{times}</Copy></>} /> : null}
-          </View>;
-        })}
-      </View>)}
+      {reading ? <Copy colors={colors}>Reading configured sources…</Copy> : null}
+      {sourceError && sourceError !== "No read sources configured on this host." ? <Copy colors={colors}>{sourcesAvailable ? "Catalog reported a problem. Coverage may be incomplete." : "Configured sources unavailable. Retained reads are stale."}</Copy> : null}
+      {!sources.length && sourcesAvailable && (!sourceError || sourceError === "No read sources configured on this host.") ? <Copy colors={colors}>No sources are configured on this host.</Copy> : null}
+      {sources.length ? <SourceLookup {...lookup} colors={colors} sources={sources} reads={reads} teamsSnapshots={teamsSnapshots}
+        teamsErrors={teamsErrors} sourcesAvailable={sourcesAvailable} /> : null}
       <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
         <Action colors={colors} label="Refresh source reads" icon="RefreshCw" iconOnly onPress={refresh} />
         {onOpenTeams ? <Action colors={colors} label="Browse configured teams & templates" onPress={onOpenTeams} /> : null}

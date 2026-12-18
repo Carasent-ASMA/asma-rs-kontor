@@ -20,7 +20,7 @@ workspace = true
 # store, a runtime or an adapter here would make interpreting policy depend on
 # the control plane being up, and a second copy of this crate anywhere else
 # would be a second answer to the same question.
-kontor-core = { path = "../kontor-core", version = "=0.2.1" }
+kontor-core = { path = "../kontor-core", version = "=0.3.0" }
 serde = { workspace = true }
 serde_yaml_ng = { workspace = true }
 thiserror = { workspace = true }

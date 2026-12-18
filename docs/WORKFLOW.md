@@ -5,14 +5,31 @@ to a project that adopts the Kontor workflow pack. Terms are defined once in
 [`GLOSSARY.md`](GLOSSARY.md); principles are in [`PRINCIPLES.md`](PRINCIPLES.md).
 Kontor decisions are recorded in [`decisions/`](decisions/README.md).
 
-The workflow is one method with two orchestration surfaces. The surface decides
-who coordinates; it does not change the roles, phases, gates, evidence or
-closeout rules.
+The human team decides what to delegate and which decisions to reserve.
+[Delegation levels](GLOSSARY.md#delegation-levels) describe that agreement.
+The orchestration surface determines how the project applies it. Both
+surfaces use the same roles, gates, evidence and closeout rules.
 
-| Surface | Plan field | Who coordinates | What it guarantees |
+| Surface | Plan field | Who coordinates | How checks run |
 | --- | --- | --- | --- |
-| **Paseo-direct** (default) | `orchestration: paseo` | A coordinator seat through the plan, the tracker, the project CLI and the runtime | The full method, checked by procedure and evidence |
-| **Kontor-governed** (opt-in) | `orchestration: kontor` | `kontord`, with the same coordinator roles around it | The full method, enforced deterministically by the daemon |
+| **Paseo-direct** (default) | `orchestration: paseo` | The coordinator uses Paseo, the tracker and the project CLI | The coordinator runs the project's checks and records evidence. |
+| **Kontor-governed** (opt-in) | `orchestration: kontor` | The coordinator works through `kontord` | The daemon evaluates admission and completion against pinned policy for the governed epic. |
+
+The written surface spellings are defined once in the consuming project's
+orchestration configuration — in ASMA, `config/orchestration/orchestration.yml`,
+`orchestration_surface` block — and this pack reuses those spellings without
+redefining divergent ones ([GLOSSARY.md](GLOSSARY.md#orchestration-surface-spellings)).
+New or explicitly amended plans write the plan field `orchestration: paseo` or
+`orchestration: kontor`, the matching plan marker `Orchestration: paseo` or
+`Orchestration: kontor`, and the tracker label: none for Paseo-direct,
+`orchestration-kontor` for Kontor-governed. The legacy field values
+`paseo-direct` and `kontor-governed`, the legacy marker
+`Orchestration: kontor-governed` and the legacy tracker label
+`kontor-governed` are accepted on read only, during a dual-accept window;
+writers write only the canonical forms above. The window ends only after a
+tracker sweep proves that no epic still carries the legacy label — as of
+2026-12-10, root verified zero such epics in ASMA Jira. That is as-of
+evidence, not a permanent fact.
 
 `workflow: kontor | free` is independent of the surface. `workflow: free` keeps
 the safety floor and any named workflow piece, and drops the remaining
@@ -28,8 +45,9 @@ combination.
 - **Paseo-direct** runs the workflow without a daemon. `kontord` unavailability
   never blocks it.
 - **Kontor-governed** runs the workflow through `kontord`. An epic is governed
-  only when the plan states the governed surface and the tracker epic carries
-  the matching governance marker.
+  only when the plan states `orchestration: kontor` and `Orchestration: kontor`
+  and the tracker epic carries the `orchestration-kontor` label (legacy
+  spellings accepted on read only, as above).
 
 In prose, write **Kontor** for the method, **Kontor-governed** for the surface,
 and **`kontord`** for the daemon. The shared value `kontor` appears in two plan
@@ -69,9 +87,118 @@ readback. In both cases, a self-description in chat changes neither.
 
 ## 3. Kickoff to closeout
 
+### Start with the outcome
+
+The human team can describe a goal in everyday language at any level.
+Use the smallest workflow that can deliver it safely. Ask for an outcome
+or a consequential decision when needed. Resolve routine details from
+the project and its evidence.
+
+When asked “Can you do this with our setup?”, explain what can proceed,
+what you verified, what remains unknown and what is missing. Name the
+smallest next step, who can take it and the check that will confirm it.
+If a capability is unavailable, offer a feasible narrower path. Keep
+unapproved spending, access changes and installation out of that path.
+
+### After the human team says go
+
+A clear request to proceed supplies direction within the authority already
+available. Use existing project decisions and defaults. If something
+material is missing, ask one focused question with a recommendation.
+A fresh confirmation of the same decision adds no authority.
+
+- **Continue.** Admit ready work within capacity. Move through implementation,
+  testing, correction, independent review and the authorized delivery steps.
+  Record routine progress without turning each update into a request.
+- **Recover.** Check the last confirmed effect before a retry. Resume the
+  original session when safe. Use eligible fallback or a verified takeover
+  where configured and authorized. Preserve one writer, the approved scope
+  and reviewer independence. Respect recovery budgets and stop conditions.
+- **Wait or escalate.** Record a temporary blocker and its resumption trigger.
+  Continue unaffected work and resume when the trigger is verified. If safe
+  recovery is exhausted or a decision belongs to the human team, bring the
+  evidence, options and recommendation. Keep existing approval gates intact.
+
+These are the [coordination rules](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/epic-orchestration/references/autonomous-tpm-operation.md#one-coordination-turn).
+Check supervision and recovery support before promising unattended operation.
+
+### Manual assistance
+
+At **L0** the human team directs each step. In the Kontor plugin,
+**New chat** on the Adam desk starts an ad hoc LSA. The LSA can inspect
+evidence, design a fix, challenge an assumption or check a revision within
+its role. A fleet selection or fallback changes which model serves the
+role. The role's authority stays the same. An
+authorized caller can request [read-only advice](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/epic-orchestration/references/paseo-direct-native-placement.md#advisor-sessions)
+when the project supports the consultation. Apply the chosen procedure’s
+rules, keep advice separate from approval and return the decision to the
+human team. A question alone starts no implementation. L0 never changes
+the plan’s `workflow` field or removes the safety floor.
+
+### From conversation to ticket
+
+**Use judgment about the next step.** Levels describe the work and have
+no hard boundaries. If the human team has already requested implementation,
+the LSA can move from L0 to L1 on its own when delegation is more efficient
+and the outcome, scope, permissions and checks are clear. No separate
+approval of a level is needed. Identify the delivery owner and use the
+required ticket, placement and admission process. If the request was only
+to explore, return findings. If authority or intent is unclear, ask about
+that particular decision.
+
+**Conversational delivery (L1)** starts with a question. The human team and
+the AI lead architect (LSA) explore the problem, compare options and agree on
+an observable result. Discussion alone leaves implementation undecided.
+
+1. **Confirm the request.** When the human team asks for implementation,
+   capture the outcome, limits and decisions that need to come back. For
+   example, “Add a test for older phones. Ask before changing the API.”
+2. **Find the owner.** Check for an existing ticket and confirm whether an
+   active epic owns the outcome. The authorized lead reuses or creates the
+   issue. If an epic already has an LSA, hand the design to that lead and confirm
+   receipt. A matching title alone cannot establish ownership.
+3. **Record the plan at the right scale.** For a standalone ticket, the
+   description can hold the goal, scope, dependencies, risks, checks and
+   acceptance criteria. Keep planned checks separate from observed results.
+   For work under an active epic, the epic coordinator owns delivery and
+   the ticket links to its entry in the current plan. Carry the decisions into
+   the handoff so the human team can continue without repeating the discussion.
+4. **Deliver and verify.** The lead selects the required roles and eligible
+   fleet routes. The implementer tests the change. Independent QA checks the
+   revision, returns defects for correction and verifies the fix. Apply the
+   review, release and evidence rules for that work. Permission to implement
+   alone leaves release authority unchanged.
+
+**Keep coordination proportional.** The LSA owns the design. A lead with
+delivery authority coordinates the work. In a basic ticket workspace the
+software engineer implements and QA independently verifies the submitted
+change. No additional LSA is required per ticket. An epic's coordinator
+(Adam in the TPM role) routes its work and calls for architecture advice
+as needed.
+
+**Parallel work can fit one ticket.** Independent investigations or checks
+may overlap if the work profile, capacity and prerequisites permit. Keep
+concurrent writers isolated. QA's final verdict waits for the exact
+revision. One ticket keeps one outcome and one workspace. Separately
+acceptable outcomes trigger a scope decision.
+
+On Paseo-direct, the Tickets desk accepts a ticket with no parent epic or a
+completed parent. An active parent keeps its ticket in the epic workspace.
+Creating an issue alone starts no work. Follow the
+[task content contract](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/tracker-linked-creation/SKILL.md#task-content-contract)
+and the [Tickets desk procedure](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/epic-orchestration/references/tickets-desk.md).
+
+If the test uncovers a need to change the API, pause the affected work.
+Bring the human team evidence, options and a recommendation. Record the
+decision to widen the ticket, split the work or plan an epic. Other ready
+work can continue. **Planned delivery (L2)** gives related tasks a shared
+plan for dependencies, integration and acceptance.
+
 ### 3.1 Readiness
 
-Before work is admitted:
+For a standalone ticket, check the owning issue, agreed scope, access,
+dependencies and verification before admission. Use its description as the
+record when there is no separate plan. For an epic, apply these checks:
 
 1. Read the repository entry file, the owning plan and the project
    configuration.
@@ -88,8 +215,8 @@ A hold at kickoff carries the same four fields as every other hold (§5).
 
 ### 3.2 Plan and graph
 
-The plan is the durable authority for scope, dependencies, waves, gates and
-closeout. Keep one plan-revision writer. Tasks are sized by outcome, not by
+For an epic, the plan is the durable authority for scope, dependencies,
+waves, gates and closeout. Keep one plan-revision writer. Tasks are sized by outcome, not by
 file edit or commit. A dependency edge names a real input; a wave is a launch
 set, never a unit of deliverable scope.
 
@@ -109,10 +236,22 @@ capacity limits, and with an exclusive checkout per concurrent writer. A
 worktree is checkout isolation, not a seat. Colliding tasks either serialize or
 prove isolated paths before launch.
 
-On Paseo-direct, the coordinator places an epic workspace and one ticket
+For a Paseo-direct epic, the coordinator places an epic workspace and one ticket
 workspace per task, according to the project's placement procedure. On a
 Kontor-governed epic, `kontord` renders placement from the pinned definition;
 do not place or rename by hand.
+
+At admission, SWE runs a dry-run in its admitted checkout to prove that
+required gate evidence can be produced before spending a review round. SWE
+checks the exact verification commands, the required tools, and minimum
+credential availability without inspecting or disclosing secrets. SWE records
+each expected artifact, its destination storage path, and its intended reader,
+and runs a safe, authorized, non-destructive check proving each artifact can be
+produced at that destination and read by that reader. Never overwrite existing
+evidence, never inspect credentials, and never infer readiness from command
+exit alone. Missing, denied, or unproven readiness holds handoff and review
+spend with the exact prerequisite, its owner, and the needed remedy, and adds
+no new mechanism, permission, grant, or unowned install.
 
 ### 3.4 Delivery
 
@@ -128,6 +267,32 @@ A delivery seat:
 Message delivery is pending communication until acknowledged. Acknowledgement
 without prerequisite evidence is not a passing gate.
 
+**Release installation boundary.** Installation is denied by default. Only the
+delivery SWE assigned to the release may install or activate a reviewed
+artifact when the operator explicitly authorizes that release or an approved
+workflow grants that action. An existing authorized release operation must
+support the requested action; approval must be independently verified, and
+missing authority is logged, never assumed. Verify the artifact digest, target,
+required checks, runtime permission and recovery procedure before acting. Record
+the intended change before acting, verify the installed artifact and effective
+behavior afterward, and reconcile the recorded identity before any retry after
+an uncertain outcome. The grant applies only to the named operation and target.
+No release grant authorizes scheduler changes. Separately governed scheduler
+duties stay with their owning workflow outside any release grant. Never install
+Git hooks, alter the shared push guard or install missing development
+dependencies under a release grant. PR desk work, including fixes, remains read-only for
+installation. Every blocked attempt records the issue, revision or digest,
+intended target, step, reason, observed effects, evidence reference, owner,
+lift condition and review date in the owning issue or plan under the existing
+[hold](#5-holds) and [gap ledger](#6-the-gap-ledger) process. Redact secrets. A
+seat with no tracker write passes the redacted record to the owning authorized
+writer and claims persistence only after readback; if the writer is unavailable,
+report the unsaved record without claiming persistence. The common rule in
+[seat-cards](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/seat-cards/SKILL.md#common-tool-boundary)
+and each role card are policy instructions, not runtime enforcement; the
+runtime's actual permissions, identity and target checks still apply. Release
+authority stays workflow policy, not kernel logic.
+
 ### 3.5 Review and gates
 
 Every task passes the gates its work profile requires. A review has three
@@ -137,13 +302,44 @@ properties:
    contrasting vendors where the project requires it.
 2. **Read-only findings.** Review seats inspect and report; they do not edit the
    change or write scheduler truth.
-3. **Sealed findings.** Reviewers record findings before seeing each other's,
-   and the judge aggregates by a declared rule after both are complete.
+3. **Sealed findings.** Where a profile requires multiple reviewers, they record
+   findings before seeing each other's; its judge aggregates by the declared
+   rule after every required independent result is available.
+
+PR merge acceptance follows the [PR-review profile](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/pr-review/SKILL.md):
+Simple/Medium use one independent reviewer; Complex uses two reviewers and a
+JUDGE with distinct vendors, plus risk specialists. The reviewing side owns
+corrections through SWE commits to the original PR branch and independent delta
+verification. A qualified PR may merge automatically within existing grants.
+This changes no task/epic gates, completion committees, rejection counters or
+closeout requirements. PR acceptance is not a task or epic completion verdict.
 
 A QA rejection is **rework** against the same fix owner and the same rejected
 criterion. An epic-level completion rejection is **remediation**: the LSA
 designs a bounded repair and the TPM dispatches it. A rejection counter is not
 reset by renaming a seat, starting another run or replaying old evidence.
+
+A second rejection by the same gate parks the work. Keep the parked gate, the
+same independent gate, retained provenance, history, all failed findings, and
+all rejection and retry counters intact. Preserve selected workflow reviewer
+eligibility and any explicit original-signer requirement under existing policy.
+Where existing policy does not require the same named person, allow only an
+already authorized independent successor under the existing successor contract,
+and never revive a parked run. Before any authorized send to the project's
+existing bounded advisor disposition route, write one durable record tied to
+the parked decision and artifact revision. Reconcile uncertain delivery before
+acting, and reuse that same record on replay so at most one disposition runs
+per parked episode. Only a qualified and authorized existing route may run.
+Advice grants nothing. It cannot approve a gate, waive a finding, reset a
+counter, or supply missing authority. Only fresh evidence addressing the
+rejected findings on a verified revision can return the work to the same
+independent gate under existing or explicit authority. If that bounded route is
+unavailable, unqualified, or unauthorized, routing stays procedural only and
+the original gate stays parked. When no safe authorized path exists, escalate
+once with one actionable human brief naming the missing evidence, the owner,
+the decision needed, and the resume trigger. This rule adds no new mechanism,
+profile, permission, or grant, and gate measurement stays with its existing
+owner.
 
 ### 3.6 Completion
 
@@ -158,9 +354,8 @@ only through its selected completion profile:
    inventory, summary, notification and archive, as the profile requires.
 
 A non-compliant verdict is not waived. A committee cannot grant itself missing
-authority. A second rejection by the same gate parks the work; recovery is
-bounded and ends with a prepared human decision when no safe authorized path
-exists.
+authority. Parked work after repeated gate rejection follows
+[review and gates](#35-review-and-gates).
 
 ### 3.7 Closeout
 

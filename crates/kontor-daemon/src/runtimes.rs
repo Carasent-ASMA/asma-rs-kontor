@@ -30,15 +30,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kontor_api::state::RuntimeRegistry;
+use kontor_catalog::native::NativeCensusSource;
 use kontor_core::id::{
     ExternalId, ExternalName, MiniProjectId, RoleSlotId, RuntimeKindKey, TaskId, TopologyNodeId,
 };
 use kontor_core::spec::SeatAutonomy;
+use kontor_fleet::FleetSnapshot;
 use kontor_runtime::adapter::RuntimeAdapter;
 use kontor_runtime::workspace::WorkspaceRoot;
 use kontor_runtime_paseo::adapter::{
     PaseoAdapter, PaseoCheckpoint, PaseoConfig, PaseoExecutionScope, PaseoTaskScope,
 };
+use kontor_runtime_paseo::census::{PaseoCensus, PaseoCensusConfig};
 use kontor_runtime_paseo::client::PaseoLiveTransport;
 use kontor_runtime_paseo::mcp::PaseoMcpHttp;
 use kontor_runtime_paseo::posture::PermissionAllowance;
@@ -393,15 +396,27 @@ pub fn read(state_root: &Path) -> Result<RuntimeSettings, FleetError> {
         }
         Err(source) => return Err(FleetError::Io { source }),
     };
+    parse(&bytes)
+}
+
+/// Parse one fleet description from its exact bytes.
+///
+/// Split from [`read`] so an operation that holds the document already — and
+/// must judge it before rewriting it — applies the same named refusals and the
+/// same generation check rather than a second, drifting copy of them.
+///
+/// # Errors
+/// As [`read`], for bytes that are present but not a document this build wrote.
+pub fn parse(bytes: &[u8]) -> Result<RuntimeSettings, FleetError> {
     // Named refusals first, and deliberately before the generation check: an
     // operator who wrote `family: "ao"` needs to be told that this build does not
     // run AO, not that their document is from another generation. Both are true;
     // only one tells them what to do.
-    if let Some(family) = deferred_family(&bytes) {
+    if let Some(family) = deferred_family(bytes) {
         return Err(FleetError::UnsupportedFamily { family });
     }
     let settings: RuntimeSettings =
-        serde_json::from_slice(&bytes).map_err(|_| FleetError::Malformed)?;
+        serde_json::from_slice(bytes).map_err(|_| FleetError::Malformed)?;
     if !READABLE_SCHEMAS.contains(&settings.schema_version) {
         return Err(FleetError::Malformed);
     }
@@ -459,12 +474,13 @@ fn deferred_family(bytes: &[u8]) -> Option<&'static str> {
 pub fn build_registry(
     settings: &RuntimeSettings,
     seat_mcp: Option<&SeatMcp>,
+    fleet: Option<&FleetSnapshot>,
 ) -> Result<RuntimeRegistry, FleetError> {
     let mut registry = RuntimeRegistry::new();
     let mut claimed: BTreeSet<RuntimeKindKey> = BTreeSet::new();
     for setting in &settings.runtimes {
         let (family, adapter) = match setting {
-            RuntimeSetting::Paseo(paseo) => compose_paseo(paseo, seat_mcp)?,
+            RuntimeSetting::Paseo(paseo) => compose_paseo(paseo, seat_mcp, fleet)?,
         };
         if !claimed.insert(family.clone()) {
             return Err(FleetError::DuplicateFamily {
@@ -520,10 +536,63 @@ pub fn zerosub_transport(settings: &RuntimeSettings) -> Option<PaseoLiveTranspor
     })
 }
 
+/// The stable identity of one Paseo runtime instance.
+///
+/// The endpoint, not the daemon's per-boot `serverId`, is the instance: the
+/// native ids survive a daemon restart, so a census that keyed them by boot
+/// would create a second identity for every session after every restart.
+#[must_use]
+pub fn native_runtime_instance(endpoint: &str) -> String {
+    format!("paseo:{}", endpoint.trim().trim_end_matches('/'))
+}
+
+/// Compose the read-only native census sources this fleet configures.
+///
+/// Every distinct Paseo endpoint is one runtime instance. A second configured
+/// plane pointing at the same endpoint is the same instance, so it is deduped
+/// rather than read twice. The census gets its own persistent client id
+/// (`<plane>-census`), which is deliberately not the governance adapter's and
+/// not the ZeroSub poller's: the daemon keys a resumable session on it, and a
+/// shared identity would couple the census to an unrelated reconnect.
+///
+/// Composition failure is logged and skipped. The native census is
+/// observational; a malformed source must not stop governed scheduling, and a
+/// missing source is visible as `never_collected` rather than as an empty
+/// directory.
+#[must_use]
+pub fn native_census_sources(settings: &RuntimeSettings) -> Vec<Arc<dyn NativeCensusSource>> {
+    let mut seen = BTreeSet::new();
+    let mut sources: Vec<Arc<dyn NativeCensusSource>> = Vec::new();
+    for setting in &settings.runtimes {
+        let RuntimeSetting::Paseo(paseo) = setting;
+        if !seen.insert(paseo.endpoint.clone()) {
+            continue;
+        }
+        let config = PaseoCensusConfig::new(
+            native_runtime_instance(&paseo.endpoint),
+            paseo.executable.clone(),
+            SecretString::from(paseo.host_target.clone()),
+            paseo.endpoint.clone(),
+            format!("{}-census", paseo.client_id),
+            paseo.timeout_seconds,
+        );
+        match PaseoCensus::new(config) {
+            Ok(census) => sources.push(Arc::new(census)),
+            Err(error) => tracing::warn!(
+                detail = %error,
+                endpoint = %paseo.endpoint,
+                "the native census source could not be composed"
+            ),
+        }
+    }
+    sources
+}
+
 /// Build one Paseo execution plane.
 fn compose_paseo(
     setting: &PaseoSetting,
     seat_mcp: Option<&SeatMcp>,
+    fleet: Option<&FleetSnapshot>,
 ) -> Result<(RuntimeKindKey, Arc<dyn RuntimeAdapter>), FleetError> {
     let refuse = |rule: &'static str| FleetError::Invalid {
         family: setting.runtime_kind.clone(),
@@ -599,7 +668,16 @@ fn compose_paseo(
         fallback
             .validate()
             .map_err(|_| refuse("provider_fallbacks model route"))?;
-        if !crate::applications::model_route_is_catalogued(fallback, None) {
+        let listed = fleet.map_or_else(
+            || {
+                crate::applications::model_route_is_catalogued(
+                    fallback,
+                    crate::applications::CatalogAuthority::CompiledOnly,
+                )
+            },
+            |snapshot| snapshot.lists_family_route(fallback),
+        );
+        if !listed {
             return Err(refuse("provider_fallbacks model route"));
         }
     }
@@ -718,7 +796,7 @@ mod tests {
         let settings = read(directory.path()).expect("an absent file is not a failure");
         assert!(settings.runtimes.is_empty());
         assert!(
-            build_registry(&settings, None)
+            build_registry(&settings, None, None)
                 .expect("an empty fleet composes")
                 .families()
                 .next()
@@ -732,7 +810,7 @@ mod tests {
             schema_version: RUNTIMES_SCHEMA,
             runtimes: vec![paseo("paseo.agent")],
         };
-        let registry = build_registry(&settings, None).expect("the lane composes");
+        let registry = build_registry(&settings, None, None).expect("the lane composes");
         let families: Vec<String> = registry.families().map(ToString::to_string).collect();
         assert_eq!(families, vec!["paseo.agent".to_owned()]);
         assert!(
@@ -772,7 +850,7 @@ mod tests {
             runtimes: vec![RuntimeSetting::Paseo(setting)],
         };
         assert!(
-            build_registry(&settings, None).is_ok(),
+            build_registry(&settings, None, None).is_ok(),
             "a named adoption composes"
         );
 
@@ -787,7 +865,7 @@ mod tests {
             runtimes: vec![RuntimeSetting::Paseo(broken)],
         };
         assert!(
-            build_registry(&settings, None).is_err(),
+            build_registry(&settings, None, None).is_err(),
             "an unparseable topology node id is a configuration error"
         );
     }
@@ -800,7 +878,7 @@ mod tests {
         };
         assert!(
             matches!(
-                build_registry(&settings, None),
+                build_registry(&settings, None, None),
                 Err(FleetError::DuplicateFamily { .. })
             ),
             "the second would otherwise silently replace the first"
@@ -820,8 +898,8 @@ mod tests {
                 }
             })],
         };
-        let error =
-            build_registry(&settings, None).expect_err("a worktree root that is not absolute");
+        let error = build_registry(&settings, None, None)
+            .expect_err("a worktree root that is not absolute");
         let rendered = error.to_string();
         assert!(
             rendered.contains("canonical_worktree_cwd"),
@@ -849,7 +927,7 @@ mod tests {
             runtimes: vec![RuntimeSetting::Paseo(setting)],
         };
 
-        let error = build_registry(&settings, None)
+        let error = build_registry(&settings, None, None)
             .expect_err("a Jira key is not a durable Kontor MiniProjectId");
         assert!(
             matches!(
@@ -865,6 +943,17 @@ mod tests {
 
     #[test]
     fn a_runtime_fallback_cannot_bypass_the_governed_model_catalog() {
+        let fleet = |model: &str| {
+            FleetSnapshot::parse_policy(&format!(
+                "schema_version: 2\n\
+                 domains:\n  open: {{ provider: opencode, accounts: [opencode-test] }}\n\
+                 models:\n  selected: {{ domain: open, id: {model}, vendor: synthetic, efforts: [max] }}\n\
+                 chains: {{}}\n\
+                 bindings: {{}}\n"
+            ))
+            .expect("the selected fleet is valid")
+        };
+        let selected = fleet("synthetic/allowed");
         for model in ["deepseek/deepseek-v4-pro", "vendor/unknown-model"] {
             let RuntimeSetting::Paseo(mut setting) = paseo("paseo.agent");
             setting.provider_fallbacks.insert(
@@ -880,7 +969,7 @@ mod tests {
                 runtimes: vec![RuntimeSetting::Paseo(setting)],
             };
 
-            let error = build_registry(&settings, None)
+            let error = build_registry(&settings, None, Some(&selected))
                 .expect_err("a runtime-only model route must fail closed");
             assert!(
                 matches!(
@@ -893,11 +982,37 @@ mod tests {
                 "the refusal names the governed field without echoing it: {error:?}"
             );
         }
+
+        let RuntimeSetting::Paseo(mut setting) = paseo("paseo.agent");
+        setting.provider_fallbacks.insert(
+            "codex".to_owned(),
+            kontor_core::spec::ModelRung {
+                provider: kontor_core::spec::ProviderRef("opencode".to_owned()),
+                model: kontor_core::spec::ModelRef("synthetic/allowed".to_owned()),
+                effort: Some(kontor_core::spec::EffortLevel::Max),
+            },
+        );
+        let mut settings = RuntimeSettings {
+            schema_version: RUNTIMES_SCHEMA,
+            runtimes: vec![RuntimeSetting::Paseo(setting)],
+        };
+        build_registry(&settings, None, Some(&selected))
+            .expect("the selected fleet admits its listed fallback");
+
+        let named_by_data = fleet("deepseek/deepseek-v4-pro");
+        let RuntimeSetting::Paseo(setting) = &mut settings.runtimes[0];
+        setting
+            .provider_fallbacks
+            .get_mut("codex")
+            .expect("the fallback exists")
+            .model = kontor_core::spec::ModelRef("deepseek/deepseek-v4-pro".to_owned());
+        build_registry(&settings, None, Some(&named_by_data))
+            .expect("model names carry no authority outside selected fleet data");
     }
 
     #[test]
     fn fable_upgrade_preserves_frozen_routes_and_accepts_the_current_release() {
-        for provider in ["claude", "claude-work", "claude-personal"] {
+        for provider in ["claude", "claude-b", "claude-a"] {
             for model in ["claude-fable-5", "claude-fable-5-1"] {
                 let RuntimeSetting::Paseo(mut setting) = paseo("paseo.agent");
                 setting.provider_fallbacks.insert(
@@ -912,7 +1027,7 @@ mod tests {
                     schema_version: RUNTIMES_SCHEMA,
                     runtimes: vec![RuntimeSetting::Paseo(setting)],
                 };
-                build_registry(&settings, None).expect("current and frozen routes load");
+                build_registry(&settings, None, None).expect("current and frozen routes load");
             }
         }
     }
@@ -963,7 +1078,8 @@ mod tests {
             schema_version: RUNTIMES_SCHEMA,
             runtimes: vec![RuntimeSetting::Paseo(setting)],
         };
-        let registry = build_registry(&settings, None).expect("the complete Paseo plane composes");
+        let registry =
+            build_registry(&settings, None, None).expect("the complete Paseo plane composes");
         assert!(
             registry
                 .get(&RuntimeKindKey::parse("paseo.agent").expect("a valid key"))
@@ -1161,7 +1277,7 @@ mod tests {
             setting.task_scopes = scopes;
             assert!(
                 matches!(
-                    compose_paseo(&setting, None),
+                    compose_paseo(&setting, None, None),
                     Err(FleetError::Invalid {
                         rule: "task_scopes permission_overrides",
                         ..
@@ -1196,7 +1312,7 @@ mod tests {
             let RuntimeSetting::Paseo(mut setting) = paseo("paseo.agent");
             setting.task_scopes = scopes;
             assert!(
-                compose_paseo(&setting, None).is_ok(),
+                compose_paseo(&setting, None, None).is_ok(),
                 "`{accepted}` is a floor member and is a legitimate exception"
             );
         }
@@ -1220,7 +1336,7 @@ mod tests {
         setting.task_scopes = refused;
         assert!(
             matches!(
-                compose_paseo(&setting, None),
+                compose_paseo(&setting, None, None),
                 Err(FleetError::Invalid {
                     rule: "task_scopes permission_overrides",
                     ..
@@ -1243,8 +1359,48 @@ mod tests {
         let RuntimeSetting::Paseo(mut setting) = paseo("paseo.agent");
         setting.task_scopes = named;
         assert!(
-            compose_paseo(&setting, None).is_ok(),
+            compose_paseo(&setting, None, None).is_ok(),
             "a named pattern is a legitimate, bounded exception"
+        );
+    }
+
+    #[test]
+    fn the_native_census_connection_is_distinct_and_endpoint_scoped() {
+        let settings = RuntimeSettings {
+            schema_version: RUNTIMES_SCHEMA,
+            runtimes: vec![paseo("paseo.agent")],
+        };
+        let sources = native_census_sources(&settings);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].client_id(), "kontor-mini-1-census");
+        assert_ne!(
+            sources[0].client_id(),
+            "kontor-mini-1",
+            "the census must not borrow the governance adapter's resumable identity"
+        );
+        assert_eq!(
+            sources[0].runtime_instance(),
+            native_runtime_instance("ws://127.0.0.1:6767/ws")
+        );
+        assert!(
+            sources[0]
+                .runtime_instance()
+                .starts_with("paseo:ws://127.0.0.1:6767/ws")
+        );
+        assert_eq!(
+            native_runtime_instance("  ws://127.0.0.1:6767/ws/  "),
+            "paseo:ws://127.0.0.1:6767/ws",
+            "the runtime identity normalizes surrounding whitespace and a trailing slash"
+        );
+
+        let deduped = RuntimeSettings {
+            schema_version: RUNTIMES_SCHEMA,
+            runtimes: vec![paseo("paseo.agent"), paseo("paseo.agent-2")],
+        };
+        assert_eq!(
+            native_census_sources(&deduped).len(),
+            1,
+            "two planes on one endpoint are one native instance"
         );
     }
 

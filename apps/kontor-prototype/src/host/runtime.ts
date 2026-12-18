@@ -1,13 +1,23 @@
+import { fixtureFolder } from "./projects";
+import { tokenomicsRpc } from "../fixtures/tokenomics";
+import { capacityFixture } from "../fixtures/ai-capacity";
+import type { CapacityScope } from "../../../paseo-plugin/shared/ai-capacity";
 import type { PaseoApi } from "@getpaseo/client";
 import { DEFAULT_ORGANIZATION_SETTINGS, organizationSettingsSchema, type OrganizationSettings } from "../../../paseo-plugin/shared/organization";
 import { DEFAULT_KEYBOARD_SETTINGS, keyboardSettingsSchema, type KeyboardSettings } from "../../../paseo-plugin/shared/keyboard";
-import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, roleSessions, scrollSessions, timeSessions, WORKSPACES, type FixtureSession } from "../fixtures/sessions";
+import { DEFAULT_HOST_MONITOR_SETTINGS, hostMonitorSettingsSchema, type HostMonitorSettings } from "../../../paseo-plugin/shared/host-monitor-settings";
+import { baseSessions, deskSessions, DESK_PROJECTS, DESK_WORKSPACES, longSessions, roleSessions, scrollSessions, timeSessions, WORKSPACES, type FixtureSession } from "../fixtures/sessions";
 import { modelUsageSessions } from "../fixtures/model-usage";
 import { lifecycleSessions } from "../fixtures/lifecycle";
 import { recoverySessions } from "../fixtures/recovery";
 import { fixtureLifecycle } from "./session-lifecycle";
-import { fixtureCreate } from "./session-create";
-import { integrationSessions } from "../fixtures/integration";
+import { fixtureCreate, fixtureDesk } from "./session-create";
+import { fixtureNavigator } from "./session-navigator";
+import { fixtureTakeover, isTakeoverSimMode } from "./session-takeover";
+import { integrationSessions, SYNTHETIC_RECORDED_TOTALS, SYNTHETIC_TOTALS } from "../fixtures/integration";
+import { capturedFixture } from "../fixtures/captured";
+import { recentStorageKey } from "../../../paseo-plugin/client/recent-sessions";
+import { deskFixture, sourceFixtures } from "../fixtures/supervision";
 import { SOURCE_READS } from "../fixtures/sources";
 import { responsibilityFixture } from "../fixtures/responsibility";
 import { SCENARIOS, type Scenario } from "../scenarios";
@@ -18,11 +28,16 @@ import { logHostEvent } from "./event-log";
  * configured sources and plugin settings live in this page's memory. Nothing
  * here opens a network connection; a reload resets everything.
  */
-export const HOST_ID = "srv_prototype";
-export const HOST_LABEL = "Prototype host";
+const personal = new URLSearchParams(window.location.search).get("host") === "personal";
+export const HOST_ID = personal ? "srv_personal" : "srv_prototype";
+export const HOST_LABEL = personal ? "Personal host" : "Prototype host";
 
 const params = new URLSearchParams(window.location.search);
 export const scenario: Scenario = SCENARIOS.find((value) => value.id === params.get("scenario")) ?? SCENARIOS[0]!;
+/** SIMULATED outcome switches: `takeoverSim` overrides the scenario's, `clipboard=denied` refuses copies, `create=pending` holds an unsettled creation. */
+const takeoverSim = isTakeoverSimMode(params.get("takeoverSim")) ? params.get("takeoverSim") as Scenario["takeoverSim"] : scenario.takeoverSim;
+const switches = [takeoverSim && takeoverSim !== "success" ? `takeoverSim=${takeoverSim}` : null, params.get("clipboard") === "denied" ? "clipboard=denied" : null, params.get("create") === "pending" ? "create=pending" : null].filter(Boolean);
+if (switches.length) logHostEvent("simulated.switch", `SIMULATED outcomes: ${switches.join(", ")}`);
 
 type HostStatus = "idle" | "connecting" | "online" | "offline" | "error";
 let hostStatus: HostStatus = "online";
@@ -40,7 +55,14 @@ export function subscribeHost(listener: () => void): () => void {
 // Sessions ------------------------------------------------------------------
 
 const sessions = new Map<string, FixtureSession>();
-const inventory = { none: () => [], large: scrollSessions, roles: roleSessions, times: timeSessions, base: baseSessions, usage: modelUsageSessions, desks: deskSessions, lifecycle: lifecycleSessions, integration: integrationSessions, recovery: recoverySessions }[scenario.inventory];
+const captured = scenario.inventory === "captured" ? capturedFixture() : null;
+if (scenario.inventory === "captured") {
+  logHostEvent(captured ? "captured.loaded" : "captured.missing", captured ? `${captured.sessions.length} sessions captured ${captured.provenance.capturedAt}; Last visited order simulated` : "No local capture: set KONTOR_PROTOTYPE_FIXTURE; the host is empty");
+  // A reload resets the simulated Last visited order, like every other fixture.
+  try { globalThis.localStorage?.setItem(recentStorageKey(HOST_ID), JSON.stringify({ clearedAt: null, visits: captured?.visits ?? [] })); } catch { /* storage refused: Last visited starts empty */ }
+}
+const inventory = { none: () => [], large: scrollSessions, long: longSessions, roles: roleSessions, times: timeSessions, base: baseSessions, usage: modelUsageSessions, desks: deskSessions, lifecycle: lifecycleSessions, integration: integrationSessions, recovery: recoverySessions,
+  captured: (): FixtureSession[] => captured?.sessions ?? [] }[scenario.inventory];
 for (const value of inventory()) sessions.set(value.agent.id, value);
 
 type Observer = { snapshot?: (value: unknown) => void; update?: (message: unknown) => void; error?: (error: unknown) => void };
@@ -50,14 +72,18 @@ export function fixtureSessions(): FixtureSession[] {
   return [...sessions.values()];
 }
 
+/** Stores a row and streams it like an agent_update. */
+function upsert(row: FixtureSession): void {
+  sessions.set(row.agent.id, row);
+  for (const observer of observers) observer.update?.({ type: "agent_update", payload: { kind: "upsert", agent: row.agent, project: row.project } });
+}
+
 /** Applies a simulated native change and streams it like an agent_update. */
 export function simulateUpdate(agentId: string, patch: Partial<FixtureSession["agent"]>, note: string): void {
   const current = sessions.get(agentId);
   if (!current) return;
-  const next: FixtureSession = { ...current, agent: { ...current.agent, ...patch, updatedAt: new Date().toISOString() } };
-  sessions.set(agentId, next);
   logHostEvent("simulated.update", `${agentId}: ${note}`);
-  for (const observer of observers) observer.update?.({ type: "agent_update", payload: { kind: "upsert", agent: next.agent, project: next.project } });
+  upsert({ ...current, agent: { ...current.agent, ...patch, updatedAt: new Date().toISOString() } });
 }
 
 function listAgents(options: { filter?: { includeArchived?: boolean }; page?: { limit?: number; cursor?: string }; subscribe?: object } = {}) {
@@ -73,7 +99,7 @@ function listAgents(options: { filter?: { includeArchived?: boolean }; page?: { 
   const result: Record<string, unknown> = {
     requestId: `req_${Date.now()}`,
     entries: page.map((value) => ({ agent: value.agent, project: value.project })),
-    pageInfo: { hasMore, nextCursor: hasMore ? String(start + limit) : null },
+    pageInfo: { hasMore, nextCursor: hasMore ? String(start + limit) : null, totalCount: all.length },
   };
   if (options.subscribe) {
     let observer: Observer | null = null;
@@ -94,7 +120,7 @@ function listWorkspaces(options: { page?: { limit?: number; cursor?: string } } 
   if (hostStatus !== "online") return Promise.reject(new Error("Prototype host is offline (simulated)."));
   const limit = options.page?.limit ?? 200;
   const start = Number(options.page?.cursor ?? 0);
-  const rows = scenario.inventory === "none" ? [] : scenario.inventory === "desks" ? DESK_WORKSPACES : scenario.inventory === "integration" ? [...WORKSPACES, ...DESK_WORKSPACES] : WORKSPACES;
+  const rows = scenario.inventory === "none" ? [] : scenario.inventory === "captured" ? captured?.workspaces ?? [] : scenario.inventory === "desks" ? DESK_WORKSPACES : scenario.inventory === "integration" ? [...WORKSPACES, ...DESK_WORKSPACES] : WORKSPACES;
   const hasMore = start + limit < rows.length;
   return Promise.resolve({ requestId: `req_${Date.now()}`, entries: rows.slice(start, start + limit), pageInfo: { hasMore, nextCursor: hasMore ? String(start + limit) : null } });
 }
@@ -120,7 +146,8 @@ export const fakePaseo = refusingProxy("paseo", {
     const base = [...new Map(WORKSPACES.map(workspace => [workspace.projectId, { projectId: workspace.projectId,
       projectKey: workspace.projectId, projectDisplayName: workspace.projectDisplayName, projectCustomName: workspace.projectCustomName,
       projectRootPath: `/fixture/${workspace.projectId}`, projectKind: "non_git", projectCustomIconRevision: null, projectIconRevision: "automatic:none:v1" }])).values()];
-    return { requestId: "fixture-projects", projects: scenario.inventory === "none" ? [] : scenario.inventory === "desks" ? DESK_PROJECTS : scenario.inventory === "integration" ? [...base, ...DESK_PROJECTS] : base };
+    // The capture read no project names; its projects stay unnamed rather than invented.
+    return { requestId: "fixture-projects", projects: scenario.inventory === "none" || scenario.inventory === "captured" ? [] : scenario.inventory === "desks" ? DESK_PROJECTS : scenario.inventory === "integration" ? [...base, ...DESK_PROJECTS] : base };
   } }),
   agents: refusingProxy("paseo.agents", { list: listAgents }),
   workspaces: refusingProxy("paseo.workspaces", { list: listWorkspaces }),
@@ -128,33 +155,60 @@ export const fakePaseo = refusingProxy("paseo", {
 
 // Configured sources (plugin RPC) --------------------------------------------
 
+const largeCatalog = scenario.id === "source-health" || scenario.id === "source-stale";
+const reads = largeCatalog ? sourceFixtures() : scenario.sources ? SOURCE_READS : [];
 const lifecycleRpc = fixtureLifecycle(fixtureSessions, simulateUpdate);
-const createRpc = fixtureCreate(scenario.inventory === "integration" || scenario.inventory === "desks", (request, title) => {
+const navigator = fixtureNavigator(fixtureSessions, scenario.syntheticTotals === "recorded-child" ? SYNTHETIC_RECORDED_TOTALS : scenario.syntheticTotals ? SYNTHETIC_TOTALS : null);
+const takeover = fixtureTakeover({ get: fixtureSessions, update: simulateUpdate, navigator, mode: takeoverSim, add: (row) => { upsert(row); logHostEvent("simulated.update", `Created ${row.agent.id} in fixture memory only`); } });
+const NAVIGATOR_RPCS = new Set(["sessions.navigator-capabilities", "sessions.usage-totals", "sessions.summary-save", "sessions.summary-read", "sessions.summary-latest", "sessions.summary-attach"]);
+const createRpc = fixtureCreate(scenario.inventory === "integration" || scenario.inventory === "desks" || scenario.inventory === "captured", { add: (request, title, workspaceId, features) => {
   const id = `agt_fixture_create_${request.requestId}`;
   const seed = baseSessions()[0]!;
+  const workspaceName = request.start === "ad-hoc" ? "ADHOC" : request.role;
   const row: FixtureSession = { ...seed, agent: { ...seed.agent, id, title, status: "idle", requiresAttention: false, attentionReason: null,
-    workspaceId: request.workspaceId, cwd: "/fixture/prj_proof_adam", provider: request.provider, model: request.model,
+    workspaceId, cwd: fixtureDesk(request.projectId).cwd, provider: request.provider, model: request.model,
     effectiveThinkingOptionId: request.effort ?? undefined, currentModeId: request.modeId ?? undefined, archivedAt: null,
-    labels: { role: "LSA", scope: "ADHOC", "create.request": request.requestId }, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
-    project: { projectKey: "prj_proof_adam", projectName: "DESK • ADAM", workspaceName: "ADAM" } };
-  sessions.set(id, row);
-  for (const observer of observers) observer.update?.({ type: "agent_update", payload: { kind: "upsert", agent: row.agent, project: row.project } });
+    labels: { role: request.role, scope: request.issueKey ?? "ADHOC", "create.request": request.requestId }, ...(features ? { features } : {}), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
+    project: { projectKey: fixtureDesk(request.projectId).projectId, projectName: fixtureDesk(request.projectId).project, workspaceName } };
+  upsert(row);
   logHostEvent("simulated.update", `Created ${id} in fixture memory only`);
   return id;
-});
+}, read: (id) => sessions.get(id)?.agent }, navigator, params.get("create") === "pending");
 export async function invokeRpc(method: string, input: unknown): Promise<unknown> {
   await new Promise((resolve) => setTimeout(resolve, 60));
   if (hostStatus !== "online") throw new Error("Prototype host is offline (simulated).");
-  if (method === "sessions.create-options" || method === "sessions.create" || method === "sessions.create-check") return createRpc(method, input);
+  if (method === "projects.host") return params.get("mismatch") === "1" ? "srv_unrelated" : HOST_ID;
+  if (method === "projects.folder") return fixtureFolder(HOST_ID, input as Parameters<typeof fixtureFolder>[1]);
+  if (method.startsWith("capacity.")) {
+    const scope = input as CapacityScope;
+    if (scope.hostId !== HOST_ID || scenario.id !== "integrated-review") return { ...scope, status: "unavailable" };
+    return capacityFixture(method, scope, params.get("capacity"));
+  }
+  if (method === "sessions.create-options" || method === "sessions.create" || method === "sessions.create-check" || method === "sessions.create-features") return createRpc(method, input);
+  // Explicit fixture-only pending read: the real hook must keep missing counts unknown.
+  if (method === "sessions.usage-totals" && params.get("usage") === "pending") return new Promise(() => {});
+  if (NAVIGATOR_RPCS.has(method)) return navigator.invoke(method, input);
+  if (method.startsWith("sessions.takeover-")) return takeover.invoke(method, input);
   if (method.startsWith("sessions.")) return lifecycleRpc(method, input);
-  const reads = scenario.sources ? SOURCE_READS : [];
+  if (method === "pr-desk.read") {
+    const mode = params.get("desk") ?? "normal";
+    return scenario.id === "desk-review" && mode !== "missing" ? deskFixture(mode) : null;
+  }
+  if (largeCatalog && method === "teams.sources.read") throw new Error("Synthetic adapter failure");
   const catalog = { sources: reads.map((read) => read.source), diagnostics: [], registry: { path: "fixtures/workstreams.json", revision: "fixture-registry-1", workstreams: { kontor: { name: "Kontor" } }, desks: { review: { name: "Review desk" } }, diagnostics: [] } };
   switch (method) {
+    case "tokenomics.read":
+    case "tokenomics.export": {
+      if (scenario.tokenomicsSource !== "local") return tokenomicsRpc(method, input, scenario.id === "tokenomics-scroll");
+      const response = await fetch("/__kontor_tokenomics", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ method, input }), cache: "no-store" });
+      if (!response.ok) throw new Error("Local Tokenomics report read failed");
+      return response.json();
+    }
     case "sources.list":
       return catalog;
     case "sources.summaries":
       logHostEvent("sources.summaries", `${reads.length} metadata-only fixture reads`);
-      return { ...catalog, reads: Object.fromEntries(reads.map(read => [read.source.id, { ...read, content: null, graph: null, records: null }])) };
+      return { ...catalog, reads: Object.fromEntries(reads.filter(read => !largeCatalog || (read.source.id !== "sample-12" && read.source.id !== "operator")).map(read => [read.source.id, { ...read, content: null, graph: null, records: null }])) };
     case "responsibility.read":
       return responsibilityFixture();
     case "kontor.status":
@@ -226,6 +280,33 @@ export async function saveKeyboard(values: unknown, revision: string): Promise<b
   return true;
 }
 
+// The host monitor document is fixture memory only; it starts disabled and never reads host state.
+let hostMonitorValues: HostMonitorSettings = hostMonitorSettingsSchema.parse({ ...DEFAULT_HOST_MONITOR_SETTINGS });
+let hostMonitorRevision = 1;
+let hostMonitorSaving = false;
+const hostMonitorListeners = new Set<SettingsListener>();
+export function hostMonitorSnapshot() {
+  return { values: hostMonitorValues, revision: `rev-${hostMonitorRevision}`, saving: hostMonitorSaving };
+}
+export function subscribeHostMonitor(listener: SettingsListener): () => void {
+  hostMonitorListeners.add(listener);
+  return () => hostMonitorListeners.delete(listener);
+}
+export async function saveHostMonitor(values: unknown, revision: string): Promise<boolean> {
+  if (revision !== `rev-${hostMonitorRevision}`) return false;
+  const parsed = hostMonitorSettingsSchema.safeParse(values);
+  if (!parsed.success) return false;
+  hostMonitorSaving = true; for (const listener of hostMonitorListeners) listener();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  hostMonitorValues = parsed.data; hostMonitorRevision += 1; hostMonitorSaving = false;
+  logHostEvent("host-monitor.save", `rev-${hostMonitorRevision} · enabled ${parsed.data.enabled}`);
+  for (const listener of hostMonitorListeners) listener();
+  return true;
+}
+
+
+/** Read-only view of the simulated drafts, creation pins and takeovers, for review evidence; never exported by the plugin. */
+Object.assign(window, { __kontorNavigatorFixture: { inspect: navigator.inspect, takeover: takeover.inspect, seat: (id: string) => structuredClone(sessions.get(id)?.agent ?? null) } });
 
 /** Disposable fault injection for the availability prototype; never exported by the plugin. */
 Object.assign(window, { __kontorP1Fixtures: {

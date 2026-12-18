@@ -1,7 +1,9 @@
 # Kontor-governed epic orchestration
 
 Load this file only for an epic marked **Kontor-governed**: the tracker label
-`kontor-governed` plus the plan's `Orchestration: kontor-governed` (see the
+`orchestration-kontor` plus the plan's `Orchestration: kontor` (the legacy
+label `kontor-governed` and legacy marker
+`Orchestration: kontor-governed` are accepted on read only; see the
 [transition rule](orchestration-surface-transition.md#orchestration-surface-transition-rule)).
 The `kontord` steps, receipts, gates, scheduler, `operational_gap` records and
 recovery below apply to no other epic. The shared rules in

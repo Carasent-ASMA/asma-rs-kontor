@@ -5,7 +5,7 @@ import type { PaseoProject } from "@getpaseo/client";
 import { WorkspaceDescriptorPayloadSchema } from "@getpaseo/protocol/messages";
 import type { PluginHostSummary, PluginScreenProps } from "@getpaseo/plugin/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { DirectoryEntry } from "../client/session-directory";
+import { emptyDirectoryState, type DirectoryEntry, type DirectoryState } from "../client/session-directory";
 import type { CreateOutcome } from "../shared/session-create";
 import { readRecent } from "../client/recent-sessions";
 import { confirmedEpic } from "../client/page-data";
@@ -17,9 +17,17 @@ const model = vi.hoisted(() => ({
   workspaces: [] as import("@getpaseo/client").PaseoWorkspace[],
   slots: [] as unknown[], cursor: 0, entries: [] as DirectoryEntry[], sources: [] as ReadSourceSummary[], reads: {} as Record<string, SourceRead>, values: {} as object,
   hosts: [] as PluginHostSummary[], toastError: vi.fn(), toastShow: vi.fn(), copyText: vi.fn(async (_text: string) => {}), updates: 0,
+  directoryInputs: [] as Array<{ hostId: string; includeArchived: boolean }>, sourceCalls: 0,
+  /** This render's effects; `commit()` runs the ones whose dependencies changed, as React does. */
+  effects: [] as Array<{ effect: () => void | (() => void); deps?: readonly unknown[] }>,
+  directory: null as import("../client/session-directory").DirectoryState | null,
+  catalog: null as import("../shared/work-catalog").WorkCatalogRead | null,
   keyboardSave: vi.fn(async () => true),
+  hostMonitorSave: vi.fn(async () => true),
+  nativeRetry: vi.fn(),
   kontorStatus: null as import("../shared/kontor-status").KontorStatus | null,
   keyboard: { status: "loading" } as { status: "loading" } | { status: "ready"; values: { backShortcut: "off" | "cmd-backquote" } },
+  hostMonitor: { status: "loading" } as { status: "loading" },
   shortcut: null as null | { shortcut: string; web: boolean; root: { readonly current: unknown }; canGoBack: () => boolean; back: () => void },
   useState<T>(initial: T | (() => T)): [T, (next: T | ((previous: T) => T)) => void] {
     const index = this.cursor++;
@@ -31,24 +39,26 @@ vi.mock("react", async (original) => ({
   ...await original<typeof import("react")>(), useState: <T,>(initial: T | (() => T)) => model.useState(initial),
   useRef: <T,>(initial: T) => model.useState(() => ({ current: initial }))[0],
   useMemo: (factory: () => unknown) => factory(), useCallback: (callback: unknown) => callback,
-  useEffect: () => {},
+  useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => { model.effects.push({ effect, deps }); },
 }));
-vi.mock("react-native", () => ({
+vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
   Linking: { openURL: vi.fn(async () => {}) },
   SafeAreaView: "SafeAreaView", KeyboardAvoidingView: "KeyboardAvoidingView", ScrollView: "ScrollView", View: "View", Text: "Text", Pressable: "Pressable",
 }));
-vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts }));
+vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useRpc: () => async () => null }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({
   Modal: Object.assign(() => null, { Content: () => null }), ScrollView: "ScrollView", FlatList: "FlatList", TextInput: "TextInput", Icon: "Icon", useToast: () => ({ error: model.toastError, show: model.toastShow }),
   copyText: (text: string) => model.copyText(text),
 }));
-vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: { entries: model.entries, status: "ready", live: false, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: false }, refresh: () => {} }) }));
+vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: (input: { hostId: string; includeArchived: boolean }) => { model.directoryInputs.push(input); return { state: model.directory ?? { entries: model.entries, status: "ready", live: false, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: input.includeArchived, labelsComplete: true }, refresh: () => {}, retry: model.nativeRetry }; } }));
 vi.mock("../client/use-organization-settings", () => ({ useOrganizationSettings: () => ({ state: { status: "ready", values: model.values, saving: false, saveError: null }, save: async () => true }) }));
 vi.mock("../client/use-responsibility", () => ({ useResponsibility: () => null }));
 vi.mock("../client/use-kontor-status", () => ({ useKontorStatus: () => model.kontorStatus }));
-vi.mock("../client/use-read-sources", () => ({ useReadSources: () => ({ sources: model.sources, reads: model.reads, teamsSnapshots: {}, error: null, loading: false, available: true, demand: () => {} }) }));
+vi.mock("../client/use-work-catalog", () => ({ useWorkCatalog: () => ({ read: model.catalog, refresh: () => {} }) }));
+vi.mock("../client/use-read-sources", () => ({ useReadSources: () => { model.sourceCalls++; return { sources: model.sources, reads: model.reads, teamsSnapshots: {}, error: null, loading: false, available: true, demand: () => {} }; } }));
 vi.mock("../client/use-workspace-directory", () => ({ useWorkspaceDirectory: () => ({ entries: model.workspaces, error: null, readAt: null, projects: model.projects, projectError: null, projectsReadAt: null }) }));
 vi.mock("../client/use-keyboard-settings", () => ({ useKeyboardSettings: () => ({ state: model.keyboard, save: model.keyboardSave }) }));
+vi.mock("../client/use-host-monitor-settings", () => ({ useHostMonitorSettings: () => ({ state: model.hostMonitor, save: model.hostMonitorSave }) }));
 vi.mock("../client/keyboard-shortcuts", async (original) => ({
   ...await original<typeof import("../client/keyboard-shortcuts")>(),
   useBackShortcut: (shortcut: string, web: boolean, root: { readonly current: unknown }, canGoBack: () => boolean, back: () => void) => { model.shortcut = { shortcut, web, root, canGoBack, back }; },
@@ -57,6 +67,7 @@ vi.mock("../client/keyboard-shortcuts", async (original) => ({
 import { KontorScreen } from "../client/kontor-screen";
 import { DESTINATIONS, hostNavigation, navigate, NO_SCOPE, readRouteView, sessionScopeKey, type KontorRoute } from "../client/navigation-state";
 import { patchSessionView, readSessionView } from "../client/session-view-store";
+import type { SwitchView } from "../client/session-state-shortcuts";
 import { filterDirectoryEntries } from "../client/session-view";
 import type { BoardSessions } from "../client/board-sessions";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
@@ -64,15 +75,17 @@ import { sessionEntry } from "./session-fixtures";
 import { GraphPage } from "../client/graph-page";
 import { historicalPlanProgress } from "../client/page-data";
 import { AnchoredMenu, MenuItem } from "../client/anchored-menu";
+import { DisclosureChevron } from "../client/page-controls";
 import { SessionsScreen } from "../client/sessions-screen";
 import { NativeFreshnessPill } from "../client/native-freshness";
-import { Copy } from "../client/page-controls";
+import { KontordBanner } from "../client/kontord-banner";
 import { DEFAULT_PLAN_VIEW, type PlanView } from "../client/plan-reader";
 import { ReadOnlyPage } from "../client/read-only-pages";
 import { TeamsSourcePage } from "../client/teams-source-page";
 import { OrganizationSettingsPage } from "../client/organization-settings-page";
 import { KeyboardSettingsCard } from "../client/keyboard-settings-card";
-import { StartSwitchSheet, switchRows } from "../client/start-switch-sheet";
+import { StartSwitchSheet, switchList } from "../client/start-switch-sheet";
+import { handOffOpen, takeHandOff, withdrawHandOff } from "../client/session-actions";
 
 const actualGraph = canonicalGraphSchema.parse(JSON.parse(readFileSync(new URL("./fixtures/plan-graph-asma-8371.json", import.meta.url), "utf8")));
 const capturedHistory = jiraHistorySchema.parse(JSON.parse(readFileSync(new URL("./fixtures/jira-history.json", import.meta.url), "utf8")));
@@ -82,7 +95,7 @@ function elements(value: ReactNode): ReactElement<Record<string, unknown>>[] {
   return [value, ...elements(value.props.children as ReactNode)];
 }
 let sequence = 0;
-beforeEach(() => { model.projects = []; model.workspaces = []; vi.clearAllMocks(); model.slots = []; model.cursor = 0; model.updates = 0; model.values = DEFAULT_ORGANIZATION_SETTINGS; model.entries = [sessionEntry("native", { labels: { epic: "ASMA-1" } })]; model.sources = []; model.reads = {}; model.hosts = []; model.keyboard = { status: "loading" }; model.shortcut = null; model.kontorStatus = null; });
+beforeEach(() => { model.nativeRetry = vi.fn(); model.projects = []; model.workspaces = []; vi.clearAllMocks(); model.slots = []; model.cursor = 0; model.updates = 0; model.values = DEFAULT_ORGANIZATION_SETTINGS; model.entries = [sessionEntry("native", { labels: { epic: "ASMA-1" } })]; model.sources = []; model.reads = {}; model.hosts = []; model.keyboard = { status: "loading" }; model.shortcut = null; model.kontorStatus = null; model.directory = null; model.catalog = null; model.directoryInputs = []; model.sourceCalls = 0; model.effects = []; });
 /** Renders the header selector as the screen would, so its own semantics and style are visible. */
 function pickerField(picker: ReactElement<Record<string, unknown>>): ReactElement<Record<string, unknown>> {
   return (picker.type as (props: Record<string, unknown>) => ReactElement<Record<string, unknown>>)(picker.props);
@@ -96,19 +109,30 @@ function moreViews(menu: ReactElement<Record<string, unknown>> | undefined): str
   expect(items.every((item) => item.type === MenuItem)).toBe(true);
   return items.map((item) => String(item.props.label));
 }
-function mount(compact: boolean, initial?: Partial<KontorRoute>) {
-  const props: PluginScreenProps = { host: { id: `shell-${++sequence}`, label: "Host" }, layout: { compact, platform: "ios" }, params: {}, navigation: { openAgent: vi.fn(), openWorkspace: vi.fn(), openBrowser: vi.fn() },
+function mount(compact: boolean, initial?: Partial<KontorRoute>, at: { hostId?: string; params?: Record<string, string> } = {}) {
+  const props: PluginScreenProps = { host: { id: at.hostId ?? `shell-${++sequence}`, label: "Host" }, layout: { compact, platform: "ios" }, params: at.params ?? {}, navigation: { openAgent: vi.fn(), openWorkspace: vi.fn(), openBrowser: vi.fn() },
     theme: { colors: { surface0: "#fff", surface1: "#eee", surface2: "#ddd", foreground: "#111", foregroundMuted: "#555", border: "#aaa", accent: "#00f", accentForeground: "#fff", statusSuccess: "#080", statusWarning: "#850", statusDanger: "#b00" } } };
   if (initial) navigate(props.host.id, initial);
   const entry = KontorScreen(props);
   const component = entry.type as (props: PluginScreenProps) => ReactNode;
   let tree: ReactNode, drawn = 0;
-  const render = () => { model.cursor = 0; drawn = model.updates; tree = component(props); };
+  const committed: (readonly unknown[] | undefined)[] = [];
+  const render = () => { model.cursor = 0; model.effects = []; drawn = model.updates; tree = component(props); };
   render();
   return {
     props, render,
     /** Like React, draws again only when a state update was scheduled since the last render. */
     flush() { if (model.updates !== drawn) render(); },
+    /** Runs this render's effects whose dependencies changed since the last commit, then draws any update. */
+    commit() {
+      model.effects.forEach(({ effect, deps }, index) => {
+        const last = committed[index];
+        if (deps && last && deps.length === last.length && deps.every((dep, at) => Object.is(dep, last[at]))) return;
+        committed[index] = deps;
+        effect();
+      });
+      this.flush();
+    },
     action(label: string) { const action = elements(tree).find((element) => element.props.label === label); if (!action) throw new Error(`Missing action ${label}`); return action; },
     click(label: string) { const action = this.action(label); const press = action.props.onPress; expect(typeof press).toBe("function"); if (typeof press === "function") press(); render(); },
     elements() { return elements(tree); },
@@ -127,6 +151,15 @@ function mount(compact: boolean, initial?: Partial<KontorRoute>) {
     choices() { return this.menuItems().map((node) => String(node.props.accessibilityLabel)).filter((label) => label.startsWith("Plan: ")).map((label) => label.split(", ")[0]); },
   };
 }
+it("passes the native Retry action through the HostScreen directory facade", () => {
+  const screen = mount(false, { tab: "Sessions" });
+  const sessions = screen.elements().find((node) => node.type === SessionsScreen)!;
+  const directory = sessions.props.directory as { retry: () => void };
+  expect(directory.retry).toBe(model.nativeRetry);
+  directory.retry();
+  expect(model.nativeRetry).toHaveBeenCalledOnce();
+});
+
 describe("Kontor shell native actions", () => {
   it("offers a native desk with no workspaces or sessions and supplies it to Sessions", () => {
     model.projects = [{ projectId: "prj_empty", projectKey: "fixture:empty", projectDisplayName: "Desk", projectCustomName: "DESK • RESEARCH", projectRootPath: "/fixture/empty", projectKind: "non_git", projectCustomIconRevision: null, projectIconRevision: "automatic:none:v1" }];
@@ -139,6 +172,45 @@ describe("Kontor shell native actions", () => {
     const sessions = screen.elements().find((node) => node.type === SessionsScreen)!;
     expect(sessions.props.projects).toEqual([{ id: "prj_empty", name: "DESK • RESEARCH", root: "/fixture/empty" }, { id: "prj_1", name: "Project" }]);
     expect(sessions.props.workspaces).toEqual([]);
+  });
+
+  it("does not state an epic session count when catalog labels are unavailable", () => {
+    const asOf = "2026-10-25T06:14:01Z";
+    const source = (kind: "plan" | "jira" | "native") => ({ source: kind, state: "complete" as const, generation: 4, attemptedGeneration: 4, asOf, error: null, retryAt: null, coverage: [], conflicts: [], pendingVerification: 0 });
+    model.sources = [{ id: "history", title: "Historical Jira", kind: "jira", path: "/configured/history.json", projectId: null, epic: "ASMA-2", workstream: null, revisionKind: "working copy" }];
+    model.directory = { ...emptyDirectoryState(), entries: [], status: "error", live: false, lastUpdatedAt: null, inventoryComplete: false, error: "Paseo unavailable" };
+    model.catalog = {
+      mode: "catalog", checkedAt: asOf, sourceAsOf: asOf, error: null, snapshot: null,
+      view: { schemaVersion: 1, sources: [source("plan"), source("jira"), source("native")], entries: [], entriesTruncated: false },
+      native: { mode: "catalog", hostId: "host-a", runtimeInstance: "paseo:ws://127.0.0.1:6767/ws", checkedAt: asOf, error: null, snapshotSavedAt: null,
+        view: { runtimeInstance: "paseo:ws://127.0.0.1:6767/ws", generation: 4, asOf, source: "database", archiveScope: true, truncated: false,
+          projects: [], workspaces: [], sessions: [{ sessionId: "catalog", workspaceId: null, projectId: null, projectName: null, workspaceName: null, title: "Catalog session", provider: "codex", model: null, status: "idle", archivedAt: null, attentionReason: null, cwd: "/catalog", createdAt: null, updatedAt: asOf, lastUserMessageAt: null, parentSessionId: null, checkout: null }] } },
+    };
+    const screen = mount(false, { tab: "Sessions" });
+    screen.openPicker();
+    const epic = screen.menuItems().find((node) => node.props.label === "ASMA-2")!;
+    expect(String(epic.props.detail)).toContain("session count unknown");
+    expect(String(epic.props.detail)).not.toContain("0 sessions");
+  });
+
+  it("renders the shared catalog's exact native sessions when direct enumeration fails", () => {
+    const asOf = "2026-10-25T06:14:01Z";
+    const catalogSource = (source: "plan" | "jira" | "native") => ({ source, state: "complete" as const, generation: 4, attemptedGeneration: 4, asOf, error: null, retryAt: null, coverage: [], conflicts: [], pendingVerification: 0 });
+    model.directory = { ...emptyDirectoryState(), status: "error", live: false, lastUpdatedAt: null, error: "direct enumeration failed", staleReason: null, pages: 0, includeArchived: false, inventoryComplete: false };
+    model.catalog = {
+      mode: "catalog", checkedAt: "2026-10-25T09:00:00Z", sourceAsOf: asOf, view: { schemaVersion: 1, sources: [catalogSource("plan"), catalogSource("jira"), catalogSource("native")], entries: [], entriesTruncated: false }, error: null, snapshot: null,
+      native: {
+        mode: "catalog", hostId: "host-a", runtimeInstance: "paseo:ws://127.0.0.1:6767/ws", checkedAt: "2026-10-25T09:00:00Z", error: null, snapshotSavedAt: null,
+        view: {
+          runtimeInstance: "paseo:ws://127.0.0.1:6767/ws", generation: 4, asOf, source: "database", archiveScope: true, truncated: false, projects: [], workspaces: [],
+          sessions: [{ sessionId: "sess_catalog", workspaceId: null, projectId: null, projectName: "Catalog project", workspaceName: null, title: "Catalog session", provider: "codex", model: null, status: "idle", archivedAt: null, attentionReason: null, cwd: "/catalog", createdAt: null, updatedAt: null, lastUserMessageAt: null, parentSessionId: null, checkout: null }],
+        },
+      },
+    };
+    const screen = mount(true, { tab: "Sessions" });
+    const sessions = screen.elements().find((node) => node.type === SessionsScreen)!;
+    expect((sessions.props.directory as { state: DirectoryState }).state).toMatchObject({ source: "catalog", inventoryComplete: true, catalogGeneration: 4 });
+    expect((sessions.props.directory as { state: DirectoryState }).state.entries.map((entry) => [entry.id, entry.title])).toEqual([["sess_catalog", "Catalog session"]]);
   });
 
   it.each([true, false])("keeps the title bounded and the native project distinct from the epic in the accessible label (compact=%s)", (compact) => {
@@ -187,6 +259,21 @@ describe("Kontor shell native actions", () => {
     screen.openPicker("Source");
     expect(screen.menuItems().find((node) => node.props.label === "Source")?.props).toMatchObject({ accessibilityLabel: "Plan: Source, unconfirmed", detail: null });
   });
+  it("requests the full native archive scope while Sessions is active and reuses the one host directory", () => {
+    const screen = mount(true, { tab: "Overview" });
+    expect(model.directoryInputs.length).toBeGreaterThan(0);
+    expect(model.directoryInputs.every((input) => input.hostId === screen.props.host.id && input.includeArchived === false)).toBe(true);
+    const sources = model.sourceCalls;
+    screen.click("Sessions");
+    expect(model.directoryInputs.at(-1)).toMatchObject({ hostId: screen.props.host.id, includeArchived: true });
+    expect(model.directoryInputs.every((input) => input.hostId === screen.props.host.id)).toBe(true);
+    const sessions = screen.elements().find((node) => node.type === SessionsScreen)!;
+    expect(sessions.props.retirement).toMatchObject({ projections: expect.any(Map), receipts: { state: "idle" } });
+    expect((sessions.props.retirement as { projections: Map<string, unknown> }).projections.size).toBe(1);
+    expect(model.sourceCalls).toBe(sources + 1);
+    screen.click("Overview");
+    expect(model.directoryInputs.at(-1)).toMatchObject({ hostId: screen.props.host.id, includeArchived: false });
+  });
   it("forwards actual SDK host status to the shared native freshness pill", () => {
     const screen = mount(true);
     for (const status of ["idle", "connecting", "online", "offline", "error"] as const) {
@@ -194,19 +281,16 @@ describe("Kontor shell native actions", () => {
       expect(screen.elements().find((node) => node.type === NativeFreshnessPill)?.props.hostStatus).toBe(status);
     }
   });
-  it("shows kontord in one line off Sessions and gives the pages its sentence, apart from the native host status", () => {
-    const line = (screen: ReturnType<typeof mount>) => {
-      const row = screen.elements().find((node) => node.props.testID === "kontor-kontord-line");
-      return row ? elements(row).find((node) => node.type === Copy)?.props.children : undefined;
-    };
+  it("shows the kontord banner off Sessions and gives the pages its sentence, apart from the native host status", () => {
+    const line = (screen: ReturnType<typeof mount>) => screen.elements().find((node) => node.type === KontordBanner)?.props.status;
     // Each screen gets its own hook state.
     const fresh = (compact: boolean, route: Partial<KontorRoute>) => { model.slots = []; return mount(compact, route); };
     const unknown = fresh(false, { tab: "Overview" });
-    expect(line(unknown)).toBe("kontord on this host: unknown.");
+    expect(line(unknown)).toBeNull();
     model.kontorStatus = { observation: "ready", composition: "composed", checkedAt: new Date(0).toISOString() };
     const ready = fresh(false, { tab: "Overview" });
     model.hosts = [{ serverId: ready.props.host.id, label: "Host", status: "online" }]; ready.render();
-    expect(line(ready)).toBe(`kontord on this host: answering. Kontor adds its observer MCP to eligible new agents. Checked ${new Date(0).toLocaleTimeString()}.`);
+    expect(line(ready)).toEqual(model.kontorStatus);
     expect(ready.elements().find((node) => node.type === ReadOnlyPage)?.props.kontord).toBe("kontord on this host: answering.");
     expect(ready.elements().find((node) => node.type === NativeFreshnessPill)?.props.hostStatus).toBe("online");
     expect(fresh(true, { tab: "Settings" }).elements().find((node) => node.type === OrganizationSettingsPage)?.props.kontord).toBe("kontord on this host: answering.");
@@ -218,7 +302,8 @@ describe("Kontor shell native actions", () => {
     const screen = mount(false);
     expect(screen.action("Back").props.disabled).toBe(true);
     const route = { ...hostNavigation(screen.props.host.id).route };
-    screen.click("Overview");
+    expect(route.tab).toBe("Overview");
+    screen.click("Sessions");
     expect(screen.action("Back").props.disabled).toBe(false);
     screen.click("Back");
     expect(hostNavigation(screen.props.host.id).route).toEqual(route);
@@ -266,7 +351,7 @@ describe("Kontor shell native actions", () => {
   });
   it("resolves epic → Graph/Plan only for an exact unique catalog plan, and preserves Back", () => {
     model.sources = [{ id: "explicit", title: "Chosen source", kind: "plan", path: "/plans/explicit.md", projectId: null, epic: "ASMA-1", workstream: null, revisionKind: "working copy" }];
-    const screen = mount(true);
+    const screen = mount(true, { tab: "Sessions" });
     expect(screen.picker()!.props.label).toBe("All projects");
     const sessions = screen.elements().find((node) => node.type === SessionsScreen)!;
     expect(sessions.props.planSources).toEqual({ "ASMA-1": ["explicit"] });
@@ -462,7 +547,7 @@ describe("Kontor shell native actions", () => {
   it.each([true, false])("keeps native project and exact plan through every main view (compact=%s)", (compact) => {
     model.entries = [sessionEntry("one", { projectKey: "native-project", projectName: "Long native project name", labels: { epic: "ASMA-8539" } })];
     model.sources = [{ id: "plan", title: "Chosen plan", kind: "plan", path: "/configured/plan.md", projectId: "native-project", epic: "ASMA-8539", workstream: null, revisionKind: "working copy" }];
-    const screen = mount(compact);
+    const screen = mount(compact, { tab: "Sessions" });
     screen.openPicker("All projects"); screen.choose("Plan: Chosen plan");
     const chosen = { ...hostNavigation(screen.props.host.id).route };
     expect(pickerField(screen.picker()!).props.accessibilityLabel).toBe("Plan: Chosen plan. Epic sessions · ASMA-8539 · Project: Long native project name");
@@ -489,14 +574,14 @@ describe("Kontor shell native actions", () => {
     expect(hostNavigation(screen.props.host.id).route.tab).toBe("Board");
     expect(model.shortcut!.canGoBack()).toBe(true);
     model.shortcut!.back(); screen.flush();
-    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Sessions");
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Overview");
     expect(model.shortcut!.canGoBack()).toBe(false);
     // It closes an open menu like the Back button does.
     screen.click("Board"); screen.click("More");
     expect(screen.menu()).toBeDefined();
     model.shortcut!.back(); screen.flush();
     expect(screen.menu()).toBeUndefined();
-    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Sessions");
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Overview");
     model.keyboard = { status: "ready", values: { backShortcut: "off" } }; screen.render();
     expect(model.shortcut).toMatchObject({ shortcut: "off", web: true });
   });
@@ -547,6 +632,22 @@ describe("Kontor shell native actions", () => {
     (graph().props.onPlan as (sourceId: string, taskId?: string) => void)("plan-a"); screen.render();
     expect(page().props.planView).toMatchObject({ target: { taskId: "T3" } });
   });
+  it("restricts Settings plan navigation to this project and restores its lookup on Back", () => {
+    model.sources = ["a", "b"].map(id => ({ id, title: id, kind: "plan", path: id + ".md", projectId: id,
+      epic: "ASMA-1", workstream: null, revisionKind: "working copy" }));
+    model.reads = Object.fromEntries(model.sources.map(source => [source.id, { source, status: "ready", readAt: "", revision: "a".repeat(64),
+      modifiedAt: null, content: null, graph: null, records: null, diagnostics: [] }]));
+    const screen = mount(true, { tab: "Settings", projectId: "a" });
+    const lookup = () => (screen.elements().find(e => e.type === OrganizationSettingsPage)!.props as Parameters<typeof OrganizationSettingsPage>[0]).lookup!;
+    expect(lookup().planIds).toEqual(["a"]);
+    lookup().openPlan!("b"); screen.render();
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Settings");
+    lookup().onLookup!({ ...lookup().initialLookup!, query: "ASMA-1", selected: "a" });
+    lookup().openPlan!("a"); screen.render();
+    expect(hostNavigation(screen.props.host.id).route).toMatchObject({ tab: "Plan", projectId: "a", sourceId: "a", sourceRevision: "a".repeat(64) });
+    screen.click("Back");
+    expect(lookup().initialLookup).toMatchObject({ query: "ASMA-1", selected: "a" });
+  });
   it("opens configured teams from Settings with the configuration section expanded, and Back returns", () => {
     const screen = mount(true); screen.click("More"); screen.choose("Settings");
     const settings = screen.elements().find((element) => typeof element.props.onOpenTeams === "function")!;
@@ -592,17 +693,17 @@ describe("Kontor shell native actions", () => {
     expect(hostNavigation("independent-overview-host").route.sourceId).toBeNull();
     screen.openPicker("First plan"); screen.choose("All projects");
     expect((page().props.entries as DirectoryEntry[]).map((entry) => entry.id)).toEqual(["one", "two"]);
-    expect(screen.elements().filter((element) => element.props.tab === true)[0]?.props.icon).toBe("List");
   });
   it("reaches every destination on compact layouts through four tabs and an anchored More menu", () => {
     const screen = mount(true);
     const tabs = screen.elements().filter((element) => element.props.tab === true);
-    expect(tabs.map((element) => element.props.label)).toEqual(["Sessions", "Overview", "Plan", "Board"]);
+    expect(tabs.map((element) => element.props.label)).toEqual(["Overview", "Sessions", "Plan", "Board"]);
+    expect(tabs.map((element) => element.props.icon)).toEqual(["LayoutDashboard", "List", "BookOpen", "Columns3"]);
     expect(tabs.every((element) => element.props.stacked === true)).toBe(true);
     expect(screen.action("More").props).toMatchObject({ stacked: true, expanded: false, selected: false, accessibilityLabel: "More Kontor views" });
     expect(screen.action("More").props.tab).toBeUndefined();
     for (const tab of DESTINATIONS) {
-      if (["Sessions", "Overview", "Plan", "Board"].includes(tab)) { screen.click(tab); expect(screen.action("More").props.selected).toBe(false); }
+      if (["Overview", "Sessions", "Plan", "Board"].includes(tab)) { screen.click(tab); expect(screen.action("More").props.selected).toBe(false); }
       else {
         screen.click("More");
         expect(screen.action("More").props.expanded).toBe(true);
@@ -610,7 +711,7 @@ describe("Kontor shell native actions", () => {
         expect(screen.menu()!.props.dialog).toBeUndefined();
         expect(screen.menuItems().every((item) => item.props.tall === true)).toBe(true);
         const views = moreViews(screen.menu()), current = hostNavigation(screen.props.host.id).route.tab;
-        expect(views).toEqual(["Graph", "Delivery", "Decisions", "AI teams & sessions", "Activity", "Inbox", "Search", "Settings"]);
+        expect(views).toEqual(["Graph", "Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Activity", "Inbox", "Search", "Settings"]);
         // The page that is open stays marked inside the scrolling list.
         expect(screen.menuItems().filter((item) => item.props.selected === true).map((item) => item.props.label)).toEqual(views.includes(current) ? [current] : []);
         screen.choose(tab);
@@ -622,12 +723,13 @@ describe("Kontor shell native actions", () => {
   });
   it("keeps Graph and Delivery directly accessible on desktop with the remaining pages in an end-aligned More dropdown", () => {
     const screen = mount(false);
-    expect(screen.elements().filter((element) => element.props.tab === true).map((element) => element.props.label)).toEqual(["Sessions", "Overview", "Plan", "Board", "Graph", "Delivery"]);
-    expect(screen.action("More").props).toMatchObject({ trailing: "⌄", expanded: false });
+    expect(screen.elements().filter((element) => element.props.tab === true).map((element) => element.props.label)).toEqual(["Overview", "Sessions", "Plan", "Board", "Graph", "Delivery"]);
+    expect(screen.action("More").props).toMatchObject({ trailing: { type: DisclosureChevron, props: { open: false } }, expanded: false });
     screen.click("Graph"); expect(hostNavigation(screen.props.host.id).route.tab).toBe("Graph");
     screen.click("More");
+    expect(screen.action("More").props).toMatchObject({ trailing: { type: DisclosureChevron, props: { open: true } }, expanded: true });
     expect(screen.menu()!.props.placement).toEqual({ align: "end", width: 190 });
-    expect(moreViews(screen.menu())).toEqual(["Decisions", "AI teams & sessions", "Activity", "Inbox", "Search", "Settings"]);
+    expect(moreViews(screen.menu())).toEqual(["Tokenomics", "Decisions", "AI teams & sessions", "Activity", "Inbox", "Search", "Settings"]);
     screen.choose("Inbox"); expect(screen.action("More").props.selected).toBe(true);
     screen.click("More"); expect(screen.menuItems().find((item) => item.props.label === "Inbox")?.props.selected).toBe(true);
     screen.closeMenu();
@@ -702,7 +804,7 @@ describe("Kontor shell native actions", () => {
     model.sources = [history];
     model.reads = { history: { source: history, status: "ready", revision: capturedHistory.provenance.sha256, readAt: "2026-10-21T09:00:00Z", modifiedAt: null, content: null, graph: null, records: null, diagnostics: [], jiraHistory: capturedHistory } };
     model.entries = [sessionEntry("captured", { labels: { "asma.task": "ASMA-8541" } }), sessionEntry("uncaptured", { labels: { task: "ASMA-99999" } }), sessionEntry("conflict", { labels: { epic: "ASMA-1", task: "ASMA-8541" } })];
-    const screen = mount(false);
+    const screen = mount(false, { tab: "Sessions" });
     const directory = screen.elements().find(node => node.type === SessionsScreen)!.props.directory as { state: { entries: DirectoryEntry[] } };
     expect(directory.state.entries.map(confirmedEpic)).toEqual(["ASMA-8539", null, null]);
     screen.openPicker();
@@ -792,7 +894,54 @@ it("finds a graphless plan by its explicit workstream and shows exact Plan conte
   }
 });
 
+describe("Kontor re-entry", () => {
+  it.each([false, true])("opens Overview again without pinning the tab after entry (compact=%s)", (compact) => {
+    const params = { tab: "Overview", at: "1" };
+    const screen = mount(compact, { tab: "Sessions", projectId: "project" }, { params });
+    const state = hostNavigation(screen.props.host.id);
+    screen.commit();
+    expect(state.route).toMatchObject({ tab: "Overview", ...NO_SCOPE });
+    screen.click("Sessions");
+    screen.commit();
+    expect(state.route.tab).toBe("Sessions");
+    params.at = "2";
+    screen.render();
+    screen.commit();
+    expect(state.route.tab).toBe("Overview");
+    expect(screen.elements().some((node) => node.type === SessionsScreen)).toBe(false);
+  });
+
+  it("opens a bare screen on Overview after leaving Sessions", () => {
+    const screen = mount(false, { tab: "Sessions" });
+    screen.commit();
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Overview");
+    screen.click("Sessions");
+    screen.commit();
+    expect(hostNavigation(screen.props.host.id).route.tab).toBe("Sessions");
+  });
+
+  it("opens Overview from a switcher hand-off once, keeping the session list intact", () => {
+    const hostId = "reopen-overview";
+    const scope = sessionScopeKey(hostId, hostNavigation(hostId).route);
+    patchSessionView(scope, { query: "billing", status: "running" });
+    const target = handOffOpen(hostId, { kind: "overview" });
+    const screen = mount(false, { tab: "Sessions" }, { hostId, params: { target } });
+    screen.commit();
+    expect(hostNavigation(hostId).route.tab).toBe("Overview");
+    expect(takeHandOff(hostId, target)).toBeNull();
+    expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+    screen.click("Sessions");
+    screen.commit();
+    expect(readSessionView(scope)).toMatchObject({ query: "billing", status: "running" });
+    expect(hostNavigation(hostId).route.tab).toBe("Sessions");
+  });
+});
+
 describe("Start or switch entry", () => {
+  /** The open sheet's Open in Sessions action: Sessions with the switcher's view. */
+  const showView = (screen: ReturnType<typeof mount>, view: SwitchView) => {
+    (screen.elements().find((node) => node.type === StartSwitchSheet)!.props.onShowView as (view: SwitchView) => void)(view); screen.render();
+  };
   const created: CreateOutcome = { requestId: "00000000-0000-4000-8000-000000000001", state: "verified", title: "LSA • ADHOC • Fixture", agentId: "new-exact-id", workspaceId: "wks-adam",
     message: "Created and verified.", differences: [], persona: "supported", checkedAt: "2026-10-23" };
 
@@ -838,7 +987,7 @@ describe("Start or switch entry", () => {
     expect(screen.elements().some((node) => node.type === StartSwitchSheet)).toBe(false);
   });
 
-  it.each([true, false])("replaces seeded destination predicates with the sheet's exact non-archived matches (compact=%s)", (compact) => {
+  it.each([true, false])("replaces seeded destination predicates with the sheet's exact state and non-archived matches (compact=%s)", (compact) => {
     model.entries = Array.from({ length: 23 }, (_, index) => sessionEntry(`match-${index}`, { title: `Route review ${index}`, status: index % 2 ? "closed" : "error" }));
     model.entries.push(sessionEntry("archived-match", { title: "Route review archived", archivedAt: "2026-10-22" }), sessionEntry("other", { title: "Unrelated" }));
     const screen = mount(compact, { tab: "Board", projectId: "prj-unrelated", epicKey: "ASMA-1", sourceId: "unrelated-plan", sourceRevision: "old", originAgentId: "unrelated-origin" });
@@ -846,17 +995,17 @@ describe("Start or switch entry", () => {
     patchSessionView(scope, { query: "old query", status: "favorites", task: { jira: "ASMA-2", kontorId: null, label: "Unrelated task" },
       shortcut: "desk-unrelated", streams: ["unrelated-workstream"], epic: { kind: "known", key: "ASMA-2" }, work: "mine", assignment: "me", membership: "archived", includeArchived: true,
       layout: "flat", grouping: "role", sort: "title", sortDirection: "desc", advancedOpen: true, toolbarOpen: true, legendOpen: true, scrollOffset: 123, peek: { sessionId: "other", resultsOffset: 10 } });
-    const promised = switchRows(model.entries, "route review", Date.now(), { clearedAt: null, visits: [] });
-    expect(promised.total).toBe(23);
+    const promised = switchList(model.entries, "error", "route review", Date.now(), { clearedAt: null, visits: [] }, []);
+    expect(promised.total).toBe(12);
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    (screen.elements().find((node) => node.type === StartSwitchSheet)!.props.onShowAll as (query: string) => void)("route review"); screen.render();
+    showView(screen, { status: "error", query: "route review", membership: "sessions" });
     const route = hostNavigation(screen.props.host.id).route;
     expect(route).toMatchObject({ tab: "Sessions", ...NO_SCOPE });
     const view = readSessionView(sessionScopeKey(screen.props.host.id, route));
-    expect(view).toMatchObject({ query: "route review", task: null, status: "all", shortcut: null, streams: null, epic: null, work: "all", assignment: "any", membership: "sessions", includeArchived: false, scrollOffset: 0, peek: null });
+    expect(view).toMatchObject({ query: "route review", task: null, status: "error", shortcut: null, streams: null, epic: null, work: "mine", assignment: "any", membership: "sessions", includeArchived: false, scrollOffset: 0, peek: null });
     expect(view).toMatchObject({ layout: "flat", grouping: "role", sort: "title", sortDirection: "desc", advancedOpen: true, toolbarOpen: true, legendOpen: true });
     const matches = filterDirectoryEntries(model.entries, view);
-    expect(matches.map((entry) => entry.id)).toEqual(Array.from({ length: promised.total }, (_, index) => `match-${index}`));
+    expect(matches.map((entry) => entry.id)).toEqual(promised.rows.map((entry) => entry.id));
     expect(matches.every((entry) => entry.archivedAt === null)).toBe(true);
     expect(screen.elements().some((node) => node.type === StartSwitchSheet)).toBe(false);
   });
@@ -866,7 +1015,7 @@ describe("Start or switch entry", () => {
     const scope = sessionScopeKey(screen.props.host.id, { ...hostNavigation(screen.props.host.id).route, ...NO_SCOPE, tab: "Sessions" });
     patchSessionView(scope, { query: "", status: "all", work: "all", assignment: "any", membership: "sessions", includeArchived: true });
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    (screen.elements().find((node) => node.type === StartSwitchSheet)!.props.onShowAll as (query: string) => void)("route review"); screen.render();
+    showView(screen, { status: "all", query: "route review", membership: "sessions" });
     expect(readSessionView(scope)).toMatchObject({ query: "route review", status: "all", membership: "sessions", includeArchived: false });
   });
 
@@ -874,7 +1023,7 @@ describe("Start or switch entry", () => {
     const screen = mount(compact, { tab: "Sessions", ...NO_SCOPE });
     const previous = screen.elements().find((node) => node.type === SessionsScreen)!;
     screen.click(compact ? "Start or switch session" : "Start or switch");
-    (screen.elements().find((node) => node.type === StartSwitchSheet)!.props.onShowAll as (query: string) => void)("route review"); screen.render();
+    showView(screen, { status: "running", query: "route review", membership: "sessions" });
     const next = screen.elements().find((node) => node.type === SessionsScreen)!;
     expect(next.key).not.toBe(previous.key);
     expect(next.props.viewScope).toBe(previous.props.viewScope);
@@ -887,4 +1036,139 @@ describe("Start or switch entry", () => {
     screen.click("Start or switch session");
     expect(screen.elements().find((node) => node.type === StartSwitchSheet)!.props.canOpen).toBe(false);
   });
+});
+
+describe("composer popover hand-off", () => {
+  const created: CreateOutcome = { requestId: "00000000-0000-4000-8000-000000000002", state: "verified", title: "LSA • ADHOC • Popover", agentId: "popover-exact-id", workspaceId: "wks-adam",
+    message: "Created and verified.", differences: [], persona: "supported", checkedAt: "2026-10-25" };
+  /** The Kontor screen as `openScreen` draws it for a popover request: the key alone rides in the URL. */
+  const arrive = (hostId: string, target: string, initial: Partial<KontorRoute> = { tab: "Overview" }) => {
+    const screen = mount(false, initial, { hostId, params: { target } });
+    screen.commit();
+    return screen;
+  };
+  let host = "";
+  beforeEach(() => { withdrawHandOff(); host = `pop-${++sequence}`; });
+
+  it.each<SwitchView>([
+    { status: "running", query: "", membership: "sessions" },
+    { status: "activity", query: "route review", membership: "sessions" },
+    { status: "all", query: "route", membership: "archived" },
+  ])("opens $status in $membership once in this host's all-project Sessions, clearing stale refinements only", ({ status, query, membership }) => {
+    navigate(host, { tab: "Sessions", ...NO_SCOPE });
+    const scope = sessionScopeKey(host, hostNavigation(host).route);
+    patchSessionView(scope, { status: "recent", query: "old search", membership: "archived", includeArchived: true, streams: ["old"], assignment: "me",
+      layout: "flat", grouping: "role", sort: "title", sortDirection: "asc" });
+    const key = handOffOpen(host, { kind: "view", status, query, membership });
+    const screen = arrive(host, key, { tab: "Board", projectId: "other-project", epicKey: "ASMA-1" });
+    expect(hostNavigation(host).route).toMatchObject({ tab: "Sessions", ...NO_SCOPE });
+    expect(readSessionView(scope)).toMatchObject({ status, query, membership, includeArchived: membership === "archived", streams: null, assignment: "any", work: "mine",
+      layout: "flat", grouping: "role", sort: "title", sortDirection: "asc" });
+    expect(screen.elements().find(node => node.type === SessionsScreen)?.props.viewScope).toBe(scope);
+    expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+    screen.render(); screen.commit();
+    expect(readSessionView(scope).status).toBe(status);
+    expect(readRecent(host).record.visits).toEqual([]);
+  });
+
+  it("opens the exact host and session ID once; a re-render, a remount, Back or a StrictMode rerun replays nothing", () => {
+    const key = handOffOpen(host, { kind: "session", agentId: "native" });
+    const screen = arrive(host, key);
+    expect(screen.props.navigation!.openAgent).toHaveBeenCalledExactlyOnceWith({ agentId: "native", serverId: host });
+    expect(readRecent(host).record.visits.map((visit) => visit.id)).toEqual(["native"]);
+    screen.render(); screen.commit();
+    // The same URL drawn again: a remount after Back, or StrictMode's second mount.
+    model.slots = [];
+    const again = arrive(host, key);
+    expect(screen.props.navigation!.openAgent).toHaveBeenCalledTimes(1);
+    expect(again.props.navigation!.openAgent).not.toHaveBeenCalled();
+    expect(readRecent(host).record.visits.map((visit) => visit.id)).toEqual(["native"]);
+    expect(model.toastError).not.toHaveBeenCalled();
+  });
+
+  it("opens a newer request while the screen stays mounted", () => {
+    const screen = arrive(host, handOffOpen(host, { kind: "session", agentId: "native" }));
+    model.entries = [...model.entries, sessionEntry("second")];
+    screen.props.params = { target: handOffOpen(host, { kind: "session", agentId: "second" }) };
+    screen.render(); screen.commit();
+    expect(vi.mocked(screen.props.navigation!.openAgent).mock.calls).toEqual([[{ agentId: "native", serverId: host }], [{ agentId: "second", serverId: host }]]);
+  });
+
+  it("says nothing and opens nothing for a used, replaced, unknown or foreign key, and never consumes another host's request", () => {
+    const foreign = handOffOpen(`${host}-other`, { kind: "session", agentId: "native" });
+    const screen = arrive(host, "unknown-key");
+    expect(takeHandOff(`${host}-other`, foreign)).toEqual({ kind: "session", agentId: "native" });
+    model.slots = [];
+    const wrongHost = arrive(host, handOffOpen(`${host}-other`, { kind: "session", agentId: "native" }));
+    for (const drawn of [screen, wrongHost]) expect(drawn.props.navigation!.openAgent).not.toHaveBeenCalled();
+    expect(model.toastError).not.toHaveBeenCalled();
+    expect(readRecent(host).record.visits).toEqual([]);
+  });
+
+  it("names the host mismatch when a sidebar tile for another host reaches this screen, and consumes the request", () => {
+    model.hosts = [{ serverId: "main", label: "MAIN", status: "online" }, { serverId: "test", label: "TEST", status: "online" }];
+    const fabricated = mount(false, { tab: "Overview" }, { hostId: "main", params: { target: "not-a-request", handoffHost: "test" } });
+    fabricated.commit();
+    expect(model.toastError).not.toHaveBeenCalled();
+    const key = handOffOpen("test", { kind: "view", status: "running", query: "", membership: "sessions" });
+    model.slots = [];
+    const screen = mount(false, { tab: "Overview" }, { hostId: "main", params: { target: key, handoffHost: "test" } });
+    screen.commit();
+    expect(model.toastError).toHaveBeenCalledExactlyOnceWith("This Kontor sidebar shows TEST; the full Kontor screen opens on Host only. Use the sidebar rows for TEST, or open Kontor on Host.");
+    expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+    expect(takeHandOff("test", key)).toBeNull();
+    expect(readRecent("main").record.visits).toEqual([]);
+  });
+
+  it("does nothing without a request and leaves a pending one for its own screen", () => {
+    const key = handOffOpen(host, { kind: "session", agentId: "native" });
+    const screen = mount(false, { tab: "Overview" }, { hostId: host });
+    screen.commit();
+    expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+    expect(takeHandOff(host, key)).toEqual({ kind: "session", agentId: "native" });
+  });
+
+  it("toasts a refusal, records no visit and consumes the request so it cannot retry itself", () => {
+    const key = handOffOpen(host, { kind: "session", agentId: "gone" });
+    const screen = arrive(host, key);
+    expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+    expect(model.toastError).toHaveBeenCalledExactlyOnceWith("That session is no longer in the directory. Refresh the list and try again.");
+    expect(readRecent(host).record.visits).toEqual([]);
+    expect(takeHandOff(host, key)).toBeNull();
+  });
+
+  it("opens a created session by its readback ID, and a failed open keeps the created identity in the toast", () => {
+    const screen = arrive(host, handOffOpen(host, { kind: "created", outcome: created }));
+    expect(screen.props.navigation!.openAgent).toHaveBeenCalledExactlyOnceWith({ agentId: "popover-exact-id", serverId: host });
+    expect(readRecent(host).record.visits.map((visit) => visit.id)).toEqual(["popover-exact-id"]);
+    model.slots = [];
+    const failing = mount(false, { tab: "Overview" }, { hostId: `${host}-fail`, params: { target: handOffOpen(`${host}-fail`, { kind: "created", outcome: created }) } });
+    vi.mocked(failing.props.navigation!.openAgent).mockImplementation(() => { throw new Error("navigation failed"); });
+    failing.commit();
+    expect(model.toastError).toHaveBeenCalledExactlyOnceWith("Created “LSA • ADHOC • Popover” (session ID popover-exact-id). navigation failed");
+    expect(readRecent(`${host}-fail`).record.visits).toEqual([]);
+  });
+
+  it("leaves the screen's saved Sessions view and its Archived choice as they were when it opens a session", () => {
+    const initial = { tab: "Sessions" as const, ...NO_SCOPE };
+    navigate(host, initial);
+    const scope = sessionScopeKey(host, hostNavigation(host).route);
+    patchSessionView(scope, { query: "kept", membership: "archived", includeArchived: true, scrollOffset: 80 });
+    const before = readSessionView(scope);
+    const screen = arrive(host, handOffOpen(host, { kind: "session", agentId: "native" }), initial);
+    expect(screen.props.navigation!.openAgent).toHaveBeenCalledOnce();
+    expect(readSessionView(scope)).toEqual(before);
+    expect(hostNavigation(host).route).toMatchObject(initial);
+    expect(model.directoryInputs.every((input) => input.includeArchived)).toBe(true);
+  });
+});
+
+it("supplies capacity reads and session navigation only for the live host directory", () => {
+  const screen = mount(true, { tab: "Overview" });
+  const capacity = () => (screen.elements().find(node => node.type === ReadOnlyPage)!.props.capacity as ReactElement<Record<string, unknown>>).props;
+  expect(capacity()).toMatchObject({ hostId: screen.props.host.id, initialOpen: true, directory: [], onOpen: undefined });
+  model.directory = { ...emptyDirectoryState(false), live: true, entries: model.entries };
+  screen.render();
+  expect(capacity().directory).toMatchObject([{ id: "native" }]);
+  expect(typeof capacity().onOpen).toBe("function");
 });

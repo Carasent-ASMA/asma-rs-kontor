@@ -1,4 +1,5 @@
 import type { PaseoAgent } from "@getpaseo/client";
+import { modelFamily, modelVendor, modelWords } from "../shared/model-vendor";
 
 /** Native snapshot fields, copied with each directory update, never accumulated. */
 export type SessionTelemetry = Pick<PaseoAgent,
@@ -52,6 +53,59 @@ export function modelPresentation(entry: SessionUsageEntry) {
     model, source, configured, selection, route, short,
     label: model === null ? short : `${short} · ${qualifier}`,
   };
+}
+
+export { modelVendor } from "../shared/model-vendor";
+export type { Vendor } from "../shared/model-vendor";
+
+/**
+ * At most four characters: the variant's initial and its version ("gpt-6-astra" → "A6", "claude-opus-5-5" → "O5.5"),
+ * the family's mark and the variant's initial for a model with no version ("deepseek-flash" → "DSF"). A 1M-context
+ * variant drops the version's dot for an M ("claude-opus-4-8[1m]" → "O48M"); a model whose only variant is its size
+ * adds that size ("gemma-4-31b-it" → "G431"). Distinct models of one vendor differ; one model on several routes keeps
+ * one alias, and its route tells them apart. The full ID stays in the picker, Details and search.
+ */
+export function modelAlias(model: string | null): string {
+  if (!model) return "?";
+  const wide = /\[1m\]$/i.test(model);
+  const parts = modelWords(model.replace(/\[1m\]$/i, ""));
+  const size = (part: string) => /^a?\d+(\.\d+)?b$/.test(part);
+  // Dates and build numbers are not versions.
+  const version = parts.filter((part) => /^\d{1,3}(\.\d{1,3})*$/.test(part)).join(".");
+  const named = parts.filter((part) => !/^\d/.test(part) && !size(part) && !modelFamily(part));
+  const known = parts.find((part) => modelFamily(part));
+  const initial = (named[0] ?? known ?? parts[0] ?? "?")[0]!.toLocaleUpperCase();
+  const sized = !named.length ? parts.find((part) => /^\d+(\.\d+)?b$/.test(part))?.slice(0, -1).replace(".", "") ?? "" : "";
+  const alias = version ? wide ? `${initial}${version.replace(/\./g, "")}M` : `${initial}${version}${sized}`
+    : known ? `${modelFamily(known)![1]}${named.map((part) => part[0]!.toLocaleUpperCase()).join("")}` : (named[0] ?? "?").toLocaleUpperCase();
+  return alias.slice(0, 4).replace(/\.$/, "");
+}
+
+const EFFORTS: Record<string, string> = { minimal: "MIN", low: "L", medium: "M", high: "H", xhigh: "XH", max: "MAX" };
+
+/** "XH" for xhigh; an effort the table does not know keeps its first three letters. */
+export function effortShort(effort: string | null | undefined): string | null {
+  if (!effort) return null;
+  // The table's own entries only: an unknown effort such as `constructor` or `__proto__` keeps its documented
+  // fallback instead of reading an inherited Object.prototype member.
+  const key = effort.toLocaleLowerCase();
+  return Object.hasOwn(EFFORTS, key) ? EFFORTS[key]! : effort.slice(0, 3).toLocaleUpperCase();
+}
+
+const ROUTES: Record<string, string> = { codex: "Codex", claude: "Claude Code", opencode: "OpenCode", cursor: "Cursor", "glm-acp-agent": "GLM Agent", copilot: "Copilot" };
+
+/** The route a model runs through, as a subtitle: "via OpenCode". */
+export function routeLabel(provider: string, label?: string | null): string {
+  const known = Object.hasOwn(ROUTES, provider) ? ROUTES[provider]! : provider;
+  return `via ${label?.trim() || known}`;
+}
+
+/** The row's model line: the vendor of the model it reports, its alias, effort and the full ID for help. */
+export function rowModel(entry: SessionUsageEntry) {
+  const presentation = modelPresentation(entry);
+  const model = presentation.route?.model ?? presentation.model;
+  const effort = effortShort(entry.telemetry?.effectiveThinkingOptionId ?? entry.telemetry?.thinkingOptionId ?? entry.telemetry?.runtimeInfo?.thinkingOptionId ?? null);
+  return { vendor: modelVendor(model), alias: modelAlias(model), effort, full: model ?? "Model unknown", route: routeLabel(entry.telemetry?.runtimeInfo?.provider ?? entry.provider), source: presentation.source };
 }
 
 export function validTokenCount(value: unknown): value is number {

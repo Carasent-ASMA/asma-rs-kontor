@@ -44,21 +44,21 @@ function operationalClient(overrides: Record<string, unknown> = {}) {
     applyPromotion: vi.fn(async () => ({ quick_session_id: 'quick-1', epic_id: 'epic-2', receipt: RECEIPT })),
     projectCapacity: vi.fn(async () => ({ realm_id: 'realm-1', project_id: 'project-1', snapshot_cursor: 20, accounts: [], active_team_runs: 4, adaptive_streak: 2, adaptive_width: 5, mission_ceiling: 7, last_observation_id: 'observation-1', last_refusal: 'eighth run refused' })),
     providerQuotaStates: vi.fn(async () => [
-      { account_profile_id: 'codex-personal', provider: 'openai', state: 'exhausted', blocking: true, observed_at: '2026-09-04T10:00:00Z', resets_at: '2026-09-04T12:00:00Z', revision: 3, source: 'runtime_observation', windows: [{ kind: 'session', used_percent: 100, resets_at: '2026-09-04T12:00:00Z' }] },
-      { account_profile_id: 'codex-personal', provider: 'anthropic', state: 'available', blocking: false, observed_at: '2026-09-04T10:00:00Z', revision: 2, source: 'provider_report', windows: [] },
+      { account_profile_id: 'codex-a', provider: 'openai', state: 'exhausted', blocking: true, observed_at: '2026-09-04T10:00:00Z', resets_at: '2026-09-04T12:00:00Z', revision: 3, source: 'runtime_observation', windows: [{ kind: 'session', used_percent: 100, resets_at: '2026-09-04T12:00:00Z' }] },
+      { account_profile_id: 'codex-a', provider: 'anthropic', state: 'available', blocking: false, observed_at: '2026-09-04T10:00:00Z', revision: 2, source: 'provider_report', windows: [] },
     ]),
     seatQuotaStates: vi.fn(async () => [
       {
         agent_run_id: 'run-blocked', task_id: 'task-1', team_run_id: 'team-1', role_slot: 'implementer',
         runtime_binding_id: 'binding-1', runtime_kind: 'native.session', native_id: 'native-1', binding_generation: 2,
-        account_profile_id: 'codex-personal', lifecycle: 'blocked', observed_state: 'blocked',
+        account_profile_id: 'codex-a', lifecycle: 'blocked', observed_state: 'blocked',
         runtime_observation_cursor: 41, recovery_eligible: true, blocking_provider: 'openai',
         quota_provenance_id: 'quota-prov-1', providers: [{ provider: 'openai', quota: null }],
       },
       {
         agent_run_id: 'run-running', task_id: 'task-1', team_run_id: 'team-1', role_slot: 'reviewer',
         runtime_binding_id: 'binding-2', runtime_kind: 'native.session', native_id: 'native-2', binding_generation: 1,
-        account_profile_id: 'codex-personal', lifecycle: 'running', observed_state: 'running',
+        account_profile_id: 'codex-a', lifecycle: 'running', observed_state: 'running',
         runtime_observation_cursor: 42, recovery_eligible: false, providers: [{ provider: 'openai', quota: null }],
       },
     ]),
@@ -103,9 +103,27 @@ describe('<ProjectView>', () => {
     expect(screen.getByText('5')).toBeInTheDocument()
     expect(screen.getByText('7')).toBeInTheDocument()
     expect(screen.getByText(/separate native project/)).toBeInTheDocument()
+    expect(screen.getByText('desired: native.project')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'PSW' })).toHaveAttribute('aria-describedby')
     expect(screen.getAllByRole('tooltip').some((tooltip) => tooltip.textContent?.includes('Project Session Workspace'))).toBe(true)
     expect(screen.getAllByText(/Member count and protocol are not exposed/)).toHaveLength(2)
+  })
+
+  it('shows stored placement when the desired runtime is unconfigured', async () => {
+    const topology = await operationalClient().topology()
+    const client = operationalClient({
+      topology: vi.fn(async () => ({
+        ...topology,
+        nodes: topology.nodes.map((node) => ({
+          ...node,
+          desired_binding: { ...node.desired_binding, runtime_kind: null },
+        })),
+      })),
+    })
+    await open(client)
+    expect(screen.getByText('desired: runtime unconfigured')).toBeInTheDocument()
+    expect(screen.getByText('prj-1')).toBeInTheDocument()
+    expect(screen.queryByText('desired: native.project')).not.toBeInTheDocument()
   })
 
   it('keeps the server quota strip readable on a phone-width console', async () => {
@@ -117,7 +135,7 @@ describe('<ProjectView>', () => {
     expect(within(quota).getByText('anthropic')).toBeInTheDocument()
     expect(within(quota).getByText('launch blocked')).toBeInTheDocument()
     expect(within(quota).getByText(/session 100%/)).toBeInTheDocument()
-    expect(within(quota).getAllByText('codex-personal')).toHaveLength(1)
+    expect(within(quota).getAllByText('codex-a')).toHaveLength(1)
     const seats = screen.getByRole('list', { name: 'Live seat quota states' })
     expect(within(seats).getByText('implementer', { selector: 'strong' })).toBeInTheDocument()
     expect(within(seats).getByRole('button', { name: 'Recover seat implementer' })).toBeInTheDocument()

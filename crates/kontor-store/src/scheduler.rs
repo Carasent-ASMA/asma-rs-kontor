@@ -81,8 +81,8 @@ use std::collections::BTreeSet;
 use kontor_core::DomainError;
 use kontor_core::id::{
     AccountProfileId, AgentRunId, AggregateRevision, CanonicalDocument, CommandReceiptId,
-    ExternalId, ExternalName, IdempotencyKey, MiniProjectId, ModuleKey, ProjectId, ResourceLeaseId,
-    TaskId, TeamRunId, Timestamp,
+    ExecutionAuthorizationId, ExternalId, ExternalName, IdempotencyKey, MiniProjectId, ModuleKey,
+    ProjectId, ResourceLeaseId, TaskId, TeamRunId, Timestamp,
 };
 use kontor_core::receipt::{AggregateRef, CommandKind, CommandReceipt};
 use kontor_core::repository::{
@@ -92,6 +92,7 @@ use kontor_core::repository::{
 use kontor_core::state::TaskState;
 use kontor_core::{DomainResult, closed_enum};
 use kontor_policy::ModuleClaim;
+use kontor_scheduler::model::covering_authority;
 use kontor_scheduler::{
     AdmissionEventId, AdmittedCandidate, CapacityConfig, RejectionCode, RejectionEvidence,
 };
@@ -597,10 +598,11 @@ impl SqliteStore {
             admitted: AdmittedCandidate,
         }
 
-        let row: Option<(String, String)> = self
+        let mut statement = self
             .connection
-            .query_row(
-                "SELECT event.evidence, receipt.idempotency_key
+            .prepare(
+                "SELECT event.evidence, event.evidence_hash, receipt.idempotency_key,
+                        event.task_id, event.authorization_id
                  FROM scheduler_admission_events AS event
                  JOIN command_receipts AS receipt
                    ON receipt.project_id = event.project_id
@@ -609,23 +611,34 @@ impl SqliteStore {
                    AND event.decision = 'admitted'
                    AND event.team_run_id = ?2
                    AND event.agent_run_id = ?3",
-                params![
-                    project_id.to_string(),
-                    team_run_id.to_string(),
-                    agent_run_id.to_string()
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
             .map_err(backend)?;
-        row.map(|(evidence, launch_key)| {
-            let stored = from_json::<StoredAdmission>(&evidence)?;
-            Ok(RecoverableAdmission {
-                admitted: stored.admitted,
-                launch_key: IdempotencyKey::parse(&launch_key)?,
-            })
-        })
-        .transpose()
+        let mut rows = statement
+            .query(params![
+                project_id.to_string(),
+                team_run_id.to_string(),
+                agent_run_id.to_string()
+            ])
+            .map_err(backend)?;
+        let Some(row) = rows.next().map_err(backend)? else {
+            return Ok(None);
+        };
+        let digest =
+            kontor_core::id::ContentHash::parse(&row.get::<_, String>(1).map_err(backend)?)?;
+        let stored: StoredAdmission =
+            CanonicalDocument::from_stored(&row.get::<_, String>(0).map_err(backend)?, &digest)?
+                .deserialize()?;
+        let auth: Option<String> = row.get(4).map_err(backend)?;
+        if stored.admitted.project_id != project_id
+            || stored.admitted.task_id.to_string() != row.get::<_, String>(3).map_err(backend)?
+            || stored.admitted.authorization_id.map(|id| id.to_string()) != auth
+        {
+            return Err(missing_budget_evidence());
+        }
+        Ok(Some(RecoverableAdmission {
+            admitted: stored.admitted,
+            launch_key: IdempotencyKey::parse(&row.get::<_, String>(2).map_err(backend)?)?,
+        }))
     }
 
     /// Every module currently claimed by an unlapsed lease, across the Realm.
@@ -902,6 +915,46 @@ fn read_lease_row(row: &rusqlite::Row<'_>) -> RepositoryResult<ResourceLease> {
 // ---------------------------------------------------------------------------
 
 impl SqliteStore {
+    /// Check the selected grant before fresh-admission preflight.
+    ///
+    /// The admission transaction repeats this check before recording its intent.
+    ///
+    /// # Errors
+    /// Refuses missing budget evidence, a changed grant, or an uncovered task.
+    pub fn ensure_admission_budget_effect(
+        &self,
+        admitted: &AdmittedCandidate,
+        at: Timestamp,
+    ) -> RepositoryResult<()> {
+        check_admission_budget(
+            &self.begin()?,
+            admitted.project_id,
+            admitted.task_id,
+            admitted.authorization_id,
+            at,
+        )
+    }
+
+    /// Check the immutable root admission before any further effect in a TeamRun.
+    ///
+    /// # Errors
+    /// A missing, unreadable or conflicting admission, receipt or original budget holds the work.
+    pub fn ensure_team_run_budget_effect(
+        &self,
+        project: ProjectId,
+        team: TeamRunId,
+        at: Timestamp,
+    ) -> RepositoryResult<()> {
+        let allowed = self
+            .begin()
+            .and_then(|transaction| recorded_budget_allows_effect(&transaction, project, team, at));
+        if matches!(allowed, Ok(true)) {
+            Ok(())
+        } else {
+            Err(missing_budget_evidence())
+        }
+    }
+
     /// Make one admission durable, or find that it already is.
     ///
     /// # Errors
@@ -931,6 +984,13 @@ impl SqliteStore {
         }
 
         ensure_task_admissible(&transaction, project, admitted)?;
+        check_admission_budget(
+            &transaction,
+            project,
+            admitted.task_id,
+            admitted.authorization_id,
+            request.decided_at,
+        )?;
         // A task is implicitly serialized against itself, and this is the check
         // that makes "two schedulers never admit one task twice" hold in general.
         // Every other exclusion has a gap for it: the task's own module lease does
@@ -1266,19 +1326,19 @@ fn replayed_admission(
     }
     let receipt_id = CommandReceiptId::parse(&receipt_id)?;
 
-    let admission: Option<String> = transaction
+    let admission: Option<(String, Option<String>)> = transaction
         .query_row(
-            "SELECT id FROM scheduler_admission_events
+            "SELECT id, authorization_id FROM scheduler_admission_events
              WHERE project_id = ?1 AND launch_receipt_id = ?2",
             params![
                 request.admitted.project_id.to_string(),
                 receipt_id.to_string()
             ],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(backend)?;
-    let Some(admission_id) = admission else {
+    let Some((admission_id, authorization_id)) = admission else {
         // The key names a command that is not an admission at all. Reusing it here
         // would attach a launch to somebody else's receipt.
         return Err(conflict(
@@ -1292,6 +1352,12 @@ fn replayed_admission(
     // a different intent is a different decision wearing a used key.
     let receipt = read_receipt(transaction, receipt_id)?;
     receipt.ensure_replay(&request.launch.target, &request.launch.intent)?;
+    if authorization_id != request.admitted.authorization_id.map(|id| id.to_string()) {
+        return Err(conflict(
+            "admission",
+            "the launch receipt belongs to another authorization",
+        ));
+    }
 
     let admission_event_id = AdmissionEventId::parse(&admission_id)?;
     let (module_lease_id, worktree_lease_id) = leases_of(
@@ -1444,6 +1510,110 @@ fn ensure_no_open_run(
 /// launch is dispatched — so there is nothing to count. Those two are decided by
 /// the pass, and the runtime's own `max_concurrent_sessions` is enforced again by
 /// `kontor_runtime::preflight` before the session starts.
+fn check_admission_budget(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    task: TaskId,
+    expected: Option<ExecutionAuthorizationId>,
+    at: Timestamp,
+) -> RepositoryResult<()> {
+    let mission = mission_of(transaction, project, task)?;
+    let (active, revoked) = SqliteStore::execution_authorizations(transaction, project)?;
+    let (current, blocked_by) = covering_authority(&active, &revoked, mission, task, at);
+    if blocked_by.is_some() || current.as_ref().map(|grant| grant.id) != expected {
+        return Err(conflict(
+            "admission",
+            "the task's covering authorization changed",
+        ));
+    }
+    if let Some(grant) = current {
+        if !grant.arms(project, mission, task, at) {
+            return Err(conflict(
+                "admission",
+                "the stored authorization does not arm this task now",
+            ));
+        }
+        if !grant.budget.allows_effects() {
+            return Err(missing_budget_evidence());
+        }
+    }
+    Ok(())
+}
+
+fn missing_budget_evidence() -> RepositoryError {
+    DomainError::MissingEvidence {
+        subject: "ExecutionBudget",
+        rule: "the admission lacks proven omission or complete consumed usage and proposed charge",
+    }
+    .into()
+}
+
+fn recorded_budget_allows_effect(
+    transaction: &Transaction<'_>,
+    project: ProjectId,
+    team: TeamRunId,
+    at: Timestamp,
+) -> RepositoryResult<bool> {
+    let mut statement = transaction
+        .prepare(
+            "SELECT event.task_id, event.agent_run_id, event.launch_receipt_id,
+                    event.authorization_id
+             FROM scheduler_admission_events AS event
+             JOIN team_runs AS team
+               ON team.project_id = event.project_id AND team.id = event.team_run_id
+              AND team.task_id = event.task_id
+             JOIN agent_runs AS run
+               ON run.project_id = event.project_id AND run.team_run_id = team.id
+              AND run.id = event.agent_run_id AND run.parent_agent_run_id IS NULL
+             WHERE event.project_id = ?1 AND event.team_run_id = ?2
+               AND event.decision = 'admitted'",
+        )
+        .map_err(backend)?;
+    let mut rows = statement
+        .query(params![project.to_string(), team.to_string()])
+        .map_err(backend)?;
+    let Some(row) = rows.next().map_err(backend)? else {
+        return Ok(false);
+    };
+    let task = TaskId::parse(&row.get::<_, String>(0).map_err(backend)?)?;
+    let root = AgentRunId::parse(&row.get::<_, String>(1).map_err(backend)?)?;
+    let receipt = CommandReceiptId::parse(&row.get::<_, String>(2).map_err(backend)?)?;
+    let grant: Option<String> = row.get(3).map_err(backend)?;
+    if rows.next().map_err(backend)?.is_some() {
+        return Ok(false);
+    }
+    let receipt = read_receipt(transaction, receipt)?;
+    let intent: serde_json::Value = receipt.intent.deserialize()?;
+    if receipt.project_id != project
+        || receipt.kind != CommandKind::LaunchRun
+        || receipt.target != (AggregateRef::AgentRun { agent_run_id: root })
+        || intent["operation"].as_str() != Some("scheduler_start")
+        || intent["task_id"].as_str() != Some(task.to_string().as_str())
+    {
+        return Ok(false);
+    }
+    let version = intent.get("budget_scope_version");
+    let evidence = intent.get("execution_authorization_id");
+    let Some(grant) = grant else {
+        return Ok(version.and_then(serde_json::Value::as_u64) == Some(1)
+            && evidence.is_some_and(serde_json::Value::is_null));
+    };
+    if (version.is_some() || evidence.is_some())
+        && (version.and_then(serde_json::Value::as_u64) != Some(1)
+            || evidence.and_then(serde_json::Value::as_str) != Some(grant.as_str()))
+    {
+        return Ok(false);
+    }
+    let grant = ExecutionAuthorizationId::parse(&grant)?;
+    let mission = mission_of(transaction, project, task)?;
+    let (active, _) = SqliteStore::execution_authorizations(transaction, project)?;
+    Ok(active.into_iter().any(|original| {
+        original.id == grant
+            && original.arms(project, mission, task, at)
+            && original.budget.allows_effects()
+    }))
+}
+
 fn ensure_capacity(
     transaction: &Transaction<'_>,
     request: &AdmissionCommit<'_>,

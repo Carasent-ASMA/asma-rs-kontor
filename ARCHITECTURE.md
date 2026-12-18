@@ -11,47 +11,102 @@
 
 ## Purpose
 
-`kontord` is the durable project control plane above replaceable agent execution
-runtimes. It supervises work that may outlive one process, one model, one
-provider account or one orchestration product.
+Kontor is a workflow for **autonomous delivery** and **trusted delivery**.
+The human team sets the outcome, limits and decisions it reserves. The Kontor
+AI team plans, implements, verifies and corrects changes within that authority.
+The [governing principles](docs/PRINCIPLES.md#the-two-values) apply with or
+without a daemon.
 
-The Kontor workflow exists to serve two values, and every rule below is derived
-from one of them.
+## Delegation and enforcement
 
-**Autonomy** — the fleet runs the work without an operator driving each step,
-and runs it the way *this* operator would. That needs two halves:
+Two independent questions shape the architecture. [Six example conversations](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md)
+show how the answers change during the life of one feature.
 
-- **Deterministic rails.** The workflow — phases, gates, roles, teams, topology,
-  completion, consultation — is versioned data the kernel executes, not
-  behaviour a model improvises per session. Same inputs, same admission
-  decision, same refusal, on every restart and from every client. Rails are what
-  keep a fleet from inventing its own process: an agent cannot talk its way past
-  a rule in chat, because chat advances nothing.
-- **Captured personality.** What the operator decided, prefers and keeps
-  correcting becomes durable, approved, versioned memory, injected into every
-  seat's Context Pack deterministically — not re-explained each session and not
-  scraped from a transcript.
+1. **What may the Kontor AI team decide?** The [delegation levels](docs/GLOSSARY.md#delegation-levels)
+   describe choices ranging from a single directed step to ongoing responsibility.
+   The actual authority comes from approved scope, permissions and policy.
+2. **Who checks that the work stays within those limits?** On Paseo-direct the
+   coordinator uses project tools, tracker records and independent reviewers.
+   For an explicitly governed epic, `kontord` adds a durable control plane that
+   evaluates supported actions against pinned policy.
 
-Autonomy is never "the model decides". It is "the operator's decisions, made
-once, become the system's behaviour, always".
+### A conversational entry point
 
-**Delivery Quality** — the unit of value is a *completed* epic or ticket, and
-completion is defined, checked and independently verified rather than asserted.
-Delivered means production-ready, tested, reviewed by an authority that did not
-do the work, with regression risk actively reduced and evidence that outlives
-the runtime and the model. The sharpest consequence: **a fully green task graph
-does not complete an epic.** Only a compliant independent verdict plus complete
-closeout evidence does.
+**Design goal.** A person should be able to request any supported outcome in
+ordinary language. The coordinator should translate the request into the
+smallest suitable workflow and explain how far it can proceed. Internal
+role names, task graphs and configuration keys belong in the explanation
+only when they help someone take action.
 
-Beyond those, it exists because execution and control have different lifecycles:
+The human-facing path should stay short. Establish the goal, resolve
+missing decisions and proceed. Treat routine checks, staffing, continuation
+and authorized recovery as work for the coordinator. Record these actions
+in the activity history. Reserve requests for decisions that need the
+human team. A role change or a restart preserves existing limits and
+cannot expand authority.
 
-- runtimes are best at native sessions, tools, permissions, transcripts and
-  provider authentication;
-- a project control plane must persist dependencies, policy, intent, evidence,
-  freshness and reconciliation across runtime restarts and replacements.
+A useful readiness answer separates confirmed capabilities, missing
+configuration, unknown state and unsupported behavior. Show the observation
+behind each conclusion. Name the next safe action, the person or role that
+can remove a constraint, and the check that would establish readiness.
+If independent QA is unavailable, an available builder alone cannot
+establish that the ticket can finish. Automatic assessment across all
+levels remains a target.
 
-Putting both responsibilities into every runtime would duplicate authority and
-make cross-runtime recovery impossible to reason about.
+**A change in delegation is a change in coordination.** In the Adam desk,
+[New chat](apps/paseo-plugin/README.md#start-or-switch-and-recent) starts
+an ad hoc LSA. When an existing implementation request is clear, the LSA
+can initiate the [ticket handoff](docs/WORKFLOW.md#from-conversation-to-ticket)
+without a mode change. The receiving roles still need their own authority.
+A chat has no implicit right to write to the tracker or assume ownership
+of a running epic.
+
+A ticket can have several roles working toward one acceptance decision.
+The project's [capacity rules](workflow/skills/epic-orchestration/references/paseo-direct-native-placement.md#capacity)
+distinguish concurrent task runs from delivery seats within each run.
+A higher delegation level changes neither limit. A basic ticket can use
+an implementer and independent QA without a second layer of leads.
+
+### What enforcement adds
+
+Consider the same request on both paths. A forecast upgrade must keep older
+phones working and the human team reserves any increase in spending.
+
+| Event | Paseo-direct | Additional enforcement on a governed epic |
+| --- | --- | --- |
+| The client needs a new API revision | The coordinator checks the dependency and records the tested pair. | The scheduler can withhold admission until the declared dependency is satisfied. |
+| The builder exhausts its quota | The coordinator checks alternatives, cost limits and the actual builder’s vendor before assigning review. | The placement path applies activated fleet rules to eligible routes, including configured reviewer exclusions. |
+| The session disappears after a request | The coordinator checks the external result before retrying and records uncertainty. | Durable intent and receipts let the daemon reconcile the attempted action after restart. An unknown result stays pending. |
+| The release needs a verdict | An independent reviewer checks the exact change and the coordinator records evidence. | The completion evaluator can refuse a transition when required evidence or a compliant verdict is missing. |
+
+**Shared checks are possible without daemon governance.** For example,
+`kontor fleet-policy-resolve` can read an activated policy locally using the
+[same resolver as governed placement](#deterministic-scheduling-and-policy).
+Resolving a route neither launches a session nor transfers ownership of the
+epic. A second account can restore capacity while leaving the model vendor
+unchanged. If every eligible route exceeds the approved budget, the spending
+decision returns to the human team.
+
+**What can be guaranteed?** A configured gate can refuse an action it
+controls. The strength of that guarantee depends on the policy, the adapter
+and the evidence available to it. A recorded test result alone cannot prove
+that the test covered older clients. The human team still owns the product
+commitment, and independent verification still matters. A green task graph
+alone cannot [complete an epic](#completion-is-a-machine-not-a-claim).
+
+**Longer-lived work needs continuing supervision.** Bounded autonomous
+delivery needs a way to detect interruptions, reconcile state, stop work and
+escalate exceptions. Continuous ownership also needs service observations,
+an accountable responder and authority for repairs. Improving shared practices
+requires evaluations, human approval and a rollback path. These are design
+goals where the project has yet to demonstrate them. Installing the daemon
+alone establishes none of them.
+
+The sections below describe the control plane for governed work.
+`kontord` keeps policy, intent and evidence across restarts. Execution
+runtimes own native sessions, tools, permissions, transcripts and provider
+authentication. The [rollout guide](docs/SETUP-A-PROJECT.md#12-qualify-governed-orchestration)
+lists the proof needed before relying on this arrangement.
 
 ### Thin authority, not a small product
 
@@ -111,6 +166,10 @@ verified reader the daemon's placement uses, and writes nothing.
 
 ## Authority boundaries
 
+This table describes a configured realm. On Paseo-direct the coordinator
+uses the project's supported writers. A running daemon has no implicit
+authority over a direct epic or a standalone ticket.
+
 | Fact or effect | Authority |
 | --- | --- |
 | Realm, projects, tasks, dependencies, profiles and gates | `kontord` |
@@ -122,7 +181,7 @@ verified reader the daemon's placement uses, and writes nothing.
 | Confirmed Jira bindings, key resolution and their evidence | `kontord` |
 | Repositories, pull requests and releases | GitHub |
 | Publication decisions: whether a branch, commit and title match a confirmed binding | `kontord` (append-only attestation ledger) |
-| The `asma/publication-identity` check run and `kontord`-requested squash merges | `kontord`'s GitHub App gateway, when installed and configured |
+| The exact publication-identity check selected by `project.check_runs` and `kontord`-requested squash merges | `kontord`'s GitHub App gateway, when installed and configured |
 | The activated fleet policy and Core Team roster | `kontord` state root: one activation record naming immutable, content-addressed artifacts |
 | Approved experience memory | `kontord`; a Cognee projection is derived and candidate-only |
 | A durable desk seat declared `paseo_direct` | Its operator, in Paseo; `kontord` records and reports the declaration |
@@ -159,10 +218,12 @@ display or backlog code is never a key. Before the ASMA workflow pushes or opens
 a pull request, `kontord` judges the repository, base branch, head branch, head
 commit and title against that binding and records accepted and refused decisions
 alike; the schema refuses any update or delete of a recorded decision (v119).
-When an operator installs the GitHub App and writes `config/github-app.json`, the
-daemon's gateway posts the `asma/publication-identity` check run and performs a
+When an operator installs the GitHub App and supplies `forge/github-app.yml` in
+the explicitly selected YAML config folder, the daemon's gateway posts the exact
+publication-identity name in `project.check_runs` and performs a
 squash merge only after re-judging the pull request's current head, refusing a
-head that moved. Without that file the gateway is inert. See
+head that moved. An App `check_name` must agree with that selection; without the
+App file the gateway is inert. See
 [native naming](docs/NATIVE_NAMING.md#publication-attestation).
 
 ## Consistency model
@@ -284,7 +345,7 @@ no supported route retires or deletes it. Desks host three epic-independent
 subjects:
 
 - **Desk seats** — long-lived seats, each a dated declaration that names its
-  `recovery_owner`. A `paseo_direct` seat runs outside Kontor: the daemon records
+  `recovery_owner`. A `paseo_direct` seat runs outside daemon control. The daemon records
   and reports it and never censuses, adopts, launches or restarts it. A `daemon`
   seat is a persistent hosted seat that the daemon launches, and restarts only
   when an operator selects it and the runtime has positively proved it missing;
@@ -403,6 +464,24 @@ waits or escalates. See [Configuration](docs/CONFIGURATION.md#activated-fleet-po
 and the [live fleet routing decision](_docs/architecture/2026-09-24-20-45-architecture-live-fleet-routing.md).
 No live realm activation is recorded here.
 
+Selected bundles also retain the exact operational-domain YAML as an immutable
+content-addressed artifact. Its manifest descriptor agrees with the source hash
+map; publication validates it against the same catalog and frozen purpose roster
+before exposing the manifest. Activation and reads verify it through the shared
+reader. Missing or changed artifacts refuse instead of being repaired from current
+YAML. Historical manifests remain readable without acquiring domain authority.
+Project/epic domain selection wrappers and their runtime consumers remain a
+separate implementation checkpoint; artifact publication alone grants no new work.
+
+Core Team authority is resolved once from the selected delivery/catalog
+snapshot, then frozen as typed seat purposes for architecture closure, process
+closure and control. Authority checks use those purposes and the exact pinned
+catalog/role/slot binding; current delivery selectors, names and seat order
+cannot reinterpret stored rosters. Preview/apply, promotion and explicit roster
+upgrade hashes bind the full snapshots including purposes. Legacy untagged
+rosters stay readable and non-granting until an independently authorized,
+explicitly previewed/applied revision and epic-roster upgrade adopt the markers.
+
 Quota headroom has one deliberate status caveat. The account-before-rung
 resolver computes typed `Admit`, `Wait` and `NeedsHuman` outcomes, and launch
 honours `Admit`. The delivery launch boundary still has to return a model rung,
@@ -430,7 +509,7 @@ budgets come from immutable work-profile/team snapshots, not role-name guesses.
 ## Completion is a machine, not a claim
 
 Guardrails stop unsafe work; they do not decide whether an epic is finished.
-That is a separate configurable machine and it is the core of Delivery Quality.
+This configurable process is central to trusted delivery.
 
 **Advisors and Committees** are read-only consultations built from versioned
 specifications. An advisor produces one expert opinion in one seat; a committee
@@ -592,9 +671,45 @@ disposition; `leadership` is completion read/remediation, open-question
 read/record and exact Committee-seat permission inspection and response. An
 unknown profile name refuses to start. See [`crates/kontor-mcp/seats/README.md`](crates/kontor-mcp/seats/README.md).
 
-This is also the context-tax control: a seat is given the surface its role needs,
-not the whole registry, so it spends its context on the work rather than on tool
-schemas.
+A seat receives only the registry tools its role needs, leaving more of its
+context for the work.
+
+### Claude delivery command guard
+
+Paseo-direct native placement bypasses the Rust delivery composer. The host
+fallback in `scripts/claude-delivery-hook.py` stages one Bash `PreToolUse`
+entry beside Paseo's existing Claude user hooks, preserving the bytes around
+the insertion. It uses a launch opt-in and a private record matching the
+native agent, workspace, checkout, and Claude session. The operator checks
+the live route with a harmless control and refusal probe before relying on it.
+
+The same staging command can add one `Stop` registration with
+`--stop-handler` and `--stop-state-root`. It validates the companion's one-block,
+repeat and clean controls before staging either change. The shared dispatch
+checks the exact admitted native placement and Claude session before invoking
+the handoff validator; another session in the same checkout writes no state.
+Stop cap markers and digest-only receipts live in a private per-agent directory.
+An unusable placement, handler or state allows Stop, including a failed shell
+dispatch: it never turns an infrastructure error into a repeated block.
+Both registrations preserve existing settings bytes and use the same guarded
+replacement and rollback. Installed direct-seat qualification remains required.
+
+Governed Claude delivery composition adds the same guard when seat MCP
+composition is enabled. The separate local command
+`kontor-daemon prepare-claude-delivery --cwd <checkout-root>` can prepare a
+dedicated Git-ignored checkout when placement explicitly invokes that
+command. A seat uses one B-4 registration.
+
+The guard recognizes fixed literal rules in Bash statements, including
+grouped statements and command payloads of recognized launchers. It defers
+benign commands to Claude's normal permissions. The Git hooks-path rule covers
+literal indexed configuration key/value pairs within the declared count.
+The guard recognizes Git's leading whitespace and signed count spellings,
+including negative magnitudes that wrap at the native C unsigned-long width,
+and short commit option clusters before the argument terminator. Unrecognized
+launchers, unsupported option arity, inline Git shell aliases, generated
+arguments, version-sensitive option abbreviations, and other tool surfaces
+require separate controls.
 
 ## Security model
 
@@ -608,7 +723,8 @@ schemas.
   credentials.
 - External write identities are narrow and optional. The GitHub App gateway
   expects an App granted only `checks: write`, `pull_requests: read` and
-  `contents: write`; its private key is read from a path `config/github-app.json`
+  `contents: write`; its private key is read from a path the selected folder's
+  `forge/github-app.yml`
   names, never from the document, absent configuration leaves it inert, and a
   present document that does not parse refuses the start. The Jira credential lives
   in the platform keychain under an address scoped to the immutable realm and
@@ -696,8 +812,8 @@ governing principles are:
   closeout;
 - [Kontor glossary](docs/GLOSSARY.md) — the one dictionary for codes, records,
   evidence and status;
-- [Kontor governing principles](docs/PRINCIPLES.md) — Autonomy and Delivery
-  Quality, and the fourteen principles derived from them;
+- [Kontor governing principles](docs/PRINCIPLES.md) — autonomous delivery, trusted
+  delivery and the fourteen principles derived from them;
 - [Kontor decisions](docs/decisions/README.md) — the reviewed decisions that
   govern this repository and the workflow pack.
 

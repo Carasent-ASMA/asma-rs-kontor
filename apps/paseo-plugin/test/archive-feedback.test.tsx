@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type * as Feedback from "../client/archive-feedback";
 import type { useSessionLifecycle as Hook } from "../client/use-session-lifecycle";
 import * as lifecycle from "../shared/session-lifecycle";
+import * as promotion from "../shared/session-promotion";
 import type { LifecycleReview, LifecycleRow, UnresolvedRef } from "../shared/session-lifecycle";
 import { deferredReact, loadHermesScoped } from "./hermes-scoping";
 import { configureArchiveNoticeStorage, hiddenArchivesKey, readHiddenArchives, recoveryKey, recoveryLine, recoveryState, refreshNote, writeHiddenArchives, type RecoveryItem } from "../client/archive-feedback";
@@ -26,7 +27,7 @@ function mount(rpc: Record<string, (input: Record<string, unknown>) => Promise<u
   const react = { ...base, useEffect: (fn: () => (() => void) | void, deps: unknown[]) => base.useEffect(() => {
     const cleanup = fn(); if (!cleanup) return; cleanups.add(cleanup); return () => { cleanups.delete(cleanup); cleanup(); };
   }, deps) };
-  const modules = { react, "@getpaseo/plugin/client": { useRpc: (contract: { name: string }) => rpc[contract.name] }, "../shared/session-lifecycle": lifecycle };
+  const modules = { react, "@getpaseo/plugin/client": { useRpc: (contract: { name: string }) => rpc[contract.name] }, "../shared/session-lifecycle": lifecycle, "../shared/session-promotion": promotion };
   const { useSessionLifecycle } = loadHermesScoped<{ useSessionLifecycle: typeof Hook }>("../client/use-session-lifecycle.ts", modules);
   const { useArchiveRecovery } = loadHermesScoped<typeof Feedback>("../client/archive-feedback.ts", modules);
   return Object.assign(() => render(() => { const state = useSessionLifecycle(host(), changed); return { lifecycle: state, recovery: useArchiveRecovery(host(), state, changed) }; }),
@@ -41,6 +42,7 @@ function host(reads: Array<() => Promise<unknown>> = []) {
     "sessions.lifecycle-preview": async (input) => ({ id: "00000000-0000-4000-8000-0000000000d4", action: input.action, scope: "filtered", rows: (input.agentIds as string[]).map((id) => row(id)) }),
     "sessions.lifecycle-execute-item": async (input) => row(input.agentId as string, { outcome: "archived", runtime: "closed" }),
     "sessions.lifecycle-reconcile-item": async (input) => row(input.agentId as string, { outcome: "archived", runtime: "closed" }),
+    "sessions.promotion-list": async () => [],
   };
   const rpc = Object.fromEntries(Object.keys(handlers).map((name) => [name, record(name)]));
   return { handlers, rpc, calls, owners, count: (name: string) => calls.filter(([called]) => called === name).length,
@@ -61,6 +63,34 @@ describe("one Archive X", () => {
     expect(await first).toBe(result);
     expect(changed).toHaveBeenCalledExactlyOnceWith([result]);
     expect(fake.count("sessions.lifecycle-preview")).toBe(1); expect(fake.count("sessions.lifecycle-execute-item")).toBe(1);
+  });
+  it("reads this request's saved review back when preview fails, without preselecting its rows", async () => {
+    const saved = { ...latest(), id: "00000000-0000-4000-8000-0000000000d5", createdAt: new Date(Date.now() + 60_000).toISOString(), action: "archive" as const, rows: [row("fixture-swe")] };
+    const fake = host();
+    // The recovery hook also reads the latest review on mount; every latest read returns the saved review.
+    fake.handlers["sessions.lifecycle-review"] = async (input) => input.reviewId ? null : saved;
+    fake.handlers["sessions.lifecycle-preview"] = async () => { throw new Error("Plugin RPC timed out: kontor.invoke"); };
+    const draw = mount(fake.rpc, () => "host", vi.fn()); draw(); await settle();
+    const result = await draw().lifecycle.prepare("archive", "filtered", ["fixture-swe"]);
+    await settle(); draw();
+    expect(typeof result).toBe("string");
+    expect(result).toContain("latest saved review was read back");
+    expect(draw().lifecycle.review).toMatchObject({ id: saved.id, action: "archive", rows: [{ id: "fixture-swe" }] });
+    expect(draw().lifecycle.selected).toEqual([]);
+    expect(draw().lifecycle.error).toContain("Plugin RPC timed out");
+  });
+  it("does not adopt an older or wider review after a failed preview", async () => {
+    const saved = { ...latest(), id: "00000000-0000-4000-8000-0000000000d6", createdAt: "2001-01-01T00:00:00.000Z", action: "archive" as const, rows: [row("fixture-swe"), row("fixture-other")] };
+    const fake = host();
+    fake.handlers["sessions.lifecycle-review"] = async (input) => input.reviewId ? null : saved;
+    fake.handlers["sessions.lifecycle-preview"] = async () => { throw new Error("Plugin RPC timed out: kontor.invoke"); };
+    const draw = mount(fake.rpc, () => "host", vi.fn()); draw(); await settle();
+    const result = await draw().lifecycle.prepare("archive", "filtered", ["fixture-swe"]);
+    await settle(); draw();
+    expect(result).toBe("Plugin RPC timed out: kontor.invoke");
+    expect(draw().lifecycle.review).toBeNull();
+    expect(draw().lifecycle.selected).toEqual([]);
+    expect(draw().lifecycle.error).toBe("Plugin RPC timed out: kontor.invoke");
   });
   it("maps each result to one toast; a known close error and a lost acknowledgement read alike", () => {
     const { notifyArchive } = loadHermesScoped<typeof Feedback>("../client/archive-feedback.ts", { react: {}, "@getpaseo/plugin/client": {}, "../shared/session-lifecycle": lifecycle });
@@ -256,7 +286,7 @@ describe("Archive details", () => {
       const fake = host(), changed = vi.fn(), held = deferred<unknown>(), name = step === "run" ? "sessions.lifecycle-execute-item" : "sessions.lifecycle-reconcile-item";
       const real = fake.handlers[name]!; fake.handlers[name] = (input) => held.promise.then(() => real(input));
       const draw = mount(fake.rpc, () => "host-a", changed); draw(); await settle();
-      await draw().lifecycle.prepare("resume", "filtered", ["fixture-other"]); await settle(); changed.mockReset();
+      await draw().lifecycle.prepare("archive", "filtered", ["fixture-other"], true); await settle(); changed.mockReset();
       const pending = step === "run" ? draw().lifecycle.run() : draw().lifecycle.reconcile("fixture-other"); await settle();
       draw.unmount(); held.resolve(undefined); await pending; await settle();
       expect(changed).not.toHaveBeenCalled(); expect(fake.count(name)).toBe(1);
@@ -301,24 +331,24 @@ describe("AUD P2-B01-R6 a request the earlier host view of a mounted hook starte
       fake.handlers["sessions.lifecycle-execute-item"] = (input) => input.agentId === "fixture-b" ? b.promise : execute(input);
       let current = "host-a";
       const draw = mount(fake.rpc, () => current, changed); draw(); await settle();
-      if (step === "run" || step === "reconcile") { await draw().lifecycle.prepare("resume", "filtered", ["fixture-other"]); await settle(); }
+      if (step === "run" || step === "reconcile") { await draw().lifecycle.prepare("archive", "filtered", ["fixture-other"], true); await settle(); }
       changed.mockReset();
       const late: Promise<unknown> = step === "run" ? draw().lifecycle.run() : step === "reconcile" ? draw().lifecycle.reconcile("fixture-other")
         : step === "x" ? draw().lifecycle.prepare("archive", "filtered", ["fixture-swe"]) : draw().lifecycle.restore(sa);
       await settle();
       for (const next of path) { current = next; draw(); await settle(); }
       expect(draw().lifecycle).toMatchObject({ busy: false, running: false, error: null, review: null });
-      // B's own Resume batch holds B's lock while A's request settles.
-      await draw().lifecycle.prepare("resume", "filtered", ["fixture-b"]); await settle();
+      // B's own Archive batch holds B's lock while A's request settles.
+      await draw().lifecycle.prepare("archive", "filtered", ["fixture-b"], true); await settle();
       void draw().lifecycle.run(); await settle();
       a.resolve(undefined); expect(await late ?? null).toBeNull(); await settle();
       expect(draw().lifecycle).toMatchObject({ running: true, error: null, review: { rows: [{ id: "fixture-b" }] } });
       expect(await draw().lifecycle.prepare("archive", "filtered", ["fixture-probe"])).toBeNull();
       expect(sent).toBe(1); expect(fake.count("sessions.lifecycle-preview")).toBe(step === "x" ? 2 : step === "restore" ? 1 : 2);
-      if (fails) b.reject(new Error("Fixture host B failure.")); else b.resolve(row("fixture-b", { outcome: "submitted", message: "Fixture." }));
+      if (fails) b.reject(new Error("Fixture host B failure.")); else b.resolve(row("fixture-b", { outcome: "archived", message: "Fixture." }));
       await settle();
       expect(draw().lifecycle).toMatchObject({ busy: false, running: false, error: fails ? "Fixture host B failure." : null });
-      expect(changed.mock.calls.map(([rows]) => rows.map((entry: LifecycleRow) => `${entry.id}:${entry.outcome}`))).toEqual([["fixture-b:pending"], ...(fails ? [] : [["fixture-b:submitted"]])]);
+      expect(changed.mock.calls.map(([rows]) => rows.map((entry: LifecycleRow) => `${entry.id}:${entry.outcome}`))).toEqual([["fixture-b:pending"], [`fixture-b:${fails ? "uncertain" : "archived"}`]]);
       draw.unmount();
     }
   });

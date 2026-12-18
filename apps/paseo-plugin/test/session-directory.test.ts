@@ -8,6 +8,7 @@ import {
   collectDirectory,
   deriveNeedsInput,
   emptyDirectoryState,
+  DIRECTORY_REQUEST_TIMEOUT_MS,
   SessionDirectory,
   sortDirectoryEntries,
   toDirectoryEntry,
@@ -18,7 +19,7 @@ import {
 } from "../client/session-directory";
 import { attentionLabel, earlierErrorLabel, matchesQuery, matchesStatus } from "../client/session-view";
 import { sessionState } from "../client/session-organization";
-import { usagePresentation } from "../client/session-usage";
+import { rowModel, usagePresentation } from "../client/session-usage";
 
 type Observer = {
   snapshot: (snapshot: PaseoAgentListResult & { subscriptionId: string }) => void;
@@ -329,6 +330,16 @@ describe("collectDirectory", () => {
     ]);
     expect(fake.listCalls.every((call) => call.page?.limit === 200)).toBe(true);
     expect(fake.listCalls.every((call) => call.filter?.includeArchived === false)).toBe(true);
+    expect(fake.listCalls.every((call) => call.timeout === DIRECTORY_REQUEST_TIMEOUT_MS)).toBe(true);
+  });
+
+  it("settles a page wait when a newer directory read supersedes it", async () => {
+    const controller = new AbortController();
+    const list = vi.fn(() => new Promise<never>(() => undefined));
+    const client = { agents: { list } } as unknown as DirectoryClient;
+    const read = collectDirectory(client, false, controller.signal);
+    controller.abort();
+    await expect(read).rejects.toThrow(/superseded/);
   });
 
   it("rejects a repeated cursor instead of returning a partial inventory", async () => {
@@ -344,6 +355,29 @@ describe("collectDirectory", () => {
 
     await expect(collectDirectory(fake.client, false)).rejects.toThrow(/no next cursor/);
   });
+
+  it("rejects a malformed blank cursor instead of returning a partial inventory", async () => {
+    const fake = fakeDirectory([Array.from({ length: 200 }, (_, index) => entry(`a-${index}`))]);
+    fake.setPageInfo(() => ({ hasMore: true, nextCursor: "   ", prevCursor: null }));
+
+    await expect(collectDirectory(fake.client, false)).rejects.toThrow(/no next cursor/);
+  });
+
+  it("walks more than one thousand sessions and keeps one row per exact native ID", async () => {
+    const rows = Array.from({ length: 1_237 }, (_, index) => entry(`bulk-${String(index).padStart(4, "0")}`));
+    const pages = Array.from({ length: 7 }, (_, page) => rows.slice(page * 200, page * 200 + 200));
+    pages[1] = [entry("bulk-0000", { title: "Updated between pages" }), ...(pages[1] ?? [])];
+    const fake = fakeDirectory(pages);
+
+    const collected = await collectDirectory(fake.client, true);
+
+    expect(collected.pages).toBe(7);
+    expect(collected.entries).toHaveLength(1_237);
+    expect(new Set(collected.entries.map((item) => item.id)).size).toBe(1_237);
+    expect(collected.entries.find((item) => item.id === "bulk-0000")?.title).toBe("Updated between pages");
+    expect(collected.entries.some((item) => item.id === "bulk-1236")).toBe(true);
+    expect(fake.listCalls.every((call) => call.page?.limit === 200 && call.filter?.includeArchived === true)).toBe(true);
+  });
 });
 
 describe("SessionDirectory", () => {
@@ -355,45 +389,77 @@ describe("SessionDirectory", () => {
     const rows = Array.from({ length: 60 }, (_, index) => entry(`bootstrap-${index}`));
     const fake = fakeDirectory([rows.slice(0, 40), rows.slice(40)]);
     const held = fake.holdNextPage();
+    const subscribe = fake.holdNextSubscribe();
     let latest = emptyDirectoryState();
+    const states: DirectoryState[] = [];
     const directory = new SessionDirectory({
       client: () => fake.client,
       includeArchived: false,
       bootstrapLimit: 25,
       onChange: (state) => {
         latest = state;
+        states.push(state);
       },
     });
 
     const starting = directory.start();
     await held.started;
+    subscribe.release();
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries.length === 60,
+      1_500,
+    );
+    await starting;
 
-    expect(latest).toMatchObject({
+    const provisional = states.find(
+      (state) => state.entries.length === 25 && state.lastUpdatedAt === null,
+    );
+    expect(provisional).toMatchObject({
       status: "loading",
       live: false,
       pages: 0,
       lastUpdatedAt: null,
       inventoryComplete: false,
     });
-    expect(latest.entries).toHaveLength(25);
-    expect(new Set(latest.entries.map((item) => item.id))).toEqual(
+    expect(new Set(provisional!.entries.map((item) => item.id))).toEqual(
       new Set(rows.slice(0, 25).map((item) => item.agent.id)),
     );
-    // The count guard in matchingCount stays "…" until a completed walk sets lastUpdatedAt.
-    expect(latest.lastUpdatedAt).toBeNull();
 
     held.release();
-    await starting;
-
-    expect(latest).toMatchObject({
+    expect(settled).toMatchObject({
       status: "ready",
       live: true,
       pages: 2,
       inventoryComplete: true,
     });
-    expect(latest.entries).toHaveLength(60);
-    expect(latest.lastUpdatedAt).not.toBeNull();
+    expect(settled.entries).toHaveLength(60);
+    expect(settled.lastUpdatedAt).not.toBeNull();
 
+    await directory.dispose();
+  });
+
+  it("tracks the host direct-known-through instant and freezes it when live updates stop", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { updatedAt: "2026-10-18T10:00:00.000Z" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => { latest = state; },
+    });
+    await directory.start();
+    await waitForState(() => latest, (state) => state.status === "ready" && state.live);
+    expect(latest.directKnownThrough).toBe(Date.parse("2026-10-18T10:00:00.000Z"));
+
+    fake.emitUpdate({
+      kind: "upsert",
+      agent: { ...entry("agent-a", { updatedAt: "2026-10-18T10:05:00.000Z" }).agent },
+    } as PaseoAgentUpdate);
+    expect(latest.directKnownThrough).toBe(Date.parse("2026-10-18T10:05:00.000Z"));
+
+    fake.emitError(new Error("subscription stopped"));
+    expect(latest.live).toBe(false);
+    expect(latest.directKnownThrough).toBe(Date.parse("2026-10-18T10:05:00.000Z"));
     await directory.dispose();
   });
 
@@ -451,26 +517,61 @@ describe("SessionDirectory", () => {
     await directory.start();
     expect(directory.getState().entries.map((row) => row.id).sort()).toEqual(["archived", "live"]);
     const held = fake.holdNextSubscribe();
+    const heldPage = fake.holdNextPage();
     const changing = directory.setIncludeArchived(false);
     await held.started;
     try {
       expect(directory.getState().entries.map((row) => row.id)).toEqual(["live"]);
     } finally {
-      fake.failNext(); held.release(); await changing;
+      fake.failAlways();
+      held.release();
+      heldPage.release();
+      await changing;
     }
     expect(directory.getState().status).toBe("stale");
     expect(directory.getState().entries.map((row) => row.id)).toEqual(["live"]);
     await directory.dispose();
   });
-  it("keeps prompt and current-turn times separate from metadata updates, and clears a lost turn start", () => {
+  it("keeps prompt and current-turn times separate from metadata updates, and keeps a turn without a start time", () => {
     const seed = entry("times", { status: "running" });
     const prompt = "2026-10-18T08:00:00.000Z";
     const startedAt = "2026-10-18T08:01:00.000Z";
     const first = toDirectoryEntry({ ...seed, agent: { ...seed.agent, lastUserMessageAt: prompt, activeTurn: { turnId: "turn-times", startedAt } } });
-    expect(first).toMatchObject({ updatedAt: seed.agent.updatedAt, lastUserMessageAt: prompt, activeTurnStartedAt: startedAt });
+    expect(first).toMatchObject({ updatedAt: seed.agent.updatedAt, lastUserMessageAt: prompt, activeTurn: true, activeTurnStartedAt: startedAt });
+    const unstarted = toDirectoryEntry({ ...seed, agent: { ...seed.agent, status: "idle", activeTurn: { turnId: "turn-without-start", startedAt: null } } });
+    expect(unstarted).toMatchObject({ activeTurn: true, activeTurnStartedAt: null });
     const renamed = toDirectoryEntry({ ...seed, agent: { ...seed.agent, title: "Renamed", updatedAt: "2026-10-18T12:00:00.000Z", lastUserMessageAt: prompt, activeTurn: undefined } }, first);
-    expect(renamed).toMatchObject({ updatedAt: "2026-10-18T12:00:00.000Z", lastUserMessageAt: prompt, activeTurnStartedAt: null });
-    expect(toDirectoryEntry(seed).lastUserMessageAt).toBeNull();
+    expect(renamed).toMatchObject({ updatedAt: "2026-10-18T12:00:00.000Z", lastUserMessageAt: prompt, activeTurn: false, activeTurnStartedAt: null });
+    expect(toDirectoryEntry(seed)).toMatchObject({ lastUserMessageAt: null, activeTurn: false });
+  });
+
+  it("reads the host's live background-work summary and never invents one", () => {
+    const seed = entry("background");
+    const withReport = (backgroundWork: unknown) => toDirectoryEntry({
+      ...seed,
+      agent: { ...seed.agent, backgroundWork } as unknown as AgentDirectoryPage["agent"],
+    });
+
+    expect(withReport({ count: 3, runningCount: 2 }).backgroundWork).toEqual({ count: 3, runningCount: 2 });
+    // A host that reports no running split keeps exactly that: no invented split.
+    expect(withReport({ count: 2 }).backgroundWork).toEqual({ count: 2 });
+    // A reported zero is a fact, not an absent field.
+    expect(withReport({ count: 0 }).backgroundWork).toEqual({ count: 0 });
+    expect(withReport({ count: 2, runningCount: 2 }).backgroundWork).toEqual({ count: 2, runningCount: 2 });
+    // Any untrustworthy part makes the whole summary "not reported": never a zero, never running, never clamped.
+    for (const malformed of [
+      { count: "2" }, { count: 0.5 }, { count: -1 }, { count: Number.NaN }, [], null, 3,
+      { count: 2, runningCount: "0" }, { count: 2, runningCount: null }, { count: 2, runningCount: -1 },
+      { count: 2, runningCount: 0.5 }, { count: 1, runningCount: 4 },
+    ]) {
+      expect(withReport(malformed).backgroundWork).toBeUndefined();
+    }
+
+    const absent = toDirectoryEntry(seed);
+    expect(absent.backgroundWork).toBeUndefined();
+    expect("backgroundWork" in absent).toBe(false);
+    // An update that stops reporting the summary clears it: the previous row never lends its count.
+    expect(toDirectoryEntry(seed, withReport({ count: 3, runningCount: 2 })).backgroundWork).toBeUndefined();
   });
 
   it("retains closed unarchived history across pages, subscriptions, stale cache and archive toggles", async () => {
@@ -561,6 +662,25 @@ describe("SessionDirectory", () => {
     expect(directoryEntry.searchText).not.toContain("internal-only");
     expect(matchesQuery(directoryEntry, "ASMA-8539")).toBe(true);
     expect(matchesQuery(directoryEntry, "kontor")).toBe(true);
+  });
+
+  it("searches every model ID a session reports and what its row shows: alias, route and provider", () => {
+    const seed = entry("routed", { title: "Planner session" });
+    const routed = toDirectoryEntry({ ...seed, agent: { ...seed.agent, provider: "opencode", model: "deepseek/deepseek-pro",
+      runtimeInfo: { provider: "opencode", sessionId: null, model: "deepseek/deepseek-flash" } } });
+    expect(rowModel(routed)).toMatchObject({ alias: "DSF", route: "via OpenCode" });
+    for (const query of ["deepseek/deepseek-flash", "deepseek/deepseek-pro", "DSF", "via OpenCode", "opencode"]) expect(matchesQuery(routed, query), query).toBe(true);
+
+    const codex = toDirectoryEntry({ ...seed, agent: { ...seed.agent, provider: "codex", model: "gpt-6-astra" } });
+    expect(rowModel(codex).alias).toBe("A6");
+    for (const query of ["gpt-6-astra", "A6", "a6", "via Codex"]) expect(matchesQuery(codex, query), query).toBe(true);
+    expect(matchesQuery(codex, "DSF")).toBe(false);
+  });
+
+  it("leaves an unknown model out of search instead of matching its placeholder alias", () => {
+    const unknown = toDirectoryEntry(entry("unknown-model", { title: "Planner session" }));
+    expect(rowModel(unknown).alias).toBe("?");
+    expect(unknown.searchText).not.toContain("?");
   });
 
   it("derives native needs-input priority from pending permissions and permission attention", () => {
@@ -940,6 +1060,28 @@ describe("SessionDirectory", () => {
     await directory.dispose();
   });
 
+  it("refuses to report an inventory when a mid-walk page fails", async () => {
+    const fake = fakeDirectory([
+      Array.from({ length: 200 }, (_, index) => entry(`partial-${index}`)),
+      [entry("partial-tail")],
+    ]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: true, onChange: (state) => { latest = state; } });
+    const held = fake.holdNextPage();
+    const starting = directory.start();
+    await held.started;
+    fake.failNext();
+    held.release();
+    await starting;
+
+    expect(latest.status).toBe("error");
+    expect(latest.inventoryComplete).toBe(false);
+    expect(latest.lastUpdatedAt).toBeNull();
+    expect(latest.entries).toHaveLength(0);
+    expect(latest.error).toMatch(/daemon unavailable/);
+    await directory.dispose();
+  });
+
   it("fences a queued pre-reconnect update so the reconciled snapshot wins", async () => {
     const oldRunning = entry("agent-a", {
       status: "running",
@@ -1107,6 +1249,443 @@ describe("SessionDirectory", () => {
         state.entries[0]?.updatedAt === "2026-10-18T10:02:00.000Z",
     );
     expect(settled.entries[0]?.status).toBe("idle");
+
+    await directory.dispose();
+  });
+
+  it("aborts a pre-reconnect read that never settles and starts a fresh walk", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { title: "Old" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    const held = fake.holdNextPage();
+    const oldRefresh = directory.refresh();
+    await held.started;
+    fake.setPages([[entry("agent-a", { title: "Fresh" })]]);
+
+    directory.markHostOffline();
+    const reconnecting = directory.reconnect();
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries[0]?.title === "Fresh",
+      1_500,
+    );
+    await reconnecting;
+
+    expect(settled.live).toBe(true);
+    expect(settled.entries.map((item) => item.id)).toEqual(["agent-a"]);
+    expect(settled.entries[0]?.title).toBe("Fresh");
+
+    held.release();
+    await oldRefresh;
+    expect(latest.entries[0]?.title).toBe("Fresh");
+
+    await directory.dispose();
+  });
+
+  it("settles a pre-reconnect subscription that never returns before reconnecting", async () => {
+    const fake = fakeDirectory([[entry("agent-a")]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    const held = fake.holdNextSubscribe();
+    const starting = directory.start();
+    await held.started;
+
+    directory.markHostOffline();
+    await starting;
+
+    const reconnecting = directory.reconnect();
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries.length === 1,
+      1_500,
+    );
+    await reconnecting;
+
+    expect(settled.live).toBe(true);
+    expect(settled.entries[0]?.id).toBe("agent-a");
+
+    held.release();
+    await directory.dispose();
+  });
+
+  it("Retry supersedes a held read while last-known rows stay stale until the fresh walk completes", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { title: "Old" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    const oldHeld = fake.holdNextPage();
+    const oldRefresh = directory.refresh();
+    await oldHeld.started;
+    fake.setPages([[entry("agent-a", { title: "Fresh" })]]);
+
+    const retryHeld = fake.holdNextPage();
+    const retrying = directory.retry();
+    await retryHeld.started;
+
+    expect(latest.status).toBe("stale");
+    expect(latest.live).toBe(false);
+    expect(latest.entries.map((item) => item.id)).toEqual(["agent-a"]);
+    expect(latest.entries[0]?.title).toBe("Old");
+    expect(latest.staleReason).toMatch(/Reconnected/);
+
+    retryHeld.release();
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries[0]?.title === "Fresh",
+      1_500,
+    );
+    await retrying;
+
+    expect(settled.live).toBe(true);
+    expect(settled.entries[0]?.title).toBe("Fresh");
+
+    oldHeld.release();
+    await oldRefresh;
+    expect(latest.entries[0]?.title).toBe("Fresh");
+
+    await directory.dispose();
+  });
+
+  it("uses one fresh generation for repeated Retry and fences both late reads", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { title: "Old" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    const firstHeld = fake.holdNextPage();
+    const oldRefresh = directory.refresh();
+    await firstHeld.started;
+
+    const secondHeld = fake.holdNextPage();
+    const firstRetry = directory.retry();
+    await secondHeld.started;
+
+    fake.setPages([[entry("agent-a", { title: "Latest retry" })]]);
+    const thirdHeld = fake.holdNextPage();
+    const secondRetry = directory.retry();
+    await thirdHeld.started;
+
+    thirdHeld.release();
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries[0]?.title === "Latest retry",
+      1_500,
+    );
+    await Promise.all([firstRetry, secondRetry]);
+
+    expect(settled.live).toBe(true);
+    expect(settled.entries[0]?.title).toBe("Latest retry");
+
+    firstHeld.release();
+    secondHeld.release();
+    await oldRefresh;
+    expect(latest.entries[0]?.title).toBe("Latest retry");
+
+    await directory.dispose();
+  });
+
+  it("fences a queued refresh iteration when Retry starts a new generation", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { title: "Last known" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    const heldPage = fake.holdNextPage();
+    const firstRefresh = directory.refresh();
+    await heldPage.started;
+    const queuedRefresh = directory.refresh();
+    fake.setPages([[entry("agent-a", { title: "Premature fresh" })]]);
+
+    const heldSubscription = fake.holdNextSubscribe();
+    const retrying = directory.retry();
+    await heldSubscription.started;
+    const pagesWhileHeld = fake.listCalls.filter((call) => call.subscribe === undefined).length;
+
+    await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries[0]?.title === "Premature fresh",
+      1_500,
+    );
+    expect(latest.live).toBe(false);
+    expect(latest.inventoryComplete).toBe(false);
+    expect(latest.staleReason).not.toBeNull();
+    expect(fake.listCalls.filter((call) => call.subscribe === undefined).length).toBeGreaterThan(
+      pagesWhileHeld,
+    );
+
+    heldSubscription.release();
+    const settled = await waitForState(
+      () => latest,
+      (state) =>
+        state.status === "ready" &&
+        state.live === true &&
+        state.inventoryComplete === true &&
+        state.entries[0]?.title === "Premature fresh",
+      1_500,
+    );
+    await Promise.all([retrying, firstRefresh, queuedRefresh]);
+    expect(settled.live).toBe(true);
+    expect(settled.inventoryComplete).toBe(true);
+
+    const pagesAfterFresh = fake.listCalls.filter((call) => call.subscribe === undefined).length;
+    heldPage.release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(fake.listCalls.filter((call) => call.subscribe === undefined)).toHaveLength(pagesAfterFresh);
+    expect(latest.entries[0]?.title).toBe("Premature fresh");
+
+    await directory.dispose();
+  });
+
+  it("keeps last-known rows when a normal refresh races a held Retry bootstrap", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { title: "Last known" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    fake.failNext();
+    await directory.refresh();
+    expect(latest.status).toBe("stale");
+    expect(latest.live).toBe(false);
+    expect(latest.entries[0]?.title).toBe("Last known");
+
+    const held = fake.holdNextSubscribe();
+    const retrying = directory.retry();
+    await held.started;
+    const pagesBeforeRefresh = fake.listCalls.filter((call) => call.subscribe === undefined).length;
+    const normalRefresh = directory.refresh();
+
+    await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries[0]?.title === "Last known",
+      1_500,
+    );
+    expect(latest.live).toBe(false);
+    expect(latest.inventoryComplete).toBe(false);
+    expect(latest.staleReason).not.toBeNull();
+    expect(fake.listCalls.filter((call) => call.subscribe === undefined).length).toBeGreaterThan(
+      pagesBeforeRefresh,
+    );
+
+    held.release();
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.live === true && state.inventoryComplete === true,
+      1_500,
+    );
+    await Promise.all([retrying, normalRefresh]);
+    expect(settled.entries[0]?.title).toBe("Last known");
+    expect(fake.listCalls.filter((call) => call.subscribe === undefined).length).toBeGreaterThan(
+      pagesBeforeRefresh,
+    );
+    await directory.dispose();
+  });
+
+  it("starts the latest Retry's provisional walk while its subscription is held", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { title: "Last known" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    const initialPages = fake.listCalls.filter((call) => call.subscribe === undefined).length;
+    const first = fake.holdNextSubscribe();
+    const second = fake.holdNextSubscribe();
+    const firstRetry = directory.retry();
+    await first.started;
+    const secondRetry = directory.retry();
+    await second.started;
+
+    await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries[0]?.title === "Last known",
+      1_500,
+    );
+    expect(latest.live).toBe(false);
+    expect(latest.inventoryComplete).toBe(false);
+    expect(fake.listCalls.filter((call) => call.subscribe === undefined).length).toBeGreaterThan(
+      initialPages,
+    );
+
+    second.release();
+    first.release();
+    await Promise.all([firstRetry, secondRetry]);
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.live === true && state.inventoryComplete === true,
+      1_500,
+    );
+    expect(settled.entries[0]?.title).toBe("Last known");
+    await directory.dispose();
+  });
+
+  it("applies an update buffered after activation over the reconciling walk", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { title: "Before" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    const subscribe = fake.holdNextSubscribe();
+    const page = fake.holdNextPage();
+    const retrying = directory.retry();
+    await page.started;
+
+    subscribe.release();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fake.emitUpdate({
+      kind: "upsert",
+      agent: {
+        ...entry("agent-a", { title: "After activation" }).agent,
+        updatedAt: "2026-10-18T10:05:00.000Z",
+      },
+    } as PaseoAgentUpdate);
+    page.release();
+
+    const settled = await waitForState(
+      () => latest,
+      (state) =>
+        state.status === "ready" &&
+        state.live === true &&
+        state.inventoryComplete === true &&
+        state.entries[0]?.title === "After activation",
+      1_500,
+    );
+    await retrying;
+    expect(settled.entries[0]?.updatedAt).toBe("2026-10-18T10:05:00.000Z");
+    expect(fake.listCalls.filter((call) => call.subscribe !== undefined)).toHaveLength(2);
+
+    await directory.dispose();
+  });
+
+  it("keeps the latest Retry live when the old subscription settles late", async () => {
+    const fake = fakeDirectory([[entry("agent-a")]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    const initialPages = fake.listCalls.filter((call) => call.subscribe === undefined).length;
+    const first = fake.holdNextSubscribe();
+    const second = fake.holdNextSubscribe();
+    const firstRetry = directory.retry();
+    await first.started;
+    const secondRetry = directory.retry();
+    await second.started;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    second.release();
+    await Promise.all([firstRetry, secondRetry]);
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.live === true && state.inventoryComplete === true,
+      1_500,
+    );
+    const pageCallsAfterSettled = fake.listCalls.filter(
+      (call) => call.subscribe === undefined,
+    ).length;
+    expect(pageCallsAfterSettled).toBeGreaterThan(initialPages + 1);
+
+    first.release();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(settled.status).toBe("ready");
+    expect(settled.live).toBe(true);
+    expect(settled.inventoryComplete).toBe(true);
+    expect(fake.listCalls.filter((call) => call.subscribe === undefined)).toHaveLength(
+      pageCallsAfterSettled,
+    );
+    await directory.dispose();
+  });
+
+  it("starts a fresh walk for each reconnect while an earlier read is held", async () => {
+    const fake = fakeDirectory([[entry("agent-a", { title: "Old" })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({
+      client: () => fake.client,
+      includeArchived: false,
+      onChange: (state) => {
+        latest = state;
+      },
+    });
+
+    await directory.start();
+    const firstHeld = fake.holdNextPage();
+    const oldRefresh = directory.refresh();
+    await firstHeld.started;
+
+    fake.setPages([[entry("agent-a", { title: "First reconnect" })]]);
+    const secondHeld = fake.holdNextPage();
+    const firstReconnect = directory.reconnect();
+    await secondHeld.started;
+
+    fake.setPages([[entry("agent-a", { title: "Latest reconnect" })]]);
+    const latestReconnect = directory.reconnect();
+    const settled = await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.entries[0]?.title === "Latest reconnect",
+      1_500,
+    );
+    await Promise.all([firstReconnect, latestReconnect]);
+
+    expect(settled.entries[0]?.title).toBe("Latest reconnect");
+    firstHeld.release();
+    secondHeld.release();
+    await oldRefresh;
+    expect(latest.entries[0]?.title).toBe("Latest reconnect");
 
     await directory.dispose();
   });
@@ -1295,10 +1874,12 @@ describe("SessionDirectory", () => {
     const previousPages = latest.pages;
     const previousReadAt = latest.lastUpdatedAt;
     const subscribe = fake.holdNextSubscribe();
+    const heldPage = fake.holdNextPage();
     const changing = directory.setIncludeArchived(true);
     await subscribe.started;
-    fake.failNext();
+    fake.failAlways();
     subscribe.release();
+    heldPage.release();
     await changing;
 
     expect(latest.includeArchived).toBe(true);
@@ -1336,7 +1917,7 @@ describe("SessionDirectory", () => {
     await directory.dispose();
   });
 
-  it("serializes a second refresh while the first waits for the re-subscribe", async () => {
+  it("serializes a second refresh while the first walks before the re-subscribe", async () => {
     const fake = fakeDirectory([[entry("agent-a")]]);
     let latest = emptyDirectoryState();
     const directory = new SessionDirectory({
@@ -1350,25 +1931,34 @@ describe("SessionDirectory", () => {
     await directory.start();
     fake.emitError(new Error("live updates stopped"));
     fake.listCalls.length = 0;
+    const page = fake.holdNextPage();
     const subscribe = fake.holdNextSubscribe();
     const first = directory.refresh();
-    await subscribe.started;
-    const second = directory.refresh();
-    const page = fake.holdNextPage();
-    subscribe.release();
     await page.started;
+    const pagesDuringFirstWalk = fake.listCalls.filter(
+      (call) => call.subscribe === undefined,
+    ).length;
+    const second = directory.refresh();
     const third = directory.refresh();
 
-    expect(fake.listCalls.filter((call) => call.subscribe === undefined)).toHaveLength(1);
+    expect(
+      fake.listCalls.filter((call) => call.subscribe === undefined),
+    ).toHaveLength(pagesDuringFirstWalk);
 
+    subscribe.release();
     page.release();
+    await waitForState(
+      () => latest,
+      (state) => state.status === "ready" && state.live === true && state.inventoryComplete === true,
+      1_500,
+    );
     await Promise.all([first, second, third]);
     expect(latest.entries.map((item) => item.id)).toContain("agent-a");
 
     await directory.dispose();
   });
 
-  it("does not walk after dispose while the subscription is pending", async () => {
+  it("does not start another page after dispose while the subscription is pending", async () => {
     const fake = fakeDirectory([[entry("agent-a")]]);
     const directory = new SessionDirectory({
       client: () => fake.client,
@@ -1376,14 +1966,21 @@ describe("SessionDirectory", () => {
       onChange: () => undefined,
     });
 
+    const page = fake.holdNextPage();
     const subscribe = fake.holdNextSubscribe();
     const starting = directory.start();
-    await subscribe.started;
+    await page.started;
+    const pagesStarted = fake.listCalls.filter(
+      (call) => call.subscribe === undefined,
+    ).length;
     await directory.dispose();
+    page.release();
     subscribe.release();
     await starting;
 
-    expect(fake.listCalls.filter((call) => call.subscribe === undefined)).toHaveLength(0);
+    expect(
+      fake.listCalls.filter((call) => call.subscribe === undefined),
+    ).toHaveLength(pagesStarted);
   });
 
   it("opens one subscription when refresh races a pending connect", async () => {
@@ -1474,4 +2071,14 @@ describe("routine refresh after an Archive X", () => {
     expect(fake.listCalls).toHaveLength(calls);
     await s.directory.dispose();
   });
+});
+
+it("offers a continuation hint only on an active native error or running provider refusal", () => {
+  for (const status of ["idle", "error", "running"] as const) {
+    const source = entry("issue", { status });
+    expect(toDirectoryEntry(source).providerBlocked).toBeUndefined();
+    const agent = { ...source.agent, lastError: "quota" };
+    expect(!!toDirectoryEntry({ ...source, agent }).providerBlocked).toBe(status !== "idle");
+    expect(toDirectoryEntry({ ...source, agent: { ...agent, archivedAt: "2026-01-01" } }).providerBlocked).toBeUndefined();
+  }
 });

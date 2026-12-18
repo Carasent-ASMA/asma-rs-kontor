@@ -98,6 +98,8 @@ mod hosted_directory;
 #[path = "contract/paseo_0_11_2.rs"]
 mod paseo_0_11_2;
 
+#[path = "contract/host_routes.rs"]
+mod host_routes;
 #[path = "contract/seat_profiles.rs"]
 mod seat_profiles;
 
@@ -1450,24 +1452,228 @@ fn opencode_agent(intent: &str, applied: Option<bool>, archived: bool) -> serde_
     agent
 }
 
+/// The prompt the standard launch's create sends as its first turn.
+const FIRST_TURN_PROMPT: &str = "bootstrap the role";
+
 /// A canonical timeline page for the recovery scan.
 ///
-/// `client_message_id` present means the first turn is provably on the agent;
-/// `None` means the page carries somebody else's turn instead.
+/// `client_message_id` present means the launch's original first turn, with
+/// the exact prompt its create sent, is provably on the agent; `None` means
+/// the page carries somebody else's turn instead.
 fn first_turn_page(client_message_id: Option<&str>) -> serde_json::Value {
     let mut page = v(TIMELINE_MESSAGE_LANDED);
-    page["entries"][0]["item"]["clientMessageId"] = match client_message_id {
-        Some(id) => serde_json::json!(id),
-        None => serde_json::json!("some-other-turn"),
-    };
+    let item = &mut page["entries"][0]["item"];
+    match client_message_id {
+        Some(id) => {
+            item["clientMessageId"] = serde_json::json!(id);
+            item["text"] = serde_json::json!(FIRST_TURN_PROMPT);
+        }
+        None => item["clientMessageId"] = serde_json::json!("some-other-turn"),
+    }
     page["hasOlder"] = serde_json::json!(false);
     page["gap"] = serde_json::json!(false);
     page
 }
 
+/// One canonical entry at native sequence `seq`: an item of `item_type`
+/// carrying `id` and `text` when given.
+fn canonical_entry(
+    seq: u64,
+    item_type: &str,
+    id: Option<&str>,
+    text: Option<&str>,
+) -> serde_json::Value {
+    let mut entry = v(TIMELINE_MESSAGE_LANDED)["entries"][0].clone();
+    entry["item"] = serde_json::json!({ "type": item_type });
+    if let Some(id) = id {
+        entry["item"]["clientMessageId"] = serde_json::json!(id);
+    }
+    if let Some(text) = text {
+        entry["item"]["text"] = serde_json::json!(text);
+    }
+    entry["seqStart"] = serde_json::json!(seq);
+    entry["seqEnd"] = serde_json::json!(seq);
+    entry["sourceSeqRanges"] = serde_json::json!([{ "startSeq": seq, "endSeq": seq }]);
+    entry
+}
+
+/// A user turn at `seq` under `id`, with `text` when given.
+fn user_turn(seq: u64, id: &str, text: Option<&str>) -> serde_json::Value {
+    canonical_entry(seq, "user_message", Some(id), text)
+}
+
+/// An assistant reply at `seq`: a non-user item, never a turn.
+fn reply(seq: u64) -> serde_json::Value {
+    canonical_entry(seq, "assistant_message", None, Some("synthetic reply"))
+}
+
+/// A canonical page read `direction` holding `entries`, ascending and
+/// nonempty, its cursors at their first and last sequence, with older content
+/// before it when `has_older`.
+fn canonical_page(
+    direction: &str,
+    entries: &[serde_json::Value],
+    has_older: bool,
+) -> serde_json::Value {
+    let mut page = first_turn_page(None);
+    let epoch = page["epoch"].clone();
+    let at = |entry: Option<&serde_json::Value>| serde_json::json!({ "epoch": epoch, "seq": entry.map(|entry| entry["seqStart"].clone()) });
+    page["direction"] = serde_json::json!(direction);
+    page["startCursor"] = at(entries.first());
+    page["endCursor"] = at(entries.last());
+    page["entries"] = serde_json::json!(entries);
+    page["hasOlder"] = serde_json::json!(has_older);
+    page
+}
+
+/// Serve `pages` to the recovery walk in read order, the last one standing.
+fn serve_timeline(plane: &Plane, pages: &[serde_json::Value]) {
+    if let Some((last, earlier)) = pages.split_last() {
+        for page in earlier {
+            plane
+                .daemon
+                .queue_answer_rpc("fetch_agent_timeline_request", page.clone());
+        }
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agent_timeline_request", last.clone());
+    }
+}
+
 /// The `create_agent_request` answer for a created seat.
 fn created_answer(agent: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "status": "agent_created", "agent": agent["agent"] })
+}
+
+/// The slot census answer listing exactly `agents`.
+fn listing(agents: &[&serde_json::Value]) -> serde_json::Value {
+    let mut listed = v(AGENT_LIST_IMPLEMENT);
+    listed["entries"] = agents
+        .iter()
+        .map(|agent| serde_json::json!({ "agent": agent["agent"] }))
+        .collect();
+    listed
+}
+
+/// A second admission for the standard slot, for another run: whether it is
+/// granted an authority, or the refusal itself.
+async fn readmission(plane: &Plane) -> Result<bool, RuntimeError> {
+    let outcome = plane
+        .adapter
+        .admit_launch(&AdmissionRequest {
+            slot: RoleSlotKey::new(team_run(), slot("implement-a")),
+            agent_run_id: run(RUN_QA),
+            binding_id: RuntimeBindingId::generate(),
+            replaces: None,
+            requested_at: at("2026-08-10T09:05:00Z"),
+        })
+        .await?;
+    Ok(outcome.into_authority().is_ok())
+}
+
+/// Whether a second admission for the standard slot is refused because a
+/// launch into it is still in flight, so the claim of an unresolved launch is
+/// still held. Any other answer, an unrelated refusal included, is not.
+async fn slot_is_held(plane: &Plane) -> bool {
+    matches!(
+        readmission(plane).await,
+        Err(RuntimeError::SlotAlreadyAdmitted { rule }) if rule.contains("already in flight")
+    )
+}
+
+/// A launch whose own frame seat may exist unbound held exactly its claim: it
+/// refused with that unknown, the checkpoint keeps only this launch's claim by
+/// slot, run and binding with nothing bound or occupied for it, and only then
+/// is a second admission refused as in flight.
+async fn assert_unbound_claim_held(
+    plane: &Plane,
+    error: &RuntimeError,
+    agent_run_id: AgentRunId,
+    binding_id: RuntimeBindingId,
+    case: &str,
+) {
+    assert_claim_held(
+        plane,
+        error,
+        "exists unbound",
+        agent_run_id,
+        binding_id,
+        case,
+    )
+    .await;
+}
+
+/// A launch held exactly its claim under the unknown naming `rule_part`: the
+/// checkpoint keeps only this launch's claim by slot, run and binding with
+/// nothing bound or occupied for it, and only then is a second admission
+/// refused as in flight.
+async fn assert_claim_held(
+    plane: &Plane,
+    error: &RuntimeError,
+    rule_part: &str,
+    agent_run_id: AgentRunId,
+    binding_id: RuntimeBindingId,
+    case: &str,
+) {
+    assert!(
+        matches!(error, RuntimeError::DeliveryConfirmationUnknown { rule }
+            if rule.contains(rule_part)),
+        "{case}: held as unknown: {error:?}"
+    );
+    let checkpoint = plane.adapter.checkpoint();
+    assert!(
+        matches!(checkpoint.claims.as_slice(), [claim]
+            if claim.slot == RoleSlotKey::new(team_run(), slot("implement-a"))
+                && claim.agent_run_id == agent_run_id
+                && claim.binding_id == binding_id),
+        "{case}: exactly this launch's claim: {:?}",
+        checkpoint.claims
+    );
+    assert!(
+        !checkpoint
+            .bindings
+            .iter()
+            .any(|snapshot| snapshot.agent_run_id() == agent_run_id),
+        "{case}: nothing was bound"
+    );
+    assert!(checkpoint.seats.is_empty(), "{case}: no seat was occupied");
+    assert!(
+        slot_is_held(plane).await,
+        "{case}: a second admission is refused as in flight"
+    );
+}
+
+/// The launch's claim became its bound seat.
+fn assert_claim_bound(plane: &Plane, agent_run_id: AgentRunId, case: &str) {
+    let checkpoint = plane.adapter.checkpoint();
+    assert!(
+        checkpoint.claims.is_empty(),
+        "{case}: no claim is left in flight"
+    );
+    assert!(
+        checkpoint
+            .bindings
+            .iter()
+            .any(|snapshot| snapshot.agent_run_id() == agent_run_id),
+        "{case}: the run is bound"
+    );
+}
+
+/// No create, prompt or compensation reached the daemon.
+fn assert_no_effect(plane: &Plane, case: &str) {
+    for rpc in [
+        "rpc create_agent_request",
+        "rpc agent.create.request",
+        "rpc send_agent_message_request",
+        "rpc archive_agent_request",
+    ] {
+        assert_eq!(
+            plane.daemon.count(rpc),
+            0,
+            "{case}: {rpc} after {:?}",
+            plane.daemon.calls()
+        );
+    }
 }
 
 /// Build one OpenCode launch request against a plane.
@@ -1524,6 +1730,400 @@ async fn opencode_launch(
         run(RUN_IMPLEMENT),
     )
     .await
+}
+
+/// Every RPC a passive read of a recorded attempt must never send.
+const RECOVERY_EFFECTS: [&str; 6] = [
+    "rpc create_agent_request",
+    "rpc agent.create.request",
+    "rpc send_agent_message_request",
+    "rpc archive_agent_request",
+    "rpc agent.timeline.set_subscription.request",
+    "rpc creation.subscribe.request",
+];
+
+/// `request` launched through a recording gate that refuses when `refuse`,
+/// with every attempt the gate was handed and whether no create had been sent
+/// when it was.
+async fn launch_recording(
+    plane: &Plane,
+    request: &LaunchRequest,
+    refuse: bool,
+) -> (
+    RuntimeResult<LaunchOutcome>,
+    Vec<(kontor_runtime::adapter::LaunchAttempt, bool)>,
+) {
+    use kontor_runtime::adapter::{LaunchAttempt, LaunchAttemptGate};
+    let daemon = Arc::clone(&plane.daemon);
+    let seen = std::sync::Mutex::new(Vec::new());
+    let outcome = {
+        let gate = |attempt: &LaunchAttempt| -> RuntimeResult<()> {
+            let unsent = daemon.count("rpc create_agent_request") == 0
+                && daemon.count("rpc agent.create.request") == 0;
+            seen.lock()
+                .expect("the gate record")
+                .push((attempt.clone(), unsent));
+            if refuse {
+                return Err(RuntimeError::DeliveryConfirmationUnknown {
+                    rule: "the test gate refuses this attempt",
+                });
+            }
+            Ok(())
+        };
+        let gate: &LaunchAttemptGate<'_> = &gate;
+        plane.adapter.launch_attempt(request, Some(gate)).await
+    };
+    (outcome, seen.into_inner().expect("the gate record"))
+}
+
+/// A recorded attempt that `cold` reads back stays unresolved, with no effect.
+async fn assert_recovery_held(
+    cold: &PaseoAdapter,
+    daemon: &RecordedPaseo,
+    attempt: &kontor_runtime::adapter::LaunchAttempt,
+    agent_run_id: AgentRunId,
+    case: &str,
+) {
+    let before = RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc));
+    let read = cold
+        .lookup_launch_attempt(team_run(), agent_run_id, &slot("implement-a"), attempt)
+        .await;
+    assert!(
+        read.is_err(),
+        "{case}: an unproved attempt stays unresolved, not {read:?}"
+    );
+    assert_eq!(
+        RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc)),
+        before,
+        "{case}: a passive read makes no effect"
+    );
+}
+
+/// Every grant a server identity carries, withdrawn: each list of names is
+/// emptied and each flag cleared.
+fn withdraw_grants(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) if items.iter().all(serde_json::Value::is_string) => {
+            items.clear();
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(withdraw_grants),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(withdraw_grants),
+        serde_json::Value::Bool(flag) => *flag = false,
+        _ => {}
+    }
+}
+
+#[test]
+fn a_launch_attempt_correlation_round_trips_only_in_canonical_form() {
+    use kontor_core::id::ContentHash;
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let longest = LaunchAttempt {
+        binding_id: RuntimeBindingId::generate(),
+        keyed: true,
+        generation: u64::MAX,
+        intent_digest: ContentHash::of(b"intent"),
+        prompt_digest: ContentHash::of(b"prompt"),
+        context_digest: ContentHash::of(b"context"),
+    };
+    let shortest = LaunchAttempt {
+        keyed: false,
+        generation: 0,
+        ..longest.clone()
+    };
+    for attempt in [&longest, &shortest] {
+        let correlation = attempt.to_correlation().expect("every attempt encodes");
+        assert!(
+            correlation.as_str().len() <= 256,
+            "{}",
+            correlation.as_str()
+        );
+        assert_eq!(
+            LaunchAttempt::from_correlation(&correlation).as_ref(),
+            Some(attempt)
+        );
+    }
+    let encoded = longest
+        .to_correlation()
+        .expect("the longest attempt encodes");
+    let parts: Vec<String> = encoded.as_str().split('.').map(str::to_owned).collect();
+    let replaced = |index: usize, with: &str| {
+        let mut changed = parts.clone();
+        changed[index] = with.to_owned();
+        changed.join(".")
+    };
+    let mut malformed = vec![
+        replaced(0, "la2"),
+        replaced(1, "not-a-binding"),
+        replaced(2, "2"),
+        replaced(2, ""),
+        replaced(3, "0ffffffffffffffff"),
+        replaced(3, "+ffffffffffffffff"),
+        replaced(3, "FFFFFFFFFFFFFFFF"),
+        replaced(3, "10000000000000000"),
+        replaced(3, ""),
+        replaced(4, &"a".repeat(63)),
+        replaced(5, &"A".repeat(64)),
+        replaced(6, ""),
+        format!("{}.0", encoded.as_str()),
+        parts[..6].join("."),
+    ];
+    let upper = parts[1].to_uppercase();
+    if upper != parts[1] {
+        malformed.push(replaced(1, &upper));
+    }
+    for (case, text) in malformed.iter().enumerate() {
+        if let Ok(correlation) = ExternalId::parse(text) {
+            assert_eq!(
+                LaunchAttempt::from_correlation(&correlation),
+                None,
+                "case {case}: {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_recording_gate_fixes_the_exact_attempt_before_its_one_create() {
+    use kontor_core::id::ContentHash;
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+    let intent = standard_intent(binding_id, agent_run_id);
+    let agent = opencode_agent(&intent, Some(true), false);
+    plane
+        .daemon
+        .set_answer_rpc("create_agent_request", created_answer(&agent));
+
+    let (outcome, seen) = launch_recording(&plane, &request, false).await;
+    outcome.expect("a recorded healthy attempt launches and binds exactly as before");
+    assert_eq!(plane.daemon.count("rpc create_agent_request"), 1);
+    let [(attempt, true)] = seen.as_slice() else {
+        panic!("one attempt, recorded before its create: {seen:?}");
+    };
+    assert_eq!(attempt.binding_id, binding_id);
+    assert!(!attempt.keyed, "an unkeyed create is recorded as unkeyed");
+    assert_eq!(attempt.intent_digest.to_string(), intent);
+    assert_eq!(
+        attempt.prompt_digest,
+        ContentHash::of(FIRST_TURN_PROMPT.as_bytes())
+    );
+    let correlation = attempt.to_correlation().expect("the attempt encodes");
+    assert_eq!(
+        LaunchAttempt::from_correlation(&correlation).as_ref(),
+        Some(attempt)
+    );
+}
+
+#[tokio::test]
+async fn a_refusing_gate_sends_nothing_and_keeps_the_claim() {
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+
+    let (outcome, seen) = launch_recording(&plane, &request, true).await;
+    let error = outcome.expect_err("a refused attempt is not sent");
+    assert_eq!(seen.len(), 1);
+    assert_no_effect(&plane, "a refused attempt");
+    // Any hold wording will do; the claim itself must be exactly this launch's.
+    assert_claim_held(
+        &plane,
+        &error,
+        "",
+        agent_run_id,
+        binding_id,
+        "a refused attempt",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_cold_adapter_proves_a_recorded_attempt_passively_or_holds_it() {
+    use kontor_core::id::ContentHash;
+    use kontor_runtime::adapter::LaunchAttempt;
+
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+    plane.daemon.lose_next_rpc("create_agent_request");
+    let (outcome, seen) = launch_recording(&plane, &request, false).await;
+    let error = outcome.expect_err("a recorded attempt whose create answer was lost is unresolved");
+    assert_eq!(plane.daemon.count("rpc create_agent_request"), 1);
+    assert_claim_held(
+        &plane,
+        &error,
+        "",
+        agent_run_id,
+        binding_id,
+        "a lost create answer",
+    )
+    .await;
+    let [(attempt, true)] = seen.as_slice() else {
+        panic!("one attempt, recorded before its create: {seen:?}");
+    };
+    let attempt = attempt.clone();
+
+    // The process dies: a cold adapter over the same recorded plane, with an
+    // empty checkpoint of another generation and no binding restored.
+    let Plane { daemon, adapter } = plane;
+    drop(adapter);
+    let cold = PaseoAdapter::new(
+        config(),
+        Box::new(Arc::clone(&daemon)),
+        PaseoCheckpoint::fresh(2, name(HOST_KEY)),
+    )
+    .expect("an empty checkpoint restores");
+    let intent = standard_intent(binding_id, agent_run_id);
+    let agent = opencode_agent(&intent, Some(true), false);
+    let turn = first_turn_page(Some(&first_turn_id(agent_run_id, binding_id)));
+    daemon.set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+    daemon.set_answer_rpc("fetch_agent_timeline_request", turn.clone());
+    let role = slot("implement-a");
+
+    let before = RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc));
+    let identity = cold
+        .lookup_launch_attempt(team_run(), agent_run_id, &role, &attempt)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "the exact recorded native is proved: {error:?} after {:?}",
+                daemon.calls()
+            )
+        });
+    assert_eq!(identity.native_id.as_str(), AGENT_ID);
+    assert_eq!(
+        identity.generation, attempt.generation,
+        "the original generation, not the cold one"
+    );
+    assert_eq!(
+        RECOVERY_EFFECTS.map(|rpc| daemon.count(rpc)),
+        before,
+        "a passive read makes no effect"
+    );
+
+    daemon.set_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+    assert_recovery_held(
+        &cold,
+        &daemon,
+        &attempt,
+        agent_run_id,
+        "no native on the plane",
+    )
+    .await;
+    let archived = opencode_agent(&intent, Some(true), true);
+    let mut twin = agent.clone();
+    twin["agent"]["id"] = serde_json::json!("agent-recorded-twin");
+    let mut moved = agent.clone();
+    moved["agent"]["cwd"] = serde_json::json!("/elsewhere/kontor-worktree");
+    for (case, listed) in [
+        ("an archived native", listing(&[&archived])),
+        ("an extra native in the slot", listing(&[&agent, &twin])),
+        ("a native outside the pinned worktree", listing(&[&moved])),
+    ] {
+        daemon.set_answer_rpc("fetch_agents_request", listed);
+        assert_recovery_held(&cold, &daemon, &attempt, agent_run_id, case).await;
+    }
+    daemon.set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+
+    let mut changed = turn.clone();
+    changed["entries"][0]["item"]["text"] = serde_json::json!("a different first prompt");
+    daemon.set_answer_rpc("fetch_agent_timeline_request", changed);
+    assert_recovery_held(
+        &cold,
+        &daemon,
+        &attempt,
+        agent_run_id,
+        "a changed first-turn body",
+    )
+    .await;
+    daemon.set_answer_rpc("fetch_agent_timeline_request", turn.clone());
+
+    for (case, placed) in [
+        ("a workspace in another folder", WORKSPACE_OTHER_CWD),
+        ("a root or plain local workspace", WORKSPACE_ROOT_LOCAL),
+        ("a workspace of another project", WORKSPACE_OTHER_PROJECT),
+        ("a worktree Paseo provisioned itself", WORKSPACE_PASEO_OWNED),
+    ] {
+        daemon.set_answer_rpc("fetch_workspaces_request", v(placed));
+        assert_recovery_held(&cold, &daemon, &attempt, agent_run_id, case).await;
+    }
+    daemon.set_answer_rpc("fetch_workspaces_request", v(WORKSPACE_LIST_ONE));
+
+    for (case, recorded) in [
+        (
+            "a keyed record of an unkeyed native",
+            LaunchAttempt {
+                keyed: true,
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another launch intent",
+            LaunchAttempt {
+                intent_digest: ContentHash::of(b"another intent"),
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another first prompt",
+            LaunchAttempt {
+                prompt_digest: ContentHash::of(b"another prompt"),
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another generation",
+            LaunchAttempt {
+                generation: attempt.generation + 1,
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another placement context",
+            LaunchAttempt {
+                context_digest: ContentHash::of(b"another context"),
+                ..attempt.clone()
+            },
+        ),
+        (
+            "another binding",
+            LaunchAttempt {
+                binding_id: RuntimeBindingId::generate(),
+                ..attempt.clone()
+            },
+        ),
+    ] {
+        assert_recovery_held(&cold, &daemon, &recorded, agent_run_id, case).await;
+    }
+
+    // Nothing was bound or learned: the exact record still proves the same native.
+    let again = cold
+        .lookup_launch_attempt(team_run(), agent_run_id, &role, &attempt)
+        .await
+        .expect("a passive read leaves nothing behind");
+    assert_eq!(again, identity);
+
+    let mut withdrawn = v(SERVER_INFO);
+    withdraw_grants(&mut withdrawn);
+    let unread = Plane::build(
+        opencode_capable_daemon().announcing(&withdrawn),
+        PaseoCheckpoint::fresh(2, name(HOST_KEY)),
+    );
+    unread
+        .daemon
+        .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+    unread
+        .daemon
+        .set_answer_rpc("fetch_agent_timeline_request", turn);
+    let refused = unread
+        .adapter
+        .lookup_launch_attempt(team_run(), agent_run_id, &role, &attempt)
+        .await;
+    assert!(refused.is_err(), "no read grant, no proof: {refused:?}");
+    assert_eq!(
+        unread.daemon.count("rpc fetch_agents_request"),
+        0,
+        "no native is asked about without a read grant"
+    );
 }
 
 /// An OpenCode delivery launch on a daemon that does not advertise
@@ -2254,6 +2854,1104 @@ async fn a_matching_agent_without_its_first_turn_is_not_adopted() {
     );
 }
 
+/// An exact-intent seat an earlier attempt left is not adopted on labels. Each
+/// observation that does not prove its original first turn holds the claim
+/// with no create, prompt or compensation: an absent turn, a non-user echo, an
+/// empty history, a changed epoch label without the turn, a truncated history,
+/// a declared gap, reset or stale cursor, a page for another agent or in
+/// another projection beside the matching turn, and a failed read.
+#[tokio::test]
+async fn an_earlier_exact_seat_without_its_proved_first_turn_holds_the_claim() {
+    type Page = fn(&str) -> Option<serde_json::Value>;
+    /// The matching turn on a page that declares `flag`.
+    fn flagged(id: &str, flag: &str) -> Option<serde_json::Value> {
+        let mut page = first_turn_page(Some(id));
+        page[flag] = serde_json::json!(true);
+        Some(page)
+    }
+    const DECLARED: &str = "declares a reset, a stale cursor or dropped entries";
+    let cases: [(&str, Page, &str); 11] = [
+        (
+            "absent",
+            |_| Some(first_turn_page(None)),
+            "never told anything",
+        ),
+        (
+            "non-user echo",
+            |id| {
+                let mut page = first_turn_page(Some(id));
+                page["entries"][0]["item"]["type"] = serde_json::json!("assistant_message");
+                Some(page)
+            },
+            "never told anything",
+        ),
+        (
+            "empty",
+            |_| {
+                let mut page = first_turn_page(None);
+                page["entries"] = serde_json::json!([]);
+                Some(page)
+            },
+            "never told anything",
+        ),
+        (
+            "changed epoch label alone, without the turn",
+            |_| {
+                let mut page = first_turn_page(None);
+                page["epoch"] = serde_json::json!("another-epoch");
+                page["startCursor"]["epoch"] = serde_json::json!("another-epoch");
+                page["endCursor"]["epoch"] = serde_json::json!("another-epoch");
+                Some(page)
+            },
+            "never told anything",
+        ),
+        (
+            "truncated",
+            |_| {
+                let mut page = first_turn_page(None);
+                page["hasOlder"] = serde_json::json!(true);
+                page["startCursor"] = serde_json::Value::Null;
+                Some(page)
+            },
+            "no cursor onward",
+        ),
+        ("gap beside the turn", |id| flagged(id, "gap"), DECLARED),
+        ("reset beside the turn", |id| flagged(id, "reset"), DECLARED),
+        (
+            "stale cursor beside the turn",
+            |id| flagged(id, "staleCursor"),
+            DECLARED,
+        ),
+        (
+            "another agent beside the turn",
+            |id| {
+                let mut page = first_turn_page(Some(id));
+                page["agentId"] = serde_json::json!("another-agent");
+                Some(page)
+            },
+            "answered for another agent",
+        ),
+        (
+            "another projection beside the turn",
+            |id| {
+                let mut page = first_turn_page(Some(id));
+                page["projection"] = serde_json::json!("projected");
+                Some(page)
+            },
+            "canonical projection",
+        ),
+        ("unreadable", |_| None, "could not be read"),
+    ];
+    for (case, page, rule_part) in cases {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let agent = opencode_agent(&intent, Some(true), false);
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+        match page(&first_turn_id(agent_run_id, binding_id)) {
+            Some(page) => {
+                plane
+                    .daemon
+                    .set_answer_rpc("fetch_agent_timeline_request", page);
+            }
+            None => {
+                plane.daemon.lose_next_rpc("fetch_agent_timeline_request");
+            }
+        }
+
+        let error = plane.adapter.launch(&request).await.expect_err(case);
+        assert!(
+            matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
+                if rule.contains(rule_part)),
+            "{case}: held as unknown: {error:?}"
+        );
+        assert_no_effect(&plane, case);
+        assert!(slot_is_held(&plane).await, "{case}: the claim is kept");
+    }
+}
+
+/// The lost-acknowledgement positive: an earlier exact-intent seat carrying its
+/// original first turn is adopted from this attempt's census, only after that
+/// turn was read, with no create, prompt or compensation.
+#[tokio::test]
+async fn an_earlier_exact_seat_with_its_original_first_turn_is_adopted_without_an_effect() {
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+    let intent = standard_intent(binding_id, agent_run_id);
+    let agent = opencode_agent(&intent, Some(true), false);
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+    plane.daemon.set_answer_rpc(
+        "fetch_agent_timeline_request",
+        first_turn_page(Some(&first_turn_id(agent_run_id, binding_id))),
+    );
+
+    let outcome = plane.adapter.launch(&request).await;
+    let ledger = plane.daemon.calls();
+    outcome.unwrap_or_else(|error| {
+        panic!("the proved earlier seat is adopted: {error:?} after {ledger:?}")
+    });
+    assert_no_effect(&plane, "adopted");
+    assert!(
+        plane.daemon.count("rpc fetch_agent_timeline_request") >= 1,
+        "adopted only after its first turn was read"
+    );
+}
+
+/// The ways the standard OpenCode launch reaches the first-turn proof: a lost
+/// create answer and an unresolved create, each settled by the census after
+/// its one create, and an earlier seat already in this attempt's census.
+const RECOVERIES: [&str; 3] = ["lost", "unresolved", "earlier"];
+
+/// Script recovery `path` up to the first-turn proof of `agent`.
+fn recovering(plane: &Plane, path: &str, agent: &serde_json::Value) {
+    match path {
+        "lost" => plane.daemon.lose_next_rpc("create_agent_request"),
+        "unresolved" => plane.daemon.set_answer_rpc(
+            "create_agent_request",
+            serde_json::json!({
+                "status": "agent_create_unresolved",
+                "requestId": "req-1",
+                "agentId": AGENT_ID,
+                "error": "compensation could not be confirmed",
+            }),
+        ),
+        _ => {}
+    }
+    if path != "earlier" {
+        for _ in 0..2 {
+            plane
+                .daemon
+                .queue_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+        }
+    }
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agents_request", listing(&[agent]));
+}
+
+/// Recovery `path` made only the create it began with, if any: no second
+/// create, no prompt and no archive.
+fn assert_recovery_effects(plane: &Plane, path: &str, case: &str) {
+    assert_eq!(
+        plane.daemon.count("rpc create_agent_request"),
+        usize::from(path != "earlier"),
+        "{case}: creates"
+    );
+    for rpc in [
+        "rpc agent.create.request",
+        "rpc send_agent_message_request",
+        "rpc archive_agent_request",
+    ] {
+        assert_eq!(plane.daemon.count(rpc), 0, "{case}: {rpc}");
+    }
+}
+
+/// A recovery proves the original prompt, not only its message id, and walks
+/// to the origin so an older page can still contradict a turn found on a newer
+/// one. On a lost, an unresolved and an earlier recovery alike, the original id
+/// with another body or no text, a later repeat of that id, an original
+/// contradicted on an older page, an earlier different user turn on the same
+/// or an older page, and a found turn whose walk then has no cursor, no end or
+/// a declared gap all hold exactly the claim with no further effect.
+#[tokio::test]
+async fn a_recovery_without_its_exact_original_prompt_holds_the_claim() {
+    type Timeline = fn(&str) -> Vec<serde_json::Value>;
+    const BODY: &str = "exact prompt";
+    const REPEATED: &str = "more than one user turn";
+    const PRECEDED: &str = "precedes this launch's message";
+    let cases: [(&str, Timeline, Option<&str>); 9] = [
+        (
+            "the original id with another body",
+            |id| {
+                let turn = user_turn(1, id, Some("another prompt"));
+                vec![canonical_page("tail", &[turn], false)]
+            },
+            Some(BODY),
+        ),
+        (
+            "the original id without text",
+            |id| vec![canonical_page("tail", &[user_turn(1, id, None)], false)],
+            Some(BODY),
+        ),
+        (
+            "a later repeat of the original id",
+            |id| {
+                let turns = [
+                    user_turn(1, id, Some(FIRST_TURN_PROMPT)),
+                    reply(2),
+                    user_turn(3, id, Some(FIRST_TURN_PROMPT)),
+                ];
+                vec![canonical_page("tail", &turns, false)]
+            },
+            Some(REPEATED),
+        ),
+        (
+            "an original contradicted on an older page",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                let older = user_turn(1, id, Some("another prompt"));
+                vec![
+                    canonical_page("tail", &[found], true),
+                    canonical_page("before", &[older], false),
+                ]
+            },
+            Some(REPEATED),
+        ),
+        (
+            "an earlier different user turn",
+            |id| {
+                let turns = [
+                    user_turn(1, "an-earlier-turn", Some("earlier work")),
+                    user_turn(2, id, Some(FIRST_TURN_PROMPT)),
+                ];
+                vec![canonical_page("tail", &turns, false)]
+            },
+            Some(PRECEDED),
+        ),
+        (
+            "an earlier different user turn on an older page",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                let older = user_turn(1, "an-earlier-turn", Some("earlier work"));
+                vec![
+                    canonical_page("tail", &[found], true),
+                    canonical_page("before", &[older], false),
+                ]
+            },
+            Some(PRECEDED),
+        ),
+        (
+            "a found turn with no cursor onward",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                let mut tail = canonical_page("tail", &[found], true);
+                tail["startCursor"] = serde_json::Value::Null;
+                vec![tail]
+            },
+            Some("no cursor onward"),
+        ),
+        (
+            "a found turn whose contiguous history outruns the page budget",
+            |id| {
+                let found = user_turn(5, id, Some(FIRST_TURN_PROMPT));
+                let mut pages = vec![canonical_page("tail", &[found], true)];
+                pages.extend(
+                    (1..=4)
+                        .rev()
+                        .map(|seq| canonical_page("before", &[reply(seq)], seq > 1)),
+                );
+                pages
+            },
+            Some("page budget"),
+        ),
+        (
+            "a found turn with a gap on an older page",
+            |id| {
+                let found = user_turn(2, id, Some(FIRST_TURN_PROMPT));
+                let mut older = canonical_page("before", &[reply(1)], false);
+                older["gap"] = serde_json::json!(true);
+                vec![canonical_page("tail", &[found], true), older]
+            },
+            None,
+        ),
+    ];
+    for path in RECOVERIES {
+        for (case, timeline, rule_part) in cases {
+            let case = format!("{path}: {case}");
+            let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+            let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+            let intent = standard_intent(binding_id, agent_run_id);
+            let agent = opencode_agent(&intent, Some(true), false);
+            recovering(&plane, path, &agent);
+            serve_timeline(&plane, &timeline(&first_turn_id(agent_run_id, binding_id)));
+
+            let error = plane.adapter.launch(&request).await.expect_err(&case);
+            // A declared gap reaches each caller as that caller's own unknown.
+            let expected = rule_part.unwrap_or(if path == "earlier" {
+                "dropped entries"
+            } else {
+                "did not prove its outcome"
+            });
+            assert_claim_held(&plane, &error, expected, agent_run_id, binding_id, &case).await;
+            assert_recovery_effects(&plane, path, &case);
+        }
+    }
+}
+
+/// Ordinary later work changes nothing: with the original turn and its exact
+/// prompt at the origin, and a reply and a later user turn under another id on
+/// a newer page, every recovery path adopts the seat after reading both pages,
+/// with no second create, prompt or archive.
+#[tokio::test]
+async fn a_recovery_with_ordinary_later_work_adopts_its_original_seat() {
+    for path in RECOVERIES {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let agent = opencode_agent(&intent, Some(true), false);
+        recovering(&plane, path, &agent);
+        let id = first_turn_id(agent_run_id, binding_id);
+        let later = [
+            reply(3),
+            user_turn(4, "a-later-turn", Some("more work")),
+            reply(5),
+        ];
+        let origin = [user_turn(1, &id, Some(FIRST_TURN_PROMPT)), reply(2)];
+        serve_timeline(
+            &plane,
+            &[
+                canonical_page("tail", &later, true),
+                canonical_page("before", &origin, false),
+            ],
+        );
+
+        let outcome = plane.adapter.launch(&request).await;
+        outcome.unwrap_or_else(|error| panic!("{path}: the original seat is adopted: {error:?}"));
+        assert_claim_bound(&plane, agent_run_id, path);
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agent_timeline_request"),
+            2,
+            "{path}: walked to the origin"
+        );
+        assert_recovery_effects(&plane, path, path);
+    }
+}
+
+/// A first turn is judged by native sequence, never by array position. On a
+/// lost, an unresolved and an earlier recovery alike, a later original listed
+/// before an earlier user turn, two entries at one sequence, a hole inside the
+/// tail, cursors beyond the entries or in another epoch, a tail that leaves
+/// newer content unread, an empty tail claiming older content, an older page
+/// listed in reverse or overlapping the newer one, and an empty older page all
+/// hold exactly the claim with no further effect. Ascending pages, alone or
+/// meeting at their boundary, still adopt the seat.
+#[tokio::test]
+async fn a_first_turn_is_judged_by_native_sequence_not_array_position() {
+    type Timeline = fn(&str) -> Vec<serde_json::Value>;
+    const ORDER: &str = "contiguous, ordered history";
+    fn original(seq: u64, id: &str) -> serde_json::Value {
+        user_turn(seq, id, Some(FIRST_TURN_PROMPT))
+    }
+    fn other(seq: u64) -> serde_json::Value {
+        user_turn(seq, "another-turn", Some("other work"))
+    }
+    fn with_cursors(mut page: serde_json::Value, start: u64, end: u64) -> serde_json::Value {
+        page["startCursor"]["seq"] = serde_json::json!(start);
+        page["endCursor"]["seq"] = serde_json::json!(end);
+        page
+    }
+    let cases: [(&str, Timeline, Option<&str>); 12] = [
+        (
+            "a later original listed before an earlier user turn",
+            |id| {
+                let tail = canonical_page("tail", &[original(2, id), other(1)], false);
+                vec![with_cursors(tail, 1, 2)]
+            },
+            Some(ORDER),
+        ),
+        (
+            "two entries at one sequence",
+            |id| {
+                let tail = canonical_page("tail", &[original(1, id), other(1)], false);
+                vec![with_cursors(tail, 1, 1)]
+            },
+            Some(ORDER),
+        ),
+        (
+            "a hole inside the tail",
+            |id| {
+                let tail = canonical_page("tail", &[original(1, id), other(3)], false);
+                vec![with_cursors(tail, 1, 3)]
+            },
+            Some(ORDER),
+        ),
+        (
+            "cursors beyond the entries",
+            |id| {
+                let tail = canonical_page("tail", &[original(1, id), reply(2)], false);
+                vec![with_cursors(tail, 1, 3)]
+            },
+            Some(ORDER),
+        ),
+        (
+            "a cursor in another epoch",
+            |id| {
+                let mut tail = canonical_page("tail", &[original(1, id)], false);
+                tail["startCursor"]["epoch"] = serde_json::json!("another-epoch");
+                vec![tail]
+            },
+            Some(ORDER),
+        ),
+        (
+            "a tail that leaves newer content unread",
+            |id| {
+                let mut tail = canonical_page("tail", &[original(1, id)], false);
+                tail["hasNewer"] = serde_json::json!(true);
+                vec![tail]
+            },
+            Some(ORDER),
+        ),
+        (
+            "an empty tail claiming older content",
+            |_| {
+                let mut tail = canonical_page("tail", &[], true);
+                tail["startCursor"] = serde_json::Value::Null;
+                tail["endCursor"] = serde_json::Value::Null;
+                vec![tail]
+            },
+            Some(ORDER),
+        ),
+        (
+            "an older page listed in reverse",
+            |id| {
+                let older = canonical_page("before", &[original(2, id), other(1)], false);
+                vec![
+                    canonical_page("tail", &[reply(3)], true),
+                    with_cursors(older, 1, 2),
+                ]
+            },
+            Some(ORDER),
+        ),
+        (
+            "an older page overlapping the newer one",
+            |id| {
+                vec![
+                    canonical_page("tail", &[other(2)], true),
+                    canonical_page("before", &[original(1, id), reply(2)], false),
+                ]
+            },
+            Some(ORDER),
+        ),
+        (
+            "an empty older page",
+            |id| {
+                let mut older = canonical_page("before", &[], false);
+                older["startCursor"] = serde_json::Value::Null;
+                older["endCursor"] = serde_json::Value::Null;
+                vec![canonical_page("tail", &[original(2, id)], true), older]
+            },
+            Some(ORDER),
+        ),
+        (
+            "ascending, the original first",
+            |id| {
+                let turns = [original(1, id), reply(2), other(3)];
+                vec![canonical_page("tail", &turns, false)]
+            },
+            None,
+        ),
+        (
+            "ascending pages that meet at their boundary",
+            |id| {
+                vec![
+                    canonical_page("tail", &[other(2)], true),
+                    canonical_page("before", &[original(1, id)], false),
+                ]
+            },
+            None,
+        ),
+    ];
+    for path in RECOVERIES {
+        for (case, timeline, rule_part) in cases {
+            let case = format!("{path}: {case}");
+            let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+            let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+            let intent = standard_intent(binding_id, agent_run_id);
+            let agent = opencode_agent(&intent, Some(true), false);
+            recovering(&plane, path, &agent);
+            let pages = timeline(&first_turn_id(agent_run_id, binding_id));
+            serve_timeline(&plane, &pages);
+
+            let outcome = plane.adapter.launch(&request).await;
+            match rule_part {
+                Some(rule_part) => {
+                    let error = outcome.expect_err(&case);
+                    assert_claim_held(&plane, &error, rule_part, agent_run_id, binding_id, &case)
+                        .await;
+                }
+                None => {
+                    outcome.unwrap_or_else(|error| panic!("{case}: adopted: {error:?}"));
+                    assert_claim_bound(&plane, agent_run_id, &case);
+                }
+            }
+            assert_eq!(
+                plane.daemon.count("rpc fetch_agent_timeline_request"),
+                pages.len(),
+                "{case}: pages read"
+            );
+            assert_recovery_effects(&plane, path, &case);
+        }
+    }
+}
+
+/// A first turn is judged on the responses Paseo itself sent, before canonical
+/// reconstruction can replace a folded page's cursors with computed ones or
+/// keep only the first page's projection. The legitimate history, from the
+/// first sequence or a later one, is a folded tail that ends where an earlier
+/// anchor completes and carries ordinary later work, an older page whose
+/// window runs past its last entry to a hole, and the innermost page whose
+/// anchor fills that hole from beyond its own window. A second history closes
+/// its older page's hole only on the second of two successive fills. On a
+/// lost, an unresolved and an earlier recovery alike, either cursor of any
+/// page of the first one sequence off its window or stamped in another epoch,
+/// a missing start on any of them while it claims older content, anchors out
+/// of order or past a window, a rebuilt original under an end past its reply,
+/// and any response of the second in another projection, an empty fill
+/// included, all hold exactly the claim at the read that carried the
+/// contradiction, before any further fill, with no further effect. Both
+/// histories as sent, the first without its optional cursors, and a rebuilt
+/// original inside its window adopt the seat.
+#[tokio::test]
+async fn a_first_turn_judges_every_raw_window_before_reconstruction() {
+    type Timeline = Box<dyn Fn(u64, &str) -> Vec<serde_json::Value>>;
+    const ORDER: &str = "contiguous, ordered history";
+    const ONWARD: &str = "no cursor onward";
+    const CANONICAL: &str = "canonical projection";
+    const PAGES: [&str; 3] = ["folded tail", "older page", "innermost page"];
+    const RESPONSES: [&str; 4] = ["tail", "older page", "first fill", "second fill"];
+    const SKEWS: [(bool, &str); 2] = [(true, "one past its window"), (false, "in another epoch")];
+    /// A tool call anchored at `seq` and completing at `end`, folded into one
+    /// entry as Paseo projects it.
+    fn folded_tool(seq: u64, end: u64) -> serde_json::Value {
+        let range = |at: u64| serde_json::json!({ "startSeq": at, "endSeq": at });
+        let mut tool = canonical_entry(seq, "tool_call", None, None);
+        tool["seqEnd"] = serde_json::json!(end);
+        tool["sourceSeqRanges"] = serde_json::json!([range(seq), range(end)]);
+        tool["collapsed"] = serde_json::json!(["tool_lifecycle"]);
+        tool
+    }
+    /// `page` with its native window at `start..=end`.
+    fn windowed(mut page: serde_json::Value, start: u64, end: u64) -> serde_json::Value {
+        page["startCursor"]["seq"] = serde_json::json!(start);
+        page["endCursor"]["seq"] = serde_json::json!(end);
+        page
+    }
+    /// The legitimate history after `base`, in read order: the tail, the page
+    /// read before it, and the page read to fill that page's hole.
+    fn history(base: u64, id: &str) -> Vec<serde_json::Value> {
+        let tail = [
+            user_turn(base + 6, "a-later-turn", Some("more work")),
+            folded_tool(base + 7, base + 9),
+            reply(base + 8),
+        ];
+        let older = [reply(base + 3), reply(base + 4)];
+        let innermost = [
+            user_turn(base + 1, id, Some(FIRST_TURN_PROMPT)),
+            folded_tool(base + 2, base + 5),
+        ];
+        vec![
+            windowed(canonical_page("tail", &tail, true), base + 6, base + 9),
+            windowed(canonical_page("before", &older, true), base + 3, base + 5),
+            windowed(
+                canonical_page("before", &innermost, false),
+                base + 1,
+                base + 2,
+            ),
+        ]
+    }
+    /// The original turn without source ranges, so the tail is rebuilt, and a
+    /// reply after it, under a tail window ending `end` past `base`.
+    fn unranged(base: u64, id: &str, end: u64) -> Vec<serde_json::Value> {
+        let mut original = user_turn(base + 1, id, Some(FIRST_TURN_PROMPT));
+        original["sourceSeqRanges"] = serde_json::json!([]);
+        let tail = canonical_page("tail", &[original, reply(base + 2)], false);
+        vec![windowed(tail, base + 1, base + end)]
+    }
+    /// A history whose older page has a hole only the second page read to fill
+    /// it closes, in read order: the tail, that older page, the first fill,
+    /// and the second fill, whose tool call completes in the hole.
+    fn twice_filled(base: u64, id: &str) -> Vec<serde_json::Value> {
+        let tail = [
+            user_turn(base + 8, "a-later-turn", Some("more work")),
+            reply(base + 9),
+        ];
+        let older = [reply(base + 5), reply(base + 6)];
+        let first_fill = [reply(base + 3), reply(base + 4)];
+        let second_fill = [
+            user_turn(base + 1, id, Some(FIRST_TURN_PROMPT)),
+            folded_tool(base + 2, base + 7),
+        ];
+        vec![
+            canonical_page("tail", &tail, true),
+            windowed(canonical_page("before", &older, true), base + 5, base + 7),
+            canonical_page("before", &first_fill, true),
+            canonical_page("before", &second_fill, false),
+        ]
+    }
+    let mut cases: Vec<(String, Timeline, Option<&str>, usize)> = Vec::new();
+    for (index, page) in PAGES.into_iter().enumerate() {
+        for (past, skew) in SKEWS {
+            for cursor in ["startCursor", "endCursor"] {
+                cases.push((
+                    format!("the {page}'s {cursor} {skew}"),
+                    Box::new(move |base: u64, id: &str| {
+                        let mut pages = history(base, id);
+                        let at = &mut pages[index][cursor];
+                        if past {
+                            let seq = at["seq"].as_u64().expect("a numbered cursor");
+                            at["seq"] = serde_json::json!(seq + 1);
+                        } else {
+                            at["epoch"] = serde_json::json!("another-epoch");
+                        }
+                        pages
+                    }),
+                    Some(ORDER),
+                    index + 1,
+                ));
+            }
+        }
+        cases.push((
+            format!("the {page} claiming older content without a start"),
+            Box::new(move |base: u64, id: &str| {
+                let mut pages = history(base, id);
+                pages[index]["startCursor"] = serde_json::Value::Null;
+                pages[index]["hasOlder"] = serde_json::json!(true);
+                pages
+            }),
+            Some(ONWARD),
+            index + 1,
+        ));
+    }
+    cases.push(("the history as sent".to_owned(), Box::new(history), None, 3));
+    cases.push((
+        "the history without its optional cursors".to_owned(),
+        Box::new(|base: u64, id: &str| {
+            let mut pages = history(base, id);
+            for page in &mut pages {
+                page["endCursor"] = serde_json::Value::Null;
+            }
+            pages[2]["startCursor"] = serde_json::Value::Null;
+            pages
+        }),
+        None,
+        3,
+    ));
+    cases.push((
+        "a rebuilt original inside its window".to_owned(),
+        Box::new(|base: u64, id: &str| unranged(base, id, 2)),
+        None,
+        1,
+    ));
+    cases.push((
+        "a rebuilt original under an end past its reply".to_owned(),
+        Box::new(|base: u64, id: &str| unranged(base, id, 3)),
+        Some(ORDER),
+        1,
+    ));
+    cases.push((
+        "the folded tail listing its anchors out of order".to_owned(),
+        Box::new(|base: u64, id: &str| {
+            let mut pages = history(base, id);
+            pages[0]["entries"]
+                .as_array_mut()
+                .expect("entries")
+                .swap(1, 2);
+            pages
+        }),
+        Some(ORDER),
+        1,
+    ));
+    cases.push((
+        "the older page anchoring an entry past its window".to_owned(),
+        Box::new(|base: u64, id: &str| {
+            let mut pages = history(base, id);
+            pages[1]["entries"]
+                .as_array_mut()
+                .expect("entries")
+                .push(reply(base + 6));
+            pages
+        }),
+        Some(ORDER),
+        2,
+    ));
+    cases.push((
+        "the twice-filled history as sent".to_owned(),
+        Box::new(twice_filled),
+        None,
+        4,
+    ));
+    for (index, response) in RESPONSES.into_iter().enumerate() {
+        cases.push((
+            format!("the twice-filled {response} answering in another projection"),
+            Box::new(move |base: u64, id: &str| {
+                let mut pages = twice_filled(base, id);
+                pages[index]["projection"] = serde_json::json!("projected");
+                pages
+            }),
+            Some(CANONICAL),
+            index + 1,
+        ));
+    }
+    cases.push((
+        "the twice-filled second fill answering empty in another projection".to_owned(),
+        Box::new(|base: u64, id: &str| {
+            let mut pages = twice_filled(base, id);
+            let fill = &mut pages[3];
+            fill["projection"] = serde_json::json!("projected");
+            fill["entries"] = serde_json::json!([]);
+            fill["startCursor"] = serde_json::Value::Null;
+            fill["endCursor"] = serde_json::Value::Null;
+            pages
+        }),
+        Some(CANONICAL),
+        4,
+    ));
+    for (path, base) in RECOVERIES
+        .into_iter()
+        .flat_map(|path| [(path, 0), (path, 40)])
+    {
+        for (case, timeline, outcome, reads) in &cases {
+            let case = format!("{path} from {}: {case}", base + 1);
+            let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+            let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+            let intent = standard_intent(binding_id, agent_run_id);
+            let agent = opencode_agent(&intent, Some(true), false);
+            recovering(&plane, path, &agent);
+            serve_timeline(
+                &plane,
+                &timeline(base, &first_turn_id(agent_run_id, binding_id)),
+            );
+
+            let launched = plane.adapter.launch(&request).await;
+            match outcome {
+                Some(rule_part) => {
+                    let error = launched.expect_err(&case);
+                    assert_claim_held(&plane, &error, rule_part, agent_run_id, binding_id, &case)
+                        .await;
+                }
+                None => {
+                    launched.unwrap_or_else(|error| panic!("{case}: adopted: {error:?}"));
+                    assert_claim_bound(&plane, agent_run_id, &case);
+                }
+            }
+            assert_eq!(
+                plane.daemon.count("rpc fetch_agent_timeline_request"),
+                *reads,
+                "{case}: reads"
+            );
+            assert_recovery_effects(&plane, path, &case);
+        }
+    }
+}
+
+/// An earlier exact-intent seat that is ambiguous, or shares the slot with
+/// another live agent, holds the claim even with its first turn on the
+/// timeline: neither is provably this launch's own.
+#[tokio::test]
+async fn an_ambiguous_or_contested_earlier_seat_holds_the_claim() {
+    for (case, contested) in [("ambiguous", false), ("contested", true)] {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let agent = opencode_agent(&intent, Some(true), false);
+        let other_intent = if contested {
+            "another-launch-intent"
+        } else {
+            intent.as_str()
+        };
+        let mut second = opencode_agent(other_intent, Some(true), false);
+        second["agent"]["id"] = serde_json::json!("agent-second");
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agents_request", listing(&[&agent, &second]));
+        plane.daemon.set_answer_rpc(
+            "fetch_agent_timeline_request",
+            first_turn_page(Some(&first_turn_id(agent_run_id, binding_id))),
+        );
+
+        let error = plane.adapter.launch(&request).await.expect_err(case);
+        let expected = if contested {
+            "only live agent"
+        } else {
+            "several agents"
+        };
+        assert!(
+            matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
+                if rule.contains(expected)),
+            "{case}: {error:?}"
+        );
+        assert_no_effect(&plane, case);
+        assert!(slot_is_held(&plane).await, "{case}: the claim is kept");
+    }
+}
+
+/// A legacy non-created answer is settled after an attempt like any other: a
+/// settling read that does not decode keeps the claim, with the one create and
+/// no compensation.
+#[tokio::test]
+async fn a_reported_create_failure_whose_settling_read_fails_keeps_the_claim() {
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+    let intent = standard_intent(binding_id, agent_run_id);
+    let agent = opencode_agent(&intent, Some(true), false);
+    plane.daemon.set_answer_rpc(
+        "create_agent_request",
+        serde_json::json!({
+            "status": "agent_create_failed",
+            "error": "initial prompt failed after the agent was created",
+        }),
+    );
+    for _ in 0..2 {
+        plane
+            .daemon
+            .queue_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+    }
+    plane
+        .daemon
+        .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+    plane.daemon.set_answer_rpc(
+        "fetch_agent_timeline_request",
+        serde_json::json!({ "entries": "not-a-page" }),
+    );
+
+    let error = plane
+        .adapter
+        .launch(&request)
+        .await
+        .expect_err("an undecodable settling read proves nothing");
+    assert!(
+        matches!(error, RuntimeError::DeliveryConfirmationUnknown { .. }),
+        "held as unknown: {error:?}"
+    );
+    assert_eq!(plane.daemon.count("rpc create_agent_request"), 1);
+    assert_eq!(plane.daemon.count("rpc send_agent_message_request"), 0);
+    assert_eq!(plane.daemon.count("rpc archive_agent_request"), 0);
+    assert!(slot_is_held(&plane).await, "the claim is kept");
+}
+
+/// Before any effect, a failed census is still a plain refusal: holding is only
+/// for effects that may exist.
+#[tokio::test]
+async fn a_census_failure_before_any_effect_is_still_a_plain_refusal() {
+    let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+    let (request, _, _) = opencode_launch(&plane, &workspace).await;
+    plane.daemon.lose_next_rpc("fetch_agents_request");
+
+    let error = plane
+        .adapter
+        .launch(&request)
+        .await
+        .expect_err("an unread census admits nothing");
+    assert!(
+        !matches!(error, RuntimeError::DeliveryConfirmationUnknown { .. }),
+        "a plain refusal before any attempt: {error:?}"
+    );
+    assert_no_effect(&plane, "pre-effect");
+    assert!(
+        plane.adapter.checkpoint().claims.is_empty(),
+        "the pre-effect refusal released its claim"
+    );
+    assert!(
+        matches!(readmission(&plane).await, Ok(true)),
+        "the released slot admits another launch"
+    );
+}
+
+/// A proved earlier seat stays this launch's claim until it is bound and
+/// occupied. The proved positive binds it with no effect; a capacity census
+/// that fails after the proof, or a proved seat whose provider session id is
+/// empty, holds exactly this launch's claim as unknown, again with no create,
+/// prompt or archive.
+#[tokio::test]
+async fn a_proved_earlier_seat_keeps_its_claim_until_it_is_bound() {
+    type Variant = fn(&Plane, &mut serde_json::Value);
+    let cases: [(&str, Variant, bool); 3] = [
+        ("proved", |_, _| {}, true),
+        (
+            "capacity census lost after the proof",
+            |plane, agent| {
+                plane
+                    .daemon
+                    .queue_answer_rpc("fetch_agents_request", listing(&[&*agent]));
+                plane.daemon.lose_next_rpc("fetch_agents_request");
+            },
+            false,
+        ),
+        (
+            "empty provider session id",
+            |_, agent| {
+                agent["agent"]["persistence"]["sessionId"] = serde_json::json!("");
+            },
+            false,
+        ),
+    ];
+    for (case, variant, bound) in cases {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let mut agent = opencode_agent(&intent, Some(true), false);
+        variant(&plane, &mut agent);
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+        plane.daemon.set_answer_rpc(
+            "fetch_agent_timeline_request",
+            first_turn_page(Some(&first_turn_id(agent_run_id, binding_id))),
+        );
+
+        let outcome = plane.adapter.launch(&request).await;
+        assert_no_effect(&plane, case);
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agents_request"),
+            2,
+            "{case}: both censuses"
+        );
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agent_timeline_request"),
+            1,
+            "{case}: the first turn was proved first"
+        );
+        if bound {
+            outcome.unwrap_or_else(|error| panic!("{case}: the proved seat is bound: {error:?}"));
+            assert_claim_bound(&plane, agent_run_id, case);
+        } else {
+            let error = outcome.expect_err(case);
+            assert_unbound_claim_held(&plane, &error, agent_run_id, binding_id, case).await;
+        }
+    }
+}
+
+/// A returned create is this launch's seat until it is bound and occupied. The
+/// whole positive binds it; the same create answering an empty provider
+/// session id holds exactly this launch's claim as unknown after its one
+/// create, with no prompt, archive, CLI create or second create.
+#[tokio::test]
+async fn a_created_seat_keeps_its_claim_until_it_is_bound() {
+    for (case, empty_session) in [("created", false), ("empty provider session id", true)] {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let mut agent = opencode_agent(&intent, Some(true), false);
+        if empty_session {
+            agent["agent"]["persistence"]["sessionId"] = serde_json::json!("");
+        }
+        plane
+            .daemon
+            .set_answer_rpc("create_agent_request", created_answer(&agent));
+
+        let outcome = plane.adapter.launch(&request).await;
+        assert_eq!(
+            plane.daemon.count("rpc create_agent_request"),
+            1,
+            "{case}: one create"
+        );
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agents_request"),
+            2,
+            "{case}: both censuses ran before the create"
+        );
+        for rpc in [
+            "agent run",
+            "rpc agent.create.request",
+            "rpc fetch_agent_timeline_request",
+            "rpc send_agent_message_request",
+            "rpc archive_agent_request",
+        ] {
+            assert_eq!(plane.daemon.count(rpc), 0, "{case}: {rpc}");
+        }
+        if empty_session {
+            let error = outcome.expect_err(case);
+            assert_unbound_claim_held(&plane, &error, agent_run_id, binding_id, case).await;
+        } else {
+            outcome.unwrap_or_else(|error| panic!("{case}: the created seat is bound: {error:?}"));
+            assert_claim_bound(&plane, agent_run_id, case);
+        }
+    }
+}
+
+/// A legacy create whose answer comes back refused, misrouted, of another type
+/// or invalid, or claims success beside an error, keeps the claim with the
+/// lost-reply evidence available and reads nothing further: neither the label
+/// census nor the first turn that would adopt the agent is consulted.
+#[tokio::test]
+async fn a_contradicted_legacy_create_answer_keeps_the_claim_without_a_census() {
+    type Setup = fn(&Plane, &serde_json::Value);
+    const FRAME: &str = "not a valid frame";
+    let cases: [(&str, Setup, &str); 5] = [
+        (
+            "refused",
+            |plane, _| plane.daemon.refuse_next_rpc("create_agent_request"),
+            FRAME,
+        ),
+        (
+            "misrouted",
+            |plane, _| plane.daemon.misroute_next_rpc("create_agent_request"),
+            FRAME,
+        ),
+        (
+            "wrong response type",
+            |plane, _| {
+                plane
+                    .daemon
+                    .wrong_response_type_next_rpc("create_agent_request");
+            },
+            FRAME,
+        ),
+        (
+            "malformed",
+            |plane, _| {
+                plane.daemon.set_answer_rpc(
+                    "create_agent_request",
+                    serde_json::json!({ "agent": "not-an-agent" }),
+                );
+            },
+            FRAME,
+        ),
+        (
+            "success beside an error",
+            |plane, agent| {
+                let mut answer = created_answer(agent);
+                answer["error"] = serde_json::json!("synthetic refusal");
+                plane.daemon.set_answer_rpc("create_agent_request", answer);
+            },
+            "alongside an error",
+        ),
+    ];
+    for (case, setup, rule_part) in cases {
+        let (plane, workspace) = Plane::prepared(opencode_capable_daemon()).await;
+        let (request, binding_id, agent_run_id) = opencode_launch(&plane, &workspace).await;
+        let intent = standard_intent(binding_id, agent_run_id);
+        let agent = opencode_agent(&intent, Some(true), false);
+        for _ in 0..2 {
+            plane
+                .daemon
+                .queue_answer_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
+        }
+        plane
+            .daemon
+            .set_answer_rpc("fetch_agents_request", listing(&[&agent]));
+        plane.daemon.set_answer_rpc(
+            "fetch_agent_timeline_request",
+            first_turn_page(Some(&first_turn_id(agent_run_id, binding_id))),
+        );
+        setup(&plane, &agent);
+
+        let error = plane.adapter.launch(&request).await.expect_err(case);
+        assert!(
+            matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
+                if rule.contains(rule_part)),
+            "{case}: held as unknown: {error:?}"
+        );
+        assert_eq!(plane.daemon.count("rpc create_agent_request"), 1, "{case}");
+        assert_eq!(
+            plane.daemon.count("rpc fetch_agent_timeline_request"),
+            0,
+            "{case}: nothing was adopted on a later read"
+        );
+        for rpc in [
+            "rpc send_agent_message_request",
+            "rpc archive_agent_request",
+        ] {
+            assert_eq!(plane.daemon.count(rpc), 0, "{case}: {rpc}");
+        }
+        assert!(slot_is_held(&plane).await, "{case}: the claim is kept");
+    }
+}
+
 /// A timeline renumbered mid-scan is two transcripts, not one.
 #[tokio::test]
 async fn a_renumbered_timeline_refuses_rather_than_stitching_pages() {
@@ -2321,20 +4019,21 @@ async fn an_unfinished_timeline_scan_refuses_rather_than_concluding() {
     }
     plane.daemon.set_answer_rpc("fetch_agents_request", listed);
 
-    // Every page says an older one follows, so the walk never reaches the origin.
-    let mut endless = first_turn_page(None);
-    endless["hasOlder"] = serde_json::json!(true);
-    endless["startCursor"] =
-        serde_json::json!({ "epoch": "8f2b1c34-0000-4000-8000-000000000001", "seq": 1 });
-    let mut endless_tail = endless.clone();
-    endless_tail["direction"] = serde_json::json!("tail");
-    endless["direction"] = serde_json::json!("before");
-    plane
-        .daemon
-        .queue_answer_rpc("fetch_agent_timeline_request", endless_tail);
-    plane
-        .daemon
-        .set_answer_rpc("fetch_agent_timeline_request", endless);
+    // A contiguous history one page longer than the walk may read, whose origin
+    // would prove the turn: only the page budget stops the walk.
+    let id = first_turn_id(agent_run_id, binding_id);
+    let pages: Vec<serde_json::Value> = (1..=5)
+        .rev()
+        .map(|seq| {
+            let entry = if seq == 1 {
+                user_turn(seq, &id, Some(FIRST_TURN_PROMPT))
+            } else {
+                reply(seq)
+            };
+            canonical_page(if seq == 5 { "tail" } else { "before" }, &[entry], seq > 1)
+        })
+        .collect();
+    serve_timeline(&plane, &pages);
 
     let error = plane
         .adapter
@@ -2345,6 +4044,11 @@ async fn an_unfinished_timeline_scan_refuses_rather_than_concluding() {
         matches!(&error, RuntimeError::DeliveryConfirmationUnknown { rule }
             if rule.contains("page budget")),
         "refused for the budget, not for an absent id: {error:?}"
+    );
+    assert_eq!(
+        plane.daemon.count("rpc fetch_agent_timeline_request"),
+        4,
+        "the walk read exactly its page budget"
     );
     assert_eq!(plane.daemon.count("rpc create_agent_request"), 1);
 }
@@ -4454,6 +6158,7 @@ async fn freshness_idle_and_finished_agents_stay_resumable_seats() {
     let observed = plane
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:20:00Z"),
         })
@@ -4472,6 +6177,7 @@ async fn freshness_idle_and_finished_agents_stay_resumable_seats() {
     let resumed = plane
         .adapter
         .resume(&ResumeRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:21:00Z"),
         })
@@ -4495,6 +6201,7 @@ async fn freshness_a_stopped_agent_is_reloaded_and_keeps_its_identity() {
     let observed = plane
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:20:00Z"),
         })
@@ -4520,6 +6227,7 @@ async fn freshness_a_stopped_agent_is_reloaded_and_keeps_its_identity() {
     plane
         .adapter
         .resume(&ResumeRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:22:00Z"),
         })
@@ -4588,6 +6296,7 @@ async fn continuity_an_archived_binding_restores_for_terminal_inspection() {
     let observed = restarted
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:32:00Z"),
         })
@@ -4663,6 +6372,7 @@ async fn continuity_an_archived_binding_restores_after_its_workspace_is_retired(
     let observed = restarted
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:32:00Z"),
         })
@@ -4728,6 +6438,7 @@ async fn continuity_a_live_seat_whose_workspace_owner_is_gone_restores_readback_
     let observed = restarted
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:32:00Z"),
         })
@@ -4750,6 +6461,7 @@ async fn continuity_an_observation_states_whether_the_seat_can_be_driven() {
     let placed = plane
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:32:00Z"),
         })
@@ -4766,6 +6478,7 @@ async fn continuity_an_observation_states_whether_the_seat_can_be_driven() {
     let readback = restarted
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:32:00Z"),
         })
@@ -4958,6 +6671,7 @@ async fn freshness_a_retired_session_cannot_be_resumed() {
     let refused = plane
         .adapter
         .resume(&ResumeRequest {
+            resolved_route: None,
             binding,
             requested_at: at("2026-08-10T09:40:00Z"),
         })
@@ -7441,6 +9155,7 @@ async fn with_permission() -> (Plane, RuntimeBindingSnapshot) {
     plane
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: outcome.snapshot.clone(),
             requested_at: at("2026-08-10T09:45:00Z"),
         })
@@ -7534,6 +9249,7 @@ async fn committee_permission_is_bound_to_the_exact_run_seat_and_native() {
     let refused = plane
         .adapter
         .inspect_consultation_permissions(&ConsultationPermissionInspectRequest {
+            resolved_route: None,
             run_id,
             seat_binding_id: wrong_seat,
             identity: identity.clone(),
@@ -7547,6 +9263,7 @@ async fn committee_permission_is_bound_to_the_exact_run_seat_and_native() {
     let inspection = plane
         .adapter
         .inspect_consultation_permissions(&ConsultationPermissionInspectRequest {
+            resolved_route: None,
             run_id,
             seat_binding_id,
             identity: identity.clone(),
@@ -7560,6 +9277,7 @@ async fn committee_permission_is_bound_to_the_exact_run_seat_and_native() {
     let response = plane
         .adapter
         .respond_consultation_permission(&ConsultationPermissionResponseRequest {
+            resolved_route: None,
             run_id,
             seat_binding_id,
             identity,
@@ -7596,6 +9314,7 @@ async fn consultation_recovery_retires_legacy_modes_but_refuses_another_route() 
             consultation_agent(AGENT_ARCHIVED, run_id, seat_binding_id)["agent"].clone();
         archived_list["entries"][0]["agent"]["labels"][label::READ_ONLY] =
             serde_json::json!("true");
+        archived_list["entries"][0]["agent"]["status"] = serde_json::json!("closed");
         let recorded = RecordedPaseo::new()
             .answering(&PaseoCommand::version(), VERSION)
             .answering(&PaseoCommand::agent_archive(AGENT_ID), CLI_AGENT_ARCHIVED)
@@ -7604,6 +9323,7 @@ async fn consultation_recovery_retires_legacy_modes_but_refuses_another_route() 
             .answering_rpc("fetch_agents_request", archived_list);
         let plane = Plane::fresh(recorded);
         let request = ConsultationSeatRetireRequest {
+            resolved_route: None,
             seat_binding_id,
             identity: NativeRuntimeIdentity {
                 runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).unwrap(),
@@ -7662,6 +9382,7 @@ async fn an_opencode_alias_consultation_retires_with_its_fallback_marker() {
         .answering_rpc("fetch_agent_request", archived);
     let plane = Plane::fresh(recorded);
     let request = ConsultationSeatRetireRequest {
+        resolved_route: None,
         seat_binding_id,
         identity: NativeRuntimeIdentity {
             runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).unwrap(),
@@ -7870,6 +9591,7 @@ async fn permission_a_resolution_paseo_reports_is_never_answered_a_second_time()
     plane
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:46:00Z"),
         })
@@ -7912,6 +9634,7 @@ async fn permission_a_resolution_paseo_reports_is_never_answered_a_second_time()
     restarted
         .adapter
         .inspect(&InspectRequest {
+            resolved_route: None,
             binding: binding.clone(),
             requested_at: at("2026-08-10T09:47:00Z"),
         })
@@ -7964,6 +9687,7 @@ async fn placement_a_moved_session_is_driven_no_further() {
         let refused = plane
             .adapter
             .resume(&ResumeRequest {
+                resolved_route: None,
                 binding: binding.clone(),
                 requested_at: at("2026-08-10T09:20:00Z"),
             })
@@ -8731,6 +10455,7 @@ async fn transport_a_wrong_request_correlation_fails_closed() {
         let refused = plane
             .adapter
             .inspect(&InspectRequest {
+                resolved_route: None,
                 binding: binding.clone(),
                 requested_at: at("2026-08-10T10:00:00Z"),
             })
@@ -10277,6 +12002,7 @@ async fn a_hosted_core_team_seat_launches_in_the_exact_local_ecp() {
         correlation: inspection.correlation,
     };
     let mut launch = HostedSeatLaunchRequest {
+        resolved_route: None,
         seat_binding_id,
         role_slot_id: slot("lsa"),
         display_name: name("LSA · ASMA-7744"),
@@ -10332,8 +12058,8 @@ async fn a_hosted_core_team_seat_launches_in_the_exact_local_ecp() {
 async fn hosted_leadership_injects_scoped_mcp_through_the_actual_launch() {
     for (provider, model, mode) in [
         ("codex", "gpt-5.6-sol", "full-access"),
-        ("codex-personal", "gpt-5.6-sol", "full-access"),
-        ("codex-work", "gpt-5.6-sol", "full-access"),
+        ("codex-a", "gpt-5.6-sol", "full-access"),
+        ("codex-b", "gpt-5.6-sol", "full-access"),
         ("opencode", "deepseek/deepseek-flash", "build"),
     ] {
         for enabled in [true, false] {
@@ -10387,6 +12113,7 @@ async fn hosted_leadership_injects_scoped_mcp_through_the_actual_launch() {
                 .unwrap()
                 .snapshot;
             let request = HostedSeatLaunchRequest {
+                resolved_route: None,
                 seat_binding_id,
                 role_slot_id: slot("lsa"),
                 display_name: name("LSA"),
@@ -10512,6 +12239,7 @@ async fn a_leadership_seat_launches_and_reads_back_the_autonomy_it_was_given() {
         let outcome = plane
             .adapter
             .launch_hosted_seat(&HostedSeatLaunchRequest {
+                resolved_route: None,
                 seat_binding_id,
                 role_slot_id: slot("lsa"),
                 display_name: name("LSA · ASMA-7744"),
@@ -10604,6 +12332,7 @@ async fn an_attached_hosted_seat_with_no_provider_thread_recovers_in_place() {
     let outcome = plane
         .adapter
         .launch_hosted_seat(&HostedSeatLaunchRequest {
+            resolved_route: None,
             seat_binding_id,
             role_slot_id: slot("lsa"),
             display_name: name("LSA · ASMA-7744"),
@@ -10661,6 +12390,7 @@ async fn an_oversized_hosted_history_is_reconciled_through_smaller_reads_without
     let outcome = plane
         .adapter
         .message_hosted_seat(&HostedSeatMessageRequest {
+            resolved_route: None,
             seat_binding_id,
             identity: NativeRuntimeIdentity {
                 runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).expect("runtime kind"),
@@ -10704,6 +12434,7 @@ async fn a_fresh_adapter_reconciles_a_hosted_wake_from_canonical_history() {
     let outcome = plane
         .adapter
         .message_hosted_seat(&HostedSeatMessageRequest {
+            resolved_route: None,
             seat_binding_id,
             identity: NativeRuntimeIdentity {
                 runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).expect("runtime kind"),
@@ -10791,6 +12522,7 @@ async fn a_fenced_historical_hosted_native_does_not_block_its_successor() {
         .snapshot;
 
     let mut request = HostedSeatLaunchRequest {
+        resolved_route: None,
         seat_binding_id,
         role_slot_id: slot("lsa"),
         display_name: name("LSA · ASMA-7744"),
@@ -10924,6 +12656,7 @@ async fn an_existing_session_claim_preserves_identity_and_releases_duplicate_tit
         .await
         .expect("the epic project is prepared");
     let request = HostedSeatClaimRequest {
+        resolved_route: None,
         seat_binding_id,
         role_slot_id: slot("lsa"),
         display_name: name(canonical_title),
@@ -11020,6 +12753,7 @@ async fn a_sibling_workspace_title_does_not_block_an_exact_hosted_seat_claim() {
     let preview = plane
         .adapter
         .preview_hosted_seat_claim(&HostedSeatClaimRequest {
+            resolved_route: None,
             seat_binding_id,
             role_slot_id: slot("swe"),
             display_name: name(canonical_title),
@@ -11040,12 +12774,12 @@ async fn a_sibling_workspace_title_does_not_block_an_exact_hosted_seat_claim() {
     assert_eq!(plane.daemon.count("agent archive"), 0);
 }
 
-/// An admin-authorized Core Team route correction archives the exact idle
-/// native predecessor and proves the archive by the same id. A replay observes
-/// the archived stamp and emits no second native effect.
+/// An admin-authorized Core Team route correction archives the exact idle,
+/// failed or closed native predecessor and proves the archive by the same id. A
+/// replay observes the archived stamp and emits no second native effect.
 #[tokio::test]
 async fn an_exact_idle_hosted_seat_can_be_retired_once_with_evidence_preserved() {
-    for status in ["idle", "error"] {
+    for status in ["idle", "error", "closed"] {
         let seat_binding_id = SeatBindingId::generate();
         let labels = serde_json::json!({
             "kontor.seat_binding_id": seat_binding_id.to_string(),
@@ -11056,6 +12790,7 @@ async fn an_exact_idle_hosted_seat_can_be_retired_once_with_evidence_preserved()
         before["agent"]["labels"] = labels.clone();
         let mut after = before.clone();
         after["agent"]["archivedAt"] = serde_json::json!("2026-08-20T05:10:00.000Z");
+        after["agent"]["status"] = serde_json::json!("closed");
 
         let recorded = RecordedPaseo::new()
             .answering(&PaseoCommand::version(), VERSION)
@@ -11065,6 +12800,7 @@ async fn an_exact_idle_hosted_seat_can_be_retired_once_with_evidence_preserved()
             .answering_rpc("fetch_agent_request", after);
         let plane = Plane::fresh(recorded);
         let request = HostedSeatRetireRequest {
+            resolved_route: None,
             placement: Some(kontor_runtime::adapter::HostedSeatRetirePlacement {
                 workspace_native_id: external(WORKSPACE_ID),
                 canonical_cwd: WorkspaceRoot::parse(CWD).expect("cwd"),
@@ -11119,6 +12855,7 @@ async fn hosted_seat_retirement_replays_when_exact_fetch_hides_the_archive() {
     before["agent"]["labels"] = labels.clone();
     let mut archived = v(AGENT_LIST_ARCHIVED_ONLY);
     archived["entries"][0]["agent"]["labels"] = labels;
+    archived["entries"][0]["agent"]["status"] = serde_json::json!("closed");
 
     let recorded = RecordedPaseo::new()
         .answering(&PaseoCommand::version(), VERSION)
@@ -11129,6 +12866,7 @@ async fn hosted_seat_retirement_replays_when_exact_fetch_hides_the_archive() {
         .answering_rpc("fetch_agents_request", archived);
     let plane = Plane::fresh(recorded);
     let request = HostedSeatRetireRequest {
+        resolved_route: None,
         placement: None,
         seat_binding_id,
         identity: NativeRuntimeIdentity {
@@ -11163,6 +12901,7 @@ async fn hosted_cleanup_refuses_running_or_moved_sessions_before_native_retireme
     for case in [
         "running",
         "error-with-permission",
+        "closed-with-permission",
         "workspace",
         "cwd",
         "provider-conversation",
@@ -11173,6 +12912,7 @@ async fn hosted_cleanup_refuses_running_or_moved_sessions_before_native_retireme
         let mut before = v(AGENT);
         before["agent"]["labels"] = serde_json::json!({"kontor.seat_binding_id": seat_binding_id.to_string(), "kontor.hosted_seat": "true"});
         let mut request = HostedSeatRetireRequest {
+            resolved_route: None,
             seat_binding_id,
             identity: NativeRuntimeIdentity {
                 runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).expect("runtime"),
@@ -11191,8 +12931,9 @@ async fn hosted_cleanup_refuses_running_or_moved_sessions_before_native_retireme
         };
         match case {
             "running" => before["agent"]["status"] = serde_json::json!("running"),
-            "error-with-permission" => {
-                before["agent"]["status"] = serde_json::json!("error");
+            "error-with-permission" | "closed-with-permission" => {
+                before["agent"]["status"] =
+                    serde_json::json!(case.trim_end_matches("-with-permission"));
                 before["agent"]["pendingPermissions"] =
                     v(AGENT_PERMISSION_OPEN)["agent"]["pendingPermissions"].clone();
             }
@@ -11243,6 +12984,7 @@ async fn hosted_seat_inspection_reports_an_exact_hidden_archive_without_mutation
         .answering_rpc("fetch_agents_request", archived);
     let plane = Plane::fresh(recorded);
     let request = HostedSeatInspectRequest {
+        resolved_route: None,
         seat_binding_id,
         identity: NativeRuntimeIdentity {
             runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).expect("runtime kind"),
@@ -11275,6 +13017,7 @@ async fn hosted_seat_inspection_reports_a_missing_exact_native_without_mutation(
         .answering_rpc("fetch_agents_request", v(AGENT_LIST_EMPTY));
     let plane = Plane::fresh(recorded);
     let request = HostedSeatInspectRequest {
+        resolved_route: None,
         seat_binding_id,
         identity: NativeRuntimeIdentity {
             runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).expect("runtime kind"),
@@ -11311,6 +13054,7 @@ async fn an_archived_hosted_seat_replays_before_live_permission_mode_validation(
     });
     archived["agent"]["currentModeId"] = serde_json::json!("bypassPermissions");
     archived["agent"]["archivedAt"] = serde_json::json!("2026-08-20T05:10:00.000Z");
+    archived["agent"]["status"] = serde_json::json!("closed");
 
     let recorded = RecordedPaseo::new()
         .answering(&PaseoCommand::version(), VERSION)
@@ -11318,6 +13062,7 @@ async fn an_archived_hosted_seat_replays_before_live_permission_mode_validation(
         .answering_rpc("fetch_agent_request", archived);
     let plane = Plane::fresh(recorded);
     let request = HostedSeatRetireRequest {
+        resolved_route: None,
         placement: None,
         seat_binding_id,
         identity: NativeRuntimeIdentity {
@@ -11342,6 +13087,236 @@ async fn an_archived_hosted_seat_replays_before_live_permission_mode_validation(
         plane.daemon.mutations().is_empty(),
         "an archived replay performs no second native effect"
     );
+}
+
+fn hosted_retire_request(seat_binding_id: SeatBindingId) -> HostedSeatRetireRequest {
+    HostedSeatRetireRequest {
+        resolved_route: None,
+        placement: None,
+        seat_binding_id,
+        identity: NativeRuntimeIdentity {
+            runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).expect("runtime kind"),
+            host: name(HOST_KEY),
+            generation: 1,
+            native_id: external(AGENT_ID),
+        },
+        model_rung: model_rung(),
+        autonomy: SeatAutonomy::standard(),
+        requested_at: at("2026-08-20T05:10:00Z"),
+    }
+}
+
+fn hosted_labels(seat_binding_id: SeatBindingId) -> serde_json::Value {
+    serde_json::json!({
+        "kontor.seat_binding_id": seat_binding_id.to_string(),
+        "kontor.hosted_seat": "true",
+    })
+}
+
+/// Paseo writes `archivedAt` before it closes the runtime. An archive the
+/// retirement did not perform itself — a lost acknowledgement, an operator's
+/// manual archive — is therefore evidence only with the `closed` status a
+/// successful close persists. A failed close, a reopened predecessor or a
+/// pending permission keeps the seat unretired, and nothing is archived again.
+#[tokio::test]
+async fn an_archive_stamp_without_close_evidence_does_not_retire_a_hosted_seat() {
+    for (status, permission) in [
+        // A failed close: the stamp beside a runtime that still reads idle.
+        ("idle", false),
+        ("error", false),
+        // Reopened after the archive.
+        ("running", false),
+        ("initializing", false),
+        ("closed", true),
+    ] {
+        let seat_binding_id = SeatBindingId::generate();
+        let mut archived = v(AGENT);
+        archived["agent"]["labels"] = hosted_labels(seat_binding_id);
+        archived["agent"]["archivedAt"] = serde_json::json!("2026-08-20T05:10:00.000Z");
+        archived["agent"]["status"] = serde_json::json!(status);
+        if permission {
+            archived["agent"]["pendingPermissions"] =
+                v(AGENT_PERMISSION_OPEN)["agent"]["pendingPermissions"].clone();
+        }
+        let plane = Plane::fresh(
+            RecordedPaseo::new()
+                .answering(&PaseoCommand::version(), VERSION)
+                .answering(&PaseoCommand::agent_archive(AGENT_ID), CLI_AGENT_ARCHIVED)
+                .announcing(&v(SERVER_INFO))
+                .answering_rpc("fetch_agent_request", archived),
+        );
+
+        let refused = plane
+            .adapter
+            .retire_hosted_seat(&hosted_retire_request(seat_binding_id))
+            .await;
+
+        assert!(
+            matches!(refused, Err(RuntimeError::ReplacementNotEvidenced { .. })),
+            "{status} (pending permission: {permission}) was accepted as retired: {refused:?}"
+        );
+        assert!(
+            plane.daemon.mutations().is_empty(),
+            "{status} (pending permission: {permission}) wrote to the runtime"
+        );
+    }
+}
+
+/// Readbacks of a predecessor reopened after this call's own archive: still
+/// archived but working, or unarchived again (a prompt unarchives) while
+/// working or idle.
+const REOPENED_AFTER_ACK: [(Option<&str>, &str); 3] = [
+    (Some("2026-08-20T05:10:00.000Z"), "running"),
+    (None, "running"),
+    (None, "idle"),
+];
+
+/// Asserts a post-acknowledgement reopen refused as no retirement, never as
+/// predecessor absence, after exactly the one intended archive.
+fn assert_reopen_refused(plane: &Plane, refused: RuntimeResult<impl std::fmt::Debug>) {
+    let error = refused.expect_err("a reopened predecessor was accepted as retired");
+    assert!(
+        matches!(error, RuntimeError::ReplacementNotEvidenced { .. }),
+        "{error:?}"
+    );
+    assert!(!error.proves_hosted_predecessor_absent());
+    assert_eq!(
+        plane.daemon.mutations(),
+        vec![PaseoCommand::agent_archive(AGENT_ID).route().to_owned()]
+    );
+}
+
+/// The acknowledgement proves the close happened, not that nothing reopened
+/// the predecessor afterwards. A readback that finds it working or unarchived
+/// again is no retirement, and the successor must not launch beside it.
+#[tokio::test]
+async fn an_acknowledged_archive_that_reads_back_working_does_not_retire_a_hosted_seat() {
+    for (archived_at, status) in REOPENED_AFTER_ACK {
+        let seat_binding_id = SeatBindingId::generate();
+        let mut before = v(AGENT);
+        before["agent"]["labels"] = hosted_labels(seat_binding_id);
+        let mut reopened = before.clone();
+        reopened["agent"]["archivedAt"] = serde_json::json!(archived_at);
+        reopened["agent"]["status"] = serde_json::json!(status);
+        let plane = Plane::fresh(
+            RecordedPaseo::new()
+                .answering(&PaseoCommand::version(), VERSION)
+                .answering(&PaseoCommand::agent_archive(AGENT_ID), CLI_AGENT_ARCHIVED)
+                .announcing(&v(SERVER_INFO))
+                .then_answering_rpc("fetch_agent_request", before)
+                .answering_rpc("fetch_agent_request", reopened),
+        );
+
+        let refused = plane
+            .adapter
+            .retire_hosted_seat(&hosted_retire_request(seat_binding_id))
+            .await;
+
+        assert_reopen_refused(&plane, refused);
+    }
+}
+
+/// Version boundary. The recorded Paseo 0.8.0 archive readback carries its
+/// stamp beside an `idle` status, which is indistinguishable from a failed
+/// close. On such a host an archive the retirement did not perform is no
+/// evidence, so the replacement is refused fail-safe rather than admitted on
+/// the stamp. No compatibility with those hosts is claimed for this path.
+#[tokio::test]
+async fn a_paseo_0_8_archive_readback_is_not_retirement_evidence() {
+    use kontor_runtime::adapter::ConsultationSeatRetireRequest;
+    let seat_binding_id = SeatBindingId::generate();
+    let mut hosted = v(AGENT_ARCHIVED);
+    hosted["agent"]["labels"] = hosted_labels(seat_binding_id);
+    assert_eq!(
+        hosted["agent"]["status"], "idle",
+        "the recorded 0.8.0 shape"
+    );
+    let plane = Plane::fresh(
+        RecordedPaseo::new()
+            .answering(&PaseoCommand::version(), VERSION)
+            .announcing(&v(SERVER_INFO))
+            .answering_rpc("fetch_agent_request", hosted),
+    );
+    assert!(matches!(
+        plane
+            .adapter
+            .retire_hosted_seat(&hosted_retire_request(seat_binding_id))
+            .await,
+        Err(RuntimeError::ReplacementNotEvidenced { .. })
+    ));
+    assert!(plane.daemon.mutations().is_empty());
+
+    let run_id = ConsultationRunId::Committee(CommitteeRunId::parse(MINI_PROJECT).unwrap());
+    let seat_binding_id = SeatBindingId::parse(RUN_QA).unwrap();
+    let mut consultation = consultation_agent(AGENT_ARCHIVED, run_id, seat_binding_id);
+    consultation["agent"]["labels"][label::READ_ONLY] = serde_json::json!("true");
+    let plane = Plane::fresh(
+        RecordedPaseo::new()
+            .answering(&PaseoCommand::version(), VERSION)
+            .announcing(&v(SERVER_INFO))
+            .answering_rpc("fetch_agent_request", consultation),
+    );
+    let request = ConsultationSeatRetireRequest {
+        resolved_route: None,
+        seat_binding_id,
+        identity: NativeRuntimeIdentity {
+            runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).unwrap(),
+            host: name(HOST_KEY),
+            generation: 1,
+            native_id: external(AGENT_ID),
+        },
+        model_rung: model_rung(),
+        route_provenance: kontor_runtime::adapter::ConsultationRouteProvenance::template(
+            ContentHash::of(b"template"),
+        ),
+        requested_at: kontor_core::id::Timestamp::now(),
+    };
+    assert!(matches!(
+        plane.adapter.retire_consultation_seat(&request).await,
+        Err(RuntimeError::ReplacementNotEvidenced { .. })
+    ));
+    assert!(plane.daemon.mutations().is_empty());
+}
+
+/// A consultation recovery follows the same rule after its own archive: a
+/// predecessor reading back working or unarchived again was reopened and is
+/// not retired.
+#[tokio::test]
+async fn an_acknowledged_consultation_archive_that_reads_back_working_is_refused() {
+    use kontor_runtime::adapter::ConsultationSeatRetireRequest;
+    let run_id = ConsultationRunId::Committee(CommitteeRunId::parse(MINI_PROJECT).unwrap());
+    let seat_binding_id = SeatBindingId::parse(RUN_QA).unwrap();
+    let request = ConsultationSeatRetireRequest {
+        resolved_route: None,
+        seat_binding_id,
+        identity: NativeRuntimeIdentity {
+            runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).unwrap(),
+            host: name(HOST_KEY),
+            generation: 1,
+            native_id: external(AGENT_ID),
+        },
+        model_rung: model_rung(),
+        route_provenance: kontor_runtime::adapter::ConsultationRouteProvenance::template(
+            ContentHash::of(b"template"),
+        ),
+        requested_at: kontor_core::id::Timestamp::now(),
+    };
+    for (archived_at, status) in REOPENED_AFTER_ACK {
+        let mut before = consultation_agent(AGENT_IDLE_FINISHED, run_id, seat_binding_id);
+        before["agent"]["labels"][label::READ_ONLY] = serde_json::json!("true");
+        let mut reopened = before.clone();
+        reopened["agent"]["archivedAt"] = serde_json::json!(archived_at);
+        reopened["agent"]["status"] = serde_json::json!(status);
+        let plane = Plane::fresh(
+            RecordedPaseo::new()
+                .answering(&PaseoCommand::version(), VERSION)
+                .answering(&PaseoCommand::agent_archive(AGENT_ID), CLI_AGENT_ARCHIVED)
+                .then_answering_rpc("fetch_agent_request", before)
+                .answering_rpc("fetch_agent_request", reopened),
+        );
+        let refused = plane.adapter.retire_consultation_seat(&request).await;
+        assert_reopen_refused(&plane, refused);
+    }
 }
 
 /// A legacy alias at the canonical path is retitle-required, not vacancy.
@@ -13684,6 +15659,7 @@ async fn an_epic_consultation_worktree_reconciles_and_inspects_after_restart() {
     let refused = plane
         .adapter
         .launch_hosted_seat(&HostedSeatLaunchRequest {
+            resolved_route: None,
             seat_binding_id: SeatBindingId::generate(),
             role_slot_id: slot("lsa"),
             display_name: name("LSA"),
@@ -13748,6 +15724,7 @@ async fn a_hosted_claim_refuses_a_moved_claimant_with_a_valid_ecp() {
             .await
             .expect("the valid epic project");
         let request = HostedSeatClaimRequest {
+            resolved_route: None,
             seat_binding_id: SeatBindingId::generate(),
             role_slot_id: slot("lsa"),
             display_name: name("LSA"),
@@ -14443,6 +16420,13 @@ async fn archived_predecessor_proof_is_read_only_and_rejects_ambiguous_recovery(
         "known-history",
         "census-omits-predecessor",
         "census-drift",
+        "failed-close",
+        "reopened",
+        "census-running",
+        "census-idle",
+        "census-permission",
+        "exact-failed-close",
+        "exact-reopened",
     ] {
         let seat_binding_id = SeatBindingId::generate();
         let mut agent = v(AGENT)["agent"].clone();
@@ -14451,7 +16435,10 @@ async fn archived_predecessor_proof_is_read_only_and_rejects_ambiguous_recovery(
             "kontor.hosted_seat": "true",
         });
         agent["archivedAt"] = serde_json::json!("2026-09-20T05:42:26.512Z");
+        // What Paseo 0.12 persists once an archive closed the runtime.
+        agent["status"] = serde_json::json!("closed");
         let mut request = HostedSeatRetireRequest {
+            resolved_route: None,
             seat_binding_id,
             identity: NativeRuntimeIdentity {
                 runtime_kind: RuntimeKindKey::parse(RUNTIME_KIND).unwrap(),
@@ -14481,6 +16468,10 @@ async fn archived_predecessor_proof_is_read_only_and_rejects_ambiguous_recovery(
                     Some(external("different-conversation"))
             }
             "generation" => request.identity.generation = 99,
+            // The stamp is written before the close; a failed close leaves it
+            // beside a live runtime that still reads idle.
+            "failed-close" | "exact-failed-close" => agent["status"] = serde_json::json!("idle"),
+            "reopened" | "exact-reopened" => agent["status"] = serde_json::json!("running"),
             "label" => {
                 agent["labels"]["kontor.seat_binding_id"] =
                     serde_json::json!(SeatBindingId::generate())
@@ -14510,6 +16501,22 @@ async fn archived_predecessor_proof_is_read_only_and_rejects_ambiguous_recovery(
         if case == "census-drift" {
             census["entries"][0]["agent"]["archivedAt"] = serde_json::Value::Null;
         }
+        // The two readbacks diverge: a census-* census contradicts a closed
+        // exact fetch, and an exact-* fetch is contradicted by a closed census.
+        match case {
+            "census-running" => {
+                census["entries"][0]["agent"]["status"] = serde_json::json!("running")
+            }
+            "census-idle" => census["entries"][0]["agent"]["status"] = serde_json::json!("idle"),
+            "census-permission" => {
+                census["entries"][0]["agent"]["pendingPermissions"] =
+                    v(AGENT_PERMISSION_OPEN)["agent"]["pendingPermissions"].clone()
+            }
+            "exact-failed-close" | "exact-reopened" => {
+                census["entries"][0]["agent"]["status"] = serde_json::json!("closed")
+            }
+            _ => {}
+        }
         let mut exact = v(AGENT);
         exact["agent"] = agent;
         let plane = Plane::fresh(
@@ -14525,6 +16532,26 @@ async fn archived_predecessor_proof_is_read_only_and_rejects_ambiguous_recovery(
             let proof = outcome.expect("the exact archived predecessor is provable");
             assert_eq!(proof.identity, request.identity);
             assert_eq!(proof.archived_at, at("2026-09-20T05:42:26.512Z"));
+        } else if matches!(
+            case,
+            "live"
+                | "permission"
+                | "failed-close"
+                | "reopened"
+                | "census-drift"
+                | "census-running"
+                | "census-idle"
+                | "census-permission"
+                | "exact-failed-close"
+                | "exact-reopened"
+        ) {
+            // A predecessor that either readback shows not provably retired is
+            // refused as such; a closed but unarchived agent can be prompted
+            // back to life.
+            assert!(
+                matches!(outcome, Err(RuntimeError::ReplacementNotEvidenced { .. })),
+                "{case}: {outcome:?}"
+            );
         } else {
             assert!(outcome.is_err(), "{case} was accepted");
         }
@@ -14601,7 +16628,7 @@ fn fleet_provenance() -> kontor_runtime::FleetLaunchProvenance {
         sub_step: 1,
         vendor: "openai".to_owned(),
         eligibility: Some(kontor_runtime::LaunchEligibility {
-            unavailable_accounts: BTreeSet::from(["claude-personal".to_owned()]),
+            unavailable_accounts: BTreeSet::from(["claude-a".to_owned()]),
             excluded_vendors: BTreeSet::new(),
         }),
     }
@@ -14678,6 +16705,7 @@ async fn hosted_leadership_writes_and_reads_back_its_fleet_provenance() {
             .unwrap()
             .snapshot;
         let request = HostedSeatLaunchRequest {
+            resolved_route: None,
             seat_binding_id,
             role_slot_id: slot("lsa"),
             display_name: name("LSA"),
@@ -14917,6 +16945,7 @@ fn member_request(
         requested_fleet_provenance: requested.clone(),
     };
     kontor_runtime::adapter::ConsultationLaunchRequest {
+        resolved_route: None,
         run_id: ConsultationRunId::PlanningPair(run_id),
         seat_binding_id,
         role_slot_id: slot("seat-a"),
@@ -14999,7 +17028,7 @@ async fn every_real_planning_pair_member_route_is_refused_before_any_effect() {
             MemberSurfaceGap::RestrictionUnacknowledged,
         ),
         (
-            "claude-work",
+            "claude-b",
             "claude-opus-5",
             MemberSurfaceGap::RestrictionUnacknowledged,
         ),
@@ -15009,7 +17038,7 @@ async fn every_real_planning_pair_member_route_is_refused_before_any_effect() {
             MemberSurfaceGap::ClosedToolsUnavailable,
         ),
         (
-            "codex-work",
+            "codex-b",
             "gpt-5.6-sol",
             MemberSurfaceGap::ClosedToolsUnavailable,
         ),
@@ -15155,7 +17184,7 @@ async fn every_real_route_reads_as_a_route_refusal_in_the_readiness_seam() {
         ),
         (
             (
-                "codex-work",
+                "codex-b",
                 "gpt-5.6-sol",
                 "openai",
                 "closed_tools_unavailable",
@@ -15164,7 +17193,7 @@ async fn every_real_route_reads_as_a_route_refusal_in_the_readiness_seam() {
         ),
         (
             ("cursor", "grok-4.7", "xai", "read_only_unenforced"),
-            ("claude-work", "claude-opus-5", "anthropic"),
+            ("claude-b", "claude-opus-5", "anthropic"),
         ),
         (
             (
@@ -15549,6 +17578,7 @@ async fn a_consultation_launch_writes_and_reads_back_its_fleet_provenance() {
             .expect("the consultation container is prepared")
             .snapshot;
         let request = kontor_runtime::adapter::ConsultationLaunchRequest {
+            resolved_route: None,
             run_id,
             seat_binding_id,
             role_slot_id: slot("reviewer-a"),
@@ -15599,6 +17629,27 @@ async fn a_consultation_launch_writes_and_reads_back_its_fleet_provenance() {
     }
 }
 
+/// Synthetic exact allowance for a positive runtime contract; never a profile-only grant.
+fn consultation_permission_policy(provider: &str, rung: &ModelRung) -> kontor_fleet::FleetSnapshot {
+    let efforts: Vec<_> = rung
+        .effort
+        .map(|effort| effort.as_str())
+        .into_iter()
+        .collect();
+    let model = rung.effort.map_or_else(
+        || "review".to_owned(),
+        |effort| format!("review@{}", effort.as_str()),
+    );
+    let document = serde_json::json!({
+        "schema_version":2,
+        "domains":{"review":{"provider":provider,"accounts":[rung.provider.0]}},
+        "models":{"review":{"domain":"review","id":rung.model.0,"vendor":"example","efforts":efforts,"permission_eligible":true}},
+        "chains":{"review":[[model]]},"bindings":{},
+        "consultation_permissions":[{"account":rung.provider.0,"model":"review","effort":rung.effort.map(|effort| effort.as_str()),"mode":"plan"}],
+    });
+    kontor_fleet::FleetSnapshot::parse_policy(&document.to_string()).unwrap()
+}
+
 /// A consultation on a per-service OpenCode alias is launched as OpenCode:
 /// it carries the operator-accepted fallback marker with the route provenance
 /// hash and no read-only marker. Its retire check reads exactly that pair
@@ -15607,7 +17658,18 @@ async fn a_consultation_launch_writes_and_reads_back_its_fleet_provenance() {
 /// and retirement disagree.
 #[tokio::test]
 async fn an_opencode_alias_consultation_launches_with_its_fallback_marker() {
-    let requested = fleet_provenance();
+    let rung = ModelRung {
+        provider: ProviderRef("opencode-zai".to_owned()),
+        model: ModelRef("zai-coding-plan/glm-5.3".to_owned()),
+        effort: None,
+    };
+    let policy = consultation_permission_policy("opencode", &rung);
+    let mut requested = fleet_provenance();
+    requested.policy_hash = policy.hash().clone();
+    let mut provenance = kontor_runtime::adapter::ConsultationRouteProvenance::fleet_configuration(
+        policy.hash().clone(),
+    );
+    provenance.fleet_permissions = Some(policy.consultation_permissions());
     let seat_binding_id = SeatBindingId::generate();
     let run_id = ConsultationRunId::Committee(CommitteeRunId::generate());
     let mut agent = v(AGENT);
@@ -15651,6 +17713,7 @@ async fn an_opencode_alias_consultation_launches_with_its_fallback_marker() {
         .expect("the consultation container is prepared")
         .snapshot;
     let request = kontor_runtime::adapter::ConsultationLaunchRequest {
+        resolved_route: None,
         run_id,
         seat_binding_id,
         role_slot_id: slot("reviewer-a"),
@@ -15667,9 +17730,7 @@ async fn an_opencode_alias_consultation_launches_with_its_fallback_marker() {
             model: ModelRef("zai-coding-plan/glm-5.3".to_owned()),
             effort: None,
         },
-        route_provenance: kontor_runtime::adapter::ConsultationRouteProvenance::fleet_configuration(
-            requested.policy_hash.clone(),
-        ),
+        route_provenance: provenance,
         fleet_provenance: Some(requested.clone()),
         context_policy: standard_context_policy(),
         requested_at: at("2026-08-16T09:10:00Z"),
@@ -15732,6 +17793,7 @@ fn desk_seat_launch(
     project: NativeRuntimeIdentity,
 ) -> HostedSeatLaunchRequest {
     HostedSeatLaunchRequest {
+        resolved_route: None,
         seat_binding_id,
         role_slot_id: slot("general"),
         display_name: name("LSA • GENERAL"),
@@ -15849,6 +17911,7 @@ async fn an_epic_desk_adam_launches_in_the_desk_project_and_names_no_epic() {
         .answering_rpc("fetch_agent_request", agent);
     let (plane, container) = desk_plane(recorded).await;
     let request = HostedSeatLaunchRequest {
+        resolved_route: None,
         role_slot_id: slot("lsa"),
         display_name: name(title),
         prompt: text(
@@ -15934,6 +17997,7 @@ async fn a_desk_adam_claim_resolves_the_desk_project_and_names_no_epic() {
         .answering_rpc("fetch_agents_request", listing(&claimant_after));
     let (plane, _) = desk_plane(recorded).await;
     let request = HostedSeatClaimRequest {
+        resolved_route: None,
         seat_binding_id,
         role_slot_id: slot("lsa"),
         display_name: name(title),
@@ -15952,6 +18016,7 @@ async fn a_desk_adam_claim_resolves_the_desk_project_and_names_no_epic() {
     let through_the_epic = plane
         .adapter
         .preview_hosted_seat_claim(&HostedSeatClaimRequest {
+            resolved_route: None,
             scope: HostedSeatScope::Epic(epic_execution_scope()),
             ..request.clone()
         })

@@ -10,11 +10,12 @@ import type { TeamsSourceSnapshot } from '../shared/teams-source-snapshot';
 import type { SourceRead } from '../shared/read-sources';
 const model = vi.hoisted(() => ({ sources: [] as unknown[], snapshots: {} as Record<string, unknown>, errors: {} as Record<string, string>, reads: {} as Record<string, SourceRead>, available: true, sourceError: null as string | null, details: false }));
 vi.mock('react', async (original) => ({ ...await original<typeof import('react')>(), useContext: () => null, useMemo: (factory: () => unknown) => factory(), useCallback: (value: unknown) => value, useEffect() {}, useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => [typeof initial === 'boolean' ? model.details : typeof initial === 'function' ? initial() : initial, () => {}] }));
-vi.mock('react-native', () => ({ ScrollView: 'ScrollView', SafeAreaView: 'SafeAreaView', KeyboardAvoidingView: 'KeyboardAvoidingView', View: 'View', Text: 'Text', Pressable: 'Pressable' }));
-vi.mock('@getpaseo/plugin/client', () => ({ useHosts: () => [{ serverId: 'qa-settings-host', status: 'online' }] }));
+vi.mock('react-native', () => ({ Easing: { linear: (t: number) => t }, ActivityIndicator: 'ActivityIndicator', ScrollView: 'ScrollView', SafeAreaView: 'SafeAreaView', KeyboardAvoidingView: 'KeyboardAvoidingView', View: 'View', Text: 'Text', Pressable: 'Pressable' }));
+vi.mock('@getpaseo/plugin/client', () => ({ useHosts: () => [{ serverId: 'qa-settings-host', status: 'online' }], useRpc: () => async () => null, useSettings: () => ({ status: 'loading', saving: false, saveError: null }) }));
 vi.mock('@getpaseo/plugin/client/react-native', () => ({ TextInput: 'TextInput', ScrollView: 'ScrollView', FlatList: 'FlatList', Icon: 'Icon', Modal: Object.assign(() => null, { Content: () => null }), useToast: () => ({ error() {} }) }));
 vi.mock('../client/use-responsibility', () => ({ useResponsibility: () => null }));
 vi.mock('../client/use-kontor-status', () => ({ useKontorStatus: () => null }));
+vi.mock('../client/use-work-catalog', () => ({ useWorkCatalog: () => ({ read: null, refresh: () => {} }) }));
 vi.mock('../client/use-read-sources', () => ({ useReadSources: () => ({ sources: model.sources, reads: model.reads, teamsSnapshots: model.snapshots, teamsErrors: model.errors, teamsBindingDiagnostics: [], error: model.sourceError, available: model.available, loading: false, demand: () => {}, refresh: async () => {} }) }));
 vi.mock('../client/use-session-directory', () => ({ useSessionDirectory: () => ({ state: { entries: [], status: 'ready', live: false, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: false } }) }));
 vi.mock('../client/use-workspace-directory', () => ({ useWorkspaceDirectory: () => ({ entries: [], error: null, readAt: null }) }));
@@ -66,71 +67,64 @@ function settingsLabels() {
   const page = elements((outer.type as (props: PluginScreenProps) => ReactNode)(outer.props as PluginScreenProps)).find((element) => element.type === OrganizationSettingsPage)!;
   return labels(OrganizationSettingsPage(page.props as Parameters<typeof OrganizationSettingsPage>[0])).join('\n');
 }
-function settingsText() {
+function settingsText(selected = "") {
   const props: PluginScreenProps = { host: { id: 'qa-settings-host', label: 'QA' }, params: {}, layout: { compact: true, platform: 'ios' }, theme: { colors: {} } as PluginScreenProps['theme'] };
   navigate(props.host.id, { tab: 'Settings' });
   const outer = KontorScreen(props);
   const host = outer.type as (props: PluginScreenProps) => ReactNode;
   const page = elements(host(outer.props as PluginScreenProps)).find((element) => element.type === OrganizationSettingsPage)!;
   expect(page).toBeDefined();
-  return text(OrganizationSettingsPage(page.props as Parameters<typeof OrganizationSettingsPage>[0]));
+  const settings = page.props as Parameters<typeof OrganizationSettingsPage>[0];
+  return text(OrganizationSettingsPage({ ...settings, lookup: { ...settings.lookup, initialLookup: {
+    ...settings.lookup!.initialLookup!, selected,
+  } } }));
 }
 describe('QA Settings must display actual Teams source state', () => {
-  it('does not label four successfully read authorized sources as Not read', () => {
-    model.snapshots = snapshots; model.errors = {};
-    const actual = settingsText();
-    console.log('Snapshots:', Object.fromEntries(Object.entries(snapshots).map(([id,snapshot]) => [id,snapshot.status])));
-    console.log('Settings visible source status:', actual.slice(actual.indexOf('Read-only source catalog available.')));
-    expect(actual).not.toContain('authoring · Not read');
-  });
-  it('shows a failed adapter request instead of permanently reporting Not read', () => {
-    model.snapshots = { ...snapshots }; delete model.snapshots.operator; model.errors = { operator: 'operator unavailable: source-read failure' };
-    const actual = settingsText();
-    console.log('Retained per-source request error:', model.errors.operator);
-    console.log('Settings visible source status:', actual.slice(actual.indexOf('Read-only source catalog available.')));
-    expect(actual).toContain('operator unavailable: source-read failure');
-  });
-  it('forwards all four real ready states and read times without inventing observed time or activation', () => {
-    // One visible line per source; the state, read time, observed time and activation are in its label and Source details.
-    const actual = settingsText(); const label = settingsLabels();
+  it('forwards each ready state and read time without inventing observed time or activation', () => {
+    const actual = settingsText(), labels = settingsLabels();
     for (const [id, snapshot] of Object.entries(snapshots)) {
-      expect(label).toContain(`${id} · ready · ${snapshot.configurationState}. Read ${snapshot.readAt} · observed time Unknown · activation: not-attested`);
-      expect(actual).not.toContain(`${id} · Not read`); expect(actual).not.toContain(snapshot.readAt);
-      expect(actual).not.toContain(snapshot.source.path); expect(actual).not.toContain(snapshot.sha256);
+      expect(labels).toContain(`Source details: ${id} · Teams · Read`);
+      expect(actual).not.toContain(snapshot.readAt);
+      const expanded = settingsText(id);
+      expect(expanded).toContain(snapshot.configurationState);
+      expect(expanded).toContain(snapshot.readAt);
+      expect(expanded).toContain('Observed unknown');
+      expect(expanded).toContain('Activation not attested');
+      expect(expanded).not.toContain(snapshot.source.path);
     }
-    expect(actual).not.toContain('retained snapshot stale'); expect(actual).not.toContain('kontord on this host');
-    model.details = true;
-    const expanded = settingsText();
-    expect(expanded).toContain('team activation: not shown here. kontord on this host: unknown.');
-    for (const [id, snapshot] of Object.entries(snapshots)) {
-      expect(expanded).toContain(`${id} · ready · ${snapshot.configurationState}`); expect(expanded).toContain(snapshot.readAt);
-    }
-    expect(expanded.match(/observed time Unknown/g)).toHaveLength(4);
-    expect(expanded.match(/activation: not-attested/g)).toHaveLength(4);
   });
-  it.each(['partial', 'unavailable'] as const)('shows the actual %s snapshot and expandable provenance/diagnostics', (status) => {
-    model.snapshots = { ...snapshots, operator: { ...snapshots.operator!, status, data: status === 'unavailable' ? null : snapshots.operator!.data, diagnostics: [{ code: 'read-probe', pointer: '/chains/probe', message: 'Definition unavailable in this snapshot' }] } };
-    expect(settingsText()).toContain(`operator · ${status}`);
-    expect(settingsText()).not.toContain('Definition unavailable in this snapshot'); model.details = true;
-    const expanded = settingsText();
-    expect(expanded).toContain(snapshots.operator!.source.path); expect(expanded).toContain(snapshots.operator!.sha256);
-    expect(expanded).toContain('read-probe · /chains/probe: Definition unavailable in this snapshot');
+  it.each(['partial', 'unavailable'] as const)('shows the actual %s snapshot with safe diagnostics', status => {
+    model.snapshots = { ...snapshots, operator: { ...snapshots.operator!, status, data: status === 'unavailable' ? null : snapshots.operator!.data,
+      diagnostics: [{ code: 'revision-mismatch', pointer: '/chains/probe', message: 'private data' }] } };
+    expect(settingsLabels()).toContain('operator · Teams · ' + (status === 'partial' ? 'Incomplete evidence' : 'Read failed'));
+    expect(settingsText()).not.toContain('Configured revision differs');
+    const expanded = settingsText('operator');
+    expect(expanded).toContain('Configured revision differs');
+    expect(expanded).toContain(snapshots.operator!.sha256);
+    expect(expanded).not.toContain(snapshots.operator!.source.path);
+    expect(expanded).not.toMatch(/private data|chains\/probe/);
   });
-  it('shows request failure separately from a retained ready snapshot and marks offline snapshots stale', () => {
-    model.errors = { operator: 'operator unavailable: rejected request' };
-    let actual = settingsText();
-    expect(actual).toContain('operator · ready · retained snapshot stale'); expect(actual).toContain('Adapter request failed: operator unavailable: rejected request');
-    model.errors = {}; model.available = false; model.sourceError = 'Paseo host offline. Retained reads are stale.';
-    actual = settingsText(); expect(actual).toContain(model.sourceError);
-    for (const id of Object.keys(snapshots)) expect(actual).toContain(`${id} · ready · retained snapshot stale`);
+  it('separates request failures with and without a retained snapshot from stale offline reads', () => {
+    model.errors = { operator: 'private error' };
+    const retained = settingsText('operator');
+    expect(retained).toContain('Teams adapter request failed');
+    expect(retained).toContain('Retained ready snapshot');
+    expect(retained).not.toContain('private error');
+    model.snapshots = { ...snapshots }; delete model.snapshots.operator;
+    expect(settingsLabels()).toContain('operator · Teams · Read failed');
+    expect(settingsText('operator')).not.toContain('Retained ready snapshot');
+    model.snapshots = snapshots; model.errors = {}; model.available = false; model.sourceError = 'private error';
+    expect(settingsText()).toContain('Retained reads are stale');
+    for (const id of Object.keys(snapshots)) expect(settingsLabels()).toContain(id + ' · Teams · Retained snapshot');
   });
-  it('preserves separate legacy JSON source states and a genuinely unread mapped source', () => {
+  it('keeps legacy JSON read failures separate from genuinely unread mapped records', () => {
     const legacy = { ...catalog.sources[0]!, id: 'legacy-json', title: 'Legacy JSON' };
     model.sources = [...catalog.sources, legacy]; model.snapshots = {};
-    model.reads = { 'legacy-json': { source: legacy, status: 'unavailable', readAt: '2026-10-19T09:00:00Z', modifiedAt: null, revision: null, content: null, graph: null, records: null, diagnostics: ['JSON parse failed'] } };
-    let actual = settingsText();
-    expect(actual).toContain('Legacy JSON · unavailable'); expect(actual).toContain('authoring · Not read');
-    expect(actual).not.toContain('JSON parse failed'); model.details = true;
-    actual = settingsText(); expect(actual).toContain('JSON parse failed'); expect(actual).toContain('2026-10-19T09:00:00Z');
+    model.reads = { 'legacy-json': { source: legacy, status: 'unavailable', readAt: '2026-10-19T09:00:00Z', modifiedAt: null,
+      revision: null, content: null, graph: null, records: null, diagnostics: ['JSON parse failed'] } };
+    expect(settingsLabels()).toContain('Legacy JSON · Teams · Read failed');
+    expect(settingsLabels()).toContain('authoring · Teams · No read recorded');
+    expect(settingsText('legacy-json')).toContain('Invalid JSON');
+    expect(settingsText('legacy-json')).toContain('2026-10-19T09:00:00Z');
   });
 });

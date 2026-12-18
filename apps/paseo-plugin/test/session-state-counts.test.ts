@@ -12,13 +12,15 @@ const entries = [
   sessionEntry("earlier", { status: "idle", requiresAttention: true, attentionReason: "error" }),
 ];
 const state: DirectoryState = { entries, status: "ready", live: true, inventoryComplete: true, pages: 1, lastUpdatedAt: 0, includeArchived: false, error: null, staleReason: null };
-const input = { universe: entries, candidates: entries, favorites: ["idle"], refined: false, state, includeArchived: false, freshness: "Live", blocked: null };
+const providerBlocked = { text: "…", label: "0 provider blocked and 1 not checked of 1 error session" };
+const input = { universe: entries, candidates: entries, favorites: ["idle"], refined: false, state, includeArchived: false, freshness: "Live", blocked: null, providerBlocked };
 
 describe("same-state counts", () => {
   it("counts every canonical state once per ID, independent of the selected state or layout", () => {
     const counts = sessionStateCounts({ ...input, universe: [...entries, entries[0]!] });
     const expected = { current: 5, all: 7, running: 1, idle: 3, error: 1, needs_input: 1, attention: 2, favorites: 1, initializing: 1, closed: 1, earlier_error: 1 };
     for (const [status, value] of Object.entries(expected)) expect(counts[status as keyof typeof counts].text).toBe(String(value));
+    expect(counts.provider_blocked).toBe(providerBlocked);
   });
 
   it("keeps zero and same-set ratios when refinements are applied", () => {
@@ -47,6 +49,35 @@ describe("same-state counts", () => {
     expect(sessionStateCounts({ ...input, includeArchived: true }).all.label).toContain("Reading");
     expect(sessionStateCounts({ ...input, state: { ...state, status: "error", lastUpdatedAt: null } }).all.text).toBe("—");
     expect(sessionStateCounts({ ...input, blocked: "Assigned to me", candidates: [] }).all.label).toContain("not evaluated");
+  });
+
+  it("counts background work only from the live direct read, never a catalog zero", () => {
+    const working = [...entries, sessionEntry("bg", { backgroundWork: { count: 1, runningCount: 0 } })];
+    const read = { ...input, state: { ...state, entries: working }, universe: working, candidates: working };
+    expect(sessionStateCounts(read).background.text).toBe("1");
+    expect(sessionStateCounts({ ...read, state: { ...read.state, source: "direct" } }).background.text).toBe("1");
+    for (const source of ["catalog", "catalog-snapshot"] as const) {
+      const count = sessionStateCounts({ ...read, state: { ...read.state, source } }).background;
+      expect(count.text).toBe("—");
+      expect(count.label).toContain("Count unavailable");
+    }
+  });
+
+  it("asserts no background zero when no row in a complete read carries a summary", () => {
+    // A host before Paseo 0.16 sends no summary on any row: that is not zero background work.
+    const silent = sessionStateCounts(input).background;
+    expect(silent.text).toBe("—");
+    expect(silent.label).toContain("may not report it");
+    // One reported zero shows the host reports summaries, so its zero count is a fact.
+    const reported = [...entries, sessionEntry("bg-none", { backgroundWork: { count: 0 } })];
+    expect(sessionStateCounts({ ...input, state: { ...state, entries: reported }, universe: reported, candidates: reported }).background.text).toBe("0");
+  });
+
+  it("does not assert a provider-blocked zero under a label-unknown scope", () => {
+    const count = sessionStateCounts({ ...input, restrictedUnknown: true }).provider_blocked;
+    expect(count.text).toBe("—");
+    expect(count.label).toContain("Count unavailable");
+    expect(count.label).not.toContain("0 provider blocked");
   });
 });
 

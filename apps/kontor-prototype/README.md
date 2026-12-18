@@ -9,6 +9,78 @@ The entry imports `../paseo-plugin/index.client.tsx` directly. There is no copie
 plugin client. [Source-sync audit](SOURCE-SYNC.md) pins the source and records
 the reference delta, retained files and remaining boundaries.
 
+## AI capacity preview
+
+Use `?scenario=integrated-review` for synthetic host-wide reports in Overview
+and Settings. Compare two Codex accounts, a Claude account and **Other reports**.
+**History** shows synthetic used-percent series with a gap, a reset boundary, a
+stale reading without a percentage, a limit episode and an account block
+estimate. Change **Last**, the calendar presets or the **Weekly** /
+**5 hours** / **Models** / **All windows** switches, open **Custom**, filter
+providers or accounts and page the exact values. **OpenCode usage** includes a
+connected provider without usage, historical
+usage, missing prices and a separate balance. Switch periods and metrics,
+then expand a provider for its models. Open Details for the Codex model report in Sessions or Start
+or switch to see an account move and a linked continuation. Append
+`&capacity=partial` for incomplete discovery and unavailable stats, or
+`&capacity=empty`, `unavailable`, `pending`, `unsupported` or `timeout` to
+exercise incomplete data; the same modes gate the history read. The last two affect only ZeroSub. Use `&capacity=large`
+to compare abbreviated and exact counts or `&capacity=many` to page through affected sessions.
+
+After building the prototype, run the focused check from the repository root
+with `EVIDENCE_DIR` outside the checkout and optionally `CHROMIUM` set to the
+browser executable. Run `node apps/kontor-prototype/scripts/capacity.browser.mjs`.
+It uses the workspace Playwright dependency and a temporary loopback server.
+It captures the settled History chart at phone and desktop widths and asserts
+the panel and the next sibling do not overlap. It reports the fixture's missing
+PR desk and shared work catalog projections separately from errors in the
+account flows.
+
+## Tokenomics report preview
+
+The candidate targets Paseo 0.13.2 or later, matching the SDK used for the native
+UI/scrolling contracts and host compiler checks. This preview does not install it.
+
+`?scenario=tokenomics` uses synthetic usage, review and delivery fixtures.
+`?scenario=tokenomics-scroll` uses 73 synthetic delivery rows to check continuous
+bounded scrolling and complete exports. Copy CSV explicitly writes to this
+browser’s clipboard when supported; errors are shown and the harness never reads
+the clipboard. Other fixture host effects remain simulated.
+
+For report layout diagnostics, append `&textScale=1.3`, `1.5` or `2`. The default
+is `1`. The banner labels **SIMULATED TEXT SCALE**; native plugin Text
+props and layout scale are emulated, including Kontor’s own navigation. Paseo
+host headers remain unscaled. Nested Text inherits unscaled sizes to avoid
+double scaling, and opt-out/multiplier caps are respected. This does not qualify
+native Dynamic Type, host chrome, keyboards, touch or physical accessibility.
+To inspect an existing local report, start the development harness with an
+explicit **server-only** root and open `?scenario=tokenomics-local`:
+
+```sh
+KONTOR_PLUGIN_TOKENOMICS_ROOT=/srv/example-tokenomics-report node apps/kontor-prototype/node_modules/vite/bin/vite.js --config apps/kontor-prototype/vite.config.ts --port 58143 --strictPort
+```
+
+The existing native plugin client calls the same bounded report adapter through
+the development server. The server binds loopback, checks Host/Origin, limits
+JSON requests to 2 MiB and replies to 32 MiB, validates native RPC contracts,
+and disables response caching. Missing configuration returns unavailable.
+Report paths and files are never exposed as Vite aliases, allowed filesystem
+roots, client environment variables or bundled assets. Static builds keep the
+synthetic scenarios; local reports require the development server. The frame
+labels local report data and the simulated surrounding Paseo host explicitly.
+
+The Tokenomics browser interaction check attaches to Chrome already started by
+`asma debug chrome`. It creates and closes only its own tabs (Node 24; no package
+install or separate browser launch):
+
+```sh
+EVIDENCE_DIR=/tmp/tokenomics-browser PROTOTYPE_URL=http://127.0.0.1:58143/ node apps/paseo-plugin/test/tokenomics.browser.cjs
+```
+
+Paired original-report visual evidence is a separate check on identical input,
+content dimensions, theme and selections; a render-count report is not visual
+acceptance.
+
 ## Run
 
 From the repository root:
@@ -32,6 +104,7 @@ scenarios and light/dark appearance. Query parameters:
 - `scenario=<id>`
 - `theme=light|dark`
 - `layout=both|phone|desktop`
+- `sidebar=paseo|kontor`
 - `embed=1&pointer=coarse|fine` for a single standalone frame
 
 ## Host substitutions
@@ -44,7 +117,7 @@ scenarios and light/dark appearance. Query parameters:
   native Settings import, and logged Linking calls.
 - `runtime.ts`: paginated fixture agents, projects and workspaces; source,
   registry, responsibility and Kontor-status RPCs. Unknown calls fail visibly.
-- `session-lifecycle.ts`: disposable fixture reviews, archive/Resume outcomes,
+- `session-lifecycle.ts`: disposable fixture reviews, archive outcomes (Resume is refused, as on the host),
   exact-ID availability, dispositions and reconciliation. These simulate effects
   only in the page's map; they do not qualify the production server behavior.
 - `session-create.ts`: synthetic New LSA options and idempotent outcomes. Creation
@@ -54,6 +127,17 @@ scenarios and light/dark appearance. Query parameters:
   production assignment source.
 - `shell.tsx`, `plugin-host.ts`: call the real contribution entry and render its
   screen. Opening a session/workspace shows a host shim instead of a conversation.
+
+## Project switch and host selection
+
+Use `?scenario=integrated-review&sidebar=kontor` and open **All projects**.
+Browse the synthetic home folder, add a shortcut or open Project discovery.
+The fixtures keep changes in page memory and do not access the local disk.
+Use `?scenario=integrated-review&hosts=2` for the simulated Paseo host picker
+on the main screen. A single host has no picker. Add `&sidebar=kontor&mismatch=1`
+to the two-host example to see the sidebar block a different installation.
+After the build, run `EVIDENCE_DIR=/tmp/kontor-project-check node scripts/project-switch.browser.mjs`
+for the desktop, narrow drawer and host selection cases.
 
 ## Browser verification
 
@@ -85,6 +169,10 @@ All reference scenario IDs remain available. Each uses fictional data only.
 
 | ID | Scenario |
 | --- | --- |
+| `tokenomics` | Native Tokenomics: all 18 report pages, synthetic usage/review/delivery data |
+| `tokenomics-scroll` | 73 synthetic delivery rows, continuous bounded reads and complete CSV |
+| `tokenomics-local` | The same native client over the explicit bounded server-side local report source |
+| `tokenomics-offline` | Tokenomics source becomes stale when the synthetic host disconnects |
 | `session-recovery` | Native availability and archive (simulated) |
 | `compact-icons` | Compact controls: combined review |
 | `compact-icons-stale` | Compact controls: stale inventory |
@@ -106,6 +194,7 @@ All reference scenario IDs remain available. Each uses fictional data only.
 | `provenance` | Search: provenance |
 | `empty-results` | Empty results |
 | `clear-restore` | Clear restores the tree |
+| `long-list` | Long list: 436 sessions for scroll, live updates and reconnects |
 | `board-tasks` | Board: task sessions |
 | `team-declared` | Board: declared teams (simulated) |
 | `team-unordered` | Board: team without order (simulated) |
