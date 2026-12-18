@@ -401,6 +401,7 @@ const historyDir = (key: string) => `projects/${key}/history`;
 const activePath = (key: string) => `projects/${key}/active.json`;
 const historyPath = (key: string, revision: string) => `${historyDir(key)}/${revision}.yml`;
 const bindingPath = (paseoProject: string) => `bindings/${sha256(paseoProject).slice(0, 32)}.json`;
+const unboundPath = (paseoProject: string) => `unbound/${sha256(paseoProject).slice(0, 32)}.json`;
 const timestamp = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value));
 
 function paseoProjectId(value: unknown, where = "--paseo-project"): string {
@@ -408,9 +409,9 @@ function paseoProjectId(value: unknown, where = "--paseo-project"): string {
     return refuse(where, "must be one exact Paseo project id");
   return value;
 }
-async function readJson(path: string, what: string): Promise<unknown | null> {
+async function readJson(path: string, what: string, limit = MAX_RECORD_BYTES): Promise<unknown | null> {
   if (!(await exists(path))) return null;
-  try { return JSON.parse(utf8(await readBounded(path, MAX_RECORD_BYTES, what), what)); }
+  try { return JSON.parse(utf8(await readBounded(path, limit, what), what)); }
   catch (error) { if (error instanceof SessionPromptsError) throw error; return refuse(what, "is not JSON"); }
 }
 
@@ -458,6 +459,40 @@ async function bindingsOf(root: string, key: string): Promise<{ paseo_projects: 
   return { paseo_projects: found, problems };
 }
 
+/**
+ * What one Paseo project could reissue from each project it was unbound from: that project's verified retained revisions
+ * at unbind time. Its existing sessions stay recoverable; its new launches never use them, and a revision the project
+ * retains later is not added.
+ */
+type Unbound = { schema_version: 1; paseo_project: string; projects: Record<string, string[]> };
+async function readUnbound(root: string, paseoProject: string): Promise<Unbound | null> {
+  const what = `unbound record for ${paseoProject}`;
+  const value = await readJson(await inside(root, unboundPath(paseoProject), what), what, MAX_SOURCE_BYTES);
+  if (value === null) return null;
+  const item = record(value, what, ["schema_version", "paseo_project", "projects"]);
+  const projects = item.projects;
+  if (item.schema_version !== 1 || item.paseo_project !== paseoProject || !projects || typeof projects !== "object" || Array.isArray(projects)
+    || Object.entries(projects).some(([key, revisions]) => !PROJECT_KEY.test(key) || !Array.isArray(revisions) || !revisions.length
+      || revisions.some((revision) => typeof revision !== "string" || !REVISION.test(revision))))
+    refuse(what, "is not a schema_version 1 unbound record for this Paseo project");
+  return item as Unbound;
+}
+
+/** Every intact retained revision of one project; a changed or invalid file is not a revision it can issue, so it is skipped. */
+async function retainedRevisions(root: string, key: string): Promise<ResolvedPrompts[]> {
+  const names = await readdir(await inside(root, historyDir(key), "history", true)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [] as string[];
+    throw error;
+  });
+  const found: ResolvedPrompts[] = [];
+  for (const name of names.sort()) {
+    const revision = name.endsWith(".yml") ? name.slice(0, -4) : "";
+    if (!REVISION.test(revision)) continue;
+    try { found.push(resolveSessionPrompts(await readRevision(root, key, revision))); } catch {}
+  }
+  return found;
+}
+
 /** The exact retained bytes of one revision of one project; a missing, swapped or changed file refuses. */
 export async function readRevision(root: string, key: string, revision: string): Promise<string> {
   if (!REVISION.test(revision)) refuse("revision", "must be a 64-character SHA-256");
@@ -476,7 +511,10 @@ export type PromptCatalog = {
   projectKey: string | null;
   active: ActiveRecord | null;
   problem: string | null;
-  /** Every revision this project can reissue exactly: the built-in one and each retained, verified history entry. */
+  /**
+   * Every revision this Paseo project can reissue exactly: the built-in one, each verified retained revision of the
+   * project it is bound to, and each one it kept, verified again, from a project it was unbound from.
+   */
   known: ResolvedPrompts[];
 };
 
@@ -494,24 +532,23 @@ export function builtinCatalog(builtinText: string): PromptCatalog {
 export async function loadPromptCatalog(root: string, builtinText: string, paseoProject: string | null): Promise<PromptCatalog> {
   const catalog = builtinCatalog(builtinText);
   if (paseoProject === null) return catalog;
+  const add = (entry: ResolvedPrompts) => { if (!catalog.known.some((known) => known.revision === entry.revision)) catalog.known.push(entry); };
   try {
-    const binding = await readBinding(root, paseoProjectId(paseoProject, "Paseo project"));
+    const id = paseoProjectId(paseoProject, "Paseo project");
+    // Recovery only, and only the listed revisions, each read again from that project's own history.
+    for (const [key, revisions] of Object.entries((await readUnbound(root, id))?.projects ?? {})) {
+      for (const revision of revisions) try { add(resolveSessionPrompts(await readRevision(root, key, revision))); } catch {}
+    }
+    const binding = await readBinding(root, id);
     if (!binding) return catalog;
     catalog.projectKey = binding.project_key;
-    const names = await readdir(await inside(root, historyDir(binding.project_key), "history", true)).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT") return [] as string[];
-      throw error;
-    });
-    for (const name of names.sort()) {
-      const revision = name.endsWith(".yml") ? name.slice(0, -4) : "";
-      if (!REVISION.test(revision) || catalog.known.some((entry) => entry.revision === revision)) continue;
-      // A changed or invalid retained file is not a revision this project can issue; it is simply not known.
-      try { catalog.known.push(resolveSessionPrompts(await readRevision(root, binding.project_key, revision))); } catch {}
-    }
+    const own = await retainedRevisions(root, binding.project_key);
+    for (const entry of own) add(entry);
     catalog.active = await readActiveRecord(root, binding.project_key);
     if (!catalog.active) refuse(`project ${binding.project_key}`, "is bound here but has no activation");
     const revision = catalog.active!.revision;
-    catalog.current = catalog.known.find((entry) => entry.revision === revision)
+    // New launches use only a revision the bound project itself retains intact, never one kept from a project it left.
+    catalog.current = own.find((entry) => entry.revision === revision)
       ?? refuse(`project ${binding.project_key}`, `names revision ${revision.slice(0, 12)}, which is not retained intact`);
   } catch (error) {
     catalog.current = null;
@@ -616,7 +653,10 @@ export async function rollback(root: string, builtinText: string, input: Activat
   });
 }
 
-/** Remove one Paseo project's binding to the folder's project; its new sessions use the compiled-in default again. */
+/**
+ * Remove one Paseo project's binding to the folder's project; its new sessions use the compiled-in default again.
+ * Its existing sessions keep the revisions it could reissue at this point, and no later one.
+ */
 export async function unbind(root: string, input: { configDir?: string; paseoProjects?: readonly string[] }) {
   const folder = await selectedFolder(input.configDir);
   const key = projectKey(await selectedProject(folder));
@@ -626,6 +666,16 @@ export async function unbind(root: string, input: { configDir?: string; paseoPro
     const binding = await readBinding(root, id);
     if (!binding) refuse(`--paseo-project ${id}`, "is not bound");
     if (binding!.project_key !== key) refuse(`--paseo-project ${id}`, `is bound to project ${binding!.project_key}, not ${key}`);
+    // Before the binding goes: keep what this Paseo project can reissue now, so its existing sessions stay recoverable.
+    const issued = (await retainedRevisions(root, key)).map((entry) => entry.revision);
+    if (issued.length) {
+      const earlier = await readUnbound(root, id);
+      const next: Unbound = { schema_version: 1, paseo_project: id,
+        projects: { ...earlier?.projects, [key]: [...new Set([...(earlier?.projects[key] ?? []), ...issued])].sort() } };
+      await makeInside(root, "unbound", "unbound");
+      await replaceFile(await inside(root, unboundPath(id), `unbound record for ${id}`), `${JSON.stringify(next, null, 2)}\n`, 0o600);
+      if (!isDeepStrictEqual(await readUnbound(root, id), next)) refuse(`unbound record for ${id}`, "could not be read back");
+    }
     await rm(await inside(root, bindingPath(id), `binding for ${id}`));
     if (await readBinding(root, id)) refuse(`binding for ${id}`, "is still present");
     return { project_key: key, unbound: id, ...(await bindingsOf(root, key)) };

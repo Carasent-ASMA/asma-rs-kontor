@@ -5,9 +5,9 @@ import type { PaseoAgentListOptions, PaseoAgentListResult, PaseoApi, PaseoWorksp
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { asmaJiraSearch, builtinPrompts, createStateRoot, createSwitchFile, createSwitchProblem, effectivePersonaVersion, installedPrompts, personaRevision, personaVersion, serial as sessionSerial, type JiraSearch, type PromptReader } from "./session-create";
 import type { PromptCatalog } from "./session-prompts";
-import { canonicalBindingProblem, discoverCanonical, placement, readRecord, records, type Discovery } from "./session-canonical";
+import { canonicalBindingProblem, discoverCanonical, placement, readRecord, records, revisionPin, type Discovery } from "./session-canonical";
 import { readPromotion, readPromotionList, promoteSession, type NativePromotionPlacement, type PromotionListEntry, type PromotionOutcome, type PromotionRecord, type PromoteSessionInput, promotionRecordSchema, promotionOutcomeSchema, logicalPromotionPlacementSchema } from "../shared/session-promotion";
-import { PROMPTS_REVISION_LABEL, TITLE_SEPARATOR, type JiraIssue } from "../shared/session-create";
+import { TITLE_SEPARATOR, type JiraIssue } from "../shared/session-create";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 type AgentRef = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -24,7 +24,8 @@ type SourceState = {
   agent: Agent;
   workspace: PaseoWorkspace;
   native: NativePlacement;
-  persona: { issued: string; effective: string };
+  /** `revision` is the full persona.revision pin, null when the session carries none. */
+  persona: { issued: string; effective: string; revision: string | null };
   legacy: boolean;
 };
 
@@ -32,9 +33,9 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const now = () => new Date().toISOString();
 
-function logicalPlacement(agentId: string, epic: string, persona: string, native: NativePlacement) {
+function logicalPlacement(agentId: string, epic: string, persona: string, native: NativePlacement, revision: string | null) {
   const base = { workspace: "LSA" as const, node: `epic:${epic}` };
-  return logicalPromotionPlacementSchema.parse({ ...base, bindingRevision: digest({ agentId, epic, persona, native }) });
+  return logicalPromotionPlacementSchema.parse({ ...base, bindingRevision: digest({ agentId, epic, persona, native, ...(revision === null ? {} : { revision }) }) });
 }
 
 function sourceState(current: { agent: Agent; workspace: PaseoWorkspace; native: NativePlacement }, epic: string, catalog: PromptCatalog): SourceState | string {
@@ -48,15 +49,18 @@ function sourceState(current: { agent: Agent; workspace: PaseoWorkspace; native:
   const [role, scope, topic] = current.native.titleAuto.split(TITLE_SEPARATOR);
   if (role !== "LSA" || scope !== "ADHOC" || !topic?.trim()) return "The source session's title.auto is not an LSA • ADHOC • <topic> title.";
   const issued = labels.persona ?? "";
-  const pin = labels[PROMPTS_REVISION_LABEL];
-  const known = personaRevision(issued, catalog, pin);
+  // A present pin must name the exact revision of this project that issued the label, even when the label is the compiled-in one.
+  const pin = revisionPin(labels);
+  const known = personaRevision(issued, catalog, pin ?? undefined);
+  if (pin !== null && !known) return "This session's persona.revision pin is not a revision this project issued for its persona label, so it cannot be promoted; nothing was changed.";
   const adHoc = known?.kind === "lsa-chat" || known?.kind === "lsa-ad-hoc";
-  const fixedLegacy = !known && (issued.startsWith("kontor-lsa-adhoc@") || issued.startsWith("kontor-lsa-adhoc+bootstrap@"));
+  // Only an unpinned label can predate configuration.
+  const fixedLegacy = pin === null && !known && (issued.startsWith("kontor-lsa-adhoc@") || issued.startsWith("kontor-lsa-adhoc+bootstrap@"));
   if (!adHoc && !fixedLegacy) return "This session does not carry a current ADHOC LSA persona.";
   // The supported form of the revision that issued it in this project; a compiled legacy revision upgrades to the default.
-  const effective = (known && effectivePersonaVersion(issued, catalog, pin)) ?? personaVersion("lsa-ad-hoc", true);
+  const effective = (known && effectivePersonaVersion(issued, catalog, pin ?? undefined)) ?? personaVersion("lsa-ad-hoc", true);
   const legacy = issued !== effective;
-  return { agent: current.agent, workspace: current.workspace, native: current.native, persona: { issued, effective }, legacy };
+  return { agent: current.agent, workspace: current.workspace, native: current.native, persona: { issued, effective, revision: pin }, legacy };
 }
 
 /** Exact binding, role, epic and placement revalidation after any awaited read and immediately before/after an effect. */
@@ -68,6 +72,7 @@ function sourceBindingProblem(after: { agent: Agent; workspace: PaseoWorkspace; 
   const labels = after.agent.labels ?? {};
   if (labels.role !== "LSA" || labels.ticket || (labels.epic && labels.epic !== epic)) return "The source session's role or epic binding changed before the effect.";
   if ((labels.persona ?? "") !== source.persona.issued) return "The source session's persona revision changed before the effect.";
+  if (revisionPin(labels) !== source.persona.revision) return "The source session's persona.revision pin changed, appeared or was removed before the effect.";
   return null;
 }
 
@@ -101,7 +106,7 @@ function refused(input: PromoteSessionInput, message: string): PromotionOutcome 
 
 function unchanged(input: PromoteSessionInput, source: SourceState): PromotionOutcome {
   return promotionOutcomeSchema.parse({ requestId: input.requestId, state: "unchanged", agentId: input.agentId, epic: input.epic,
-    canonicalAgentId: input.agentId, native: source.native, logical: logicalPlacement(input.agentId, input.epic, source.persona.effective, source.native),
+    canonicalAgentId: input.agentId, native: source.native, logical: logicalPlacement(input.agentId, input.epic, source.persona.effective, source.native, source.persona.revision),
     summarySha256: null, summaryRevision: null, acknowledgement: "not-required", message: "This session is already the epic's canonical LSA; no promotion effect was dispatched.", checkedAt: now() });
 }
 
@@ -124,7 +129,7 @@ function summaryProblem(text: string): string | null {
 
 function recordFor(input: PromoteSessionInput, source: SourceState, branch: "promote" | "handoff", state: PromotionRecord["state"],
   canonicalAgentId: string | null, summarySha256: string | null, summaryRevision: string | null, acknowledgement: PromotionRecord["acknowledgement"], message: string): PromotionRecord {
-  const logical = logicalPlacement(input.agentId, input.epic, source.persona.effective, source.native);
+  const logical = logicalPlacement(input.agentId, input.epic, source.persona.effective, source.native, source.persona.revision);
   const stamp = now();
   return promotionRecordSchema.parse({ schemaVersion: 1, requestId: input.requestId, agentId: input.agentId, epic: input.epic, branch, state,
     native: source.native, logical, persona: source.persona, canonicalAgentId, summarySha256, summaryRevision, acknowledgement, message, createdAt: stamp, updatedAt: stamp });

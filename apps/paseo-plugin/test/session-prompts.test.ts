@@ -264,6 +264,79 @@ describe("per-project activation", () => {
       expect(bootstrapPrompt(other.text, "summary", true, other.messages)).toContain("Handoff summary from the source session (read this before your first task):\nsummary");
   });
 
+  /** EXM activates a messages-only revision for prj-exm and prj-two; then prj-exm alone is unbound. */
+  async function unboundFixture() {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await edit(exm, 'handoff_intro: "Handoff summary from the source session (read this before your first task):"', 'handoff_intro: "EXM handoff, read first:"');
+    const custom = (await preview({ configDir: exm })).revision;
+    await activate(state, { configDir: exm, revision: custom, expectedActive: "none", paseoProjects: ["prj-exm", "prj-two"] });
+    await unbind(state, { configDir: exm, paseoProjects: ["prj-exm"] });
+    const labels = { role: "LSA", persona: personaVersion("lsa-ad-hoc", true), "title.auto": "LSA • ADHOC • Route review" };
+    const reissue = (catalog: PromptCatalog, pin: string) => reissuePersona({ ...labels, [PROMPTS_REVISION_LABEL]: pin }, "claude", DESK_PLACE, undefined, catalog);
+    const catalog = (id: string) => loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, id);
+    return { root, state, exm, custom, reissue, catalog };
+  }
+
+  it("keeps what an unbound Paseo project issued recoverable, owner-only, while its new launches use the default", async () => {
+    const { state, custom, reissue, catalog } = await unboundFixture();
+    const after = await catalog("prj-exm");
+    expect([after.projectKey, after.current!.revision, after.problem]).toEqual([null, after.builtin.revision, null]);
+    const kept = reissue(after, custom);
+    if (!("text" in kept)) throw new Error(kept.refused);
+    expect(kept.revision).toBe(custom);
+    expect(bootstrapPrompt(kept.text, "summary", true, kept.messages)).toContain("EXM handoff, read first:\nsummary");
+    const [record] = await readdir(join(state, "unbound"));
+    expect([(await stat(join(state, "unbound"))).mode & 0o777, (await stat(join(state, "unbound", record!))).mode & 0o777]).toEqual([0o700, 0o600]);
+  });
+
+  it("never lets an unbound Paseo project reissue a revision its project retains later, nor a never-bound one reissue any", async () => {
+    const { state, exm, custom, reissue, catalog } = await unboundFixture();
+    await edit(exm, "EXM handoff, read first:", "EXM handoff, second:");
+    const later = (await preview({ configDir: exm })).revision;
+    await activate(state, { configDir: exm, revision: later, expectedActive: custom });
+    expect(reissue(await catalog("prj-two"), later)).toMatchObject({ revision: later });
+    expect(reissue(await catalog("prj-exm"), later)).toHaveProperty("refused");
+    expect(reissue(await catalog("prj-other"), custom)).toHaveProperty("refused");
+  });
+
+  it("after rebinding elsewhere launches only from that project's own retained revisions and keeps the old one for recovery", async () => {
+    const { root, state, custom, reissue, catalog } = await unboundFixture();
+    const oth = await folder(root, "oth", "OTH");
+    await edit(oth, "for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    const othRevision = (await preview({ configDir: oth })).revision;
+    await activate(state, { configDir: oth, revision: othRevision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    const moved = await catalog("prj-exm");
+    expect([moved.projectKey, moved.current!.revision]).toEqual(["OTH", othRevision]);
+    expect(moved.known.map((entry) => entry.revision).sort()).toEqual([moved.builtin.revision, custom, othRevision].sort());
+    expect(reissue(moved, custom)).toMatchObject({ revision: custom });
+    // OTH's pointer crossed to the kept EXM revision, which OTH never retained: new launches refuse, recovery stays.
+    const pointer = join(state, "projects", "OTH", "active.json");
+    await writeFile(pointer, (await readFile(pointer, "utf8")).replace(othRevision, custom));
+    const crossed = await catalog("prj-exm");
+    expect([crossed.current, crossed.problem]).toEqual([null, expect.stringContaining("which is not retained intact")]);
+    expect(reissue(crossed, custom)).toMatchObject({ revision: custom });
+  });
+
+  it("does not reissue a stale or missing kept revision, and a corrupt record refuses new launches in that Paseo project only", async () => {
+    const { state, custom, reissue, catalog } = await unboundFixture();
+    const [name] = await readdir(join(state, "unbound")), record = join(state, "unbound", name!), bytes = await readFile(record);
+    await writeFile(record, "{}");
+    expect((await catalog("prj-exm"))).toMatchObject({ current: null, problem: expect.stringContaining("unbound record for prj-exm") });
+    expect((await catalog("prj-two")).problem).toBeNull();
+    // A key that is not a project key never becomes a path into the state root.
+    await writeFile(record, JSON.stringify({ schema_version: 1, paseo_project: "prj-exm", projects: { "../projects/EXM": [custom] } }));
+    expect((await catalog("prj-exm")).problem).toContain("unbound record for prj-exm");
+    await writeFile(record, bytes);
+    const kept = join(state, "projects", "EXM", "history", `${custom}.yml`);
+    await writeFile(kept, "schema_version: 1\n");
+    const stale = await catalog("prj-exm");
+    expect(reissue(stale, custom)).toHaveProperty("refused");
+    expect(stale.current!.revision).toBe(stale.builtin.revision);
+    await rm(kept);
+    expect(reissue(await catalog("prj-exm"), custom)).toHaveProperty("refused");
+  });
+
   it("rolls back to a retained revision or the default, fenced, and reads back what new sessions use", async () => {
     const { root, state } = await scratch();
     const exm = await folder(root, "exm");

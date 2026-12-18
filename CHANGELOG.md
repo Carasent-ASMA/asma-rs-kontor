@@ -25,6 +25,12 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only when Paseo reports the plugin as running. It refuses symlinked `packs/`,
   `orchestration/` and state directories, and creates the prompts file
   owner-only (ASMA-9561).
+- Takeover and promotion refuse a `persona.revision` pin the project cannot
+  reissue, including beside the compiled-in label. Promotion records keep the
+  full pin and recheck it around every effect. `unbind` keeps the revisions a
+  Paseo project could reissue, so its existing sessions stay recoverable, and
+  its new launches use the default or its new project's own revisions
+  (ASMA-9561).
 - The compiled-in default is project-neutral. Its ticket and epic role cards
   say "Tracker duty" where they said "Jira duty". A project that needs its own
   wording activates its own revision.

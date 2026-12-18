@@ -802,9 +802,23 @@ node apps/paseo-plugin/scripts/session-prompts.mjs rollback --config-dir "$CONFI
   holding the full revision.
   - Takeover and promotion reissue exactly that revision, including its
     messages.
+  - A present label must name a revision this Paseo project can reissue for
+    that persona label. An unknown, foreign, empty or malformed pin refuses
+    takeover and promotion with no effects, even beside the compiled-in label.
   - A session without the label is reissued from the compiled-in default or a
     recognised historical revision.
-  - Activation, rollback and `unbind` affect new sessions only.
+  - Promotion keeps the full pin in its record. A pin that changes, appears or
+    disappears before an effect refuses it, and afterwards makes the binding
+    stale.
+  - Activation, rollback and `unbind` affect new sessions only. Before `unbind`
+    removes a binding, it records in the owner-only `unbound/` state the
+    revisions that Paseo project could reissue at that moment. Its existing
+    sessions stay recoverable from those revisions, read again from their own
+    project's history. Revisions that project retains later are not added.
+  - A Paseo project rebound to another project launches only from that
+    project's own retained revisions. A missing or changed retained file is
+    never reissued, and an unreadable `unbound/` record refuses new launches in
+    that Paseo project only.
 
 **Governed epics.** The `governed` entries hold the role prompts for kontord
 seats. `project-governed --revision <sha256>` writes them into the selected

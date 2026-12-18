@@ -11,7 +11,7 @@ import { chatFleet } from "./chat-route";
 import { parent, seatBinding } from "./labels";
 import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
-import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
+import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, revisionPin, transferPromotion } from "./session-canonical";
 import { isProtectedLabel, protectedLabels } from "./label-match";
 import { adamLineagePersona, bootstrapPrompt, builtinPrompts, createSessionCreateService, createStateRoot, installedPrompts, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type PromptReader, type ReissuedPersona, type SeatCreateSpec } from "./session-create";
 import type { PromptCatalog } from "./session-prompts";
@@ -1615,7 +1615,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (!successor) return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but its exact placement could not be read back, so its task was not released.`, named, "none");
     if (backgroundProblem(successor.agent)) return backgroundRefusal();
     const transfer = await transferPromotion(deps.promotionRoot, record.review.agentId, { agentId: created.agentId, native: successor.native,
-      persona: successor.agent.labels?.persona ?? "" }, promotion.record.epic);
+      persona: successor.agent.labels?.persona ?? "", revision: revisionPin(successor.agent.labels) }, promotion.record.epic);
     return transfer ? outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${transfer} Its task was not released.`, named, "none") : null;
   }
   const preparedAcknowledgement = (record: TakeoverRecord, id: string, sessionId: string) => ({

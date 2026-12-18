@@ -7,7 +7,7 @@ import { createProceduralTakeover, takeoverCheckout, takeoverHash } from "../ser
 import { takeoverModeSchema, type ProceduralAdmission } from "../shared/procedural-takeover";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +20,7 @@ import * as readSources from "../server/read-sources";
 import * as teamsAdapter from "../server/teams-source-adapter";
 import { createStateRoot, createSessionCreateService, SCOPE_LABEL_RULE, personaVersion, reissuePersona, type JiraSearch } from "../server/session-create";
 import { createPromotionService } from "../server/session-promotion";
-import { builtinCatalog, resolveSessionPrompts, type PromptCatalog } from "../server/session-prompts";
+import { activate, builtinCatalog, loadPromptCatalog, preview, promptsRoot, resolveSessionPrompts, unbind, type PromptCatalog } from "../server/session-prompts";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import { contributeSessionSwitch } from "../server/session-switch";
 import { contributeSessionRename } from "../server/session-rename";
@@ -2227,6 +2227,46 @@ describe("PR506 review rework", () => {
     const sent = String(h.effects.create[0]!.prompt);
     expect(sent).toContain(pinned === "active" ? "Messages-only handoff" : "Handoff summary from the source session");
     expect(sent).not.toContain(pinned === "active" ? "Handoff summary from the source session" : "Messages-only handoff");
+  });
+
+  it.each(["issued", "later"] as const)("after its Paseo project is unbound, takes over a session pinned to the %s messages-only revision only if that project issued it", async (pinned) => {
+    const scratch = await mkdtemp(join(tmpdir(), "kontor-unbound-")); dirs.push(scratch);
+    const config = join(scratch, "exm"), state = promptsRoot(join(scratch, "paseo"));
+    await cp(join(__dirname, "..", "..", "..", "config", "examples"), config, { recursive: true });
+    const source = join(config, "packs", "session-prompts.yml"), defaultText = await readFile(source, "utf8");
+    await writeFile(source, defaultText.replace("Handoff summary from the source session", "Messages-only handoff"));
+    const issued = (await preview({ configDir: config })).revision;
+    await activate(state, { configDir: config, revision: issued, expectedActive: "none", paseoProjects: [WORKSPACE.projectId] });
+    await unbind(state, { configDir: config, paseoProjects: [WORKSPACE.projectId] });
+    // A revision the project retains after the unbind, active for another Paseo project, was never issued here.
+    await writeFile(source, defaultText.replace("Handoff summary from the source session", "Later handoff"));
+    const later = (await preview({ configDir: config })).revision;
+    await activate(state, { configDir: config, revision: later, expectedActive: issued, paseoProjects: ["prj-other"] });
+    const pin = pinned === "issued" ? issued : later;
+
+    const requestId = "0f1e2d3c-4b5a-4968-8776-655443322113", title = "LSA • ASMA-100 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true), "persona.revision": pin, "create.request": requestId } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
+    h.deps.prompts = (paseoProject) => loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, paseoProject);
+    h.deps.create = { ...h.deps.create, record: async () => ({
+      request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: predecessor.labels!, provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+      outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Verified", differences: [], persona: "supported", checkedAt: "2026-10-25T08:00:00Z" },
+    }) };
+    // New launches in the unbound Paseo project use the compiled-in default.
+    const now = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, WORKSPACE.projectId);
+    expect([now.projectKey, now.current!.revision]).toEqual([null, builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision]);
+    const review = await h.ready();
+    if (pinned === "later") {
+      expect(review).toMatchObject({ state: "refused", message: expect.stringContaining("not a revision this project can reissue") });
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+      return;
+    }
+    expect(review.state, review.message).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    expect(successor.labels).toMatchObject({ persona: personaVersion("lsa-bound", true), "persona.revision": issued });
+    expect(String(h.effects.create[0]!.prompt)).toContain("Messages-only handoff");
+    expect(String(h.effects.create[0]!.prompt)).not.toContain("Later handoff");
   });
 
   it.each([

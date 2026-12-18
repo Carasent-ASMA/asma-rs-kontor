@@ -33,7 +33,8 @@ export const promotionRecordSchema = z.object({
   state: promotionStateSchema,
   native: nativePromotionPlacementSchema,
   logical: logicalPromotionPlacementSchema,
-  persona: z.object({ issued: z.string().min(1), effective: z.string().min(1) }).strict(),
+  // `revision` is the session's full persona.revision pin, null when it carries none; records written before pins lack it and mean none.
+  persona: z.object({ issued: z.string().min(1), effective: z.string().min(1), revision: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional() }).strict(),
   canonicalAgentId: id.nullable(),
   summarySha256: digest.nullable(),
   summaryRevision: z.string().min(1).max(200).nullable(),
