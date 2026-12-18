@@ -30,6 +30,48 @@
           "maxUses": 4
         }
       ]
+    },
+    {
+      "id": "handoff-9560",
+      "revision": "rev-1",
+      "state": "active",
+      "summary": "Hold routed review requests for manual handoff.",
+      "actor": {
+        "serverId": "host-placeholder",
+        "projectId": "project-placeholder",
+        "workspaceId": "workspace-placeholder",
+        "agentId": "agent-placeholder",
+        "provider": "opencode",
+        "sessionId": "session-placeholder",
+        "cwd": "/srv/example/worktree",
+        "parentAgentId": null
+      },
+      "route": {
+        "executor": {
+          "serverId": "host-placeholder",
+          "projectId": "project-placeholder",
+          "workspaceId": "workspace-placeholder-executor",
+          "agentId": "agent-placeholder-executor",
+          "provider": "opencode",
+          "sessionId": "session-placeholder-executor",
+          "cwd": "/srv/example/executor-worktree",
+          "parentAgentId": null
+        },
+        "reference": "review-handoff-placeholder"
+      },
+      "expiresAt": "2030-01-01T00:15:00.000Z",
+      "maxSteps": 1,
+      "steps": [
+        {
+          "operation": "read",
+          "resource": {
+            "kind": "file",
+            "path": "/srv/example/worktree/handoff.txt"
+          },
+          "action": "allow_once",
+          "maxUses": 1
+        }
+      ]
     }
   ]
 }

@@ -134,7 +134,15 @@ describe("permission recommendation", () => {
     ]) {
       const result = recommendPermission(request);
       expect(result).toMatchObject({ supported: false, response: null, label: "Needs the operator" });
-      expect(result.reason).toContain(request.name === "write" ? "specific decision" : "own answer in the session");
+      if (request.name === "write") {
+        expect(result.reason).toContain("specific decision");
+      } else if (request.name === "bash") {
+        expect(result.reason).toBe("We cannot verify what this command could change. Leave it paused unless its effect is understood.");
+        expect(result.reason).not.toContain("?");
+        expect(result.reason).not.toContain("npm test");
+      } else {
+        expect(result.reason).toContain("own answer in the session");
+      }
     }
   });
 });

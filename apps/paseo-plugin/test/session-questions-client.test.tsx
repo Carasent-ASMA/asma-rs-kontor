@@ -145,7 +145,7 @@ describe("pending questions review sheet", () => {
   });
 
   it("shows one plain-language decision message for a consequential request and none for a routine one", () => {
-    const message = "Prepare the quarterly report. This step would change an existing file in this task's workspace. The request does not say why it was paused; it is outside the approved read-only scope. Approving could change or lose files or settings. Waiting keeps the file safe and other work continues. Others may still need it. The approved steps only allow reading review.txt. I cannot confirm who still needs it, who owns it, or whether a backup exists. I recommend keeping the file unchanged and preparing a safer alternative to protect existing data. Should I leave the file unchanged while a safer alternative is prepared?";
+    const message = "Goal: Prepare the quarterly report. This step would write to or change a file. It is paused because the approved steps only allow reading review.txt. Approving could overwrite or permanently lose any current contents. I cannot confirm whether it is still needed or whether a backup exists. I recommend keeping it unchanged and preparing a safer alternative first. If you wait, the safe default is to leave the file unchanged. Should I change this file?";
     const consequential = unsupportedItem({
       kind: "tool", title: "Change a file", label: "Needs the operator", reason: "This consequential change needs your specific decision and is not offered for bulk acceptance.",
       response: null, supported: false, decision: { message },

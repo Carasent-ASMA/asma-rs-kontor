@@ -137,12 +137,19 @@ describe("pending question read", () => {
       expect(item.supported).toBe(false);
       expect(item.response).toBeNull();
       expect(item.label).toBe("Needs the operator");
-      expect(item.reason).toContain(item.requestId === "write" ? "specific decision" : "own answer in the session");
+      if (item.requestId === "write") expect(item.reason).toContain("specific decision");
+      else if (item.requestId === "shell") {
+        expect(item.reason).toBe("We cannot verify what this command could change. Leave it paused unless its effect is understood.");
+        expect(item.reason).not.toContain("?");
+        expect(item.reason).not.toContain("SECRET");
+        expect(item.reason).not.toContain("/workspace/secret.txt");
+      } else expect(item.reason).toContain("own answer in the session");
       expect(item.title).toBe("A permission request that needs your decision");
       if (item.requestId === "write") {
         expect(item.decision?.message).toBeTruthy();
         expect(item.decision?.message).not.toContain("SECRET");
-        expect(item.decision?.message).not.toContain("Allow");
+        expect(item.decision?.message).not.toContain("workspace");
+        expect(item.decision?.message).not.toContain("other work");
         expect(item.decision?.message).not.toContain("/workspace/secret.txt");
         expect(item.decision!.message.split("?").length - 1).toBe(1);
       } else {
@@ -157,7 +164,10 @@ describe("pending question read", () => {
     const h = host([agent("a", [pending])]);
     const accepted = await serviceOf(h.client).accept({ items: [{ agentId: "a", requestId: "shell", hash: questionRequestHash(pending) }] });
     expect(h.respond).not.toHaveBeenCalled();
-    expect(accepted.results[0]).toMatchObject({ outcome: "unsupported", message: expect.stringContaining("own answer in the session") });
+    expect(accepted.results[0]).toMatchObject({
+      outcome: "unsupported",
+      message: "We cannot verify what this command could change. Leave it paused unless its effect is understood.",
+    });
   });
 
   it("explains a consequential decision once with trusted evidence and no invented facts or secrets", async () => {
@@ -187,22 +197,24 @@ describe("pending question read", () => {
     expect(item.supported).toBe(false);
     expect(item.response).toBeNull();
     const message = item.decision!.message;
-    expect(message).toContain("Prepare the quarterly report");
+    expect(message).toContain("Goal: Prepare the quarterly report.");
     expect(message).toContain("review.txt");
-    expect(message).toContain("The approved steps only allow reading review.txt.");
-    expect(message).toContain("I cannot confirm who still needs it");
-    expect(message).toContain("safer alternative");
+    expect(message).toContain("It is paused because the approved steps only allow reading review.txt.");
+    expect(message).toContain("Approving could overwrite or permanently lose any current contents.");
+    expect(message).toContain("I cannot confirm whether it is still needed or whether a backup exists.");
+    expect(message).toContain("If you wait, the safe default is to leave the file unchanged.");
+    expect(message.endsWith("Should I change this file?")).toBe(true);
     expect(item.title).toBe("A permission request that needs your decision");
     expect(item.title).not.toContain("SECRET");
     expect(message.split("?").length - 1).toBe(1);
-    expect(message.endsWith("?")).toBe(true);
     expect(message).not.toMatch(/\b(Allow|Deny|Safe default:|bash|provider|metadata)\b/);
+    expect(message.toLowerCase()).not.toMatch(/\b(workspace|owner|others|other work|continues|background)\b/);
     for (const secret of ["SECRET_TITLE", "SECRET_DESCRIPTION", "SECRET_FILE", "SECRET_TOKEN", "/workspace", "Overwrite", "Command"]) {
       expect(message).not.toContain(secret);
     }
     const words = message.trim().split(/\s+/).length;
-    expect(words).toBeGreaterThanOrEqual(80);
-    expect(words).toBeLessThanOrEqual(110);
+    expect(words).toBeGreaterThanOrEqual(45);
+    expect(words).toBeLessThanOrEqual(85);
     // A read-only routine item remains ordinary and carries no decision prompt.
     const readOnly = request("read", { name: "read", input: {}, actions: [allow("allow-once", "Allow once")] });
     const ordinary = await createSessionQuestionsService(host([agent("agent-a", [readOnly], { provider: "opencode", workspaceId: "workspace-a" })]).client).read();

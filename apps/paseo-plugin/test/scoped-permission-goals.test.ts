@@ -13,13 +13,15 @@ import {
   type PermissionObservation,
 } from "../server/pinned-permission-disposition";
 import {
+  ROUTE_HANDOFF_MESSAGE,
+  ROUTE_HANDOFF_REASON,
   explainPermissionDecision,
   parseGoalRequest,
   readScopedGoalPolicies,
   readScopedGoalPoliciesAtHome,
   type ScopedGoal,
 } from "../server/scoped-permission-goals";
-import { pendingQuestionItems } from "../server/session-questions";
+import { createSessionQuestionsService, pendingQuestionItems } from "../server/session-questions";
 import { questionRequestHash, type PermissionAction } from "../shared/session-questions";
 
 const NOW = Date.parse("2030-01-01T00:00:00.000Z");
@@ -279,13 +281,14 @@ function fakeHost(request: ProviderRequest, options: FakeOptions = {}) {
   });
   const paseo: Record<string, unknown> = { agents: { ref: agentsRef }, hosts: { list: hostsList } };
   if (options.workspaces !== false) paseo.workspaces = { ref: workspacesRef };
-  const signal = new AbortController();
-  const context = { paseo, signal: signal.signal } as unknown as PluginHookContext;
+  const abortController = new AbortController();
+  const context = { paseo, signal: abortController.signal } as unknown as PluginHookContext;
   const setPending = (next: ProviderRequest | null) => {
     state.agents.get(AGENT)!.snapshot.pendingPermissions = next ? [next] : [];
   };
   return {
     context, state, refreshCalls, respondCalls, sendCalls, workspaceCalls, workspaceRefreshCounts, hostsList, workspacesRef, agentsRef, setPending,
+    abort: () => abortController.abort(), signal: abortController.signal,
   };
 }
 
@@ -573,20 +576,24 @@ describe("real plugin entry scoped goal recovery", () => {
     const explanation = explainPermissionDecision(destructive, {
       activeGoal: true, goalSummary: "Prepare the quarterly report.", trustedPaths: [inert],
     });
-    expect(explanation?.message).toContain("Prepare the quarterly report");
+    expect(explanation?.message).toContain("Goal: Prepare the quarterly report.");
     expect(explanation?.message).toContain("review.txt");
-    expect(explanation?.message).toContain("I recommend keeping the file unchanged");
-    expect(explanation?.message).toContain("to protect existing data");
-    expect(explanation?.message).toContain("The request does not say why it was paused");
-    expect(explanation?.message).toContain("I cannot confirm who still needs it");
+    expect(explanation?.message).toContain("It is paused because the approved steps only allow reading review.txt.");
+    expect(explanation?.message).toContain("Approving could overwrite or permanently lose any current contents.");
+    expect(explanation?.message).toContain("I cannot confirm whether it is still needed or whether a backup exists.");
+    expect(explanation?.message).toContain("I recommend keeping it unchanged and preparing a safer alternative first.");
+    expect(explanation?.message).toContain("If you wait, the safe default is to leave the file unchanged.");
+    expect(explanation?.message.endsWith("Should I change this file?")).toBe(true);
     expect(explanation!.message.split("?").length - 1).toBe(1);
-    expect(explanation?.message.endsWith("?")).toBe(true);
     for (const secret of ["SECRET_COMMAND_VALUE", "SECRET_FILE_NAME", "/workspace", "Overwrite", "Command text", "Allow", "Safe default:"]) {
       expect(explanation?.message).not.toContain(secret);
     }
+    for (const unverified of ["workspace", "owner", "others", "other work", "continues", "background"]) {
+      expect(explanation?.message.toLowerCase()).not.toContain(unverified);
+    }
     let words = explanation!.message.trim().split(/\s+/).length;
-    expect(words).toBeGreaterThanOrEqual(80);
-    expect(words).toBeLessThanOrEqual(110);
+    expect(words).toBeGreaterThanOrEqual(45);
+    expect(words).toBeLessThanOrEqual(85);
 
     // Plain read-only shell and web lookups stay pending through the native host with no second alarm.
     for (const plain of [
@@ -607,13 +614,15 @@ describe("real plugin entry scoped goal recovery", () => {
       activeGoal: true, goalSummary: "Prepare the quarterly report.", trustedPaths: [inert],
     })!;
     expect(matchedDelete.message).toContain('remove the file "review.txt"');
-    expect(matchedDelete.message).toContain("The approved steps only allow reading review.txt.");
+    expect(matchedDelete.message).toContain("It is paused because the approved steps only allow reading review.txt.");
+    expect(matchedDelete.message).toContain("If you wait, the safe default is to leave it in place.");
+    expect(matchedDelete.message.endsWith('Should I remove the file "review.txt"?')).toBe(true);
     expect(matchedDelete.message).not.toContain(inert);
     expect(matchedDelete.message).not.toContain("SECRET_TITLE");
     expect(matchedDelete.message.split("?").length - 1).toBe(1);
     words = matchedDelete.message.trim().split(/\s+/).length;
-    expect(words).toBeGreaterThanOrEqual(80);
-    expect(words).toBeLessThanOrEqual(110);
+    expect(words).toBeGreaterThanOrEqual(45);
+    expect(words).toBeLessThanOrEqual(85);
     const patternDeleteRequest: ProviderRequest = {
       id: "req-delete-pattern", provider: "opencode", name: "delete", kind: "tool", title: "Delete",
       input: { patterns: [inert] }, detail: { type: "unknown", input: { patterns: [inert] } },
@@ -627,7 +636,7 @@ describe("real plugin entry scoped goal recovery", () => {
     const ambiguousPatternDelete = explainPermissionDecision(ambiguousPatternRequest, {
       activeGoal: true, goalSummary: "Prepare the quarterly report.", trustedPaths: [inert],
     });
-    expect(ambiguousPatternDelete?.message).toContain("remove an item whose identity is not known");
+    expect(ambiguousPatternDelete?.message).toContain("permanently remove an item whose identity cannot be confirmed");
 
     for (const target of [
       { input: { filePath: "/workspace/other.txt" }, detail: { type: "write", filePath: "/workspace/other.txt" } },
@@ -637,7 +646,7 @@ describe("real plugin entry scoped goal recovery", () => {
       const unknownDelete = explainPermissionDecision({ ...trustedDelete, ...target }, {
         activeGoal: true, goalSummary: "Prepare the quarterly report.", trustedPaths: [inert],
       })!;
-      expect(unknownDelete.message).toContain("remove an item whose identity is not known");
+      expect(unknownDelete.message).toContain("permanently remove an item whose identity cannot be confirmed");
       expect(unknownDelete.message).not.toContain('remove the file "review.txt"');
       expect(unknownDelete.message).not.toContain("other.txt");
       expect(unknownDelete.message).not.toContain("SECRET_TITLE");
@@ -647,9 +656,11 @@ describe("real plugin entry scoped goal recovery", () => {
     // No trusted context still gives an honest generic explanation, never invented facts.
     const generic = explainPermissionDecision(writeRequest());
     expect(generic?.message).toContain("No approved goal note covers this request.");
-    expect(generic?.message).toContain("No approved read-only step covers this request.");
-    expect(generic!.message.trim().split(/\s+/).length).toBeGreaterThanOrEqual(80);
-    expect(generic!.message.trim().split(/\s+/).length).toBeLessThanOrEqual(110);
+    expect(generic?.message).toContain("It is paused because no approved read-only step covers it.");
+    expect(generic?.message.endsWith("Should I change this file?")).toBe(true);
+    expect(generic!.message.trim().split(/\s+/).length).toBeGreaterThanOrEqual(45);
+    expect(generic!.message.trim().split(/\s+/).length).toBeLessThanOrEqual(85);
+    expect(generic?.message.toLowerCase()).not.toContain("workspace");
     expect(explainPermissionDecision(providerRead(inert), { goalSummary: "Review the notes." })).toBeNull();
     expect(explainPermissionDecision(destructive, {
       goalSummary: "Prepare the quarterly report.", trustedPaths: [inert],
@@ -680,8 +691,12 @@ describe("real plugin entry scoped goal recovery", () => {
     const shellItem = items.find((item) => item.requestId === shell.id)!;
     expect(shellItem.supported).toBe(false);
     expect(shellItem.decision).toBeUndefined();
+    expect(shellItem.reason).toBe("We cannot verify what this command could change. Leave it paused unless its effect is understood.");
+    expect(shellItem.reason).not.toMatch(/[?]/);
     expect(shellItem.title).toBe("A permission request that needs your decision");
     expect(shellItem.title).not.toContain("SECRET");
+    expect(JSON.stringify(shellItem)).not.toContain("SECRET_SHELL_VALUE");
+    expect(JSON.stringify(shellItem)).not.toContain("/workspace/secret-command-name.txt");
     expect(items.find((item) => item.requestId === "req-read")?.decision).toBeUndefined();
   });
 
@@ -765,23 +780,26 @@ describe("real plugin entry scoped goal recovery", () => {
     expect(eventCase.worker.goalResults().at(-1)).toMatchObject({ outcome: "unresolved", reason: "conflicting-parent-representations" });
   });
 
-  it("binds label-only executor parents and rejects executor parent conflict or drift", async () => {
+  it("binds label-only executor parents and rejects executor parent conflict or drift without sending", async () => {
     const executor = { ...EXECUTOR, parentAgentId: "agt-exec-parent" };
-    for (const [envelope, expectSend, reason] of [
+    for (const [envelope, eligible, reason] of [
       [{ labels: { "paseo.parent-agent-id": "agt-exec-parent" } }, true, null],
       [{ topParent: "agt-exec-parent", labels: { "paseo.parent-agent-id": "agt-other" } }, false, "conflicting-parent-representations"],
       [{ labels: { "paseo.parent-agent-id": "agt-other" } }, false, "executor-parent-envelope-mismatch"],
     ] as const) {
-      const { home, inert, writeGoal } = storage();
+      const { home, inert, writeGoal, goalClaims } = storage();
       writeGoal(goalDocument(inert, { route: { executor, reference: "goal-review-rev-1" } }));
       const worker = start(home);
       const request = providerRead(inert, "req-executor-parent");
       const host = fakeHost(request, { executor: true, executorEnvelope: envelope });
       await runWith(worker, observationFor(request), host.context);
-      if (expectSend) {
-        expect(host.sendCalls).toHaveLength(1);
+      expect(host.sendCalls).toHaveLength(0);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+      expect(goalClaims()).toEqual([]);
+      if (eligible) {
+        expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "unresolved", reason: ROUTE_HANDOFF_REASON, message: ROUTE_HANDOFF_MESSAGE });
       } else {
-        expect(host.sendCalls).toHaveLength(0);
         expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "mismatched", reason });
       }
     }
@@ -958,7 +976,7 @@ describe("real plugin entry scoped goal recovery", () => {
     }
   });
 
-  it.each([false, true])("fails closed when exact pin authority becomes untrusted before final %s dispatch", async (route) => {
+  it.each([false, true])("fails closed when exact pin authority becomes untrusted during %s goal verification", async (route) => {
     for (const invalid of ["conflict", "malformed"] as const) {
       const { home, inert, writeGoal, writePins, goalClaims } = storage();
       writeGoal(goalDocument(inert, route ? { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } } : {}));
@@ -972,14 +990,15 @@ describe("real plugin entry scoped goal recovery", () => {
       const host = fakeHost(request, {
         executor: route,
         onRefresh: (agentId, count) => {
-          if ((route ? EXECUTOR_AGENT : AGENT) === agentId && count === 2) writeInvalid();
+          if ((route ? EXECUTOR_AGENT : AGENT) === agentId && count === (route ? 1 : 2)) writeInvalid();
         },
       });
       await runWith(worker, observationFor(request), host.context);
       expect(host.respondCalls).toHaveLength(0);
       expect(host.sendCalls).toHaveLength(0);
       expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "unresolved", reason: "pin-policy-invalid" });
-      expect(goalClaims()).toMatchObject([{ state: "uncertain", outcome: "denied-conflict" }]);
+      if (route) expect(goalClaims()).toEqual([]);
+      else expect(goalClaims()).toMatchObject([{ state: "uncertain", outcome: "denied-conflict" }]);
       expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
       worker.close();
     }
@@ -1037,6 +1056,50 @@ describe("real plugin entry scoped goal recovery", () => {
     await runWith(controlWorker, observationFor(controlRequest), controlHost.context);
     expect(controlHost.respondCalls).toHaveLength(1);
     expect(controlHost.respondCalls[0]!.input).toEqual({ requestId: controlRequest.id, response: ALLOW_ONCE });
+    controlWorker.close();
+  });
+
+  it("does not respond when a direct request is cancelled at the final read, while a positive control responds once", async () => {
+    for (const timing of ["during-final-placement", "after-final-actor-read"] as const) {
+      const { home, inert, writeGoal, goalClaims } = storage();
+      writeGoal(goalDocument(inert));
+      const worker = start(home);
+      const request = providerRead(inert, `req-direct-cancel-${timing}`);
+      let abort = () => {};
+      const host = fakeHost(request, {
+        onWorkspaceRefresh: (workspaceId, count) => {
+          if (timing === "during-final-placement" && workspaceId === WORKSPACE && count === 2) queueMicrotask(() => abort());
+        },
+        onRefresh: (agentId, count) => {
+          if (timing === "after-final-actor-read" && agentId === AGENT && count === 3) {
+            queueMicrotask(() => queueMicrotask(() => abort()));
+          }
+        },
+      });
+      abort = host.abort;
+      await runWith(worker, observationFor(request), host.context);
+      expect(host.signal.aborted).toBe(true);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(host.sendCalls).toHaveLength(0);
+      expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+      if (timing === "during-final-placement") {
+        expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "uncertain", reason: "workspace-not-read" });
+        expect(goalClaims()).toMatchObject([{ state: "uncertain", outcome: "uncertain" }]);
+      } else {
+        expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "stale", reason: "request-cancelled" });
+        expect(goalClaims()).toMatchObject([{ state: "uncertain", outcome: "stale" }]);
+      }
+      worker.close();
+    }
+
+    const control = storage();
+    control.writeGoal(goalDocument(control.inert));
+    const controlWorker = start(control.home);
+    const controlRequest = providerRead(control.inert, "req-direct-cancel-control");
+    const controlHost = fakeHost(controlRequest);
+    await runWith(controlWorker, observationFor(controlRequest), controlHost.context);
+    expect(controlHost.signal.aborted).toBe(false);
+    expect(controlHost.respondCalls).toEqual([{ agentId: AGENT, input: { requestId: controlRequest.id, response: ALLOW_ONCE } }]);
     controlWorker.close();
   });
 
@@ -1145,72 +1208,131 @@ describe("real plugin entry scoped goal recovery", () => {
   });
 });
 
-describe("routing to a verified existing executor and refusal", () => {
-  it("sends only the fixed reference once through the executor and never answers the original", async () => {
-    const { home, inert, writeGoal, goalClaims } = storage();
+describe("verified route eligibility holds for manual handoff without automatic dispatch", () => {
+  it("verifies an eligible route, sends nothing, answers nothing, consumes nothing and explains once", async () => {
+    const { home, inert, writeGoal, goalClaims, unresolved, evidence } = storage();
     writeGoal(goalDocument(inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
     const worker = start(home);
     const request = providerRead(inert, "req-route");
     const host = fakeHost(request, { executor: true });
     await runWith(worker, observationFor(request), host.context);
+
+    // The declared executor and both project placements are still verified.
+    expect(host.agentsRef).toHaveBeenCalledWith(EXECUTOR_AGENT);
+    expect(host.refreshCalls.filter((agentId) => agentId === EXECUTOR_AGENT)).toHaveLength(1);
+    expect(host.workspaceRefreshCounts[EXECUTOR_WORKSPACE]).toBe(1);
+    // Paseo 0.21.5 has no atomic conditional dispatch bound to the caller request and receiver binding.
+    expect(host.sendCalls).toHaveLength(0);
     expect(host.respondCalls).toHaveLength(0);
-    expect(host.sendCalls).toHaveLength(1);
-    expect(host.sendCalls[0]).toMatchObject({ agentId: EXECUTOR_AGENT, text: "goal-review-rev-1" });
-    expect(host.sendCalls[0]!.options).toMatchObject({ messageId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
-    expect(JSON.stringify(host.sendCalls)).not.toContain(inert);
     expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
-    expect(goalClaims()).toMatchObject([{ action: "route", executor_agent_id: EXECUTOR_AGENT, state: "confirmed", outcome: "routed" }]);
-    expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "routed", clearance: "dispatch-accepted", operationOutcome: "unverified" });
+    expect(goalClaims()).toEqual([]);
+    expect(unresolved()).toMatchObject([{ goal_id: "goal-review", reason: ROUTE_HANDOFF_REASON }]);
+    expect(evidence()).toEqual([expect.objectContaining({ event: "unresolved", outcome: "pending", detail: ROUTE_HANDOFF_MESSAGE })]);
+    expect(worker.goalResults()).toHaveLength(1);
+    const result = worker.goalResults()[0]!;
+    expect(result).toMatchObject({
+      outcome: "unresolved", reason: ROUTE_HANDOFF_REASON, message: ROUTE_HANDOFF_MESSAGE, handoff: "manual-original-session",
+    });
+    expect(result).not.toHaveProperty("clearance");
+    expect(result).not.toHaveProperty("operationOutcome");
+    const serialized = JSON.stringify([worker.lines, goalClaims(), evidence(), unresolved()]);
+    for (const secret of [inert, "Read files", "goal-review-rev-1"]) {
+      expect(serialized).not.toContain(secret);
+    }
+
+    // Repeated observation and restart keep the request pending, hold once and never send or consume a use.
+    await runWith(worker, observationFor(request), host.context);
+    expect(host.sendCalls).toHaveLength(0);
+    expect(host.respondCalls).toHaveLength(0);
+    expect(worker.goalResults()).toHaveLength(1);
+    expect(unresolved()).toHaveLength(1);
+    expect(evidence()).toHaveLength(1);
+    expect(goalClaims()).toEqual([]);
     worker.close();
-    const replay = start(home);
-    await runWith(replay, observationFor(request), host.context);
-    expect(host.sendCalls).toHaveLength(1);
-    expect(replay.goalResults().at(-1)?.outcome).toBe("stale");
+
+    const restartedHost = fakeHost(request, { executor: true });
+    const restarted = start(home);
+    await runWith(restarted, observationFor(request), restartedHost.context);
+    expect(restartedHost.sendCalls).toHaveLength(0);
+    expect(restartedHost.respondCalls).toHaveLength(0);
+    expect(restartedHost.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+    expect(restarted.goalResults()).toEqual([]);
+    expect(goalClaims()).toEqual([]);
+    expect(unresolved()).toHaveLength(1);
+    expect(evidence()).toHaveLength(1);
+    restarted.close();
   });
 
-  it("re-reads actor and pending request after final route executor and placement verification", async () => {
-    for (const timing of ["executor", "placement"] as const) {
-      for (const mutation of ["clear", "changed", "denied"] as const) {
-        const { home, inert, writeGoal, goalClaims } = storage();
-        writeGoal(goalDocument(inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
-        const worker = start(home);
-        const request = providerRead(inert, `req-route-final-${timing}-${mutation}`);
-        const mutate = (state: HostState) => {
-          if (mutation === "clear") state.agents.get(AGENT)!.snapshot.pendingPermissions = [];
-          else if (mutation === "changed") state.agents.get(AGENT)!.snapshot.pendingPermissions = [
-            providerRead(inert, request.id, { tool: { messageID: "m-route-changed", callID: "c-route-changed" } }),
-          ];
-          else state.agents.get(AGENT)!.snapshot.pendingPermissions = [
-            { ...request, actions: [denyAction, alwaysAction] },
-          ];
-        };
-        const host = fakeHost(request, {
-          executor: true,
-          ...(timing === "executor"
-            ? { onRefresh: (agentId, count, state) => { if (agentId === EXECUTOR_AGENT && count === 2) mutate(state); } }
-            : { onWorkspaceRefresh: (workspaceId, count, state) => { if (workspaceId === EXECUTOR_WORKSPACE && count === 2) mutate(state); } }),
-        });
-        await runWith(worker, observationFor(request), host.context);
-        expect(host.sendCalls).toHaveLength(0);
-        expect(host.respondCalls).toHaveLength(0);
-        expect(worker.goalResults().at(-1)).toMatchObject({
-          outcome: mutation === "clear" ? "already-resolved" : "mismatched",
-          reason: mutation === "clear" ? "request-no-longer-pending" : "pending-request-changed",
-        });
-        expect(goalClaims()).toMatchObject([{ action: "route", state: "uncertain", outcome: mutation === "clear" ? "already-resolved" : "mismatched" }]);
-        worker.close();
+  it("never sends or answers when the approved executor drifts before or after the eligibility read", async () => {
+    for (const timing of ["visible-at-read", "after-eligibility-read"] as const) {
+      const executor = { ...EXECUTOR, parentAgentId: "agt-exec-parent" };
+      const { home, inert, writeGoal, goalClaims } = storage();
+      writeGoal(goalDocument(inert, { route: { executor, reference: "goal-review-rev-1" } }));
+      const worker = start(home);
+      const request = providerRead(inert, `req-route-executor-drift-${timing}`);
+      const host = fakeHost(request, {
+        executor: true,
+        executorEnvelope: { topParent: "agt-exec-parent" },
+        onRefresh: (agentId, _count, state) => {
+          if (timing === "visible-at-read" && agentId === EXECUTOR_AGENT) {
+            state.agents.get(EXECUTOR_AGENT)!.snapshot.parentAgentId = "agt-other-parent";
+          }
+        },
+        onWorkspaceRefresh: (workspaceId, _count, state) => {
+          if (timing === "after-eligibility-read" && workspaceId === EXECUTOR_WORKSPACE) {
+            state.agents.get(EXECUTOR_AGENT)!.snapshot.parentAgentId = null;
+          }
+        },
+      });
+      await runWith(worker, observationFor(request), host.context);
+      expect(host.sendCalls).toHaveLength(0);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+      expect(goalClaims()).toEqual([]);
+      const result = worker.goalResults().at(-1)!;
+      expect(result.outcome).not.toBe("routed");
+      expect(result.outcome).not.toBe("answered");
+      if (timing === "visible-at-read") {
+        expect(result).toMatchObject({ outcome: "mismatched", reason: "executor-parent-envelope-mismatch" });
+      } else {
+        expect(result).toMatchObject({ outcome: "unresolved", reason: ROUTE_HANDOFF_REASON, message: ROUTE_HANDOFF_MESSAGE });
       }
+      worker.close();
     }
-    const control = storage();
-    control.writeGoal(goalDocument(control.inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
-    const controlWorker = start(control.home);
-    const controlRequest = providerRead(control.inert, "req-route-final-control");
-    const controlHost = fakeHost(controlRequest, { executor: true });
-    await runWith(controlWorker, observationFor(controlRequest), controlHost.context);
-    expect(controlHost.sendCalls).toHaveLength(1);
-    expect(controlHost.sendCalls[0]).toMatchObject({ agentId: EXECUTOR_AGENT, text: "goal-review-rev-1" });
-    expect(controlHost.respondCalls).toHaveLength(0);
-    controlWorker.close();
+  });
+
+  it("shows the host limit in pending questions and refuses bulk acceptance for a routed goal", async () => {
+    const { home, inert, writeGoal } = storage();
+    writeGoal(goalDocument(inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
+    const request = providerRead(inert, "req-route-question");
+    const goalAgent = {
+      id: AGENT, provider: "opencode", workspaceId: WORKSPACE, cwd: CWD, title: "Fixture session", status: "running",
+      parentAgentId: null, labels: {}, archivedAt: null, pendingPermissions: [request],
+      persistence: { provider: "opencode", sessionId: SESSION },
+      runtimeInfo: { provider: "opencode", sessionId: SESSION },
+    };
+    const goals = readScopedGoalPoliciesAtHome(home, NOW).goals;
+    const items = pendingQuestionItems([goalAgent as never], { goals });
+    expect(items).toEqual([expect.objectContaining({
+      requestId: request.id, supported: false, response: null, label: "Needs the operator",
+      title: "A permission request that needs your decision", reason: ROUTE_HANDOFF_MESSAGE,
+    })]);
+    expect(items[0]!.decision).toBeUndefined();
+
+    const respond = vi.fn(async () => {});
+    const client = {
+      agents: {
+        list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }),
+        ref: () => ({ refresh: async () => ({ agent: goalAgent }), respondToPermission: respond }),
+      },
+    };
+    const service = createSessionQuestionsService(client as never, {
+      confirmMs: 0, pollMs: 0, wait: async () => {},
+      readGoals: () => readScopedGoalPoliciesAtHome(home, NOW),
+    });
+    const accepted = await service.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+    expect(respond).not.toHaveBeenCalled();
+    expect(accepted.results[0]).toMatchObject({ outcome: "unsupported", message: ROUTE_HANDOFF_MESSAGE });
   });
 
   it("refuses a route when the verified executor is in another project and only for the exact approved target", async () => {
@@ -1251,8 +1373,8 @@ describe("routing to a verified existing executor and refusal", () => {
     ["wrong executor project", { executor: { ...EXECUTOR } }, "workspace-project-mismatch"],
     ["missing executor host read", { executor: { ...EXECUTOR, agentId: "agt-missing" } }, "executor-snapshot-unread"],
     ["wrong executor parent", { executor: { ...EXECUTOR, parentAgentId: "agt-parent" } }, "executor-parent-envelope-mismatch"],
-  ] as const)("refuses route with %s", async (_name, options, reason) => {
-    const { home, inert, writeGoal } = storage();
+  ] as const)("refuses route with %s without sending or answering", async (_name, options, reason) => {
+    const { home, inert, writeGoal, goalClaims } = storage();
     writeGoal(goalDocument(inert, { route: { executor: options.executor, reference: "goal-review-rev-1" } }));
     const worker = start(home);
     const request = providerRead(inert, "req-route-refuse");
@@ -1265,46 +1387,42 @@ describe("routing to a verified existing executor and refusal", () => {
     await runWith(worker, observationFor(request), host.context);
     expect(host.respondCalls).toHaveLength(0);
     expect(host.sendCalls).toHaveLength(0);
-    expect(worker.goalResults().at(-1)).toMatchObject({ outcome: expect.not.stringMatching(/routed/), reason });
+    expect(worker.goalResults().at(-1)).toMatchObject({ outcome: expect.not.stringMatching(/routed|answered/), reason });
+    expect(goalClaims()).toEqual([]);
     expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
   });
 
-  it("records uncertain route dispatch without redispatch after restart", async () => {
-    const { home, inert, writeGoal, goalClaims } = storage();
-    writeGoal(goalDocument(inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
-    const request = providerRead(inert, "req-route-uncertain");
-    const worker = start(home);
-    const host = fakeHost(request, { executor: true, sendError: new Error("route transport ambiguous") });
-    await runWith(worker, observationFor(request), host.context);
-    expect(worker.goalResults().at(-1)?.outcome).toBe("uncertain");
-    expect(goalClaims()).toMatchObject([{ action: "route", state: "uncertain", outcome: "route-uncertain" }]);
-    worker.close();
-    const replay = start(home);
-    const host2 = fakeHost(request, { executor: true });
-    await runWith(replay, observationFor(request), host2.context);
-    expect(host2.sendCalls).toHaveLength(0);
-    expect(replay.goalResults().at(-1)?.outcome).toBe("uncertain");
-  });
-
-  it("rechecks route policy and deny conflicts before dispatch", async () => {
-    const { home, inert, writeGoal, writePins, goalClaims } = storage();
-    const request = providerRead(inert, "req-route-stale");
-    writeGoal(goalDocument(inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
-    const worker = start(home);
-    const host = fakeHost(request, {
-      executor: true,
-      onRefresh: (agentId, count) => {
-        if (agentId === EXECUTOR_AGENT && count === 2) {
-          writePins({ version: 1, enabled: true, rules: [{
-            scope: { serverId: SERVER, workspaceId: WORKSPACE, agentId: AGENT, provider: "opencode", sessionId: SESSION },
-            requestHash: questionRequestHash(request), expiresAt: EXPIRES, response: DENY,
-          }] });
-        }
-      },
-    });
-    await runWith(worker, observationFor(request), host.context);
-    expect(host.sendCalls).toHaveLength(0);
-    expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "unresolved", reason: "operator-denial-conflict" });
-    expect(goalClaims()).toMatchObject([{ action: "route", state: "uncertain", outcome: "denied-conflict" }]);
+  it("rechecks route policy and deny conflicts before holding, without consuming or sending", async () => {
+    for (const change of ["deny-pin", "revoke"] as const) {
+      const { home, inert, writeGoal, writePins, goalClaims, unresolved } = storage();
+      const request = providerRead(inert, `req-route-stale-${change}`);
+      writeGoal(goalDocument(inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
+      const worker = start(home);
+      const host = fakeHost(request, {
+        executor: true,
+        onRefresh: (agentId) => {
+          if (agentId !== EXECUTOR_AGENT) return;
+          if (change === "deny-pin") {
+            writePins({ version: 1, enabled: true, rules: [{
+              scope: { serverId: SERVER, workspaceId: WORKSPACE, agentId: AGENT, provider: "opencode", sessionId: SESSION },
+              requestHash: questionRequestHash(request), expiresAt: EXPIRES, response: DENY,
+            }] });
+          } else {
+            const routeDocument = goalDocument(inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } });
+            writeGoal({ ...routeDocument, goals: [{ ...routeDocument.goals[0], state: "revoked" }] });
+          }
+        },
+      });
+      await runWith(worker, observationFor(request), host.context);
+      expect(host.sendCalls).toHaveLength(0);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+      expect(goalClaims()).toEqual([]);
+      expect(worker.goalResults().at(-1)).toMatchObject(change === "deny-pin"
+        ? { outcome: "unresolved", reason: "operator-denial-conflict" }
+        : { outcome: "stale", reason: "goal-revoked-or-completed" });
+      expect(unresolved()).toMatchObject([{ reason: change === "deny-pin" ? "operator-denial-conflict" : "goal-revoked-or-completed" }]);
+      worker.close();
+    }
   });
 });

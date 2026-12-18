@@ -171,6 +171,15 @@ export function requiresConsequentialDecisionText(request: PermissionRequestLike
   return detailType === "edit" || detailType === "write";
 }
 
+/** A shell request is opaque: its command cannot be verified without parsing untrusted input. */
+function opaqueShellRequest(request: PermissionRequestLike): boolean {
+  if (request.kind !== "tool") return false;
+  const detail = (request as { detail?: unknown }).detail as { type?: unknown } | undefined;
+  return request.name === "bash" || request.name === "shell" || detail?.type === "shell";
+}
+
+const OPAQUE_SHELL_REASON = "We cannot verify what this command could change. Leave it paused unless its effect is understood.";
+
 /**
  * Fixed recommendation: a written question chooses the option whose label says
  * "recommended" (every recommended option on a multi-select), else its first
@@ -183,7 +192,9 @@ export function recommendPermission(request: PermissionRequestLike): PermissionR
   if (requiresOperatorDecision(request)) {
     return unsupported(requiresConsequentialDecisionText(request)
       ? "This change needs your specific decision and is not offered for bulk acceptance."
-      : "This request needs your own answer in the session and is not offered for bulk acceptance.");
+      : opaqueShellRequest(request)
+        ? OPAQUE_SHELL_REASON
+        : "This request needs your own answer in the session and is not offered for bulk acceptance.");
   }
   if (request.kind === "question") {
     const parsed = questionsSchema.safeParse((request.input as { questions?: unknown } | undefined)?.questions);

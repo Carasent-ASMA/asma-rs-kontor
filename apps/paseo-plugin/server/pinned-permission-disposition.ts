@@ -1,6 +1,6 @@
 import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,8 +11,8 @@ import { DEFAULT_LABEL_READ_TIMEOUT_MS, readConfig } from "./config";
 import { parentBinding } from "./labels";
 import { QUESTION_CONFIRM_MS, QUESTION_POLL_MS } from "./session-questions";
 import {
-  goalStepKey, parseGoalRequest, readScopedGoalPoliciesAtHome, requestMatchesGoalStep, type ScopedGoal, type ScopedGoalRead,
-  type ScopedGoalStep,
+  ROUTE_HANDOFF_MESSAGE, ROUTE_HANDOFF_REASON, goalStepKey, parseGoalRequest, readScopedGoalPoliciesAtHome, requestMatchesGoalStep,
+  type ScopedGoal, type ScopedGoalRead, type ScopedGoalStep,
 } from "./scoped-permission-goals";
 import { questionRequestHash, stableJson, type PermissionRequestLike } from "../shared/session-questions";
 
@@ -382,7 +382,7 @@ function finishGoal(
 
 function surfaceUnresolvedOnce(
   db: DatabaseSync,
-  input: { requestKey: string; goalId?: string | null; reason: string; now: number },
+  input: { requestKey: string; goalId?: string | null; reason: string; detail?: string; now: number },
 ): boolean {
   try {
     const inserted = db.prepare(`
@@ -392,7 +392,7 @@ function surfaceUnresolvedOnce(
     if (inserted) {
       evidence(db, {
         requestKey: input.requestKey, goalId: input.goalId, event: "unresolved",
-        outcome: "pending", detail: input.reason, at: input.now,
+        outcome: "pending", detail: input.detail ?? input.reason, at: input.now,
       });
     }
     return inserted;
@@ -430,7 +430,7 @@ type Options = {
 };
 
 type Outcome = "unknown" | "missing" | "mismatched" | "ineligible" | "uncertain" | "stale" | "answered" |
-  "unresolved" | "exhausted" | "already-resolved" | "routed" | "unverified";
+  "unresolved" | "exhausted" | "already-resolved" | "unverified";
 type ApplierResult = { outcome: string; pinId?: string | null; silent?: boolean; [key: string]: unknown };
 type GoalClient = Pick<PaseoApi, "agents"> & Partial<Pick<PaseoApi, "workspaces" | "hosts">>;
 type GoalMatch = { readonly goal: ScopedGoal; readonly step: ScopedGoalStep; readonly stepKey: string };
@@ -637,8 +637,7 @@ async function applyGoal(
     return { ok: true, handle };
   };
   const verifyExecutor = async (executor: ScopedGoal["actor"]): Promise<
-    { ok: true; handle: ReturnType<GoalClient["agents"]["ref"]> } |
-    { ok: false; outcome: string; reason: string }
+    { ok: true } | { ok: false; outcome: string; reason: string }
   > => {
     if (executor.agentId === goal.actor.agentId || executor.sessionId === goal.actor.sessionId ||
         executor.serverId !== goal.actor.serverId) {
@@ -661,11 +660,10 @@ async function applyGoal(
     if (currentParent.parent !== executor.parentAgentId) {
       return { ok: false, outcome: "mismatched", reason: "executor-parent-envelope-mismatch" };
     }
-    return { ok: true, handle };
+    return { ok: true };
   };
   const verifyRoute = async (executor: ScopedGoal["actor"]): Promise<
-    { ok: true; handle: ReturnType<GoalClient["agents"]["ref"]> } |
-    { ok: false; outcome: string; reason: string }
+    { ok: true } | { ok: false; outcome: string; reason: string }
   > => {
     const verified = await verifyExecutor(executor);
     if (!verified.ok) return verified;
@@ -676,7 +674,7 @@ async function applyGoal(
     if (actorPlacement.projectId !== executorPlacement.projectId) {
       return { ok: false, outcome: "mismatched", reason: "executor-project-mismatch" };
     }
-    return verified;
+    return { ok: true };
   };
 
   const dispatchPolicy = () => {
@@ -713,15 +711,38 @@ async function applyGoal(
     const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: route.reason, now: now() });
     return fin(route.outcome, { reason: route.reason, silent: !first });
   }
+  if (routeConfig) {
+    // Paseo 0.21.5 sends by agent id and has no atomic condition binding dispatch to both the pending
+    // caller request and the exact approved receiver envelope. Hold for manual handoff without
+    // consuming goal capacity, sending a reference, answering the original, or claiming execution.
+    if (signal.aborted) {
+      return fin("stale", { reason: "request-cancelled" });
+    }
+    const policyAtHold = recheckPolicy();
+    if (!policyAtHold.ok) {
+      const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: policyAtHold.reason, now: now() });
+      return fin("stale", { reason: policyAtHold.reason, silent: !first });
+    }
+    const conflictAtHold = pinConflict(goal);
+    if (conflictAtHold) {
+      const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: conflictAtHold, now: now() });
+      return fin("unresolved", { reason: conflictAtHold, silent: !first });
+    }
+    const first = surfaceUnresolvedOnce(db, {
+      requestKey: unresolvedKey, goalId: goal.id, reason: ROUTE_HANDOFF_REASON,
+      detail: ROUTE_HANDOFF_MESSAGE, now: now(),
+    });
+    return fin("unresolved", {
+      reason: ROUTE_HANDOFF_REASON, message: ROUTE_HANDOFF_MESSAGE, handoff: "manual-original-session", silent: !first,
+    });
+  }
 
   const requestKey = hash([goal.actor.serverId, goal.actor.provider, goal.actor.sessionId, request.id]);
   const logicalKey = logicalToolKey(goal.actor.serverId, goal.actor.provider, goal.actor.sessionId, parsed.request);
-  const messageId = routeConfig ? randomUUID() : null;
   const claimed = claimGoal(db, {
     requestKey, logicalKey, goal, step, stepKey,
-    action: routeConfig ? "route" : "allow_once",
-    executorAgentId: routeConfig?.executor.agentId ?? null,
-    messageId, expiresAt: Date.parse(goal.expiresAt), now: now(),
+    action: "allow_once", executorAgentId: null, messageId: null,
+    expiresAt: Date.parse(goal.expiresAt), now: now(),
   });
   if (claimed.status !== "claimed") {
     const outcome = claimed.status === "stale" ? "stale" : claimed.status === "full" || claimed.status.startsWith("exhausted") ? "exhausted" : "uncertain";
@@ -754,47 +775,7 @@ async function applyGoal(
     return fin("unresolved", { reason: conflictAfterClaim, silent: !first });
   }
 
-  if (routeConfig) {
-    const executorAfter = await verifyRoute(routeConfig.executor);
-    if (!executorAfter.ok) {
-      finishGoal(db, { requestKey, goal, state: "uncertain", outcome: executorAfter.outcome, detail: executorAfter.reason, now: now() });
-      return fin(executorAfter.outcome, { reason: executorAfter.reason, executorAgentId: routeConfig.executor.agentId });
-    }
-    // The last awaited call re-reads the exact caller and pending request before dispatch.
-    const actorAtDispatch = await verifyActor();
-    if (!actorAtDispatch.ok) {
-      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: actorAtDispatch.outcome, detail: actorAtDispatch.reason, now: now() });
-      return fin(actorAtDispatch.outcome, { reason: actorAtDispatch.reason, executorAgentId: routeConfig.executor.agentId });
-    }
-    if (signal.aborted) {
-      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "stale", detail: "request-cancelled", now: now() });
-      return fin("stale", { reason: "request-cancelled", executorAgentId: routeConfig.executor.agentId });
-    }
-    const policyAtDispatch = recheckPolicy();
-    if (!policyAtDispatch.ok) {
-      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "stale", detail: policyAtDispatch.reason, now: now() });
-      return fin("stale", { reason: policyAtDispatch.reason, executorAgentId: routeConfig.executor.agentId });
-    }
-    const conflictAtDispatch = pinConflict(goal);
-    if (conflictAtDispatch) {
-      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "denied-conflict", detail: conflictAtDispatch, now: now() });
-      const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: conflictAtDispatch, now: now() });
-      return fin("unresolved", { reason: conflictAtDispatch, executorAgentId: routeConfig.executor.agentId, silent: !first });
-    }
-    const sent = await bounded(
-      executorAfter.handle.send(routeConfig.reference, { messageId: messageId! }).then(() => true),
-      DEFAULT_LABEL_READ_TIMEOUT_MS,
-      signal,
-    );
-    if (!sent) {
-      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "route-uncertain", detail: "dispatch-unconfirmed", now: now() });
-      return fin("uncertain", { reason: "route-dispatch-unconfirmed", executorAgentId: routeConfig.executor.agentId });
-    }
-    finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "confirmed", outcome: "routed", detail: "dispatch-accepted:operation-outcome-unverified", now: now() });
-    return fin("routed", { executorAgentId: routeConfig.executor.agentId, clearance: "dispatch-accepted", operationOutcome: "unverified" });
-  }
-
-  // The last awaited call re-reads the exact caller and pending request before dispatch.
+  // The last awaited call re-reads the exact caller and pending request before direct response.
   const actorAtDispatch = await verifyActor();
   if (!actorAtDispatch.ok) {
     finishGoal(db, { requestKey, goal, state: "uncertain", outcome: actorAtDispatch.outcome, detail: actorAtDispatch.reason, now: now() });

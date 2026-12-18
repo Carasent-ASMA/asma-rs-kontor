@@ -351,8 +351,9 @@ function structuredDeleteTarget(request: PermissionRequestLike): string | null {
 
 function decisionShape(request: PermissionRequestLike, trustedPaths: readonly string[]): {
   readonly act: string;
-  readonly data: string;
-  readonly subject: string;
+  readonly loss: string;
+  readonly safeDefault: string;
+  readonly question: string;
 } {
   if (request.name === "delete" || request.name === "remove") {
     const target = structuredDeleteTarget(request);
@@ -360,19 +361,35 @@ function decisionShape(request: PermissionRequestLike, trustedPaths: readonly st
     const label = matched === undefined ? null : trustedFileLabel(matched);
     if (label) {
       const named = `the file "${label}"`;
-      return { act: `remove ${named}`, data: "that file and its contents", subject: named };
+      return {
+        act: `permanently remove ${named}`,
+        loss: `Approving could permanently remove ${named} and its contents.`,
+        safeDefault: "If you wait, the safe default is to leave it in place.",
+        question: `Should I remove ${named}?`,
+      };
     }
-    return { act: "remove an item whose identity is not known", data: "existing data", subject: "the item" };
+    return {
+      act: "permanently remove an item whose identity cannot be confirmed",
+      loss: "Approving could permanently remove existing data.",
+      safeDefault: "If you wait, the safe default is to leave it in place.",
+      question: "Should I remove this item?",
+    };
   }
-  return { act: "change an existing file in this task's workspace", data: "files or settings", subject: "the file" };
+  return {
+    act: "write to or change a file",
+    loss: "Approving could overwrite or permanently lose any current contents.",
+    safeDefault: "If you wait, the safe default is to leave the file unchanged.",
+    question: "Should I change this file?",
+  };
 }
 
 /**
- * Build one self-contained plain-language explanation for a genuinely
- * consequential file change or deletion. It uses only the trusted operation
- * category, an exact deletion target when it matches an operator-declared
- * path, and operator-owned goal evidence; it never repeats provider command
- * text, request input, or untrusted title/label prose.
+ * Build one short plain-language explanation for a genuinely consequential
+ * file change or deletion. It uses only the trusted operation category, an
+ * exact deletion target when it matches an operator-declared path, and
+ * operator-owned goal evidence; it never repeats provider command text,
+ * request input, or untrusted title/label prose, and never claims facts about
+ * workspace placement, ownership or other activity.
  */
 export function explainPermissionDecision(
   request: PermissionRequestLike,
@@ -387,24 +404,22 @@ export function explainPermissionDecision(
   const shape = decisionShape(request, trustedPaths);
   const goal = cleanGoalSummary(options.goalSummary);
   const activeGoal = options.activeGoal ?? (goal !== null || files.length > 0);
-  const goalSentence = goal ?? (activeGoal ? "An approved goal covers this session but not this step." : "No approved goal note covers this request.");
-  const cause = activeGoal
-    ? "The request does not say why it was paused; it is outside the approved read-only scope."
-    : "The request does not say why it was paused; no approved plan covers it.";
-  const evidence = files.length
-    ? `The approved steps only allow reading ${files.length === 1 ? files[0] : `${files.slice(0, -1).join(", ")} and ${files.at(-1)}`}.`
-    : activeGoal ? "The approved steps do not cover this request." : "No approved read-only step covers this request.";
+  const goalSentence = goal
+    ? `Goal: ${goal}`
+    : activeGoal ? "A goal applies to this session, but not to this step." : "No approved goal note covers this request.";
+  const reading = files.length === 1 ? files[0] : files.length > 1 ? `${files[0]} and ${files[1]}` : null;
+  const pause = activeGoal
+    ? reading ? `It is paused because the approved steps only allow reading ${reading}.` : "It is paused because the active goal does not cover this step."
+    : "It is paused because no approved read-only step covers it.";
   const message = [
     goalSentence,
     `This step would ${shape.act}.`,
-    cause,
-    `Approving could change or lose ${shape.data}.`,
-    `Waiting keeps ${shape.subject} safe and other work continues.`,
-    "Others may still need it.",
-    evidence,
-    "I cannot confirm who still needs it, who owns it, or whether a backup exists.",
-    `I recommend keeping ${shape.subject} unchanged and preparing a safer alternative to protect existing data.`,
-    `Should I leave ${shape.subject} unchanged while a safer alternative is prepared?`,
+    pause,
+    shape.loss,
+    "I cannot confirm whether it is still needed or whether a backup exists.",
+    "I recommend keeping it unchanged and preparing a safer alternative first.",
+    shape.safeDefault,
+    shape.question,
   ].join(" ");
   return { message };
 }
@@ -415,8 +430,7 @@ export type AgentGoalEvidence = {
   readonly trustedPaths: readonly string[];
 };
 
-/** Trusted goal summary and approved read targets for the exact native session, if any. */
-export function goalEvidenceForAgent(goals: readonly ScopedGoal[], agent: {
+type GoalAgentLike = {
   readonly id: string;
   readonly workspaceId?: string | null;
   readonly provider?: string;
@@ -424,17 +438,24 @@ export function goalEvidenceForAgent(goals: readonly ScopedGoal[], agent: {
   readonly labels?: Record<string, string> | null;
   readonly persistence?: { readonly provider?: string; readonly sessionId?: string | null } | null;
   readonly runtimeInfo?: { readonly provider?: string; readonly sessionId?: string | null } | null;
-}): AgentGoalEvidence {
+};
+
+function goalsBoundToAgent(goals: readonly ScopedGoal[], agent: GoalAgentLike): ScopedGoal[] {
   const persistenceSession = agent.persistence?.provider === PROVIDER ? agent.persistence.sessionId : null;
   const runtimeSession = agent.runtimeInfo?.provider === PROVIDER ? agent.runtimeInfo.sessionId : null;
   const sessionId = persistenceSession ?? runtimeSession;
-  if (agent.provider !== PROVIDER || !sessionId) return { activeGoal: false, goalSummary: null, trustedPaths: [] };
+  if (agent.provider !== PROVIDER || !sessionId) return [];
   const binding = parentBinding(agent);
-  if (binding.status === "conflict") return { activeGoal: false, goalSummary: null, trustedPaths: [] };
-  const matches = goals.filter((goal) =>
+  if (binding.status === "conflict") return [];
+  return goals.filter((goal) =>
     goal.actor.agentId === agent.id && goal.actor.workspaceId === agent.workspaceId &&
     goal.actor.provider === PROVIDER && goal.actor.sessionId === sessionId &&
     goal.actor.parentAgentId === binding.parent);
+}
+
+/** Trusted goal summary and approved read targets for the exact native session, if any. */
+export function goalEvidenceForAgent(goals: readonly ScopedGoal[], agent: GoalAgentLike): AgentGoalEvidence {
+  const matches = goalsBoundToAgent(goals, agent);
   if (matches.length === 0) return { activeGoal: false, goalSummary: null, trustedPaths: [] };
   const summaries = [...new Set(matches.map((goal) => goal.summary))];
   const paths = [...new Set(matches.flatMap((goal) => goal.steps.map((step) => step.resource.path)))].slice(0, 4);
@@ -444,6 +465,18 @@ export function goalEvidenceForAgent(goals: readonly ScopedGoal[], agent: {
     trustedPaths: paths,
   };
 }
+
+/** True when a routed goal covers this exact pending request; no route dispatch is available on this host. */
+export function routeGoalCoversRequest(goals: readonly ScopedGoal[], agent: GoalAgentLike, request: PermissionRequestLike): boolean {
+  const parsed = parseGoalRequest(request as PermissionRequestLike & { id?: unknown; provider?: unknown });
+  if (!parsed) return false;
+  return goalsBoundToAgent(goals, agent).some((goal) =>
+    goal.route !== undefined && goal.steps.some((step) => requestMatchesGoalStep(goal, step, parsed)));
+}
+
+/** Paseo 0.21.5 sends by agent id and has no atomic condition on both the pending caller request and receiver binding. */
+export const ROUTE_HANDOFF_REASON = "route-host-atomic-dispatch-unavailable";
+export const ROUTE_HANDOFF_MESSAGE = "Paseo cannot confirm who would receive this request at the moment it is sent. The request is still waiting. Use the original session to review it.";
 
 export const GOAL_POLICY_PATH = "plugin-config/kontor/scoped-permission-goals.json";
 export const GOAL_POLICY_VERSION = 1;
