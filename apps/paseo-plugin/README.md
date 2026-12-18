@@ -19,7 +19,10 @@ file is `$PASEO_HOME/plugin-config/kontor/scoped-permission-goals.json`, mode
 directories without group or other write permission. An absent, disabled,
 invalid, expired or ended file grants nothing new; existing v1
 `pinned-permission-dispositions.json` exact pins keep their own behavior and
-claims. The neutral example is
+claims. An invalid or contradictory exact pin file (for example allow and deny
+for one binding, or unreadable authority) also blocks goal recovery and handoff,
+because the absence of a denial cannot be established from an untrusted pin
+source. The neutral example is
 [`scoped-permission-goals.example.json`](scoped-permission-goals.example.json).
 
 An active goal binds its revision, server, project, workspace, agent, provider
@@ -41,10 +44,13 @@ Only the live Paseo 0.21.5 OpenCode v1 `read` tool projection is accepted:
 (`once`/`always`/`reject`), other providers, extra fields, non-empty metadata,
 alternate target fields, synthetic `path` shorthand, options, relative,
 traversal, wildcard or symlink-ambiguous paths are declined and the native
-request stays pending. The goal also names an optional route to an independently
-verified existing executor in the same server and project; only the fixed
-policy `reference` is sent once with a durable message id, and the original
-permission is never answered by a route.
+request stays pending. The goal also names an optional route to a distinct,
+operator-authorized existing executor in the same server and verified project.
+Before dispatch, both the caller and executor live agent envelopes and
+workspace placements are rechecked for the exact approved step and target, and
+the verified project identities must match. Only the fixed policy `reference`
+is sent once with a durable message id, and the original permission is never
+answered by a route.
 
 The host can prove the Paseo agent envelope, its provider session identity and
 the exact pending request surface; it cannot prove file usage, references,

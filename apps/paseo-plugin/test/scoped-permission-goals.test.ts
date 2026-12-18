@@ -933,6 +933,54 @@ describe("real plugin entry scoped goal recovery", () => {
     expect(goalClaims()).toEqual([]);
   });
 
+  it("fails closed on conflicting exact pin authority before use for goal allow and handoff", async () => {
+    for (const route of [false, true] as const) {
+      const { home, inert, writeGoal, writePins, goalClaims, pinFile } = storage();
+      writeGoal(goalDocument(inert, route ? { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } } : {}));
+      const request = providerRead(inert, `req-pin-conflict-${route ? "route" : "allow"}`);
+      const scope = { serverId: SERVER, workspaceId: WORKSPACE, agentId: AGENT, provider: "opencode", sessionId: SESSION };
+      const pin = { scope, requestHash: questionRequestHash(request), expiresAt: EXPIRES };
+      writePins({ version: 1, enabled: true, rules: [{ ...pin, response: DENY }, { ...pin, response: ALLOW_ONCE }] });
+      expect(readPinnedDispositions(pinFile, NOW)).toEqual({ status: "invalid", pins: [] });
+      const worker = start(home);
+      const host = fakeHost(request, { executor: route });
+      await runWith(worker, observationFor(request), host.context);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(host.sendCalls).toHaveLength(0);
+      expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "unresolved", reason: "pin-policy-invalid" });
+      expect(goalClaims()).toEqual([]);
+      expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+      worker.close();
+    }
+  });
+
+  it.each([false, true])("fails closed when exact pin authority becomes untrusted before final %s dispatch", async (route) => {
+    for (const invalid of ["conflict", "malformed"] as const) {
+      const { home, inert, writeGoal, writePins, goalClaims } = storage();
+      writeGoal(goalDocument(inert, route ? { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } } : {}));
+      const request = providerRead(inert, `req-pin-final-${route ? "route" : "allow"}-${invalid}`);
+      const scope = { serverId: SERVER, workspaceId: WORKSPACE, agentId: AGENT, provider: "opencode", sessionId: SESSION };
+      const pin = { scope, requestHash: questionRequestHash(request), expiresAt: EXPIRES };
+      const writeInvalid = () => writePins(invalid === "conflict"
+        ? { version: 1, enabled: true, rules: [{ ...pin, response: DENY }, { ...pin, response: ALLOW_ONCE }] }
+        : "{");
+      const worker = start(home);
+      const host = fakeHost(request, {
+        executor: route,
+        onRefresh: (agentId, count) => {
+          if ((route ? EXECUTOR_AGENT : AGENT) === agentId && count === 2) writeInvalid();
+        },
+      });
+      await runWith(worker, observationFor(request), host.context);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(host.sendCalls).toHaveLength(0);
+      expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "unresolved", reason: "pin-policy-invalid" });
+      expect(goalClaims()).toMatchObject([{ state: "uncertain", outcome: "denied-conflict" }]);
+      expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+      worker.close();
+    }
+  });
+
   it("respects a manual resolution between claim and dispatch with no send", async () => {
     const { home, inert, writeGoal, goalClaims } = storage();
     writeGoal(goalDocument(inert));
@@ -1075,6 +1123,38 @@ describe("routing to a verified existing executor and refusal", () => {
     await runWith(replay, observationFor(request), host.context);
     expect(host.sendCalls).toHaveLength(1);
     expect(replay.goalResults().at(-1)?.outcome).toBe("stale");
+  });
+
+  it("refuses a route when the verified executor is in another project and only for the exact approved target", async () => {
+    const otherProject = "prj-other";
+    const { home, inert, writeGoal, goalClaims } = storage();
+    writeGoal(goalDocument(inert, { route: { executor: { ...EXECUTOR, projectId: otherProject }, reference: "goal-review-rev-1" } }));
+    const worker = start(home);
+    const request = providerRead(inert, "req-route-cross-project");
+    const host = fakeHost(request, {
+      executor: true,
+      workspacesData: {
+        [WORKSPACE]: { id: WORKSPACE, projectId: PROJECT, archivingAt: null },
+        [EXECUTOR_WORKSPACE]: { id: EXECUTOR_WORKSPACE, projectId: otherProject, archivingAt: null },
+      },
+    });
+    await runWith(worker, observationFor(request), host.context);
+    expect(host.sendCalls).toHaveLength(0);
+    expect(host.respondCalls).toHaveLength(0);
+    expect(worker.goalResults().at(-1)).toMatchObject({ outcome: "mismatched", reason: "executor-project-mismatch" });
+    expect(goalClaims()).toEqual([]);
+    expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+
+    const outside = join(dirname(inert), "outside-route.txt");
+    writeFileSync(outside, "inert outside route target\n", { mode: 0o600 });
+    const scopeWorker = start(home);
+    const outsideRequest = providerRead(outside, "req-route-outside");
+    const scopeHost = fakeHost(outsideRequest, { executor: true });
+    await runWith(scopeWorker, observationFor(outsideRequest), scopeHost.context);
+    expect(scopeHost.sendCalls).toHaveLength(0);
+    expect(scopeHost.respondCalls).toHaveLength(0);
+    expect(scopeWorker.goalResults().at(-1)).toMatchObject({ outcome: "unresolved", reason: "outside-approved-goal-scope" });
+    expect(goalClaims()).toEqual([]);
   });
 
   it.each([

@@ -478,7 +478,9 @@ function createApplier(
       if (signal.aborted || expired(pin, now())) return result("stale");
       const claimed = claimPin(db, requestKey, pin.id, logical, now());
       if (claimed !== "claimed") return result(claimed === "stale" ? "stale" : "uncertain");
-      if (!readPins().pins.some((latest) => latest.id === pin.id) || signal.aborted || expired(pin, now())) {
+      const latestPinAuthority = readPins();
+      if (latestPinAuthority.status === "invalid" || !latestPinAuthority.pins.some((latest) => latest.id === pin.id) ||
+          signal.aborted || expired(pin, now())) {
         return result("stale");
       }
 
@@ -537,11 +539,17 @@ async function applyGoal(
   const actorGoals = candidateGoals.filter((goal) => goal.actor.parentAgentId === observedParent.parent);
   if (actorGoals.length === 0) return { outcome: "unknown", pinId: null };
   const observedRequestHash = questionRequestHash(request);
-  const denyConflict = (goal: ScopedGoal): boolean => readPins().pins.some((pin) =>
-    pin.response.behavior === "deny" && pin.requestHash === observedRequestHash &&
-    pin.scope.serverId === goal.actor.serverId && pin.scope.agentId === goal.actor.agentId &&
-    pin.scope.workspaceId === goal.actor.workspaceId && pin.scope.provider === goal.actor.provider &&
-    pin.scope.sessionId === goal.actor.sessionId);
+  const pinConflict = (goal: ScopedGoal): "operator-denial-conflict" | "pin-policy-invalid" | null => {
+    const pinsRead = readPins();
+    // An invalid or contradictory pin policy cannot authorize goals or prove the absence of a denial.
+    if (pinsRead.status === "invalid") return "pin-policy-invalid";
+    const denied = pinsRead.pins.some((pin) =>
+      pin.response.behavior === "deny" && pin.requestHash === observedRequestHash &&
+      pin.scope.serverId === goal.actor.serverId && pin.scope.agentId === goal.actor.agentId &&
+      pin.scope.workspaceId === goal.actor.workspaceId && pin.scope.provider === goal.actor.provider &&
+      pin.scope.sessionId === goal.actor.sessionId);
+    return denied ? "operator-denial-conflict" : null;
+  };
 
   const parsed = parseGoalRequest(request as Request & { id?: unknown });
   if (!parsed) return unresolved("unsupported-provider-or-request-surface", actorGoals[0]!.id);
@@ -574,7 +582,7 @@ async function applyGoal(
     if (index < 0 || !requestMatchesGoalStep(current, current.steps[index]!, parsed)) return { ok: false, reason: "goal-scope-changed" };
     return { ok: true, goal: current, step: current.steps[index]! };
   };
-  const verifyPlacement = async (actor: ScopedGoal["actor"]): Promise<{ ok: true } | { ok: false; outcome: string; reason: string }> => {
+  const verifyPlacement = async (actor: ScopedGoal["actor"]): Promise<{ ok: true; projectId: string } | { ok: false; outcome: string; reason: string }> => {
     if (!client.hosts || typeof client.hosts.list !== "function") return { ok: false, outcome: "unverified", reason: "host-capability-missing" };
     const directory = await bounded(client.hosts.list(), DEFAULT_LABEL_READ_TIMEOUT_MS, signal);
     if (!directory) return { ok: false, outcome: "uncertain", reason: "host-identity-unread" };
@@ -590,7 +598,7 @@ async function applyGoal(
     if (workspace.id !== actor.workspaceId || workspace.projectId !== actor.projectId || (workspace as { archivingAt?: unknown }).archivingAt) {
       return { ok: false, outcome: "mismatched", reason: "workspace-project-mismatch" };
     }
-    return { ok: true };
+    return { ok: true, projectId: workspace.projectId };
   };
   const verifyActor = async (): Promise<
     { ok: true; handle: ReturnType<GoalClient["agents"]["ref"]> } |
@@ -655,18 +663,34 @@ async function applyGoal(
     }
     return { ok: true, handle };
   };
+  const verifyRoute = async (executor: ScopedGoal["actor"]): Promise<
+    { ok: true; handle: ReturnType<GoalClient["agents"]["ref"]> } |
+    { ok: false; outcome: string; reason: string }
+  > => {
+    const verified = await verifyExecutor(executor);
+    if (!verified.ok) return verified;
+    const actorPlacement = await verifyPlacement(goal.actor);
+    if (!actorPlacement.ok) return actorPlacement;
+    const executorPlacement = await verifyPlacement(executor);
+    if (!executorPlacement.ok) return executorPlacement;
+    if (actorPlacement.projectId !== executorPlacement.projectId) {
+      return { ok: false, outcome: "mismatched", reason: "executor-project-mismatch" };
+    }
+    return verified;
+  };
 
   const dispatchPolicy = () => {
     const check = recheckPolicy();
     return check.ok ? null : check;
   };
-  const declineDenyConflict = (): ApplierResult | null => {
-    if (!denyConflict(goal)) return null;
-    const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: "operator-denial-conflict", now: now() });
-    return fin("unresolved", { reason: "operator-denial-conflict", silent: !first });
+  const declinePinConflict = (): ApplierResult | null => {
+    const reason = pinConflict(goal);
+    if (!reason) return null;
+    const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason, now: now() });
+    return fin("unresolved", { reason, silent: !first });
   };
 
-  const denyBefore = declineDenyConflict();
+  const denyBefore = declinePinConflict();
   if (denyBefore) return denyBefore;
   const policyBefore = dispatchPolicy();
   if (policyBefore) {
@@ -684,13 +708,7 @@ async function applyGoal(
     return fin(placementBefore.outcome, { reason: placementBefore.reason, silent: !first });
   }
   const routeConfig = goal.route;
-  const route = routeConfig
-    ? await verifyExecutor(routeConfig.executor).then(async (verified) => {
-      if (!verified.ok) return verified;
-      const placement = await verifyPlacement(routeConfig.executor);
-      return placement.ok ? verified : placement;
-    })
-    : null;
+  const route = routeConfig ? await verifyRoute(routeConfig.executor) : null;
   if (route && !route.ok) {
     const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: route.reason, now: now() });
     return fin(route.outcome, { reason: route.reason, silent: !first });
@@ -729,18 +747,15 @@ async function applyGoal(
     finishGoal(db, { requestKey, goal, state: "uncertain", outcome: placementAfter.outcome, detail: placementAfter.reason, now: now() });
     return fin(placementAfter.outcome, { reason: placementAfter.reason });
   }
-  if (denyConflict(goal)) {
-    finishGoal(db, { requestKey, goal, state: "uncertain", outcome: "denied-conflict", detail: "operator-denial-conflict", now: now() });
-    const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: "operator-denial-conflict", now: now() });
-    return fin("unresolved", { reason: "operator-denial-conflict", silent: !first });
+  const conflictAfterClaim = pinConflict(goal);
+  if (conflictAfterClaim) {
+    finishGoal(db, { requestKey, goal, state: "uncertain", outcome: "denied-conflict", detail: conflictAfterClaim, now: now() });
+    const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: conflictAfterClaim, now: now() });
+    return fin("unresolved", { reason: conflictAfterClaim, silent: !first });
   }
 
   if (routeConfig) {
-    const executorAfter = await verifyExecutor(routeConfig.executor).then(async (verified) => {
-      if (!verified.ok) return verified;
-      const placement = await verifyPlacement(routeConfig.executor);
-      return placement.ok ? verified : placement;
-    });
+    const executorAfter = await verifyRoute(routeConfig.executor);
     if (!executorAfter.ok) {
       finishGoal(db, { requestKey, goal, state: "uncertain", outcome: executorAfter.outcome, detail: executorAfter.reason, now: now() });
       return fin(executorAfter.outcome, { reason: executorAfter.reason, executorAgentId: routeConfig.executor.agentId });
@@ -750,10 +765,11 @@ async function applyGoal(
       finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "stale", detail: policyAtDispatch.reason, now: now() });
       return fin("stale", { reason: policyAtDispatch.reason, executorAgentId: routeConfig.executor.agentId });
     }
-    if (denyConflict(goal)) {
-      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "denied-conflict", detail: "operator-denial-conflict", now: now() });
-      const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: "operator-denial-conflict", now: now() });
-      return fin("unresolved", { reason: "operator-denial-conflict", executorAgentId: routeConfig.executor.agentId, silent: !first });
+    const conflictAtDispatch = pinConflict(goal);
+    if (conflictAtDispatch) {
+      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "denied-conflict", detail: conflictAtDispatch, now: now() });
+      const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: conflictAtDispatch, now: now() });
+      return fin("unresolved", { reason: conflictAtDispatch, executorAgentId: routeConfig.executor.agentId, silent: !first });
     }
     const sent = await bounded(
       executorAfter.handle.send(routeConfig.reference, { messageId: messageId! }).then(() => true),
@@ -773,10 +789,11 @@ async function applyGoal(
     finishGoal(db, { requestKey, goal, state: "uncertain", outcome: "stale", detail: policyBeforeSend.reason, now: now() });
     return fin("stale", { reason: policyBeforeSend.reason });
   }
-  if (denyConflict(goal)) {
-    finishGoal(db, { requestKey, goal, state: "uncertain", outcome: "denied-conflict", detail: "operator-denial-conflict", now: now() });
-    const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: "operator-denial-conflict", now: now() });
-    return fin("unresolved", { reason: "operator-denial-conflict", silent: !first });
+  const conflictBeforeSend = pinConflict(goal);
+  if (conflictBeforeSend) {
+    finishGoal(db, { requestKey, goal, state: "uncertain", outcome: "denied-conflict", detail: conflictBeforeSend, now: now() });
+    const first = surfaceUnresolvedOnce(db, { requestKey: unresolvedKey, goalId: goal.id, reason: conflictBeforeSend, now: now() });
+    return fin("unresolved", { reason: conflictBeforeSend, silent: !first });
   }
   const sent = await bounded(
     actorAfter.handle.respondToPermission({ requestId: request.id, response: ALLOW_ONCE }).then(() => true),

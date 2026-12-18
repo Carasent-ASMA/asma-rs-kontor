@@ -113,8 +113,7 @@ export function parentBinding(agent: { readonly labels?: AgentLabels; readonly p
   return { status: "ok", parent: top ?? label };
 }
 
-/** The session's native parent, else its Paseo-direct owner label; null when neither names one or they conflict. */
+/** The session's native parent, else its Paseo-direct owner label; null when neither names one. */
 export function parent(agent: { readonly labels?: AgentLabels; readonly parentAgentId?: unknown }): string | null {
-  const binding = parentBinding(agent);
-  return binding.status === "ok" ? binding.parent : null;
+  return (typeof agent.parentAgentId === "string" ? agent.parentAgentId : null) ?? agent.labels?.["paseo.parent-agent-id"] ?? null;
 }
