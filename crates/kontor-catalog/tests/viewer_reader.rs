@@ -1,0 +1,167 @@
+//! The reader binary over stdio, with this test as the person's relay: fixed
+//! read paths out, identity for confirmation, nothing read before an explicit
+//! start, a minimal view after it, and a clean stop when the relay goes away.
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+const SITE: &str = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
+
+struct Reader {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Lines<BufReader<ChildStdout>>,
+    paths: Vec<String>,
+}
+
+fn epic(id: &str, labels: &[&str]) -> Value {
+    json!({"id": id, "key": format!("SYN-{id}"), "fields": {
+        "issuetype": {"name": "Epic", "hierarchyLevel": 1},
+        "project": {"id": "10001", "key": "SYN"},
+        "summary": "Synthetic", "labels": labels,
+        "status": {"name": "Open", "statusCategory": {"key": "new"}},
+        "updated": "2026-10-25T10:00:00.000+0100"}})
+}
+
+/// Jira's synthetic answer for one relayed read.
+fn jira(path: &str, myself_status: u16) -> (u16, Value) {
+    match path {
+        "_edge/tenant_info" => (200, json!({"cloudId": SITE})),
+        "rest/api/3/myself" => (
+            myself_status,
+            json!({"accountId": "account-a", "displayName": "Synthetic Person"}),
+        ),
+        "rest/api/3/project/SYN" | "rest/api/3/project/10001" => (
+            200,
+            json!({"id": "10001", "key": "SYN", "name": "Synthetic project"}),
+        ),
+        "rest/api/3/search/jql" => (
+            200,
+            json!({"issues": [epic("1", &["ws:alpha"]), epic("2", &["ws:beta"]), epic("3", &[])], "isLast": true}),
+        ),
+        other => panic!("the reader asked for an unexpected path {other}"),
+    }
+}
+
+impl Reader {
+    fn start(args: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kontor-viewer-reader"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the reader starts");
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self {
+            child,
+            input,
+            output,
+            paths: Vec::new(),
+        }
+    }
+
+    async fn send(&mut self, message: Value) {
+        let input = self.input.as_mut().unwrap();
+        input
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        input.flush().await.unwrap();
+    }
+
+    /// Answer every relayed read until the reader says something else.
+    async fn next(&mut self, myself_status: u16) -> Value {
+        loop {
+            let line = self.output.next_line().await.unwrap().expect("a line");
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["type"] != "get" {
+                return message;
+            }
+            let path = message["path"].as_str().unwrap().to_owned();
+            if path == "rest/api/3/search/jql" {
+                let query = message["query"].as_array().unwrap();
+                assert!(query.contains(&json!(["jql", "project = 10001 AND hierarchyLevel = 1"])));
+            }
+            let (status, body) = jira(&path, myself_status);
+            self.paths.push(path);
+            let id = message["id"].clone();
+            self.send(json!({"type": "answer", "id": id, "status": status, "retryAfter": null, "body": body.to_string()}))
+                .await;
+        }
+    }
+
+    async fn stop(mut self) -> (Option<i32>, Vec<String>) {
+        drop(self.input.take());
+        let status = self.child.wait().await.unwrap();
+        (status.code(), self.paths)
+    }
+}
+
+#[tokio::test]
+async fn the_reader_confirms_then_views_and_stops_with_its_relay() {
+    let mut reader = Reader::start(&["--project-key", "SYN", "--refresh-seconds", "15"]);
+    let verified = reader.next(200).await;
+    assert_eq!(verified["type"], "verified");
+    assert_eq!(verified["cloudId"], SITE);
+    assert_eq!(verified["accountId"], "account-a");
+    assert_eq!(verified["displayName"], "Synthetic Person");
+    assert_eq!(
+        verified["project"],
+        json!({"id": "10001", "key": "SYN", "name": "Synthetic project"})
+    );
+    assert!(
+        !reader.paths.iter().any(|path| path.contains("search")),
+        "nothing is read before start"
+    );
+
+    reader.send(json!({"type": "start"})).await;
+    let view = reader.next(200).await;
+    assert_eq!(view["type"], "view");
+    assert_eq!(view["workstreams"], json!(["alpha", "beta"]));
+    assert_eq!(view["unlabelled"], 1);
+    let valid = view["validForMs"].as_u64().unwrap();
+    assert!(valid > 290_000 && valid <= 300_000, "{valid}");
+    let fields: Vec<&String> = view.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields.len(),
+        6,
+        "only the minimal view leaves the reader: {fields:?}"
+    );
+
+    let (code, paths) = reader.stop().await;
+    assert_eq!(code, Some(0));
+    assert!(paths.contains(&"rest/api/3/project/10001".to_owned()));
+}
+
+#[tokio::test]
+async fn the_reader_stops_without_reading_when_never_started() {
+    let mut reader = Reader::start(&["--project-key", "SYN"]);
+    assert_eq!(reader.next(200).await["type"], "verified");
+    let quiet = tokio::time::timeout(Duration::from_millis(500), reader.output.next_line()).await;
+    assert!(
+        quiet.is_err(),
+        "the reader asked for nothing before start: {quiet:?}"
+    );
+    let (code, paths) = reader.stop().await;
+    assert_eq!(code, Some(0));
+    assert!(!paths.iter().any(|path| path.contains("search")));
+}
+
+#[tokio::test]
+async fn a_refused_identity_ends_the_reader() {
+    let mut reader = Reader::start(&["--project-key", "SYN"]);
+    let error = reader.next(401).await;
+    assert_eq!(error, json!({"type": "error", "failure": "permission"}));
+    assert_eq!(reader.stop().await.0, Some(2));
+
+    let mut usage = Reader::start(&["--project-key", "SYN", "--refresh-seconds", "5"]);
+    assert_eq!(usage.next(200).await["failure"], "usage");
+    assert_eq!(usage.stop().await.0, Some(64));
+}

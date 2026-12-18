@@ -15,6 +15,7 @@ mod connector;
 mod credentials;
 pub mod jira;
 pub mod read_only;
+mod viewer;
 
 pub use credentials::{
     CredentialInstallError, JiraCredentialScope, install_credentials, install_credentials_with,
@@ -31,6 +32,10 @@ pub use read_only::{
     DEFAULT_RETRY_AFTER_MAX, DEFAULT_RETRY_BASE, DEFAULT_RETRY_MAX, JiraIssueAnswer, JiraPreflight,
     JiraReadConfig, JiraReadError, JiraReadFailure, JiraReadIssue, JiraReadLimits, JiraReadOnly,
     JiraReadStats, JiraRetryPolicy, JiraSearch, JiraSearchPage,
+};
+pub use viewer::{
+    JIRA_EPIC_LEVEL, JIRA_MYSELF_PATH, JIRA_PROJECT_PATH, JIRA_TENANT_PATH, JiraIdentity,
+    JiraProject, JiraRelay, JiraRelayAnswer, JiraViewer, JiraViewerConnection, JiraViewerSweep,
 };
 
 /// Why Jira could not answer.
