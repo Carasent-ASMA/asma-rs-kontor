@@ -37,6 +37,16 @@ export const permissionResponseSchema = z.object({
 }).strict();
 export type PermissionResponse = z.infer<typeof permissionResponseSchema>;
 
+/**
+ * One plain-language paragraph for a consequential pending request. It is
+ * advisory text for the human owner, never authorization or permission data,
+ * and never repeats raw tool input, commands, stack traces or secrets.
+ */
+export const decisionExplanationSchema = z.object({
+  message: z.string().min(1).max(2_000),
+}).strict();
+export type DecisionExplanation = z.infer<typeof decisionExplanationSchema>;
+
 export const sessionQuestionItemSchema = z.object({
   agentId: id,
   agentTitle: z.string(),
@@ -53,6 +63,8 @@ export const sessionQuestionItemSchema = z.object({
   supported: z.boolean(),
   /** Why an unsupported request needs the operator; null when supported. */
   reason: z.string().nullable(),
+  /** Present only when a consequential decision remains for its human owner. */
+  decision: decisionExplanationSchema.optional(),
 }).strict();
 export type SessionQuestionItem = z.infer<typeof sessionQuestionItemSchema>;
 
@@ -128,13 +140,62 @@ const subjectOf = (request: PermissionRequestLike) =>
   request.name.trim() || request.title?.trim() || "this request";
 
 /**
+ * True for a consequential request that needs the operator's own decision:
+ * a tool that can change data or has an unknown effect, or another unknown
+ * request kind. Written questions, plan/mode confirmations and known read-only
+ * tool steps remain ordinary bulk-acceptable requests.
+ */
+export function requiresOperatorDecision(request: PermissionRequestLike): boolean {
+  if (request.kind !== "tool") return request.kind === "other";
+  const readOnly = new Set(["read", "glob", "grep", "list", "lsp", "question", "skill", "todowrite"]);
+  const effectful = new Set(["bash", "shell", "edit", "write", "patch", "delete", "remove", "external_directory", "task", "webfetch", "websearch"]);
+  const detail = (request as { detail?: unknown }).detail as { type?: unknown } | undefined;
+  const detailType = typeof detail?.type === "string" ? detail.type : null;
+  if (detailType && ["shell", "edit", "write", "worktree_setup"].includes(detailType)) return true;
+  if (effectful.has(request.name)) return true;
+  if (readOnly.has(request.name)) return false;
+  return true;
+}
+
+/**
+ * True only for a structured file change or deletion that genuinely needs a
+ * consequence explanation. Read-only shell commands, web lookups, unknown
+ * tools and other unsupported requests stay pending through the native host
+ * without a second alarm in the Questions review.
+ */
+export function requiresConsequentialDecisionText(request: PermissionRequestLike): boolean {
+  if (request.kind !== "tool") return false;
+  if (["write", "edit", "patch", "delete", "remove"].includes(request.name)) return true;
+  const detail = (request as { detail?: unknown }).detail as { type?: unknown } | undefined;
+  const detailType = typeof detail?.type === "string" ? detail.type : null;
+  return detailType === "edit" || detailType === "write";
+}
+
+/** A shell request is opaque: its command cannot be verified without parsing untrusted input. */
+function opaqueShellRequest(request: PermissionRequestLike): boolean {
+  if (request.kind !== "tool") return false;
+  const detail = (request as { detail?: unknown }).detail as { type?: unknown } | undefined;
+  return request.name === "bash" || request.name === "shell" || detail?.type === "shell";
+}
+
+const OPAQUE_SHELL_REASON = "We cannot verify what this command could change. Leave it paused unless its effect is understood.";
+
+/**
  * Fixed recommendation: a written question chooses the option whose label says
  * "recommended" (every recommended option on a multi-select), else its first
  * option; an action request chooses the first primary allow action, else the
- * first allow action that is not dangerous. Anything a rule cannot answer is
- * listed for the operator and never sent.
+ * first allow action that is not dangerous. Consequential changes are never
+ * offered or accepted in bulk; the operator still has the host's own per-request
+ * choice. Anything a rule cannot answer is listed for the operator and never sent.
  */
 export function recommendPermission(request: PermissionRequestLike): PermissionRecommendation {
+  if (requiresOperatorDecision(request)) {
+    return unsupported(requiresConsequentialDecisionText(request)
+      ? "This change needs your specific decision and is not offered for bulk acceptance."
+      : opaqueShellRequest(request)
+        ? OPAQUE_SHELL_REASON
+        : "This request needs your own answer in the session and is not offered for bulk acceptance.");
+  }
   if (request.kind === "question") {
     const parsed = questionsSchema.safeParse((request.input as { questions?: unknown } | undefined)?.questions);
     if (!parsed.success) {

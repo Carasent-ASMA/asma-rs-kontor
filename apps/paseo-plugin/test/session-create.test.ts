@@ -1168,6 +1168,18 @@ describe("lead prompt routing and revision reissue", () => {
   });
 
   const previousRevisions = [
+    { kind: "lsa-bound" as const, label: "kontor-lsa-bound@45f06ec082fe", bootstrap: "kontor-lsa-bound+bootstrap@45f06ec082fe", title: "LSA • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa" } },
+    { kind: "tpm-bound" as const, label: "kontor-tpm-bound@98c59773a1f2", bootstrap: "kontor-tpm-bound+bootstrap@98c59773a1f2", title: "TPM • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" } },
+    { kind: "lsa-chat" as const, label: "kontor-lsa-chat@1a470872b7c7", bootstrap: "kontor-lsa-chat+bootstrap@1a470872b7c7", title: "LSA • ADHOC • Route review",
+      place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
+    { kind: "lsa-ad-hoc" as const, label: "kontor-lsa-adhoc@d2c11a8d1fc4", bootstrap: "kontor-lsa-adhoc+bootstrap@d2c11a8d1fc4", title: "LSA • ADHOC • Route review",
+      place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
+    { kind: "lsa-bound" as const, label: "kontor-lsa-bound@64700cb1a9f8", bootstrap: "kontor-lsa-bound+bootstrap@64700cb1a9f8", title: "LSA • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa" } },
+    { kind: "tpm-bound" as const, label: "kontor-tpm-bound@496bf80c8f76", bootstrap: "kontor-tpm-bound+bootstrap@496bf80c8f76", title: "TPM • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" } },
     { kind: "lsa-chat" as const, label: "kontor-lsa-chat@c7a9c7547e38", bootstrap: "kontor-lsa-chat+bootstrap@c7a9c7547e38", title: "LSA • ADHOC • Route review",
       place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
     { kind: "lsa-ad-hoc" as const, label: "kontor-lsa-adhoc@108802271652", bootstrap: "kontor-lsa-adhoc+bootstrap@108802271652", title: "LSA • ADHOC • Route review",
@@ -1311,13 +1323,13 @@ describe("lead prompt routing and revision reissue", () => {
       { revision: "c9784085c889", commit: "14974094", workspace: "ADAM", support: ["kontor-lsa-adhoc"], desk: "DESK • ADAM" },
     ] as const;
 
-    it("recognizes exactly the 29 observed older labels with exact provenance", () => {
+    it("recognizes exactly the 41 observed older labels with exact provenance", () => {
       const older = [
         ...previousRevisions.flatMap((entry) => [entry.label, entry.bootstrap]),
         ...HISTORICAL.flatMap((entry) => entry.support.map((prefix) => `${prefix}@${entry.revision}`)),
       ];
-      expect(new Set(older).size).toBe(29);
-      // The ASMA-9552, ASMA-9520 and older pre-ASMA-9520 revisions stay
+      expect(new Set(older).size).toBe(41);
+      // The 664a5e72 bound, 068d3869, ASMA-9552, ASMA-9520 and older pre-ASMA-9520 revisions stay
       // recognized in supported and bootstrap form.
       for (const entry of previousRevisions) {
         for (const [label, expected] of [[entry.label, entry.kind], [entry.bootstrap, entry.kind]] as const) {
@@ -1408,9 +1420,11 @@ describe("lead prompt routing and revision reissue", () => {
         .toHaveProperty("refused");
     });
 
-    it("recognizes current, ASMA-9552 and ASMA-9520 lsa-ad-hoc revisions for chained ADAM lineage", () => {
+    it("recognizes current, 664a5e72, 068d3869, ASMA-9552 and ASMA-9520 lsa-ad-hoc revisions for chained ADAM lineage", () => {
       for (const persona of [
         personaVersion("lsa-ad-hoc", true), personaVersion("lsa-ad-hoc", false),
+        "kontor-lsa-adhoc@02a97a78d109", "kontor-lsa-adhoc+bootstrap@02a97a78d109",
+        "kontor-lsa-adhoc@d2c11a8d1fc4", "kontor-lsa-adhoc+bootstrap@d2c11a8d1fc4",
         "kontor-lsa-adhoc@108802271652", "kontor-lsa-adhoc+bootstrap@108802271652",
         "kontor-lsa-adhoc@6897453290bd", "kontor-lsa-adhoc+bootstrap@6897453290bd",
       ]) {
@@ -1424,6 +1438,8 @@ describe("lead prompt routing and revision reissue", () => {
         "kontor-lsa-chat@6897453290bd",
         "kontor-lsa-chat+bootstrap@6897453290bd",
         "kontor-lsa-adhoc@000000000000",
+        "kontor-lsa-chat@7b53a381ef0b",
+        "kontor-lsa-chat+bootstrap@7b53a381ef0b",
       ]) expect(adamLineagePersona(persona), persona).toBe(false);
       for (const kind of ["lsa-chat", "lsa-bound", "tpm-bound"] as const) {
         for (const supported of [true, false]) {
@@ -1433,10 +1449,16 @@ describe("lead prompt routing and revision reissue", () => {
       }
     });
 
-    it("reissues prior-host ASMA-9552 and ASMA-9520 chained ADAM successors only with verified lineage", () => {
+    it("reissues prior-host 664a5e72, 068d3869, ASMA-9552 and ASMA-9520 chained ADAM successors only with verified lineage", () => {
       const place = { desk: "DESK • ADAM", workspace: "ADAM", workspaceId: "wks-adam" };
       const lineage = (epic: string | null) => ({ legacyAdamPlacement: { epic } });
       for (const [persona, provider, supported] of [
+        ["kontor-lsa-adhoc@02a97a78d109", "claude", true],
+        ["kontor-lsa-adhoc+bootstrap@02a97a78d109", "opencode", false],
+        ["kontor-lsa-adhoc@d2c11a8d1fc4", "claude", true],
+        ["kontor-lsa-adhoc@d2c11a8d1fc4", "opencode", false],
+        ["kontor-lsa-adhoc+bootstrap@d2c11a8d1fc4", "claude", true],
+        ["kontor-lsa-adhoc+bootstrap@d2c11a8d1fc4", "opencode", false],
         ["kontor-lsa-adhoc@108802271652", "claude", true],
         ["kontor-lsa-adhoc@108802271652", "opencode", false],
         ["kontor-lsa-adhoc+bootstrap@108802271652", "claude", true],

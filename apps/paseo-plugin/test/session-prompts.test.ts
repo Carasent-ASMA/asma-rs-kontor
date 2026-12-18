@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
-import { chmod, cp, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import {
-  KINDS, SessionPromptsError, activate, builtinCatalog, loadPromptCatalog, preview, projectGoverned, projectGovernedRolePrompts, promptsRoot,
-  resolveSessionPrompts, rollback, setup, status, templateVersion, unbind, type PromptCatalog,
+  KINDS, SessionPromptsError, activate, applySetup, builtinCatalog, loadPromptCatalog, planSetup, preview, projectGoverned, projectGovernedRolePrompts, promptsRoot,
+  resolveSessionPrompts, rollback, setup, sha256, status, templateVersion, unbind, type PromptCatalog,
 } from "../server/session-prompts";
-import { bootstrapPrompt, effectivePersonaVersion, personaRevision, personaVersion, reissuePersona } from "../server/session-create";
+import { OPERATOR_DECISION_RULE, adamLineagePersona, bootstrapPrompt, effectivePersonaVersion, personaRevision, personaVersion, reissuePersona } from "../server/session-create";
 import { PROMPTS_REVISION_LABEL } from "../shared/session-create";
 
 const EXAMPLES = join(__dirname, "..", "..", "..", "config", "examples");
@@ -51,15 +52,40 @@ describe("the shipped default", () => {
   it("keeps every chat persona label the compiled prompts issued, so no live session becomes legacy", () => {
     const resolved = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML);
     expect(KINDS.filter((kind) => resolved.templates[kind] === null)).toEqual([]);
-    // 068d3869: lsa-project 66f4022f4d01, lsa-chat 1a470872b7c7, lsa-ad-hoc d2c11a8d1fc4.
+    // Installed 664a5e72 (ASMA-9560): lsa-project 66f4022f4d01, lsa-chat 7b53a381ef0b, lsa-ad-hoc 02a97a78d109.
     expect(templateVersion("lsa-project", resolved.templates["lsa-project"]!, true)).toBe("kontor-lsa-project@66f4022f4d01");
-    expect(personaVersion("lsa-chat", true)).toBe("kontor-lsa-chat@1a470872b7c7");
-    expect(personaVersion("lsa-ad-hoc", true)).toBe("kontor-lsa-adhoc@d2c11a8d1fc4");
-    // The bound prompts' tracker wording became project-neutral; their 068d3869 labels stay reissuable as the default.
-    for (const [kind, hash] of [["lsa-bound", "64700cb1a9f8"], ["tpm-bound", "496bf80c8f76"]] as const) {
+    expect(personaVersion("lsa-chat", true)).toBe("kontor-lsa-chat@7b53a381ef0b");
+    expect(personaVersion("lsa-ad-hoc", true)).toBe("kontor-lsa-adhoc@02a97a78d109");
+    // The bound prompts' tracker wording became project-neutral; their 664a5e72 and 068d3869 labels, and the
+    // 068d3869 chat labels from before the operator decision rule, stay reissuable as the default.
+    for (const [kind, hash] of [["lsa-bound", "45f06ec082fe"], ["tpm-bound", "98c59773a1f2"], ["lsa-bound", "64700cb1a9f8"], ["tpm-bound", "496bf80c8f76"],
+      ["lsa-chat", "1a470872b7c7"], ["lsa-ad-hoc", "d2c11a8d1fc4"]] as const) {
       expect(personaVersion(kind, true)).not.toContain(hash);
-      expect(personaRevision(`kontor-${kind}@${hash}`)).toEqual({ kind, previous: true });
+      expect(personaRevision(`${personaVersion(kind, true).split("@")[0]}@${hash}`)).toEqual({ kind, previous: true });
     }
+  });
+
+  it("upgrades every installed 664a5e72 label to the current default, including after a later default", () => {
+    const tpm = { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" };
+    const bound = reissuePersona({ persona: "kontor-tpm-bound+bootstrap@98c59773a1f2", "title.auto": "TPM • ASMA-100 • Route review" }, "claude", tpm);
+    expect(bound).toMatchObject({ supported: true, version: personaVersion("tpm-bound", true), revision: builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision });
+    expect("text" in bound && bound.text).toContain(OPERATOR_DECISION_RULE);
+    const later = builtinCatalog(swap(OPERATOR_DECISION_RULE, `${OPERATOR_DECISION_RULE} Later.`));
+    for (const [label, kind] of [["kontor-lsa-chat@7b53a381ef0b", "lsa-chat"], ["kontor-lsa-adhoc+bootstrap@02a97a78d109", "lsa-ad-hoc"]] as const) {
+      expect(personaRevision(label), label).toEqual({ kind, previous: false });
+      expect(personaRevision(label, later), label).toEqual({ kind, previous: true });
+      const issued = reissuePersona({ persona: label, "title.auto": "LSA • ADHOC • Route review" }, "claude", DESK_PLACE, undefined, later);
+      expect(issued, label).toMatchObject({ version: templateVersion(kind, later.builtin.templates[kind]!, true), revision: later.builtin.revision });
+      expect("text" in issued && issued.text).toContain(`${OPERATOR_DECISION_RULE} Later.`);
+    }
+    expect(adamLineagePersona("kontor-lsa-adhoc@02a97a78d109", later)).toBe(true);
+  });
+
+  it("carries the ASMA-9560 operator decision rule once in every desk launch and keeps it off the project chat", () => {
+    const { templates } = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML);
+    for (const kind of KINDS.filter((entry) => entry !== "lsa-project"))
+      expect(templates[kind]!.split(OPERATOR_DECISION_RULE).length - 1, kind).toBe(1);
+    expect(templates["lsa-project"]).not.toContain(OPERATOR_DECISION_RULE);
   });
 
   it("matches the example domain's role_prompts exactly, so the first governed projection changes nothing", async () => {
@@ -127,8 +153,8 @@ describe("per-project activation", () => {
   it("activates only the previewed bytes, only for an explicit project and only in the Paseo projects bound to it", async () => {
     const { root, state } = await scratch();
     const exm = await folder(root, "exm");
-    await edit(exm, "Topic: {topic}.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: shared_checkout\n      - section: chat_instructions",
-      "Topic: {topic}. EXM wording.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: shared_checkout\n      - section: chat_instructions");
+    await edit(exm, "Topic: {topic}.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: operator_decision_rule\n      - section: shared_checkout\n      - section: chat_instructions",
+      "Topic: {topic}. EXM wording.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: operator_decision_rule\n      - section: shared_checkout\n      - section: chat_instructions");
     const { revision } = await preview({ configDir: exm });
     expect(revision).not.toBe(builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision);
 
@@ -186,8 +212,8 @@ describe("per-project activation", () => {
   it("changes only new sessions: an earlier revision's label still reissues its own exact text", async () => {
     const { root, state } = await scratch();
     const exm = await folder(root, "exm");
-    await edit(exm, "Scope: ADHOC. Topic: {topic}.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: shared_checkout\n      - section: load_instructions",
-      "Scope: ADHOC. Topic: {topic}. First wording.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: shared_checkout\n      - section: load_instructions");
+    await edit(exm, "Scope: ADHOC. Topic: {topic}.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: operator_decision_rule\n      - section: shared_checkout\n      - section: load_instructions",
+      "Scope: ADHOC. Topic: {topic}. First wording.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: operator_decision_rule\n      - section: shared_checkout\n      - section: load_instructions");
     const first = await preview({ configDir: exm });
     await activate(state, { configDir: exm, revision: first.revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
     const issued = (await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).current!;
@@ -379,5 +405,92 @@ describe("lead default", () => {
     expect(resolveSessionPrompts(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n")).leadDefault).toEqual({ provider: "claude", model: null });
     expect(refused(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  model: opus\n"))).toContain("lead_default: is missing provider");
     expect(refused(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: \"two words\"\n"))).toContain("lead_default.provider");
+  });
+});
+
+describe("fixed path containment", () => {
+  /** A folder with only its orchestration entry: no reference that would catch an escaped packs directory first. */
+  async function bare(root: string, name: string, key = "EXM") {
+    const dir = join(root, name);
+    await mkdir(join(dir, "orchestration"), { recursive: true });
+    await writeFile(join(dir, "orchestration", "orchestration.yml"), `schema_version: 1\nproject:\n  key: ${key}\n`);
+    return dir;
+  }
+  const input = (configDir: string, id = "prj-exm") => ({ configDir, paseoProjects: [id] });
+
+  it("refuses a packs or orchestration directory that is a symlink out of the folder, before any external write, read or activation", async () => {
+    const { root, state } = await scratch();
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    const exm = await bare(root, "exm");
+    await symlink(outside, join(exm, "packs"));
+    await expect(planSetup(state, DEFAULT_SESSION_PROMPTS_YAML, input(exm))).rejects.toThrow("is reached through packs");
+    await expect(setup(state, DEFAULT_SESSION_PROMPTS_YAML, input(exm))).rejects.toThrow("is reached through packs");
+    expect(await readdir(outside)).toEqual([]);
+    // A file behind the escaped directory is never read, previewed or activated.
+    await writeFile(join(outside, "session-prompts.yml"), DEFAULT_SESSION_PROMPTS_YAML);
+    await expect(preview({ configDir: exm })).rejects.toThrow("is reached through packs");
+    await expect(activate(state, { ...input(exm), revision: sha256(DEFAULT_SESSION_PROMPTS_YAML), expectedActive: "none" })).rejects.toThrow("is reached through packs");
+    await expect(setup(state, DEFAULT_SESSION_PROMPTS_YAML, input(exm))).rejects.toThrow("is reached through packs");
+    expect(existsSync(state)).toBe(false);
+    // The fixed orchestration entry follows the same rule.
+    const oth = await bare(root, "oth", "OTH");
+    await mkdir(join(oth, "packs"));
+    await writeFile(sourceOf(oth), DEFAULT_SESSION_PROMPTS_YAML);
+    await rename(join(oth, "orchestration"), join(outside, "orchestration"));
+    await symlink(join(outside, "orchestration"), join(oth, "orchestration"));
+    await expect(preview({ configDir: oth })).rejects.toThrow("is reached through orchestration");
+    await expect(setup(state, DEFAULT_SESSION_PROMPTS_YAML, input(oth, "prj-oth"))).rejects.toThrow("is reached through orchestration");
+    expect(existsSync(state)).toBe(false);
+  });
+
+  it("creates the file owner-only in an ordinary empty or absent packs directory and keeps a refreshed file's mode", async () => {
+    const { root, state } = await scratch();
+    const empty = await bare(root, "empty", "EMP"), absent = await bare(root, "absent", "ABS");
+    await mkdir(join(empty, "packs"));
+    for (const [dir, id] of [[empty, "prj-emp"], [absent, "prj-abs"]] as const) {
+      expect(await setup(state, DEFAULT_SESSION_PROMPTS_YAML, input(dir, id))).toMatchObject({ source: "absent", written: "create", activated: true });
+      expect(await readFile(sourceOf(dir), "utf8")).toBe(DEFAULT_SESSION_PROMPTS_YAML);
+      expect((await stat(sourceOf(dir))).mode & 0o777).toBe(0o600);
+    }
+    expect((await stat(join(absent, "packs"))).mode & 0o777).toBe(0o700);
+  });
+
+  it("checks again at apply: a packs directory swapped for a symlink, or a folder moved, after planning writes nothing", async () => {
+    const { root, state } = await scratch();
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    const exm = await bare(root, "exm");
+    const plan = await planSetup(state, DEFAULT_SESSION_PROMPTS_YAML, input(exm));
+    expect(plan).toMatchObject({ source: "absent", write: "create", activate: true });
+    await symlink(outside, join(exm, "packs"));
+    await expect(applySetup(state, plan)).rejects.toThrow("is reached through packs");
+    await rm(join(exm, "packs"));
+    await rename(exm, join(root, "exm-moved"));
+    await symlink(outside, exm);
+    await expect(applySetup(state, plan)).rejects.toThrow("moved after setup was planned");
+    expect(await readdir(outside)).toEqual([]);
+    expect(existsSync(state)).toBe(false);
+  });
+
+  it("keeps state reads and writes inside the state root: a symlinked bindings or history directory refuses", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm"), outside = join(root, "outside-state");
+    await mkdir(outside);
+    await mkdir(state, { recursive: true });
+    await symlink(outside, join(state, "bindings"));
+    const revision = (await preview({ configDir: exm })).revision;
+    await expect(activate(state, { ...input(exm), revision, expectedActive: "none" })).rejects.toThrow("is reached through bindings");
+    expect(await readdir(outside)).toEqual([]);
+    // A binding planted behind the symlink is never read: the project's new launches refuse instead.
+    const planted = `${sha256("prj-exm").slice(0, 32)}.json`;
+    await writeFile(join(outside, planted), JSON.stringify({ schema_version: 1, paseo_project: "prj-exm", project_key: "EXM", bound_at: new Date().toISOString() }));
+    expect(await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).toMatchObject({ current: null, problem: expect.stringContaining("is reached through bindings") });
+    await rm(join(state, "bindings"));
+    await mkdir(join(state, "projects", "EXM"), { recursive: true });
+    await symlink(outside, join(state, "projects", "EXM", "history"));
+    await expect(activate(state, { ...input(exm), revision, expectedActive: "none" })).rejects.toThrow("is reached through projects/EXM/history");
+    expect(await readdir(outside)).toEqual([planted]);
+    expect(existsSync(join(state, "bindings"))).toBe(false);
   });
 });

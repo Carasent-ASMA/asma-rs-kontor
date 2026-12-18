@@ -16,15 +16,28 @@ const dirs: string[] = [];
 afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
 
 type Outcome = { code: number; document: Record<string, unknown> & { ok: boolean } };
-/** A temporary Paseo home, a config folder copied from the examples, and a fake Paseo CLI that records each call. */
-async function scene({ installerExit = 0 } = {}) {
+/**
+ * A temporary Paseo home, a config folder copied from the examples, and a fake Paseo CLI that records each call and
+ * keeps its configured plugins like Paseo 0.21.6: `ls` lists them, `install` refuses a configured id, `reload` restarts
+ * it, and both answer the plugin record with the status the scene sets, `failed` included, in successful JSON.
+ */
+async function scene({ installerExit = 0, status = "running", error = null as string | null, configuredAt = null as string | null } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kontor-install-")); dirs.push(root);
   const config = join(root, "config"), home = join(root, "paseo"), log = join(root, "installer.log"), installer = join(root, "fake-paseo");
+  const plugins = join(root, "fake-plugins.json");
   await cp(EXAMPLES, config, { recursive: true });
+  if (configuredAt) await writeFile(plugins, JSON.stringify([{ id: "kontor", path: configuredAt, status: "running", error: null }]));
   await writeFile(installer, `#!/usr/bin/env node
-require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const fs = require("node:fs"), args = process.argv.slice(2), state = ${JSON.stringify(plugins)};
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+const list = fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, "utf8")) : [];
+const answer = (value) => process.stdout.write(JSON.stringify(value));
+if (args[1] === "ls") return answer(list);
 if (${installerExit}) { process.stderr.write("fake install refused\\n"); process.exit(${installerExit}); }
-process.stdout.write(JSON.stringify({ id: "kontor", installed: true }));
+if (args[1] === "install" && list.some((plugin) => plugin.id === "kontor")) { process.stderr.write("Plugin ID kontor is already configured\\n"); process.exit(1); }
+const record = { id: "kontor", path: args[1] === "install" ? args[2] : list[0].path, enabled: true, status: ${JSON.stringify(status)}, error: ${JSON.stringify(error)} };
+fs.writeFileSync(state, JSON.stringify([...list.filter((plugin) => plugin.id !== "kontor"), record]));
+answer(record);
 `);
   await chmod(installer, 0o755);
   const source = join(config, "packs", "session-prompts.yml"), state = promptsRoot(home);
@@ -32,21 +45,23 @@ process.stdout.write(JSON.stringify({ id: "kontor", installed: true }));
   const calls = async () => existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]) : [];
   return { root, config, home, source, state, installer, run, calls };
 }
+const listed = (home: string) => ["plugin", "ls", "--json", "--home", home];
 const supported = (home: string) => ["plugin", "install", PLUGIN, "--json", "--home", home];
+const reloaded = (home: string) => ["plugin", "reload", "kontor", "--json", "--home", home];
 
 describe("plugin installation entry point", () => {
-  it("installs through the supported path, seeds the neutral default for a fresh folder, activates and binds; a rerun upgrades without changing it", async () => {
+  it("installs through the supported path, seeds the neutral default for a fresh folder, activates and binds; a rerun upgrades by reload without changing it", async () => {
     const s = await scene();
     await rm(s.source);
     const first = await s.run();
-    expect(first).toMatchObject({ code: 0, document: { ok: true, plugin: { id: "kontor" },
+    expect(first).toMatchObject({ code: 0, document: { ok: true, plugin: { id: "kontor", status: "running" },
       session_prompts: { project_key: "EXM", source: "absent", written: "create", activated: true, paseo_projects: ["prj-exm"] } } });
-    expect(await s.calls()).toEqual([supported(s.home)]);
+    expect(await s.calls()).toEqual([listed(s.home), supported(s.home)]);
     expect(await readFile(s.source, "utf8")).toBe(DEFAULT_SESSION_PROMPTS_YAML);
     const revision = (await preview({ configDir: s.config })).revision;
     expect((await loadPromptCatalog(s.state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).current!.revision).toBe(revision);
     expect(await s.run()).toMatchObject({ code: 0, document: { session_prompts: { source: "default", written: null, activated: false, pending: null, active: { revision } } } });
-    expect(await s.calls()).toEqual([supported(s.home), supported(s.home)]);
+    expect(await s.calls()).toEqual([listed(s.home), supported(s.home), listed(s.home), reloaded(s.home)]);
   });
 
   it("activates a copied neutral sample without review, but custom content only at its reviewed revision, never rewriting it", async () => {
@@ -68,7 +83,7 @@ describe("plugin installation entry point", () => {
     const failing = await scene({ installerExit: 3 });
     await rm(failing.source);
     expect(await failing.run()).toMatchObject({ code: 1, document: { ok: false, stage: "plugin-install", note: "The session prompts were not changed." } });
-    expect(await failing.calls()).toEqual([supported(failing.home)]);
+    expect(await failing.calls()).toEqual([listed(failing.home), supported(failing.home)]);
     expect(existsSync(failing.source)).toBe(false);
     expect(existsSync(failing.state)).toBe(false);
     const other = await scene();
@@ -79,6 +94,26 @@ describe("plugin installation entry point", () => {
     await activate(other.state, { configDir: elsewhere, revision: (await preview({ configDir: elsewhere })).revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
     expect(await other.run()).toMatchObject({ code: 1, document: { stage: "plan", problem: expect.stringContaining("is bound to project OTH") } });
     expect(await other.calls()).toEqual([]);
+  });
+
+  it("does not count a plugin Paseo reports as failed in successful JSON, on install or reload", async () => {
+    const failed = await scene({ status: "failed", error: "Plugin kontor did not initialize" });
+    await rm(failed.source);
+    expect(await failed.run()).toMatchObject({ code: 1, document: { ok: false, stage: "plugin-install", plugin: { status: "failed" },
+      problem: expect.stringContaining("as failed: Plugin kontor did not initialize, not running"), note: "The session prompts were not changed." } });
+    expect(existsSync(failed.source)).toBe(false);
+    expect(existsSync(failed.state)).toBe(false);
+    const reload = await scene({ status: "failed", error: "Plugin kontor did not initialize", configuredAt: PLUGIN });
+    expect(await reload.run()).toMatchObject({ code: 1, document: { stage: "plugin-install", problem: expect.stringContaining("plugin reload reported") } });
+    expect(await reload.calls()).toEqual([listed(reload.home), reloaded(reload.home)]);
+    expect(existsSync(reload.state)).toBe(false);
+  });
+
+  it("refuses before any change when the kontor plugin is configured from another directory", async () => {
+    const s = await scene({ configuredAt: join(tmpdir(), "another-release", "apps", "paseo-plugin") });
+    expect(await s.run()).toMatchObject({ code: 1, document: { ok: false, stage: "plan", problem: expect.stringContaining("is configured from"), note: "Nothing was installed or changed." } });
+    expect(await s.calls()).toEqual([listed(s.home)]);
+    expect(existsSync(s.state)).toBe(false);
   });
 
   it("refuses without an explicit folder and Paseo project", async () => {
@@ -93,6 +128,6 @@ describe("plugin installation entry point", () => {
     const { stdout } = await promisify(execFile)(process.execPath, [join(PLUGIN, "scripts", "install.mjs"), "--config-dir", s.config, "--paseo-project", "prj-exm",
       "--paseo-home", s.home, "--paseo-command", s.installer], { env: { PATH: process.env.PATH ?? "" } });
     expect(JSON.parse(stdout)).toMatchObject({ ok: true, session_prompts: { source: "default", activated: true } });
-    expect(await s.calls()).toEqual([supported(s.home)]);
+    expect(await s.calls()).toEqual([listed(s.home), supported(s.home)]);
   });
 });

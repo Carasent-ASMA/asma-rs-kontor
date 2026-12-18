@@ -1,9 +1,14 @@
 import type { PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  acceptPendingQuestions, readPendingQuestions, recommendPermission, questionRequestHash, type AcceptQuestionsInput, type AcceptQuestionsItem,
+  NEEDS_OPERATOR, acceptPendingQuestions, readPendingQuestions, recommendPermission, questionRequestHash, type AcceptQuestionsInput, type AcceptQuestionsItem,
   type PendingQuestions, type PermissionRequestLike, type SessionQuestionItem, type SessionQuestionResult,
 } from "../shared/session-questions";
+import {
+  explainPermissionDecision, goalEvidenceForAgent, readScopedGoalPoliciesAtTrustedHome, resolvePaseoHomeAuthority,
+  routeHoldForRequest, type PaseoHomeAuthority, type ScopedGoal, type ScopedGoalRead,
+} from "./scoped-permission-goals";
+import { requiresOperatorDecision } from "../shared/session-questions";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 
@@ -46,23 +51,40 @@ async function liveAgents(client: SessionQuestionsClient): Promise<Agent[]> {
 }
 
 /** One review row per pending request. The recommendation and the hash come from the request content only. */
-export function pendingQuestionItems(agents: readonly Agent[]): SessionQuestionItem[] {
-  return agents.flatMap((agent) => (agent.pendingPermissions ?? []).map((request) => {
-    const recommendation = recommendPermission(request as PermissionRequestLike);
-    return {
-      agentId: agent.id,
-      agentTitle: agent.title?.trim() || agent.id,
-      agentStatus: agent.status,
-      requestId: request.id,
-      kind: request.kind,
-      title: request.title?.trim() || request.name?.trim() || request.kind,
-      label: recommendation.label,
-      response: recommendation.response,
-      hash: questionRequestHash(request as PermissionRequestLike),
-      supported: recommendation.supported,
-      reason: recommendation.reason,
-    };
-  }));
+export function pendingQuestionItems(
+  agents: readonly Agent[],
+  context: { readonly goals?: readonly ScopedGoal[]; readonly goalsRead?: ScopedGoalRead } = {},
+): SessionQuestionItem[] {
+  const goals = context.goals ?? context.goalsRead?.goals ?? [];
+  const policy: ScopedGoalRead = context.goalsRead
+    ?? { status: goals.length > 0 ? "enabled" : "absent", goals };
+  return agents.flatMap((agent) => {
+    const goalEvidence = goalEvidenceForAgent(goals, agent);
+    return (agent.pendingPermissions ?? []).map((request) => {
+      const routeHold = routeHoldForRequest(policy, agent, request as PermissionRequestLike);
+      const recommendation = routeHold
+        ? { supported: false, response: null, label: NEEDS_OPERATOR, reason: routeHold.message }
+        : recommendPermission(request as PermissionRequestLike);
+      const decision = routeHold ? null : explainPermissionDecision(request as PermissionRequestLike, goalEvidence);
+      const title = requiresOperatorDecision(request as PermissionRequestLike) || routeHold
+        ? "A permission request that needs your decision"
+        : request.title?.trim() || request.name?.trim() || request.kind;
+      return {
+        agentId: agent.id,
+        agentTitle: agent.title?.trim() || agent.id,
+        agentStatus: agent.status,
+        requestId: request.id,
+        kind: request.kind,
+        title,
+        label: recommendation.label,
+        response: recommendation.response,
+        hash: questionRequestHash(request as PermissionRequestLike),
+        supported: recommendation.supported,
+        reason: recommendation.reason,
+        ...(decision ? { decision } : {}),
+      };
+    });
+  });
 }
 
 export type SessionQuestionsOptions = {
@@ -73,6 +95,8 @@ export type SessionQuestionsOptions = {
   readonly now?: () => number;
   /** Pins whose earlier answer was not confirmed; this worker never sends one of them again. */
   readonly uncertain?: Set<string>;
+  /** Read the operator-owned scoped goal policy for a human-readable goal summary only. */
+  readonly readGoals?: () => ScopedGoalRead;
 };
 
 const defaultWait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -99,6 +123,20 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
   const result = (item: AcceptQuestionsItem, outcome: SessionQuestionResult["outcome"], message: string | null): SessionQuestionResult =>
     ({ agentId: item.agentId, requestId: item.requestId, outcome, message });
 
+  const goalsState = (): ScopedGoalRead => {
+    if (!options.readGoals) return { status: "absent", goals: [] };
+    try {
+      const read = options.readGoals();
+      if (!read || !Array.isArray(read.goals) ||
+          !["absent", "disabled", "invalid", "expired", "ended", "enabled"].includes(read.status)) {
+        return { status: "invalid", goals: [] };
+      }
+      return read;
+    } catch {
+      return { status: "invalid", goals: [] };
+    }
+  };
+
   async function answer(item: AcceptQuestionsItem): Promise<SessionQuestionResult> {
     let handle: ReturnType<SessionQuestionsClient["agents"]["ref"]>;
     let agent: Agent | null;
@@ -116,6 +154,10 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
     }
     if (questionRequestHash(request as PermissionRequestLike) !== item.hash) {
       return result(item, "changed", "The request changed since the review; read it again.");
+    }
+    const routeHold = routeHoldForRequest(goalsState(), agent, request as PermissionRequestLike);
+    if (routeHold) {
+      return result(item, "unsupported", routeHold.message);
     }
     const recommendation = recommendPermission(request as PermissionRequestLike);
     if (!recommendation.supported || recommendation.response === null) {
@@ -156,7 +198,7 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
 
   return {
     async read(): Promise<PendingQuestions> {
-      return { items: pendingQuestionItems(await liveAgents(client)) };
+      return { items: pendingQuestionItems(await liveAgents(client), { goalsRead: goalsState() }) };
     },
     async accept(input: AcceptQuestionsInput): Promise<{ results: SessionQuestionResult[] }> {
       const seen = new Set<string>();
@@ -174,8 +216,13 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
   };
 }
 
-export function contributeSessionQuestions(server: PluginServerContext) {
+export function contributeSessionQuestions(server: PluginServerContext, authority?: PaseoHomeAuthority) {
   const uncertain = new Set<string>();
-  server.handle(readPendingQuestions, (_input, { paseo }) => createSessionQuestionsService(paseo, { uncertain }).read());
-  server.handle(acceptPendingQuestions, (input, { paseo }) => createSessionQuestionsService(paseo, { uncertain }).accept(input));
+  const startup = authority ?? resolvePaseoHomeAuthority();
+  const trustedHome = startup.status === "trusted" ? startup.home : null;
+  const readGoals = (): ScopedGoalRead => trustedHome
+    ? readScopedGoalPoliciesAtTrustedHome(trustedHome, Date.now())
+    : { status: "invalid", goals: [] };
+  server.handle(readPendingQuestions, (_input, { paseo }) => createSessionQuestionsService(paseo, { uncertain, readGoals }).read());
+  server.handle(acceptPendingQuestions, (input, { paseo }) => createSessionQuestionsService(paseo, { uncertain, readGoals }).accept(input));
 }

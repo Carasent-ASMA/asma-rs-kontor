@@ -3,17 +3,23 @@
 // 1. Plan the project's session prompts, writing nothing: classify packs/session-prompts.yml (absent, the shipped
 //    default, an unchanged earlier default or custom content), validate what would be activated, verify the retained
 //    activation and check the Paseo project bindings. Any refusal stops here: nothing is installed or changed.
-// 2. Install the plugin through the supported path, `paseo plugin install <this plugin> --json --home <home>`.
+// 2. Install the plugin through the supported path, `paseo plugin install <this plugin> --json --home <home>`. Paseo
+//    refuses a second install of a configured id, so a kontor plugin already configured from this same directory is
+//    upgraded with `paseo plugin reload kontor`, and one configured from another directory refuses in step 1. Either
+//    answer counts only when it reports the kontor plugin running without an error: Paseo can return a plugin that did
+//    not start in otherwise successful JSON.
 // 3. Apply the plan: create the file, or refresh an unchanged earlier default; activate shipped content, or custom
 //    content only at the --revision its preview printed; bind the Paseo projects. Custom files are never rewritten.
 // Repeat it on every upgrade. Prints one JSON document; exit 0 done, 1 refused or failed, 2 usage.
 import { execFile } from "node:child_process";
+import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, promisify } from "node:util";
 
 const here = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ID = "kontor";
 const USAGE = `usage: install.mjs --config-dir DIR --paseo-project ID... [--revision SHA] [--paseo-home DIR] [--paseo-command CMD]
   Installs or upgrades the Kontor Paseo plugin and sets up the selected folder's session prompts for its project.
   --config-dir     the project's selected config folder (default $KONTOR_CONFIG_DIR)
@@ -41,21 +47,37 @@ export async function main(argv, env = process.env) {
   try { plan = await prompts.planSetup(root, defaults.DEFAULT_SESSION_PROMPTS_YAML, input, defaults.PREVIOUS_DEFAULT_REVISIONS); }
   catch (error) { return failed("plan", error, prompts, "Nothing was installed or changed."); }
   const { text: _text, ...planned } = plan;
-  const command = values["paseo-command"] ?? "paseo";
-  let installed;
+  const command = values["paseo-command"] ?? "paseo", pluginDir = resolve(here, "..");
+  const paseo = async (args) => JSON.parse((await promisify(execFile)(command, [...args, "--json", "--home", paseoHome], { timeout: 300_000, maxBuffer: 4 << 20 })).stdout);
+  let configured;
   try {
-    const { stdout } = await promisify(execFile)(command, ["plugin", "install", resolve(here, ".."), "--json", "--home", paseoHome], { timeout: 300_000, maxBuffer: 4 << 20 });
-    try { installed = JSON.parse(stdout); } catch { installed = stdout.trim(); }
+    const listed = await paseo(["plugin", "ls"]);
+    if (!Array.isArray(listed)) throw new Error("it did not return a list");
+    configured = listed.find((plugin) => plugin?.id === PLUGIN_ID) ?? null;
   } catch (error) {
-    return { code: 1, document: { ok: false, stage: "plugin-install", problem: `${command} plugin install failed: ${error instanceof Error ? error.message : String(error)}`,
+    return { code: 1, document: { ok: false, stage: "plan", problem: `${command} plugin ls failed: ${text(error)}`, note: "Nothing was installed or changed." } };
+  }
+  if (configured && !(await samePath(configured.path, pluginDir)))
+    return { code: 1, document: { ok: false, stage: "plan", problem: `the ${PLUGIN_ID} plugin is configured from ${configured.path}, not ${pluginDir}; run the installer of that directory, or remove that plugin first`,
+      note: "Nothing was installed or changed." } };
+  const step = configured ? ["plugin", "reload", PLUGIN_ID] : ["plugin", "install", pluginDir];
+  let installed;
+  try { installed = await paseo(step); } catch (error) {
+    return { code: 1, document: { ok: false, stage: "plugin-install", problem: `${command} ${step.slice(0, 2).join(" ")} failed: ${text(error)}`,
       note: "The session prompts were not changed.", plan: planned } };
   }
+  if (installed?.id !== PLUGIN_ID || installed.status !== "running" || installed.error)
+    return { code: 1, document: { ok: false, stage: "plugin-install", problem: `${command} ${step.slice(0, 2).join(" ")} reported the ${PLUGIN_ID} plugin as ${installed?.status ?? "missing"}${installed?.error ? `: ${installed.error}` : ""}, not running`,
+      note: "The session prompts were not changed.", plugin: installed, plan: planned } };
   try {
     return { code: 0, document: { ok: true, plugin: installed, session_prompts: await prompts.applySetup(root, plan) } };
   } catch (error) {
     return failed("session-prompts", error, prompts, "The plugin is installed; the project's session prompts were not changed past the step named. Rerun install.mjs.", { plugin: installed });
   }
 }
+
+const text = (error) => error instanceof Error ? error.message : String(error);
+const samePath = async (left, right) => typeof left === "string" && (await realpath(left).catch(() => resolve(left))) === (await realpath(right).catch(() => resolve(right)));
 
 function failed(stage, error, prompts, note, extra = {}) {
   if (!(error instanceof prompts.SessionPromptsError) && !(error && typeof error === "object" && "code" in error)) throw error;

@@ -237,6 +237,27 @@ const utf8 = (bytes: Buffer, what: string) => {
   return decoded;
 };
 const exists = (path: string) => lstat(path).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+/**
+ * A fixed `relative` path below `base`, refusing when a directory on the way (and `relative` itself for a `directory`)
+ * is a symlink or not a directory, so it never reads or writes outside `base`. `base` itself may be reached through
+ * symlinks: a config folder is chosen canonically and the state root belongs to the Paseo home. An absent directory
+ * ends the walk, because nothing below it exists yet; a creator checks again after creating it.
+ */
+async function inside(base: string, relative: string, what: string, directory = false): Promise<string> {
+  const parts = relative.split("/");
+  for (let end = 1; end <= parts.length - (directory ? 0 : 1); end++) {
+    const dir = parts.slice(0, end).join("/");
+    const info = await lstat(join(base, dir)).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : refuse(what, `${dir} cannot be read`));
+    if (!info) break;
+    if (!info.isDirectory()) refuse(what, `is reached through ${dir}, which must be a real directory in its folder, not a symlink or file`);
+  }
+  return join(base, relative);
+}
+/** Create a fixed owner-only directory below `base` and check the whole path again once it exists. */
+async function makeInside(base: string, relative: string, what: string): Promise<string> {
+  await mkdir(await inside(base, relative, what, true), { recursive: true, mode: 0o700 });
+  return inside(base, relative, what, true);
+}
 
 /** A canonical, existing config folder chosen by the caller. */
 export async function selectedFolder(configDir: string | undefined): Promise<string> {
@@ -273,9 +294,9 @@ export type SelectedProject = { key: string | null; domain: SelectedDomain | nul
  * operational domain through `project.team_pack` → `operational_domain` with its first role catalog's current codes.
  */
 export async function selectedProject(root: string): Promise<SelectedProject> {
-  const entryPath = join(root, "orchestration", "orchestration.yml");
-  if (!(await exists(entryPath))) return { key: null, domain: null, seats: null };
   const where = "orchestration/orchestration.yml";
+  const entryPath = await inside(root, where, where);
+  if (!(await exists(entryPath))) return { key: null, domain: null, seats: null };
   const entry = record((await yamlFile(entryPath, where)).value, where, [], ["schema_version", "fleet", "core_team", "project"]);
   const project = entry.project && typeof entry.project === "object" ? entry.project as Record<string, unknown> : {};
   const key = typeof project.key === "string" ? project.key : null;
@@ -356,7 +377,7 @@ async function replaceFile(path: string, bytes: string, mode: number): Promise<v
   try { await rename(temporary, path); } catch (error) { await rm(temporary, { force: true }); throw error; }
 }
 async function readSource(folder: string): Promise<string> {
-  return utf8(await readBounded(join(folder, SESSION_PROMPTS_SOURCE), MAX_SOURCE_BYTES, SESSION_PROMPTS_SOURCE), SESSION_PROMPTS_SOURCE);
+  return utf8(await readBounded(await inside(folder, SESSION_PROMPTS_SOURCE, SESSION_PROMPTS_SOURCE), MAX_SOURCE_BYTES, SESSION_PROMPTS_SOURCE), SESSION_PROMPTS_SOURCE);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -375,10 +396,11 @@ export type ActiveRecord = {
 };
 export type Binding = { schema_version: 1; paseo_project: string; project_key: string; bound_at: string };
 export const promptsRoot = (paseoHome: string) => join(paseoHome, SESSION_PROMPTS_STATE);
-const projectDir = (root: string, key: string) => join(root, "projects", key);
-const activePath = (dir: string) => join(dir, "active.json");
-const historyPath = (dir: string, revision: string) => join(dir, "history", `${revision}.yml`);
-const bindingPath = (root: string, paseoProject: string) => join(root, "bindings", `${sha256(paseoProject).slice(0, 32)}.json`);
+// Fixed paths below the state root; every read and write goes through `inside`, so none follows a symlinked directory.
+const historyDir = (key: string) => `projects/${key}/history`;
+const activePath = (key: string) => `projects/${key}/active.json`;
+const historyPath = (key: string, revision: string) => `${historyDir(key)}/${revision}.yml`;
+const bindingPath = (paseoProject: string) => `bindings/${sha256(paseoProject).slice(0, 32)}.json`;
 const timestamp = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value));
 
 function paseoProjectId(value: unknown, where = "--paseo-project"): string {
@@ -394,7 +416,7 @@ async function readJson(path: string, what: string): Promise<unknown | null> {
 
 export async function readActiveRecord(root: string, key: string): Promise<ActiveRecord | null> {
   const what = `projects/${key}/active.json`;
-  const value = await readJson(activePath(projectDir(root, key)), what);
+  const value = await readJson(await inside(root, activePath(key), what), what);
   if (value === null) return null;
   const item = record(value, what, ["schema_version", "project_key", "revision", "config_dir", "source", "previous_revision", "activated_at"]);
   if (item.schema_version !== 1 || item.project_key !== key || typeof item.revision !== "string" || !REVISION.test(item.revision)
@@ -408,7 +430,7 @@ export async function readActiveRecord(root: string, key: string): Promise<Activ
 /** The binding for one Paseo project, or null when that project is not bound. */
 export async function readBinding(root: string, paseoProject: string): Promise<Binding | null> {
   const what = `binding for ${paseoProject}`;
-  const value = await readJson(bindingPath(root, paseoProject), what);
+  const value = await readJson(await inside(root, bindingPath(paseoProject), what), what);
   if (value === null) return null;
   const item = record(value, what, ["schema_version", "paseo_project", "project_key", "bound_at"]);
   if (item.schema_version !== 1 || item.paseo_project !== paseoProject || typeof item.project_key !== "string"
@@ -419,7 +441,7 @@ export async function readBinding(root: string, paseoProject: string): Promise<B
 
 /** Every readable binding naming `key`; unreadable entries are reported, never guessed. */
 async function bindingsOf(root: string, key: string): Promise<{ paseo_projects: string[]; problems: string[] }> {
-  const names = await readdir(join(root, "bindings")).catch((error: NodeJS.ErrnoException) => {
+  const names = await readdir(await inside(root, "bindings", "bindings", true)).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return [] as string[];
     throw error;
   });
@@ -427,7 +449,7 @@ async function bindingsOf(root: string, key: string): Promise<{ paseo_projects: 
   for (const name of names.sort()) {
     if (!/^[0-9a-f]{32}\.json$/.test(name)) continue;
     try {
-      const item = record(await readJson(join(root, "bindings", name), `bindings/${name}`), `bindings/${name}`, ["schema_version", "paseo_project", "project_key", "bound_at"]);
+      const item = record(await readJson(await inside(root, `bindings/${name}`, `bindings/${name}`), `bindings/${name}`), `bindings/${name}`, ["schema_version", "paseo_project", "project_key", "bound_at"]);
       const id = paseoProjectId(item.paseo_project, `bindings/${name}`);
       const binding = await readBinding(root, id);
       if (binding?.project_key === key) found.push(id);
@@ -440,7 +462,7 @@ async function bindingsOf(root: string, key: string): Promise<{ paseo_projects: 
 export async function readRevision(root: string, key: string, revision: string): Promise<string> {
   if (!REVISION.test(revision)) refuse("revision", "must be a 64-character SHA-256");
   const what = `projects/${key} history ${revision.slice(0, 12)}`;
-  const textValue = utf8(await readBounded(historyPath(projectDir(root, key), revision), MAX_SOURCE_BYTES, what), what);
+  const textValue = utf8(await readBounded(await inside(root, historyPath(key, revision), what), MAX_SOURCE_BYTES, what), what);
   if (sha256(textValue) !== revision) refuse(what, "does not hash to its name");
   return textValue;
 }
@@ -476,8 +498,7 @@ export async function loadPromptCatalog(root: string, builtinText: string, paseo
     const binding = await readBinding(root, paseoProjectId(paseoProject, "Paseo project"));
     if (!binding) return catalog;
     catalog.projectKey = binding.project_key;
-    const dir = projectDir(root, binding.project_key);
-    const names = await readdir(join(dir, "history")).catch((error: NodeJS.ErrnoException) => {
+    const names = await readdir(await inside(root, historyDir(binding.project_key), "history", true)).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return [] as string[];
       throw error;
     });
@@ -509,9 +530,10 @@ async function withLock<T>(root: string, run: () => Promise<T>): Promise<T> {
   await handle.close();
   try { return await run(); } finally { await rm(lock, { force: true }); }
 }
-async function retain(dir: string, root: string, key: string, textValue: string): Promise<string> {
-  const revision = sha256(textValue), path = historyPath(dir, revision);
-  await mkdir(join(dir, "history"), { recursive: true, mode: 0o700 });
+async function retain(root: string, key: string, textValue: string): Promise<string> {
+  const revision = sha256(textValue);
+  await makeInside(root, historyDir(key), "history");
+  const path = await inside(root, historyPath(key, revision), "history");
   if (await exists(path)) {
     await readRevision(root, key, revision);
     return revision;
@@ -525,7 +547,7 @@ function fence(current: ActiveRecord | null, expected: string | undefined) {
     refuse("--expected-active", `the active revision is ${current?.revision ?? "none"}; read the status again before changing it`);
 }
 async function point(root: string, next: ActiveRecord): Promise<ActiveRecord> {
-  await replaceFile(activePath(projectDir(root, next.project_key)), `${JSON.stringify(next, null, 2)}\n`, 0o600);
+  await replaceFile(await inside(root, activePath(next.project_key), "activation"), `${JSON.stringify(next, null, 2)}\n`, 0o600);
   const readback = await readActiveRecord(root, next.project_key);
   if (!readback || !isDeepStrictEqual(readback, next)) return refuse("activation", "the pointer could not be read back");
   resolveSessionPrompts(await readRevision(root, next.project_key, readback.revision));
@@ -536,11 +558,11 @@ async function bindable(root: string, key: string, id: string): Promise<void> {
   if (other && other.project_key !== key) refuse(`--paseo-project ${id}`, `is bound to project ${other.project_key}; unbind it with that project's folder first`);
 }
 async function bind(root: string, key: string, paseoProjects: readonly string[], now: Date): Promise<void> {
-  await mkdir(join(root, "bindings"), { recursive: true, mode: 0o700 });
+  await makeInside(root, "bindings", "bindings");
   for (const id of paseoProjects) {
     if ((await readBinding(root, id))?.project_key === key) continue;
     const next: Binding = { schema_version: 1, paseo_project: id, project_key: key, bound_at: now.toISOString() };
-    await replaceFile(bindingPath(root, id), `${JSON.stringify(next, null, 2)}\n`, 0o600);
+    await replaceFile(await inside(root, bindingPath(id), `binding for ${id}`), `${JSON.stringify(next, null, 2)}\n`, 0o600);
     if (!isDeepStrictEqual(await readBinding(root, id), next)) refuse(`binding for ${id}`, "could not be read back");
   }
 }
@@ -563,14 +585,13 @@ export async function activate(root: string, input: ActivationInput) {
   const wanted = [...new Set((input.paseoProjects ?? []).map((id) => paseoProjectId(id)))];
   const now = input.now ?? new Date();
   return withLock(root, async () => {
-    const dir = projectDir(root, key);
     const current = await readActiveRecord(root, key);
     fence(current, input.expectedActive);
     for (const id of wanted) await bindable(root, key, id);
     const before = await bindingsOf(root, key);
     if (!before.paseo_projects.length && !wanted.length)
       refuse("--paseo-project", `name the Paseo project(s) whose new sessions use ${key}'s prompts`);
-    const revision = await retain(dir, root, key, textValue);
+    const revision = await retain(root, key, textValue);
     const active = await point(root, { schema_version: 1, project_key: key, revision, config_dir: folder, source: SESSION_PROMPTS_SOURCE,
       previous_revision: current?.revision ?? null, activated_at: now.toISOString() });
     await bind(root, key, wanted, now);
@@ -588,7 +609,7 @@ export async function rollback(root: string, builtinText: string, input: Activat
     fence(current, input.expectedActive);
     const textValue = input.revision === "builtin" ? builtinText : await readRevision(root, key, input.revision!);
     resolveSessionPrompts(textValue);
-    const revision = await retain(projectDir(root, key), root, key, textValue);
+    const revision = await retain(root, key, textValue);
     const active = await point(root, { schema_version: 1, project_key: key, revision, config_dir: folder, source: SESSION_PROMPTS_SOURCE,
       previous_revision: current?.revision ?? null, activated_at: (input.now ?? new Date()).toISOString() });
     return { active, ...(await bindingsOf(root, key)) };
@@ -605,7 +626,7 @@ export async function unbind(root: string, input: { configDir?: string; paseoPro
     const binding = await readBinding(root, id);
     if (!binding) refuse(`--paseo-project ${id}`, "is not bound");
     if (binding!.project_key !== key) refuse(`--paseo-project ${id}`, `is bound to project ${binding!.project_key}, not ${key}`);
-    await rm(bindingPath(root, id));
+    await rm(await inside(root, bindingPath(id), `binding for ${id}`));
     if (await readBinding(root, id)) refuse(`binding for ${id}`, "is still present");
     return { project_key: key, unbound: id, ...(await bindingsOf(root, key)) };
   });
@@ -647,7 +668,7 @@ export async function status(root: string, builtinText: string, input: { configD
     const key = projectKey(await selectedProject(folder));
     let active: ActiveRecord | null = null, problem: string | null = null;
     try { active = await readActiveRecord(root, key); } catch (error) { problem = message(error); }
-    const retained = (await readdir(join(projectDir(root, key), "history")).catch(() => [] as string[]))
+    const retained = (await readdir(await inside(root, historyDir(key), "history", true)).catch(() => [] as string[]))
       .filter((name) => REVISION.test(name.slice(0, -4)) && name.endsWith(".yml")).map((name) => name.slice(0, -4)).sort();
     let source: Record<string, unknown>;
     try {
@@ -711,7 +732,8 @@ export async function planSetup(root: string, builtinText: string, input: Activa
   const active = record?.revision ?? null;
   const builtin = sha256(builtinText);
   const shipped = (revision: string) => revision === builtin || previousDefaults.includes(revision);
-  const present = await exists(join(folder, SESSION_PROMPTS_SOURCE)) ? await readSource(folder) : null;
+  // Containment is checked even for an absent file: setup must not create it through a symlinked packs directory.
+  const present = await exists(await inside(folder, SESSION_PROMPTS_SOURCE, SESSION_PROMPTS_SOURCE)) ? await readSource(folder) : null;
   const sourceRevision = present === null ? null : sha256(present);
   const source: SetupSource = sourceRevision === null ? "absent" : sourceRevision === builtin ? "default"
     : previousDefaults.includes(sourceRevision) ? "previous-default" : "custom";
@@ -741,13 +763,17 @@ export async function planSetup(root: string, builtinText: string, input: Activa
 
 /** Apply a plan: write what it planned (create-only, or refresh only the exact earlier default), then activate or bind. */
 export async function applySetup(root: string, plan: SetupPlan, now = new Date()) {
-  const target = join(plan.folder, SESSION_PROMPTS_SOURCE);
+  // The plan was made before the plugin install: the folder must still be where it was, and its fixed paths inside it.
+  if (await realpath(plan.folder).catch(() => null) !== plan.folder) refuse("--config-dir", "moved after setup was planned; nothing was written");
   if (plan.write === "create") {
-    await mkdir(join(plan.folder, "packs"), { recursive: true });
-    const handle = await open(target, "wx", 0o644).catch(() => refuse(SESSION_PROMPTS_SOURCE, "appeared after setup was planned; nothing was overwritten"));
+    // Owner-only: the seed may carry role_prompts migrated from an owner-only operational domain.
+    await makeInside(plan.folder, "packs", SESSION_PROMPTS_SOURCE);
+    const target = await inside(plan.folder, SESSION_PROMPTS_SOURCE, SESSION_PROMPTS_SOURCE);
+    const handle = await open(target, "wx", 0o600).catch(() => refuse(SESSION_PROMPTS_SOURCE, "appeared after setup was planned; nothing was overwritten"));
     try { await handle.writeFile(plan.text!); await handle.sync(); } finally { await handle.close(); }
   } else if (plan.write === "refresh") {
     if (sha256(await readSource(plan.folder)) !== plan.source_revision) refuse(SESSION_PROMPTS_SOURCE, "changed after setup was planned; nothing was overwritten");
+    const target = await inside(plan.folder, SESSION_PROMPTS_SOURCE, SESSION_PROMPTS_SOURCE);
     await replaceFile(target, plan.text!, (await stat(target)).mode & 0o777);
   }
   const summary = { project_key: plan.project_key, source: plan.source, written: plan.write, revision: plan.revision, migrated: plan.migrated, pending: plan.pending };

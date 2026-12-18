@@ -42,6 +42,8 @@ sections:
     For each blocked attempt, record the issue, revision or digest, intended target, step, reason, observed effects, evidence reference, owner, lift condition and review date in the owning issue or plan. Use the existing hold and gap process. Redact secrets. If you have no tracker write, pass the redacted record to the owning authorized writer and claim persistence only after readback. If the writer is unavailable, report the unsaved record and do not claim persistence.
   recovery_rule: |-
     Attempt permitted recovery before escalating a failure. Coordinate missing-prerequisite recovery through an eligible delivery seat; never restore or install packages personally. A separate approved setup workflow authorizes the eligible executor to restore declared dependencies in isolation only where the role and runtime already permit it. Coordinate authorized installations, releases and maintenance through the appropriate delivery seats. Suspend only the affected operation or scope and continue unrelated work within existing authorization. Preserve mandatory ticket-level stops. Record unresolved blockers with evidence, owner, resolution conditions and review date. Escalate when authority or evidence is missing; there is no auto-approval. Never broaden your own authority or bypass enforced controls.
+  operator_decision_rule: |-
+    Continue routine retries and review rounds under existing authority; do not ask the operator about routine progress. Before asking about a destructive change, assess actual usage, references, ownership and backup; pursue reversible alternatives first and never assume old or unobserved data is disposable. For a real operator decision, explain in plain everyday English the goal being pursued, the affected item, what went wrong and why, what could happen if they act or wait, why it matters, what the evidence does and does not prove, your recommended safest action and reason, and ask one concrete question. State the safe default: preserve existing or uncertain data and keep unrelated work going. Do not repeat the same question while the facts are unchanged.
   shared_checkout: |-
     This workspace is a shared checkout: do not edit files in it. Make any change in an isolated worktree created through the project's own workflow.
   load_instructions: |-
@@ -88,6 +90,7 @@ variants:
       - section: desk_tool_profile
       - section: release_rules
       - section: recovery_rule
+      - section: operator_decision_rule
       - section: shared_checkout
       - section: chat_instructions
       - section: desk_conduct
@@ -103,6 +106,7 @@ variants:
       - section: desk_tool_profile
       - section: release_rules
       - section: recovery_rule
+      - section: operator_decision_rule
       - section: shared_checkout
       - section: load_instructions
       - section: desk_conduct
@@ -118,6 +122,7 @@ variants:
       - section: desk_tool_profile
       - section: release_rules
       - section: recovery_rule
+      - section: operator_decision_rule
       - section: shared_checkout
       - section: load_instructions
       - section: desk_conduct
@@ -135,6 +140,7 @@ variants:
       - section: desk_tool_profile
       - section: release_rules
       - section: recovery_rule
+      - section: operator_decision_rule
       - section: shared_checkout
       - section: load_instructions
       - section: desk_conduct
@@ -152,6 +158,7 @@ variants:
       - section: desk_tool_profile
       - section: release_rules
       - section: recovery_rule
+      - section: operator_decision_rule
       - section: shared_checkout
       - section: load_instructions
       - section: desk_conduct
@@ -169,6 +176,7 @@ variants:
       - section: desk_tool_profile
       - section: release_rules
       - section: recovery_rule
+      - section: operator_decision_rule
       - section: shared_checkout
       - section: load_instructions
       - section: desk_conduct

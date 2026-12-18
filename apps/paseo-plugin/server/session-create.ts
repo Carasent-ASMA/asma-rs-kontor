@@ -89,6 +89,9 @@ export function createSwitchProblem(file: string): string | null {
  */
 export const SCOPE_LABEL_RULE = "A session you create gets the labels of its own confirmed scope: epic=<KEY>, task=<KEY> when it works one task, role=<code>, and the orchestration label its owning workflow prescribes for that launch. Never copy yours or a sibling's; omit a key nothing confirms.";
 
+/** The operator decision rule every desk persona carries (ASMA-9560). The text lives in the shipped default; this copy is its regression oracle. */
+export const OPERATOR_DECISION_RULE = "Continue routine retries and review rounds under existing authority; do not ask the operator about routine progress. Before asking about a destructive change, assess actual usage, references, ownership and backup; pursue reversible alternatives first and never assume old or unobserved data is disposable. For a real operator decision, explain in plain everyday English the goal being pursued, the affected item, what went wrong and why, what could happen if they act or wait, why it matters, what the evidence does and does not prove, your recommended safest action and reason, and ask one concrete question. State the safe default: preserve existing or uncertain data and keep unrelated work going. Do not repeat the same question while the facts are unchanged.";
+
 const LAUNCH_NAMES: Record<PersonaKind, string> = {
   "lsa-project": "A project chat", "lsa-chat": "An Adam desk chat", "lsa-ad-hoc": "An ad hoc LSA", "lsa-ticket": "An LSA for a ticket",
   "lsa-bound": "An LSA for an epic", "tpm-ticket": "A TPM for a ticket", "tpm-bound": "A TPM for an epic",
@@ -109,13 +112,15 @@ export function installedPrompts(): PromptReader {
   return (paseoProject) => loadPromptCatalog(root, DEFAULT_SESSION_PROMPTS_YAML, paseoProject);
 }
 
-// Compiled revisions issued before the prompts became configuration (068d3869, ASMA-9552, ASMA-9520 and the
-// pre-ASMA-9520 revisions). Only their hashes are kept: a takeover reissues them as the compiled-in default.
+// Compiled revisions issued before the prompts became configuration (664a5e72 with ASMA-9560, 068d3869, ASMA-9552,
+// ASMA-9520 and the pre-ASMA-9520 revisions). Only their hashes are kept: a takeover reissues them as the compiled-in
+// default. The 664a5e72 lsa-chat and lsa-adhoc templates equal the shipped default; they are listed so that a later
+// default keeps them reissuable.
 const LEGACY_REVISIONS: Partial<Record<PersonaKind, readonly string[]>> = {
-  "lsa-chat": ["c7a9c7547e38", "1c0e8f6e6ee6", "6eec3c52d7f6"],
-  "lsa-ad-hoc": ["108802271652", "6897453290bd", "af322735f939"],
-  "lsa-bound": ["64700cb1a9f8", "810bab78621d", "a7fb22855cd9", "221f330876c5"],
-  "tpm-bound": ["496bf80c8f76", "85b625734f46", "c7fe2396c1ac", "f2dd71d1af35"],
+  "lsa-chat": ["7b53a381ef0b", "1a470872b7c7", "c7a9c7547e38", "1c0e8f6e6ee6", "6eec3c52d7f6"],
+  "lsa-ad-hoc": ["02a97a78d109", "d2c11a8d1fc4", "108802271652", "6897453290bd", "af322735f939"],
+  "lsa-bound": ["45f06ec082fe", "64700cb1a9f8", "810bab78621d", "a7fb22855cd9", "221f330876c5"],
+  "tpm-bound": ["98c59773a1f2", "496bf80c8f76", "85b625734f46", "c7fe2396c1ac", "f2dd71d1af35"],
 };
 /** A project chat grants no desk authority and is never issued again by takeover. */
 const REISSUABLE = KINDS.filter((kind) => kind !== "lsa-project");
@@ -156,11 +161,12 @@ export function effectivePersonaVersion(label: string, catalog: PromptCatalog = 
 }
 /**
  * Exact lsa-ad-hoc revisions that could have issued a verified chained ADAM successor under an earlier or
- * current host. The prior ASMA-9552 host issued 108802271652 and the prior ASMA-9520 host issued
- * 6897453290bd (both supported and bootstrap); pre-ASMA-9520 af322735f939 predates the chain rule and is
- * deliberately not accepted. Current revisions, compiled or activated for this project, stay eligible.
+ * current host. The 664a5e72 host issued 02a97a78d109, the 068d3869 host issued d2c11a8d1fc4, the prior
+ * ASMA-9552 host issued 108802271652 and the prior ASMA-9520 host issued 6897453290bd (all supported and
+ * bootstrap); pre-ASMA-9520 af322735f939 predates the chain rule and is deliberately not accepted. Current
+ * revisions, compiled or activated for this project, stay eligible.
  */
-const ADAM_LINEAGE_ISSUER_REVISIONS = ["108802271652", "6897453290bd"] as const;
+const ADAM_LINEAGE_ISSUER_REVISIONS = ["02a97a78d109", "d2c11a8d1fc4", "108802271652", "6897453290bd"] as const;
 export function adamLineagePersona(label: string, catalog: PromptCatalog = BUILTIN, pin?: string): boolean {
   const known = issuedPersona(label, pin, catalog);
   if (!known || known.kind !== "lsa-ad-hoc") return false;

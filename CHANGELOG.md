@@ -16,6 +16,15 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   automatically. Custom content is never rewritten and needs its reviewed
   `--revision`. Running `paseo plugin install` alone leaves Paseo projects
   unbound, and they use the compiled-in default (ASMA-9561).
+- The compiled-in default carries the ASMA-9560 operator decision rule in every
+  desk role card. Desk-chat and ad hoc labels keep the 664a5e72 revisions;
+  ticket and epic sessions started under 664a5e72 or earlier are reissued as
+  the current default on takeover (ASMA-9561).
+- `install.mjs` reloads a `kontor` plugin already configured from its own
+  directory and refuses one configured from another directory. It completes
+  only when Paseo reports the plugin as running. It refuses symlinked `packs/`,
+  `orchestration/` and state directories, and creates the prompts file
+  owner-only (ASMA-9561).
 - The compiled-in default is project-neutral. Its ticket and epic role cards
   say "Tracker duty" where they said "Jira duty". A project that needs its own
   wording activates its own revision.
