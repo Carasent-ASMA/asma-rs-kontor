@@ -1273,20 +1273,26 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   its owning workflow prescribes, while reserving `kontor.*` labels and the
   lead's own labels and title. Every lead prompt also carries the release
   coordination boundary: coordinate authorized releases through the assigned
-  delivery SWE; lead status gives no installation authority; keep tracker and
-  runtime access read-only unless the owning workflow grants a specific write;
-  do not install packages or Git hooks yourself or change scheduler state; and
-  when a release stops, record the failed step, evidence, owner, lift
-  condition and review date, resuming only the affected step after confirming
-  the condition. It also states that an existing authorized release operation
-  must support the requested action, approval must be independently verified,
-  missing authority is logged and never assumed, PR desk work including fixes
-  remains read-only for installation, and policy instructions grant no runtime
+  delivery SWE; lead status gives no installation authority; no release grant
+  authorizes scheduler changes; and when a release stops, record the failed
+  step, evidence, owner, lift condition and review date, resuming only the
+  affected step after confirming the condition. The existing tool profile
+  keeps tracker and runtime access read-only unless the owning workflow grants
+  a specific write, and keeps package, hook and scheduler writes prohibited.
+  Lead role cards keep tracker writes conditional on owning-workflow
+  authorization and leave separately governed scheduler duties with their
+  owning workflow outside any release grant.
+  It also states that an existing authorized release operation must support
+  the requested action, approval must be independently verified, missing
+  authority is logged and never assumed, PR desk work including fixes remains
+  read-only for installation, and policy instructions grant no runtime
   permission. For each blocked attempt it carries the actionable refusal record
   (issue, revision or digest, intended target, step, reason, observed effects,
   evidence reference, owner, lift condition and review date) through the
-  existing hold and gap process, with secrets redacted and an unpersisted
-  record reported as unsaved. This is prompt policy only; it enables no
+  existing hold and gap process, with secrets redacted; a seat with no tracker
+  write passes the redacted record to the owning authorized writer and claims
+  persistence only after readback, and an unpersisted record is reported as
+  unsaved. This is prompt policy only; it enables no
   installation permission or runtime guard. The persona goes in the system
   prompt for Claude and Codex. For every other provider it is sent as one
   labelled bootstrap prompt with no task; its `persona` label carries

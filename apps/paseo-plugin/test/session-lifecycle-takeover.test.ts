@@ -2164,6 +2164,8 @@ describe("PR506 review rework", () => {
     expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
     expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
     expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
+    expect(config.systemPrompt).toContain("No release grant authorizes scheduler changes.");
+    expect(config.systemPrompt).toContain("No package installs, hook installs or scheduler writes.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(h.agents.get(predecessor.id)!.archivedAt).not.toBeNull();
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
@@ -3657,6 +3659,154 @@ describe("created and promoted lead refresh under supported takeover", () => {
     patch(value);
     await writeFile(path, JSON.stringify(value));
   }
+  const PRIOR_ASMA_9520_ADHOC = "kontor-lsa-adhoc@6897453290bd";
+  const PRE_ASMA_9520_ADHOC = "kontor-lsa-adhoc@af322735f939";
+  /** Rewrite the exact issued artifacts of a just-completed first takeover to the prior ASMA-9520 host's revision. */
+  async function asPriorHostAdamSuccessor(first: FirstAdam, persona = PRIOR_ASMA_9520_ADHOC) {
+    const successorId = first.successor.id, requestId = first.firstReview.successor!.requestId;
+    const successor = first.h.agents.get(successorId)!;
+    first.h.agents.set(successorId, { ...successor, labels: { ...successor.labels, persona } });
+    await patchJsonFile(join(first.h.createRoot, `${requestId}.json`), (value) => {
+      value.request.labels.persona = persona;
+    });
+    await patchJsonFile(chainReviewPath(first), (value) => {
+      value.pinned.spec.labels.persona = persona;
+      if (value.review.successor) value.review.successor.persona = persona;
+      value.review.digest = hash(JSON.stringify([value.nonce, value.review.reviewId, value.review.revision, value.review.agentId, value.pinned]));
+    });
+    const promotionDir = join(first.h.createRoot, "promotion-v1");
+    let names: string[] = [];
+    try { names = await readdir(promotionDir); } catch {}
+    for (const name of names.filter((entry) => entry.endsWith(".json"))) {
+      const path = join(promotionDir, name);
+      const record = JSON.parse(await readFile(path, "utf8"));
+      if (record.agentId !== successorId || record.state !== "promoted") continue;
+      record.persona = { issued: persona, effective: persona };
+      record.logical.bindingRevision = hash(JSON.stringify({ agentId: record.agentId, epic: record.epic, persona, native: record.native }));
+      await writeFile(path, JSON.stringify(promotionRecordSchema.parse(record)));
+    }
+    return first.h.agents.get(successorId)!;
+  }
+
+  it.each([
+    { bound: false, persona: PRIOR_ASMA_9520_ADHOC },
+    { bound: true, persona: PRIOR_ASMA_9520_ADHOC },
+    { bound: false, persona: "kontor-lsa-adhoc+bootstrap@6897453290bd" },
+  ])("continues a prior-host ASMA-9520 ADAM successor after a candidate host update (bound=$bound, persona=$persona)", async ({ bound, persona }) => {
+    const keyedTitle = "LSA • ASMA-100 • Route review";
+    const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM",
+      ...(bound ? { liveLabels: { epic: "ASMA-100", "title.auto": keyedTitle } } : {}) });
+    const prior = await asPriorHostAdamSuccessor(first, persona);
+    expect(prior.labels?.persona).toBe(persona);
+    const effectsBefore = [first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length];
+    const updated = createTakeoverService(first.h.client as never, first.h.root, first.h.deps);
+    const review = await updated.review({ agentId: prior.id, bindingKey: KEY });
+    expect(review.state, review.message).toBe("ready");
+    expect(review.digest).not.toBeNull();
+    expect(review.successor?.persona).toBe(personaVersion("lsa-ad-hoc", true));
+    expect([first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length]).toEqual(effectsBefore);
+    expect(await first.h.fence()).toEqual([]);
+    const applied = await updated.apply({ reviewId: review.reviewId, revision: review.revision, digest: review.digest! });
+    expect(applied, applied.message).toMatchObject({ state: "succeeded", phase: "done" });
+    const next = [...first.h.agents.values()].find((entry) => ![first.predecessor.id, prior.id].includes(entry.id))!;
+    expect(next.labels).toMatchObject({ role: "LSA", persona: personaVersion("lsa-ad-hoc", true),
+      "takeover.predecessor": prior.id, ...(bound ? { epic: "ASMA-100", "title.auto": keyedTitle } : {}) });
+    if (!bound) expect(next.labels).not.toHaveProperty("epic");
+    const prompt = (first.h.effects.create.at(-1)!.config as { systemPrompt?: string }).systemPrompt!;
+    expect(prompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(prompt).toContain("No release grant authorizes scheduler changes.");
+    if (bound) {
+      expect(await discoverCanonical(first.h.client as never, first.h.createRoot, "ASMA-100")).toMatchObject({ kind: "one", agent: { id: next.id } });
+      const promotionDir = join(first.h.createRoot, "promotion-v1");
+      const records = await Promise.all((await readdir(promotionDir)).filter((name) => name.endsWith(".json"))
+        .map(async (name) => JSON.parse(await readFile(join(promotionDir, name), "utf8"))));
+      expect(records.some((record) => record.agentId === next.id && record.epic === "ASMA-100" && record.state === "promoted"
+        && record.persona?.effective === personaVersion("lsa-ad-hoc", true))).toBe(true);
+    }
+    expect([first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length])
+      .toEqual([effectsBefore[0]! + 1, effectsBefore[1]! + 1, effectsBefore[2]! + 1]);
+    expect(await first.h.fence()).toEqual([]);
+  });
+
+  it.each([false, true])("continues a mixed-version ADAM chain across a prior-host successor (bound=%s)", async (bound) => {
+    const keyedTitle = "LSA • ASMA-100 • Route review";
+    const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM",
+      ...(bound ? { liveLabels: { epic: "ASMA-100", "title.auto": keyedTitle } } : {}) });
+    const prior = await asPriorHostAdamSuccessor(first);
+    const updated = createTakeoverService(first.h.client as never, first.h.root, first.h.deps);
+    const review = await updated.review({ agentId: prior.id, bindingKey: KEY });
+    expect(review.state, review.message).toBe("ready");
+    const applied = await updated.apply({ reviewId: review.reviewId, revision: review.revision, digest: review.digest! });
+    expect(applied, applied.message).toMatchObject({ state: "succeeded", phase: "done" });
+    const middle = [...first.h.agents.values()].find((entry) => ![first.predecessor.id, prior.id].includes(entry.id))!;
+    expect(middle.labels?.persona).toBe(personaVersion("lsa-ad-hoc", true));
+    const thirdReview = await updated.review({ agentId: middle.id, bindingKey: KEY });
+    expect(thirdReview.state, thirdReview.message).toBe("ready");
+    const third = await updated.apply({ reviewId: thirdReview.reviewId, revision: thirdReview.revision, digest: thirdReview.digest! });
+    expect(third, third.message).toMatchObject({ state: "succeeded", phase: "done" });
+    const latest = [...first.h.agents.values()].find((entry) => ![first.predecessor.id, prior.id, middle.id].includes(entry.id))!;
+    expect(latest.labels).toMatchObject({ role: "LSA", persona: personaVersion("lsa-ad-hoc", true),
+      "takeover.predecessor": middle.id, ...(bound ? { epic: "ASMA-100", "title.auto": keyedTitle } : {}) });
+    if (bound) {
+      expect(await discoverCanonical(first.h.client as never, first.h.createRoot, "ASMA-100")).toMatchObject({ kind: "one", agent: { id: latest.id } });
+    }
+    expect([first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length]).toEqual([3, 3, 3]);
+    expect(await first.h.fence()).toEqual([]);
+  });
+
+  it.each([
+    PRE_ASMA_9520_ADHOC,
+    "kontor-lsa-adhoc+bootstrap@af322735f939",
+  ])("refuses a pre-ASMA-9520 ADAM successor label even with copied chain receipts (%s)", async (persona) => {
+    const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM" });
+    const prior = await asPriorHostAdamSuccessor(first, persona);
+    const before = [first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length];
+    const updated = createTakeoverService(first.h.client as never, first.h.root, first.h.deps);
+    const review = await updated.review({ agentId: prior.id, bindingKey: KEY });
+    expect(review.state, review.message).toBe("refused");
+    expect(review.digest).toBeNull();
+    expect([first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length]).toEqual(before);
+    expect(await first.h.fence()).toEqual([]);
+  });
+
+  it.each([
+    ["crossed lsa-chat identity", "kontor-lsa-chat@6897453290bd"],
+    ["crossed bootstrap identity", "kontor-lsa-chat+bootstrap@6897453290bd"],
+    ["unknown identity", "kontor-lsa-adhoc@000000000000"],
+  ])("refuses a prior-host ADAM successor with %s before effects", async (_name, persona) => {
+    const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM" });
+    const prior = await asPriorHostAdamSuccessor(first, persona);
+    const before = [first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length];
+    const updated = createTakeoverService(first.h.client as never, first.h.root, first.h.deps);
+    const review = await updated.review({ agentId: prior.id, bindingKey: KEY });
+    expect(review.state, review.message).toBe("refused");
+    expect(review.digest).toBeNull();
+    expect([first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length]).toEqual(before);
+    expect(await first.h.fence()).toEqual([]);
+  });
+
+  it.each([
+    "kontor-lsa-adhoc@6897453290bd",
+    "kontor-lsa-adhoc+bootstrap@6897453290bd",
+  ])("refuses an unverified prior ASMA-9520 lsa-ad-hoc lead in ADAM (%s) before effects", async (persona) => {
+    const requestId = randomUUID(), title = originalTitle;
+    const labels = { role: "LSA", "title.auto": title, persona, "create.request": requestId };
+    const predecessor = agent("agent-prior", { title, status: "idle", provider: "claude", model: "opus", labels });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "ADAM", title: null }, targetProvider: "claude" });
+    await makeDirectory(h.createRoot, { recursive: true });
+    await writeFile(join(h.createRoot, `${requestId}.json`), JSON.stringify({
+      request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels, provider: "claude", model: "opus", effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+      outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Created and verified", differences: [], persona: "supported", checkedAt: "2026-10-25T08:00:00Z" },
+    }));
+    const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+    const review = await h.ready(predecessor.id);
+    expect(review.state, review.message).toBe("refused");
+    expect(review.digest).toBeNull();
+    expect(review.message).toMatch(/historical ADAM placement cannot continue/i);
+    expect(review.message).toMatch(/nothing was retired/i);
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
+    expect(await h.fence()).toEqual([]);
+  });
 
   it("continues a verified c978 ADAM chain through repeated takeovers with trusted prompts and no stale prohibition", async () => {
     const { h, predecessor, successor, firstReview } = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM" });
@@ -3788,7 +3938,7 @@ describe("created and promoted lead refresh under supported takeover", () => {
     expect(await h.fence()).toEqual([]);
   });
 
-  it.each<[string, (first: FirstAdam) => Promise<void>]>([
+  const lineageFailureMutations: [string, (first: FirstAdam) => Promise<void>][] = [
     ["the successor marker is missing", async (first) => { await rm(chainMarkerPath(first), { force: true }); }],
     ["the successor marker is not settled", async (first) => { await patchJsonFile(chainMarkerPath(first), (value) => { value.state = "created"; }); }],
     ["the successor marker names another successor", async (first) => { await patchJsonFile(chainMarkerPath(first), (value) => { value.successorAgentId = "agent-other"; }); }],
@@ -3797,6 +3947,10 @@ describe("created and promoted lead refresh under supported takeover", () => {
     ["the review receipt digest is forged", async (first) => { await patchJsonFile(chainReviewPath(first), (value) => { value.review.digest = "f".repeat(64); }); }],
     ["the review receipt pinned placement is forged", async (first) => { await patchJsonFile(chainReviewPath(first), (value) => {
       value.pinned.spec.cwd = "/fixtures/elsewhere";
+      value.review.digest = hash(JSON.stringify([value.nonce, value.review.reviewId, value.review.revision, value.review.agentId, value.pinned]));
+    }); }],
+    ["the review receipt names another successor placement", async (first) => { await patchJsonFile(chainReviewPath(first), (value) => {
+      value.pinned.spec.workspaceId = "wks-other";
       value.review.digest = hash(JSON.stringify([value.nonce, value.review.reviewId, value.review.revision, value.review.agentId, value.pinned]));
     }); }],
     ["the operation receipt is missing", async (first) => { await rm(chainOperationPath(first), { force: true }); }],
@@ -3810,20 +3964,24 @@ describe("created and promoted lead refresh under supported takeover", () => {
     ["the historical root session moved workspace", async (first) => { const root = first.h.agents.get(first.predecessor.id)!; first.h.agents.set(root.id, { ...root, workspaceId: "wks-other" }); }],
     ["the historical root session carries a tampered protected label", async (first) => { const root = first.h.agents.get(first.predecessor.id)!; first.h.agents.set(root.id, { ...root, labels: { ...root.labels, task: "ASMA-999" } }); }],
     ["the historical root session forges a keyed self-promotion without a binding", async (first) => { const root = first.h.agents.get(first.predecessor.id)!; first.h.agents.set(root.id, { ...root, labels: { ...root.labels, epic: "ASMA-999", "title.auto": "LSA • ASMA-999 • Route review" } }); }],
-  ])("refuses the second ADAM takeover with zero effects when %s", async (_name, mutate) => {
-    const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM" });
-    await mutate(first);
-    const before = [first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length];
-    const review = await first.h.ready(first.successor.id);
-    expect(review.state, review.message).toBe("refused");
-    expect(review.digest).toBeNull();
-    expect(review.message).toMatch(/historical ADAM placement cannot continue/i);
-    expect(review.message).toMatch(/Reconcile the verified upgrade chain/i);
-    expect(review.message).toMatch(/or start a fresh lead through New session/i);
-    expect(review.message).toMatch(/nothing was retired/i);
-    expect([first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length]).toEqual(before);
-    expect(await first.h.fence()).toEqual([]);
-  });
+  ];
+  for (const priorHost of [false, true]) {
+    it.each(lineageFailureMutations)(`refuses the second ADAM takeover with zero effects when %s (${priorHost ? "prior-host" : "current"} successor)`, async (_name, mutate) => {
+      const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM" });
+      if (priorHost) await asPriorHostAdamSuccessor(first);
+      await mutate(first);
+      const before = [first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length];
+      const review = await first.h.ready(first.successor.id);
+      expect(review.state, review.message).toBe("refused");
+      expect(review.digest).toBeNull();
+      expect(review.message).toMatch(/historical ADAM placement cannot continue/i);
+      expect(review.message).toMatch(/Reconcile the verified upgrade chain/i);
+      expect(review.message).toMatch(/or start a fresh lead through New session/i);
+      expect(review.message).toMatch(/nothing was retired/i);
+      expect([first.h.effects.archive.length, first.h.effects.create.length, first.h.effects.send.length]).toEqual(before);
+      expect(await first.h.fence()).toEqual([]);
+    });
+  }
 
   it("requires the historical root self-promotion binding receipt to continue a bound c978 ADAM chain", async () => {
     const keyedTitle = "LSA • ASMA-100 • Route review";
@@ -3863,39 +4021,43 @@ describe("created and promoted lead refresh under supported takeover", () => {
 
   it("requires current authoritative promoted ownership to continue a bound c978 ADAM chain", async () => {
     const keyedTitle = "LSA • ASMA-100 • Route review";
-    for (const state of ["missing", "competing", "drifted"] as const) {
-      const { h, successor } = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM",
-        liveLabels: { epic: "ASMA-100", "title.auto": keyedTitle } });
-      if (state === "missing") {
-        const dir = join(h.createRoot, "promotion-v1");
-        for (const name of await readdir(dir)) {
-          const path = join(dir, name);
-          const record = JSON.parse(await readFile(path, "utf8"));
-          if (record.agentId === successor.id) await rm(path);
-        }
-      } else if (state === "competing") {
-        h.agents.set("agent-rival", agent("agent-rival", { title: keyedTitle, status: "idle", provider: "claude", model: "opus",
-          labels: { role: "LSA", epic: "ASMA-100", "title.auto": keyedTitle, persona: personaVersion("lsa-ad-hoc", true), "create.request": randomUUID() } }));
-      } else {
-        const dir = join(h.createRoot, "promotion-v1");
-        for (const name of await readdir(dir)) {
-          const path = join(dir, name);
-          const record = JSON.parse(await readFile(path, "utf8"));
-          if (record.agentId === successor.id) {
-            record.persona.effective = "kontor-lsa-adhoc@000000000000";
-            await writeFile(path, JSON.stringify(record));
+    for (const priorHost of [false, true]) {
+      for (const state of ["missing", "competing", "drifted"] as const) {
+        const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM",
+          liveLabels: { epic: "ASMA-100", "title.auto": keyedTitle } });
+        if (priorHost) await asPriorHostAdamSuccessor(first);
+        const { h, successor } = first;
+        if (state === "missing") {
+          const dir = join(h.createRoot, "promotion-v1");
+          for (const name of await readdir(dir)) {
+            const path = join(dir, name);
+            const record = JSON.parse(await readFile(path, "utf8"));
+            if (record.agentId === successor.id) await rm(path);
+          }
+        } else if (state === "competing") {
+          h.agents.set("agent-rival", agent("agent-rival", { title: keyedTitle, status: "idle", provider: "claude", model: "opus",
+            labels: { role: "LSA", epic: "ASMA-100", "title.auto": keyedTitle, persona: personaVersion("lsa-ad-hoc", true), "create.request": randomUUID() } }));
+        } else {
+          const dir = join(h.createRoot, "promotion-v1");
+          for (const name of await readdir(dir)) {
+            const path = join(dir, name);
+            const record = JSON.parse(await readFile(path, "utf8"));
+            if (record.agentId === successor.id) {
+              record.persona.effective = "kontor-lsa-adhoc@000000000000";
+              await writeFile(path, JSON.stringify(record));
+            }
           }
         }
+        const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
+        const review = await h.ready(successor.id);
+        expect(review.state, `${priorHost ? "prior-host" : "current"}/${state}: ${review.message}`).toBe(state === "drifted" ? "unknown" : "refused");
+        expect(review.digest).toBeNull();
+        expect(review.message).toMatch(/authoritative promoted canonical binding|not exclusively established|native owner/i);
+        expect(review.message).toMatch(/reconcile canonical ownership/i);
+        expect(review.message).toMatch(/nothing was retired/i);
+        expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
+        expect(await h.fence()).toEqual([]);
       }
-      const before = [h.effects.archive.length, h.effects.create.length, h.effects.send.length];
-      const review = await h.ready(successor.id);
-      expect(review.state, `${state}: ${review.message}`).toBe(state === "drifted" ? "unknown" : "refused");
-      expect(review.digest).toBeNull();
-      expect(review.message).toMatch(/authoritative promoted canonical binding|not exclusively established|native owner/i);
-      expect(review.message).toMatch(/reconcile canonical ownership/i);
-      expect(review.message).toMatch(/nothing was retired/i);
-      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual(before);
-      expect(await h.fence()).toEqual([]);
     }
   });
 

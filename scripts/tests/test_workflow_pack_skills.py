@@ -1791,12 +1791,48 @@ REFUSAL_FIELDS = (
 LEAD_COORDINATION_PHRASES = (
     "Coordinate authorized releases through the assigned delivery SWE.",
     "Lead status gives no installation authority.",
-    "Keep tracker and runtime access read-only unless the owning workflow "
-    "grants a specific write.",
-    "Do not install packages or Git hooks yourself or change scheduler state.",
+    "No release grant authorizes scheduler changes.",
     "When a release stops, record the failed step, evidence, owner, lift "
     "condition and review date.",
     "Resume only the affected step after confirming the condition.",
+)
+
+ALLOWED_SWE_GRANT = (
+    "Only the delivery SWE assigned to the release may install or activate a "
+    "reviewed artifact when the operator explicitly authorizes that release "
+    "or an approved workflow grants that action."
+)
+TPM_TRACKER_SCOPE = (
+    "read tracker state and write through supported tracker operations only "
+    "when the owning workflow authorizes them; no direct runtime mutation "
+    "outside the supported surfaces; no package or hook installs."
+)
+ADAM_TRACKER_SCOPE = (
+    "coordination and supported tracker operations, writing tracker state only "
+    "when the owning workflow authorizes it; read-only on code and review "
+    "evidence; no package or hook installs."
+)
+SCHEDULER_SEPARATION = (
+    "Separately governed scheduler duties stay with their owning workflow "
+    "outside any release grant."
+)
+GRANT_ACTION_RE = re.compile(
+    r"\b(?:may|can|(?:is|are)\s+(?:authorized|allowed|permitted)\s+to)\s+"
+    r"(?:(?:also|directly|still|now)\s+)*(?:install|activate)\b",
+    re.IGNORECASE,
+)
+SCHEDULER_GRANT_RE = re.compile(
+    r"\b(?:may|can|(?:is|are)\s+(?:authorized|allowed|permitted)\s+to)\s+"
+    r"(?:(?:also|directly|still|now)\s+)*(?:change|write|modify|update|mutate|manage)\b[^.;\n]{0,80}\bscheduler\b",
+    re.IGNORECASE,
+)
+OLD_SCHEDULER_GRANT_PHRASES = (
+    "read and write through the supported scheduler or tracker operations",
+    "supported scheduler operations",
+)
+DENIAL_PREFIX_RE = re.compile(
+    r"\b(?:no|not|never|without|nor|neither)\b[^.;:\n]{0,60}$",
+    re.IGNORECASE,
 )
 
 DESK_INSTALLATION_BAN_PHRASES = (
@@ -1815,6 +1851,34 @@ def replace_phrase(text: str, phrase: str, replacement: str) -> str:
     if not pattern.search(text):
         raise AssertionError(f"text lacks mutation source: {phrase!r}")
     return pattern.sub(lambda _: replacement, text, count=1)
+
+
+def positive_grant_hits(text: str) -> list[str]:
+    """Return narrow modal install/activate grants, skipping explicit denials."""
+    hits: list[str] = []
+    for match in GRANT_ACTION_RE.finditer(text):
+        before = text[max(0, match.start() - 80) : match.start()]
+        clause = re.split(r"[.;:\n]", before)[-1]
+        if DENIAL_PREFIX_RE.search(clause):
+            continue
+        hits.append(match.group(0))
+    return hits
+
+
+def positive_scheduler_grant_hits(text: str) -> list[str]:
+    """Return narrow affirmative scheduler-write grants and old positive phrases."""
+    hits: list[str] = []
+    for match in SCHEDULER_GRANT_RE.finditer(text):
+        before = text[max(0, match.start() - 80) : match.start()]
+        clause = re.split(r"[.;:\n]", before)[-1]
+        if DENIAL_PREFIX_RE.search(clause):
+            continue
+        hits.append(match.group(0))
+    flat = normalized(text)
+    for phrase in OLD_SCHEDULER_GRANT_PHRASES:
+        if phrase in flat:
+            hits.append(phrase)
+    return hits
 
 
 def release_policy_errors(
@@ -1840,6 +1904,8 @@ def release_policy_errors(
     for phrase in (
         "Use the existing hold and gap process.",
         "Redact secrets.",
+        "A seat with no tracker write passes the redacted record to the owning "
+        "authorized writer and claims persistence only after readback.",
         "If the writer is unavailable, report the unsaved record and do not "
         "claim persistence.",
         "The common policy, a role card's instructions and the runtime's "
@@ -1861,29 +1927,80 @@ def release_policy_errors(
         if normalized(phrase) not in swe_flat:
             errors.append(f"SWE card lacks: {phrase}")
     for phrase in (
-        "As the PR desk fixer, work remains read-only for installation; the "
-        "release grant does not apply.",
+        "As the PR desk fixer, the release grant does not apply to "
+        "installation or activation.",
         "For each blocked attempt, record the issue, revision or digest, "
         "intended target, step, reason, observed effects, evidence reference, "
         "owner, lift condition and review date in the owning issue or plan",
+        "Because SWE has no tracker writes, pass the redacted record to the "
+        "owning authorized writer and claim persistence only after readback.",
+        "If the writer is unavailable, report the unsaved record without "
+        "claiming persistence.",
     ):
         if normalized(phrase) not in swe_flat:
             errors.append(f"SWE card lacks: {phrase}")
-    installing_cards = [
-        name
-        for name, body in records.items()
-        if re.search(r"\b(?:may|can|is authorized to)\s+install\b", normalized(body))
-    ]
-    if installing_cards != ["SWE"]:
+    allowed_hits = positive_grant_hits(ALLOWED_SWE_GRANT)
+    if positive_grant_hits(common) != allowed_hits:
         errors.append(
-            "only the assigned delivery SWE card may grant installation: "
-            + ", ".join(installing_cards)
+            "common tool boundary has an extra or missing install/activation "
+            "grant: " + ", ".join(positive_grant_hits(common))
         )
+    for name, body in records.items():
+        hits = positive_grant_hits(body)
+        if name == "SWE":
+            if hits != allowed_hits:
+                errors.append(
+                    "SWE card must carry only the scoped delivery SWE "
+                    "install/activation grant: " + ", ".join(hits)
+                )
+        elif hits:
+            errors.append(
+                f"{name} card grants unauthorized install/activation: "
+                + ", ".join(hits)
+            )
     for name in ("LSA", "TPM", "Adam"):
         body = normalized(records.get(name, ""))
         for phrase in LEAD_COORDINATION_PHRASES:
             if normalized(phrase) not in body:
                 errors.append(f"{name} card lacks lead coordination rule: {phrase}")
+        if "Do not install packages or Git hooks yourself or change scheduler state." in body:
+            errors.append(f"{name} card repeats the unscoped scheduler/install ban")
+    lsa_flat = normalized(records.get("LSA", ""))
+    for phrase in (
+        "read-only on tracker and runtime state unless the owning workflow grants a specific write",
+        "No package installs, no hook installs, no scheduler writes.",
+    ):
+        if phrase not in lsa_flat:
+            errors.append(f"LSA card lacks preserved restriction: {phrase}")
+    tpm_flat = normalized(records.get("TPM", ""))
+    adam_flat = normalized(records.get("Adam", ""))
+    for name, body, required in (
+        ("TPM", tpm_flat, TPM_TRACKER_SCOPE),
+        ("Adam", adam_flat, ADAM_TRACKER_SCOPE),
+    ):
+        if normalized(required) not in body:
+            errors.append(
+                f"{name} card lacks workflow-authorized tracker scope or adds a scheduler grant"
+            )
+        if normalized(SCHEDULER_SEPARATION) not in body:
+            errors.append(
+                f"{name} card lacks the separate owning-workflow scheduler reference"
+            )
+        if "Keep tracker and runtime access read-only unless the owning workflow grants a specific write." in body:
+            errors.append(f"{name} card repeats the blanket tracker/runtime restriction")
+    common_scheduler_hits = positive_scheduler_grant_hits(common)
+    if common_scheduler_hits:
+        errors.append(
+            "common tool boundary grants affirmative scheduler authority: "
+            + ", ".join(common_scheduler_hits)
+        )
+    for name, body in records.items():
+        hits = positive_scheduler_grant_hits(body)
+        if hits:
+            errors.append(
+                f"{name} card grants affirmative scheduler authority: "
+                + ", ".join(hits)
+            )
 
     pr_flat = normalized(pr_review)
     for phrase in (
@@ -1911,6 +2028,13 @@ def release_policy_errors(
     ):
         if normalized(phrase) not in desk_flat:
             errors.append(f"desk messages lack installation ban: {phrase}")
+    for label, text in (("PR review skill", pr_review), ("desk messages", desk_messages)):
+        hits = positive_grant_hits(text)
+        if hits:
+            errors.append(
+                f"{label} grants unauthorized install/activation: "
+                + ", ".join(hits)
+            )
     for heading in ("Every seat", "PR Adam", "Reviewer fragment", "JUDGE fragment", "SWE (fixer)"):
         if f"## {heading}" not in desk_messages:
             errors.append(f"desk messages lacks section: {heading}")
@@ -1923,6 +2047,10 @@ def release_policy_errors(
     ):
         body = desk_messages.split(f"## {section_name}", 1)[1].split("\n## ", 1)[0]
         body_flat = normalized(body)
+        if "never install or activate" not in body_flat.lower():
+            errors.append(
+                f"desk messages {section_name} lacks explicit install/activation refusal"
+            )
         if section_name in ("Every seat", "PR Adam"):
             if "read-only for installation" not in body_flat:
                 errors.append(f"desk messages {section_name} lacks read-only ban")
@@ -1939,6 +2067,46 @@ def release_policy_errors(
         "pr-review/references/desk-messages.md |"
     ) not in readme:
         errors.append("skills index lacks the release installation rule owner row")
+    return errors
+
+
+WORKFLOW_RELEASE_SUMMARY_PHRASES = (
+    "Installation is denied by default.",
+    ALLOWED_SWE_GRANT,
+    "PR desk work, including fixes, remains read-only for installation.",
+    "Never install Git hooks, alter the shared push guard or install missing "
+    "development dependencies under a release grant.",
+    "Redact secrets.",
+)
+
+
+def workflow_release_errors(workflow_docs: str, seat_cards: str) -> list[str]:
+    """Keep the WORKFLOW.md summary consistent with the authoritative common boundary."""
+    errors: list[str] = []
+    separator = '<a id="common-tool-boundary"></a>'
+    if separator not in seat_cards or "## Common tool boundary" not in seat_cards:
+        return ["seat-cards lacks the common tool boundary anchor and heading"]
+    common = seat_cards.split(separator, 1)[1].split("## Common tool boundary", 1)[1].split("\n## ", 1)[0]
+    common_flat = normalized(common)
+    docs_flat = normalized(workflow_docs)
+    for phrase in WORKFLOW_RELEASE_SUMMARY_PHRASES:
+        if normalized(phrase) not in common_flat:
+            errors.append(f"common tool boundary lacks workflow summary phrase: {phrase}")
+        if normalized(phrase) not in docs_flat:
+            errors.append(f"WORKFLOW.md release summary lacks: {phrase}")
+    for phrase in (
+        "No release grant authorizes scheduler changes.",
+        SCHEDULER_SEPARATION,
+    ):
+        if normalized(phrase) not in docs_flat:
+            errors.append(f"WORKFLOW.md release summary lacks: {phrase}")
+    allowed_hits = positive_grant_hits(ALLOWED_SWE_GRANT)
+    docs_hits = positive_grant_hits(workflow_docs)
+    if docs_hits != allowed_hits:
+        errors.append(
+            "WORKFLOW.md has an extra or missing install/activation grant: "
+            + ", ".join(docs_hits)
+        )
     return errors
 
 
@@ -1966,10 +2134,33 @@ class ReleaseInstallationPolicyTests(unittest.TestCase):
             in normalized(body)
         ]
         self.assertEqual(exception_cards, ["SWE"])
+        cards = {name: normalized(body) for name, body in records.items()}
         for name in ("LSA", "TPM", "Adam"):
-            body = normalized(records[name])
             for phrase in LEAD_COORDINATION_PHRASES:
-                self.assertIn(normalized(phrase), body)
+                self.assertIn(normalized(phrase), cards[name])
+        self.assertIn("No package installs, no hook installs, no scheduler writes.", cards["LSA"])
+        self.assertIn(
+            "read-only on tracker and runtime state unless the owning workflow grants a specific write",
+            cards["LSA"],
+        )
+        self.assertIn(normalized(TPM_TRACKER_SCOPE), cards["TPM"])
+        self.assertIn(normalized(ADAM_TRACKER_SCOPE), cards["Adam"])
+        for name in ("TPM", "Adam"):
+            self.assertIn("No release grant authorizes scheduler changes.", cards[name])
+            self.assertIn(normalized(SCHEDULER_SEPARATION), cards[name])
+            self.assertNotIn("supported scheduler operations", cards[name])
+            self.assertNotIn(
+                "read and write through the supported scheduler or tracker operations",
+                cards[name],
+            )
+            self.assertNotIn(
+                "Do not install packages or Git hooks yourself or change scheduler state.",
+                cards[name],
+            )
+            self.assertNotIn(
+                "Keep tracker and runtime access read-only unless the owning workflow grants a specific write.",
+                cards[name],
+            )
         self.assertIn("PR desk work, including fixes, remains read-only for installation.",
                       normalized(self.seat_cards))
 
@@ -1980,6 +2171,9 @@ class ReleaseInstallationPolicyTests(unittest.TestCase):
         self.assertIn("never applies to PR desk work, including fixes; a fixer stays read-only for installation", flat)
         self.assertIn("Every seat", self.desk_messages)
         self.assertIn("SWE (fixer)", self.desk_messages)
+        for section_name in ("Every seat", "PR Adam", "Reviewer fragment", "JUDGE fragment", "SWE (fixer)"):
+            body = self.desk_messages.split(f"## {section_name}", 1)[1].split("\n## ", 1)[0]
+            self.assertIn("never install or activate", normalized(body).lower(), section_name)
 
     def test_a_seeded_reversion_or_weakening_of_the_release_policy_is_detected(self) -> None:
         mutations = (
@@ -1990,9 +2184,15 @@ class ReleaseInstallationPolicyTests(unittest.TestCase):
             ("skip installed verification", "seat", "Verify the installed artifact and effective behavior afterward.", "Skip verification."),
             ("retry uncertain outcome blindly", "seat", "If an operation has an uncertain outcome, reconcile its recorded identity before any retry.", "Retry an uncertain operation immediately."),
             ("weaken lead authority", "seat", "Lead status gives no installation authority.", "Lead status authorizes installation."),
+            ("allow release scheduler change", "seat", "No release grant authorizes scheduler changes.", "A release grant authorizes scheduler changes."),
+            ("restore TPM scheduler write grant", "seat", TPM_TRACKER_SCOPE, "read and write through the supported scheduler or tracker operations; no direct runtime mutation outside the supported surfaces; no package or hook installs."),
+            ("restore Adam scheduler write grant", "seat", ADAM_TRACKER_SCOPE, "coordination and supported scheduler operations; read-only on code and review evidence; no package or hook installs."),
+            ("drop SWE record handoff", "seat", "Because SWE has no tracker writes, pass the redacted record to the owning authorized writer and claim persistence only after readback.", "Record it yourself without readback."),
             ("drop review date field", "seat", "Review date: <date, at most 30 days ahead>", "Date noted"),
             ("weaken PR review desk ban", "pr", "a fixer stays read-only for installation", "a fixer may install"),
+            ("drop PR desk activation refusal", "pr", "No desk seat may install or activate a reviewed artifact", "No desk seat may install a reviewed artifact"),
             ("weaken desk fixer ban", "desk", "As the PR desk fixer, work remains read-only for installation", "As the PR desk fixer, you may install"),
+            ("drop desk fixer activation refusal", "desk", "As the PR desk fixer, work remains read-only for installation: never install or activate a reviewed artifact", "As the PR desk fixer, work remains read-only for installation: never install a reviewed artifact"),
             ("drop skills index owner row", "readme", "| Release installation authority and common tool boundary |", "| Removed rule |"),
         )
         for label, target, old, new in mutations:
@@ -2020,6 +2220,271 @@ class ReleaseInstallationPolicyTests(unittest.TestCase):
         self.assertTrue(
             release_policy_errors(seat, self.pr_review, self.desk_messages, self.readme)
         )
+
+    def test_a_seeded_activation_only_grant_is_detected_without_flagging_denials(self) -> None:
+        heading = "## QA — Quality Assurance Engineer"
+        self.assertIn(heading, self.seat_cards)
+
+        def with_qa_sentence(sentence: str) -> str:
+            mutated = self.seat_cards.replace(heading, f"{heading}\n\n{sentence}", 1)
+            self.assertNotEqual(mutated, self.seat_cards)
+            return mutated
+
+        for sentence, action in (
+            ("QA may activate a reviewed artifact.", "may activate"),
+            ("QA may install a reviewed artifact.", "may install"),
+        ):
+            with self.subTest(grant=sentence):
+                errors = release_policy_errors(
+                    with_qa_sentence(sentence),
+                    self.pr_review,
+                    self.desk_messages,
+                    self.readme,
+                )
+                self.assertTrue(
+                    any(
+                        "QA card grants unauthorized install/activation" in error
+                        and action in error
+                        for error in errors
+                    ),
+                    errors,
+                )
+
+        for denial in (
+            "QA may not activate a reviewed artifact.",
+            "No QA seat may activate a reviewed artifact.",
+        ):
+            with self.subTest(denial=denial):
+                self.assertEqual(
+                    release_policy_errors(
+                        with_qa_sentence(denial),
+                        self.pr_review,
+                        self.desk_messages,
+                        self.readme,
+                    ),
+                    [],
+                )
+
+        fixer_phrase = "As the PR desk fixer, work remains read-only for installation"
+        desk = replace_phrase(
+            self.desk_messages,
+            fixer_phrase,
+            f"As the PR desk fixer, you may activate a reviewed artifact. {fixer_phrase}",
+        )
+        self.assertNotEqual(desk, self.desk_messages)
+        errors = release_policy_errors(self.seat_cards, self.pr_review, desk, self.readme)
+        self.assertTrue(
+            any(
+                "desk messages grants unauthorized install/activation" in error
+                and "may activate" in error
+                for error in errors
+            ),
+            errors,
+        )
+        denial_desk = replace_phrase(
+            self.desk_messages,
+            fixer_phrase,
+            f"As the PR desk fixer, you may not activate a reviewed artifact. {fixer_phrase}",
+        )
+        self.assertEqual(
+            release_policy_errors(self.seat_cards, self.pr_review, denial_desk, self.readme),
+            [],
+        )
+        pr = replace_phrase(
+            self.pr_review,
+            "a fixer stays read-only for installation",
+            "a fixer may activate a reviewed artifact and stays read-only for installation",
+        )
+        self.assertNotEqual(pr, self.pr_review)
+        errors = release_policy_errors(self.seat_cards, pr, self.desk_messages, self.readme)
+        self.assertTrue(
+            any(
+                "PR review skill grants unauthorized install/activation" in error
+                and "may activate" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+    def test_a_seeded_contradictory_extra_grant_in_swe_or_desk_text_is_detected(self) -> None:
+        swe_sentence = (
+            "As the PR desk fixer, the release grant does not apply to "
+            "installation or activation."
+        )
+        swe = replace_phrase(
+            self.seat_cards,
+            swe_sentence,
+            f"{swe_sentence} The delivery SWE may activate any reviewed artifact at any time.",
+        )
+        self.assertNotEqual(swe, self.seat_cards)
+        errors = release_policy_errors(swe, self.pr_review, self.desk_messages, self.readme)
+        self.assertTrue(
+            any(
+                "SWE card must carry only the scoped delivery SWE install/activation grant" in error
+                and "may activate" in error
+                for error in errors
+            ),
+            errors,
+        )
+        fixer_phrase = "As the PR desk fixer, work remains read-only for installation"
+        desk = replace_phrase(
+            self.desk_messages,
+            fixer_phrase,
+            f"As the PR desk fixer, a fixer may activate a reviewed artifact. {fixer_phrase}",
+        )
+        self.assertNotEqual(desk, self.desk_messages)
+        errors = release_policy_errors(self.seat_cards, self.pr_review, desk, self.readme)
+        self.assertTrue(
+            any(
+                "desk messages grants unauthorized install/activation" in error
+                and "may activate" in error
+                for error in errors
+            ),
+            errors,
+        )
+        self.assertEqual(
+            positive_grant_hits("The delivery SWE may not activate unreviewed artifacts."),
+            [],
+        )
+
+    def test_a_seeded_affirmative_scheduler_grant_is_detected_without_flagging_denials(self) -> None:
+        def with_tpm_sentence(sentence: str) -> str:
+            start = self.seat_cards.index("\n## TPM — ")
+            end = self.seat_cards.find("\n## ", start + 1)
+            self.assertNotEqual(end, -1)
+            return self.seat_cards[:end] + f"\n\n{sentence}\n" + self.seat_cards[end:]
+
+        def with_adam_sentence(sentence: str) -> str:
+            start = self.seat_cards.index("\n## Adam — ")
+            end = self.seat_cards.find("\n## ", start + 1)
+            self.assertNotEqual(end, -1)
+            return self.seat_cards[:end] + f"\n\n{sentence}\n" + self.seat_cards[end:]
+
+        for role, mutate, sentence in (
+            ("TPM", with_tpm_sentence, "TPM may change scheduler state."),
+            ("Adam", with_adam_sentence, "Adam can write scheduler state."),
+        ):
+            with self.subTest(grant=f"{role}: {sentence}"):
+                errors = release_policy_errors(
+                    mutate(sentence),
+                    self.pr_review,
+                    self.desk_messages,
+                    self.readme,
+                )
+                self.assertTrue(
+                    any(
+                        f"{role} card grants affirmative scheduler authority" in error
+                        for error in errors
+                    ),
+                    errors,
+                )
+
+        for role, mutate, sentence in (
+            ("TPM", with_tpm_sentence, "TPM may not change scheduler state."),
+            ("Adam", with_adam_sentence, "No Adam seat may write scheduler state."),
+        ):
+            with self.subTest(denial=f"{role}: {sentence}"):
+                self.assertEqual(
+                    release_policy_errors(
+                        mutate(sentence),
+                        self.pr_review,
+                        self.desk_messages,
+                        self.readme,
+                    ),
+                    [],
+                )
+
+        for role, old in (
+            ("TPM", TPM_TRACKER_SCOPE),
+            ("Adam", ADAM_TRACKER_SCOPE),
+        ):
+            with self.subTest(restored_old_scope=role):
+                mutated = replace_phrase(
+                    self.seat_cards,
+                    old,
+                    "read and write through the supported scheduler or tracker operations"
+                    if role == "TPM"
+                    else "coordination and supported scheduler operations",
+                )
+                errors = release_policy_errors(
+                    mutated,
+                    self.pr_review,
+                    self.desk_messages,
+                    self.readme,
+                )
+                self.assertTrue(
+                    any(
+                        f"{role} card grants affirmative scheduler authority" in error
+                        for error in errors
+                    ),
+                    errors,
+                )
+
+    def test_release_policy_docs_carry_no_affirmative_scheduler_grant(self) -> None:
+        docs = read(REPO_ROOT / "docs" / "WORKFLOW.md")
+        flat = normalized(docs)
+        self.assertIn("No release grant authorizes scheduler changes.", flat)
+        self.assertIn(normalized(SCHEDULER_SEPARATION), flat)
+        self.assertNotIn("supported scheduler operations", flat)
+        self.assertEqual(positive_scheduler_grant_hits(docs), [])
+        self.assertEqual(workflow_release_errors(docs, self.seat_cards), [])
+
+    def test_a_seeded_workflow_docs_weakening_is_detected(self) -> None:
+        docs = read(REPO_ROOT / "docs" / "WORKFLOW.md")
+        for label, old, new in (
+            ("allow any seat", "Installation is denied by default.", "Installation is allowed for any seat."),
+            (
+                "extra lead grant",
+                "PR desk work, including fixes, remains read-only for installation.",
+                "Leads may also install reviewed artifacts. PR desk work, including fixes, remains read-only for installation.",
+            ),
+        ):
+            with self.subTest(mutation=label):
+                mutated = replace_phrase(docs, old, new)
+                self.assertNotEqual(mutated, docs)
+                self.assertTrue(workflow_release_errors(mutated, self.seat_cards))
+
+    def test_unscoped_grants_in_common_or_lead_cards_are_detected_without_flagging_bans(self) -> None:
+        def with_card_sentence(heading: str, sentence: str) -> str:
+            start = self.seat_cards.index(f"\n## {heading}")
+            end = self.seat_cards.find("\n## ", start + 1)
+            self.assertNotEqual(end, -1)
+            return self.seat_cards[:end] + f"\n\n{sentence}\n" + self.seat_cards[end:]
+
+        common_anchor = "A card's tool profile narrows this boundary; it never widens it."
+        cases = (
+            (
+                "Leads may also install reviewed artifacts.",
+                lambda sentence: replace_phrase(self.seat_cards, common_anchor, f"{sentence} {common_anchor}"),
+                "common tool boundary has an extra or missing install/activation grant",
+            ),
+            ("The TPM may activate a reviewed artifact.", lambda sentence: with_card_sentence("TPM — Technical Program Manager", sentence), "TPM card grants unauthorized install/activation"),
+            ("The LSA is allowed to install the release.", lambda sentence: with_card_sentence("LSA — Lead Software Architect", sentence), "LSA card grants unauthorized install/activation"),
+            ("Adam is permitted to activate a reviewed artifact.", lambda sentence: with_card_sentence("Adam — coordinator persona", sentence), "Adam card grants unauthorized install/activation"),
+        )
+        for sentence, mutate, expected_error in cases:
+            with self.subTest(grant=sentence):
+                mutated = mutate(sentence)
+                self.assertNotEqual(mutated, self.seat_cards)
+                errors = release_policy_errors(mutated, self.pr_review, self.desk_messages, self.readme)
+                self.assertTrue(
+                    any(expected_error in error for error in errors),
+                    errors,
+                )
+
+        for sentence, mutate in (
+            ("Leads may not install reviewed artifacts.", lambda sentence: replace_phrase(self.seat_cards, common_anchor, f"{sentence} {common_anchor}")),
+            ("The TPM may not activate a reviewed artifact.", lambda sentence: with_card_sentence("TPM — Technical Program Manager", sentence)),
+            ("No LSA is allowed to install the release.", lambda sentence: with_card_sentence("LSA — Lead Software Architect", sentence)),
+            ("No Adam seat is permitted to activate a reviewed artifact.", lambda sentence: with_card_sentence("Adam — coordinator persona", sentence)),
+        ):
+            with self.subTest(denial=sentence):
+                self.assertEqual(
+                    release_policy_errors(mutate(sentence), self.pr_review, self.desk_messages, self.readme),
+                    [],
+                )
+        self.assertTrue(positive_grant_hits("The QA is permitted to activate a reviewed artifact."))
+        self.assertEqual(positive_grant_hits("The QA is not allowed to install reviewed artifacts."), [])
 
     def test_links_from_the_policy_owner_are_present_in_both_pr_desk_files(self) -> None:
         expected = "../../seat-cards/SKILL.md#common-tool-boundary"

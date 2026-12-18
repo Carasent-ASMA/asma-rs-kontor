@@ -277,14 +277,17 @@ required checks, runtime permission and recovery procedure before acting. Record
 the intended change before acting, verify the installed artifact and effective
 behavior afterward, and reconcile the recorded identity before any retry after
 an uncertain outcome. The grant applies only to the named operation and target.
-Never install Git hooks, alter the shared push guard or install missing
-development dependencies under a release grant. PR desk work, including fixes,
-remains read-only for installation. Every blocked attempt records the issue,
-revision or digest, intended target, step, reason, observed effects, evidence
-reference, owner, lift condition and review date in the owning issue or plan
-under the existing [hold](#5-holds) and [gap ledger](#6-the-gap-ledger) process;
-redact secrets, and if the writer is unavailable report the unsaved record
-without claiming persistence. The common rule in
+No release grant authorizes scheduler changes. Separately governed scheduler
+duties stay with their owning workflow outside any release grant. Never install
+Git hooks, alter the shared push guard or install missing development
+dependencies under a release grant. PR desk work, including fixes, remains read-only for
+installation. Every blocked attempt records the issue, revision or digest,
+intended target, step, reason, observed effects, evidence reference, owner,
+lift condition and review date in the owning issue or plan under the existing
+[hold](#5-holds) and [gap ledger](#6-the-gap-ledger) process. Redact secrets. A
+seat with no tracker write passes the redacted record to the owning authorized
+writer and claims persistence only after readback; if the writer is unavailable,
+report the unsaved record without claiming persistence. The common rule in
 [seat-cards](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/seat-cards/SKILL.md#common-tool-boundary)
 and each role card are policy instructions, not runtime enforcement; the
 runtime's actual permissions, identity and target checks still apply. Release
