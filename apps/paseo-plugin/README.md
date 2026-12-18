@@ -2349,9 +2349,21 @@ Enter in the connected terminal to request a fresh read.**
 
 **Limits.** A view is valid for 300 seconds from the reader's sweep, the
 longest time a revoked permission can still show. The reader stamps each view
-with that absolute deadline. The plugin refuses a view whose deadline has
-passed or lies more than 300 seconds past its own clock, and expires it at the
-deadline on a monotonic timer, however late the relay delivered it. The panel
+with that deadline twice. One is on the wall clock. The other counts
+milliseconds on the reader's monotonic clock from the start signal it receives
+after you confirm. The plugin counts that second deadline from just before it
+sends its confirmation, which always comes before the start signal, and keeps
+the earlier of the two deadlines. It refuses a view without the monotonic
+deadline, a view whose deadline has passed and a view claiming more than 300
+seconds. Otherwise it expires the view at that earlier deadline on a monotonic
+timer, however late the relay delivered it, and My work and the private file
+show the same deadline. When the plugin observes the wall clock step back by
+more than a second, or its monotonic clock go backward, it refuses every later
+view on that pairing until you connect again. A forward and backward wall clock
+change that the plugin never observes does not end the pairing, and a valid
+view still shows until its original limit. The reader and the plugin must come
+from the same version, because this plugin ends the pairing on a view from an
+older reader. The panel
 also drops a view 300 seconds after it arrived by its own clock, whichever
 comes first, so a device clock that disagrees fails closed. A failed read
 clears the view at once; a `Retry-After` or the reader's own exhausted retry

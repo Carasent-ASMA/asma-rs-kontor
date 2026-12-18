@@ -28,8 +28,8 @@ import { contributeTokenomics } from "./server/tokenomics";
 import { contributeDesk } from "./server/pr-desk";
 import { readInstalledNavigatorCapabilities } from "./server/session-navigator";
 import { contributeSessionSummaries } from "./server/session-summaries";
-import { contributeWorkCatalog } from "./server/work-catalog";
 import { contributeMyWorkJira } from "./server/my-work-jira";
+import { contributeWorkCatalog } from "./server/work-catalog";
 
 export default function plugin(server: PluginServerContext): () => void {
   const permissionHome = resolvePaseoHomeAuthority();

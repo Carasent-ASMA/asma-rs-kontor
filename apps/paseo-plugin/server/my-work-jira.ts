@@ -32,8 +32,15 @@
  * wall-minus-monotonic offset, carried on the monotonic clock, never runs backward. A wall clock
  * found behind that by more than the tolerance, a monotonic clock that regresses, or a clock that
  * reads as no number leaves this pairing's timing untrusted for good: every later view is refused,
- * since a read made before a step may still be in flight, while status lines still apply. A
- * forward step undone between two lines is invisible here.
+ * since a read made before a step may still be in flight, while status lines still apply.
+ *
+ * A wall clock can also move and return between two lines, unseen here, while the reader sweeps.
+ * So a view must also carry `expiresAfterStartMs`, the same deadline in milliseconds of the
+ * reader's monotonic clock since its `start`. This side reads its own origin just before sending
+ * `bound`, which the helper waits for before it starts the reader, so counting that deadline from
+ * here never ends later than the reader's own. A view is shown for the earlier of the two
+ * deadlines, and its timer, panel and file all use that earlier one. A view without the field is a
+ * broken message.
  * Node has no peer-credential check, so the directory's owner and mode are the channel's boundary.
  */
 import { randomInt, timingSafeEqual } from "node:crypto";
@@ -70,6 +77,7 @@ const liveMessage = z.discriminatedUnion("type", [
     conflicting: count,
     invalid: count,
     expiresAtMs: z.number().int().nonnegative(),
+    expiresAfterStartMs: z.number().int().nonnegative(),
   }).strict(),
   z.object({ type: z.literal("status"), state: z.enum(["pending", "no_access", "unavailable"]) }).strict(),
 ]);
@@ -123,6 +131,8 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
   let offset = now() - last;
   /** Set for good once a clock reads as no number, the monotonic one regresses, or the wall clock steps back. */
   let untrusted = !Number.isFinite(offset);
+  /** The monotonic reading just before `bound`, never moved: the reader starts after it, so its expiries counted from here end no later. */
+  let origin = Number.NaN;
   /** A push to a closed or aborted subscription fails; that failure ends the pairing, never the worker. */
   const deliver = (event: MyWorkJiraEvent, failed: () => void): void => {
     if (signal.aborted) return;
@@ -190,15 +200,15 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
     if (attempts >= MAX_ATTEMPTS) end("refused");
   }
 
-  /** Reads both clocks: the wall time and the latest time this pairing's readings vouch for, NaN for good once untrusted. */
-  function sample(): { at: number; latest: number } {
+  /** Reads both clocks: the wall time, the monotonic one and the latest time this pairing's readings vouch for, NaN for good once untrusted. */
+  function sample(): { at: number; mono: number; latest: number } {
     const at = now();
     const mono = monotonic();
     const current = at - mono;
     if (!Number.isFinite(current) || mono < last || offset - current > CLOCK_TOLERANCE_MS) untrusted = true;
     last = mono;
     offset = Math.max(offset, current);
-    return { at, latest: untrusted ? Number.NaN : mono + offset };
+    return { at, mono, latest: untrusted ? Number.NaN : mono + offset };
   }
 
   function handle(socket: Socket, line: string): void {
@@ -225,6 +235,7 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
       if (answer.data.type === "cancel") return end("cancelled");
       clearTimeout(pairingTimer);
       stage = "identity";
+      origin = sample().mono;
       send({ type: "bound" });
       return;
     }
@@ -246,15 +257,18 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
       connected(live.data.state === "pending" ? "refreshing" : "unavailable", null);
       return;
     }
-    const { workstreams, unlabelled, conflicting, invalid, expiresAtMs } = live.data;
-    // Read again after parsing, just before publishing. The reader's deadline as sent, never restarted on arrival, counts down
-    // from the latest vouched-for time; refused when already past, further ahead than any view may live, or untrusted.
-    const { at, latest } = sample();
-    const remaining = expiresAtMs - latest;
-    if (!(remaining > 0 && expiresAtMs - at <= MAX_VALID_MS)) return connected("expired", null);
-    // An expired view is denied, never shown as current: its timer runs from the reader's deadline before anything else.
+    const { workstreams, unlabelled, conflicting, invalid, expiresAtMs, expiresAfterStartMs } = live.data;
+    // Read again after parsing, just before publishing. Neither deadline is restarted on arrival: the wall one counts down from
+    // the latest vouched-for time, the monotonic one from just before `bound`. The earlier wins, in whole milliseconds; refused
+    // when it has passed, when either claims more than any view may live, or when timing is untrusted.
+    const { at, mono, latest } = sample();
+    const left = expiresAfterStartMs - (mono - origin);
+    const remaining = Math.floor(Math.min(expiresAtMs - latest, left));
+    if (!(remaining > 0 && expiresAtMs - at <= MAX_VALID_MS && left <= MAX_VALID_MS)) return connected("expired", null);
+    // An expired view is denied, never shown as current: its timer runs before anything else, and the deadline My work and the
+    // file show is the same one on this wall clock, never later than the reader's.
     viewTimer = setTimeout(() => connected("expired", null), remaining);
-    connected("ready", { workstreams: [...new Set(workstreams)].sort(), unlabelled, conflicting, invalid, expiresAt: new Date(expiresAtMs).toISOString() });
+    connected("ready", { workstreams: [...new Set(workstreams)].sort(), unlabelled, conflicting, invalid, expiresAt: new Date(at + remaining).toISOString() });
   }
 
   function oversized(socket: Socket): void {

@@ -6,7 +6,7 @@
 //! the person asks, and never inside Jira's backoff.
 
 use std::process::Stdio;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -147,6 +147,7 @@ async fn the_reader_confirms_then_views_and_stops_with_its_relay() {
         "nothing is read before start"
     );
 
+    let before_start = Instant::now();
     reader.send(json!({"type": "start"})).await;
     let swept = unix_ms();
     let view = reader.next(200).await;
@@ -160,10 +161,13 @@ async fn the_reader_confirms_then_views_and_stops_with_its_relay() {
         expires > swept + 290_000 && expires <= unix_ms() + 300_000,
         "{expires} vs {swept}"
     );
+    // The same deadline on the monotonic clock since start: the sweep began
+    // after start, and no later than now.
+    assert_within(&view, 300_000, before_start.elapsed());
     let fields: Vec<&String> = view.as_object().unwrap().keys().collect();
     assert_eq!(
         fields.len(),
-        6,
+        7,
         "only the minimal view leaves the reader: {fields:?}"
     );
 
@@ -203,6 +207,34 @@ async fn a_refused_identity_ends_the_reader() {
         assert_eq!(usage.next(200).await["failure"], "usage", "{flags:?}");
         assert_eq!(usage.stop().await.0, Some(64), "{flags:?}");
     }
+}
+
+/// A view's monotonic deadline lies `stale_ms` after its sweep, which began
+/// after start and at most `since_start` later.
+fn assert_within(view: &Value, stale_ms: u64, since_start: Duration) {
+    let after_start = view["expiresAfterStartMs"].as_u64().unwrap();
+    let latest = stale_ms + u64::try_from(since_start.as_millis()).unwrap();
+    assert!(
+        (stale_ms..=latest).contains(&after_start),
+        "{after_start} outside {stale_ms}..={latest}"
+    );
+}
+
+#[tokio::test]
+async fn a_shorter_stale_window_bounds_both_deadlines() {
+    let mut reader = Reader::start(&["--project-key", "SYN", "--stale-seconds", "5"]);
+    assert_eq!(reader.next(200).await["type"], "verified");
+    let before_start = Instant::now();
+    reader.send(json!({"type": "start"})).await;
+    let swept = unix_ms();
+    let view = reader.next(200).await;
+    let expires = view["expiresAtMs"].as_u64().unwrap();
+    assert!(
+        expires > swept + 4_000 && expires <= unix_ms() + 5_000,
+        "{expires} vs {swept}"
+    );
+    assert_within(&view, 5_000, before_start.elapsed());
+    assert_eq!(reader.stop().await.0, Some(0));
 }
 
 fn unix_ms() -> u64 {
@@ -363,6 +395,13 @@ async fn the_reader_reads_again_only_when_asked_and_reports_every_answer() {
         .await;
     assert_eq!(changed["type"], "view");
     assert_eq!(changed["workstreams"], json!(["beta", "gamma"]));
+    // A later sweep, a later deadline on the same origin: at least the quiet
+    // half second later.
+    let deadline = |view: &Value| view["expiresAfterStartMs"].as_u64().unwrap();
+    assert!(
+        deadline(&changed) >= deadline(&first) + 500,
+        "{changed} after {first}"
+    );
     assert!(reader.quiet().await, "one request, one read");
 
     // An empty project is an answer too.

@@ -11,7 +11,7 @@
 //! Out (stdout):
 //! * `{"type":"get","id":N,"path":P,"query":[[K,V],...]}` asks the relay;
 //! * `{"type":"verified","cloudId","accountId","displayName","project":{"id","key","name"}}`;
-//! * `{"type":"view","workstreams":[...],"unlabelled","conflicting","invalid","expiresAtMs"}`;
+//! * `{"type":"view","workstreams":[...],"unlabelled","conflicting","invalid","expiresAtMs","expiresAfterStartMs"}`;
 //! * `{"type":"status","state":"pending"|"no_access"|"unavailable"}`;
 //! * `{"type":"held","seconds":N}`: a requested read waits for Jira's backoff;
 //! * `{"type":"error","failure":F}` before a non-zero exit.
@@ -24,7 +24,9 @@
 //!
 //! `expiresAtMs` is the view's own deadline in Unix milliseconds on this
 //! machine's clock, counted from the sweep that verified it: forwarding never
-//! extends it. `no_access` is final: Jira refused the account or project, or
+//! extends it. `expiresAfterStartMs` is the same deadline in whole milliseconds
+//! of the monotonic clock since `start` arrived, so a wall clock that moves
+//! during or after the sweep cannot lengthen it either. `no_access` is final: Jira refused the account or project, or
 //! the connection no longer reads as the verified person. The reader forgets
 //! everything and exits 3; reading again needs a new pairing. A rate limit, an
 //! outage or an empty project keeps it running.
@@ -237,6 +239,16 @@ fn expires_at_ms(now: SystemTime, left: Duration) -> u64 {
         .unwrap_or(0)
 }
 
+/// A view's deadline in whole milliseconds since the reader's start:
+/// `since_start` plus `left` of its validity, rounded down. An unrepresentable
+/// one is 0, which every receiver refuses as expired.
+fn expires_after_start_ms(since_start: Duration, left: Duration) -> u64 {
+    since_start
+        .checked_add(left)
+        .and_then(|deadline| u64::try_from(deadline.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 fn fail(failure: JiraReadFailure) -> ExitCode {
     emit(&json!({"type": "error", "failure": failure.as_str()}));
     ExitCode::from(2)
@@ -292,6 +304,8 @@ async fn main() -> ExitCode {
         }
     }
 
+    // One origin for every view, read once after start and before any sweep.
+    let origin = Instant::now();
     let viewer = identity.viewer();
     let cache = ViewerWorkstreamCache::new(args.stale);
     loop {
@@ -303,18 +317,22 @@ async fn main() -> ExitCode {
         let now = Instant::now();
         let read = cache.read(viewer, project.id(), now);
         emit(&match &read {
-            ViewerWorkstreamRead::Ready(view) => json!({
-                "type": "view",
-                "workstreams": view.workstreams().collect::<Vec<_>>(),
-                "unlabelled": view.unlabelled_epics(),
-                "conflicting": view.conflicting_epics(),
-                "invalid": view.invalid_epics(),
-                // Counted from the view's own sweep, so a reread never extends it.
-                "expiresAtMs": expires_at_ms(
-                    SystemTime::now(),
-                    cache.valid_for(viewer, project.id(), now).unwrap_or_default(),
-                ),
-            }),
+            ViewerWorkstreamRead::Ready(view) => {
+                // Counted from the view's own sweep at one instant, so a reread
+                // never extends either deadline.
+                let left = cache
+                    .valid_for(viewer, project.id(), now)
+                    .unwrap_or_default();
+                json!({
+                    "type": "view",
+                    "workstreams": view.workstreams().collect::<Vec<_>>(),
+                    "unlabelled": view.unlabelled_epics(),
+                    "conflicting": view.conflicting_epics(),
+                    "invalid": view.invalid_epics(),
+                    "expiresAtMs": expires_at_ms(SystemTime::now(), left),
+                    "expiresAfterStartMs": expires_after_start_ms(now.saturating_duration_since(origin), left),
+                })
+            }
             ViewerWorkstreamRead::Pending => json!({"type": "status", "state": "pending"}),
             ViewerWorkstreamRead::NoAccess => json!({"type": "status", "state": "no_access"}),
             ViewerWorkstreamRead::Unavailable => json!({"type": "status", "state": "unavailable"}),
@@ -354,6 +372,29 @@ mod tests {
         assert_eq!(expires_at_ms(at, Duration::from_secs(300)), 301_000);
         assert_eq!(expires_at_ms(at, Duration::ZERO), 1_000);
         assert_eq!(expires_at_ms(at, Duration::MAX), 0);
+    }
+
+    #[test]
+    fn a_view_expiry_counts_whole_milliseconds_from_the_start_and_never_overflows() {
+        let since = Duration::from_micros(1_999);
+        assert_eq!(
+            expires_after_start_ms(since, Duration::from_secs(300)),
+            300_001
+        );
+        assert_eq!(expires_after_start_ms(since, Duration::from_secs(5)), 5_001);
+        assert_eq!(expires_after_start_ms(since, Duration::ZERO), 1);
+        assert_eq!(
+            expires_after_start_ms(Duration::ZERO, Duration::from_nanos(999_999)),
+            0
+        );
+        assert_eq!(
+            expires_after_start_ms(Duration::MAX, Duration::from_nanos(1)),
+            0
+        );
+        assert_eq!(
+            expires_after_start_ms(Duration::from_secs(u64::MAX), Duration::ZERO),
+            0
+        );
     }
 
     #[tokio::test(start_paused = true)]
