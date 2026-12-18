@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const box = await vi.hoisted(async () => ({ hooks: (await import("./hermes-scoping")).deferredReact(), read: vi.fn() }));
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useState: (...args: unknown[]) => (box.hooks.react.useState as Function)(...args), useEffect: (...args: unknown[]) => (box.hooks.react.useEffect as Function)(...args) }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useState: (...args: unknown[]) => (box.hooks.react.useState as Function)(...args), useEffect: (...args: unknown[]) => (box.hooks.react.useEffect as Function)(...args), useRef: (...args: unknown[]) => (box.hooks.react.useRef as Function)(...args) }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => box.read }));
 import { useUsageTotals, usageTotalsRevision } from "../client/use-navigator";
 import { sessionEntry } from "./session-fixtures";
@@ -10,14 +10,17 @@ describe("vendor cumulative refresh", () => {
   it("reads again on a real usage/turn revision and discards a late previous result", async () => {
     const finish: Array<(value: unknown) => void> = [];
     box.read.mockImplementation(() => new Promise((resolve) => finish.push(resolve)));
-    const draw = (revision: string) => box.hooks.render(() => useUsageTotals(true, ["a", "a"], revision));
-    expect(draw("host-a:turn1").size).toBe(0); expect(box.read).toHaveBeenCalledExactlyOnceWith({ agentIds: ["a"] });
-    draw("host-a:turn2"); expect(box.read).toHaveBeenCalledTimes(2);
-    finish[1]!({ a: { input: 200, output: 7, source: "Fixture cumulative", scope: "provider-cumulative" } }); await settle();
-    expect(draw("host-a:turn2").get("a")?.input).toBe(200);
-    finish[0]!({ a: { input: 100, output: 5, source: "Old fixture" } }); await settle();
-    expect(draw("host-a:turn2").get("a")?.input).toBe(200);
-    draw("host-b:turn2"); expect(box.read).toHaveBeenCalledTimes(3);
+    const revision = { current: "host-a:turn1" };
+    const draw = () => box.hooks.render(() => useUsageTotals(true, ["a", "a"], revision.current));
+    expect(draw().size).toBe(0); expect(box.read).toHaveBeenCalledExactlyOnceWith({ agentIds: ["a"] });
+    revision.current = "host-a:turn2"; draw(); expect(box.read).toHaveBeenCalledTimes(1);
+    finish[0]!({ a: { input: 100, output: 5, source: "Old fixture" } });
+    await box.read.mock.results.at(-1)?.value; await settle();
+    expect(box.read).toHaveBeenCalledTimes(2);
+    finish[1]!({ a: { input: 200, output: 7, source: "Fixture cumulative", scope: "provider-cumulative" } });
+    await box.read.mock.results.at(-1)?.value; await settle();
+    revision.current = "host-a:turn2"; expect(draw().get("a")?.input).toBe(200);
+    revision.current = "host-b:turn2"; draw(); expect(box.read).toHaveBeenCalledTimes(3);
   });
   it("does not refetch for unrelated streaming metadata and does refresh for usage, native identity or completed turns", () => {
     const entry = sessionEntry("a"), base = usageTotalsRevision("host-a", [entry]);
@@ -47,6 +50,130 @@ it("continues incomplete scans at an unchanged key and stops after completion", 
   await vi.advanceTimersByTimeAsync(5000); expect(box.read).toHaveBeenCalledTimes(2);
  } finally { vi.useRealTimers(); }
 });
+
+it("coalesces overlapping revisions into one read", async () => {
+  vi.useFakeTimers();
+  try {
+    box.read.mockResolvedValue({ a: { input: 1, output: 1, source: "Fixture" } });
+    const draw = (revision: string) => box.hooks.render(() => useUsageTotals(true, ["a"], revision, { coalesceMs: 300 }));
+    draw("one"); draw("two"); draw("three");
+    expect(box.read).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300);
+    await box.read.mock.results.at(-1)?.value;
+    expect(box.read).toHaveBeenCalledTimes(1);
+  } finally { vi.useRealTimers(); }
+});
+
+it("clears prior totals while paused and does not read for the paused host", async () => {
+  box.read.mockResolvedValue({ a: { input: 12, output: 3, source: "Fixture" } });
+  const draw = (revision: string, paused: boolean) => box.hooks.render(() => useUsageTotals(true, ["a"], revision, { paused }));
+  draw("host-a:turn1", false); await settle();
+  expect(draw("host-a:turn1", false).get("a")?.input).toBe(12);
+  expect(draw("host-b:turn1", true).size).toBe(0);
+  expect(box.read).toHaveBeenCalledTimes(1);
+});
+
+it("queues the latest revision while a slow read is in flight", async () => {
+  const finish: Array<(value: unknown) => void> = [];
+  box.read.mockImplementation(() => new Promise((resolve) => finish.push(resolve)));
+  const revision = { current: "rev-0" };
+  const draw = () => box.hooks.render(() => useUsageTotals(true, ["a"], revision.current));
+  draw();
+  revision.current = "rev-late";
+  draw();
+  expect(box.read).toHaveBeenCalledTimes(1);
+  finish[0]!({ a: { input: 50, output: 1, source: "Fixture" } });
+  await box.read.mock.results.at(-1)?.value;
+  await settle();
+  expect(box.read).toHaveBeenCalledTimes(2);
+  finish[1]!({ a: { input: 99, output: 2, source: "Fixture latest" } });
+  await box.read.mock.results.at(-1)?.value; await settle();
+  revision.current = "rev-late"; expect(draw().get("a")?.input).toBe(99);
+});
+
+it("coalesces debounced revisions that arrive faster than the debounce window", async () => {
+  vi.useFakeTimers();
+  try {
+    box.read.mockResolvedValue({ a: { input: 1, output: 1, source: "Fixture" } });
+    const revision = { current: "one" };
+    const draw = () => box.hooks.render(() => useUsageTotals(true, ["a"], revision.current, { coalesceMs: 300 }));
+    draw(); revision.current = "two"; draw(); revision.current = "three"; draw();
+    expect(box.read).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(300);
+    await box.read.mock.results.at(-1)?.value;
+    expect(box.read).toHaveBeenCalledTimes(1);
+  } finally { vi.useRealTimers(); }
+});
+
+it("does not overlap reads when paused and resumed while a deferred read is still pending", async () => {
+  vi.useFakeTimers();
+  try {
+    const finish: Array<(value: unknown) => void> = [];
+    box.read.mockImplementation(() => new Promise((resolve) => finish.push(resolve)));
+    const paused = { current: false };
+    const draw = () => box.hooks.render(() => useUsageTotals(true, ["a"], "rev", { paused: paused.current }));
+    draw();
+    expect(box.read).toHaveBeenCalledTimes(1);
+    paused.current = true; draw();
+    expect(box.read).toHaveBeenCalledTimes(1);
+    paused.current = false; draw();
+    expect(box.read).toHaveBeenCalledTimes(1);
+    finish[0]!({ a: { input: 7, output: 1, source: "Fixture" } });
+    await box.read.mock.results.at(-1)?.value;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(box.read).toHaveBeenCalledTimes(2);
+    finish[1]!({ a: { input: 9, output: 2, source: "Fixture resumed" } });
+    await box.read.mock.results.at(-1)?.value;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(draw().get("a")?.input).toBe(9);
+  } finally { vi.useRealTimers(); }
+});
+
+it("defers a debounced revision that arrives after the coalesce window while a read is still in flight", async () => {
+  vi.useFakeTimers();
+  try {
+    const finish: Array<(value: unknown) => void> = [];
+    box.read.mockImplementation(() => new Promise((resolve) => finish.push(resolve)));
+    const revision = { current: "one" };
+    const draw = () => box.hooks.render(() => useUsageTotals(true, ["a"], revision.current, { coalesceMs: 300 }));
+    draw();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(box.read).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1_200);
+    revision.current = "four"; draw();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(box.read).toHaveBeenCalledTimes(1);
+    finish[0]!({ a: { input: 1, output: 1, source: "Fixture" } });
+    await box.read.mock.results.at(-1)?.value;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(box.read).toHaveBeenCalledTimes(2);
+    finish[1]!({ a: { input: 4, output: 4, source: "Fixture four" } });
+    await box.read.mock.results.at(-1)?.value;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(draw().get("a")?.input).toBe(4);
+  } finally { vi.useRealTimers(); }
+});
+
+it("holds the runway slot until every totals batch settles", async () => {
+  const finish: Array<(value: unknown) => void> = [];
+  const fail: Array<(error: Error) => void> = [];
+  const ids = Array.from({ length: 201 }, (_, index) => `id-${index}`);
+  box.read.mockImplementation(({ agentIds }: { agentIds: string[] }) => {
+    if (agentIds.length === 200) return new Promise((resolve) => finish.push(resolve));
+    return new Promise((_, reject) => fail.push(reject));
+  });
+  const draw = () => box.hooks.render(() => useUsageTotals(true, ids, "multi"));
+  draw();
+  expect(box.read).toHaveBeenCalledTimes(2);
+  finish[0]!({ "id-0": { input: 1, output: 1, source: "Fixture" } });
+  await settle();
+  expect(box.read).toHaveBeenCalledTimes(2);
+  fail[0]!(new Error("late batch failed"));
+  await settle();
+  draw();
+  expect(box.read).toHaveBeenCalledTimes(2);
+});
+
 it("cancels a pending continuation when capability is disabled", async () => {
  vi.useFakeTimers();
  try {

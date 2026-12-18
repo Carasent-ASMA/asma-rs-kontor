@@ -58,6 +58,7 @@ const press = (node: Element | undefined) => (node!.props.onPress as () => void)
 /** A Disclosure's own line, the button that opens it; the Disclosure element carries the same testID. */
 const opener = (tree: Element[], id: string) => tree.find((node) => node.props.testID === id && node.props.accessibilityRole === "button");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+const tick = async () => { await vi.advanceTimersByTimeAsync(0); };
 
 const COLORS = { surface0: "#fff", surface1: "#eee", surface2: "#ddd", foreground: "#111", foregroundMuted: "#555", border: "#aaa", accent: "#00f", accentForeground: "#fff", statusSuccess: "#080", statusWarning: "#850", statusDanger: "#b00" } as never;
 const EFFORTS = [{ id: "high", label: "High" }, { id: "xhigh", label: "XHigh" }];
@@ -1132,10 +1133,178 @@ it("keeps an unavailable saved model for host selection, then sends only an expl
   expect(model.settings.save).not.toHaveBeenCalled();
 });
 
-it("keeps a lost quick reply on Check without another submit", async () => {
-  model.rpc["sessions.create"]!.mockRejectedValueOnce(new Error("reply lost"));
-  const f = mount(NewLsaForm, formProps({ quickChat: true }));
+it("auto-checks a lost quick reply and opens the verified session without another create", async () => {
+  const { CREATE_CHECK_INITIAL_MS } = await import("../client/create-recovery");
+  vi.useFakeTimers();
+  try {
+    let checks = 0;
+    model.rpc["sessions.create"]!.mockRejectedValueOnce(new Error("reply lost"));
+    model.rpc["sessions.create-check"] = vi.fn(async (input: { requestId: string }) => {
+      checks++;
+      if (checks < 2) return { requestId: input.requestId, state: "unknown" as const, title: "LSA • ADHOC • NEW CONVERSATION X", agentId: null,
+        workspaceId: "wks-adhoc", message: "Still waiting.", differences: [], persona: "supported" as const, checkedAt: "2026-10-26" };
+      return { requestId: input.requestId, state: "verified" as const, title: "LSA • ADHOC • NEW CONVERSATION X", agentId: "agent-new",
+        workspaceId: "wks-adhoc", message: "Verified.", differences: [], persona: "supported" as const, checkedAt: "2026-10-26" };
+    });
+    const props = formProps({ quickChat: true, isListed: () => true });
+    const f = mount(NewLsaForm, props);
+    await tick(); f.render(); f.render();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+    expect(byTestId(f.tree, "kontor-new-lsa-lost")).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(CREATE_CHECK_INITIAL_MS);
+    await tick(); f.render();
+    await vi.advanceTimersByTimeAsync(CREATE_CHECK_INITIAL_MS);
+    await tick(); f.render();
+    expect(model.rpc["sessions.create-check"]).toHaveBeenCalled();
+    expect(props.onOpenCreated).toHaveBeenCalledWith(expect.objectContaining({ agentId: "agent-new" }));
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});
+
+it("retries after a stalled create-check hits the 30s RPC bound", async () => {
+  const { CREATE_CHECK_INITIAL_MS, CREATE_CHECK_RPC_MS } = await import("../client/create-recovery");
+  vi.useFakeTimers();
+  try {
+    model.rpc["sessions.create"]!.mockRejectedValueOnce(new Error("reply lost"));
+    model.rpc["sessions.create-check"] = vi.fn(() => new Promise(() => {}));
+    const f = mount(NewLsaForm, formProps({ quickChat: true }));
+    await tick(); f.render(); f.render();
+    await vi.advanceTimersByTimeAsync(CREATE_CHECK_INITIAL_MS + CREATE_CHECK_RPC_MS);
+    await tick(); f.render();
+    expect(model.rpc["sessions.create-check"]).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(CREATE_CHECK_INITIAL_MS);
+    await tick(); f.render();
+    expect(model.rpc["sessions.create-check"]).toHaveBeenCalledTimes(2);
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});
+
+it("opens verified after delayed stalled checks without a second create", async () => {
+  const { CREATE_CHECK_INITIAL_MS, CREATE_CHECK_RPC_MS } = await import("../client/create-recovery");
+  vi.useFakeTimers();
+  try {
+    let checks = 0;
+    model.rpc["sessions.create"]!.mockRejectedValueOnce(new Error("reply lost"));
+    model.rpc["sessions.create-check"] = vi.fn(async (input: { requestId: string }) => {
+      checks++;
+      if (checks < 3) return new Promise<CreateOutcome>(() => {});
+      return { requestId: input.requestId, state: "verified" as const, title: "LSA • ADHOC • NEW CONVERSATION X", agentId: "agent-new",
+        workspaceId: "wks-adhoc", message: "Verified.", differences: [], persona: "supported" as const, checkedAt: "2026-10-26" };
+    });
+    const props = formProps({ quickChat: true, isListed: () => true });
+    const f = mount(NewLsaForm, props);
+    await tick(); f.render(); f.render();
+    const verifiedAt = CREATE_CHECK_INITIAL_MS + CREATE_CHECK_RPC_MS + CREATE_CHECK_INITIAL_MS + CREATE_CHECK_RPC_MS + CREATE_CHECK_INITIAL_MS * 2;
+    await vi.advanceTimersByTimeAsync(verifiedAt);
+    await tick(); f.render();
+    expect(verifiedAt).toBe(68_000);
+    expect(props.onOpenCreated).toHaveBeenCalledWith(expect.objectContaining({ agentId: "agent-new" }));
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+    expect(model.rpc["sessions.create-check"]).toHaveBeenCalledTimes(3);
+  } finally { vi.useRealTimers(); }
+});
+
+it("does not auto-open after the host changes during transport recovery", async () => {
+  const { CREATE_CHECK_INITIAL_MS, CREATE_CHECK_RPC_MS } = await import("../client/create-recovery");
+  vi.useFakeTimers();
+  try {
+    model.rpc["sessions.create"]!.mockRejectedValueOnce(new Error("reply lost"));
+    model.rpc["sessions.create-check"] = vi.fn(async (input: { requestId: string }) => new Promise((resolve) => {
+      setTimeout(() => resolve({ requestId: input.requestId, state: "verified" as const, title: "LSA • ADHOC • X", agentId: "agent-new",
+        workspaceId: "wks-adhoc", message: "Verified.", differences: [], persona: "supported" as const, checkedAt: "2026-10-26" }), CREATE_CHECK_RPC_MS + 1);
+    }));
+    const props = formProps({ quickChat: true, isListed: () => true });
+    const f = mount(NewLsaForm, props);
+    await tick(); f.render(); f.render();
+    await vi.advanceTimersByTimeAsync(CREATE_CHECK_INITIAL_MS);
+    f.props.hostId = "host-b";
+    f.render(); f.render();
+    await vi.advanceTimersByTimeAsync(CREATE_CHECK_RPC_MS + 1);
+    await tick(); f.render();
+    expect(props.onOpenCreated).not.toHaveBeenCalled();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});
+
+it("runs an immediate create-check after a genuine unknown execute reply without inventing host fields", async () => {
+  vi.useFakeTimers();
+  try {
+    const hostMessage = "Host is still settling this creation.";
+    model.rpc["sessions.create"]!.mockImplementationOnce(async (input: { requestId: string }) => ({
+      ...(await reply(input)), state: "unknown" as const, requestId: input.requestId, agentId: null,
+      workspaceId: "wks-adhoc", message: hostMessage, differences: [], persona: "supported" as const, checkedAt: "2026-10-26",
+    }));
+    model.rpc["sessions.create-check"] = vi.fn(async (input: { requestId: string }) => ({
+      requestId: input.requestId, state: "unknown" as const, title: "LSA • ADHOC • NEW CONVERSATION X", agentId: null,
+      workspaceId: "wks-adhoc", message: hostMessage, differences: [], persona: "supported" as const, checkedAt: "2026-10-26",
+    }));
+    const props = formProps({ quickChat: true });
+    const f = mount(NewLsaForm, props);
+    await tick(); f.render(); f.render();
+    expect(model.rpc["sessions.create-check"]).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
+    await tick(); f.render();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+    expect(model.rpc["sessions.create-check"]).toHaveBeenCalledOnce();
+    expect(text(f.tree)).not.toContain("Automatic checks stopped at the host answer window");
+    expect(byTestId(f.tree, "kontor-new-lsa-unknown")).toBeUndefined();
+    expect(props.onOpenCreated).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+
+it("does not open verified sessions after the overall answer window", async () => {
+  const { CREATE_CHECK_INITIAL_MS, CREATE_CHECK_MAX_WAIT_MS } = await import("../client/create-recovery");
+  vi.useFakeTimers();
+  try {
+    const started = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(started);
+    model.rpc["sessions.create"]!.mockRejectedValueOnce(new Error("reply lost"));
+    model.rpc["sessions.create-check"] = vi.fn(async (input: { requestId: string }) => ({
+      requestId: input.requestId, state: "verified" as const, title: "LSA • ADHOC • LATE", agentId: "agent-late",
+      workspaceId: "wks-adhoc", message: "Verified late.", differences: [], persona: "supported" as const, checkedAt: "2026-10-26",
+    }));
+    const props = formProps({ quickChat: true, isListed: () => true });
+    const f = mount(NewLsaForm, props);
+    await tick(); f.render(); f.render();
+    vi.spyOn(Date, "now").mockReturnValue(started + CREATE_CHECK_MAX_WAIT_MS + 1);
+    await vi.advanceTimersByTimeAsync(CREATE_CHECK_INITIAL_MS);
+    await tick(); f.render();
+    expect(props.onOpenCreated).not.toHaveBeenCalled();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+    vi.mocked(Date.now).mockRestore();
+  } finally { vi.useRealTimers(); }
+});
+
+it("does not auto-recover an unknown execute reply with a mismatched request ID", async () => {
+  vi.useRealTimers();
+  model.rpc["sessions.create"]!.mockImplementationOnce(async (input: { requestId: string }) => ({
+    requestId: "00000000-0000-4000-8000-000000009999", state: "unknown" as const, title: "LSA • ADHOC • Route review", agentId: null,
+    workspaceId: "wks-adhoc", message: "Not settled.", differences: [], persona: "supported" as const, checkedAt: "2026-10-26",
+  }));
+  const props = formProps({ quickChat: true });
+  const f = mount(NewLsaForm, props);
   await settle(); f.render(); f.render();
   expect(byTestId(f.tree, "kontor-new-lsa-lost")).toBeDefined();
+  expect(model.rpc["sessions.create-check"]).not.toHaveBeenCalled();
   expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+});
+
+it("falls back to manual Check after the bounded wait with no second create", async () => {
+  const { CREATE_CHECK_INITIAL_MS, CREATE_CHECK_MAX_WAIT_MS } = await import("../client/create-recovery");
+  vi.useFakeTimers();
+  try {
+    const started = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(started);
+    model.rpc["sessions.create"]!.mockRejectedValueOnce(new Error("RPC timed out"));
+    model.rpc["sessions.create-check"] = vi.fn(async (input: { requestId: string }) => ({ requestId: input.requestId, state: "unknown" as const, title: "LSA • ADHOC • T", agentId: null,
+      workspaceId: "wks-adhoc", message: "Not settled.", differences: [], persona: "supported" as const, checkedAt: "2026-10-26" }));
+    const f = mount(NewLsaForm, formProps({ quickChat: true }));
+    await tick(); f.render(); f.render();
+    vi.spyOn(Date, "now").mockReturnValue(started + CREATE_CHECK_MAX_WAIT_MS + 1);
+    await vi.advanceTimersByTimeAsync(CREATE_CHECK_INITIAL_MS);
+    await tick(); f.render();
+    expect(byTestId(f.tree, "kontor-new-lsa-lost")).toBeDefined();
+    expect(model.rpc["sessions.create"]).toHaveBeenCalledOnce();
+    vi.mocked(Date.now).mockRestore();
+  } finally { vi.useRealTimers(); }
 });

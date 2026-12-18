@@ -2426,7 +2426,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     newLead: onNewLead ? (source, revision) => onNewLead({ entry: source, summary: revision }) : "New lead is not offered on this screen; start it from the session switcher.",
     onOpenTakeover: (outcome) => { const result = openTakeoverSuccessor({ outcome, serverId: host.id, navigation }); if (!result.ok) toast.error(result.message); return result; },
     onTakeoverStart: () => bulkSelection.clear() });
-  const rowTotals = useUsageTotals(ops.totals, shown.map((entry) => entry.id), usageTotalsRevision(host.id, shown));
+  const rowTotals = useUsageTotals(ops.totals, shown.map((entry) => entry.id), usageTotalsRevision(host.id, shown), { coalesceMs: 300 });
   const selectedSeats = bulkSelection.selected.flatMap((id) => availability.entries.filter((entry) => entry.id === id));
   const allSelected = bulkScopeIds.length > 0 && bulkScopeIds.every((id) => bulkSelection.selected.includes(id));
   const workspaceCount = resultMode ? new Set(shown.map((entry) => entry.workspaceId ?? entry.workspaceName ?? entry.cwd)).size : organizationWorkspaceCount(filtered);
