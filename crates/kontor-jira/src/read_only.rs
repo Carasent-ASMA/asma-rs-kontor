@@ -1409,9 +1409,18 @@ fn parse_retry_after(value: &str) -> Option<u64> {
 }
 
 fn backoff_until(delay: Duration) -> String {
-    let now = kontor_core::id::Timestamp::now();
-    let seconds = i64::try_from(delay.as_secs()).unwrap_or(i64::MAX);
-    (now + kontor_core::id::SignedDuration::from_secs(seconds)).to_string()
+    use kontor_core::id::{SignedDuration, Timestamp};
+    // A server delay past the representable range is a deadline that never
+    // comes: the latest timestamp, never an arithmetic panic.
+    i64::try_from(delay.as_secs())
+        .ok()
+        .and_then(|seconds| {
+            Timestamp::now()
+                .checked_add(SignedDuration::from_secs(seconds))
+                .ok()
+        })
+        .unwrap_or(Timestamp::MAX)
+        .to_string()
 }
 
 #[cfg(test)]
@@ -1452,6 +1461,15 @@ mod tests {
         let later = std::time::SystemTime::now() + Duration::from_secs(10);
         let date = httpdate::fmt_http_date(later);
         assert!(parse_retry_after(&date).is_some_and(|seconds| seconds <= 10));
+    }
+
+    #[test]
+    fn an_unrepresentable_server_delay_is_the_latest_deadline() {
+        let latest = kontor_core::id::Timestamp::MAX.to_string();
+        let seconds = parse_retry_after("18446744073709551615").expect("u64 seconds parse");
+        assert_eq!(backoff_until(Duration::from_secs(seconds)), latest);
+        assert_eq!(backoff_until(Duration::MAX), latest);
+        assert!(backoff_until(Duration::from_secs(120)) < latest);
     }
 
     #[test]

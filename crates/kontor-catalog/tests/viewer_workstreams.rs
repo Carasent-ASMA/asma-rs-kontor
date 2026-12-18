@@ -1,8 +1,9 @@
 //! Viewer-scoped workstream discovery: isolation between viewers, sites and
 //! projects, label rules, revocation, failures without stale fallback, late
-//! responses, invalidation during pagination and expiry. Each viewer reads
+//! responses, invalidation during pagination, expiry and Jira's backoff. Each viewer reads
 //! through its own scripted relay with synthetic sites, accounts and projects.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,10 @@ struct Relay {
     account: &'static str,
     searches: Mutex<Vec<ProjectAnswers>>,
     hold_second_page: Option<Arc<Notify>>,
+    /// The `Retry-After` every non-success search answer carries.
+    retry_after: Option<&'static str>,
+    /// Search requests this relay answered.
+    searched: Arc<AtomicUsize>,
 }
 
 impl Relay {
@@ -42,7 +47,14 @@ impl Relay {
             account,
             searches: Mutex::new(Vec::new()),
             hold_second_page: None,
+            retry_after: None,
+            searched: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    fn retry_after(mut self, seconds: &'static str) -> Self {
+        self.retry_after = Some(seconds);
+        self
     }
 
     fn answers(self, project: &'static str, answers: Vec<(u16, Value)>) -> Self {
@@ -84,6 +96,7 @@ impl JiraRelay for Relay {
         {
             hold.notified().await;
         }
+        self.searched.fetch_add(1, Ordering::SeqCst);
         let mut searches = self.searches.lock().unwrap();
         let (_, answers) = searches
             .iter_mut()
@@ -94,7 +107,11 @@ impl JiraRelay for Relay {
         } else {
             answers[0].clone()
         };
-        Ok(body(status, &value))
+        let mut answer = body(status, &value);
+        if status != 200 {
+            answer.retry_after = self.retry_after.map(str::to_owned);
+        }
+        Ok(answer)
     }
 }
 
@@ -435,4 +452,115 @@ async fn a_view_is_denied_once_its_stale_window_has_passed() {
         ViewerWorkstreamRead::Pending,
         "an expired view is gone"
     );
+}
+
+#[tokio::test]
+async fn jira_backoff_holds_the_scope_until_its_deadline() {
+    // The reader's refresh interval; Jira's wait is longer and must win.
+    let refresh = Duration::from_secs(60);
+    for (status, retry_after) in [(429, "120"), (503, "90")] {
+        let relay = Relay::new(SITE_1, "account-a")
+            .answers(
+                P1,
+                vec![
+                    (status, json!({})),
+                    page(vec![epic("1", P1, &["ws:alpha"])]),
+                ],
+            )
+            .retry_after(retry_after);
+        let searched = relay.searched.clone();
+        let connection = connect(relay);
+        let who = viewer(&connection).await;
+        let cache = ViewerWorkstreamCache::new(Duration::from_secs(300));
+        let t0 = Instant::now();
+        assert_eq!(
+            cache.refresh(&connection, &who, P1, t0).await,
+            Some(ViewerCommit::Cleared),
+            "{status}"
+        );
+        assert_eq!(cache.read(&who, P1, t0), ViewerWorkstreamRead::Unavailable);
+
+        let advertised = Duration::from_secs(retry_after.parse().unwrap());
+        let wait = cache
+            .retry_after(&who, P1, t0)
+            .expect("Jira's backoff holds the scope");
+        assert!(
+            wait + Duration::from_secs(1) >= advertised
+                && wait < advertised + Duration::from_secs(2),
+            "{status}: {wait:?}"
+        );
+        assert!(wait > refresh);
+        let deadline = t0 + wait;
+
+        // A refresh interval later, and an instant before the deadline: no sweep, no search, nothing shown.
+        let before = searched.load(Ordering::SeqCst);
+        for at in [t0 + refresh, deadline - Duration::from_millis(1)] {
+            assert_eq!(
+                cache.refresh(&connection, &who, P1, at).await,
+                None,
+                "{status}"
+            );
+            assert_eq!(cache.read(&who, P1, at), ViewerWorkstreamRead::Unavailable);
+        }
+        assert_eq!(
+            searched.load(Ordering::SeqCst),
+            before,
+            "{status}: searched before Jira's deadline"
+        );
+
+        // At the deadline the next sweep runs and recovers.
+        assert_eq!(
+            cache.refresh(&connection, &who, P1, deadline).await,
+            Some(ViewerCommit::Published),
+            "{status}"
+        );
+        assert!(searched.load(Ordering::SeqCst) > before);
+        assert_eq!(keys(&ready(cache.read(&who, P1, deadline))), vec!["alpha"]);
+        assert_eq!(cache.retry_after(&who, P1, deadline), None);
+        assert_eq!(
+            cache.valid_for(&who, P1, deadline),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            cache.valid_for(&who, P1, deadline + Duration::from_secs(300)),
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unrepresentable_jira_backoff_withholds_without_panicking() {
+    // Retry-After: u64::MAX seconds. No timestamp can hold it, so the scope
+    // stays withheld past any refresh this process will make.
+    let relay = Relay::new(SITE_1, "account-a")
+        .answers(
+            P1,
+            vec![(429, json!({})), page(vec![epic("1", P1, &["ws:alpha"])])],
+        )
+        .retry_after("18446744073709551615");
+    let searched = relay.searched.clone();
+    let connection = connect(relay);
+    let who = viewer(&connection).await;
+    let cache = ViewerWorkstreamCache::new(Duration::from_secs(300));
+    let t0 = Instant::now();
+    assert_eq!(
+        cache.refresh(&connection, &who, P1, t0).await,
+        Some(ViewerCommit::Cleared)
+    );
+    // The latest representable deadline, or a hold that never ends where an
+    // instant cannot reach it: either way far beyond any refresh.
+    let millennium = Duration::from_secs(1000 * 365 * 24 * 3600);
+    assert!(
+        cache
+            .retry_after(&who, P1, t0)
+            .is_some_and(|wait| wait > millennium)
+    );
+    let before = searched.load(Ordering::SeqCst);
+    let later = t0 + Duration::from_secs(10 * 365 * 24 * 3600);
+    assert_eq!(cache.refresh(&connection, &who, P1, later).await, None);
+    assert_eq!(
+        cache.read(&who, P1, later),
+        ViewerWorkstreamRead::Unavailable
+    );
+    assert_eq!(searched.load(Ordering::SeqCst), before);
 }

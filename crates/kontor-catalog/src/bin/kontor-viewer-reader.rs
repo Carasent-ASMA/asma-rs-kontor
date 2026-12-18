@@ -189,6 +189,12 @@ fn listen(relay: Arc<StdioRelay>, start: watch::Sender<bool>, closed: watch::Sen
     let _ = closed.send(true);
 }
 
+/// The pause before the next sweep: the refresh interval, or Jira's backoff
+/// when that is longer.
+fn next_wait(refresh: Duration, backoff: Option<Duration>) -> Duration {
+    backoff.map_or(refresh, |backoff| backoff.max(refresh))
+}
+
 fn fail(failure: JiraReadFailure) -> ExitCode {
     emit(&json!({"type": "error", "failure": failure.as_str()}));
     ExitCode::from(2)
@@ -259,19 +265,41 @@ async fn main() -> ExitCode {
                 "unlabelled": view.unlabelled_epics(),
                 "conflicting": view.conflicting_epics(),
                 "invalid": view.invalid_epics(),
+                // Counted from the view's own sweep, so a reread never extends it.
                 "validForMs": u64::try_from(
-                    args.stale.saturating_sub(now.saturating_duration_since(began)).as_millis()
+                    cache.valid_for(viewer, project.id(), now).unwrap_or_default().as_millis()
                 ).unwrap_or(u64::MAX),
             }),
             ViewerWorkstreamRead::Pending => json!({"type": "status", "state": "pending"}),
             ViewerWorkstreamRead::NoAccess => json!({"type": "status", "state": "no_access"}),
             ViewerWorkstreamRead::Unavailable => json!({"type": "status", "state": "unavailable"}),
         });
+        // Jira's backoff outlasts a refresh interval when it says so.
+        let wait = next_wait(
+            args.refresh,
+            cache.retry_after(viewer, project.id(), Instant::now()),
+        );
         tokio::select! {
-            () = tokio::time::sleep(args.refresh) => {}
+            () = tokio::time::sleep(wait) => {}
             _ = closed.wait_for(|closed| *closed) => break,
         }
     }
     cache.invalidate_all();
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jira_backoff_outlasts_the_refresh_interval() {
+        let refresh = Duration::from_secs(60);
+        assert_eq!(next_wait(refresh, None), refresh);
+        assert_eq!(next_wait(refresh, Some(Duration::from_secs(5))), refresh);
+        assert_eq!(
+            next_wait(refresh, Some(Duration::from_secs(120))),
+            Duration::from_secs(120)
+        );
+    }
 }

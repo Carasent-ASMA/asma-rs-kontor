@@ -15,11 +15,16 @@
 //!
 //! A view is built only from a [`JiraViewerSweep`], which only a Jira answer
 //! can produce, and is read only with a [`JiraViewer`] Jira verified.
+//!
+//! A failed sweep that carries Jira's backoff (`Retry-After`, or the reader's
+//! own exhausted retry delay) holds its scope until that deadline: no sweep
+//! starts before it, and the scope stays withheld meanwhile.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use kontor_core::id::Timestamp;
 use kontor_jira::{
     JiraReadError, JiraReadFailure, JiraViewer, JiraViewerConnection, JiraViewerSweep,
 };
@@ -158,6 +163,8 @@ pub struct ViewerRefresh {
     scope: ViewerScope,
     generation: u64,
     started: Instant,
+    /// The real clock at `begin`, so a commit knows how long the sweep took.
+    clock: Instant,
 }
 
 #[derive(Debug)]
@@ -171,10 +178,30 @@ enum Answer {
     Unavailable,
 }
 
+/// A backoff deadline, or one too far to represent, which never comes.
+#[derive(Debug, Clone, Copy)]
+enum Hold {
+    Until(Instant),
+    Forever,
+}
+
+impl Hold {
+    fn remaining(self, now: Instant) -> Option<Duration> {
+        match self {
+            Self::Until(deadline) => deadline
+                .checked_duration_since(now)
+                .filter(|left| !left.is_zero()),
+            Self::Forever => Some(Duration::MAX),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Slot {
     generation: u64,
     refreshing_since: Option<Instant>,
+    /// Jira's backoff from the last failed sweep: no sweep before it.
+    not_before: Option<Hold>,
     answer: Answer,
 }
 
@@ -228,9 +255,47 @@ impl ViewerWorkstreamCache {
         }
     }
 
+    /// How long a verified view of this scope stays valid from `now`; `None`
+    /// when there is no current view. A view's validity counts from its own
+    /// sweep, never from a later read.
+    pub fn valid_for(
+        &self,
+        viewer: &JiraViewer,
+        project_id: &str,
+        now: Instant,
+    ) -> Option<Duration> {
+        match &self
+            .state()
+            .slots
+            .get(&ViewerScope::of(viewer, project_id))?
+            .answer
+        {
+            Answer::Ready { verified_at, .. } => self
+                .stale_window
+                .checked_sub(now.saturating_duration_since(*verified_at))
+                .filter(|left| !left.is_zero()),
+            _ => None,
+        }
+    }
+
+    /// How long this scope must still wait for Jira's backoff at `now`;
+    /// `None` when no backoff holds it.
+    pub fn retry_after(
+        &self,
+        viewer: &JiraViewer,
+        project_id: &str,
+        now: Instant,
+    ) -> Option<Duration> {
+        self.state()
+            .slots
+            .get(&ViewerScope::of(viewer, project_id))?
+            .not_before?
+            .remaining(now)
+    }
+
     /// Start a refresh, or `None` when one for the same scope is already
-    /// running. A refresh outstanding for a whole stale window is abandoned and
-    /// a new one fences it.
+    /// running or Jira's backoff still holds it. A refresh outstanding for a
+    /// whole stale window is abandoned and a new one fences it.
     pub fn begin(
         &self,
         viewer: &JiraViewer,
@@ -244,11 +309,15 @@ impl ViewerWorkstreamCache {
         let slot = state.slots.entry(scope.clone()).or_insert(Slot {
             generation: 0,
             refreshing_since: None,
+            not_before: None,
             answer: Answer::None,
         });
         if slot
             .refreshing_since
             .is_some_and(|since| now.saturating_duration_since(since) < self.stale_window)
+            || slot
+                .not_before
+                .is_some_and(|hold| hold.remaining(now).is_some())
         {
             return None;
         }
@@ -258,6 +327,7 @@ impl ViewerWorkstreamCache {
             scope,
             generation,
             started: now,
+            clock: Instant::now(),
         })
     }
 
@@ -277,6 +347,7 @@ impl ViewerWorkstreamCache {
             return ViewerCommit::Fenced;
         };
         slot.refreshing_since = None;
+        slot.not_before = None;
         match result {
             Ok(sweep) if ViewerScope::of(sweep.viewer(), sweep.project_id()) == refresh.scope => {
                 slot.answer = Answer::Ready {
@@ -290,6 +361,17 @@ impl ViewerWorkstreamCache {
                 ViewerCommit::Cleared
             }
             Err(error) => {
+                // The sweep ended about now on the caller's clock; Jira's
+                // deadline counts from there.
+                let finished = refresh
+                    .started
+                    .checked_add(refresh.clock.elapsed())
+                    .unwrap_or(refresh.started);
+                slot.not_before = backoff(error).map(|wait| {
+                    finished
+                        .checked_add(wait)
+                        .map_or(Hold::Forever, Hold::Until)
+                });
                 slot.answer = match error.failure {
                     JiraReadFailure::Permission
                     | JiraReadFailure::NotFound
@@ -337,6 +419,15 @@ impl ViewerWorkstreamCache {
             state
         })
     }
+}
+
+/// What remains of a failed read's backoff deadline: the reader sets it from
+/// Jira's `Retry-After`, or from its own retry delay when Jira sent none.
+fn backoff(error: &JiraReadError) -> Option<Duration> {
+    let until = error.backoff_until.as_deref()?.parse::<Timestamp>().ok()?;
+    Duration::try_from(until.duration_since(Timestamp::now()))
+        .ok()
+        .filter(|wait| !wait.is_zero())
 }
 
 impl Default for ViewerWorkstreamCache {
