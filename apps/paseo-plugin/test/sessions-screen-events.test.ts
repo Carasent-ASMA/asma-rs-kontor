@@ -357,7 +357,7 @@ function toggleChoice(key: string) {
 /** The facts the selector's Details for a choice show. */
 function choiceFacts(key: string): string {
   const props = selector();
-  return workstreamOptionLabel(props.options.find((option) => option.key === key)!, props.registryLoaded);
+  return workstreamOptionLabel(props.options.find((option) => option.key === key)!);
 }
 
 const colors = {
@@ -480,7 +480,7 @@ function scrollEvent(
   } as NativeSyntheticEvent<NativeScrollEvent>;
 }
 
-function renderScreen(organization?: Parameters<typeof SessionsScreen>[0]["organization"], compact = false, platform: "ios" | "web" = compact ? "ios" : "web", native?: Pick<Parameters<typeof SessionsScreen>[0], "projects" | "workspaces" | "projectId" | "epicKey" | "workstreamSources" | "workstreamReads" | "workstreamRegistry" | "planMappings">) {
+function renderScreen(organization?: Parameters<typeof SessionsScreen>[0]["organization"], compact = false, platform: "ios" | "web" = compact ? "ios" : "web", native?: Pick<Parameters<typeof SessionsScreen>[0], "projects" | "workspaces" | "projectId" | "epicKey">) {
   const navigation = {
     openAgent: () => undefined,
     openBrowser: () => undefined,
@@ -1048,12 +1048,12 @@ describe("SessionsScreen toolbar events", () => {
     expect(scrollToOffset).toHaveBeenCalled();
   });
 
-  it.each([true, false])("explains incomplete workstream availability with zero, one and unregistered associations (compact=%s)", (compact) => {
+  it.each([true, false])("explains local-only workstream availability with zero, one and a label-only association (compact=%s)", (compact) => {
     patchSessionView("host-a", { advancedOpen: true });
     directory.state = { ...(directory.state as object), entries: [] };
     renderScreen(undefined, compact);
     if (compact) openMobileFilters();
-    expect(selector().about).toContain("this list may be incomplete");
+    expect(selector().about).toContain("Registered, plan-declared and captured Jira workstreams are not offered here");
     const choices = () => selector().options.map((option) => option.label);
     expect(choices()).toHaveLength(0);
 
@@ -1066,7 +1066,7 @@ describe("SessionsScreen toolbar events", () => {
     directory.state = { ...(directory.state as object), entries: [sessionEntry("missing", {}), sessionEntry("unknown", { labels: { workstream: "unregistered-key" } })] };
     harness.flush();
     expect(choices().sort()).toEqual(["Other work", "unregistered-key"]);
-    expect(selector().about).toContain("Names may be unregistered");
+    expect(selector().about).toContain("their own labels, your display mappings and native desk projects");
     expect(readSessionView("host-a").streams).toEqual([]);
   });
 
@@ -1629,8 +1629,8 @@ describe("SessionsScreen toolbar events", () => {
     const expected: Record<string, string[]> = {
       conflict: ["Role: QA, from the role label", "Other role declarations: title says AUD", "Workstream: Review", "Epic: Unknown, no epic or task label", "Workspace: Workspace"],
       desk: ["Role: SWE, from the title", "Other role declarations: None", "Desk: Adam desk", "Workspace: Workspace"],
-      cwd: ["Role: SWE, from the title", "Other role declarations: None", "Workstream: Other work: no workstream or desk label and no display mapping", "Epic: Unknown, no epic or task label", "Linking: Settings, under Presentation and associations, can map this session or link it to a plan. Project and session names never link it.", "Workspace: No workspace · /tmp/scratch"],
-      nowhere: ["Role: No role: no kontor.role or role label, and no role prefix in the title", "Other role declarations: None", "Workstream: Other work: no workstream or desk label and no display mapping", "Epic: Unknown, no epic or task label", "Linking: Settings, under Presentation and associations, can map this session or link it to a plan. Project and session names never link it.", "Workspace: No workspace"],
+      cwd: ["Role: SWE, from the title", "Other role declarations: None", "Workstream: Other work: no workstream or desk label and no display mapping", "Epic: Unknown, no epic or task label", "Linking: Settings, under Presentation and associations, can map this session to a workstream. Project and session names, plans and Jira captures never link it.", "Workspace: No workspace · /tmp/scratch"],
+      nowhere: ["Role: No role: no kontor.role or role label, and no role prefix in the title", "Other role declarations: None", "Workstream: Other work: no workstream or desk label and no display mapping", "Epic: Unknown, no epic or task label", "Linking: Settings, under Presentation and associations, can map this session to a workstream. Project and session names, plans and Jira captures never link it.", "Workspace: No workspace"],
     };
     for (const [id, lines] of Object.entries(expected)) {
       (screen.dialog()!.props.onClose as () => void)(); harness.flush();
@@ -1726,8 +1726,6 @@ describe("SessionsScreen toolbar events", () => {
     expect(sessionDetailLines({ ...session, labels: { ...session.labels, workstream: "labelled" } }, {}).find((line) => line.label === "Workstream association")!.value).toBe("labelled");
     expect(lines({})).not.toHaveProperty("Workstream");
     expect(lines({})).not.toHaveProperty("Workstream source");
-    const derived = Object.fromEntries(sessionDetailLines(session, { "session:desk-with-epic": { workstream: "kontor" } }, null, "Workstream from the Jira ws:kontor label of ASMA-99101.").map(({ label, value }) => [label, value]));
-    expect(derived).toMatchObject({ "Native desk": "DESK • ADAM", "Workstream association": "kontor", "Workstream source": "Workstream from the Jira ws:kontor label of ASMA-99101." });
     expect(lines({})["Association verification"]).toBe("Workstream registry membership and epic/plan links are not checked here.");
     expect(lines({ "session:desk-with-epic": { workstream: "unregistered-association", epic: "ASMA-99999" } })).toMatchObject({
       "Native project ID": "prj_desk", "Native workspace ID": "wks_desk", "Workstream association": "unregistered-association",
@@ -1739,14 +1737,14 @@ describe("SessionsScreen toolbar events", () => {
     const labelsUnavailable = "Unavailable: session labels were not read";
     const linkingUnavailable = "Unavailable: session labels were not read, so plan or Jira links cannot be determined.";
     const ordinary = sessionEntry("catalog", { title: "QA • plain task", labels: { "kontor.role": "QA", workstream: "Kontor", epic: "ASMA-1" } });
-    const ordinaryLines = Object.fromEntries(sessionDetailLines(ordinary, {}, null, null, false).map(({ label, value }) => [label, value]));
+    const ordinaryLines = Object.fromEntries(sessionDetailLines(ordinary, {}, false).map(({ label, value }) => [label, value]));
     expect(ordinaryLines).toEqual({
       Role: labelsUnavailable, "Other role declarations": labelsUnavailable, Workstream: labelsUnavailable,
       Epic: labelsUnavailable, Linking: linkingUnavailable, Workspace: "Workspace",
     });
     const desk = sessionEntry("desk", { projectKey: "prj_desk", projectName: "DESK • ADAM", workspaceId: "wks_1", workspaceName: "ADAM",
       labels: { "kontor.role": "SWE", workstream: "Kontor", epic: "ASMA-99101" } });
-    const deskLines = Object.fromEntries(sessionDetailLines(desk, {}, null, "Workstream from the Jira ws:kontor label of ASMA-99101.", false).map(({ label, value }) => [label, value]));
+    const deskLines = Object.fromEntries(sessionDetailLines(desk, {}, false).map(({ label, value }) => [label, value]));
     expect(deskLines).toEqual({
       Role: labelsUnavailable, "Other role declarations": labelsUnavailable, "Native desk": "DESK • ADAM", "Native project ID": "prj_desk",
       Workspace: "ADAM", "Native workspace ID": "wks_1", "Workstream association": labelsUnavailable, "Epic association": labelsUnavailable,
@@ -2598,12 +2596,12 @@ describe("SessionsScreen mobile filter page", () => {
     expect(testIDs(harness.current())).not.toContain("sessions-mobile-clear-filters");
   });
 
-  it.each([true, false])("explains incomplete workstream availability with zero, one and unregistered associations (compact=%s)", (compact) => {
+  it.each([true, false])("explains local-only workstream availability with zero, one and a label-only association (compact=%s)", (compact) => {
     patchSessionView("host-a", { advancedOpen: true });
     directory.state = { ...(directory.state as object), entries: [] };
     renderScreen(undefined, compact);
     if (compact) openMobileFilters();
-    expect(selector().about).toContain("this list may be incomplete");
+    expect(selector().about).toContain("Registered, plan-declared and captured Jira workstreams are not offered here");
     const choices = () => selector().options.map((option) => option.label);
     expect(choices()).toHaveLength(0);
 
@@ -2616,7 +2614,7 @@ describe("SessionsScreen mobile filter page", () => {
     directory.state = { ...(directory.state as object), entries: [sessionEntry("missing", {}), sessionEntry("unknown", { labels: { workstream: "unregistered-key" } })] };
     harness.flush();
     expect(choices().sort()).toEqual(["Other work", "unregistered-key"]);
-    expect(selector().about).toContain("Names may be unregistered");
+    expect(selector().about).toContain("their own labels, your display mappings and native desk projects");
     expect(readSessionView("host-a").streams).toEqual([]);
   });
 
@@ -2769,13 +2767,20 @@ function closeMobileFilters() {
 }
 
 
-describe("plan-derived visible workstream choices on the current mobile/lifecycle screen", () => {
+/** Ready organization settings with these display mappings: this person's own local associations. */
+function mapped(displayMappings: typeof DEFAULT_ORGANIZATION_SETTINGS["displayMappings"]) {
+  return { state: { status: "ready", values: { ...DEFAULT_ORGANIZATION_SETTINGS, displayMappings }, revision: "r", saving: false, saveError: null, save: async () => true, reset: async () => true, reload: async () => {} },
+    save: async () => true } as unknown as NonNullable<Parameters<typeof SessionsScreen>[0]["organization"]>;
+}
+
+describe("local workstream choices on the current mobile/lifecycle screen", () => {
+  const linking = "Settings, under Presentation and associations, can map this session to a workstream. Project and session names, plans and Jira captures never link it.";
   beforeEach(() => { vi.useFakeTimers(); clearSessionViews({ work: "all", status: "current" }); harness.reset(); });
   afterEach(() => { harness.unmount(); vi.useRealTimers(); });
-  it.each([true, false])("renders zero-session registered choices from operator configuration (compact=%s)", async (compact) => {
+  it.each([true, false])("offers no registered workstream, even with the registry loaded on the host (compact=%s)", async (compact) => {
     const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
     const { join } = await import("node:path"); const { tmpdir } = await import("node:os");
-    const { readWorkstreamRegistry } = await import("../server/read-sources");
+    const { contributeReadSources, readWorkstreamRegistry } = await import("../server/read-sources");
     const { stringify } = await import("yaml");
     const root = await mkdtemp(join(tmpdir(), "kontor-registry-options-"));
     try {
@@ -2787,39 +2792,46 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
         workstreams: Object.fromEntries(keys.map(key => [key, { name: key }])),
         desks: { "pr-review-desk": { name: "Review" }, "adam-adhoc": { name: "Adam" }, support: { name: "Support" } } }));
       vi.stubEnv("PASEO_HOME", root); vi.stubEnv("KONTOR_PLUGIN_ASMA_WORKSPACE", "");
-      const registry = await readWorkstreamRegistry();
-      expect(registry.diagnostics).toEqual([]);
-      expect(registry.revision).toMatch(/^[a-f0-9]{64}$/);
-      expect(Object.keys(registry.workstreams)).toHaveLength(27);
+      // The host reads all 27 keys; what it sends a client carries none of them.
+      expect(Object.keys((await readWorkstreamRegistry()).workstreams)).toHaveLength(27);
+      const handlers = new Map<string, (input: unknown) => unknown>();
+      contributeReadSources({ handle: ((contract: { name: string }, handler: (input: unknown) => unknown) => { handlers.set(contract.name, handler); }) as never },
+        { read: async () => ({ status: "ready", values: DEFAULT_ORGANIZATION_SETTINGS }), subscribe: () => () => {} } as never, { sources: [], diagnostics: [] });
+      for (const name of ["sources.list", "sources.summaries"]) {
+        const sent = JSON.stringify(await handlers.get(name)!({}));
+        for (const key of keys) expect(sent, name).not.toContain(`"${key}"`);
+      }
       directory.state = { ...emptyDirectoryState(), entries: [], status: "ready", live: true, inventoryComplete: true };
       patchSessionView("host-a", { query: "", advancedOpen: true, ...toolbarOpenPatch(true) });
-      renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [], workstreamReads: {}, workstreamRegistry: registry });
+      renderScreen(undefined, compact, compact ? "ios" : "web");
       if (compact) openMobileFilters();
-      for (const key of keys) expect(choiceFacts(key)).toContain("0 sessions");
-      expect(selector().options.map((option) => option.key)).toEqual(keys);
-      expect(Object.keys(registry.desks)).toEqual(["pr-review-desk", "adam-adhoc", "support"]);
+      expect(selector().options).toEqual([]);
+      expect(selector().about).toContain("Registered, plan-declared and captured Jira workstreams are not offered here");
+      expect(textOf(harness.current())).not.toMatch(/access|reporting|workstream-0/);
     } finally { vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); }
   });
-  it.each([true, false])("renders unknown session counts when catalog rows carry no labels (compact=%s)", async (compact) => {
-    const { source, read, registry } = await import("./plan-workstream-fixtures");
-    directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { labels: {} })], source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false };
+  it.each([true, false])("renders unknown session counts when catalog rows carry no labels, and offers only local choices (compact=%s)", async (compact) => {
+    directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { labels: {} }), sessionEntry("desk", { labels: {}, projectKey: "prj_desk", projectName: "DESK • ADAM" })],
+      source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false };
     patchSessionView("host-a", { query: "", advancedOpen: true, includeArchived: false, ...toolbarOpenPatch(true) });
-    renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [source], workstreamReads: { plan: read }, workstreamRegistry: registry });
+    renderScreen(undefined, compact, compact ? "ios" : "web");
     if (compact) openMobileFilters();
-    expect(choiceFacts("adopus-graphql")).toContain("session count unavailable");
-    expect(choiceFacts("adopus-graphql")).not.toContain("0 sessions");
+    expect(selector().options.map((option) => option.key)).toEqual(["adam", "other work"]);
+    expect(choiceFacts("adam")).toContain("session count unavailable");
+    expect(choiceFacts("adam")).not.toContain("0 sessions");
     expect(selector().about).toContain("Session counts are unavailable");
-    expect(selector().options.map((option) => option.key)).toContain("adopus-graphql");
   });
 
-  it.each([true, false])("keeps My work choices when label counts are unavailable (compact=%s)", async (compact) => {
-    const { source, read, registry } = await import("./plan-workstream-fixtures");
+  it.each([true, false])("offers My work the same local choices when label counts are unavailable, never every configured one (compact=%s)", async (compact) => {
     directory.state = { ...emptyDirectoryState(), entries: [sessionEntry("catalog", { labels: {} })], source: "catalog", status: "ready", live: false, inventoryComplete: true, labelsComplete: false, lastUpdatedAt: 1 };
-    patchSessionView("host-a", { query: "", advancedOpen: true, includeArchived: false, work: "mine", ...toolbarOpenPatch(true) });
-    renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [source], workstreamReads: { plan: read }, workstreamRegistry: registry });
+    patchSessionView("host-a", { query: "", advancedOpen: true, includeArchived: false, work: "mine", streams: ["adopus-graphql"], ...toolbarOpenPatch(true) });
+    renderScreen(mapped({ "workspace:mapped": { workstream: "mapped-here" } }), compact, compact ? "ios" : "web", { workspaces: [{ id: "mapped", name: "Mapped", projectKey: "project" }] });
     if (compact) openMobileFilters();
-    expect(selector().options.map((option) => option.key)).toContain("adopus-graphql");
-    expect(selector().about).toContain("My work shows every choice");
+    expect(selector().options.map((option) => option.key)).toEqual(["mapped-here", "other work"]);
+    // A remembered key this context does not carry is not selected, named or counted.
+    expect(selector().selected).toEqual([]);
+    expect(textOf(harness.current())).not.toContain("adopus-graphql");
+    expect(selector().about).not.toContain("My work shows every choice");
   });
 
   it.each([true, false])("keeps the Filters summary's filtered placement counts unavailable under unknown labels (compact=%s)", (compact) => {
@@ -2890,65 +2902,85 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
     expect(textOf(harness.current())).not.toContain("No epic linked");
   });
 
-  it.each([true, false])("renders graphless and registry-only choices, filters rows, and clears streams (compact=%s)", async (compact) => {
-    const { source, read, registry } = await import("./plan-workstream-fixtures");
-    const entries = [sessionEntry("linked", { labels: { epic: "ASMA-7575" } })];
+  it.each([true, false])("filters rows by a local choice and clears streams, with no plan, registry or captured key offered (compact=%s)", async (compact) => {
+    const { jiraCapture } = await import("../client/page-data");
+    const { source, read } = await import("./plan-workstream-fixtures");
+    // The host captured ASMA-7575 with ws:adopus-graphql; a plan declares it too. Neither is this viewer's verified Jira.
+    const jira = jiraCapture([{ ...read, source: { ...source, id: "jira", kind: "jira" }, jiraHistory: { schema: "consumption/data@2", generated: "2026-10-20T16:03:00+00:00",
+      provenance: { path: "/configured/capture.json", sha256: "b".repeat(64), capturedEpics: 1 }, selection: ["ASMA-7575"],
+      epics: [{ key: "ASMA-7575", ws: "adopus-graphql", status: "In Progress", cat: "indeterminate", children: [] }] } }]);
+    const entries = [sessionEntry("linked", { labels: { epic: "ASMA-7575" } }), sessionEntry("labelled", { labels: { workstream: "alpha" } })].map((entry) => ({ ...entry, jira }));
     directory.state = { ...emptyDirectoryState(), entries, status: "ready", live: true, inventoryComplete: true };
     patchSessionView("host-a", { query: "", advancedOpen: true, includeArchived: false, streams: [], ...toolbarOpenPatch(true) });
-    const { planWorkstreamMappings } = await import("../client/plan-workstreams");
-    const mappings = planWorkstreamMappings([source], { plan: read }, entries, [], {}, {});
-    renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [source], workstreamReads: { plan: read }, workstreamRegistry: registry, planMappings: mappings });
+    renderScreen(undefined, compact, compact ? "ios" : "web");
     if (compact) openMobileFilters();
-    expect(choiceFacts("adopus-graphql")).toContain("1 session · 1 workspace · 1 plan · registered");
-    expect(choiceFacts("access")).toContain("0 sessions");
+    expect(selector().options.map((option) => option.key)).toEqual(["alpha", "other work"]);
+    expect(choiceFacts("alpha")).toBe("alpha · 1 session · 1 workspace");
+    expect(choiceFacts("other work")).toBe("Other work · no workstream link · 1 session · 1 workspace");
     if (compact) closeMobileFilters();
     expect(sessionRowIds()).toEqual([]);
     if (compact) openMobileFilters();
-    toggleChoice("adopus-graphql");
+    toggleChoice("alpha");
     if (compact) closeMobileFilters();
-    expandAll(); expect(sessionRowIds()).toEqual(["linked"]);
+    expandAll(); expect(sessionRowIds()).toEqual(["labelled"]);
+    expect(textOf(harness.current())).not.toContain("adopus-graphql");
     if (compact) openMobileFilters();
     const clear = walk(harness.current()).find((node) => node.type === ClearFiltersButton)!;
     (clear.props.onPress as () => void)(); harness.flush();
     expect(readSessionView("host-a").streams).toBeNull();
   });
+
+  it.each([true, false])("drops a remembered key this context does not carry from the filter, the chips and the summary (compact=%s)", (compact) => {
+    const entries = [sessionEntry("labelled", { labels: { workstream: "alpha" } }), sessionEntry("other")];
+    directory.state = { ...emptyDirectoryState(), entries, status: "ready", live: true, inventoryComplete: true };
+    // An older version offered registry, plan and captured keys; one is still remembered beside a local one.
+    patchSessionView("host-a", { query: "", advancedOpen: true, includeArchived: false, streams: ["qnr-v2", "alpha"], ...toolbarOpenPatch(true) });
+    renderScreen(undefined, compact, compact ? "ios" : "web");
+    expandAll();
+    expect(sessionRowIds()).toEqual(["labelled"]);
+    if (compact) openMobileFilters();
+    expect(selector().selected).toEqual(["alpha"]);
+    expect(findByTestID(harness.current(), "sessions-remove-streams").props.label).toBe("Workstreams: alpha ×");
+    expect(textOf(harness.current())).not.toMatch(/qnr-v2|Unavailable \(/);
+    expect(JSON.stringify(walk(harness.current()).map((element) => element.props.accessibilityLabel ?? null))).not.toContain("qnr-v2");
+    // Nothing is written back: the saved view keeps what the person saved until they change it.
+    expect(readSessionView("host-a").streams).toEqual(["qnr-v2", "alpha"]);
+    toggleChoice("alpha");
+    expect(readSessionView("host-a").streams).toEqual([]);
+  });
   it.each([true, false])("counts only native workspaces in the current project and epic (compact=%s)", async (compact) => {
-    const { source, read, registry } = await import("./plan-workstream-fixtures");
     directory.state = { ...emptyDirectoryState(), entries: [], status: "ready", live: true, inventoryComplete: true };
     patchSessionView("host-a", { query: "", advancedOpen: true, ...toolbarOpenPatch(true) });
-    renderScreen(undefined, compact, compact ? "ios" : "web", {
-      projectId: "included-project", epicKey: "ASMA-7575",
-      projects: [{ id: "included-project", name: "Existing project" }, { id: "outside-project", name: "Other project" }],
-      workspaces: [{ id: "empty", name: "Existing empty workspace", projectKey: "included-project" }, { id: "outside", name: "Outside workspace", projectKey: "outside-project" }],
-      planMappings: { "workspace:empty": { epic: "ASMA-7575", workstream: "adopus-graphql" }, "workspace:outside": { epic: "ASMA-7575", workstream: "adopus-graphql" } },
-      workstreamSources: [source], workstreamReads: { plan: read }, workstreamRegistry: registry,
-    });
+    renderScreen(mapped({ "workspace:empty": { epic: "ASMA-7575", workstream: "adopus-graphql" }, "workspace:outside": { epic: "ASMA-7575", workstream: "adopus-graphql" } }),
+      compact, compact ? "ios" : "web", {
+        projectId: "included-project", epicKey: "ASMA-7575",
+        projects: [{ id: "included-project", name: "Existing project" }, { id: "outside-project", name: "Other project" }],
+        workspaces: [{ id: "empty", name: "Existing empty workspace", projectKey: "included-project" }, { id: "outside", name: "Outside workspace", projectKey: "outside-project" }],
+      });
     if (compact) openMobileFilters();
-    expect(choiceFacts("adopus-graphql")).toContain("0 sessions · 1 workspace · 1 plan · registered");
+    // This person's own workspace mapping is a local association: offered, with its workspace counted once.
+    expect(choiceFacts("adopus-graphql")).toBe("adopus-graphql · 0 sessions · 1 workspace");
   });
-  it.each([true, false])("names desk-held, plan-only and unlinked choices, an unloaded registry once, and the outside-desks shortcut (compact=%s)", async (compact) => {
-    const { source, read } = await import("./plan-workstream-fixtures");
-    const plan = { ...source, id: "beta", path: "/docs/beta.md", epic: "ASMA-2" };
-    const planRead = { ...read, source: plan, planMetadata: { workstream: "beta", epic: "ASMA-2", diagnostics: [] } };
+  it.each([true, false])("names desk-held and unlinked choices, never a plan-only one, and the outside-desks shortcut (compact=%s)", async (compact) => {
     const desk = { projectKey: "prj_desk", projectName: "DESK • ADAM", workspaceId: "wks_desk" };
     const entries = [sessionEntry("desk-own", desk), sessionEntry("desk-filed", { ...desk, labels: { workstream: "alpha" } }),
       sessionEntry("esw-filed", { projectKey: "prj_esw", projectName: "ESW • ASMA-1", workspaceId: "wks_esw", labels: { workstream: "alpha" } }),
-      sessionEntry("esw-bare", { projectKey: "prj_plan", projectName: "ESW • ASMA-2", workspaceId: "wks_plan" })];
+      sessionEntry("esw-bare", { projectKey: "prj_plan", projectName: "ESW • ASMA-2", workspaceId: "wks_plan", labels: { epic: "ASMA-2" } })];
     directory.state = { ...emptyDirectoryState(), entries, status: "ready", live: true, inventoryComplete: true };
     patchSessionView("host-a", { query: "", advancedOpen: true, ...toolbarOpenPatch(true) });
-    renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [plan], workstreamReads: { beta: planRead }, planMappings: {} });
+    renderScreen(undefined, compact, compact ? "ios" : "web");
     if (compact) openMobileFilters();
-    expect(choiceFacts("alpha")).toBe("alpha · 2 sessions (1 shown under DESK • ADAM) · 2 workspaces · 0 plans");
-    expect(choiceFacts("adam")).toBe("adam · desk category · 1 session · 1 workspace · 0 plans · desk shows 1 more session filed under other workstreams");
-    expect(choiceFacts("beta")).toBe("beta · plan only · 0 sessions · 0 workspaces · 1 plan");
-    expect(choiceFacts("other work")).toBe("Other work · no workstream link · 1 session · 1 workspace · 0 plans");
+    expect(choiceFacts("alpha")).toBe("alpha · 2 sessions (1 shown under DESK • ADAM) · 2 workspaces");
+    expect(choiceFacts("adam")).toBe("adam · desk category · 1 session · 1 workspace · desk shows 1 more session filed under other workstreams");
+    expect(choiceFacts("other work")).toBe("Other work · no workstream link · 1 session · 1 workspace");
+    expect(selector().options.map((option) => option.key)).toEqual(["adam", "alpha", "other work"]);
     // All is selected; Details show every fact without hover.
     expect(selector().selected).toBeNull();
     const footer = selector().about;
-    expect(footer).toContain("The workstream registry is not loaded, so no choice says whether it is registered.");
+    expect(footer).toContain("their own labels, your display mappings and native desk projects");
     expect(footer).toContain("a choice names the desk where it counts sessions shown there");
     toggleChoice("alpha");
-    expect(readSessionView("host-a").streams).toEqual(["adam", "beta", "other work"]);
+    expect(readSessionView("host-a").streams).toEqual(["adam", "other work"]);
     if (compact) closeMobileFilters();
     if (!compact) {
       const shortcut = findByTestID(harness.current(), "sessions-shortcut-4").props;
@@ -2956,34 +2988,29 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
     }
     // A partial read keeps the same association counts, and Filters says beside them that the read is partial.
     directory.state = { ...emptyDirectoryState(), entries, status: "ready", live: false, inventoryComplete: false, lastUpdatedAt: 0 };
-    renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [plan], workstreamReads: { beta: planRead }, planMappings: {} });
+    renderScreen(undefined, compact, compact ? "ios" : "web");
     if (compact) openMobileFilters();
-    expect(choiceFacts("alpha")).toBe("alpha · 2 sessions (1 shown under DESK • ADAM) · 2 workspaces · 0 plans");
-    expect(choiceFacts("other work")).toBe("Other work · no workstream link · 1 session · 1 workspace · 0 plans");
+    expect(choiceFacts("alpha")).toBe("alpha · 2 sessions (1 shown under DESK • ADAM) · 2 workspaces");
+    expect(choiceFacts("other work")).toBe("Other work · no workstream link · 1 session · 1 workspace");
     expect(textOf(findByTestID(harness.current(), "sessions-options-count"))).toContain("partial inventory read");
     if (compact) closeMobileFilters();
-    const { planFallbackNote } = await import("../client/plan-workstreams");
-    const note = planFallbackNote([plan], { beta: planRead }, null, "prj_plan");
-    expect(sessionDetailLines(entries[3]!, {}, note).find((line) => line.label === "Linking")!.value).toBe("No known ASMA epic, so no plan applies. Settings, under Presentation and associations, can map this session or link it to a plan. Project and session names never link it.");
-    // Epic sources that disagree leave no known epic, and the note agrees with the Epic line rather than claiming no label.
-    const { declaredScope } = await import("../client/session-organization");
+    expect(sessionDetailLines(entries[3]!, {}).find((line) => line.label === "Linking")!.value).toBe(linking);
+    // Epic sources that disagree leave no known epic; Linking names only where a mapping is made.
     const disputed = sessionEntry("disputed", { projectKey: "prj_plan", projectName: "ESW • ASMA-2", workspaceId: "wks_plan", labels: { epic: "ASMA-2", "jira.epic": "ASMA-3" } });
-    const disputedLines = sessionDetailLines(disputed, {}, planFallbackNote([plan], { beta: planRead }, declaredScope(disputed, {}).epic, "prj_plan"));
+    const disputedLines = sessionDetailLines(disputed, {});
     expect(disputedLines.find((line) => line.label === "Epic")!.value).toBe("Unknown, sources disagree: the epic label says ASMA-2; the jira.epic label says ASMA-3");
-    expect(disputedLines.find((line) => line.label === "Linking")!.value).toMatch(/^No known ASMA epic, so no plan applies\. Settings/);
-    expect(sessionDetailLines(entries[1]!, {}, note).some((line) => line.label === "Linking")).toBe(false);
+    expect(disputedLines.find((line) => line.label === "Linking")!.value).toBe(linking);
+    expect(sessionDetailLines(entries[1]!, {}).some((line) => line.label === "Linking")).toBe(false);
   });
   // The reported "Epic unknown · ESW • ASMA-7869/8101/8108" rows beside a recognized "ASMA-8101 · ESW • ASMA-8101" row, as the
   // 2026-10-21 reads shape them, with neutral native IDs. A session's own labels, or the Jira capture for its task, settle its
   // epic; an unlabelled session or an unmapped empty workspace stays unknown; no project name settles an epic.
   const esw = (key: string) => ({ projectKey: `prj_${key}`, projectName: `ESW • ASMA-${key}` });
-  const linking = "Settings, under Presentation and associations, can map this session or link it to a plan. Project and session names never link it.";
-  type Plan = typeof import("./plan-workstream-fixtures");
-  function renderEsw(compact: boolean, plan: Plan, entries: readonly ReturnType<typeof sessionEntry>[], emptyWorkspaces: readonly { id: string; name: string }[] = [],
+  function renderEsw(compact: boolean, entries: readonly ReturnType<typeof sessionEntry>[], emptyWorkspaces: readonly { id: string; name: string }[] = [],
     projects?: Parameters<typeof SessionsScreen>[0]["projects"]) {
     directory.state = { ...emptyDirectoryState(), entries, status: "ready", live: true, inventoryComplete: true };
     patchSessionView("host-a", { query: "", grouping: "hierarchy", status: "all", ...toolbarOpenPatch(true) });
-    renderScreen(undefined, compact, compact ? "ios" : "web", { workstreamSources: [plan.source], workstreamReads: { plan: plan.read }, planMappings: {}, projects,
+    renderScreen(undefined, compact, compact ? "ios" : "web", { projects,
       workspaces: [...entries.map((entry) => ({ id: entry.workspaceId!, name: entry.workspaceName!, projectKey: entry.projectKey, projectName: entry.projectName })),
         ...emptyWorkspaces.map((workspace) => ({ ...workspace, ...esw("8101") }))] });
     expandAll();
@@ -3002,17 +3029,17 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
   it.each([true, false])("keeps an empty-workspace unknown row apart from unknown sessions and the recognized epic, and says why in Details (compact=%s)", async (compact) => {
     const entries = [sessionEntry("labelled-8101", { ...esw("8101"), workspaceId: "wks_8101", labels: { "jira.epic": "ASMA-8101" } }),
       sessionEntry("bare-7869", { ...esw("7869"), workspaceId: "wks_7869" }), sessionEntry("bare-8108", { ...esw("8108"), workspaceId: "wks_8108" })];
-    renderEsw(compact, await import("./plan-workstream-fixtures"), entries,
+    renderEsw(compact, entries,
       [{ id: "wks_8101_empty_a", name: "ASMA-8107 • Merged producer provenance" }, { id: "wks_8101_empty_b", name: "TSW • ASMA-8107 • Lifecycle merged provenance" }]);
     // ESW • ASMA-8101's unknown row holds only its two empty workspaces, so no session or Details sits behind it.
     expect(epicRows()).toEqual([["ASMA-8101 · ESW • ASMA-8101", 1], ["No epic linked · ESW • ASMA-7869", 1], ["No epic linked · ESW • ASMA-8101", 0], ["No epic linked · ESW • ASMA-8108", 1]]);
     expect(listRows().flatMap((row) => row.kind === "session" && row.entry.projectKey === "prj_8101" ? [row.entry.id] : [])).toEqual(["labelled-8101"]);
     if (compact) openMobileFilters();
-    expect(choiceFacts("other work")).toBe("Other work · no workstream link · 3 sessions · 3 workspaces · 0 plans");
+    expect(choiceFacts("other work")).toBe("Other work · no workstream link · 3 sessions · 3 workspaces");
     if (compact) closeMobileFilters();
-    // The screen passes each session's own known epic to the note, so a recognized epic is named, not reported unknown.
-    expect(placement("labelled-8101")).toEqual(["Epic: ASMA-8101, from the jira.epic label", `Linking: No configured plan declares ASMA-8101. ${linking}`]);
-    for (const id of ["bare-7869", "bare-8108"]) expect(placement(id)).toEqual(["Epic: Unknown, no epic or task label", `Linking: No known ASMA epic, so no plan applies. ${linking}`]);
+    // A recognized epic is named, not reported unknown; no plan or capture is offered as a link.
+    expect(placement("labelled-8101")).toEqual(["Epic: ASMA-8101, from the jira.epic label", `Linking: ${linking}`]);
+    for (const id of ["bare-7869", "bare-8108"]) expect(placement(id)).toEqual(["Epic: Unknown, no epic or task label", `Linking: ${linking}`]);
   });
 
   it.each([true, false])("names the epic a task-only or dual-epic session settles on, and shows a task-only epic as unknown without a Jira capture (compact=%s)", async (compact) => {
@@ -3025,15 +3052,15 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
     // Only the capture names task ASMA-8343's parent. jira.parent is not an epic label, so the jira.epic label alone settles the second.
     const shapes = [sessionEntry("task-8343", { ...esw("8108"), workspaceId: "wks_8343", labels: { "asma.task": "ASMA-8343" } }),
       sessionEntry("dual-8001", { ...esw("7869"), workspaceId: "wks_8001", labels: { "jira.epic": "ASMA-8001", "jira.parent": "ASMA-7869" } })];
-    const dual = ["Epic: ASMA-8001, from the jira.epic label", `Linking: No configured plan declares ASMA-8001. ${linking}`];
-    renderEsw(compact, plan, shapes.map((entry) => ({ ...entry, jira: captured })));
+    const dual = ["Epic: ASMA-8001, from the jira.epic label", `Linking: ${linking}`];
+    renderEsw(compact, shapes.map((entry) => ({ ...entry, jira: captured })));
     expect(epicRows()).toEqual([["ASMA-8001 · ESW • ASMA-7869", 1], ["ASMA-8108 · ESW • ASMA-8108", 1]]);
-    expect(placement("task-8343")).toEqual([`Epic: ASMA-8108, from the Jira capture of ${generated} for ASMA-8343`, `Linking: No configured plan declares ASMA-8108. ${linking}`]);
+    expect(placement("task-8343")).toEqual([`Epic: ASMA-8108, from the Jira capture of ${generated} for ASMA-8343`, `Linking: ${linking}`]);
     expect(placement("dual-8001")).toEqual(dual);
     // With no Jira capture read, the same task-only session is unknown and says why; the labelled one is unchanged.
-    renderEsw(compact, plan, shapes.map((entry) => ({ ...entry, jira: jiraCapture([]) })));
+    renderEsw(compact, shapes.map((entry) => ({ ...entry, jira: jiraCapture([]) })));
     expect(epicRows()).toEqual([["ASMA-8001 · ESW • ASMA-7869", 1], ["No epic linked · ESW • ASMA-8108", 1]]);
-    expect(placement("task-8343")).toEqual(["Epic: Unknown, no Jira capture read for ASMA-8343", `Linking: No known ASMA epic, so no plan applies. ${linking}`]);
+    expect(placement("task-8343")).toEqual(["Epic: Unknown, no Jira capture read for ASMA-8343", `Linking: ${linking}`]);
     expect(placement("dual-8001")).toEqual(dual);
   });
 
@@ -3044,7 +3071,7 @@ describe("plan-derived visible workstream choices on the current mobile/lifecycl
     const entries = [sessionEntry("labelled-7869", { ...esw("7869"), workspaceId: "wks_7869_a", labels: { "jira.epic": "ASMA-7869" } }), sessionEntry("bare-7869", { ...esw("7869"), workspaceId: "wks_7869_b" }),
       sessionEntry("labelled-8101", { ...esw("8101"), workspaceId: "wks_8101", labels: { "jira.epic": "ASMA-8101" } }),
       ...folders.map((folder) => sessionEntry(`kontor-${folder}`, { projectKey: `prj_${folder}`, projectName: "asma-rs-kontor", workspaceId: `wks_${folder}` }))];
-    renderEsw(compact, await import("./plan-workstream-fixtures"), entries, [], folders.map((folder) => ({ id: `prj_${folder}`, name: "asma-rs-kontor", root: `/checkouts/.worktrees/${folder}/asma-rs-kontor` })));
+    renderEsw(compact, entries, [], folders.map((folder) => ({ id: `prj_${folder}`, name: "asma-rs-kontor", root: `/checkouts/.worktrees/${folder}/asma-rs-kontor` })));
     expect(listRows().flatMap((row) => row.kind === "group" && row.group.kind === "epic" ? [[row.group.label, row.group.totalCount, row.group.detail]] : [])).toEqual([
       ["ASMA-7869", 1, "ESW • ASMA-7869 · 1 more session of this project has no known epic"],
       ["No epic linked", 1, "ESW • ASMA-7869 · 1 session with no known epic · same project as ASMA-7869"],
@@ -3432,7 +3459,8 @@ describe("independent Layout, Group by and exact scope", () => {
     renderScreen(undefined, false, "web", { projects: NATIVE_DESK_PROJECTS, workspaces: NATIVE_DESK_WORKSPACES });
     expect(sessionRowIds()).toEqual([]);
     expect(findByTestID(harness.current(), "sessions-remove-desk").props.label).toContain("Unavailable native desk");
-    expect(findByTestID(harness.current(), "sessions-remove-streams").props.label).toContain("Unavailable (gone)");
+    // A saved key this context does not carry is never named; the filter it leaves selects nothing.
+    expect(findByTestID(harness.current(), "sessions-remove-streams").props.label).toBe("Workstreams: None ×");
     expect(findByTestID(harness.current(), "sessions-remove-epic").props.label).toContain("ASMA-404 (unavailable)");
     expect(scopeControl("epic").props.selected).toBe("known:ASMA-404");
     press("sessions-remove-epic"); expect(readSessionView("host-a").epic).toBeNull();

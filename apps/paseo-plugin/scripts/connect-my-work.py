@@ -261,6 +261,9 @@ def run(reader_path: str, relay: Relay, ask=input, say=print) -> int:
                 while (message := from_reader()) is not None:
                     if message.get("type") in ("view", "status"):
                         lines.send(message)
+                    if message == {"type": "status", "state": "no_access"}:
+                        say("Jira refused this account or project, or no longer signs you in as the person you confirmed. "
+                            "The connection ended; choose Connect in My work again once your access is back.")
             except (OSError, ValueError, SystemExit):
                 pass
             done.set()

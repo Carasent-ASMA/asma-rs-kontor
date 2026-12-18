@@ -56,16 +56,19 @@ const scopeOf = (identity: MyWorkJiraIdentity) => `${identity.cloudId}/${identit
 
 /**
  * Only a current, ready read is held; any other event drops it. A read of another scope replaces it; the chosen
- * key and the filter survive only within the same scope, the key only while that scope still offers it.
+ * key and the filter survive only within the same scope, the key only while that scope still offers it. An ended or
+ * unavailable pairing is final: a late event on it restores nothing, and only a new subscription pairs again.
  */
 export function panelReducer(state: PanelState, action: PanelAction): PanelState {
   switch (action.type) {
     case "event": {
       const { event, now } = action;
+      if (state.event?.state === "ended" || state.event?.state === "unavailable") return state;
       let held: HeldView | null = null;
       if (event.state === "connected" && event.status === "ready" && event.view) {
         const claimed = Date.parse(event.view.expiresAt);
-        // A claimed expiry is believed only up to the stale window from now: no read lives longer than that.
+        // The reader's own deadline, never restarted on arrival, and believed only up to the stale window from now:
+        // this device's clock may differ from the host's, and no read lives longer than that window.
         const expiresAtMs = Number.isFinite(claimed) ? Math.min(claimed, now + MAX_VIEW_MS) : Number.NaN;
         if (expiresAtMs > now) held = { scope: scopeOf(event.identity), identity: event.identity, view: event.view, expiresAtMs };
       }
@@ -125,10 +128,10 @@ export function myWorkJiraText(state: PanelState, visible: HeldView | null, subs
         cancelled: "The terminal stopped without connecting.",
         disconnected: "The terminal closed the connection.",
         invalid: "The terminal sent something unexpected, so the connection ended.",
+        revoked: "Jira refused this account or project, or the terminal no longer signs in as the person who confirmed. Nothing from it is shown; connect again once access is back.",
       }[event.reason] };
     case "connected": {
       if (event.status === "refreshing") return { line: `Jira: reading your epics (${who(event.identity)})`, detail: null };
-      if (event.status === "no_access") return { line: `Jira: no access (${who(event.identity)})`, detail: "Jira refused this project for your account, so nothing from it is shown." };
       if (event.status === "unavailable") return { line: `Jira: unavailable (${who(event.identity)})`, detail: "Jira did not answer; nothing older is shown." };
       if (!visible) return { line: `Jira: unavailable (${who(event.identity)})`, detail: "The last read is too old to show; waiting for a fresh one." };
       const { workstreams, unlabelled, conflicting, invalid } = visible.view;

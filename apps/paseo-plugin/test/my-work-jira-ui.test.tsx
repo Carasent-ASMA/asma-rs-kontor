@@ -58,11 +58,11 @@ describe("My work Jira panel model", () => {
     expect(visibleView(held, "live", NOW)?.view.workstreams).toEqual(["alpha", "beta"]);
     for (const event of [
       { state: "connected", identity: IDENTITY, status: "refreshing", view: null },
-      { state: "connected", identity: IDENTITY, status: "no_access", view: null },
       { state: "connected", identity: IDENTITY, status: "unavailable", view: null },
       { state: "connected", identity: IDENTITY, status: "expired", view: null },
       { state: "pairing", code: "AB3D-EFGH-JK7M", expiresAt: new Date(NOW).toISOString() },
       { state: "ended", reason: "disconnected" },
+      { state: "ended", reason: "revoked" },
     ] as MyWorkJiraEvent[]) expect(apply(held, event).held).toBeNull();
     // An already expired read is never held; a claim past the stale window is cut to it.
     expect(apply(EMPTY_PANEL, ready(IDENTITY, ["alpha"], NOW)).held).toBeNull();
@@ -114,6 +114,42 @@ describe("My work Jira panel model", () => {
     expect(listedKeys(many, "nothing")).toEqual({ keys: [], more: 0 });
   });
 
+  it("keeps the reader's own deadline through a slow link and a clock that differs or steps", () => {
+    const at = (now: number, expiresAt: number) => panelReducer(EMPTY_PANEL, { type: "event", event: ready(IDENTITY, ["alpha"], expiresAt), now });
+    // Delivered 50 s late: still the reader's deadline, never 60 s from arrival.
+    const late = at(NOW + 50_000, NOW + 60_000);
+    expect(late.held?.expiresAtMs).toBe(NOW + 60_000);
+    expect(visibleView(late, "live", NOW + 59_999)).not.toBeNull();
+    expect(visibleView(late, "live", NOW + 60_000)).toBeNull();
+    // Buffered past its deadline: refused on arrival, payload and all.
+    for (const delay of [60_000, 600_000]) {
+      const stale = at(NOW + delay, NOW + 60_000);
+      expect(stale.held).toBeNull();
+      expect(JSON.stringify(stale)).not.toContain("alpha");
+    }
+    // This device's clock an hour behind the host's: believed for at most the stale window from now.
+    expect(at(NOW - 3_600_000, NOW + 60_000).held?.expiresAtMs).toBe(NOW - 3_600_000 + MAX_VIEW_MS);
+    // An hour ahead: already past here, so refused.
+    expect(at(NOW + 3_600_000, NOW + 60_000).held).toBeNull();
+    // A time that does not parse is never held.
+    const malformed = { ...ready(IDENTITY, ["alpha"], NOW), view: { workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAt: "soon" } } as MyWorkJiraEvent;
+    expect(panelReducer(EMPTY_PANEL, { type: "event", event: malformed, now: NOW }).held).toBeNull();
+  });
+
+  it("ends for good when Jira refuses access: a late event restores nothing until a new subscription", () => {
+    const held = panelReducer(apply(EMPTY_PANEL, ready(IDENTITY, ["alpha"], NOW + 60_000)), { type: "choose", key: "alpha" });
+    const revoked = apply(held, { state: "ended", reason: "revoked" });
+    expect(revoked).toEqual({ event: { state: "ended", reason: "revoked" }, held: null, chosen: null, filter: "" });
+    for (const late of [ready(IDENTITY, ["alpha"], NOW + 60_000), { state: "connected", identity: IDENTITY, status: "refreshing", view: null },
+      { state: "pairing", code: "AB3D-EFGH-JK7M", expiresAt: new Date(NOW + 120_000).toISOString() }] as MyWorkJiraEvent[]) {
+      expect(apply(revoked, late)).toBe(revoked);
+    }
+    expect(apply({ ...EMPTY_PANEL, event: { state: "unavailable" } }, ready(IDENTITY, ["alpha"], NOW + 60_000)).held).toBeNull();
+    // Offline drops it; the re-subscribe pairs from scratch.
+    const fresh = apply(panelReducer(revoked, { type: "offline" }), { state: "pairing", code: "AB3D-EFGH-JK7M", expiresAt: new Date(NOW + 120_000).toISOString() });
+    expect(fresh.event?.state).toBe("pairing");
+  });
+
   it("fences a late expiry timer to the read it was set for", () => {
     const first = apply(EMPTY_PANEL, ready(IDENTITY, ["alpha"], NOW + 1_000));
     const second = apply(first, ready(IDENTITY, ["alpha"], NOW + 60_000));
@@ -123,14 +159,15 @@ describe("My work Jira panel model", () => {
 
   it("says no access, no workstreams, refreshing and unavailable differently, and pairs only on this machine", () => {
     const say = (event: MyWorkJiraEvent) => { const state = apply(EMPTY_PANEL, event); return myWorkJiraText(state, visibleView(state, "live", NOW), "live"); };
+    const revoked = say({ state: "ended", reason: "revoked" });
+    expect(revoked).toEqual({ line: "Jira: not connected", detail: expect.stringMatching(/^Jira refused this account or project.*connect again once access is back\.$/) });
+    expect(JSON.stringify(revoked)).not.toMatch(/Synthetic|site\.example|SYN/);
     const lines = [
-      say({ state: "connected", identity: IDENTITY, status: "no_access", view: null }).line,
       say(ready(IDENTITY, [], NOW + 60_000)).line,
       say({ state: "connected", identity: IDENTITY, status: "refreshing", view: null }).line,
       say({ state: "connected", identity: IDENTITY, status: "unavailable", view: null }).line,
     ];
     expect(lines).toEqual([
-      "Jira: no access (Synthetic Person · SYN on site.example)",
       "Jira: no workstreams in your epics (Synthetic Person · SYN on site.example)",
       "Jira: reading your epics (Synthetic Person · SYN on site.example)",
       "Jira: unavailable (Synthetic Person · SYN on site.example)",
@@ -231,6 +268,25 @@ describe("My work Jira panel, rendered", () => {
     expect(runtime.hub.released).toBe(2);
     expect(ui.body()).toContain("Jira: not connected");
     expect(ui.body()).not.toContain("ws:alpha");
+
+    // Jira refuses access: the pairing ends for good, and a late read restores nothing.
+    await ui.press("my-work-jira-connect");
+    await ui.status("live");
+    await ui.emit(ready(IDENTITY, ["alpha"], Date.now() + 60_000));
+    expect(ui.has("my-work-jira-private")).toBe(true);
+    await ui.emit({ state: "ended", reason: "revoked" });
+    expect(ui.has("my-work-jira-private")).toBe(false);
+    expect(ui.body()).toContain("connect again once access is back");
+    await ui.emit(ready(IDENTITY, ["alpha"], Date.now() + 60_000));
+    expect(ui.has("my-work-jira-private")).toBe(false);
+    expect(ui.body()).not.toContain("ws:alpha");
+    expect(ui.text("my-work-jira-disconnect")).toBe("Close");
+    // A reconnect re-subscribes from scratch: a new code, which needs the terminal again.
+    await ui.status("connecting");
+    await ui.status("live");
+    await ui.emit({ state: "pairing", code: "QR5T-VWXY-Z234", expiresAt: new Date(Date.now() + 120_000).toISOString() });
+    expect(ui.body()).toContain("QR5T-VWXY-Z234");
+    expect(ui.has("my-work-jira-private")).toBe(false);
     await ui.unmount();
   });
 });

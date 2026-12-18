@@ -1,10 +1,10 @@
 """Offline end-to-end driver: the real terminal helper and reader against a synthetic Jira.
 
-    python3 -I my-work-jira-e2e.py READER CODE
+    python3 -I my-work-jira-e2e.py READER CODE [revoke]
 
 Serves a synthetic Jira on loopback (two search pages, labelled, unlabelled and conflicting epics),
 points the helper's relay at it, types CODE and confirms, and runs the helper until My work closes
-the channel. Every line the person would see goes to stdout; the last line is JSON with the reads
+the channel. With `revoke`, Jira refuses the search (403) after the person confirmed. Every line the person would see goes to stdout; the last line is JSON with the reads
 the synthetic Jira answered. Synthetic sites, accounts and credentials only.
 """
 import importlib.util
@@ -36,6 +36,7 @@ PAGES = {
     "p2": {"issues": [epic(4, ["ws:alpha", "ws:beta"]), epic(5, ["ws:gamma"], level=0)], "isLast": True},
 }
 seen: list[dict] = []
+REVOKE = sys.argv[3:] == ["revoke"]
 
 
 class Jira(BaseHTTPRequestHandler):
@@ -55,6 +56,8 @@ class Jira(BaseHTTPRequestHandler):
             "/rest/api/3/search/jql": (200, PAGES.get(dict(query).get("nextPageToken"))),
         }.get(parts.path, (404, {}))
         status, payload = body if authorized or parts.path == "/_edge/tenant_info" else (401, {})
+        if REVOKE and parts.path == "/rest/api/3/search/jql":
+            status, payload = 403, {}
         data = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")

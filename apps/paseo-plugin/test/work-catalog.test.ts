@@ -231,7 +231,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.view?.sources[1]?.conflicts[0]).toMatchObject({ kind: "moved_key", subject: "ASMA-1" });
     expect(read.view?.entries.map((value) => value.logicalPlanId)).toEqual(["plan-a", "plan-b", "plan-c"]);
     expect(read.view?.entries.find((value) => value.logicalPlanId === "plan-a")).toMatchObject({
-      sourceIds: ["source-a"], epic: "ASMA-1", workstream: "kontor", pendingVerification: 1,
+      sourceIds: ["source-a"], epic: "ASMA-1", workstream: null, pendingVerification: 1,
     });
     expect(read.view?.entriesTruncated).toBe(false);
     expect(read.snapshot).toEqual({ savedAt: new Date(Date.parse(AS_OF)).toISOString(), sourceAsOf: AS_OF });

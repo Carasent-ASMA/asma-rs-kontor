@@ -11,9 +11,16 @@
 //! Out (stdout):
 //! * `{"type":"get","id":N,"path":P,"query":[[K,V],...]}` asks the relay;
 //! * `{"type":"verified","cloudId","accountId","displayName","project":{"id","key","name"}}`;
-//! * `{"type":"view","workstreams":[...],"unlabelled","conflicting","invalid","validForMs"}`;
+//! * `{"type":"view","workstreams":[...],"unlabelled","conflicting","invalid","expiresAtMs"}`;
 //! * `{"type":"status","state":"pending"|"no_access"|"unavailable"}`;
 //! * `{"type":"error","failure":F}` before a non-zero exit.
+//!
+//! `expiresAtMs` is the view's own deadline in Unix milliseconds on this
+//! machine's clock, counted from the sweep that verified it: forwarding never
+//! extends it. `no_access` is final: Jira refused the account or project, or
+//! the connection no longer reads as the verified person. The reader forgets
+//! everything and exits 3; reading again needs a new pairing. A rate limit, an
+//! outage or an empty project keeps it running.
 //!
 //! In (stdin):
 //! * `{"type":"answer","id":N,"status":S,"retryAfter":R|null,"body":TEXT}`;
@@ -25,7 +32,7 @@ use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
 use kontor_catalog::viewer_workstreams::{ViewerWorkstreamCache, ViewerWorkstreamRead};
@@ -195,6 +202,16 @@ fn next_wait(refresh: Duration, backoff: Option<Duration>) -> Duration {
     backoff.map_or(refresh, |backoff| backoff.max(refresh))
 }
 
+/// A view's deadline in Unix milliseconds: `left` of its validity from the
+/// wall clock `now`. An unrepresentable one is the epoch, which every
+/// receiver refuses as expired.
+fn expires_at_ms(now: SystemTime, left: Duration) -> u64 {
+    now.checked_add(left)
+        .and_then(|deadline| deadline.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|since| u64::try_from(since.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 fn fail(failure: JiraReadFailure) -> ExitCode {
     emit(&json!({"type": "error", "failure": failure.as_str()}));
     ExitCode::from(2)
@@ -258,7 +275,8 @@ async fn main() -> ExitCode {
             _ = closed.wait_for(|closed| *closed) => break,
         }
         let now = Instant::now();
-        emit(&match cache.read(viewer, project.id(), now) {
+        let read = cache.read(viewer, project.id(), now);
+        emit(&match &read {
             ViewerWorkstreamRead::Ready(view) => json!({
                 "type": "view",
                 "workstreams": view.workstreams().collect::<Vec<_>>(),
@@ -266,14 +284,21 @@ async fn main() -> ExitCode {
                 "conflicting": view.conflicting_epics(),
                 "invalid": view.invalid_epics(),
                 // Counted from the view's own sweep, so a reread never extends it.
-                "validForMs": u64::try_from(
-                    cache.valid_for(viewer, project.id(), now).unwrap_or_default().as_millis()
-                ).unwrap_or(u64::MAX),
+                "expiresAtMs": expires_at_ms(
+                    SystemTime::now(),
+                    cache.valid_for(viewer, project.id(), now).unwrap_or_default(),
+                ),
             }),
             ViewerWorkstreamRead::Pending => json!({"type": "status", "state": "pending"}),
             ViewerWorkstreamRead::NoAccess => json!({"type": "status", "state": "no_access"}),
             ViewerWorkstreamRead::Unavailable => json!({"type": "status", "state": "unavailable"}),
         });
+        if read == ViewerWorkstreamRead::NoAccess {
+            // Refused or no longer the verified person: nothing is retried on
+            // this pairing.
+            cache.invalidate_all();
+            return ExitCode::from(3);
+        }
         // Jira's backoff outlasts a refresh interval when it says so.
         let wait = next_wait(
             args.refresh,
@@ -291,6 +316,14 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_deadline_is_absolute_and_never_overflows() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_micros(1_000_999);
+        assert_eq!(expires_at_ms(at, Duration::from_secs(300)), 301_000);
+        assert_eq!(expires_at_ms(at, Duration::ZERO), 1_000);
+        assert_eq!(expires_at_ms(at, Duration::MAX), 0);
+    }
 
     #[test]
     fn jira_backoff_outlasts_the_refresh_interval() {

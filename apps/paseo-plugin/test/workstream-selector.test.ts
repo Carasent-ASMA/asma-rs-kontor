@@ -23,14 +23,14 @@ const text = (node: unknown): string => node === null || node === undefined || t
 const byTestID = (tree: unknown, testID: string) => walk(tree).find((element) => element.props.testID === testID);
 
 const option = (key: string, label: string, extra: Partial<WorkstreamOption> = {}): WorkstreamOption =>
-  ({ key, label, registered: true, plans: 0, sessions: 2, workspaces: 1, desk: false, shownUnder: {}, othersInDesk: 0, emptyInDesk: 0, ...extra });
-const options = [option("beta", "Beta", { sessions: 0, workspaces: 0, plans: 1 }), option("alpha", "Alpha & Co"), option("gamma", "Gamma", { registered: false })];
+  ({ key, label, sessions: 2, workspaces: 1, desk: false, shownUnder: {}, othersInDesk: 0, emptyInDesk: 0, ...extra });
+const options = [option("beta", "Beta", { sessions: 0, workspaces: 1 }), option("alpha", "Alpha & Co"), option("gamma", "Gamma", { desk: true })];
 const colors = new Proxy({}, { get: () => "#000" }) as never;
 
 function render(props: Partial<Parameters<typeof WorkstreamSelector>[0]> = {}) {
   state.cursor = 0;
   const onChange = vi.fn(), onOpen = vi.fn();
-  const tree = WorkstreamSelector({ options, selected: null, open: true, registryLoaded: true, about: "Counts are inventory facts.", colors, compact: false, onOpen, onChange, ...props });
+  const tree = WorkstreamSelector({ options, selected: null, open: true, about: "Counts are inventory facts.", colors, compact: false, onOpen, onChange, ...props });
   return { tree, onChange, onOpen };
 }
 
@@ -48,10 +48,11 @@ describe("association choice helpers", () => {
     expect(toggleSelection(["a"], ["a", "b"], "a")).toEqual([]);
   });
 
-  it("summarises All, None and an explicit selection with an unavailable key", () => {
+  it("summarises All, None and an explicit selection, never naming or counting a key it does not offer", () => {
     expect(selectionSummary(null, options)).toEqual({ line: "Workstream associations · All · 3 available", names: null });
     expect(selectionSummary([], options)).toEqual({ line: "Workstream associations · None · 3 available", names: null });
-    expect(selectionSummary(["alpha", "gone", "beta"], options)).toEqual({ line: "Workstream associations · 3 selected · 3 available", names: "Alpha & Co, Unavailable association +1" });
+    expect(selectionSummary(["alpha", "refused", "beta"], options)).toEqual({ line: "Workstream associations · 2 selected · 3 available", names: "Alpha & Co, Beta" });
+    expect(selectionSummary(["refused"], options)).toEqual({ line: "Workstream associations · None · 3 available", names: null });
   });
 });
 
@@ -66,15 +67,16 @@ describe("association selector", () => {
     expect(onOpen).toHaveBeenCalledWith(true);
   });
 
-  it("keeps selected and unavailable choices pinned while search narrows only the others", () => {
+  it("keeps selected choices pinned while search narrows only the others, and never renders a key it does not offer", () => {
     state.values[0] = "alp";
-    const { tree } = render({ selected: ["beta", "gone"] });
+    const { tree } = render({ selected: ["beta", "refused"] });
     const rows = walk(tree).filter((element) => element.props.accessibilityRole === "checkbox");
     expect(rows.map((row) => [row.props.testID, row.props["aria-checked"]])).toEqual([
-      ["workstream-option-beta", true], ["workstream-option-gone", true], ["workstream-option-alpha", false]]);
-    expect(rows.map((row) => row.props.accessibilityLabel)).toEqual(["Beta, 0 sessions", "Unavailable association, not in this context", "Alpha & Co, 2 sessions"]);
-    expect(text(tree)).toContain("Selected (2)");
-    expect(text(tree)).toContain("plan only");
+      ["workstream-option-beta", true], ["workstream-option-alpha", false]]);
+    expect(rows.map((row) => row.props.accessibilityLabel)).toEqual(["Beta, 0 sessions", "Alpha & Co, 2 sessions"]);
+    expect(text(tree)).toContain("Selected (1)");
+    expect(JSON.stringify(walk(tree).map((element) => element.props))).not.toContain("refused");
+    expect(text(tree)).not.toMatch(/plan only|registered|Unavailable/);
   });
 
   it("toggles from All with the complete universe, and offers All and None", () => {
@@ -86,26 +88,27 @@ describe("association selector", () => {
     expect(onChange).toHaveBeenLastCalledWith([]);
     (byTestID(tree, "sessions-associations-all")!.props.onPress as () => void)();
     expect(onChange).toHaveBeenLastCalledWith(null);
-    expect(text(tree)).toContain("unregistered");
+    expect(text(tree)).toContain("desk category");
   });
 
-  it("shows every fact of a choice in its own Details, and the saved key of an unavailable one", () => {
+  it("shows every fact of a choice in its own Details, and none for a key it does not offer", () => {
     state.values[1] = "beta";
     let { tree } = render({ selected: ["gone"] });
-    expect(text(byTestID(tree, "workstream-facts-beta"))).toBe(workstreamOptionLabel(options[0]!, true));
+    expect(text(byTestID(tree, "workstream-facts-beta"))).toBe(workstreamOptionLabel(options[0]!));
+    expect(text(byTestID(tree, "workstream-facts-beta"))).toBe("Beta · 0 sessions · 1 workspace");
     expect(byTestID(tree, "workstream-details-beta")!.props["aria-expanded"]).toBe(true);
     state.values[1] = "gone";
     ({ tree } = render({ selected: ["gone"] }));
-    expect(text(byTestID(tree, "workstream-facts-gone"))).toContain("Saved key gone is selected");
+    expect(byTestID(tree, "workstream-facts-gone")).toBeUndefined();
+    expect(text(tree)).not.toContain("gone");
   });
 
-  it("renders unknown counts instead of zero or plan-only for unlabelled catalog rows", () => {
-    const unknown = option("unknown", "Unknown workstream", { sessions: 0, workspaces: 0, plans: 1, countsUnknown: true });
+  it("renders unknown counts instead of zero for unlabelled catalog rows", () => {
+    const unknown = option("unknown", "Unknown workstream", { sessions: 0, workspaces: 0, countsUnknown: true });
     state.values[1] = "unknown";
     const { tree } = render({ options: [unknown], scopeCounts: new Map([["unknown", 0]]), scopeLabel: "in My work" });
     expect(byTestID(tree, "workstream-option-unknown")!.props.accessibilityLabel).toBe("Unknown workstream, session count unavailable, assigned count unavailable");
     expect(text(tree)).not.toContain("0 sessions");
-    expect(text(tree)).not.toContain("plan only");
     expect(text(byTestID(tree, "workstream-facts-unknown"))).toContain("session count unavailable");
   });
 
@@ -115,23 +118,13 @@ describe("association selector", () => {
     expect(byTestID(tree, "workstream-option-gamma")!.props.accessibilityLabel).toBe("Gamma, 2 sessions, 0 in My work");
   });
 
-  it("counts the choices My work leaves out without listing them, and offers All work", () => {
-    const hidden = [option("access", "Access & login", { sessions: 0, workspaces: 0 }), option("qnr-v2", "QNR v2", { sessions: 0, workspaces: 0 })];
-    const onShowAll = vi.fn();
-    let { tree } = render({ hidden, onShowAll });
-    expect(text(byTestID(tree, "sessions-associations-hidden"))).toContain("2 workstreams have no sessions here.");
-    expect(byTestID(tree, "workstream-option-qnr-v2")).toBeUndefined();
-    (byTestID(tree, "sessions-associations-show-all")!.props.onPress as () => void)();
-    expect(onShowAll).toHaveBeenCalledTimes(1);
-    state.values = []; state.values[0] = "qnr";
-    ({ tree } = render({ hidden, onShowAll }));
+  it("has no hidden count, omitted list or All work expansion: a search finds only what it lists", () => {
+    state.values[0] = "qnr";
+    const { tree } = render();
     expect(text(tree)).toContain("No other association matches.");
-    expect(text(byTestID(tree, "sessions-associations-hidden"))).toContain("1 matching workstream has no sessions here.");
-    state.values = []; state.values[0] = "alp";
-    ({ tree } = render({ hidden, onShowAll }));
     expect(byTestID(tree, "sessions-associations-hidden")).toBeUndefined();
-    state.values = [];
-    expect(byTestID(render().tree, "sessions-associations-hidden")).toBeUndefined();
+    expect(byTestID(tree, "sessions-associations-show-all")).toBeUndefined();
+    expect(text(tree)).not.toMatch(/no sessions here|Show in All work/);
   });
 
   it("closes on compact Back before Filters handles it", () => {

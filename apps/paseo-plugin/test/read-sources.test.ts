@@ -133,19 +133,38 @@ describe("metadata-only source summaries", () => {
     const invalid = await readConfiguredSummary({ ...source, kind: "decisions" });
     expect(invalid.status).toBe("unavailable"); expect(invalid.diagnostics.join()).toContain("Expected a decisions records document");
   });
-  it("registers one summaries request alongside the unchanged read and list requests", async () => {
-    const { source } = await fixture("---\nworkstream: tokenomics\n---\n# No graph");
+  it("answers every request without a structured workstream, keeping the plan's own text and epic", async () => {
+    const markdown = "---\nworkstream: tokenomics\nepic: ASMA-1\n---\n# No graph";
+    const { source: plain } = await fixture(markdown);
+    const source = { ...plain, workstream: "registered", epic: "ASMA-1" };
+    const root = dirname(source.path), registryFile = join(root, "config/orchestration/workstreams.yml");
+    await mkdir(dirname(registryFile), { recursive: true });
+    await writeFile(registryFile, "schema_version: 1\nworkstreams:\n  access:\n    name: Access\ndesks: {}\n");
+    vi.stubEnv("KONTOR_PLUGIN_ASMA_WORKSPACE", root);
     const server = { handle: vi.fn() };
-    const settings: PluginSettings<typeof organizationSettingsSchema> = { read: async () => ({ status: "ready", revision: "1", values: DEFAULT_ORGANIZATION_SETTINGS }), subscribe: () => () => {} };
+    const values = { ...DEFAULT_ORGANIZATION_SETTINGS, planAssociations: { [source.id]: ["session-1"] } };
+    const settings: PluginSettings<typeof organizationSettingsSchema> = { read: async () => ({ status: "ready", revision: "1", values }), subscribe: () => () => {} };
     const stop = contributeReadSources(server, settings, { sources: [source], diagnostics: [] });
-    const handler = (name: string) => server.handle.mock.calls.find(([rpc]) => rpc.name === name)![1];
-    const summaries = await handler(readSourceSummaries.name)({});
-    expect(summaries.sources).toEqual([source]); expect(summaries.diagnostics).toEqual([]);
-    expect(summaries.registry).toBeDefined();
-    expect(summaries.reads[source.id]).toMatchObject({ status: "ready", content: null, graph: null, records: null, planMetadata: { workstream: "tokenomics" } });
-    // The existing exact read still returns the Markdown.
-    expect(await handler(readSource.name)({ sourceId: source.id })).toMatchObject({ content: expect.stringContaining("# No graph"), status: "ready" });
-    stop();
+    try {
+      const handler = (name: string) => server.handle.mock.calls.find(([rpc]) => rpc.name === name)![1];
+      const answers = {
+        list: listReadSources.output.parse(await handler(listReadSources.name)({})),
+        summaries: readSourceSummaries.output.parse(await handler(readSourceSummaries.name)({})),
+        read: readSource.output.parse(await handler(readSource.name)({ sourceId: source.id })),
+        plans: readPlanAssociations.output.parse(await handler(readPlanAssociations.name)({})),
+      };
+      const redacted = { ...source, workstream: null };
+      expect(answers.list.sources).toEqual([redacted]); expect(answers.summaries.sources).toEqual([redacted]); expect(answers.plans.sources).toEqual([redacted]);
+      expect(answers.summaries.reads[source.id]).toMatchObject({ status: "ready", content: null, source: redacted, planMetadata: { workstream: null, epic: "ASMA-1" } });
+      // The exact read keeps the Markdown and its front matter: local text is not stripped.
+      expect(answers.read).toMatchObject({ status: "ready", content: markdown, source: redacted, planMetadata: { workstream: null, epic: "ASMA-1" } });
+      expect(answers.plans.associations).toEqual({ [source.id]: ["session-1"] });
+      for (const registry of [answers.list.registry, answers.summaries.registry]) {
+        expect(registry).not.toHaveProperty("workstreams"); expect(registry.path).toBe(registryFile);
+      }
+      for (const answer of [answers.list, answers.summaries, answers.plans, { ...answers.read, content: null }])
+        expect(JSON.stringify(answer)).not.toMatch(/registered|tokenomics|access/i);
+    } finally { stop(); vi.unstubAllEnvs(); }
   });
 });
 

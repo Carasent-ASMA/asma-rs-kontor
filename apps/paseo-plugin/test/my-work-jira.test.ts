@@ -3,7 +3,7 @@ import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { MAX_ATTEMPTS, pairMyWorkJira } from "../server/my-work-jira";
+import { MAX_ATTEMPTS, MAX_VALID_MS, pairMyWorkJira } from "../server/my-work-jira";
 import { myWorkJiraEventSchema, type MyWorkJiraEvent } from "../shared/my-work-jira";
 
 const temporary: string[] = [];
@@ -26,7 +26,7 @@ async function channel(): Promise<string> {
 }
 
 /** One subscription: its pushed events, validated as the client would read them, and its abort. */
-function subscribe(directory: string, options: { pairingMs?: number; failAt?: MyWorkJiraEvent["state"]; failHow?: "reject" | "throw"; aborted?: boolean } = {}) {
+function subscribe(directory: string, options: { pairingMs?: number; now?: () => number; failAt?: MyWorkJiraEvent["state"]; failHow?: "reject" | "throw"; aborted?: boolean } = {}) {
   const events: MyWorkJiraEvent[] = [];
   const waiters: Array<() => void> = [];
   const controller = new AbortController();
@@ -43,7 +43,7 @@ function subscribe(directory: string, options: { pairingMs?: number; failAt?: My
       return Promise.resolve();
     },
     signal: controller.signal,
-  }, { directory, pairingMs: options.pairingMs });
+  }, { directory, pairingMs: options.pairingMs, now: options.now });
   const next = async (predicate: (event: MyWorkJiraEvent) => boolean): Promise<MyWorkJiraEvent> => {
     for (;;) {
       const found = events.find(predicate);
@@ -91,8 +91,8 @@ async function helper(path: string) {
   return { send: (message: object) => socket.write(`${JSON.stringify(message)}\n`), raw: (text: string) => socket.write(text), receive, gone, end: () => socket.end() };
 }
 
-async function bind(directory: string) {
-  const subscription = subscribe(directory);
+async function bind(directory: string, now?: () => number) {
+  const subscription = subscribe(directory, { now });
   const { code, path } = await subscription.pairing();
   const terminal = await helper(path);
   terminal.send({ type: "pair", code });
@@ -129,7 +129,7 @@ describe("My work Jira pairing", () => {
     expect(await terminal.receive()).toEqual({ type: "bound" });
     terminal.send({ type: "identity", ...IDENTITY });
     expect(await subscription.next((event) => event.state === "connected")).toEqual({ state: "connected", identity: IDENTITY, status: "refreshing", view: null });
-    terminal.send({ type: "view", workstreams: ["beta", "alpha", "alpha"], unlabelled: 1, conflicting: 0, invalid: 2, validForMs: 60_000 });
+    terminal.send({ type: "view", workstreams: ["beta", "alpha", "alpha"], unlabelled: 1, conflicting: 0, invalid: 2, expiresAtMs: Date.now() + 60_000 });
     const ready = await subscription.next((event) => event.state === "connected" && event.status === "ready");
     expect(ready.state === "connected" && ready.view).toMatchObject({ workstreams: ["alpha", "beta"], unlabelled: 1, conflicting: 0, invalid: 2 });
     // Used once: the listener is gone, so the same code cannot pair a second terminal.
@@ -140,7 +140,7 @@ describe("My work Jira pairing", () => {
 
   it("refuses an identity or a view before both sides confirmed", async () => {
     const directory = await channel();
-    for (const early of [{ type: "identity", ...IDENTITY }, { type: "view", workstreams: [], unlabelled: 0, conflicting: 0, invalid: 0, validForMs: 1000 }]) {
+    for (const early of [{ type: "identity", ...IDENTITY }, { type: "view", workstreams: [], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 1000 }]) {
       const subscription = subscribe(directory);
       const { code, path } = await subscription.pairing();
       const terminal = await helper(path);
@@ -192,25 +192,106 @@ describe("My work Jira pairing", () => {
     terminal.send({ type: "confirm" });
     await terminal.receive();
     terminal.send({ type: "identity", ...IDENTITY });
-    terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, validForMs: 60_000 });
+    terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 60_000 });
     await first.next((event) => event.state === "connected" && event.status === "ready");
     expect(second.events.map((event) => event.state)).toEqual(["pairing"]);
     first.abort();
     second.abort();
   });
 
-  it("denies an expired view, carries statuses without a view and ends on a malformed view", async () => {
+  it("denies an expired view, keeps the pairing through an outage or an empty read, and ends on a malformed view", async () => {
     const { subscription, terminal } = await bind(await channel());
-    terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, validForMs: 30 });
+    terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 30 });
     await subscription.next((event) => event.state === "connected" && event.status === "ready");
     expect(await subscription.next((event) => event.state === "connected" && event.status === "expired")).toMatchObject({ view: null });
-    terminal.send({ type: "status", state: "no_access" });
-    expect(await subscription.next((event) => event.state === "connected" && event.status === "no_access")).toMatchObject({ view: null });
+    // A rate limit or an outage, a pending read and an empty project are not a loss of access.
     terminal.send({ type: "status", state: "unavailable" });
-    await subscription.next((event) => event.state === "connected" && event.status === "unavailable");
-    terminal.send({ type: "view", workstreams: ["Not A Key"], unlabelled: 0, conflicting: 0, invalid: 0, validForMs: 30 });
+    expect(await subscription.next((event) => event.state === "connected" && event.status === "unavailable")).toMatchObject({ view: null });
+    terminal.send({ type: "status", state: "pending" });
+    await subscription.next((event) => event.state === "connected" && event.status === "refreshing" && subscription.events.indexOf(event) > 2);
+    terminal.send({ type: "view", workstreams: [], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 60_000 });
+    expect(await subscription.next((event) => event.state === "connected" && event.status === "ready" && event.view?.workstreams.length === 0)).toBeTruthy();
+    terminal.send({ type: "view", workstreams: ["Not A Key"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 60_000 });
     expect(await subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "invalid" });
+    expect(subscription.events.filter((event) => event.state === "ended")).toHaveLength(1);
     await terminal.gone();
+  });
+
+  it("keeps the reader's own deadline through a delayed or buffered relay and a stepped clock", async () => {
+    let clock = Date.now();
+    const deadline = clock + 60_000;
+    // Delivered 59.95 s late: the deadline as sent, and the expiry 50 ms later, never a fresh minute.
+    const late = await bind(await channel(), () => clock);
+    clock = deadline - 50;
+    late.terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: deadline });
+    const ready = await late.subscription.next((event) => event.state === "connected" && event.status === "ready");
+    expect(ready.state === "connected" && ready.view?.expiresAt).toBe(new Date(deadline).toISOString());
+    const started = performance.now();
+    await late.subscription.next((event) => event.state === "connected" && event.status === "expired");
+    expect(performance.now() - started).toBeLessThan(1_000);
+    // A wall-clock step after arrival moves nothing: the expiry timer is monotonic.
+    clock = Date.now();
+    late.terminal.send({ type: "view", workstreams: ["beta"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: clock + 80 });
+    await late.subscription.next((event) => event.state === "connected" && event.status === "ready" && event.view?.workstreams[0] === "beta");
+    const seen = late.subscription.events.length;
+    clock -= 3_600_000;
+    await late.subscription.next((event) => event.state === "connected" && event.status === "expired" && late.subscription.events.indexOf(event) >= seen);
+    late.subscription.abort();
+
+    for (const [reason, at, expiresAtMs] of [
+      ["buffered past its deadline", deadline + 1, deadline],
+      ["exactly at its deadline", deadline, deadline],
+      ["this clock stepped back an hour", deadline - 3_600_000, deadline],
+      ["further ahead than the stale window", deadline - 60_000, deadline - 60_000 + MAX_VALID_MS + 1],
+      ["the epoch", deadline, 0],
+    ] as const) {
+      clock = at;
+      const bound = await bind(await channel(), () => clock);
+      bound.terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs });
+      expect(await bound.subscription.next((event) => event.state === "connected" && event.status === "expired"), reason).toMatchObject({ view: null });
+      expect(bound.subscription.events.some((event) => event.state === "connected" && event.status === "ready"), reason).toBe(false);
+      expect(JSON.stringify(bound.subscription.events), reason).not.toContain("alpha");
+      bound.subscription.abort();
+    }
+    // At the stale window exactly: shown, until then and no longer.
+    clock = Date.now();
+    const edge = await bind(await channel(), () => clock);
+    edge.terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: clock + MAX_VALID_MS });
+    const shown = await edge.subscription.next((event) => event.state === "connected" && event.status === "ready");
+    expect(shown.state === "connected" && shown.view?.expiresAt).toBe(new Date(clock + MAX_VALID_MS).toISOString());
+    edge.subscription.abort();
+    // A time that is not a whole non-negative number of milliseconds is a broken message.
+    for (const expiresAtMs of [-1, 1.5, "2026-10-25T10:00:00Z", null]) {
+      const broken = await bind(await channel());
+      broken.terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs });
+      expect(await broken.subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "invalid" });
+    }
+  });
+
+  it("ends for good when Jira refuses access, ignores the terminal after it, and pairs again only from scratch", async () => {
+    const directory = await channel();
+    const { subscription, terminal, path } = await bind(directory);
+    terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 60_000 });
+    await subscription.next((event) => event.state === "connected" && event.status === "ready");
+    terminal.send({ type: "status", state: "no_access" });
+    // Late lines already in flight behind the refusal.
+    terminal.send({ type: "view", workstreams: ["beta"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 60_000 });
+    terminal.send({ type: "status", state: "unavailable" });
+    expect(await subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "revoked" });
+    await terminal.gone();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(subscription.events.at(-1)).toEqual({ state: "ended", reason: "revoked" });
+    expect(JSON.stringify(subscription.events)).not.toContain("beta");
+    expect(await refused(path)).toBe(true);
+    // A re-subscribe has a new code; nothing of the old pairing opens it.
+    const again = subscribe(directory);
+    const fresh = await again.pairing();
+    expect(again.events.map((event) => event.state)).toEqual(["pairing"]);
+    const old = await helper(fresh.path);
+    old.send({ type: "identity", ...IDENTITY });
+    expect(await old.receive()).toBeNull();
+    expect(again.events.map((event) => event.state)).toEqual(["pairing"]);
+    again.abort();
   });
 
   it("cancels from the terminal, and ends when the terminal goes", async () => {
@@ -232,23 +313,20 @@ describe("My work Jira pairing", () => {
     const before = subscription.events.length;
     subscription.abort();
     await terminal.gone();
-    terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, validForMs: 60_000 });
+    terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 60_000 });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(subscription.events.length).toBe(before);
   });
 
-  it("refuses an overlong line, framed or not, and a view that claims to outlive the stale window", async () => {
+  it("refuses an overlong line, framed or not", async () => {
     const unframed = await bind(await channel());
     unframed.terminal.raw("x".repeat(70 * 1024));
     expect(await unframed.subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "invalid" });
     // One newline-framed, otherwise valid view whose line is too long.
     const framed = await bind(await channel());
-    framed.terminal.raw(`${JSON.stringify({ type: "view", workstreams: Array.from({ length: 1000 }, (_, index) => `k${index}-${"x".repeat(60)}`), unlabelled: 0, conflicting: 0, invalid: 0, validForMs: 1000 })}\n`);
+    framed.terminal.raw(`${JSON.stringify({ type: "view", workstreams: Array.from({ length: 1000 }, (_, index) => `k${index}-${"x".repeat(60)}`), unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 1000 })}\n`);
     expect(await framed.subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "invalid" });
     expect(framed.subscription.events.some((event) => event.state === "connected" && event.status === "ready")).toBe(false);
-    const stale = await bind(await channel());
-    stale.terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, validForMs: 300_001 });
-    expect(await stale.subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "invalid" });
   });
 
   it("counts an overlong framed pairing line as a wrong code", async () => {

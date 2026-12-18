@@ -111,17 +111,29 @@ const exportPlan: ExportPlan = async (path) => {
   });
   return result.stdout;
 };
-/** A `jira` source holds a historical projection or a current identity export; a configured epic must be one it observed. */
+/**
+ * A `jira` source holds a historical projection or a current identity export; a configured epic must be one it observed.
+ * What leaves this host carries no workstream: a capture's `ws` and an issue's `ws:` labels came from the host's Jira
+ * access, not the viewer's, so no client learns a workstream from them. My work's private pairing is the only way in.
+ */
 function jiraDocument(source: ReadSourceSummary, content: string): Pick<SourceRead, "jiraHistory" | "epicIdentity"> {
   const raw: unknown = JSON.parse(content);
   if (typeof raw === "object" && raw !== null && "schema" in raw && raw.schema === EPIC_IDENTITY_SCHEMA) {
     const identity = epicIdentitySchema.parse(raw);
     if (source.epic !== null && !identity.issues.some((issue) => issue.key === source.epic && issue.level === 1)) throw new Error("Configured epic is not an epic in the Jira identity export");
-    return { epicIdentity: identity };
+    return { epicIdentity: { ...identity, issues: identity.issues.map((issue) => ({ ...issue, labels: issue.labels.filter((label) => !/^ws:/i.test(label.trim())) })) } };
   }
   const history = jiraHistorySchema.parse(raw);
   if (source.epic !== null && !history.epics.some((epic) => epic.key === source.epic)) throw new Error("Configured epic is absent from historical Jira projection");
-  return { jiraHistory: history };
+  return { jiraHistory: { ...history, epics: history.epics.map(({ ws: _ws, ...epic }) => epic) } };
+}
+/** The registry as a client receives it: its file, revision, desks and diagnostics. Workstream keys and names stay here. */
+const clientRegistry = ({ workstreams: _workstreams, ...registry }: WorkstreamRegistry) => registry;
+/** A catalog source as a client receives it: a plan's declared workstream is read here and never sent. */
+export const clientSource = <T extends ReadSourceSummary>(source: T): T => ({ ...source, workstream: null });
+/** A read as a client receives it: no workstream in its source or plan metadata. The plan's own text is unchanged. */
+export function clientRead<T extends SourceRead>(read: T): T {
+  return { ...read, source: clientSource(read.source), ...(read.planMetadata ? { planMetadata: { ...read.planMetadata, workstream: null } } : {}) };
 }
 /** A fresh export of the exact catalog file; no cached graph or Markdown inference. */
 export async function readConfiguredSource(source: ReadSourceSummary, exporter: ExportPlan = exportPlan): Promise<SourceRead> {
@@ -224,7 +236,11 @@ export function contributeReadSources(server: Pick<PluginServerContext, "handle"
   let stopped = false;
   const firstRead = settings.read().then((state) => { if (latest === null && !stopped) latest = state; }, (error: unknown) => { readError = error instanceof Error ? error.message : String(error); });
   const stop = settings.subscribe((state) => { latest = state; readError = null; });
-  server.handle(listReadSources, async () => ({ ...currentCatalog(), registry: await readWorkstreamRegistry() }));
+  // Every structured workstream leaves through these four answers redacted: catalog sources, reads and plan metadata.
+  server.handle(listReadSources, async () => {
+    const catalog = currentCatalog();
+    return { ...catalog, sources: catalog.sources.map(clientSource), registry: clientRegistry(await readWorkstreamRegistry()) };
+  });
   server.handle(readSourceSummaries, async () => {
     const sources = currentCatalog();
     const reads: Record<string, SourceSummaryRead> = {};
@@ -235,22 +251,22 @@ export function contributeReadSources(server: Pick<PluginServerContext, "handle"
       while (cursor < sources.sources.length) {
         const source = sources.sources[cursor++];
         if (!source) return;
-        reads[source.id] = await readConfiguredSummary(source);
+        reads[source.id] = clientRead(await readConfiguredSummary(source));
       }
     }
     await Promise.all(Array.from({ length: Math.min(8, sources.sources.length) }, () => worker()));
-    return { ...sources, registry: await registry, reads };
+    return { ...sources, sources: sources.sources.map(clientSource), registry: clientRegistry(await registry), reads };
   });
   server.handle(readSource, ({ sourceId }) => {
     const source = currentCatalog().sources.find((entry) => entry.id === sourceId);
     if (!source) throw new Error("Source ID is not in the configured host catalog");
-    return readConfiguredSource(source);
+    return readConfiguredSource(source).then(clientRead);
   });
   server.handle(readPlanAssociations, async () => {
     await firstRead;
     const state = latest;
     return { status: state?.status ?? ("unavailable" as const), associations: state?.status === "ready" ? state.values.planAssociations : {},
-      sources: currentCatalog().sources.filter((entry) => entry.kind === "plan"), error: state?.status === "invalid" ? state.error : readError };
+      sources: currentCatalog().sources.filter((entry) => entry.kind === "plan").map(clientSource), error: state?.status === "invalid" ? state.error : readError };
   });
   return () => { stopped = true; void stop(); };
 }

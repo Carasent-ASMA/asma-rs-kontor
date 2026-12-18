@@ -1,9 +1,11 @@
 //! The reader binary over stdio, with this test as the person's relay: fixed
 //! read paths out, identity for confirmation, nothing read before an explicit
 //! start, a minimal view after it, and a clean stop when the relay goes away.
+//! Confirmed access loss stops the reader for good; a rate limit, an outage or
+//! an empty project does not.
 
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -78,6 +80,11 @@ impl Reader {
 
     /// Answer every relayed read until the reader says something else.
     async fn next(&mut self, myself_status: u16) -> Value {
+        self.next_with(|path| jira(path, myself_status)).await
+    }
+
+    /// The same, with `answer` as Jira.
+    async fn next_with(&mut self, answer: impl Fn(&str) -> (u16, Value)) -> Value {
         loop {
             let line = self.output.next_line().await.unwrap().expect("a line");
             let message: Value = serde_json::from_str(&line).unwrap();
@@ -89,10 +96,12 @@ impl Reader {
                 let query = message["query"].as_array().unwrap();
                 assert!(query.contains(&json!(["jql", "project = 10001 AND hierarchyLevel = 1"])));
             }
-            let (status, body) = jira(&path, myself_status);
+            let (status, body) = answer(&path);
             self.paths.push(path);
             let id = message["id"].clone();
-            self.send(json!({"type": "answer", "id": id, "status": status, "retryAfter": null, "body": body.to_string()}))
+            // A long Retry-After ends the read at once instead of retrying it.
+            let retry_after = (status == 429).then_some("120");
+            self.send(json!({"type": "answer", "id": id, "status": status, "retryAfter": retry_after, "body": body.to_string()}))
                 .await;
         }
     }
@@ -122,12 +131,18 @@ async fn the_reader_confirms_then_views_and_stops_with_its_relay() {
     );
 
     reader.send(json!({"type": "start"})).await;
+    let swept = unix_ms();
     let view = reader.next(200).await;
     assert_eq!(view["type"], "view");
     assert_eq!(view["workstreams"], json!(["alpha", "beta"]));
     assert_eq!(view["unlabelled"], 1);
-    let valid = view["validForMs"].as_u64().unwrap();
-    assert!(valid > 290_000 && valid <= 300_000, "{valid}");
+    // An absolute deadline counted from the sweep, not a duration a forwarder
+    // could restart.
+    let expires = view["expiresAtMs"].as_u64().unwrap();
+    assert!(
+        expires > swept + 290_000 && expires <= unix_ms() + 300_000,
+        "{expires} vs {swept}"
+    );
     let fields: Vec<&String> = view.as_object().unwrap().keys().collect();
     assert_eq!(
         fields.len(),
@@ -164,4 +179,135 @@ async fn a_refused_identity_ends_the_reader() {
     let mut usage = Reader::start(&["--project-key", "SYN", "--refresh-seconds", "5"]);
     assert_eq!(usage.next(200).await["failure"], "usage");
     assert_eq!(usage.stop().await.0, Some(64));
+}
+
+fn unix_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// A started reader whose sweeps Jira answers with `answer`.
+async fn started(answer: impl Fn(&str) -> (u16, Value)) -> (Reader, Value) {
+    let mut reader = Reader::start(&["--project-key", "SYN", "--refresh-seconds", "15"]);
+    assert_eq!(reader.next(200).await["type"], "verified");
+    reader.send(json!({"type": "start"})).await;
+    let first = reader.next_with(answer).await;
+    (reader, first)
+}
+
+/// Whether the reader exits by itself within half a second, and how.
+async fn exits_alone(reader: &mut Reader) -> Option<i32> {
+    tokio::time::timeout(Duration::from_millis(500), reader.child.wait())
+        .await
+        .ok()
+        .map(|status| status.unwrap().code().unwrap_or(-1))
+}
+
+#[tokio::test]
+async fn confirmed_access_loss_stops_the_reader_for_good() {
+    for (case, refused) in [
+        ("401 on the search", ("rest/api/3/search/jql", 401)),
+        ("403 on the search", ("rest/api/3/search/jql", 403)),
+        ("403 on the project", ("rest/api/3/project/10001", 403)),
+        ("404 on the project", ("rest/api/3/project/10001", 404)),
+    ] {
+        let (mut reader, status) = started(|path| {
+            if path == refused.0 {
+                (refused.1, json!({}))
+            } else {
+                jira(path, 200)
+            }
+        })
+        .await;
+        assert_eq!(
+            status,
+            json!({"type": "status", "state": "no_access"}),
+            "{case}"
+        );
+        assert_eq!(
+            exits_alone(&mut reader).await,
+            Some(3),
+            "{case}: it stops itself"
+        );
+        assert_eq!(
+            reader.output.next_line().await.unwrap(),
+            None,
+            "{case}: nothing follows"
+        );
+    }
+}
+
+#[tokio::test]
+async fn another_account_on_the_same_connection_stops_the_reader() {
+    let (mut reader, status) = started(|path| {
+        if path == "rest/api/3/myself" {
+            (
+                200,
+                json!({"accountId": "account-b", "displayName": "Someone else"}),
+            )
+        } else {
+            jira(path, 200)
+        }
+    })
+    .await;
+    assert_eq!(status, json!({"type": "status", "state": "no_access"}));
+    assert_eq!(exits_alone(&mut reader).await, Some(3));
+    assert!(
+        !reader.paths.iter().any(|path| path.contains("search")),
+        "nothing of the other account is read"
+    );
+}
+
+#[tokio::test]
+async fn a_rate_limit_an_outage_or_an_empty_project_keeps_the_reader() {
+    for (case, status, expected) in [
+        (
+            "429",
+            429,
+            json!({"type": "status", "state": "unavailable"}),
+        ),
+        (
+            "400",
+            400,
+            json!({"type": "status", "state": "unavailable"}),
+        ),
+        (
+            "503",
+            503,
+            json!({"type": "status", "state": "unavailable"}),
+        ),
+    ] {
+        let (mut reader, answer) = started(|path| {
+            if path == "rest/api/3/search/jql" {
+                (status, json!({}))
+            } else {
+                jira(path, 200)
+            }
+        })
+        .await;
+        assert_eq!(answer, expected, "{case}");
+        assert_eq!(
+            exits_alone(&mut reader).await,
+            None,
+            "{case}: it keeps running"
+        );
+        assert_eq!(reader.stop().await.0, Some(0), "{case}");
+    }
+    let (mut reader, view) = started(|path| {
+        if path == "rest/api/3/search/jql" {
+            (200, json!({"issues": [], "isLast": true}))
+        } else {
+            jira(path, 200)
+        }
+    })
+    .await;
+    assert_eq!(view["type"], "view");
+    assert_eq!(view["workstreams"], json!([]));
+    assert_eq!(exits_alone(&mut reader).await, None, "empty is an answer");
+    assert_eq!(reader.stop().await.0, Some(0));
 }

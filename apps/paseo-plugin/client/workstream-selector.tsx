@@ -12,25 +12,25 @@ export function normalizeChoice(text: string): string {
   return text.toLocaleLowerCase().replace(/&/g, " and ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
 
-/** Leaving All starts from every current choice; explicit keys, unavailable ones included, never collapse back to All. */
+/** Leaving All starts from every current choice; an explicit selection never collapses back to All. */
 export function toggleSelection(selected: readonly string[] | null, universe: readonly string[], key: string): readonly string[] {
   const current = selected ?? universe;
   return current.includes(key) ? current.filter((choice) => choice !== key) : [...current, key];
 }
 
+/** Only offered choices are named; a key this context does not carry is never shown. */
 export function selectionSummary(selected: readonly string[] | null, options: readonly WorkstreamOption[]): { readonly line: string; readonly names: string | null } {
   const available = `${options.length} available`;
   if (selected === null) return { line: `Workstream associations · All · ${available}`, names: null };
-  const labels = selected.map((key) => options.find((option) => option.key === key)?.label ?? "Unavailable association");
-  return { line: `Workstream associations · ${selected.length ? `${selected.length} selected` : "None"} · ${available}`,
+  const labels = selected.flatMap((key) => options.find((option) => option.key === key)?.label ?? []);
+  return { line: `Workstream associations · ${labels.length ? `${labels.length} selected` : "None"} · ${available}`,
     names: labels.length ? `${labels.slice(0, 2).join(", ")}${labels.length > 2 ? ` +${labels.length - 2}` : ""}` : null };
 }
 
-function kinds(option: WorkstreamOption, registryLoaded: boolean): string[] {
+function kinds(option: WorkstreamOption): string[] {
   if (option.countsUnknown) return ["session count unavailable"];
   if (option.key === OTHER_WORKSTREAM.toLowerCase()) return ["no workstream link"];
-  return [option.desk ? "desk category" : null, !option.desk && option.sessions + option.workspaces === 0 && option.plans > 0 ? "plan only" : null,
-    registryLoaded && !option.desk && !option.registered ? "unregistered" : null].filter((kind): kind is string => kind !== null);
+  return option.desk ? ["desk category"] : [];
 }
 
 type PageKey = { key: string; defaultPrevented?: boolean; preventDefault(): void; stopPropagation(): void };
@@ -42,16 +42,14 @@ type PageDocument = {
 const byLabel = (left: WorkstreamOption, right: WorkstreamOption) => left.label.localeCompare(right.label) || (left.key < right.key ? -1 : 1);
 
 /**
- * Inline association disclosure inside Filters & view, no focus trap. Counts are the inventory facts of
- * planWorkstreamOptions; a person scope adds its own separately labelled count, never replacing them.
+ * Inline association disclosure inside Filters & view, no focus trap: local navigation over the associations of
+ * localWorkstreamOptions, the only choices it lists, names or counts. A person scope adds its own separately labelled
+ * count, never replacing them.
  */
-export function WorkstreamSelector({ options, hidden = [], selected, open, registryLoaded, about, scopeCounts, scopeLabel, colors, compact, disabled = false, onOpen, onChange, onShowAll }: {
+export function WorkstreamSelector({ options, selected, open, about, scopeCounts, scopeLabel, colors, compact, disabled = false, onOpen, onChange }: {
   options: readonly WorkstreamOption[];
-  /** Choices this work scope leaves out because no session here carries them; counted, never listed. */
-  hidden?: readonly WorkstreamOption[];
   selected: readonly string[] | null;
   open: boolean;
-  registryLoaded: boolean;
   about: string;
   /** Sessions per association in the current person scope, with that scope's name ("in My work"). */
   scopeCounts?: ReadonlyMap<string, number>;
@@ -61,8 +59,6 @@ export function WorkstreamSelector({ options, hidden = [], selected, open, regis
   disabled?: boolean;
   onOpen(open: boolean): void;
   onChange(next: readonly string[] | null): void;
-  /** Switches to the work scope that lists the hidden choices. */
-  onShowAll?(): void;
 }) {
   const [search, setSearch] = useState("");
   const [details, setDetails] = useState<string | null>(null);
@@ -85,19 +81,16 @@ export function WorkstreamSelector({ options, hidden = [], selected, open, regis
   const universe = options.map((option) => option.key);
   const needle = normalizeChoice(search);
   const matches = (option: WorkstreamOption) => !needle || normalizeChoice(`${option.label} ${option.key}`).includes(needle);
-  const chosen = selected === null ? [] : selected.map((key) => options.find((option) => option.key === key) ?? key);
+  const chosen = selected === null ? [] : selected.flatMap((key) => options.find((option) => option.key === key) ?? []);
   const others = [...options].filter((option) => (selected === null || !selected.includes(option.key)) && matches(option)).sort(byLabel);
-  const unlisted = hidden.filter(matches).length;
   const height = COARSE_POINTER ? 44 : compact ? 36 : 30;
   const textSize = compact ? 13 : 12;
-  const row = (choice: WorkstreamOption | string) => {
-    const option = typeof choice === "string" ? null : choice;
-    const key = option?.key ?? (choice as string);
-    const label = option?.label ?? "Unavailable association";
+  const row = (option: WorkstreamOption) => {
+    const { key, label } = option;
     const checked = selected === null || selected.includes(key);
-    const count = option ? option.countsUnknown ? "session count unavailable" : `${option.sessions} session${option.sessions === 1 ? "" : "s"}` : "not in this context";
-    const scoped = option && scopeCounts ? option.countsUnknown ? "assigned count unavailable" : `${scopeCounts.get(key) ?? 0} ${scopeLabel}` : null;
-    const facts = option ? workstreamOptionLabel(option, registryLoaded) : `Saved key ${key} is selected but not offered in this context. It stays selected until you clear it or choose All or None.`;
+    const count = option.countsUnknown ? "session count unavailable" : `${option.sessions} session${option.sessions === 1 ? "" : "s"}`;
+    const scoped = scopeCounts ? option.countsUnknown ? "assigned count unavailable" : `${scopeCounts.get(key) ?? 0} ${scopeLabel}` : null;
+    const facts = workstreamOptionLabel(option);
     return <View key={key} style={{ gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Pressable testID={`workstream-option-${key}`} disabled={disabled} accessibilityRole="checkbox" accessibilityState={{ checked, disabled }} aria-checked={checked}
@@ -109,7 +102,7 @@ export function WorkstreamSelector({ options, hidden = [], selected, open, regis
           <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 6 }}>
             <Text style={{ flexShrink: 1, color: colors.foreground, fontSize: textSize, fontWeight: checked ? "600" : "400" }}>{label}</Text>
             <Text style={{ color: colors.foregroundMuted, fontSize: textSize, fontVariant: ["tabular-nums"] }}>{count}{scoped ? ` · ${scoped}` : ""}</Text>
-            {(option ? kinds(option, registryLoaded) : ["unavailable"]).map((kind) => <Text key={kind} style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 5, borderRadius: 4, borderWidth: 1, borderColor: colors.border }}>{kind}</Text>)}
+            {kinds(option).map((kind) => <Text key={kind} style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 5, borderRadius: 4, borderWidth: 1, borderColor: colors.border }}>{kind}</Text>)}
           </View>
         </Pressable>
         <Pressable testID={`workstream-details-${key}`} accessibilityRole="button" accessibilityLabel={`Details for ${label}`} accessibilityState={{ expanded: details === key }} aria-expanded={details === key}
@@ -152,10 +145,6 @@ export function WorkstreamSelector({ options, hidden = [], selected, open, regis
         {others.map(row)}
         {!others.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{options.length ? "No other association matches." : "No workstream associations available in this context."}</Text> : null}
       </View>
-      {unlisted ? <View testID="sessions-associations-hidden" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{`${unlisted} ${needle ? "matching " : ""}workstream${unlisted === 1 ? " has" : "s have"} no sessions here.`}</Text>
-        {onShowAll ? action("sessions-associations-show-all", "Show in All work", onShowAll, false) : null}
-      </View> : null}
       <Disclosure small label="About these counts" colors={colors}>
         <Text testID="sessions-workstream-availability" style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{about}</Text>
       </Disclosure>

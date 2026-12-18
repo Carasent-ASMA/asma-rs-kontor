@@ -13,8 +13,15 @@
  * Nothing about the account reaches this plugin before `confirm`. The code is single use: the first
  * right code closes the listener, three wrong ones refuse the pairing, and it expires unbound after
  * two minutes. State lives in this closure only; abort, a closed socket or any message outside the
- * expected one ends the pairing and closes the socket, which stops the helper and its reader. A new
- * subscription, including Paseo's re-subscribe after a reconnect, starts unbound with a new code.
+ * expected one ends the pairing and closes the socket, which stops the helper and its reader. So does
+ * `no_access`: Jira refused the account or project, or the connection no longer reads as the person
+ * who confirmed, and nothing is read or shown again on this pairing. A new subscription, including
+ * Paseo's re-subscribe after a reconnect, starts unbound with a new code.
+ *
+ * A view carries the reader's own deadline (`expiresAtMs`, Unix milliseconds on this machine's
+ * clock, counted from the sweep that verified it), so a slow or buffered relay never extends it.
+ * A view already past it, or claiming more than the stale window from now (a bad time or a clock
+ * step), is refused and shows as expired; the expiry timer runs on the monotonic clock.
  * Node has no peer-credential check, so the directory's owner and mode are the channel's boundary.
  */
 import { randomInt, timingSafeEqual } from "node:crypto";
@@ -31,8 +38,8 @@ const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 export const PAIRING_MS = 120_000;
 export const MAX_ATTEMPTS = 3;
 const MAX_LINE = 64 * 1024;
-/** The reader's stale-permission window bounds a view; a longer claim is refused, never shortened into one. */
-const MAX_VALID_MS = 300_000;
+/** The reader's stale-permission window bounds a view; a claim beyond it is refused, never shortened into one. */
+export const MAX_VALID_MS = 300_000;
 
 const count = z.number().int().nonnegative();
 const pairMessage = z.object({ type: z.literal("pair"), code: z.string().max(64) }).strict();
@@ -45,7 +52,7 @@ const liveMessage = z.discriminatedUnion("type", [
     unlabelled: count,
     conflicting: count,
     invalid: count,
-    validForMs: z.number().int().positive().max(MAX_VALID_MS),
+    expiresAtMs: z.number().int().nonnegative(),
   }).strict(),
   z.object({ type: z.literal("status"), state: z.enum(["pending", "no_access", "unavailable"]) }).strict(),
 ]);
@@ -115,9 +122,10 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
   const listener = createServer(accept);
   const pairingTimer = setTimeout(() => end("expired"), options.pairingMs ?? PAIRING_MS);
 
-  function end(reason: "expired" | "refused" | "cancelled" | "disconnected" | "invalid"): void {
+  function end(reason: "expired" | "refused" | "cancelled" | "disconnected" | "invalid" | "revoked"): void {
     if (over) return;
     over = true;
+    identity = null;
     clearTimeout(pairingTimer);
     clearTimeout(viewTimer);
     if (listener.listening) listener.close();
@@ -133,7 +141,7 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
     peer?.write(`${JSON.stringify(message)}\n`);
   }
 
-  function connected(status: "refreshing" | "ready" | "no_access" | "unavailable" | "expired", view: { workstreams: string[]; unlabelled: number; conflicting: number; invalid: number; expiresAt: string } | null): void {
+  function connected(status: "refreshing" | "ready" | "unavailable" | "expired", view: { workstreams: string[]; unlabelled: number; conflicting: number; invalid: number; expiresAt: string } | null): void {
     if (identity && !over) emit({ state: "connected", identity, status, view });
   }
 
@@ -183,13 +191,18 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
     if (!live.success) return end("invalid");
     clearTimeout(viewTimer);
     if (live.data.type === "status") {
-      connected(live.data.state === "pending" ? "refreshing" : live.data.state, null);
+      // Confirmed loss of access is final for this pairing; a rate limit or an outage is not.
+      if (live.data.state === "no_access") return end("revoked");
+      connected(live.data.state === "pending" ? "refreshing" : "unavailable", null);
       return;
     }
-    const { workstreams, unlabelled, conflicting, invalid, validForMs } = live.data;
-    connected("ready", { workstreams: [...new Set(workstreams)].sort(), unlabelled, conflicting, invalid, expiresAt: new Date(now() + validForMs).toISOString() });
+    const { workstreams, unlabelled, conflicting, invalid, expiresAtMs } = live.data;
+    const at = now();
+    // The reader's deadline as sent: never restarted on arrival. Already past, or further ahead than any view may live.
+    if (expiresAtMs <= at || expiresAtMs > at + MAX_VALID_MS) return connected("expired", null);
+    connected("ready", { workstreams: [...new Set(workstreams)].sort(), unlabelled, conflicting, invalid, expiresAt: new Date(expiresAtMs).toISOString() });
     // An expired view is denied, never shown as current.
-    viewTimer = setTimeout(() => connected("expired", null), validForMs);
+    viewTimer = setTimeout(() => connected("expired", null), expiresAtMs - at);
   }
 
   function oversized(socket: Socket): void {

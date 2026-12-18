@@ -473,7 +473,8 @@ function projectEntry(entry: DaemonEntriesView["entries"][number]): WorkCatalogE
     state: entry.state,
     sourceIds: unique(entry.occurrences.flatMap((occurrence) => occurrence.source_ids)),
     epic: entry.occurrences.find((occurrence) => occurrence.content.epic !== null)?.content.epic ?? null,
-    workstream: entry.occurrences.find((occurrence) => occurrence.content.workstream !== null)?.content.workstream ?? null,
+    // A plan's declared workstream stays on this host, as in the source catalog's answers.
+    workstream: null,
     repositoryIds: unique(entry.occurrences.map((occurrence) => occurrence.repository_id)),
     relativePaths: unique(entry.occurrences.map((occurrence) => occurrence.relative_path)),
     conflicts: entry.conflicts.map((conflict) => ({ kind: conflict.kind, message: conflict.message, observedAt: conflict.observed_at })),

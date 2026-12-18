@@ -123,9 +123,8 @@ import { SessionsLegend } from "./sessions-legend";
 import { nativeFreshnessLabel } from "./native-freshness";
 import { readTime } from "./page-data";
 import { sessionTimeLines, useClock, type TimeFreshness } from "./session-time";
-import { derivedWorkstreamNote, planFallbackNote, planWorkstreamOptions, workstreamOptionLabel } from "./plan-workstreams";
+import { localWorkstreamOptions } from "./plan-workstreams";
 import { relateSplitProjects } from "./split-project-rows";
-import type { ReadSourceSummary, SourceRead, WorkstreamRegistry } from "../shared/read-sources";
 import { useControlHelp } from "./control-help";
 import { SessionUsageLines, SessionMetadataGuide } from "./session-usage-view";
 import { SessionDetailSection } from "./session-detail-section";
@@ -741,10 +740,10 @@ const NO_SCROLL_ANCHOR: ViewStyle & { readonly overflowAnchor: "none" } = { over
  * Everything a Role row shortens, for its details: the role and where it came from, every other
  * declaration, and the whole desk or workstream, epic and workspace chain, with absent values named.
  * A workstream may come from a native desk project when no display mapping or label names it. A session
- * nothing links also says why no plan links it and where an explicit link is made; no name is read.
+ * nothing links says where a mapping is made; no name, plan, registry or Jira capture links it.
  * When labels were not read, role, workstream, epic and linking are unavailable; only native facts remain.
  */
-export function sessionDetailLines(entry: DirectoryEntry, mappings: Parameters<typeof organizationScope>[1], planNote: string | null = null, sourceNote: string | null = null, labelsComplete = true): { label: string; value: string }[] {
+export function sessionDetailLines(entry: DirectoryEntry, mappings: Parameters<typeof organizationScope>[1], labelsComplete = true): { label: string; value: string }[] {
   const provenance = sessionProvenance(entry, mappings);
   const labelsUnavailable = "Unavailable: session labels were not read";
   if (!labelsComplete) {
@@ -771,7 +770,6 @@ export function sessionDetailLines(entry: DirectoryEntry, mappings: Parameters<t
       { label: "Linking", value: "Unavailable: session labels were not read, so plan or Jira links cannot be determined." },
       { label: "Workspace", value: provenance.workspace }];
   }
-  const source = sourceNote ? [{ label: "Workstream source", value: sourceNote }] : [];
   const role = sessionRole(entry);
   const lines = [
     { label: "Role", value: role.code === null ? "No role: no kontor.role or role label, and no role prefix in the title" : `${role.code}, from the ${ROLE_SOURCE_NAMES[role.source!]}` },
@@ -785,7 +783,6 @@ export function sessionDetailLines(entry: DirectoryEntry, mappings: Parameters<t
       { label: "Workspace", value: provenance.workspace },
       { label: "Native workspace ID", value: provenance.nativeDesk.workspaceId ?? "Unavailable" },
       { label: "Workstream association", value: declared.workstream ?? "Not declared" },
-      ...source,
       { label: "Epic association", value: epicDetail(sessionEpic(entry, mappings)) },
       { label: "Association verification", value: "Workstream registry membership and epic/plan links are not checked here." }];
   }
@@ -794,9 +791,8 @@ export function sessionDetailLines(entry: DirectoryEntry, mappings: Parameters<t
   const unlinked = declared.workstream === null && nativeDesk(entry.projectName) === null;
   return [...lines,
     { label: "Workstream", value: declared.workstream ?? (nativeDesk(entry.projectName) !== null ? `${organizationScope(entry, mappings).workstream} (native desk project)` : `${OTHER_WORKSTREAM}: no workstream or desk label and no display mapping`) },
-    ...source,
     { label: "Epic", value: epicDetail(sessionEpic(entry, mappings)) },
-    ...(unlinked ? [{ label: "Linking", value: `${planNote ? `${planNote} ` : ""}Settings, under Presentation and associations, can map this session or link it to a plan. Project and session names never link it.` }] : []),
+    ...(unlinked ? [{ label: "Linking", value: "Settings, under Presentation and associations, can map this session to a workstream. Project and session names, plans and Jira captures never link it." }] : []),
     { label: "Workspace", value: provenance.workspace }];
 }
 
@@ -1521,11 +1517,6 @@ type SessionsScreenProps = PluginScreenProps & {
   scopeLabel?: string | null;
   onClearScope?: () => void;
   /** Configured plan source IDs by upper-case epic key; epics without one get no Plan/Board/Graph actions. */
-  planMappings?: Parameters<typeof organizationScope>[1];
-  workstreamRegistry?: WorkstreamRegistry;
-  workstreamSources?: readonly ReadSourceSummary[];
-  workstreamReads?: Readonly<Record<string, SourceRead>>;
-  workstreamNote?: string | null;
   /** The host's responsibility projection read; absent or not ready leaves My work unevaluated. */
   responsibility?: ResponsibilityRead | null;
   /** Read-only retention projection over the full host inventory; absent means no retirement wiring. */
@@ -1533,7 +1524,7 @@ type SessionsScreenProps = PluginScreenProps & {
   planSources?: Readonly<Record<string, readonly string[]>>;
   onEpicTab?: (tab: "Plan" | "Board" | "Graph", epicKey: string, sourceId: string | null) => void;
 };
-export function SessionsScreen({ host, layout, navigation, theme, directory, organization, projectId = null, onIncludeArchived, workspaces, projects, workspaceNote, epicKey = null, viewScope = host.id, scopeLabel = null, onClearScope, planSources, onEpicTab, planMappings, workstreamRegistry, workstreamSources = [], workstreamReads = {}, workstreamNote, responsibility = null, retirement, onNewLead }: SessionsScreenProps) {
+export function SessionsScreen({ host, layout, navigation, theme, directory, organization, projectId = null, onIncludeArchived, workspaces, projects, workspaceNote, epicKey = null, viewScope = host.id, scopeLabel = null, onClearScope, planSources, onEpicTab, responsibility = null, retirement, onNewLead }: SessionsScreenProps) {
   const colors = theme.colors;
   const compact = layout.compact;
   const [mobileFilterScope, setMobileFilterScope] = useState<string | null>(null);
@@ -1603,7 +1594,6 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const preferences = organization?.state.status === "ready" ? organization.state.values : DEFAULT_ORGANIZATION_SETTINGS;
   const shortcut = view.shortcut ?? null;
   const { layout: sessionLayout, grouping } = sessionPresentation(view, preferences);
-  const streams = view.streams ?? null;
   const arranging = view.arranging ?? false;
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [, setExpansionRevision] = useState(0);
@@ -2169,12 +2159,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     [arranging, compact, compactToolbarHeight, layout.platform, viewScope, setToolbarVisibility, rowLayout],
   );
 
-  const mappings = planMappings ?? preferences.displayMappings;
-  // A key the display-only fallback derived, not a saved mapping or label, names its plans and capture in Details.
-  const derivedSource = (entry: DirectoryEntry) => {
-    const key = declaredScope(entry, preferences.displayMappings).workstream === null ? declaredScope(entry, mappings).workstream : null;
-    return key === null ? null : derivedWorkstreamNote(workstreamSources, workstreamReads, declaredScope(entry, mappings).epic, entry.projectKey, key, preferences.planAssociations[entry.id]);
-  };
+  // Workstream placement is local: a session's own labels, this person's display mappings and native desks. Nothing
+  // is inferred from plans, the registry or captured Jira labels.
+  const mappings = preferences.displayMappings;
   const favorites = preferences.favorites;
   const recent = useRecent(host.id);
   const rowClock = useClock();
@@ -2198,6 +2185,11 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const scopedProjects = useMemo(() => projects?.filter((project) => (projectId === null || project.id === projectId)
     && (epicKey === null || scoped.some((entry) => entry.projectKey === project.id))), [projects, projectId, epicKey, scoped]);
   const deskScopes = useMemo(() => deriveDeskScopes(scoped, scopedWorkspaces, scopedProjects), [scoped, scopedWorkspaces, scopedProjects]);
+  const labelsUnavailable = state.labelsComplete !== true;
+  // The shared association chooser offers only what this context's sessions and workspaces carry, in My work and All work alike.
+  const workstreamOptions = useMemo(() => localWorkstreamOptions(scoped, mappings, scopedWorkspaces, !labelsUnavailable), [scoped, mappings, scopedWorkspaces, labelsUnavailable]);
+  // A remembered choice applies, and is named, only while this context offers it; any other saved key is dropped unseen.
+  const streams = useMemo(() => view.streams ? view.streams.filter((key) => workstreamOptions.some((option) => option.key === key)) : null, [view.streams, workstreamOptions]);
   // Retain legacy shortcuts; native ID choices distinguish same-named desks and survive renames.
   const scopeChoices = [...SCOPE_CHOICES.slice(0, -1), ...deskScopes, SCOPE_CHOICES[SCOPE_CHOICES.length - 1]!];
   const scopeChoiceLabel = shortcut === null ? null : scopeChoices.find(({ id }) => id === shortcut)?.label ?? (shortcut?.startsWith("desk-project:") ? `Unavailable native desk (${shortcut})` : shortcut);
@@ -2287,7 +2279,6 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   }, [assignment, responsibilityById, scoped, inAssignment, mappings]);
   // Work/layout/sort/disclosure never refine session membership. State is intentionally absent here.
   const refined = tokens.length > 0 || !!task || shortcut !== null || streams !== null || view.epic != null || assignment !== "any";
-  const labelsUnavailable = state.labelsComplete !== true;
   const labelTreeFallback = labelsUnavailable && !resultMode && grouping !== "placement";
   const labelDerivedFilter = tokens.length > 0 || !!task || shortcut !== null || streams !== null || view.epic != null || epicKey !== null || assignment !== "any";
   const statusCounts = useMemo(() => sessionStateCounts({ universe: scoped, candidates, favorites, recent: recentIds, refined, state, includeArchived,
@@ -2303,12 +2294,6 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     : id === null && allSessionsUnknown
       ? null
       : scoped.filter((entry) => matchesShortcut(entry, id, mappings)).length), [labelsUnavailable, allSessionsUnknown, scoped, mappings]);
-  const workstreamOptions = useMemo(() => planWorkstreamOptions(workstreamSources, workstreamReads, workstreamRegistry, scoped, mappings, scopedWorkspaces, !labelsUnavailable), [workstreamSources, workstreamReads, workstreamRegistry, scoped, mappings, scopedWorkspaces, labelsUnavailable]);
-  // My work offers the associations this host's sessions carry, and any already chosen; All work adds plan-only and registry choices.
-  const workstreamChoices = useMemo(() => work === "all" || labelsUnavailable ? workstreamOptions : workstreamOptions.filter((option) => option.sessions > 0 || !!streams?.includes(option.key)),
-    [work, workstreamOptions, streams, labelsUnavailable]);
-  // My work counts, never lists, the choices it leaves out.
-  const hiddenChoices = useMemo(() => work === "all" ? [] : workstreamOptions.filter((option) => !workstreamChoices.includes(option)), [work, workstreamOptions, workstreamChoices]);
   // Responsibility facts over this context's inventory, before the other filters.
   const workTally = useMemo(() => {
     if (responsibilityById === null) return null;
@@ -2535,7 +2520,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     includeArchived ? "Archived history" : null,
   ].filter((part): part is string => !!part);
   // One explanation of the inventory counts, under About these counts in the association selector.
-  const aboutCounts = `${!workstreamRegistry?.revision && workstreamSources.length === 0 ? "Choices come from session metadata and display mappings, with desk and Other work fallbacks. Names may be unregistered. The full workstream registry and plan declarations are not loaded here; this list may be incomplete. " : ""}${workstreamRegistry?.revision ? `${Object.keys(workstreamRegistry.workstreams).length} registered workstreams · ${workstreamOptions.filter((option) => option.plans > 0).length} declared plan keys here · ${Object.keys(workstreamRegistry.desks).length} registered desk categories. Registered keys are global. ` : workstreamSources.length ? "The workstream registry is not loaded, so no choice says whether it is registered. " : ""}Counts follow each session's workstream association, which these choices filter by, in this project/epic context before search, state and workstream filters. The tree keeps every session of a native desk project under that desk, so a choice names the desk where it counts sessions shown there. Workspaces count where a counted session runs or a workspace mapping points; in All work the tree also lists empty native workspaces until workstream or assignment choices narrow it. ${labelsUnavailable ? "Session counts are unavailable because shared catalog rows carry no session labels; a choice's count is not zero. " : "Zero sessions means none linked in this inventory: a plan links a session only through the session's known epic or an explicit plan link. "}${work === "all" ? "Plan-only choices are included." : labelsUnavailable ? "My work shows every choice because session counts cannot decide which have sessions here." : "My work lists choices with sessions here; All work adds plan-only choices."}${workstreamNote ? ` ${workstreamNote}` : ""} An assignment filter adds its own count to each choice and never changes these.`;
+  const aboutCounts = `Choices are the workstream associations this context's sessions and workspaces carry: their own labels, your display mappings and native desk projects. Registered, plan-declared and captured Jira workstreams are not offered here; connect Jira in My work to see your own. Counts follow each session's association, which these choices filter by, in this project/epic context before search, state and workstream filters. The tree keeps every session of a native desk project under that desk, so a choice names the desk where it counts sessions shown there. Workspaces count where a counted session runs or a workspace mapping points; in All work the tree also lists empty native workspaces until workstream or assignment choices narrow it. ${labelsUnavailable ? "Session counts are unavailable because shared catalog rows carry no session labels; a choice's count is not zero. " : ""}A saved choice this context no longer offers is dropped. An assignment filter adds its own count to each choice and never changes these.`;
   const workingAsStore = remembered?.persistence === "device" ? "remembered on this device for this host and tracker"
     : remembered?.persistence === "failed" ? "not remembered: this device's store failed, so a choice lasts this app session"
       : "not remembered on this device, which offers Kontor no store, so a choice lasts this app session";
@@ -2829,7 +2814,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const compactNotices = compact ? noticeTray(allNotices, noticesHide, "sessions-notices") : null;
   const scopeRemovals = [
     shortcut !== null ? { id: "desk", label: `Desk / workspace: ${scopeChoiceLabel}${shortcut.startsWith("desk-project:") ? ` · ${shortcut.slice("desk-project:".length)}` : ""}`, patch: { shortcut: null } } : null,
-    streams !== null ? { id: "streams", label: `Workstreams: ${streams.length ? streams.map((key) => workstreamOptions.find((option) => option.key === key)?.label ?? `Unavailable (${key})`).slice(0, 2).join(", ") + (streams.length > 2 ? ` +${streams.length - 2}` : "") : "None"}`, patch: { streams: null } } : null,
+    streams !== null ? { id: "streams", label: `Workstreams: ${streams.length ? streams.map((key) => workstreamOptions.find((option) => option.key === key)?.label ?? key).slice(0, 2).join(", ") + (streams.length > 2 ? ` +${streams.length - 2}` : "") : "None"}`, patch: { streams: null } } : null,
     view.epic ? { id: "epic", label: `Epic: ${epicScopeLabel(view.epic)}${epicChoices.some((choice) => choice.key === epicScopeKey(view.epic)) ? "" : " (unavailable)"}`, patch: { epic: null } } : null,
   ].filter((choice) => choice !== null);
   const activeScopeSummary = scopeRemovals.length ? <View testID="sessions-active-scope" accessibilityLabel="Active session scope" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4 }}>
@@ -2997,10 +2982,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
             {(sort === "title" ? ["asc", "desc"] as const : ["desc", "asc"] as const).map((direction) => <FilterChip key={direction} testID={`sessions-sort-${direction}`} label={sortDirectionLabel(sort, direction)} compact={compact} active={sortDirection === direction} colors={colors} {...focusProps} onPress={() => { pinFilterInteraction(); updateView({ sortDirection: direction, scrollOffset: 0 }); }} />)}
           </OptionLine> : null}
           <Text testID="sessions-sort-help" style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{sort === "current" ? "Current order keeps state order, your saved arrangement and Role order." : "Sorted within each group and in results; groups keep their order. Missing times sort last. Choose Current order to arrange."}</Text>
-          <WorkstreamSelector options={workstreamChoices} selected={streams} open={view.associationsOpen ?? false} registryLoaded={!!workstreamRegistry?.revision} about={aboutCounts}
+          <WorkstreamSelector options={workstreamOptions} selected={streams} open={view.associationsOpen ?? false} about={aboutCounts}
             scopeCounts={assignmentCounts ?? undefined} scopeLabel={assignment === "me" ? "assigned to me" : assignment === "unknown" ? "unknown assignment" : `assigned to ${subjectLabel ?? "this person"}`}
-            colors={colors} compact={compact} disabled={focusProps.disabled} onOpen={(associationsOpen) => updateView({ associationsOpen, scopeOpen: null })} onChange={chooseStreams}
-            hidden={hiddenChoices} onShowAll={() => chooseWork("all")} />
+            colors={colors} compact={compact} disabled={focusProps.disabled} onOpen={(associationsOpen) => updateView({ associationsOpen, scopeOpen: null })} onChange={chooseStreams} />
           {/* Private to this viewer: its own keys and selection, never joined to the chooser above or saved in the view. */}
           {work !== "all" ? <MyWorkJira key={host.id} colors={colors} compact={compact} disabled={focusProps.disabled} /> : null}
           <SessionScopeSelector id="scope" label="Desk / workspace scope" selected={shortcut} open={view.scopeOpen === "desk"}
@@ -3174,7 +3158,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         <SessionDetailSection title="Timing" colors={colors}>
           <SessionTimeLines entry={detailsEntry} freshness={{ live: timesLive, readAt: state.lastUpdatedAt }} colors={colors} />
         </SessionDetailSection>
-        <SessionDetailSection title="Role and placement" values={sessionDetailLines(detailsEntry, mappings, detailsLabelsComplete ? planFallbackNote(workstreamSources, workstreamReads, declaredScope(detailsEntry, mappings).epic, detailsEntry.projectKey, preferences.planAssociations[detailsEntry.id]) : null, detailsLabelsComplete ? derivedSource(detailsEntry) : null, detailsLabelsComplete)} colors={colors} />
+        <SessionDetailSection title="Role and placement" values={sessionDetailLines(detailsEntry, mappings, detailsLabelsComplete)} colors={colors} />
         <SessionDetailSection title="Native status and availability" values={sessionRowDetails(detailsEntry)} colors={colors} />
         {detailsWork.task || detailsWork.pr ? <SessionDetailSection title="Task and pull request" colors={colors} values={[
           ...(detailsWork.task ? [{ label: "Task", value: detailsWork.task }] : []), ...(detailsWork.pr ? [{ label: "Pull request", value: detailsWork.pr }] : [])]} /> : null}
@@ -3437,7 +3421,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     view.status === DEFAULT_SESSION_FILTERS.status || view.status === ALL_STATUS_FILTER ? null : statusFilterLabel(view.status),
     assignmentPart && (assignment === "me" || assignment === "unknown") ? `${assignmentPart}${subjectLabel ? ` (${subjectLabel})` : ""}` : assignmentPart,
     view.query.trim() ? `“${view.query.trim().replace(/\s+/g, " ")}”` : null, task?.label,
-    compact ? scopeChoiceLabel : null, !compact || streams === null ? null : streams.length ? streams.map((key) => workstreamOptions.find((option) => option.key === key)?.label ?? `Unavailable (${key})`).join(", ") : "No associations",
+    compact ? scopeChoiceLabel : null, !compact || streams === null ? null : streams.length ? streams.map((key) => workstreamOptions.find((option) => option.key === key)?.label ?? key).join(", ") : "No associations",
     compact && view.epic ? `${epicScopeLabel(view.epic)}${epicChoices.some((choice) => choice.key === epicScopeKey(view.epic)) ? "" : " (unavailable)"}` : null, includeArchived ? "Archived" : null, sortPart,
   ].filter((part): part is string => !!part))];
   const appliedSummary = appliedParts.length ? <Text testID="sessions-applied-filters" accessibilityLiveRegion="polite"

@@ -1680,8 +1680,12 @@ dimensions compose with the other filters. Active scopes remain visible above
 the list, can be removed individually, and **Clear scope** removes just these
 dimensions. Empty selections and unavailable keys stay explicit until cleared.
 
-In My work the selector counts the registered and plan-only choices it leaves
-out, without listing them, and offers Show in All work.
+In My work and All work alike the selector offers only these local associations.
+It no longer counts registered or plan-only workstreams it leaves out and has no
+Show in All work: a key the viewer's own Jira may refuse is never named or counted.
+A saved choice the context no longer offers is dropped from the filter, without
+rewriting the saved view. The viewer's own verified Jira workstreams appear only in
+My work's separate private Jira panel.
 
 The workstream association choices list only values resolved from sessions in the
 current scope: session mapping, workspace mapping, `desk` label, `workstream`
@@ -1938,8 +1942,11 @@ A summaries request reads each configured file once after the same pin check and
 parses its frontmatter, without running `asma plan export` and without returning
 Markdown, a graph or records. Every exact `sources.read` parses the same exact
 file bytes. This repairs omitted catalog metadata in both projections without
-editing the catalog. A catalog/frontmatter workstream conflict disables automatic
-association and appears in Source details. The registry is read separately from
+editing the catalog. Catalog and frontmatter workstreams stay on the host: the source
+list, summaries, exact read and plan-association answers carry `workstream: null` in
+every source, read source and plan metadata, so the plan reader's meta line names no
+workstream. The exact Markdown, front matter included, is returned unchanged, and
+plan epics are kept. The registry is read separately from
 `config/orchestration/workstreams.yml` in `KONTOR_PLUGIN_ASMA_WORKSPACE` on each
 catalog refresh. Missing registry configuration is reported; no roster is hard-coded.
 
@@ -1956,8 +1963,10 @@ An explicit server-side reader argument takes precedence, followed by a nonblank
 reports an unavailable registry and does not fall back. The root must be absolute;
 the reader never infers it from cwd or native project names. Invalid/missing files
 and unsupported registry schemas retain diagnostics and empty registration data.
-Registered workstream keys and desk categories remain separate. This file configures
-only registry resolution; it does not change canonical-export execution context.
+Registered workstream keys and desk categories remain separate. Clients receive the
+registry's path, revision, desk categories and diagnostics, never its workstream keys
+or names. This file configures only registry resolution; it does not change
+canonical-export execution context.
 
 Discovery deduplicates copies by repository common directory, relative plan path
 and content revision. Divergent revisions remain separate source choices. Existing
@@ -1967,17 +1976,14 @@ Missing pinned paths remain unavailable until the owner repairs the path with th
 same bytes or explicitly authorizes another revision. Review candidate coverage
 and conflicts before the integrator installs it; the command never writes live config.
 
-Sessions shows global registered keys, declarations in the project/epic context,
-and observed native session classifications as distinct facts. Counts precede
+Sessions shows the associations the current context's sessions and workspaces
+carry and their observed native classifications. Counts precede
 search/state/workstream filters; zero sessions means none linked in the current
 inventory. Registered desk categories are separate from workstreams. Native desk,
 workspace and project identities remain native, including unlabelled sessions.
 
-Each workstream choice names its kind first: **desk category**, **plan only** (a plan
-declares it; no session or workspace is linked) or, for Other work, **no workstream
-link**. Session, workspace and plan counts follow, then **registered** or
-**unregistered** only while the registry is loaded; otherwise the footer says once
-that it is not. Counts follow the association the choice filters by, and the tree
+Each workstream choice names its kind first: **desk category** or, for Other work,
+**no workstream link**. Session and workspace counts follow. Counts follow the association the choice filters by, and the tree
 keeps every session of a native desk project under that desk. So a choice counting
 such sessions says "N shown under DESK • …", and a desk choice says how many more
 sessions its desk holds for other workstreams. Workspace counts cover workspaces
@@ -1986,27 +1992,20 @@ workspaces until workstream choices narrow it, and a desk choice says how many o
 its desk's native workspaces are empty. The shortcut for everything outside
 desks is **Outside desks** (saved views keep the `Other work` scope ID); the **Other
 work** group and choice hold only sessions with no workstream association. Details
-of such a session add a **Linking** line: why no plan links it (no known ASMA epic, no
-configured plan for its epic, plans bound to other projects, plans that do not agree
-on one ready workstream, or explicit plan links that do not resolve), and that
-Settings › Presentation and associations can map it or link a plan. No project or
-session name links a session.
+of such a session add a **Linking** line: Settings › Presentation and associations
+can map it to a workstream; project and session names, plans and Jira captures never
+link it.
 
 Display precedence is: saved session mapping, saved workspace mapping, desk label,
-workstream label, native desk classification — except a registry desk marked
-`match: fallback`, whose `paseo_project` sessions continue — then an applicable
-ready plan declaring the workstream of the session's epic, then that epic's `ws:`
-label in a ready Jira capture. An applicable ready plan and a label that disagree
-link nothing, and Details says the sources disagree. An explicit session-to-plan
-association uses plans alone. These associations drive workstream filters and
-counts. The unfiltered tree keeps each native desk project's sessions under that
-desk; under a workstream filter, sessions group by workstream and epic, one epic
-row across projects. Details names the plans or capture behind a derived
-workstream. Explicit plan project bindings constrain that fallback. Missing, unavailable or conflicting
-plans do not attach arbitrarily. Derived mappings remain in memory and never write
-preferences or native labels. Plan context includes the declaration and exact source
-revision; graphless plans have no task graph or inferred lifecycle. Historical,
-completed and draft plan declarations do not imply active work or live sessions.
+workstream label, then native desk classification; anything else is Other work.
+These associations drive workstream filters and counts. A plan's declared workstream
+and an epic's `ws:` label in a Jira capture no longer link a session: both come from
+the host's reading, not the viewer's own Jira access. The unfiltered tree keeps each
+native desk project's sessions under that desk; under a workstream filter, sessions
+group by workstream and epic, one epic row across projects. Explicit
+session-to-plan links and plan context are unchanged; graphless plans have no task
+graph or inferred lifecycle. Historical, completed and draft plan declarations do not
+imply active work or live sessions.
 
 Keep host-specific candidates and read evidence outside published source.
 
@@ -2136,7 +2135,9 @@ writes only the bounded JSON to stdout. The plugin retains its 2 MiB read cap.
 The projection keeps each selected epic's `ws:<key>` label as `ws`. Select Epic
 keys only: a key that is both a selected entry and another entry's child is
 rejected as ambiguous. A plugin older than this change rejects a projection
-carrying `ws`, so install before repointing the source. This capture is the
+carrying `ws`, so install before repointing the source. The plugin reads `ws` on the
+host only: the projection and identity export it sends a client carry no `ws` and no
+`ws:` labels, because they reflect the host's Jira access, not the viewer's. This capture is the
 resolver's dated epic source; the current identity export below is preferred
 for every key it covers.
 The projection retains the original observation time, source hash and selected
@@ -2311,12 +2312,21 @@ text is printed without control characters.
 
 **Limits.** The reader sweeps every 60 seconds and a view is valid for 300
 seconds from its own sweep, the longest time a revoked permission can still
-show. A failed sweep clears the view at once; a `Retry-After` or the reader's
+show. The reader stamps each view with that absolute deadline. The plugin refuses
+a view whose deadline has passed or lies more than 300 seconds past its own clock,
+and expires it at the deadline on a monotonic timer, however late the relay
+delivered it. The panel also drops a view 300 seconds after it arrived by its own
+clock, whichever comes first, so a device clock that disagrees fails closed.
+A failed sweep clears the view at once; a `Retry-After` or the reader's
 own exhausted retry delay holds the next sweep until that deadline, however
 long. The panel lists 24 keys at a time and offers a local filter from nine
 keys on; choosing a key shows its `ws:` label as selectable text to copy.
-No access, no workstreams, reading and unavailable are shown as different
-states, and none of them names anything Jira did not return for you.
+If Jira refuses the account or project (401 or 403), or the terminal signs in as
+another account than the one confirmed, the reader stops and the pairing ends for
+good: account, site, project and view are cleared, later events are ignored, and
+only a fresh **Connect Jira** pairs again. A rate limit, an outage or an empty
+project keeps the pairing and shows unavailable or no workstreams. None of these
+states names anything Jira did not return for you.
 
 **Verify.** Offline, with synthetic data only:
 
@@ -2982,7 +2992,11 @@ by these offline checks.
 
 `test/plan-workstreams.test.ts` reconciles every workstream choice with the tree:
 desk-held sessions are named, each session counts once, and choosing a choice shows
-exactly its count. It also pins choice wording and the unlinked-session plan notes.
+exactly its count. It also pins that choices come only from local labels, mappings
+and native desks, and name no registration or plan.
+`test/read-sources.test.ts` checks the returned shapes of the source list,
+summaries, exact read and plan-association answers: no workstream in any source,
+read source, plan metadata or registry, with the Markdown unchanged.
 `test/session-directory.test.ts` covers a 505-session three-page walk, repeated
 and missing cursors, native upserts/removals, attention, archival scope,
 recognized epic/workstream label search, disconnect staleness, reconnect

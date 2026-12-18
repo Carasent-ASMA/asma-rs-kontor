@@ -29,49 +29,56 @@ describe("My work Jira terminal helper", () => {
   });
 });
 
+/** One subscription paired with the real helper and reader against the synthetic Jira. */
+async function paired(mode: "read" | "revoke") {
+  const root = await mkdtemp(join(tmpdir(), "my-work-e2e-"));
+  temporary.push(root);
+  const directory = join(root, "channel");
+  await mkdir(directory, { mode: 0o700 });
+  const events: Array<{ at: number; event: MyWorkJiraEvent }> = [];
+  const waiters: Array<() => void> = [];
+  const controller = new AbortController();
+  pairMyWorkJira({
+    push: (event) => {
+      events.push({ at: performance.now(), event: myWorkJiraEventSchema.parse(event) });
+      waiters.splice(0).forEach((wake) => wake());
+    },
+    signal: controller.signal,
+  }, { directory });
+  const next = async (predicate: (event: MyWorkJiraEvent) => boolean) => {
+    for (;;) {
+      const found = events.find(({ event }) => predicate(event));
+      if (found) return found;
+      await new Promise<void>((wake) => waiters.push(wake));
+    }
+  };
+  const pairing = (await next((event) => event.state === "pairing")).event;
+  if (pairing.state !== "pairing") throw new Error("no pairing");
+
+  const started = performance.now();
+  const wallStarted = Date.now();
+  const terminal = spawn("python3", ["-I", DRIVER, READER!, pairing.code.toLowerCase().replaceAll("-", " "), ...(mode === "revoke" ? ["revoke"] : [])], {
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", KONTOR_MY_WORK_DIR: directory },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  terminal.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
+  let errors = "";
+  terminal.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
+  const exited = new Promise<number | null>((resolve) => terminal.on("exit", resolve));
+  return { events, next, controller, started, wallStarted, exited, output: () => output, errors: () => errors };
+}
+
 describe.skipIf(!READER)("My work Jira, terminal to subscription", () => {
   it("pairs, confirms, reads real pages and pushes the viewer's workstreams to that subscription only", async () => {
-    const root = await mkdtemp(join(tmpdir(), "my-work-e2e-"));
-    temporary.push(root);
-    const directory = join(root, "channel");
-    await mkdir(directory, { mode: 0o700 });
-    const events: Array<{ at: number; event: MyWorkJiraEvent }> = [];
-    const waiters: Array<() => void> = [];
-    const controller = new AbortController();
-    pairMyWorkJira({
-      push: (event) => {
-        events.push({ at: performance.now(), event: myWorkJiraEventSchema.parse(event) });
-        waiters.splice(0).forEach((wake) => wake());
-      },
-      signal: controller.signal,
-    }, { directory });
-    const next = async (predicate: (event: MyWorkJiraEvent) => boolean) => {
-      for (;;) {
-        const found = events.find(({ event }) => predicate(event));
-        if (found) return found;
-        await new Promise<void>((wake) => waiters.push(wake));
-      }
-    };
-    const pairing = (await next((event) => event.state === "pairing")).event;
-    if (pairing.state !== "pairing") throw new Error("no pairing");
-
-    const started = performance.now();
-    const terminal = spawn("python3", ["-I", DRIVER, READER!, pairing.code.toLowerCase().replaceAll("-", " ")], {
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", KONTOR_MY_WORK_DIR: directory },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let output = "";
-    terminal.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
-    let errors = "";
-    terminal.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
-    const exited = new Promise<number | null>((resolve) => terminal.on("exit", resolve));
-
+    const { events, next, controller, started, wallStarted, exited, output: printed, errors: printedErrors } = await paired("read");
     const confirming = (await next((event) => event.state === "confirming")).event;
     const ready = await next((event) => event.state === "connected" && event.status === "ready");
     const coldScanMs = ready.at - started;
 
     // The terminal showed the same number My work showed, and nothing about the account preceded it.
     if (confirming.state !== "confirming") throw new Error("no confirmation");
+    let output = printed();
     expect(output).toContain(`confirmation number ${confirming.words}.`);
     const order = events.map(({ event }) => event.state);
     expect(order.slice(0, 3)).toEqual(["pairing", "confirming", "connected"]);
@@ -80,12 +87,18 @@ describe.skipIf(!READER)("My work Jira, terminal to subscription", () => {
       identity: { site: "site.example", cloudId: "0b6f9c1e-0000-4000-8000-000000000001", accountId: "557058:synthetic-account", project: { id: "10001", key: "SYN" } },
       view: { workstreams: ["alpha", "beta"], unlabelled: 1, conflicting: 1, invalid: 0 },
     });
+    // The reader's own deadline, counted from its sweep and carried unchanged through the helper and this server.
+    const expiresAt = ready.event.state === "connected" ? Date.parse(ready.event.view?.expiresAt ?? "") : Number.NaN;
+    expect(expiresAt).toBeGreaterThan(wallStarted + 290_000);
+    expect(expiresAt).toBeLessThanOrEqual(Date.now() + 300_000);
     // Jira's text reaches neither the terminal nor My work with its control characters.
     expect(output).not.toMatch(/\x1b/);
     expect(JSON.stringify(ready.event)).not.toMatch(/\\u001b/);
 
     controller.abort();
     expect(await exited).toBe(0);
+    output = printed();
+    const errors = printedErrors();
     const report = JSON.parse(output.trim().split("\n").at(-1)!) as { exit: number; seen: Seen[] };
     const searches = report.seen.filter((read) => read.path === "/rest/api/3/search/jql");
     // One pinned credential for every read but the unauthenticated cloud id; exact level-one search pages.
@@ -100,5 +113,19 @@ describe.skipIf(!READER)("My work Jira, terminal to subscription", () => {
     console.info(JSON.stringify({ coldScanMs: Math.round(coldScanMs), jiraReads: report.seen.length, searchPages: searches.length,
       // Three reads verify before the person confirms (cloud id, account, project key); the rest is one sweep.
       sweepReads: report.seen.length - 3, viewBytes: JSON.stringify(ready.event).length }));
+  }, 60_000);
+
+  it("ends the pairing for good when Jira refuses the confirmed person, and both processes stop by themselves", async () => {
+    const { events, next, controller, exited, output, errors } = await paired("revoke");
+    expect((await next((event) => event.state === "ended")).event).toEqual({ state: "ended", reason: "revoked" });
+    // No abort from this side: the reader stopped, so the helper ended.
+    expect(await exited).toBe(0);
+    expect(output()).toContain("Jira refused this account or project");
+    const report = JSON.parse(output().trim().split("\n").at(-1)!) as { exit: number; seen: Seen[] };
+    expect(report.seen.filter((read) => read.path === "/rest/api/3/search/jql")).toHaveLength(1);
+    expect(events.map(({ event }) => event.state)).toEqual(["pairing", "confirming", "connected", "ended"]);
+    expect(events.some(({ event }) => event.state === "connected" && event.status === "ready")).toBe(false);
+    expect(errors()).toBe("");
+    controller.abort();
   }, 60_000);
 });

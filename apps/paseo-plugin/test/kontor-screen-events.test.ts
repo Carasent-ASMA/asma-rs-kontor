@@ -852,14 +852,15 @@ it.each([true, false])("retains a header-only epic when selecting a graphless pl
   model.sources = [source]; model.reads = { [source.id]: { ...fixture.read, source } };
   model.entries = [sessionEntry("unrelated", { labels: { epic: "ASMA-2" } })];
   const screen = mount(compact, { tab: "Plan" }); screen.openPicker();
-  expect(screen.menuItems().find((node) => node.props.label === source.title)?.props.detail).toBe("ASMA-7575 · adopus-graphql");
+  // A plan's declared workstream is not a menu fact.
+  expect(screen.menuItems().find((node) => node.props.label === source.title)?.props.detail).toBe("ASMA-7575");
   screen.choose(source.title);
   expect(hostNavigation(screen.props.host.id).route).toMatchObject({ sourceId: source.id, sourceRevision: fixture.read.revision, epicKey: "ASMA-7575", projectId: null });
   expect(screen.picker()?.props).toMatchObject({ label: source.title, epicKey: "ASMA-7575" });
   expect(screen.elements().find((node) => node.type === ReadOnlyPage)!.props.entries).toEqual([]);
 });
 
-it.each([true, false])("projects a project-bound plan onto its existing empty workspace through HostScreen (compact=%s)", async (compact) => {
+it.each([true, false])("passes Sessions its workspaces and no plan-inferred workstream for an existing empty workspace (compact=%s)", async (compact) => {
   const fixture = await import("./plan-workstream-fixtures");
   const source = { ...fixture.source, projectId: "native-project" };
   model.sources = [source]; model.reads = { [source.id]: { ...fixture.read, source } };
@@ -869,19 +870,23 @@ it.each([true, false])("projects a project-bound plan onto its existing empty wo
   const screen = mount(compact, { tab: "Sessions" });
   const sessions = screen.elements().find((node) => node.type === SessionsScreen)!;
   expect(sessions.props.workspaces).toEqual([{ id: "empty", name: "Existing empty workspace", projectKey: "native-project", projectName: "Existing project" }]);
-  expect(sessions.props.planMappings).toMatchObject({ "workspace:empty": { epic: "ASMA-7575", workstream: "adopus-graphql" } });
+  // The plan declares adopus-graphql for ASMA-7575; Sessions gets no inferred mapping or plan, registry or capture input.
+  for (const prop of ["planMappings", "workstreamRegistry", "workstreamSources", "workstreamReads"]) expect(sessions.props).not.toHaveProperty(prop);
+  expect(JSON.stringify(sessions.props.organization)).not.toContain("adopus-graphql");
   expect((sessions.props.directory as { state: { entries: DirectoryEntry[] } }).state.entries).toEqual([]);
 });
 
-it("finds a graphless plan by its explicit workstream and shows exact Plan context without linking unrelated sessions", async () => {
+it("finds a graphless plan by title, never by its declared workstream, and shows exact Plan context without linking unrelated sessions", async () => {
   const { source, read } = await import("./plan-workstream-fixtures");
   model.sources = [source]; model.reads = { [source.id]: read };
   model.entries = [sessionEntry("unrelated", { labels: { epic: "ASMA-2" } })];
   const screen = mount(true, { tab: "Plan" }); screen.openPicker();
   const input = elements(screen.menu()!.props.header as ReactNode).find((node) => node.type === "TextInput")!;
   (input.props.onChangeText as (value: string) => void)("adopus-graphql"); screen.render();
+  expect(screen.choices()).not.toContain("Plan: Declared plan");
+  (input.props.onChangeText as (value: string) => void)("declared"); screen.render();
   expect(screen.choices()).toEqual(["Plan: Declared plan"]);
-  expect(screen.menuItems().find((node) => node.props.label === source.title)?.props.detail).toBe("ASMA-7575 · adopus-graphql");
+  expect(screen.menuItems().find((node) => node.props.label === source.title)?.props.detail).toBe("ASMA-7575");
   screen.choose(source.title);
   expect(screen.picker()?.props).toMatchObject({ label: source.title, epicKey: "ASMA-7575" });
   const page = screen.elements().find((node) => node.type === ReadOnlyPage)!;
