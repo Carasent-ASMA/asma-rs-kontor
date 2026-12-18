@@ -21,6 +21,7 @@ import {
   type WorkCatalogRead,
   type WorkCatalogSource,
   type WorkCatalogView,
+  type ClientWorkCatalogView,
 } from "../shared/work-catalog";
 import { DEFAULT_CREDENTIAL_TIER, readConfig, type KontorPluginConfig } from "./config";
 
@@ -497,6 +498,14 @@ export function projectWorkCatalog(sources: DaemonSourcesView, entries: DaemonEn
   };
 }
 
+/**
+ * Redacted in memory on the way out: whatever view a read, a v1 or v2 snapshot or a retained plan carries, no entry
+ * names a workstream, and every other field is kept. The snapshot file and its history are not rewritten.
+ */
+export function clientWorkCatalogView(view: WorkCatalogView): ClientWorkCatalogView {
+  return { ...view, entries: view.entries.map((entry) => ({ ...entry, workstream: null })) };
+}
+
 export function workCatalogSnapshotPath(config: KontorPluginConfig): string {
   return join(dirname(config.paseoWorktreesRoot), "plugin-config", "kontor", WORK_CATALOG_SNAPSHOT_FILE);
 }
@@ -679,7 +688,7 @@ export async function loadWorkCatalog(
       mode: "catalog",
       checkedAt,
       sourceAsOf,
-      view,
+      view: clientWorkCatalogView(view),
       error: null,
       snapshot: kept ? { savedAt: written.savedAt, sourceAsOf: written.sourceAsOf } : null,
       native,
@@ -692,7 +701,7 @@ export async function loadWorkCatalog(
         mode: "snapshot",
         checkedAt,
         sourceAsOf: snapshot.sourceAsOf,
-        view: snapshot.view,
+        view: clientWorkCatalogView(snapshot.view),
         error: failure.message,
         snapshot: { savedAt: snapshot.savedAt, sourceAsOf: snapshot.sourceAsOf },
         native: snapshot.native !== null

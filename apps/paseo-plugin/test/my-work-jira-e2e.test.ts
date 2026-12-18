@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { pairMyWorkJira } from "../server/my-work-jira";
-import { myWorkJiraEventSchema, type MyWorkJiraEvent } from "../shared/my-work-jira";
+import { MAX_VIEW_KEYS, myWorkJiraEventSchema, type MyWorkJiraEvent } from "../shared/my-work-jira";
 
 /**
  * The whole offline path: the person's terminal helper (real `connect-my-work.py`, its relay pointed at a
@@ -30,7 +30,7 @@ describe("My work Jira terminal helper", () => {
 });
 
 /** One subscription paired with the real helper and reader against the synthetic Jira. */
-async function paired(mode: "read" | "revoke") {
+async function paired(mode: "read" | "revoke" | "full") {
   const root = await mkdtemp(join(tmpdir(), "my-work-e2e-"));
   temporary.push(root);
   const directory = join(root, "channel");
@@ -57,7 +57,7 @@ async function paired(mode: "read" | "revoke") {
 
   const started = performance.now();
   const wallStarted = Date.now();
-  const terminal = spawn("python3", ["-I", DRIVER, READER!, pairing.code.toLowerCase().replaceAll("-", " "), ...(mode === "revoke" ? ["revoke"] : [])], {
+  const terminal = spawn("python3", ["-I", DRIVER, READER!, pairing.code.toLowerCase().replaceAll("-", " "), ...(mode === "read" ? [] : [mode])], {
     env: { PATH: process.env.PATH ?? "/usr/bin:/bin", KONTOR_MY_WORK_DIR: directory },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -128,4 +128,19 @@ describe.skipIf(!READER)("My work Jira, terminal to subscription", () => {
     expect(errors()).toBe("");
     controller.abort();
   }, 60_000);
+
+  it("delivers the reader's largest complete walk whole: 5,000 epics, each with its own 128-character key", async () => {
+    const { events, next, controller, exited, errors } = await paired("full");
+    const ready = (await next((event) => event.state === "connected" && event.status === "ready")).event;
+    const keys = ready.state === "connected" ? ready.view?.workstreams ?? [] : [];
+    expect(keys).toHaveLength(MAX_VIEW_KEYS);
+    expect(new Set(keys).size).toBe(MAX_VIEW_KEYS);
+    expect(keys.every((key) => key.length === 128)).toBe(true);
+    expect(keys[0]).toBe(`k0000${"a".repeat(123)}`); expect(keys.at(-1)).toBe(`k4999${"a".repeat(123)}`);
+    expect(ready.state === "connected" && ready.view).toMatchObject({ unlabelled: 0, conflicting: 0, invalid: 0 });
+    expect(events.some(({ event }) => event.state === "ended")).toBe(false);
+    controller.abort();
+    expect(await exited).toBe(0);
+    expect(errors()).toBe("");
+  }, 120_000);
 });

@@ -1,11 +1,12 @@
 """Offline end-to-end driver: the real terminal helper and reader against a synthetic Jira.
 
-    python3 -I my-work-jira-e2e.py READER CODE [revoke]
+    python3 -I my-work-jira-e2e.py READER CODE [revoke|full]
 
 Serves a synthetic Jira on loopback (two search pages, labelled, unlabelled and conflicting epics),
 points the helper's relay at it, types CODE and confirms, and runs the helper until My work closes
 the channel. With `revoke`, Jira refuses the search (403) after the person confirmed. Every line the person would see goes to stdout; the last line is JSON with the reads
-the synthetic Jira answered. Synthetic sites, accounts and credentials only.
+the synthetic Jira answered. With `full`, the search is the reader's largest complete walk: 50 pages of 100 epics,
+each with its own 128-character workstream key. Synthetic sites, accounts and credentials only.
 """
 import importlib.util
 import json
@@ -37,6 +38,14 @@ PAGES = {
 }
 seen: list[dict] = []
 REVOKE = sys.argv[3:] == ["revoke"]
+FULL = sys.argv[3:] == ["full"]
+
+
+def full_page(token: str | None) -> dict:
+    """Page `token` of 50: epics 100*page+1..100*page+100, each labelled with its own maximal-length key."""
+    page = int(token or 0)
+    issues = [epic(100 * page + index + 1, [f"ws:k{100 * page + index:04d}{'a' * 123}"]) for index in range(100)]
+    return {"issues": issues, **({"isLast": True} if page == 49 else {"nextPageToken": str(page + 1), "isLast": False})}
 
 
 class Jira(BaseHTTPRequestHandler):
@@ -53,7 +62,7 @@ class Jira(BaseHTTPRequestHandler):
             "/rest/api/3/myself": (200, {"accountId": "557058:synthetic-account", "displayName": "Synthetic \x1b[31mPerson"}),
             "/rest/api/3/project/SYN": (200, {"id": "10001", "key": "SYN", "name": "Synthetic"}),
             "/rest/api/3/project/10001": (200, {"id": "10001", "key": "SYN", "name": "Synthetic"}),
-            "/rest/api/3/search/jql": (200, PAGES.get(dict(query).get("nextPageToken"))),
+            "/rest/api/3/search/jql": (200, full_page(dict(query).get("nextPageToken")) if FULL else PAGES.get(dict(query).get("nextPageToken"))),
         }.get(parts.path, (404, {}))
         status, payload = body if authorized or parts.path == "/_edge/tenant_info" else (401, {})
         if REVOKE and parts.path == "/rest/api/3/search/jql":

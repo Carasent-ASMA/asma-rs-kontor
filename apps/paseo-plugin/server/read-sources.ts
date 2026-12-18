@@ -5,7 +5,7 @@ import { open, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { parseDocument } from "yaml";
+import { parseDocument, YAMLError } from "yaml";
 import type { PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import { canonicalGraphSchema, EPIC_IDENTITY_SCHEMA, epicIdentitySchema, jiraHistorySchema, listReadSources, readPlanAssociations, readSource, readSourceSummaries, recordsSchema, WORKSTREAM_CONFLICT,
   sourceSummarySchema, workstreamRegistrySchema, type ReadSourceSummary, type SourceRead, type SourceSummaryRead, type WorkstreamRegistry } from "../shared/read-sources";
@@ -23,13 +23,24 @@ const entrySchema = sourceSummarySchema.extend({
   path: z.string().refine(isAbsolute, "Source path must be absolute"),
 }).strict().refine((entry) => entry.revisionKind !== "approved revision" || entry.expectedSha256 != null, "An approved revision requires an expected SHA-256");
 export type SourceCatalog = { sources: ReadSourceSummary[]; diagnostics: string[] };
+/**
+ * A host document's failure as a client may see it: what kind and where, never what it read. A parser's or
+ * validator's message, or a record path, can quote a catalog, registry or Jira capture, and so a workstream the
+ * viewer's own Jira refuses. The document stays readable on the host for the details.
+ */
+export function hostFailure(error: unknown): string {
+  if (error instanceof z.ZodError) return `${error.issues.length} invalid value${error.issues.length === 1 ? "" : "s"} (${[...new Set(error.issues.map((issue) => issue.code))].join(", ")})`;
+  if (error instanceof SyntaxError) return "not valid JSON";
+  if (error instanceof YAMLError) return `${error.code} at line ${error.linePos?.[0].line ?? "?"}`;
+  return error instanceof Error ? error.message : String(error);
+}
 function parseSourceCatalog(raw: string, origin: string): SourceCatalog {
   try {
     const sources = z.array(entrySchema).max(512).parse(JSON.parse(raw));
     if (new Set(sources.map((source) => source.id)).size !== sources.length) throw new Error("Duplicate source IDs");
     return { sources, diagnostics: [] };
   } catch (error) {
-    return { sources: [], diagnostics: [`Invalid ${origin}: ${error instanceof Error ? error.message : String(error)}`] };
+    return { sources: [], diagnostics: [`Invalid ${origin}: ${hostFailure(error)}`] };
   }
 }
 /** Read one operator-owned catalog snapshot, never from client settings. */
@@ -96,10 +107,10 @@ export async function readWorkstreamRegistry(workspace = process.env.KONTOR_PLUG
     const bytes = await boundedReadBytes(result.path);
     const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     const document = parseDocument(content);
-    if (document.errors.length) throw new Error(`Workstream registry must be valid YAML and must not repeat keys: ${document.errors.map((error) => error.message).join("; ")}`);
+    if (document.errors.length) throw new Error(`Workstream registry must be valid YAML and must not repeat keys: ${document.errors.map(hostFailure).join("; ")}`);
     const raw = z.object({ schema_version: z.literal(1), workstreams: workstreamRegistrySchema.shape.workstreams, desks: workstreamRegistrySchema.shape.desks }).parse(document.toJS());
     return { ...result, workstreams: raw.workstreams, desks: raw.desks, revision: sha256(bytes) };
-  } catch (error) { result.diagnostics.push(`Workstream registry unavailable: ${error instanceof Error ? error.message : String(error)}`); return result; }
+  } catch (error) { result.diagnostics.push(`Workstream registry unavailable: ${hostFailure(error)}`); return result; }
 }
 const exportPlan: ExportPlan = async (path) => {
   const workspace = process.env.KONTOR_PLUGIN_ASMA_WORKSPACE?.trim();
@@ -185,7 +196,7 @@ export async function readConfiguredSource(source: ReadSourceSummary, exporter: 
     result.graph = graph;
     result.status = "ready";
   } catch (error) {
-    result.diagnostics.push(`${source.id} (${source.path}): ${error instanceof Error ? error.message : String(error)}`);
+    result.diagnostics.push(`${source.id} (${source.path}): ${source.kind === "jira" ? hostFailure(error) : error instanceof Error ? error.message : String(error)}`);
     if (error && typeof error === "object" && "stdout" in error && typeof error.stdout === "string" && error.stdout.trim()) result.diagnostics.push(error.stdout.trim().slice(0, 4096));
   }
   return result;
@@ -225,7 +236,7 @@ export async function readConfiguredSummary(source: ReadSourceSummary): Promise<
     if (!GRAPH_FENCE.test(content)) result.diagnostics.push("No canonical task graph declared; Markdown and explicit metadata only.");
     result.status = "ready";
   } catch (error) {
-    result.diagnostics.push(`${source.id} (${source.path}): ${error instanceof Error ? error.message : String(error)}`);
+    result.diagnostics.push(`${source.id} (${source.path}): ${source.kind === "jira" ? hostFailure(error) : error instanceof Error ? error.message : String(error)}`);
   }
   return result;
 }

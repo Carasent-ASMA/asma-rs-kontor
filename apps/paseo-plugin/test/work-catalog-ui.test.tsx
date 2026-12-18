@@ -6,7 +6,7 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput",
 import { WorkCatalogStatus } from "../client/catalog-status";
 import { ReadOnlyPage } from "../client/read-only-pages";
 import { emptyDirectoryState } from "../client/session-directory";
-import type { WorkCatalogNativeRead, WorkCatalogNativeView, WorkCatalogRead, WorkCatalogSource, WorkCatalogView } from "../shared/work-catalog";
+import type { WorkCatalogNativeRead, WorkCatalogNativeView, WorkCatalogRead, WorkCatalogSource, ClientWorkCatalogView } from "../shared/work-catalog";
 
 function text(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -37,7 +37,7 @@ const source = (name: "plan" | "jira" | "native", overrides: Partial<WorkCatalog
   pendingVerification: name === "plan" ? 3 : 0,
   ...overrides,
 });
-const view: WorkCatalogView = {
+const view: ClientWorkCatalogView = {
   schemaVersion: 1,
   sources: [source("plan", { conflicts: [{ kind: "moved_key", subject: "ASMA-1", message: "ASMA-1 moved to ASMA-2", observedAt: asOf }] }), source("jira", { state: "not_configured", generation: 0, attemptedGeneration: 0, asOf: null, coverage: [], conflicts: [], pendingVerification: 0 }), source("native")],
   entries: [],

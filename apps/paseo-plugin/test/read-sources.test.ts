@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
 import { contributeReadSources, readConfiguredSource, readConfiguredSummary, readWorkstreamRegistry, sourceCatalog } from "../server/read-sources";
 import { DEFAULT_ORGANIZATION_SETTINGS, organizationSettingsSchema } from "../shared/organization";
-import { listReadSources, readSource, readPlanAssociations, readSourceSummaries, type ReadSourceSummary } from "../shared/read-sources";
+import { jiraHistorySchema, listReadSources, readSource, readPlanAssociations, readSourceSummaries, workstreamRegistrySchema, type ReadSourceSummary } from "../shared/read-sources";
 
 const catalogFailure = vi.hoisted(() => ({ denyOpen: false }));
 vi.mock("node:fs", async (original) => {
@@ -160,7 +160,7 @@ describe("metadata-only source summaries", () => {
       expect(answers.read).toMatchObject({ status: "ready", content: markdown, source: redacted, planMetadata: { workstream: null, epic: "ASMA-1" } });
       expect(answers.plans.associations).toEqual({ [source.id]: ["session-1"] });
       for (const registry of [answers.list.registry, answers.summaries.registry]) {
-        expect(registry).not.toHaveProperty("workstreams"); expect(registry.path).toBe(registryFile);
+        expect(registry).not.toHaveProperty("workstreams"); expect(registry?.path).toBe(registryFile);
       }
       for (const answer of [answers.list, answers.summaries, answers.plans, { ...answers.read, content: null }])
         expect(JSON.stringify(answer)).not.toMatch(/registered|tokenomics|access/i);
@@ -269,4 +269,53 @@ it("refreshes the bounded authoritative registry and reports missing configurati
   const next = await readWorkstreamRegistry(root);
   expect(next.revision).not.toBe(first.revision); expect(Object.keys(next.workstreams)).toEqual(["reporting"]);
   expect((await readWorkstreamRegistry("relative")).diagnostics.join()).toContain("unavailable");
+});
+
+describe("a malformed host document is reported without quoting it", () => {
+  const S = "sentinel-hidden-ws";
+  const history = (ws: string) => JSON.stringify({ schema: "consumption/data@2", generated: "2026-10-18T10:00:00Z",
+    provenance: { path: "/capture.json", sha256: "a".repeat(64), capturedEpics: 1 }, selection: ["ASMA-1"],
+    epics: [{ key: "ASMA-1", ws, status: "Open", cat: "new", children: [] }] });
+  // Each case: registry YAML, Jira capture, source catalog; and what a parser's own message quotes (V8 cuts its JSON excerpt).
+  const cases = [
+    ["a duplicated key", `schema_version: 1\nworkstreams:\n  ${S}:\n    name: A\n  ${S}:\n    name: B\ndesks: {}\n`, `{"epics": [${S}]}`, `[{"id": "x", "workstream": ${S}}]`],
+    ["an invalid value under a key", `schema_version: 1\nworkstreams:\n  ${S}:\n    name: 5\ndesks: {}\n`, history(`${S} X`), JSON.stringify([{ id: "x", title: "X", kind: "plan", path: "/x.md", [S]: true }])],
+    ["broken syntax", `schema_version: 1\nworkstreams:\n  ${S}: [unclosed\n`, `{"epics": [{"ws": "${S}"`, `[{"workstream": "${S}", ]`],
+  ] as const;
+  it.each(cases)("%s", async (_case, yaml, capture, catalogText) => {
+    const { source: plan } = await fixture();
+    const root = dirname(plan.path);
+    const registryFile = join(root, "config/orchestration/workstreams.yml");
+    await mkdir(dirname(registryFile), { recursive: true });
+    await writeFile(registryFile, yaml);
+    const jiraPath = join(root, "jira.json");
+    await writeFile(jiraPath, capture);
+    const jira: ReadSourceSummary = { id: "jira", title: "Historical Jira", kind: "jira", path: jiraPath, workstream: null, epic: null, projectId: null, revisionKind: "working copy" };
+    vi.stubEnv("KONTOR_PLUGIN_ASMA_WORKSPACE", root);
+    const server = { handle: vi.fn() };
+    const settings: PluginSettings<typeof organizationSettingsSchema> = { read: async () => ({ status: "ready", revision: "1", values: DEFAULT_ORGANIZATION_SETTINGS }), subscribe: () => () => {} };
+    const listed = { sources: [jira], diagnostics: sourceCatalog(catalogText).diagnostics };
+    const stop = contributeReadSources(server, settings, listed);
+    try {
+      const handler = (name: string) => server.handle.mock.calls.find(([rpc]) => rpc.name === name)![1];
+      const list = listReadSources.output.parse(await handler(listReadSources.name)({}));
+      const summaries = readSourceSummaries.output.parse(await handler(readSourceSummaries.name)({}));
+      const read = readSource.output.parse(await handler(readSource.name)({ sourceId: "jira" }));
+      expect(list.registry?.diagnostics.join()).toMatch(/^Workstream registry unavailable: /);
+      expect(list.diagnostics.join()).toMatch(/^Invalid KONTOR_PLUGIN_READ_SOURCES: /);
+      expect(read).toMatchObject({ status: "unavailable" });
+      expect(read.diagnostics.join()).toContain("jira (");
+      for (const answer of [list, summaries, read]) expect(JSON.stringify(answer)).not.toContain("sentinel");
+    } finally { stop(); vi.unstubAllEnvs(); }
+    // Negative control: each document names the sentinel, and the raw parser messages the answers replaced quote it.
+    for (const text of [yaml, capture, catalogText]) expect(text).toContain(S);
+    const { parseDocument } = await import("yaml");
+    const raw = (run: () => unknown) => { try { run(); return ""; } catch (error) { return String(error); } };
+    const quoted = [
+      parseDocument(yaml).errors.map((error) => error.message).join() || raw(() => workstreamRegistrySchema.shape.workstreams.parse(parseDocument(yaml).toJS().workstreams)),
+      raw(() => jiraHistorySchema.parse(JSON.parse(capture))),
+      raw(() => JSON.parse(catalogText)),
+    ];
+    expect(quoted.filter((message) => message.includes("sentinel-h")).length).toBeGreaterThan(0);
+  });
 });

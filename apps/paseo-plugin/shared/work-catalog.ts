@@ -54,6 +54,14 @@ export const workCatalogViewSchema = z.object({
   entriesTruncated: z.boolean(),
 }).strict();
 
+/**
+ * The view as a client receives it. A plan's declared workstream never leaves the host, including one an older v1 or
+ * v2 snapshot or a retained plan view still holds; the snapshot itself keeps it as history.
+ */
+export const clientWorkCatalogViewSchema = workCatalogViewSchema.extend({
+  entries: z.array(workCatalogEntrySchema.extend({ workstream: z.null() }).strict()).max(3000),
+}).strict();
+
 /** The plugin's native view bound: six pages cover the known 5,654-record production census. */
 export const WORK_CATALOG_NATIVE_VIEW_MAX = 6_000;
 
@@ -175,7 +183,7 @@ export const workCatalogReadSchema = z.object({
   mode: z.enum(["catalog", "snapshot", "unavailable"]),
   checkedAt: z.string(),
   sourceAsOf: z.string().nullable(),
-  view: workCatalogViewSchema.nullable(),
+  view: clientWorkCatalogViewSchema.nullable(),
   error: z.string().nullable(),
   snapshot: z.object({ savedAt: z.string(), sourceAsOf: z.string().nullable() }).strict().nullable(),
   native: workCatalogNativeReadSchema,
@@ -365,6 +373,7 @@ export const daemonEntriesViewSchema = z.object({
 export type WorkCatalogSource = z.infer<typeof workCatalogSourceSchema>;
 export type WorkCatalogEntry = z.infer<typeof workCatalogEntrySchema>;
 export type WorkCatalogView = z.infer<typeof workCatalogViewSchema>;
+export type ClientWorkCatalogView = z.infer<typeof clientWorkCatalogViewSchema>;
 export type WorkCatalogSnapshot = z.infer<typeof workCatalogSnapshotSchema>;
 export type WorkCatalogSnapshotV2 = z.infer<typeof workCatalogSnapshotV2Schema>;
 export type WorkCatalogNativeProject = z.infer<typeof workCatalogNativeProjectSchema>;

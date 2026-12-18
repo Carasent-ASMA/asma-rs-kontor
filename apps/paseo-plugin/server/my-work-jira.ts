@@ -31,13 +31,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { WORKSTREAM_KEY, myWorkJira, myWorkJiraIdentitySchema, type MyWorkJiraEvent, type MyWorkJiraIdentity } from "../shared/my-work-jira";
+import { MAX_VIEW_KEYS, WORKSTREAM_KEY, myWorkJira, myWorkJiraIdentitySchema, type MyWorkJiraEvent, type MyWorkJiraIdentity } from "../shared/my-work-jira";
 
 /** Crockford base32, the alphabet the helper normalizes a typed code to. */
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 export const PAIRING_MS = 120_000;
 export const MAX_ATTEMPTS = 3;
 const MAX_LINE = 64 * 1024;
+/** After both sides confirmed: the largest complete view, 5,000 keys of 128 characters quoted with commas, is 655,000 bytes. */
+const MAX_VIEW_LINE = 1024 * 1024;
 /** The reader's stale-permission window bounds a view; a claim beyond it is refused, never shortened into one. */
 export const MAX_VALID_MS = 300_000;
 
@@ -48,7 +50,7 @@ const identityMessage = myWorkJiraIdentitySchema.extend({ type: z.literal("ident
 const liveMessage = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("view"),
-    workstreams: z.array(z.string().regex(WORKSTREAM_KEY)).max(1000),
+    workstreams: z.array(z.string().regex(WORKSTREAM_KEY)).max(MAX_VIEW_KEYS),
     unlabelled: count,
     conflicting: count,
     invalid: count,
@@ -222,12 +224,12 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
       buffer += chunk;
       let index: number;
       while (!over && peer === socket && (index = buffer.indexOf("\n")) >= 0) {
-        if (index > MAX_LINE) return oversized(socket);
+        if (index > (stage === "live" ? MAX_VIEW_LINE : MAX_LINE)) return oversized(socket);
         const line = buffer.slice(0, index);
         buffer = buffer.slice(index + 1);
         handle(socket, line);
       }
-      if (!over && peer === socket && buffer.length > MAX_LINE) oversized(socket);
+      if (!over && peer === socket && buffer.length > (stage === "live" ? MAX_VIEW_LINE : MAX_LINE)) oversized(socket);
     });
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {

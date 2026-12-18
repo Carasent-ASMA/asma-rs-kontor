@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { MAX_ATTEMPTS, MAX_VALID_MS, pairMyWorkJira } from "../server/my-work-jira";
-import { myWorkJiraEventSchema, type MyWorkJiraEvent } from "../shared/my-work-jira";
+import { MAX_VIEW_KEYS, myWorkJiraEventSchema, type MyWorkJiraEvent } from "../shared/my-work-jira";
 
 const temporary: string[] = [];
 afterAll(() => Promise.all(temporary.map((directory) => rm(directory, { recursive: true, force: true }))));
@@ -318,15 +318,33 @@ describe("My work Jira pairing", () => {
     expect(subscription.events.length).toBe(before);
   });
 
-  it("refuses an overlong line, framed or not", async () => {
+  // The reader's largest complete view: 5,000 distinct keys of 128 characters, one 655,000-byte frame.
+  const largest = (count: number, length = 128) => Array.from({ length: count }, (_, index) => `k${String(index).padStart(4, "0")}${"a".repeat(length - 5)}`);
+  it("delivers the largest complete view the reader can produce, whole", async () => {
+    const { subscription, terminal } = await bind(await channel());
+    const keys = largest(MAX_VIEW_KEYS);
+    terminal.raw(`${JSON.stringify({ type: "view", workstreams: keys, unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 60_000 })}\n`);
+    const ready = await subscription.next((event) => event.state === "connected" && event.status === "ready");
+    expect(ready.state === "connected" && ready.view?.workstreams).toEqual(keys);
+    expect(subscription.events.some((event) => event.state === "ended")).toBe(false);
+    terminal.end();
+    expect(await subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "disconnected" });
+  });
+
+  it("refuses an overlong line, framed or not, and a view beyond the reader's bound", async () => {
     const unframed = await bind(await channel());
-    unframed.terminal.raw("x".repeat(70 * 1024));
+    unframed.terminal.raw("x".repeat(1024 * 1024 + 1));
     expect(await unframed.subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "invalid" });
-    // One newline-framed, otherwise valid view whose line is too long.
+    // One newline-framed, otherwise well-formed view whose line is longer than any view the reader can produce.
     const framed = await bind(await channel());
-    framed.terminal.raw(`${JSON.stringify({ type: "view", workstreams: Array.from({ length: 1000 }, (_, index) => `k${index}-${"x".repeat(60)}`), unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 1000 })}\n`);
+    framed.terminal.raw(`${JSON.stringify({ type: "view", workstreams: largest(8200), unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 1000 })}\n`);
     expect(await framed.subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "invalid" });
     expect(framed.subscription.events.some((event) => event.state === "connected" && event.status === "ready")).toBe(false);
+    // Within the frame but more keys than the reader's walk can return.
+    const counted = await bind(await channel());
+    counted.terminal.raw(`${JSON.stringify({ type: "view", workstreams: largest(MAX_VIEW_KEYS + 1, 8), unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: Date.now() + 1000 })}\n`);
+    expect(await counted.subscription.next((event) => event.state === "ended")).toEqual({ state: "ended", reason: "invalid" });
+    expect(counted.subscription.events.some((event) => event.state === "connected" && event.status === "ready")).toBe(false);
   });
 
   it("counts an overlong framed pairing line as a wrong code", async () => {

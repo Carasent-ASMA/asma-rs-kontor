@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { indexResponsibility, responsibilityExpired, rosterChoices, sessionResponsibility } from "../client/responsibility";
 import { sessionEpic } from "../client/session-organization";
-import { responsibilitySchema, type Responsibility } from "../shared/responsibility";
-import { readResponsibilityProjection, responsibilityPath } from "../server/responsibility";
+import { readResponsibility, responsibilitySchema, type Responsibility, type ResponsibilityRead } from "../shared/responsibility";
+import { contributeResponsibility, readResponsibilityProjection, responsibilityPath } from "../server/responsibility";
 import { sessionEntry } from "./session-fixtures";
 
 /** Synthetic realm, people and keys only. */
@@ -71,8 +71,8 @@ describe("one person's relation to one session", () => {
 
   it("matches an exact task assignee only on that task's sessions, reading the epic from the task's parents", () => {
     const undeclared = indexResponsibility(projection({ provenance: { collector: "c", selection: ["ASMA-100"], complete: true, workstreams: null }, workstreams: [] }));
-    expect(match({ "asma.task": "ASMA-101" }, "account-b", undeclared)).toEqual({ status: "match", reasons: ["task-assignee"], unknown: ["workstream responsibility not declared"] });
-    expect(match({ "asma.task": "ASMA-102" }, "account-b", undeclared)).toEqual({ status: "unknown", unknown: ["workstream responsibility not declared"] });
+    expect(match({ "asma.task": "ASMA-101" }, "account-b", undeclared)).toEqual({ status: "match", reasons: ["task-assignee"], unknown: ["workstream responsibility not shared with this client"] });
+    expect(match({ "asma.task": "ASMA-102" }, "account-b", undeclared)).toEqual({ status: "unknown", unknown: ["workstream responsibility not shared with this client"] });
     expect(match({ "jira.issue": "ASMA-103" }, "account-c", undeclared)).toMatchObject({ status: "match", reasons: ["task-assignee"] });
     // The epic assignee includes the epic's task sessions.
     expect(match({ "asma.task": "ASMA-103" }, "account-a", undeclared)).toMatchObject({ status: "match", reasons: ["epic-assignee"] });
@@ -148,6 +148,72 @@ describe("operator-owned projection reader", () => {
     await mkdir(join(root, "plugin-config/kontor"), { recursive: true });
     return responsibilityPath();
   }
+
+  /** The registered `responsibility.read` answer, parsed by its own output contract. */
+  async function answer(): Promise<ResponsibilityRead> {
+    const server = { handle: vi.fn() };
+    contributeResponsibility(server);
+    const handler = server.handle.mock.calls.find(([rpc]) => rpc.name === readResponsibility.name)![1] as () => Promise<unknown>;
+    return readResponsibility.output.parse(await handler());
+  }
+  const SENTINEL = "sentinel-hidden-ws";
+
+  it("answers without workstream responsibility, keeping people and direct assignments", async () => {
+    const file = await home();
+    const full = projection({
+      provenance: { collector: "collect-responsibility@1", selection: ["ASMA-100", "ASMA-200", "ASMA-300"], complete: true, workstreams: { path: `/operator/${SENTINEL}.json`, sha256: "b".repeat(64) } },
+      issues: projection().issues.map((issue) => issue.workstreams?.length ? { ...issue, workstreams: [SENTINEL] } : issue),
+      workstreams: [{ key: SENTINEL, responsible: ["account-b"], participants: ["account-c"] }],
+    });
+    await writeFile(file, JSON.stringify(full));
+    const sent = await answer();
+    expect(JSON.stringify(sent)).not.toContain(SENTINEL);
+    expect(sent.projection?.provenance.workstreams).toBeNull();
+    expect(sent.projection?.workstreams).toEqual([]);
+    expect(sent.projection?.issues.some((issue) => "workstreams" in issue)).toBe(false);
+    expect(sent.projection?.people).toEqual(full.people);
+    expect(sent.projection?.issues.map(({ key, parent, assignee }) => [key, parent, assignee])).toEqual(full.issues.map(({ key, parent, assignee }) => [key, parent, assignee]));
+    // Negative control: the file and the host-side read carry the sentinel, and the contract refuses that read as an answer.
+    const host = await readResponsibilityProjection();
+    expect(JSON.stringify(host.projection)).toContain(SENTINEL);
+    expect(() => readResponsibility.output.parse(host)).toThrow();
+    // Direct assignment still matches; a workstream relation is unknown, never "other".
+    const index = indexResponsibility(sent.projection!);
+    expect(match({ epic: "ASMA-100" }, "account-a", index)).toEqual({ status: "match", reasons: ["epic-assignee"], unknown: ["workstreams of ASMA-100 not read"] });
+    expect(match({ "asma.task": "ASMA-101" }, "account-b", index)).toMatchObject({ status: "match", reasons: ["task-assignee"] });
+    expect(match({ epic: "ASMA-100" }, "account-b", index)).toEqual({ status: "unknown", unknown: ["workstreams of ASMA-100 not read"] });
+    expect(match({ epic: "ASMA-100", workstream: "alpha" }, "account-b", index)).toEqual({ status: "unknown", unknown: ["workstream responsibility not shared with this client"] });
+  });
+
+  it("moves the answer's revision only when what it sends changes", async () => {
+    const file = await home();
+    await writeFile(file, JSON.stringify(projection()));
+    const first = await answer(), hostFirst = (await readResponsibilityProjection()).revision;
+    await writeFile(file, JSON.stringify(projection({ workstreams: [{ key: SENTINEL, responsible: ["account-b"], participants: [] }] })));
+    expect((await answer()).revision).toBe(first.revision);
+    // Negative control: the host's own revision did move, and an assignment change moves the answer's.
+    expect((await readResponsibilityProjection()).revision).not.toBe(hostFirst);
+    await writeFile(file, JSON.stringify(projection({ issues: projection().issues.map((issue) => issue.key === "ASMA-102" ? { ...issue, assignee: "account-a" } : issue) })));
+    expect((await answer()).revision).not.toBe(first.revision);
+  });
+
+  it.each([
+    ["a duplicated workstream", (): string => JSON.stringify({ ...projection(), workstreams: [{ key: SENTINEL, responsible: ["account-b"], participants: [] }, { key: SENTINEL, responsible: ["account-c"], participants: [] }] }), null],
+    ["a workstream naming nobody", (): string => JSON.stringify({ ...projection(), workstreams: [{ key: SENTINEL, responsible: [], participants: [] }] }), null],
+    ["an overlong key", (): string => JSON.stringify({ ...projection(), workstreams: [{ key: SENTINEL.repeat(10), responsible: ["account-b"], participants: [] }] }), null],
+    ["an unknown field named like a key", (): string => JSON.stringify({ ...projection(), [SENTINEL]: true }), SENTINEL],
+    ["text that is not JSON", (): string => `{"workstreams": [${SENTINEL}]}`, "sentinel-h"],
+  ] as const)("reports %s without quoting it", async (_case, raw, quoted) => {
+    const text = raw();
+    await writeFile(await home(), text);
+    const sent = await answer();
+    expect(sent).toMatchObject({ status: "invalid", projection: null, revision: null });
+    expect(sent.diagnostics[0]).toMatch(/^Responsibility projection invalid: /);
+    expect(JSON.stringify(sent)).not.toContain("sentinel");
+    // Negative control: the file names the sentinel, and where a parser's own message would quote it (V8 cuts its excerpt), it does.
+    expect(text).toContain(SENTINEL);
+    if (quoted) expect((() => { try { responsibilitySchema.parse(JSON.parse(text)); return ""; } catch (error) { return String(error); } })()).toContain(quoted);
+  });
 
   it("reads the fixed path beside the registry, with a content revision", async () => {
     const file = await home();

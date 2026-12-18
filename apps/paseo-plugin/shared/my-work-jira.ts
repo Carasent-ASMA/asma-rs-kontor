@@ -4,6 +4,12 @@ import { z } from "zod";
 /** A workstream key as the catalog accepts it (`config::valid_workstream`). */
 export const WORKSTREAM_KEY = /^[a-z](?:[a-z0-9]|-(?=[a-z0-9])){0,127}$/;
 
+/**
+ * The reader's walk returns at most 5,000 level-one epics (kontor-jira `DEFAULT_MAX_ISSUES`) and fails rather than stop
+ * early, so a complete view has at most that many distinct keys; every one of them is delivered.
+ */
+export const MAX_VIEW_KEYS = 5000;
+
 const text = z.string().max(1024); // the reader keeps 255 characters; one character can take two UTF-16 units
 
 /** Who Jira verified, as the person's own terminal helper reported it after both sides confirmed. */
@@ -22,7 +28,7 @@ export type MyWorkJiraIdentity = z.infer<typeof myWorkJiraIdentitySchema>;
  * deadline for this read, set from the sweep that verified it and carried unchanged; a receiver never extends it.
  */
 export const myWorkJiraViewSchema = z.object({
-  workstreams: z.array(z.string().regex(WORKSTREAM_KEY)).max(1000),
+  workstreams: z.array(z.string().regex(WORKSTREAM_KEY)).max(MAX_VIEW_KEYS),
   unlabelled: z.number().int().nonnegative(),
   conflicting: z.number().int().nonnegative(),
   invalid: z.number().int().nonnegative(),

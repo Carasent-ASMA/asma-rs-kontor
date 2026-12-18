@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readConfig } from "../server/config";
+import { readWorkCatalog } from "../shared/work-catalog";
 import {
   loadWorkCatalog,
   observeWorkCatalog,
@@ -603,5 +604,62 @@ describe("the plugin's shared catalog read", () => {
   it("keeps the snapshot path inside the plugin configuration directory", async () => {
     const { paseoHome, configDirectory } = await sandbox();
     expect(workCatalogSnapshotPath(configFor("kontor-mcp", paseoHome))).toBe(join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE));
+  });
+});
+
+describe("no structured workstream leaves the host from a stored or retained view", () => {
+  const SENTINEL = "sentinel-hidden-ws";
+  const LATER = "2026-10-25T08:00:00Z";
+  const entry = { logicalPlanId: "plan-a", kind: "plan" as const, title: "Plan A", state: "active" as const, sourceIds: ["source-a"], epic: "ASMA-1",
+    workstream: SENTINEL, repositoryIds: ["repo-1"], relativePaths: ["_docs/plans/a.md"], conflicts: [], pendingVerification: 1, lastSeen: AS_OF };
+  const viewAt = (asOf: string) => ({
+    schemaVersion: 1 as const,
+    sources: (["plan", "jira", "native"] as const).map((name) => ({ source: name, state: "complete" as const, generation: 4, attemptedGeneration: 5, asOf,
+      error: null, retryAt: null, coverage: [], conflicts: [], pendingVerification: 0 })),
+    entries: [entry],
+    entriesTruncated: false,
+  });
+  const missing = (paseoHome: string) => configFor(join(paseoHome, "missing-kontor-mcp"), paseoHome);
+  /** Every other field of the stored entry arrives unchanged; the answer, serialized, has no sentinel. */
+  const redacted = (read: Awaited<ReturnType<typeof loadWorkCatalog>>) => {
+    expect(read.view?.entries).toEqual([{ ...entry, workstream: null }]);
+    expect(JSON.stringify(readWorkCatalog.output.parse(read))).not.toContain(SENTINEL);
+  };
+
+  it.each([1, 2] as const)("sends none from a v%i snapshot, which keeps it as history", async (version) => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    const view = viewAt(AS_OF);
+    await writeFile(path, JSON.stringify(version === 1
+      ? { schema: "kontor/plugin-work-catalog@1", version: 1, savedAt: LATER, sourceAsOf: AS_OF, view }
+      : { schema: "kontor/plugin-work-catalog@2", version: 2, savedAt: LATER, sourceAsOf: AS_OF, hostId: HOST_ID, runtimeInstance: null, nativeAsOf: null, native: null, view }));
+    const before = await readFile(path, "utf8");
+    // Through the shared, cached reader the RPC answers from.
+    const read = await workCatalogReader(() => missing(paseoHome), () => 0)(HOST_ID);
+    expect(read.mode).toBe("snapshot");
+    redacted(read);
+    // Negative control: the sentinel is really there, on disk and in the host-side read, and nothing rewrote it.
+    expect(before).toContain(SENTINEL);
+    expect(await readFile(path, "utf8")).toBe(before);
+    expect((await readWorkCatalogSnapshot(path, HOST_ID))?.view.entries[0]?.workstream).toBe(SENTINEL);
+    expect(() => readWorkCatalog.output.parse({ ...read, view })).toThrow();
+  });
+
+  it("sends none from a retained newer plan view, live or after the observer fails", async () => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    await writeWorkCatalogSnapshot(path, { hostId: HOST_ID, view: viewAt(LATER), native: null, savedAt: LATER });
+    // A live read older than the retained plan keeps that plan in the file; the observer's own entries declare "kontor".
+    const live = await loadWorkCatalog(configFor((await fakeMcp()).command, paseoHome), { hostId: HOST_ID, now: () => Date.parse("2026-10-25T09:00:00Z"), snapshotPath: path });
+    expect(live.mode).toBe("catalog");
+    expect(live.view?.entries.length).toBeGreaterThan(0);
+    expect(live.view?.entries.every((value) => value.workstream === null)).toBe(true);
+    expect(live.view?.entries.find((value) => value.logicalPlanId === "plan-a")).toMatchObject({ epic: "ASMA-1", sourceIds: ["source-a"] });
+    expect((await readWorkCatalogSnapshot(path, HOST_ID))?.view.entries).toEqual([entry]);
+    const fallback = await loadWorkCatalog(missing(paseoHome), { hostId: HOST_ID, now: () => Date.parse("2026-10-25T09:01:00Z"), snapshotPath: path });
+    expect(fallback.mode).toBe("snapshot");
+    expect(fallback.sourceAsOf).toBe(LATER);
+    redacted(fallback);
+    expect(await readFile(path, "utf8")).toContain(SENTINEL);
   });
 });

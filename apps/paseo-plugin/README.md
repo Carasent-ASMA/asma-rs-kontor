@@ -1886,6 +1886,11 @@ The RPC answers one of three modes:
 - `unavailable`: there is no usable answer and no snapshot; the direct readers
   below remain active.
 
+No answer names a plan's workstream. Every entry the RPC sends has
+`workstream: null`, whether it comes from a live read, a v1 or v2 snapshot, or a
+newer plan view a slower read retained. The redaction is in memory: the snapshot
+file keeps what it held, and every other entry field is unchanged.
+
 The shared inventory adapter (`client/shared-inventory.ts`) prefers a ready,
 live, complete direct directory, then a database-backed complete live catalog,
 then the labelled snapshot. A `catalog` answer whose native view source is
@@ -1919,7 +1924,11 @@ The host must have the supported `asma plan export` command. Optionally set
 the validator. Otherwise the installed CLI resolves its normal workspace. The
 documentation file's directory is not assumed to contain the validator. Reads
 are bounded to 2 MiB; each export has a 15-second timeout. Invalid configuration,
-missing files and exporter diagnostics identify the specific source.
+missing files and exporter diagnostics identify the specific source. A malformed
+source catalog, workstream registry or Jira capture is reported by kind and
+position only (for example `DUPLICATE_KEY at line 5`, `not valid JSON` or
+`2 invalid values (invalid_type)`): a parser's message can quote the document
+and so a workstream key. Read the file on the host for the details.
 
 Offline discovery prepares candidates from 1–16 explicitly selected documentation
 checkouts. It reads tracked Markdown under `_docs/`, `plan/` or `plans/`, excluding
@@ -2255,6 +2264,17 @@ declaration, every workstream relation is unknown, and Assigned to me matches
 only epic and task assignees. `--self-check` runs the offline check on synthetic
 data.
 
+The declaration and the epics' workstreams stay on the host. The
+`responsibility.read` answer carries the realm, people, issues with their
+parents and assignees, and expiry. It never carries the declaration's keys,
+file or digest, nor any issue's workstreams, because a declared or captured
+key may be one the viewer's own Jira refuses. Its revision covers only what it
+sends, and an invalid projection is reported by field position, never by
+value. So on every client, Assigned to me matches only epic and task assignees.
+A session whose only relation is a workstream has unknown assignment, never
+"someone else's". Details says the workstream responsibility stays on the host.
+This is a deliberate limitation; the file itself is read as is.
+
 **Sort** in Filters keeps **Current order** by default (state order, the saved
 arrangement and Role order). **Last changed at**, **Created at** and **Title**
 order the entire filtered Flat list, or the sessions within each Grouped group;
@@ -2319,7 +2339,10 @@ delivered it. The panel also drops a view 300 seconds after it arrived by its ow
 clock, whichever comes first, so a device clock that disagrees fails closed.
 A failed sweep clears the view at once; a `Retry-After` or the reader's
 own exhausted retry delay holds the next sweep until that deadline, however
-long. The panel lists 24 keys at a time and offers a local filter from nine
+long. A view is delivered whole: the reader's walk stops at 5,000 epics and
+fails rather than return part of a project, so a view holds at most 5,000
+keys. Its message may be up to 1 MiB once both sides have confirmed; before
+that, a message over 64 KiB ends the pairing. The panel lists 24 keys at a time and offers a local filter from nine
 keys on; choosing a key shows its `ws:` label as selectable text to copy.
 If Jira refuses the account or project (401 or 403), or the terminal signs in as
 another account than the one confirmed, the reader stops and the pairing ends for
