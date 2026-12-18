@@ -131,6 +131,45 @@ only when its structured path exactly matches an operator-declared path;
 otherwise it says the item's identity cannot be confirmed. Decision rows
 replace the raw request title with a safe label.
 
+### Goal operations (held)
+
+`server/goal-operations.ts` defines `kontor_goal_inspect` to read one approved
+resource or compare it with its approved baseline. A version 2 request specifies
+the operation, resource ID and operation key. The installed entry supplies no
+authority, so it registers no goal tool. Files, labels, environment variables,
+requests and v1 goals cannot enable it.
+
+`withTrustedCapabilities({ goalOperations })` lets trusted code supply a
+protected authority. The authority authenticates the caller, checks consent,
+tracks the usage budget, handles retries and cancellation, and supplies
+confined file snapshots. The tool checks the snapshots and computes the result
+without opening files itself. The authority must approve release of each
+result, including a replay.
+
+Public holds use a closed set of data-free codes. Unknown authority reasons
+become `authority-response-invalid`. Requests, delivered results and recorded
+replay values are detached so an alias cannot change a released result. The
+test authority binds the exact grant, request and both snapshot digests, and
+checks its synthetic caller/session generation at spend and release. These
+single-process checks model a protected host generation fence; SDK refreshes
+alone cannot provide that fence on a live host.
+The fixture's synchronous caller reader is itself a modeled capability;
+installed tool contexts do not supply it.
+
+If the authority cannot confirm that the session may use the tool, the
+session opens without it. If authorization or release fails during a call,
+the tool returns a short reason and withholds the file content.
+
+Activation requires review of three capabilities.
+
+- The host authenticates each invocation and supplies its origin, session
+  generation and invocation ID.
+- A protected consent path records the operator's approval.
+- A protected executor confines access to approved resources.
+
+`test/fixtures/goal-operation-authority.ts` models these capabilities.
+Live provider trials remain outstanding.
+
 ## AI capacity
 
 **Overview → AI capacity** covers all projects on the current host. **More →
