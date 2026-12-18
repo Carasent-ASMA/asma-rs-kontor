@@ -17,7 +17,8 @@
  */
 import type { AgentToolDefinition, AgentToolResult, PluginHookAgent, PluginHookContext, PluginNotifications, PluginServerContext } from "@getpaseo/plugin/server";
 import { createHash } from "node:crypto";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -51,6 +52,7 @@ afterEach(() => {
   for (const dispose of cleanup.splice(0).reverse()) dispose();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
+  syncBuiltinESMExports();
 });
 
 type World = {
@@ -1200,5 +1202,262 @@ describe("terminal attempt retry codes", () => {
     expectHeld(await callTool(withheld.tool, second, withheld.host, withheld.caller), "previous-attempt-withheld");
     expect(failed.modeled.uses()).toBe(1);
     expect(withheld.modeled.uses()).toBe(1);
+  });
+});
+
+
+/** Observe actual content-reader/allocation calls in this disposable process, not fixture counters. */
+function snapshotIO() {
+  const read = vi.spyOn(fs, "readSync");
+  const readFile = vi.spyOn(fs, "readFileSync");
+  const open = vi.spyOn(fs, "openSync");
+  const resolveRoot = vi.spyOn(fs, "realpathSync");
+  const alloc = vi.spyOn(Buffer, "alloc");
+  syncBuiltinESMExports();
+  return {
+    read, readFile, open, alloc, resolveRoot,
+    expectNoContent() {
+      expect(read.mock.calls, "no descriptor content read").toEqual([]);
+      expect(readFile.mock.calls, "no unbounded content reader").toEqual([]);
+      expect(alloc.mock.calls, "no snapshot allocation").toEqual([]);
+    },
+    restore() { read.mockRestore(); readFile.mockRestore(); open.mockRestore(); alloc.mockRestore(); resolveRoot.mockRestore(); syncBuiltinESMExports(); },
+  };
+}
+
+function modelCall(w: World, resourceId = "review") {
+  const host = fakeHost("codex", w);
+  return { context: toolContext(host, hookAgent("codex", w), new AbortController().signal, invocationFor()),
+    request: { ...request("read", resourceId), version: 2 as const } };
+}
+
+function expectApprovalRefused(modeled: ReturnType<typeof modeledAuthority>, next: Consent, reason: string) {
+  let thrown: unknown;
+  try { modeled.approve(next); } catch (error) { thrown = error; }
+  expect(thrown, "approval must refuse, rather than accept an unsafe baseline").toBeInstanceOf(Error);
+  expect((thrown as Error).message, "only a fixed data-free reason leaves approval").toBe(reason);
+  for (const marker of MARKERS) expect(String(thrown)).not.toContain(marker);
+  expect(String(thrown)).not.toContain(next.resources.review?.root ?? "/fixture/private");
+}
+
+describe("modeled snapshot confinement at approval and use", () => {
+  it("a linked ancestor of the configured root is refused before baseline content access", () => {
+    const w = world(), modeled = modeledAuthority({ now: () => START }), next = consentFor("codex", w);
+    const alias = join(w.root, "root-alias");
+    symlinkSync(w.root, alias);
+    const root = join(alias, "other-workspace");
+    const io = snapshotIO();
+    try {
+      expectApprovalRefused(modeled, { ...next, resources: { review: { ...next.resources.review!, root } } }, "path-not-confined");
+      expect(io.open.mock.calls).toEqual([]);
+      io.expectNoContent();
+    } finally { io.restore(); }
+  });
+
+  it("a substituted root ancestor is refused even when the approved root inode survives", async () => {
+    const w = world(), modeled = modeledAuthority({ now: () => START }), next = consentFor("codex", w);
+    const root = join(w.worktree, "nested-root");
+    mkdirSync(join(root, "src"), { recursive: true });
+    writeFileSync(join(root, "src", "review.txt"), `${ROUND_1}\n`);
+    modeled.approve({ ...next, resources: { review: { ...next.resources.review!, root } } });
+    const original = statSync(root);
+    renameSync(w.worktree, `${w.worktree}-moved`);
+    symlinkSync(`${w.worktree}-moved`, w.worktree);
+    expect({ ino: statSync(root).ino, dev: statSync(root).dev }).toEqual({ ino: original.ino, dev: original.dev });
+    const io = snapshotIO();
+    try {
+      expect(await modeled.authority.take(modelCall(w))).toEqual({ status: "held", reason: "path-not-confined" });
+      expect(io.open.mock.calls).toEqual([]);
+      io.expectNoContent();
+    } finally { io.restore(); }
+  });
+
+  it.each(["../other-workspace/src/review.txt", "src/../../other-workspace/src/review.txt", "/src/review.txt", "src//review.txt", "./src/review.txt", "src/./review.txt", "src/review.txt/", "", "src\\review.txt", "C:review.txt", "src/ review.txt", "src/review.txt\u0000", "src/review.txt\n"])(
+    "refuses malformed approval path %j before opening or reading content", async (relativePath) => {
+      const w = world(), modeled = modeledAuthority({ now: () => START });
+      const next = consentFor("codex", w);
+      const io = snapshotIO();
+      try {
+        expectApprovalRefused(modeled, { ...next, resources: { review: { ...next.resources.review!, relativePath } } }, "path-not-confined");
+        expect(io.open.mock.calls, "malformed path must fail before any target open").toEqual([]);
+        expect(io.resolveRoot.mock.calls, "malformed path must fail before filesystem resolution").toEqual([]);
+        io.expectNoContent();
+        expect(await modeled.authority.take(modelCall(w))).toEqual({ status: "held", reason: "no-active-consent" });
+        expect({ uses: modeled.uses(), snapshots: modeled.counts.snapshots }).toEqual({ uses: 0, snapshots: 0 });
+      } finally { io.restore(); }
+    },
+  );
+
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 64 * 1024 + 1])(
+    "refuses invalid configured bound %s before target open or allocation", (maxBytes) => {
+      const w = world(), modeled = modeledAuthority({ now: () => START });
+      const io = snapshotIO();
+      try {
+        expectApprovalRefused(modeled, consentFor("codex", w, { maxBytes }), "approved-resource-invalid");
+        expect(io.open.mock.calls).toEqual([]);
+        io.expectNoContent();
+      } finally { io.restore(); }
+    },
+  );
+
+  it.each([
+    ["symlink target", (w: World) => { unlinkSync(w.approved); symlinkSync(w.unrelated, w.approved); }, "target-not-a-plain-file"],
+    ["hard-linked target", (w: World) => { unlinkSync(w.approved); linkSync(w.unrelated, w.approved); }, "target-not-a-plain-file"],
+    ["non-regular target", (w: World) => { unlinkSync(w.approved); mkdirSync(w.approved); }, "target-not-a-plain-file"],
+    ["symlink parent", (w: World) => { renameSync(join(w.worktree, "src"), join(w.worktree, "src-moved")); symlinkSync(join(w.other, "src"), join(w.worktree, "src")); }, "path-not-confined"],
+    ["symlink root", (w: World) => { renameSync(w.worktree, `${w.worktree}-moved`); symlinkSync(w.other, w.worktree); }, "path-not-confined"],
+    ["non-directory root", (w: World) => { rmSync(w.worktree, { recursive: true }); writeFileSync(w.worktree, UNAPPROVED); }, "path-not-confined"],
+    ["oversized target", (w: World) => { writeFileSync(w.approved, UNAPPROVED.repeat(200)); }, "target-too-large"],
+  ] as const)("refuses %s at approval without a baseline content read", (_label, change, reason) => {
+    const w = world(), modeled = modeledAuthority({ now: () => START });
+    change(w);
+    const io = snapshotIO();
+    try {
+      expectApprovalRefused(modeled, consentFor("codex", w), reason);
+      io.expectNoContent();
+      expect(modeled.operations()).toEqual([]);
+      expect(modeled.uses()).toBe(0);
+    } finally { io.restore(); }
+  });
+
+  it("refuses relative or non-canonical roots before opening content", () => {
+    const w = world(), next = consentFor("codex", w), modeled = modeledAuthority({ now: () => START });
+    for (const root of ["relative-root", `${w.worktree}/../worktree`, `${w.worktree}//`]) {
+      const io = snapshotIO();
+      try {
+        expectApprovalRefused(modeled, { ...next, resources: { review: { ...next.resources.review!, root } } }, "path-not-confined");
+        expect(io.open.mock.calls).toEqual([]);
+        expect(io.resolveRoot.mock.calls, "malformed root must fail before filesystem resolution").toEqual([]);
+        io.expectNoContent();
+      } finally { io.restore(); }
+    }
+  });
+
+  it("a refused multi-resource replacement preserves the exact earlier grant and budget", async () => {
+    const w = world(), modeled = modeledAuthority({ now: () => START });
+    modeled.approve(consentFor("codex", w));
+    writeFileSync(w.approved, `${ROUND_2}\n`);
+    const next = consentFor("codex", w, { id: "replacement", maxUses: 99 });
+    const io = snapshotIO();
+    try {
+      expectApprovalRefused(modeled, { ...next, resources: {
+        review: next.resources.review!,
+        other: { ...next.resources.review!, relativePath: "../other-workspace/src/review.txt" },
+      } }, "path-not-confined");
+      expect(io.open.mock.calls.map(([path]) => path), "only the valid first resource was opened").toEqual([w.approved]);
+      expect(io.readFile.mock.calls).toEqual([]);
+    } finally { io.restore(); }
+    const taken = await modeled.authority.take(modelCall(w));
+    expect(taken.status).toBe("granted");
+    if (taken.status !== "granted") throw new Error("expected the original grant");
+    expect(Buffer.from(taken.resource.baseline.bytes).toString()).toBe(`${ROUND_1}\n`);
+    expect(Buffer.from(taken.resource.current.bytes).toString()).toBe(`${ROUND_2}\n`);
+    expect(modeled.uses()).toBe(1);
+    expect(await modeled.authority.take(modelCall(w))).toMatchObject({ status: "granted" });
+    expect(await modeled.authority.take(modelCall(w))).toEqual({ status: "held", reason: "budget-exhausted" });
+  });
+
+  it("valid nested paths use the same bounded reader for approval/current and preserve approved-file changes", async () => {
+    const w = world(), modeled = modeledAuthority({ now: () => START });
+    const first = `${ROUND_1}\n`, second = `${ROUND_2}\n`;
+    const io = snapshotIO();
+    try {
+      modeled.approve(consentFor("codex", w, { maxBytes: Buffer.byteLength(first) }));
+      expect(io.read.mock.calls.length, "positive control: descriptor reader is observed at approval").toBeGreaterThan(0);
+      expect(io.readFile.mock.calls).toEqual([]);
+      const reads = io.read.mock.calls.length;
+      writeFileSync(w.approved, second);
+      const taken = await modeled.authority.take(modelCall(w));
+      expect(taken.status).toBe("granted");
+      if (taken.status !== "granted") throw new Error("expected a valid snapshot");
+      expect(Buffer.from(taken.resource.baseline.bytes).toString()).toBe(first);
+      expect(Buffer.from(taken.resource.current.bytes).toString()).toBe(second);
+      expect(taken.resource.baseline.sha256).toBe(sha256(first));
+      expect(taken.resource.current.sha256).toBe(sha256(second));
+      expect(io.read.mock.calls.length).toBeGreaterThan(reads);
+      expect(io.alloc.mock.calls.map(([size]) => size)).toEqual([Buffer.byteLength(first), Buffer.byteLength(second)]);
+      for (const [, flags] of io.open.mock.calls) {
+        expect(Number(flags) & fs.constants.O_NOFOLLOW).toBe(fs.constants.O_NOFOLLOW);
+        expect(Number(flags) & fs.constants.O_NONBLOCK).toBe(fs.constants.O_NONBLOCK);
+      }
+    } finally { io.restore(); }
+  });
+
+  it("a current oversized file is actually refused before content read or allocation", async () => {
+    const w = world(), modeled = modeledAuthority({ now: () => START });
+    modeled.approve(consentFor("codex", w, { maxBytes: Buffer.byteLength(`${ROUND_1}\n`) }));
+    writeFileSync(w.approved, UNRELATED.repeat(200));
+    const io = snapshotIO();
+    try {
+      expect(await modeled.authority.take(modelCall(w))).toEqual({ status: "held", reason: "target-too-large" });
+      io.expectNoContent();
+      expect(modeled.operations()).toEqual([{ state: "failed", resourceId: "review", reason: "target-too-large" }]);
+      expect({ uses: modeled.uses(), snapshots: modeled.counts.snapshots, executions: modeled.executions }).toEqual({ uses: 1, snapshots: 1, executions: [] });
+    } finally { io.restore(); }
+  });
+
+  it("an empty file works with the smallest valid positive bound", async () => {
+    const w = world(), modeled = modeledAuthority({ now: () => START });
+    writeFileSync(w.approved, "");
+    modeled.approve(consentFor("codex", w, { maxBytes: 1 }));
+    const taken = await modeled.authority.take(modelCall(w));
+    expect(taken.status).toBe("granted");
+    if (taken.status !== "granted") throw new Error("expected the empty snapshot");
+    expect([...taken.resource.baseline.bytes]).toEqual([]);
+    expect([...taken.resource.current.bytes]).toEqual([]);
+    expect(taken.resource.current.sha256).toBe(sha256(""));
+  });
+
+  it.each(["approval", "use"])("an early EOF at %s refuses a partial snapshot", async (phase) => {
+    const w = world(), modeled = modeledAuthority({ now: () => START });
+    if (phase === "use") modeled.approve(consentFor("codex", w));
+    const io = snapshotIO();
+    io.read.mockReturnValue(0);
+    try {
+      if (phase === "approval") expectApprovalRefused(modeled, consentFor("codex", w), "target-changed");
+      else expect(await modeled.authority.take(modelCall(w))).toEqual({ status: "held", reason: "target-changed" });
+      expect(io.read.mock.calls.length, "the deterministic short read was exercised").toBeGreaterThan(0);
+      expect(io.readFile.mock.calls).toEqual([]);
+      expect(modeled.executions).toEqual([]);
+    } finally { io.restore(); }
+  });
+
+  it.each(["target", "directory"])("a deterministic changed %s metadata observation is refused before content read", async (changed) => {
+    const w = world(), modeled = modeledAuthority({ now: () => START });
+    modeled.approve(consentFor("codex", w));
+    const original = fs.lstatSync.bind(fs);
+    let rootReads = 0;
+    vi.spyOn(fs, "lstatSync").mockImplementation(((path: string) => {
+      const info = original(path);
+      const mismatch = changed === "target" ? path === w.approved : path === w.worktree && ++rootReads === 2;
+      return mismatch ? Object.assign(Object.create(info), { ino: info.ino + 1 }) : info;
+    }) as typeof fs.lstatSync);
+    syncBuiltinESMExports();
+    const io = snapshotIO();
+    try {
+      expect(await modeled.authority.take(modelCall(w))).toEqual({ status: "held", reason: "target-changed" });
+      io.expectNoContent();
+      expect(modeled.executions).toEqual([]);
+    } finally { io.restore(); }
+  });
+
+  it("absent consent, an unknown ticket and a mismatched resource ID refuse without file access", async () => {
+    const w = world(), modeled = modeledAuthority({ now: () => START });
+    const failed = { status: "failed" as const, reason: "cancelled" };
+    let io = snapshotIO();
+    try {
+      expect(await modeled.authority.take(modelCall(w))).toEqual({ status: "held", reason: "no-active-consent" });
+      expect(await modeled.authority.settle("unknown-ticket", failed, new AbortController().signal)).toEqual({ status: "withheld", reason: "unknown-ticket" });
+      expect(io.open.mock.calls).toEqual([]);
+      io.expectNoContent();
+    } finally { io.restore(); }
+    modeled.approve(consentFor("codex", w));
+    io = snapshotIO();
+    try {
+      expect(await modeled.authority.take(modelCall(w, "other-resource"))).toEqual({ status: "held", reason: "resource-not-approved" });
+      expect(io.open.mock.calls).toEqual([]);
+      io.expectNoContent();
+      expect({ uses: modeled.uses(), snapshots: modeled.counts.snapshots, operations: modeled.operations() }).toEqual({ uses: 0, snapshots: 0, operations: [] });
+    } finally { io.restore(); }
   });
 });

@@ -16,8 +16,8 @@
  */
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, type Stats } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
+import { isAbsolute, join, normalize } from "node:path";
 import {
   GOAL_OPERATION_AUTHORITY_KIND, goalDigest,
   type GoalOpenFacts, type GoalOperationAuthority, type GoalOperationRequest, type GoalOperationResult, type GoalOutcome, type GoalRelease, type GoalTake,
@@ -82,17 +82,30 @@ const nonEmpty = (value: unknown): value is string => typeof value === "string" 
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino;
 
-/** The modeled executor: a confined, bounded copy of one real file, or a refusal reason. */
-function confinedSnapshot(resource: BoundResource): { bytes: Uint8Array } | { reason: string } {
+/** Approval and use share this boundary; a failed approval never installs a partial grant.
+ * Paths are canonical POSIX components, without alternate separators, drive syntax or controls.
+ * Name/inode checks still have the documented open race; this is not a descriptor-relative walk.
+ */
+function confinedSnapshot(resource: ConsentResource & { rootDev?: number; rootIno?: number }):
+  { bytes: Uint8Array; rootDev: number; rootIno: number } | { reason: string } {
   try {
-    const directories = [resource.root];
+    if (!Number.isSafeInteger(resource.maxBytes) || resource.maxBytes <= 0 || resource.maxBytes > 64 * 1024) return { reason: "approved-resource-invalid" };
+    if (typeof resource.root !== "string" || !isAbsolute(resource.root) || normalize(resource.root) !== resource.root ||
+      typeof resource.relativePath !== "string" || /[\\:\u0000-\u001f\u007f]/.test(resource.relativePath)) return { reason: "path-not-confined" };
     const parts = resource.relativePath.split("/");
+    if (parts.some((part) => !part || part === "." || part === ".." || part.trim() !== part)) return { reason: "path-not-confined" };
+    if (realpathSync(resource.root) !== resource.root) return { reason: "path-not-confined" };
+    const directories = [resource.root];
     for (const part of parts.slice(0, -1)) directories.push(join(directories.at(-1)!, part));
     const file = join(directories.at(-1)!, parts.at(-1)!);
     const chain = () => directories.map((path) => lstatSync(path));
-    const before = chain();
-    if (before.some((info) => !info.isDirectory() || info.isSymbolicLink())) return { reason: "path-not-confined" };
-    if (before[0]!.dev !== resource.rootDev || before[0]!.ino !== resource.rootIno) return { reason: "worktree-changed" };
+    const before: Stats[] = [];
+    for (const path of directories) {
+      const info = lstatSync(path);
+      if (!info.isDirectory() || info.isSymbolicLink()) return { reason: "path-not-confined" };
+      before.push(info);
+    }
+    if (resource.rootDev !== undefined && (before[0]!.dev !== resource.rootDev || before[0]!.ino !== resource.rootIno)) return { reason: "worktree-changed" };
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const opened = fstatSync(fd);
@@ -107,7 +120,7 @@ function confinedSnapshot(resource: BoundResource): { bytes: Uint8Array } | { re
         if (read === 0) break;
         length += read;
       }
-      return length === opened.size ? { bytes: Uint8Array.from(bytes) } : { reason: "target-changed" };
+      return length === opened.size ? { bytes: Uint8Array.from(bytes), rootDev: before[0]!.dev, rootIno: before[0]!.ino } : { reason: "target-changed" };
     } finally {
       closeSync(fd);
     }
@@ -327,8 +340,9 @@ export function modeledAuthority(options: { now?: () => number } = {}) {
       next = structuredClone(next);
       const bound: Record<string, BoundResource> = {};
       for (const [id, resource] of Object.entries(next.resources)) {
-        const root = lstatSync(resource.root);
-        bound[id] = { ...resource, rootDev: root.dev, rootIno: root.ino, baseline: Uint8Array.from(readFileSync(join(resource.root, resource.relativePath))) };
+        const snapshot = confinedSnapshot(resource);
+        if ("reason" in snapshot) throw new Error(snapshot.reason);
+        bound[id] = { ...resource, rootDev: snapshot.rootDev, rootIno: snapshot.rootIno, baseline: snapshot.bytes };
       }
       consent = { ...next, state: "active", uses: 0, bound };
     },
