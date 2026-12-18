@@ -990,6 +990,18 @@ describe("lead prompt routing and revision reissue", () => {
       "No package installs, hook installs or scheduler writes.",
     ],
   } as const;
+  // Independent expected text for the shared scoped recovery rule; never use production constants as the oracle.
+  const RECOVERY_POLICY_TEXT = [
+    "Attempt permitted recovery before escalating a failure.",
+    "Coordinate missing-prerequisite recovery through an eligible delivery seat; never restore or install packages personally.",
+    "A separate approved setup workflow authorizes the eligible executor to restore declared dependencies in isolation only where the role and runtime already permit it.",
+    "Coordinate authorized installations, releases and maintenance through the appropriate delivery seats.",
+    "Suspend only the affected operation or scope and continue unrelated work within existing authorization.",
+    "Preserve mandatory ticket-level stops.",
+    "Record unresolved blockers with evidence, owner, resolution conditions and review date.",
+    "Escalate when authority or evidence is missing; there is no auto-approval.",
+    "Never broaden your own authority or bypass enforced controls.",
+  ] as const;
   const AFFIRMATIVE_RELEASE_GRANT = /\b(?:may|can|(?:is|are)\s+(?:authorized|allowed|permitted)\s+to)\s+(?:(?:also|directly|still|now)\s+)*(?:install|activate)\b/gi;
   const AFFIRMATIVE_SCHEDULER_GRANT = /\b(?:may|can|(?:is|are)\s+(?:authorized|allowed|permitted)\s+to)\s+(?:(?:also|directly|still|now)\s+)*(?:change|write|modify|update|mutate|manage)\b[^.;\n]{0,80}\bscheduler\b/gi;
   const NEGATED_BEFORE = /\b(?:no|not|never|without|nor|neither)\b[^.;:\n]{0,60}$/i;
@@ -1008,6 +1020,9 @@ describe("lead prompt routing and revision reissue", () => {
     expect(text).toContain(RELEASE_POLICY_TEXT.authorization);
     expect(text).toContain(RELEASE_POLICY_TEXT.refusal);
     for (const phrase of RELEASE_POLICY_TEXT.required) expect(text).toContain(phrase);
+    for (const phrase of RECOVERY_POLICY_TEXT) expect(text).toContain(phrase);
+    expect(text).toContain("Record the blocker and stop only the affected work when a decision belongs to the operator, evidence cannot be read, or a gate cannot be satisfied; mandatory ticket-wide stops still apply, and continue unrelated work within existing authorization.");
+    expect(text).not.toContain("Stop and record the blocker when a decision belongs to the operator, evidence cannot be read, or a gate cannot be satisfied.");
     expect(affirmativeHits(text, AFFIRMATIVE_RELEASE_GRANT)).toEqual([]);
     expect(affirmativeHits(text, AFFIRMATIVE_SCHEDULER_GRANT)).toEqual([]);
   }
@@ -1078,6 +1093,14 @@ describe("lead prompt routing and revision reissue", () => {
   });
 
   const previousRevisions = [
+    { kind: "lsa-chat" as const, label: "kontor-lsa-chat@c7a9c7547e38", bootstrap: "kontor-lsa-chat+bootstrap@c7a9c7547e38", title: "LSA • ADHOC • Route review",
+      place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
+    { kind: "lsa-ad-hoc" as const, label: "kontor-lsa-adhoc@108802271652", bootstrap: "kontor-lsa-adhoc+bootstrap@108802271652", title: "LSA • ADHOC • Route review",
+      place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
+    { kind: "lsa-bound" as const, label: "kontor-lsa-bound@810bab78621d", bootstrap: "kontor-lsa-bound+bootstrap@810bab78621d", title: "LSA • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa" } },
+    { kind: "tpm-bound" as const, label: "kontor-tpm-bound@85b625734f46", bootstrap: "kontor-tpm-bound+bootstrap@85b625734f46", title: "TPM • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" } },
     { kind: "lsa-chat" as const, label: "kontor-lsa-chat@1c0e8f6e6ee6", bootstrap: "kontor-lsa-chat+bootstrap@1c0e8f6e6ee6", title: "LSA • ADHOC • Route review",
       place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
     { kind: "lsa-ad-hoc" as const, label: "kontor-lsa-adhoc@6897453290bd", bootstrap: "kontor-lsa-adhoc+bootstrap@6897453290bd", title: "LSA • ADHOC • Route review",
@@ -1156,7 +1179,7 @@ describe("lead prompt routing and revision reissue", () => {
     }
   });
 
-  it("carries the release coordination, authorization and refusal rules in every persona form", () => {
+  it("carries the release coordination, authorization, refusal and scoped recovery rules in every persona form", () => {
     const cases = [
       { kind: "lsa-chat" as const, fields: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc", topic: "Route review", title: "LSA • ADHOC • Route review", key: null } },
       { kind: "lsa-ad-hoc" as const, fields: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc", topic: "Route review", title: "LSA • ADHOC • Route review", key: null } },
@@ -1213,13 +1236,13 @@ describe("lead prompt routing and revision reissue", () => {
       { revision: "c9784085c889", commit: "14974094", workspace: "ADAM", support: ["kontor-lsa-adhoc"], desk: "DESK • ADAM" },
     ] as const;
 
-    it("recognizes exactly the 21 observed older labels with exact provenance", () => {
+    it("recognizes exactly the 29 observed older labels with exact provenance", () => {
       const older = [
         ...previousRevisions.flatMap((entry) => [entry.label, entry.bootstrap]),
         ...HISTORICAL.flatMap((entry) => entry.support.map((prefix) => `${prefix}@${entry.revision}`)),
       ];
-      expect(new Set(older).size).toBe(21);
-      // Both the ASMA-9520 revisions and the older pre-ASMA-9520 revisions stay
+      expect(new Set(older).size).toBe(29);
+      // The ASMA-9552, ASMA-9520 and older pre-ASMA-9520 revisions stay
       // recognized in supported and bootstrap form.
       for (const entry of previousRevisions) {
         for (const [label, expected] of [[entry.label, entry.kind], [entry.bootstrap, entry.kind]] as const) {
@@ -1310,13 +1333,19 @@ describe("lead prompt routing and revision reissue", () => {
         .toHaveProperty("refused");
     });
 
-    it("recognizes only current and prior ASMA-9520 lsa-ad-hoc revisions for chained ADAM lineage", () => {
-      for (const persona of [personaVersion("lsa-ad-hoc", true), personaVersion("lsa-ad-hoc", false), "kontor-lsa-adhoc@6897453290bd", "kontor-lsa-adhoc+bootstrap@6897453290bd"]) {
+    it("recognizes current, ASMA-9552 and ASMA-9520 lsa-ad-hoc revisions for chained ADAM lineage", () => {
+      for (const persona of [
+        personaVersion("lsa-ad-hoc", true), personaVersion("lsa-ad-hoc", false),
+        "kontor-lsa-adhoc@108802271652", "kontor-lsa-adhoc+bootstrap@108802271652",
+        "kontor-lsa-adhoc@6897453290bd", "kontor-lsa-adhoc+bootstrap@6897453290bd",
+      ]) {
         expect(adamLineagePersona(persona), persona).toBe(true);
       }
       for (const persona of [
         "kontor-lsa-adhoc@af322735f939",
         "kontor-lsa-adhoc+bootstrap@af322735f939",
+        "kontor-lsa-chat@108802271652",
+        "kontor-lsa-chat+bootstrap@108802271652",
         "kontor-lsa-chat@6897453290bd",
         "kontor-lsa-chat+bootstrap@6897453290bd",
         "kontor-lsa-adhoc@000000000000",
@@ -1329,10 +1358,14 @@ describe("lead prompt routing and revision reissue", () => {
       }
     });
 
-    it("reissues prior-host ASMA-9520 chained ADAM successors only with verified lineage", () => {
+    it("reissues prior-host ASMA-9552 and ASMA-9520 chained ADAM successors only with verified lineage", () => {
       const place = { desk: "DESK • ADAM", workspace: "ADAM", workspaceId: "wks-adam" };
       const lineage = (epic: string | null) => ({ legacyAdamPlacement: { epic } });
       for (const [persona, provider, supported] of [
+        ["kontor-lsa-adhoc@108802271652", "claude", true],
+        ["kontor-lsa-adhoc@108802271652", "opencode", false],
+        ["kontor-lsa-adhoc+bootstrap@108802271652", "claude", true],
+        ["kontor-lsa-adhoc+bootstrap@108802271652", "opencode", false],
         ["kontor-lsa-adhoc@6897453290bd", "claude", true],
         ["kontor-lsa-adhoc@6897453290bd", "opencode", false],
         ["kontor-lsa-adhoc+bootstrap@6897453290bd", "claude", true],
@@ -1352,12 +1385,15 @@ describe("lead prompt routing and revision reissue", () => {
         expect(reissuePersona({ role: "LSA", persona, "title.auto": "LSA • ADHOC • Route review" }, "claude", place, lineage(null))).toHaveProperty("refused");
         expect(reissuePersona({ role: "LSA", epic: "ASMA-100", persona, "title.auto": "LSA • ASMA-100 • Route review" }, "claude", place, lineage("ASMA-100"))).toHaveProperty("refused");
       }
-      const prior = "kontor-lsa-adhoc@6897453290bd";
-      expect(reissuePersona({ role: "LSA", persona: prior, "title.auto": "LSA • ADHOC • Route review" }, "claude", place)).toHaveProperty("refused");
-      expect(reissuePersona({ role: "LSA", epic: "ASMA-100", persona: prior, "title.auto": "LSA • ASMA-100 • Route review" }, "claude", place, lineage("ASMA-200"))).toHaveProperty("refused");
-      expect(reissuePersona({ role: "LSA", epic: "ASMA-100", persona: prior, "title.auto": "LSA • ADHOC • Route review" }, "claude", place, lineage(null))).toHaveProperty("refused");
-      expect(reissuePersona({ role: "LSA", persona: prior, "title.auto": "LSA • ADHOC • Route review" }, "claude", { ...place, desk: "DESK • TICKETS" }, lineage(null))).toHaveProperty("refused");
-      expect(reissuePersona({ role: "LSA", persona: "kontor-lsa-chat@6897453290bd", "title.auto": "LSA • ADHOC • Route review" }, "claude", place, lineage(null))).toHaveProperty("refused");
+      for (const prior of ["kontor-lsa-adhoc@108802271652", "kontor-lsa-adhoc@6897453290bd"]) {
+        expect(reissuePersona({ role: "LSA", persona: prior, "title.auto": "LSA • ADHOC • Route review" }, "claude", place)).toHaveProperty("refused");
+        expect(reissuePersona({ role: "LSA", epic: "ASMA-100", persona: prior, "title.auto": "LSA • ASMA-100 • Route review" }, "claude", place, lineage("ASMA-200"))).toHaveProperty("refused");
+        expect(reissuePersona({ role: "LSA", epic: "ASMA-100", persona: prior, "title.auto": "LSA • ADHOC • Route review" }, "claude", place, lineage(null))).toHaveProperty("refused");
+        expect(reissuePersona({ role: "LSA", persona: prior, "title.auto": "LSA • ADHOC • Route review" }, "claude", { ...place, desk: "DESK • TICKETS" }, lineage(null))).toHaveProperty("refused");
+      }
+      for (const crossed of ["kontor-lsa-chat@108802271652", "kontor-lsa-chat@6897453290bd"]) {
+        expect(reissuePersona({ role: "LSA", persona: crossed, "title.auto": "LSA • ADHOC • Route review" }, "claude", place, lineage(null))).toHaveProperty("refused");
+      }
     });
   });
 });

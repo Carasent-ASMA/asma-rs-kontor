@@ -130,6 +130,10 @@ describe("ADHOC LSA conditional promotion", () => {
   });
 
   it.each([
+    "kontor-lsa-chat@c7a9c7547e38",
+    "kontor-lsa-chat+bootstrap@c7a9c7547e38",
+    "kontor-lsa-adhoc@108802271652",
+    "kontor-lsa-adhoc+bootstrap@108802271652",
     "kontor-lsa-chat@1c0e8f6e6ee6",
     "kontor-lsa-chat+bootstrap@1c0e8f6e6ee6",
     "kontor-lsa-adhoc@6897453290bd",
@@ -152,7 +156,7 @@ describe("ADHOC LSA conditional promotion", () => {
     expect(s.send).not.toHaveBeenCalled();
   });
 
-  it.each(["kontor-lsa-bound@221f330876c5", "kontor-lsa-bound@a7fb22855cd9", "kontor-lsa-bound+bootstrap@a7fb22855cd9"])("refuses a bound persona label (%s) in an ADHOC source even when its revision is known", async (persona) => {
+  it.each(["kontor-lsa-bound@810bab78621d", "kontor-lsa-bound+bootstrap@810bab78621d", "kontor-lsa-bound@221f330876c5", "kontor-lsa-bound@a7fb22855cd9", "kontor-lsa-bound+bootstrap@a7fb22855cd9"])("refuses a bound persona label (%s) in an ADHOC source even when its revision is known", async (persona) => {
     const mismatched = agent("agent-mismatch", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona } });
     const s = await setup({ source: mismatched });
     expect(await s.service.promote({ requestId: randomUUID(), agentId: mismatched.id, epic: "ASMA-100" }))
@@ -160,7 +164,7 @@ describe("ADHOC LSA conditional promotion", () => {
     expect(s.send).not.toHaveBeenCalled();
   });
 
-  it.each(["kontor-lsa-chat@af322735f939", "kontor-lsa-chat@6897453290bd", "kontor-lsa-chat+bootstrap@6897453290bd"])("refuses another kind's previous hash (%s) for new-lead promotion and handoff", async (persona) => {
+  it.each(["kontor-lsa-chat@108802271652", "kontor-lsa-chat+bootstrap@108802271652", "kontor-lsa-chat@af322735f939", "kontor-lsa-chat@6897453290bd", "kontor-lsa-chat+bootstrap@6897453290bd"])("refuses another kind's previous hash (%s) for new-lead promotion and handoff", async (persona) => {
     // A lsa-chat prefix with a lsa-ad-hoc previous hash is not a known chat revision.
     const cross = agent("agent-cross", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona } });
     const refused = await setup({ source: cross });
@@ -175,8 +179,7 @@ describe("ADHOC LSA conditional promotion", () => {
     expect([s.send.mock.calls.length, s.run.mock.calls.length]).toEqual([0, 0]);
   });
 
-  it("keeps an existing promoted binding valid when its persona label names the previous chat revision", async () => {
-    const oldChat = "kontor-lsa-chat@6eec3c52d7f6";
+  it.each(["kontor-lsa-chat@c7a9c7547e38", "kontor-lsa-chat@6eec3c52d7f6"])("keeps an existing promoted binding valid when its persona label names the previous chat revision %s", async (oldChat) => {
     const promoted = agent("agent-chat", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: oldChat } });
     const s = await setup({ source: promoted });
     const requestId = randomUUID();

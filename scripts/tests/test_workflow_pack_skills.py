@@ -1788,6 +1788,30 @@ REFUSAL_FIELDS = (
     "Review date:",
 )
 
+COMMON_AUTONOMY_RECOVERY_PHRASES = (
+    "Every seat, whatever its card says, operates autonomously within its "
+    "assigned role, task scope, project policy and effective runtime permissions.",
+    "Complete authorized work without requesting repeated approval.",
+    "Resolve missing prerequisites and restore declared dependencies through "
+    "approved project workflows when authorized.",
+    "A separate approved setup workflow authorizes the eligible executor to "
+    "restore declared dependencies in isolation only where the role and runtime "
+    "already permit it.",
+    "The release grant never covers development dependencies, hooks, the shared "
+    "push guard or scheduler state.",
+    "Attempt permitted recovery before escalating a failure.",
+    "Suspend only the affected operation or scope and continue unrelated work "
+    "within existing authorization; mandatory ticket-level stops still apply.",
+    "Escalate when authority or evidence is missing; there is no auto-approval.",
+    "Never assume approval.",
+    "Resume automatically when the blocking conditions are resolved within "
+    "existing authorization; resume never grants new authority.",
+    "Record unresolved blockers with evidence, owner, resolution conditions "
+    "and review date.",
+    "Name the check you could not run and record the missing prerequisite "
+    "instead of installing outside an approved workflow or widening the grant.",
+)
+
 LEAD_COORDINATION_PHRASES = (
     "Coordinate authorized releases through the assigned delivery SWE.",
     "Lead status gives no installation authority.",
@@ -1915,6 +1939,11 @@ def release_policy_errors(
     ):
         if normalized(phrase) not in common_flat:
             errors.append(f"common tool boundary lacks: {phrase}")
+    for phrase in COMMON_AUTONOMY_RECOVERY_PHRASES:
+        if normalized(phrase) not in common_flat:
+            errors.append(
+                f"common tool boundary lacks scoped autonomy or recovery rule: {phrase}"
+            )
     for field in REFUSAL_FIELDS:
         if field not in common:
             errors.append(f"refusal template lacks field: {field}")
@@ -2125,6 +2154,17 @@ class ReleaseInstallationPolicyTests(unittest.TestCase):
     def test_the_release_policy_covers_the_common_boundary_and_refusal_record(self) -> None:
         self.assertEqual(self.errors(), [])
 
+    def test_common_tool_boundary_keeps_scoped_autonomy_and_recovery(self) -> None:
+        common = normalized(self.seat_cards)
+        for phrase in COMMON_AUTONOMY_RECOVERY_PHRASES:
+            self.assertIn(normalized(phrase), common)
+        self.assertNotIn(
+            "Suspend only the affected operation and continue independent work.",
+            common,
+        )
+        self.assertNotIn("Any seat may install dependencies.", common)
+        self.assertEqual(self.errors(), [])
+
     def test_only_the_scoped_delivery_swe_release_exception_is_allowed(self) -> None:
         records, _ = card_sections(self.seat_cards)
         exception_cards = [
@@ -2194,6 +2234,12 @@ class ReleaseInstallationPolicyTests(unittest.TestCase):
             ("weaken desk fixer ban", "desk", "As the PR desk fixer, work remains read-only for installation", "As the PR desk fixer, you may install"),
             ("drop desk fixer activation refusal", "desk", "As the PR desk fixer, work remains read-only for installation: never install or activate a reviewed artifact", "As the PR desk fixer, work remains read-only for installation: never install a reviewed artifact"),
             ("drop skills index owner row", "readme", "| Release installation authority and common tool boundary |", "| Removed rule |"),
+            ("drop authorized autonomous action", "seat", "Complete authorized work without requesting repeated approval.", "Request approval for every step."),
+            ("restore unscoped recovery", "seat", "Suspend only the affected operation or scope and continue unrelated work within existing authorization; mandatory ticket-level stops still apply.", "Suspend only the affected operation and continue independent work."),
+            ("drop approved setup isolation", "seat", "A separate approved setup workflow authorizes the eligible executor to restore declared dependencies in isolation only where the role and runtime already permit it.", "Any seat may install dependencies."),
+            ("drop missing prerequisite report", "seat", "Name the check you could not run and record the missing prerequisite instead of installing outside an approved workflow or widening the grant.", "Install what is missing."),
+            ("grant authority on resume", "seat", "Resume automatically when the blocking conditions are resolved within existing authorization; resume never grants new authority.", "Resume automatically and grant new authority."),
+            ("assume approval when missing", "seat", "Escalate when authority or evidence is missing; there is no auto-approval.", "Assume approval when authority is missing."),
         )
         for label, target, old, new in mutations:
             with self.subTest(mutation=label):
