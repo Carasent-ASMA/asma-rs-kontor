@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { MAX_ATTEMPTS, MAX_VALID_MS, contributeMyWorkJira, pairMyWorkJira, type PairingContext } from "../server/my-work-jira";
+import { CLOCK_TOLERANCE_MS, MAX_ATTEMPTS, MAX_VALID_MS, contributeMyWorkJira, pairMyWorkJira, type PairingContext } from "../server/my-work-jira";
 import { WORKSTREAMS_FORMAT } from "../server/my-work-workstreams-file";
 import { MAX_VIEW_KEYS, myWorkJiraEventSchema, type MyWorkJiraEvent } from "../shared/my-work-jira";
 
@@ -31,7 +32,7 @@ async function channel(): Promise<string> {
 }
 
 /** One subscription: its pushed events, validated as the client would read them, and its abort. */
-interface SubscribeOptions { pairingMs?: number; now?: () => number; failAt?: MyWorkJiraEvent["state"]; failHow?: "reject" | "throw"; aborted?: boolean; stateHome?: string; serve?: (context: PairingContext) => void }
+interface SubscribeOptions { pairingMs?: number; now?: () => number; monotonic?: () => number; failAt?: MyWorkJiraEvent["state"]; failHow?: "reject" | "throw"; aborted?: boolean; stateHome?: string; serve?: (context: PairingContext) => void }
 
 function subscribe(directory: string, options: SubscribeOptions = {}) {
   const events: MyWorkJiraEvent[] = [];
@@ -52,7 +53,7 @@ function subscribe(directory: string, options: SubscribeOptions = {}) {
     signal: controller.signal,
   };
   if (options.serve) options.serve(context);
-  else pairMyWorkJira(context, { directory, pairingMs: options.pairingMs, now: options.now, stateHome: options.stateHome ?? join(dirname(directory), "home") });
+  else pairMyWorkJira(context, { directory, pairingMs: options.pairingMs, now: options.now, monotonic: options.monotonic, stateHome: options.stateHome ?? join(dirname(directory), "home") });
   const next = async (predicate: (event: MyWorkJiraEvent) => boolean): Promise<MyWorkJiraEvent> => {
     for (;;) {
       const found = events.find(predicate);
@@ -228,10 +229,12 @@ describe("My work Jira pairing", () => {
 
   it("keeps the reader's own deadline through a delayed or buffered relay and a stepped clock", async () => {
     let clock = Date.now();
+    let mono = 0;
     const deadline = clock + 60_000;
     // Delivered 59.95 s late: the deadline as sent, and the expiry 50 ms later, never a fresh minute.
-    const late = await bind(await channel(), { now: () => clock });
+    const late = await bind(await channel(), { now: () => clock, monotonic: () => mono });
     clock = deadline - 50;
+    mono += 59_950;
     late.terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: deadline });
     const ready = await late.subscription.next((event) => event.state === "connected" && event.status === "ready");
     expect(ready.state === "connected" && ready.view?.expiresAt).toBe(new Date(deadline).toISOString());
@@ -239,7 +242,6 @@ describe("My work Jira pairing", () => {
     await late.subscription.next((event) => event.state === "connected" && event.status === "expired");
     expect(performance.now() - started).toBeLessThan(1_000);
     // A wall-clock step after arrival moves nothing: the expiry timer is monotonic.
-    clock = Date.now();
     late.terminal.send({ type: "view", workstreams: ["beta"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: clock + 80 });
     await late.subscription.next((event) => event.state === "connected" && event.status === "ready" && event.view?.workstreams[0] === "beta");
     const seen = late.subscription.events.length;
@@ -255,7 +257,7 @@ describe("My work Jira pairing", () => {
       ["the epoch", deadline, 0],
     ] as const) {
       clock = at;
-      const bound = await bind(await channel(), { now: () => clock });
+      const bound = await bind(await channel(), { now: () => clock, monotonic: () => mono });
       bound.terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs });
       expect(await bound.subscription.next((event) => event.state === "connected" && event.status === "expired"), reason).toMatchObject({ view: null });
       expect(bound.subscription.events.some((event) => event.state === "connected" && event.status === "ready"), reason).toBe(false);
@@ -264,7 +266,7 @@ describe("My work Jira pairing", () => {
     }
     // At the stale window exactly: shown, until then and no longer.
     clock = Date.now();
-    const edge = await bind(await channel(), { now: () => clock });
+    const edge = await bind(await channel(), { now: () => clock, monotonic: () => mono });
     edge.terminal.send({ type: "view", workstreams: ["alpha"], unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs: clock + MAX_VALID_MS });
     const shown = await edge.subscription.next((event) => event.state === "connected" && event.status === "ready");
     expect(shown.state === "connected" && shown.view?.expiresAt).toBe(new Date(clock + MAX_VALID_MS).toISOString());
@@ -691,5 +693,201 @@ describe("My work's generated workstreams file", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe("My work's five-minute deadline on a stepped or broken clock", () => {
+  // Synthetic times: the reader's sweep reads the wall clock W and promises its view until W + 300 s.
+  const W = Date.parse("2026-12-18T12:00:00.000Z");
+  const DEADLINE = W + MAX_VALID_MS;
+  const KEY = "buffered-sentinel";
+  const sweep = (expiresAtMs: number, workstreams = [KEY]) => ({ type: "view", workstreams, unlabelled: 0, conflicting: 0, invalid: 0, expiresAtMs });
+  const shown = (workstreams: string[], expiresAtMs: number) => ({ state: "connected", identity: IDENTITY, status: "ready", view: { workstreams, unlabelled: 0, conflicting: 0, invalid: 0, expiresAt: new Date(expiresAtMs).toISOString() } });
+  const ready = (workstreams: string[], expiresAtMs: number) => ({ format: WORKSTREAMS_FORMAT, state: "ready", updatedAt: expect.any(String), expiresAt: new Date(expiresAtMs).toISOString(), workstreams });
+  const status = (value: string) => ({ state: "connected", identity: IDENTITY, status: value, view: null });
+  const denied = status("expired");
+  const refreshing = status("refreshing");
+  const revoked = { state: "ended", reason: "revoked" };
+
+  /** Every generated file under one home, read synchronously. */
+  function files(home: string): string[] {
+    let scopes: string[] = [];
+    try {
+      scopes = readdirSync(myWork(home));
+    } catch {
+      return [];
+    }
+    return scopes.flatMap((scope) => {
+      try {
+        return [readFileSync(join(myWork(home), scope, "configs", "workstreams.yaml"), "utf8")];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  /** A real pairing on independent wall and monotonic clocks, read first before the reader's sweep can start. */
+  async function paired(wall = W, mono = 0) {
+    const clocks = { wall, mono };
+    const directory = await channel();
+    const home = homeOf(directory);
+    // Each write follows its own event's push: the file read at every push and once more at the end is every state it held.
+    const seen: string[] = [];
+    const bound = await bind(directory, {
+      serve: (context) => pairMyWorkJira({ push: (event) => { seen.push(...files(home)); return context.push(event); }, signal: context.signal }, { directory, now: () => clocks.wall, monotonic: () => clocks.mono, stateHome: home }),
+    });
+    const { events } = bound.subscription;
+    const after = (count: number) => bound.subscription.next((event) => events.indexOf(event) >= count);
+    /** Sends one line and returns the first event after it. */
+    const answer = (message: object) => {
+      const count = events.length;
+      bound.terminal.send(message);
+      return after(count);
+    };
+    return { ...bound, clocks, home, answer, after, connectedEvents: () => events.slice(2), written: () => [...seen, ...files(home)] };
+  }
+
+  /** Neither My work nor any state of its file ever held the key. */
+  function neverShown(pairing: Awaited<ReturnType<typeof paired>>): void {
+    expect(JSON.stringify(pairing.subscription.events)).not.toContain(KEY);
+    expect(pairing.written().filter((raw) => raw.includes(KEY))).toEqual([]);
+  }
+
+  it.each([
+    ["360 s after pairing with the wall clock at W + 240 s: past its deadline", W + 240_000, 360_000],
+    ["240 s after pairing with the wall clock at W + 120 s: 60 s left at most, after a 120 s step back", W + 120_000, 240_000],
+  ])("never publishes a read delivered %s", async (_case, wall, mono) => {
+    const pairing = await paired();
+    Object.assign(pairing.clocks, { wall, mono });
+    expect(await pairing.answer(sweep(DEADLINE))).toEqual(denied);
+    expect(pairing.connectedEvents()).toEqual([refreshing, denied]);
+    const [file, ...more] = await generated(pairing.home);
+    expect(more).toEqual([]);
+    expect(await content(file!)).toEqual(cleared("expired"));
+    neverShown(pairing);
+    pairing.subscription.abort();
+    await pairing.terminal.gone();
+  });
+
+  it("shows a read delayed on a steady clock until its own deadline, and a later read past the old one", async () => {
+    const pairing = await paired();
+    Object.assign(pairing.clocks, { wall: W + 299_999, mono: 299_999 });
+    const alpha = await pairing.answer(sweep(DEADLINE, ["alpha"]));
+    expect(alpha).toEqual(shown(["alpha"], DEADLINE));
+    // One millisecond left, counted on the monotonic timer.
+    expect(await pairing.after(pairing.subscription.events.indexOf(alpha) + 1)).toEqual(denied);
+    expect(await content((await generated(pairing.home))[0]!)).toEqual(cleared("expired"));
+    Object.assign(pairing.clocks, { wall: W + 400_000, mono: 400_000 });
+    expect(await pairing.answer(sweep(W + 700_000, ["beta"]))).toEqual(shown(["beta"], W + 700_000));
+    expect(await content((await generated(pairing.home))[0]!)).toEqual(ready(["beta"], W + 700_000));
+    expect(pairing.connectedEvents()).toEqual([refreshing, shown(["alpha"], DEADLINE), denied, shown(["beta"], W + 700_000)]);
+    pairing.subscription.abort();
+    await pairing.terminal.gone();
+  });
+
+  it("clears the keys already shown when a refresh arrives after a step back", async () => {
+    const pairing = await paired();
+    Object.assign(pairing.clocks, { wall: W + 1_000, mono: 1_000 });
+    expect(await pairing.answer(sweep(DEADLINE, ["alpha"]))).toEqual(shown(["alpha"], DEADLINE));
+    expect(await content((await generated(pairing.home))[0]!)).toEqual(ready(["alpha"], DEADLINE));
+    // Enter pressed 60 s later, after the wall clock stepped back 120 s: the new sweep's deadline is on the stepped clock.
+    Object.assign(pairing.clocks, { wall: W - 59_000, mono: 61_000 });
+    expect(await pairing.answer(sweep(W - 59_000 + MAX_VALID_MS))).toEqual(denied);
+    expect(await content((await generated(pairing.home))[0]!)).toEqual(cleared("expired"));
+    expect(pairing.connectedEvents()).toEqual([refreshing, shown(["alpha"], DEADLINE), denied]);
+    neverShown(pairing);
+    pairing.subscription.abort();
+    await pairing.terminal.gone();
+  });
+
+  it("keeps a step back seen on any line for good: no clock recovery restarts a deadline, and access checks still apply", async () => {
+    const pairing = await paired();
+    // First seen on a status line, before any view.
+    Object.assign(pairing.clocks, { wall: W - 110_000, mono: 10_000 });
+    expect(await pairing.answer({ type: "status", state: "pending" })).toEqual(refreshing);
+    Object.assign(pairing.clocks, { wall: W + 20_000, mono: 20_000 });
+    expect(await pairing.answer(sweep(DEADLINE))).toEqual(denied);
+    expect(await pairing.answer(sweep(W + 20_000 + MAX_VALID_MS))).toEqual(denied);
+    expect(await pairing.answer({ type: "status", state: "unavailable" })).toEqual(status("unavailable"));
+    expect(await pairing.answer({ type: "status", state: "no_access" })).toEqual(revoked);
+    expect(pairing.connectedEvents()).toEqual([refreshing, refreshing, denied, denied, status("unavailable"), revoked]);
+    await pairing.terminal.gone();
+    expect(await generated(pairing.home)).toEqual([]);
+    neverShown(pairing);
+  });
+
+  it("follows a forward step, and denies stepping back from it", async () => {
+    const pairing = await paired();
+    Object.assign(pairing.clocks, { wall: W + 61_000, mono: 1_000 });
+    expect(await pairing.answer(sweep(W + 61_000 + MAX_VALID_MS, ["alpha"]))).toEqual(shown(["alpha"], W + 61_000 + MAX_VALID_MS));
+    Object.assign(pairing.clocks, { wall: W + 2_000, mono: 2_000 });
+    expect(await pairing.answer(sweep(W + 2_000 + MAX_VALID_MS))).toEqual(denied);
+    expect(pairing.connectedEvents()).toEqual([refreshing, shown(["alpha"], W + 61_000 + MAX_VALID_MS), denied]);
+    expect(await content((await generated(pairing.home))[0]!)).toEqual(cleared("expired"));
+    neverShown(pairing);
+    pairing.subscription.abort();
+    await pairing.terminal.gone();
+  });
+
+  it.each([
+    ["its deadline reached on both clocks", W + 300_000, 300_000, DEADLINE, false],
+    ["1 ms before its deadline", W + 299_999, 299_999, DEADLINE, true],
+    ["a wall clock just within the tolerance behind, counted from the later reading: nothing left", W + 10_000 - CLOCK_TOLERANCE_MS, 10_000, W + 10_000, false],
+    ["a wall clock just within the tolerance behind, 1 ms left", W + 10_000 - CLOCK_TOLERANCE_MS, 10_000, W + 10_001, true],
+    ["a wall clock 1 ms beyond the tolerance behind", W + 10_000 - CLOCK_TOLERANCE_MS - 1, 10_000, W + 10_000 - CLOCK_TOLERANCE_MS - 1 + MAX_VALID_MS, false],
+    ["exactly the stale window ahead", W + 10_000, 10_000, W + 10_000 + MAX_VALID_MS, true],
+    ["1 ms beyond the stale window", W + 10_000, 10_000, W + 10_000 + MAX_VALID_MS + 1, false],
+  ])("at %s", async (_case, wall, mono, expiresAtMs, visible) => {
+    const pairing = await paired();
+    Object.assign(pairing.clocks, { wall, mono });
+    expect(await pairing.answer(sweep(expiresAtMs))).toEqual(visible ? shown([KEY], expiresAtMs) : denied);
+    if (visible) {
+      expect(pairing.written().map((raw) => parse(raw))).toContainEqual(ready([KEY], expiresAtMs));
+    } else {
+      expect(await content((await generated(pairing.home))[0]!)).toEqual(cleared("expired"));
+      neverShown(pairing);
+    }
+    pairing.subscription.abort();
+    await pairing.terminal.gone();
+  });
+
+  it.each([
+    ["a monotonic clock reading NaN", { mono: Number.NaN }],
+    ["a monotonic clock reading +Infinity", { mono: Number.POSITIVE_INFINITY }],
+    ["a monotonic clock reading -Infinity", { mono: Number.NEGATIVE_INFINITY }],
+    ["a monotonic clock 1 ms behind its last reading", { mono: -1 }],
+    ["a wall clock reading NaN", { wall: Number.NaN }],
+  ])("denies every view for good after %s, and still ends on lost access", async (_case, broken) => {
+    const pairing = await paired();
+    Object.assign(pairing.clocks, broken);
+    expect(await pairing.answer(sweep(DEADLINE))).toEqual(denied);
+    Object.assign(pairing.clocks, { wall: W + 1_000, mono: 1_000 });
+    expect(await pairing.answer(sweep(DEADLINE))).toEqual(denied);
+    expect(await pairing.answer({ type: "status", state: "no_access" })).toEqual(revoked);
+    expect(pairing.connectedEvents()).toEqual([refreshing, denied, denied, revoked]);
+    await pairing.terminal.gone();
+    neverShown(pairing);
+  });
+
+  it("counts from clock readings taken before the pairing code is shown", async () => {
+    const directory = await channel();
+    const clocks = { wall: W, mono: 0 };
+    const subscription = subscribe(directory, { now: () => clocks.wall, monotonic: () => clocks.mono });
+    const { code, path } = await subscription.pairing();
+    // Stepped back 120 s before the terminal's first line; a reading taken only then would miss it.
+    Object.assign(clocks, { wall: W + 240_000, mono: 360_000 });
+    const terminal = await helper(path);
+    terminal.send({ type: "pair", code });
+    await terminal.receive();
+    terminal.send({ type: "confirm" });
+    await terminal.receive();
+    terminal.send({ type: "identity", ...IDENTITY });
+    await subscription.next((event) => event.state === "connected");
+    terminal.send(sweep(DEADLINE));
+    expect(await subscription.next((event) => event.state === "connected" && event.status !== "refreshing")).toEqual(denied);
+    expect(subscription.events.slice(2)).toEqual([refreshing, denied]);
+    expect(JSON.stringify(subscription.events)).not.toContain(KEY);
+    subscription.abort();
+    await terminal.gone();
   });
 });

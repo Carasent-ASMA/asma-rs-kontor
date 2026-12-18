@@ -26,7 +26,14 @@
  * A view carries the reader's own deadline (`expiresAtMs`, Unix milliseconds on this machine's
  * clock, counted from the sweep that verified it), so a slow or buffered relay never extends it.
  * A view already past it, or claiming more than the stale window from now (a bad time or a clock
- * step), is refused and shows as expired; the expiry timer runs on the monotonic clock.
+ * step), is refused and shows as expired; the expiry timer runs on the monotonic clock. "Now" is
+ * the latest time this pairing's clock readings vouch for: both clocks are read before the reader
+ * can start, at every line and again just before a view is published, and the highest
+ * wall-minus-monotonic offset, carried on the monotonic clock, never runs backward. A wall clock
+ * found behind that by more than the tolerance, a monotonic clock that regresses, or a clock that
+ * reads as no number leaves this pairing's timing untrusted for good: every later view is refused,
+ * since a read made before a step may still be in flight, while status lines still apply. A
+ * forward step undone between two lines is invisible here.
  * Node has no peer-credential check, so the directory's owner and mode are the channel's boundary.
  */
 import { randomInt, timingSafeEqual } from "node:crypto";
@@ -48,6 +55,8 @@ const MAX_LINE = 64 * 1024;
 const MAX_VIEW_LINE = 1024 * 1024;
 /** The reader's stale-permission window bounds a view; a claim beyond it is refused, never shortened into one. */
 export const MAX_VALID_MS = 300_000;
+/** How far the wall clock may fall behind this pairing's earlier readings (slewing, rounding) before it counts as stepped back. */
+export const CLOCK_TOLERANCE_MS = 1_000;
 
 const count = z.number().int().nonnegative();
 const pairMessage = z.object({ type: z.literal("pair"), code: z.string().max(64) }).strict();
@@ -98,6 +107,8 @@ export interface PairingOptions {
   directory?: string;
   pairingMs?: number;
   now?: () => number;
+  /** Elapsed milliseconds on a clock nobody sets, `performance.now` by default; tests pass their own. */
+  monotonic?: () => number;
   /** `<PASEO_HOME>` for the generated file; tests pass a temporary one. */
   stateHome?: string;
 }
@@ -106,6 +117,12 @@ export interface PairingOptions {
 export function pairMyWorkJira({ push, signal }: PairingContext, options: PairingOptions = {}): void {
   const directory = options.directory ?? channelDirectory();
   const now = options.now ?? Date.now;
+  const monotonic = options.monotonic ?? (() => performance.now());
+  /** The last monotonic reading and the highest wall-minus-monotonic offset, both first read before the reader can start. */
+  let last = monotonic();
+  let offset = now() - last;
+  /** Set for good once a clock reads as no number, the monotonic one regresses, or the wall clock steps back. */
+  let untrusted = !Number.isFinite(offset);
   /** A push to a closed or aborted subscription fails; that failure ends the pairing, never the worker. */
   const deliver = (event: MyWorkJiraEvent, failed: () => void): void => {
     if (signal.aborted) return;
@@ -173,7 +190,19 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
     if (attempts >= MAX_ATTEMPTS) end("refused");
   }
 
+  /** Reads both clocks: the wall time and the latest time this pairing's readings vouch for, NaN for good once untrusted. */
+  function sample(): { at: number; latest: number } {
+    const at = now();
+    const mono = monotonic();
+    const current = at - mono;
+    if (!Number.isFinite(current) || mono < last || offset - current > CLOCK_TOLERANCE_MS) untrusted = true;
+    last = mono;
+    offset = Math.max(offset, current);
+    return { at, latest: untrusted ? Number.NaN : mono + offset };
+  }
+
   function handle(socket: Socket, line: string): void {
+    sample(); // every line: a regressing or stepped clock is caught where it happens, not only on a view
     let message: unknown;
     try {
       message = JSON.parse(line);
@@ -218,11 +247,13 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
       return;
     }
     const { workstreams, unlabelled, conflicting, invalid, expiresAtMs } = live.data;
-    const at = now();
-    // The reader's deadline as sent: never restarted on arrival. Already past, or further ahead than any view may live.
-    if (expiresAtMs <= at || expiresAtMs > at + MAX_VALID_MS) return connected("expired", null);
+    // Read again after parsing, just before publishing. The reader's deadline as sent, never restarted on arrival, counts down
+    // from the latest vouched-for time; refused when already past, further ahead than any view may live, or untrusted.
+    const { at, latest } = sample();
+    const remaining = expiresAtMs - latest;
+    if (!(remaining > 0 && expiresAtMs - at <= MAX_VALID_MS)) return connected("expired", null);
     // An expired view is denied, never shown as current: its timer runs from the reader's deadline before anything else.
-    viewTimer = setTimeout(() => connected("expired", null), expiresAtMs - at);
+    viewTimer = setTimeout(() => connected("expired", null), remaining);
     connected("ready", { workstreams: [...new Set(workstreams)].sort(), unlabelled, conflicting, invalid, expiresAt: new Date(expiresAtMs).toISOString() });
   }
 
