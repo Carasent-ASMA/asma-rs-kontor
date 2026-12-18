@@ -91,6 +91,48 @@ fn selected_branch_templates_refuse_invalid_or_cross_project_fields_by_source() 
 }
 
 #[test]
+fn a_branch_display_order_is_a_checked_permutation_that_changes_no_rule() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = support::write_config_folder(root.path());
+    let path = folder.join(ENTRY);
+    let original: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let rules = ConfigFolder::select(Some(&folder), None)
+        .unwrap()
+        .project
+        .branch_rules
+        .unwrap();
+    let mut reversed = original["project"]["branch"]["types"]
+        .as_sequence()
+        .unwrap()
+        .clone();
+    reversed.reverse();
+    let with = |order: serde_yaml_ng::Value| {
+        let mut entry = original.clone();
+        entry["project"]["branch"]["display_order"] = order;
+        std::fs::write(&path, serde_yaml_ng::to_string(&entry).unwrap()).unwrap();
+        ConfigFolder::select(Some(&folder), None)
+    };
+    let selected = with(serde_yaml_ng::Value::Sequence(reversed.clone())).unwrap();
+    // The authored types order stays the grammar; the display order is dropped.
+    assert_eq!(selected.project.branch_rules.as_ref(), Some(&rules));
+    let mut short = reversed;
+    short.pop();
+    for order in [
+        serde_yaml_ng::Value::Sequence(short),
+        serde_yaml_ng::Value::Null,
+        "feat".into(),
+    ] {
+        let error = with(order).unwrap_err();
+        assert_eq!(error.path, path.canonicalize().unwrap());
+        assert_eq!(
+            error.problem,
+            "project.branch.display_order must be a permutation of project.branch.types"
+        );
+    }
+}
+
+#[test]
 fn selected_resource_paths_and_worktree_layout_refuse_invalid_sources_without_guessing() {
     let root = tempfile::tempdir().unwrap();
     let folder = support::write_config_folder(root.path());

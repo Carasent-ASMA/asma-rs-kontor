@@ -3,7 +3,7 @@
 // status and the governed projection. Installation and upgrade (seeding, validation and binding with the plugin
 // install) is scripts/install.mjs. It runs without kontord and loads the plugin's own resolver (Node type stripping), so the command and the plugin cannot
 // disagree about what a revision means. Prints one JSON document.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -71,7 +71,10 @@ export function defaultModule(source, previous = []) {
     + `export const PREVIOUS_DEFAULT_REVISIONS: readonly string[] = ${JSON.stringify(previous)};\n`;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Run only as the invoked entry, compared by real path: Node runs the main module from its real path, so a
+// symlinked checkout or ancestor must still match, and an import (or a path that does not exist) never runs it.
+const invoked = (() => { try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })();
+if (process.argv[1] && invoked) {
   main(process.argv.slice(2)).then(({ code, document }) => {
     process.stdout.write(`${JSON.stringify(document, null, 2)}\n`);
     process.exitCode = code;

@@ -117,7 +117,7 @@ until clean empty-state startup, project isolation and admission are qualified.
 
 ```text
 <config folder>/                    explicitly selected; any path, any name
-  orchestration/orchestration.yml   entry: schema_version, bundle selectors, project: block
+  orchestration/orchestration.yml   entry: schema_version, bundle selectors, optional orchestration_surface, project: block
   orchestration/orchestration.schema.yml  the project: block's required-key schema
   orchestration/fleet.yml           fleet policy (schema_version 2)
   orchestration/route-qualifications.yml  hash-bound route qualification records
@@ -566,6 +566,52 @@ to another account; it fails closed with a typed reason and follows the normal
 recovery path. Implementation belongs to WP-08; this contract is what its
 consumers must record and preserve.
 
+### The optional `orchestration_surface` block
+
+The entry file may also hold `orchestration_surface`: the spellings that plans
+and the tracker use for the two
+[orchestration surfaces](GLOSSARY.md#orchestration-surface-spellings).
+
+```yaml
+orchestration_surface:
+  surfaces:
+    paseo:
+      field_values: [paseo, paseo-direct]
+      marker: "Orchestration: paseo"
+      label: null
+      label_aliases: []
+    kontor:
+      field_values: [kontor, kontor-governed]
+      marker: "Orchestration: kontor"
+      label: orchestration-kontor
+      label_aliases: [kontor-governed]
+```
+
+Nothing reads its values. It selects no project, prompt, role, permission,
+route or activation, and a bundle that carries it differs from one without it
+only in the entry file's own source hash. Readers check its shape only:
+
+- Both surfaces are required, each with exactly these four keys.
+- `field_values` is a non-empty list.
+- `label` is present, and null when the surface has no tracker label.
+- Every spelling is non-empty text without a control character. A number,
+  boolean or null is not text.
+
+Readers differ in how they treat the entry file's other top-level keys:
+
+- **Configured startup** reads only the keys it needs and ignores any other
+  top-level key, so 0.3.0 and later start with the block present.
+- **The bundle reader** behind `kontor_fleet_bundle_preview` and
+  `kontor_fleet_bundle_publish` refuses unknown top-level keys (O-01). Before
+  ASMA-9561 that included this block, so an older daemon refuses to preview or
+  publish entry bytes that carry it. From ASMA-9561 it accepts the block and
+  checks its shape.
+- **The Paseo plugin's** `install.mjs` and `session-prompts.mjs` check the
+  block's shape the same way.
+
+The bundle reader and the plugin still refuse any other key, in the block or
+at the top level of the entry file.
+
 ### The `project:` block in `orchestration.yml`
 
 The block extends the selector (`schema_version`, `fleet`, `core_team`).
@@ -585,7 +631,7 @@ and ASMA's concrete values are the test case in
 | `owner` | string | Role, not a person; the escalation owner. |
 | `decision_authorities` | mapping | `platform`, `architecture`, `decision_records_root`. |
 | `tracker` | mapping | `kind`, `site`, `project_key`, `key_pattern`, `credential_alias`, `spec`. |
-| `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. |
+| `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
 | `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. |
@@ -822,9 +868,26 @@ node apps/paseo-plugin/scripts/session-prompts.mjs rollback --config-dir "$CONFI
 
 **Governed epics.** The `governed` entries hold the role prompts for kontord
 seats. `project-governed --revision <sha256>` writes them into the selected
-operational domain's `role_prompts`. You then publish and activate that domain
-through the existing bundle path. An existing governed epic keeps its domain
-pin.
+operational domain's `role_prompts` and changes nothing else.
+
+A running kontord does not read that edit. Configured startup captures the
+selected domain once, and every bundle preview and publication uses that
+captured copy. To roll the prompts out:
+
+1. Run `project-governed` against the folder the daemon selects.
+2. The operation that owns the daemon restarts it on that folder, so startup
+   captures the projected domain.
+3. Preview the bundle. Check that the manifest's `operational_domain` names
+   the domain source and the hash of the projected file.
+4. Publish the previewed bytes, then activate that bundle.
+
+Until that activation, the present activation stays authoritative.
+Restarting, previewing and publishing activate nothing. An existing governed
+epic keeps its domain pin; only epics pinned to the new bundle use the new
+prompts. A daemon older than ASMA-9561 refuses entry bytes that carry
+`orchestration_surface` (see
+[the optional block](#the-optional-orchestration_surface-block)), and does
+not start on a folder whose `project.branch` carries `display_order`.
 
 **Prompts that stay in code.** These are not configurable, for the reasons
 given:

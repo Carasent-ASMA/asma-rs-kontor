@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import {
   KINDS, SessionPromptsError, activate, applySetup, builtinCatalog, loadPromptCatalog, planSetup, preview, projectGoverned, projectGovernedRolePrompts, promptsRoot,
-  resolveSessionPrompts, rollback, setup, sha256, status, templateVersion, unbind, type PromptCatalog,
+  resolveSessionPrompts, rollback, selectedProject, setup, sha256, status, templateVersion, unbind, type PromptCatalog,
 } from "../server/session-prompts";
 import { OPERATOR_DECISION_RULE, adamLineagePersona, bootstrapPrompt, effectivePersonaVersion, personaRevision, personaVersion, reissuePersona } from "../server/session-create";
 import { PROMPTS_REVISION_LABEL } from "../shared/session-create";
@@ -396,6 +396,61 @@ describe("governed projection", () => {
     expect(after).toContain("Governed EXM note.");
     expect((await preview({ configDir: exm })).governed.domain_in_sync).toBe(true);
     expect(await projectGoverned({ configDir: exm, revision: pending.revision })).toMatchObject({ changed: false });
+  });
+});
+
+describe("the optional orchestration_surface block", () => {
+  /** The cases kontord's bundle reader asserts too (crates/kontor-daemon/src/orchestration.rs), so both readers agree. */
+  const CASES: { name: string; accept: boolean; block: string }[] = JSON.parse(readFileSync(
+    join(__dirname, "..", "..", "..", "tests", "fixtures", "config", "orchestration-surface-cases.json"), "utf8")).cases;
+  const withBlock = async (dir: string, block: string) => {
+    const entry = join(dir, "orchestration", "orchestration.yml");
+    await writeFile(entry, (await readFile(entry, "utf8")) + block);
+  };
+  const unplaced = (project: Awaited<ReturnType<typeof selectedProject>>) => ({ ...project, domain: { ...project.domain!, path: "" } });
+
+  it("accepts and refuses exactly the shared cases, and selects nothing", async () => {
+    const { root } = await scratch();
+    const base = await folder(root, "base");
+    const { config_dir: _base, ...expected } = await preview({ configDir: base });
+    // selectedProject reads the folder preview resolved: its real path.
+    const selected = unplaced(await selectedProject(await realpath(base)));
+    expect(CASES.filter((entry) => entry.accept).length).toBeGreaterThanOrEqual(4);
+    expect(CASES.filter((entry) => !entry.accept).length).toBeGreaterThanOrEqual(20);
+    for (const [index, entry] of CASES.entries()) {
+      const dir = await folder(root, `case-${index}`);
+      await withBlock(dir, entry.block);
+      if (entry.accept) {
+        const { config_dir: _dir, ...got } = await preview({ configDir: dir });
+        expect(got, entry.name).toEqual(expected);
+        expect(unplaced(await selectedProject(await realpath(dir))), entry.name).toEqual(selected);
+      } else {
+        const error = await preview({ configDir: dir }).then(() => null, (reason: unknown) => reason);
+        expect(error, entry.name).toBeInstanceOf(SessionPromptsError);
+        expect((error as Error).message, entry.name).toContain("orchestration_surface");
+      }
+    }
+  });
+
+  it("delivers exactly the same session and governed prompts with the documented block as without it", async () => {
+    const { root } = await scratch();
+    const plain = await folder(root, "plain"), documented = await folder(root, "documented");
+    await withBlock(documented, CASES.find((entry) => entry.name === "documented")!.block);
+    await edit(plain, "for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    await edit(documented, "for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    const delivered = [];
+    for (const dir of [plain, documented]) {
+      const state = promptsRoot(`${dir}-paseo`);
+      const { revision } = await preview({ configDir: dir });
+      await activate(state, { configDir: dir, revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+      const catalog = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm");
+      expect(catalog.current!.revision).toBe(revision);
+      await projectGoverned({ configDir: dir, revision });
+      // What new sessions receive, and the governed prompts kontord would publish; the activation record's own folder and time differ.
+      delivered.push({ current: catalog.current, builtin: catalog.builtin, projectKey: catalog.projectKey, problem: catalog.problem,
+        revision: catalog.active?.revision, domain: await readFile(join(dir, "packs", "operational-domain.yml"), "utf8") });
+    }
+    expect(delivered[1]).toEqual(delivered[0]);
   });
 });
 

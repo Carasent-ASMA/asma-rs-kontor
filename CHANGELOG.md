@@ -34,6 +34,20 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The compiled-in default is project-neutral. Its ticket and epic role cards
   say "Tracker duty" where they said "Jira duty". A project that needs its own
   wording activates its own revision.
+- The bundle reader accepts the optional `orchestration_surface` block in
+  `orchestration.yml` and checks only its shape; it selects nothing. A 0.3.0
+  daemon starts with the block but refuses to preview or publish entry bytes
+  that carry it (O-01) (ASMA-9561).
+- kontord accepts an optional `project.branch.display_order` that is a
+  permutation of `project.branch.types`, at startup and in the bundle reader.
+  It changes no branch rule; any other order or unknown `project.branch` key
+  still refuses. A 0.3.0 daemon refuses to start on a folder that carries it
+  (ASMA-9561).
+- Governed prompts that `project-governed` writes into the operational domain
+  reach kontord only after its owner restarts it on the folder, then previews,
+  publishes and activates the bundle. A running daemon keeps the domain it
+  captured at startup, and existing governed epics keep their domain pin
+  (ASMA-9561).
 
 ### Added
 

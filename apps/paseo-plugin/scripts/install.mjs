@@ -12,6 +12,7 @@
 //    content only at the --revision its preview printed; bind the Paseo projects. Custom files are never rewritten.
 // Repeat it on every upgrade. Prints one JSON document; exit 0 done, 1 refused or failed, 2 usage.
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -84,7 +85,10 @@ function failed(stage, error, prompts, note, extra = {}) {
   return { code: 1, document: { ok: false, stage, problem: error.message, note, ...extra } };
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Run only as the invoked entry, compared by real path: Node runs the main module from its real path, so a
+// symlinked checkout or ancestor must still match, and an import (or a path that does not exist) never runs it.
+const invoked = (() => { try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })();
+if (process.argv[1] && invoked) {
   main(process.argv.slice(2)).then(({ code, document }) => {
     process.stdout.write(`${JSON.stringify(document, null, 2)}\n`);
     process.exitCode = code;

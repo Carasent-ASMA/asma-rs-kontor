@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
-import { chmod, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 // @ts-expect-error The installer is a plain ES module script without declarations.
@@ -129,5 +130,66 @@ describe("plugin installation entry point", () => {
       "--paseo-home", s.home, "--paseo-command", s.installer], { env: { PATH: process.env.PATH ?? "" } });
     expect(JSON.parse(stdout)).toMatchObject({ ok: true, session_prompts: { source: "default", activated: true } });
     expect(await s.calls()).toEqual([listed(s.home), supported(s.home)]);
+  });
+});
+
+describe("command entry through a symlinked ancestor", () => {
+  /** The plugin reached through a directory symlink above it, as a release or checkout link does. Node runs a main module from its real path. */
+  async function linked() {
+    const root = await mkdtemp(join(tmpdir(), "kontor-entry-")); dirs.push(root);
+    await symlink(PLUGIN, join(root, "linked"), "dir");
+    return join(root, "linked", "scripts");
+  }
+  const node = (args: string[], cwd?: string) => new Promise<{ code: number; stdout: string; stderr: string }>((done) => {
+    execFile(process.execPath, args, { cwd, env: { PATH: process.env.PATH ?? "" } }, (error, stdout, stderr) => done({ code: error ? Number(error.code) : 0, stdout, stderr }));
+  });
+
+  it("install.mjs prints its JSON with exit 0 on success, 1 on a refusal and 2 on usage", async () => {
+    const scripts = await linked();
+    const args = (s: { config: string; home: string; installer: string }, ...extra: string[]) =>
+      [join(scripts, "install.mjs"), "--config-dir", s.config, "--paseo-home", s.home, "--paseo-command", s.installer, ...extra];
+    const ok = await scene();
+    const done = await node(args(ok, "--paseo-project", "prj-exm"));
+    expect(done).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(done.stdout)).toMatchObject({ ok: true, plugin: { status: "running" }, session_prompts: { source: "default", activated: true, paseo_projects: ["prj-exm"] } });
+    expect(await ok.calls()).toEqual([listed(ok.home), supported(ok.home)]);
+    const failing = await scene({ installerExit: 3 });
+    const refused = await node(args(failing, "--paseo-project", "prj-exm"));
+    expect(refused.code).toBe(1);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ ok: false, stage: "plugin-install", note: "The session prompts were not changed." });
+    expect(existsSync(failing.state)).toBe(false);
+    const usage = await node(args(failing));
+    expect(usage.code).toBe(2);
+    expect(JSON.parse(usage.stdout)).toMatchObject({ ok: false, problem: expect.stringContaining("usage: install.mjs") });
+  });
+
+  it("session-prompts.mjs prints its JSON with exit 0 on success, 1 on a refusal and 2 on usage, also invoked by a relative path", async () => {
+    const scripts = await linked(), s = await scene();
+    const { revision } = await preview({ configDir: s.config });
+    for (const [entry, cwd] of [[join(scripts, "session-prompts.mjs"), undefined], ["session-prompts.mjs", scripts]] as const) {
+      const done = await node([entry, "preview", "--config-dir", s.config], cwd);
+      expect(done).toMatchObject({ code: 0, stderr: "" });
+      expect(JSON.parse(done.stdout)).toEqual({ command: "preview", ok: true, result: expect.objectContaining({ revision }) });
+    }
+    const refused = await node([join(scripts, "session-prompts.mjs"), "preview", "--config-dir", join(s.root, "missing")]);
+    expect(refused.code).toBe(1);
+    expect(JSON.parse(refused.stdout)).toMatchObject({ command: "preview", ok: false, problem: expect.any(String) });
+    const usage = await node([join(scripts, "session-prompts.mjs")]);
+    expect(usage.code).toBe(2);
+    expect(JSON.parse(usage.stdout)).toMatchObject({ ok: false, problem: expect.stringContaining("usage: session-prompts.mjs") });
+    expect(existsSync(s.state)).toBe(false);
+  });
+
+  it("neither command runs when a module imports it, whatever the importer's arguments, or when the entry path does not exist", async () => {
+    const scripts = await linked(), s = await scene();
+    const wrapper = join(dirname(dirname(scripts)), "importer.mjs");
+    const urls = ["install.mjs", "session-prompts.mjs"].map((name) => pathToFileURL(join(scripts, name)).href);
+    await writeFile(wrapper, `for (const url of ${JSON.stringify(urls)}) process.stdout.write(Object.keys(await import(url)).join(",") + "\\n");\n`);
+    const argv = ["--config-dir", s.config, "--paseo-project", "prj-exm", "--paseo-home", s.home, "--paseo-command", s.installer];
+    expect(await node([wrapper, ...argv])).toEqual({ code: 0, stdout: "main\ndefaultModule\n", stderr: "" });
+    const inline = `for (const url of ${JSON.stringify(urls)}) process.stdout.write(Object.keys(await import(url)).join(",") + "\\n");`;
+    expect(await node(["--input-type=module", "-e", inline, "preview"])).toEqual({ code: 0, stdout: "main\ndefaultModule\n", stderr: "" });
+    expect(await s.calls()).toEqual([]);
+    expect(existsSync(s.state)).toBe(false);
   });
 });

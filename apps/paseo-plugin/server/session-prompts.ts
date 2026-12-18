@@ -287,6 +287,31 @@ async function yamlFile(path: string, what: string, limit = MAX_SOURCE_BYTES): P
   return { text: textValue, value: yamlValue(textValue, what) };
 }
 
+/**
+ * The optional `orchestration_surface` block: each orchestration surface's plan and tracker spellings
+ * (docs/GLOSSARY.md). Its shape is checked exactly as kontord's bundle reader checks it, and nothing reads it: it selects
+ * no project, prompt, role, permission, route or activation.
+ */
+function surfaceSpellings(value: unknown): void {
+  const where = "orchestration_surface";
+  const surfaces = record(record(value, where, ["surfaces"]).surfaces, `${where}.surfaces`, ["paseo", "kontor"]);
+  const spelling = (item: unknown, at: string) => {
+    if (typeof item !== "string" || !item || /\p{Cc}/u.test(item)) refuse(at, "must be non-empty text without control characters");
+  };
+  const spellings = (items: unknown, at: string, nonEmpty: boolean) => {
+    if (!Array.isArray(items) || (nonEmpty && !items.length)) refuse(at, nonEmpty ? "must be a non-empty list" : "must be a list");
+    (items as unknown[]).forEach((item, index) => spelling(item, `${at}[${index}]`));
+  };
+  for (const name of ["paseo", "kontor"]) {
+    const at = `${where}.surfaces.${name}`;
+    const surface = record(surfaces[name], at, ["field_values", "marker", "label", "label_aliases"]);
+    spellings(surface.field_values, `${at}.field_values`, true);
+    spelling(surface.marker, `${at}.marker`);
+    if (surface.label !== null) spelling(surface.label, `${at}.label`);
+    spellings(surface.label_aliases, `${at}.label_aliases`, false);
+  }
+}
+
 export type SelectedDomain = { path: string; text: string; roles: Set<string> };
 export type SelectedProject = { key: string | null; domain: SelectedDomain | null; seats: Seat[] | null };
 /**
@@ -297,7 +322,8 @@ export async function selectedProject(root: string): Promise<SelectedProject> {
   const where = "orchestration/orchestration.yml";
   const entryPath = await inside(root, where, where);
   if (!(await exists(entryPath))) return { key: null, domain: null, seats: null };
-  const entry = record((await yamlFile(entryPath, where)).value, where, [], ["schema_version", "fleet", "core_team", "project"]);
+  const entry = record((await yamlFile(entryPath, where)).value, where, [], ["schema_version", "fleet", "core_team", "orchestration_surface", "project"]);
+  if (entry.orchestration_surface !== undefined) surfaceSpellings(entry.orchestration_surface);
   const project = entry.project && typeof entry.project === "object" ? entry.project as Record<string, unknown> : {};
   const key = typeof project.key === "string" ? project.key : null;
   let seats: Seat[] | null = null;
