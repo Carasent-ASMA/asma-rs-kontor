@@ -615,7 +615,10 @@ describe("no structured workstream leaves the host from a stored or retained vie
   const viewAt = (asOf: string) => ({
     schemaVersion: 1 as const,
     sources: (["plan", "jira", "native"] as const).map((name) => ({ source: name, state: "complete" as const, generation: 4, attemptedGeneration: 5, asOf,
-      error: null, retryAt: null, coverage: [], conflicts: [], pendingVerification: 0 })),
+      error: `source error ${SENTINEL}`, retryAt: null,
+      coverage: [{ subject: "collection", state: "complete", detail: `contains ws:${SENTINEL}` }],
+      conflicts: [{ kind: "moved_key", subject: "ASMA-1", message: `ws:${SENTINEL} moved`, observedAt: "2026-10-25T06:14:01Z" }],
+      pendingVerification: 0 })),
     entries: [entry],
     entriesTruncated: false,
   });
@@ -757,4 +760,21 @@ describe("no structured workstream leaves the host from a stored or retained vie
     expect(await readFile(path, "utf8")).toContain(SENTINEL);
   });
 
+  it("sends none with no snapshot and observer throwing Error with sentinel", async () => {
+    const { paseoHome } = await sandbox();
+    const read = await loadWorkCatalog(configFor(join(paseoHome, "missing-kontor-mcp"), paseoHome), {
+      hostId: HOST_ID, now: () => Date.parse(AS_OF),
+      observe: async () => { throw new Error(`observer failed ${SENTINEL}`); }
+    });
+    expect(read.mode).toBe("unavailable");
+    expect(read.view).toBeNull();
+    expect(read.native.mode).toBe("unavailable");
+    expect(read.error).toBe("observer_unavailable");
+    expect(read.native.error).toBe("observer_unavailable");
+    // Serialized output must not contain sentinel
+    const parsed = readWorkCatalog.output.parse(read);
+    expect(JSON.stringify(parsed)).not.toContain(SENTINEL);
   });
+
+
+});

@@ -98,25 +98,10 @@ function toNativeErrorReason(error: string | null, fallbackKind?: FailureKind): 
   if (msg.includes("no complete generation")) return "native_no_generation";
   if (msg.includes("bounded read")) return "native_frame_exceeded";
   if (msg.includes("upgrade kontor-mcp") || msg.includes("not_found")) return "observer_incompatible";
-  if (msg.includes("could not be started") || msg.includes("could not reach") || msg.includes("ended without an answer") || msg.includes("did not answer within")) return "observer_unavailable";
+  if (msg.includes("could not be started") || msg.includes("could not reach") || msg.includes("ended without an answer") || msg.includes("did not answer within") || msg.includes("observer failed")) return "observer_unavailable";
   if (fallbackKind === "incompatible") return "observer_incompatible";
   if (fallbackKind === "unavailable") return "observer_unavailable";
   return "native_unknown";
-}
-
-/**
- * Determine native error reason for snapshot fallback path.
- */
-function nativeErrorForSnapshot(snapshotNative: { error: string | null } | null, fallbackError: string): NativeErrorReason {
-  if (snapshotNative?.error) return toNativeErrorReason(snapshotNative.error);
-  return toNativeErrorReason(fallbackError);
-}
-
-/**
- * Determine native error reason for unavailable path.
- */
-function nativeErrorForUnavailable(fallbackError: string): NativeErrorReason {
-  return toNativeErrorReason(fallbackError);
 }
 
 /**
@@ -151,12 +136,24 @@ const SAFE_CONFLICT_KIND = "catalog_conflict";
  * Safe conflict kind for entry conflicts.
  */
 const SAFE_ENTRY_CONFLICT_KIND = "entry_conflict";
-/**
- * Safe observedAt timestamp - fixed safe epoch.
- */
-const SAFE_OBSERVED_AT = "1970-01-01T00:00:00.000Z";
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Validate that a string is a strictly valid ISO 8601 UTC timestamp.
+ * Returns the string if valid, otherwise null.
+ * Accepts formats like "2026-10-25T06:14:01Z" or "2026-10-25T06:14:01.000Z".
+ */
+function validateIsoUtcTimestamp(value: string | null | undefined): string | null {
+  if (!value || typeof value !== "string") return null;
+  // Strict ISO 8601 UTC regex: YYYY-MM-DDTHH:mm:ss(.sss)?Z
+  const isoUtcRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+  if (!isoUtcRegex.test(value)) return null;
+  const date = new Date(value);
+  if (isNaN(date.getTime())) return null;
+  // Ensure the parsed date serializes back to the same UTC string (no timezone offset)
+  return date.toISOString() === value ? value : null;
+}
 
 function parse(text: string): unknown {
   try {
@@ -601,7 +598,8 @@ export function projectWorkCatalog(sources: DaemonSourcesView, entries: DaemonEn
  * names a workstream, and every other field is kept. The snapshot file and its history are not rewritten.
  * Source coverage details, conflict messages, source errors, and entry conflict messages are replaced with
  * fixed safe constants to prevent workstream leakage; counts are preserved.
- * Diagnostic subjects/kinds/observedAt are replaced with neutral safe values.
+ * Diagnostic subjects/kinds are replaced with neutral safe values; observedAt timestamps are validated
+ * and only returned when strictly valid ISO UTC, otherwise null for source conflicts and empty string for entry conflicts.
  */
 export function clientWorkCatalogView(view: WorkCatalogView): ClientWorkCatalogView {
   return {
@@ -609,13 +607,13 @@ export function clientWorkCatalogView(view: WorkCatalogView): ClientWorkCatalogV
     sources: view.sources.map((source) => ({
       ...source,
       coverage: source.coverage.map((cov) => ({ ...cov, subject: NEUTRAL_SUBJECT, detail: SAFE_COVERAGE_DETAIL, state: SAFE_COVERAGE_STATE })),
-      conflicts: source.conflicts.map((conf) => ({ ...conf, kind: SAFE_CONFLICT_KIND, subject: NEUTRAL_SUBJECT, message: SAFE_CONFLICT_MESSAGE, observedAt: SAFE_OBSERVED_AT })),
+      conflicts: source.conflicts.map((conf) => ({ ...conf, kind: SAFE_CONFLICT_KIND, subject: NEUTRAL_SUBJECT, message: SAFE_CONFLICT_MESSAGE, observedAt: validateIsoUtcTimestamp(conf.observedAt) })),
       error: source.error !== null ? SAFE_SOURCE_ERROR : null,
     })),
     entries: view.entries.map((entry) => ({
       ...entry,
       workstream: null,
-      conflicts: entry.conflicts.map((conf) => ({ ...conf, kind: SAFE_ENTRY_CONFLICT_KIND, message: SAFE_ENTRY_CONFLICT, observedAt: SAFE_OBSERVED_AT })),
+      conflicts: entry.conflicts.map((conf) => ({ ...conf, kind: SAFE_ENTRY_CONFLICT_KIND, message: SAFE_ENTRY_CONFLICT, observedAt: validateIsoUtcTimestamp(conf.observedAt) ?? "" })),
     })),
   };
 }
