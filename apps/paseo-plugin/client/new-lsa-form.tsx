@@ -26,6 +26,7 @@ import { CODEX, codexDefault, defaultWord, leadDefault, type LeadModel, type Pre
 import { LeadSourcePicker, type LeadSource } from "./new-lead-source";
 import { modelAlias, modelVendor, routeLabel } from "./session-usage";
 import { VendorMark } from "./vendor-mark";
+import { CREATE_CHECK_RPC_MS, capCreateCheckDelayMs, createCheckDelayMs, createCheckRemainingMs, createCheckWaitExceeded, firstCreateCheckDelay, isCreateTransportFailure, shouldAutoRecoverCreate, type CreateRecoveryState } from "./create-recovery";
 
 export type CreateDraft = { readonly topic: string; readonly role?: CreateRole; readonly start?: CreateStart; readonly projectId?: string;
   readonly issueKey?: string; readonly sourceAgentId?: string; readonly provider?: string; readonly model?: string; readonly effort?: string | null; readonly modeId?: string | null;
@@ -170,6 +171,9 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
       ? (quick ? options.options.desks.find((desk) => desk.kind === "adam")?.projectId : undefined) ?? options.options.catalogProjectId ?? undefined : undefined,
     ...(initialSource ? { sourceAgentId: initialSource.entry.id } : {}) }));
   const [phase, setPhase] = useState<Phase>({ kind: "draft" });
+  const [recovery, setRecovery] = useState<CreateRecoveryState | null>(null);
+  const recoveryAttempt = useRef(0);
+  const recoveryEpoch = useRef(0);
   const [picker, setPicker] = useState<Picker | null>(null);
   const [source, setSource] = useState<LeadSourceChoice | null>(initialSource ? { hostId, entry: initialSource.entry, contextProblem: null, summary: initialSource.summary } : null);
   const [sourceProblem, setSourceProblem] = useState<string | null>(null);
@@ -195,6 +199,7 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
   const live = useRef(true), currentHost = useRef(hostId), currentOptions = useRef(options), currentCanOpen = useRef(canOpen);
   currentHost.current = hostId; currentOptions.current = options; currentCanOpen.current = canOpen;
   useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  useEffect(() => { setRecovery(null); }, [hostId]);
   const isCurrent = () => live.current && currentHost.current === hostId && isActive();
   const opening = useRef<string | null>(null);
   const [openState, setOpenState] = useState<{ requestId: string; status: "opening" | "opened" | "handed" | "failed"; message?: string } | null>(null);
@@ -229,8 +234,9 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
   useEffect(() => {
     if (!pendingOpen) return;
     if (createdListed || options.status === "offline" || !canOpen) {
+      const open = createdListed ? pendingOpen : null;
       setPendingOpen(null);
-      if (createdListed) openCreated(pendingOpen);
+      if (open && isCurrent()) openCreated(open);
       return;
     }
     const timeout = setTimeout(() => {
@@ -242,19 +248,122 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
   const finish = (outcome: CreateOutcome, requestId: string, title: string) => {
     if (!isCurrent()) return;
     if (outcome.requestId !== requestId) {
+      setRecovery(null);
       setPhase({ kind: "lost", requestId, title, message: "The host replied with a different request ID. Check this request before opening any session." });
       return;
     }
     setPhase({ kind: "result", outcome });
     if (outcome.state === "unknown" || outcome.state === "refused") onRefresh(scopeOf(draft));
   };
+  const openQuickVerified = (outcome: CreateOutcome, requestId: string, wasQuickChat: boolean) => {
+    if (!isCurrent() || !wasQuickChat || outcome.requestId !== requestId || outcome.state !== "verified" || !outcome.agentId) return;
+    if (isListed) setPendingOpen(outcome);
+    else openCreated(outcome);
+  };
+  const beginRecovery = (next: CreateRecoveryState) => {
+    if (!isCurrent()) return;
+    recoveryAttempt.current = 0;
+    setRecovery(next);
+    setQuick(false);
+    setPhase({ kind: "busy", requestId: next.requestId, label: next.transportNote ? "Still waiting for the host…" : "Checking the host…" });
+  };
   const runCheck = (requestId: string, title: string) => {
     if (!isCurrent()) return;
+    recoveryEpoch.current++;
+    setRecovery(null);
     setPhase({ kind: "busy", requestId, label: "Checking the host…" });
     setQuick(false);
     check({ requestId }).then((outcome) => finish(outcome, requestId, title),
       (error: unknown) => { if (isCurrent()) setPhase({ kind: "lost", requestId, title, message: `Check did not complete: ${error instanceof Error ? error.message : String(error)}` }); });
   };
+  useEffect(() => {
+    if (!recovery || !isCurrent()) return;
+    const epoch = ++recoveryEpoch.current;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let checkTicket = 0;
+    let lastUnknown: CreateOutcome | undefined = recovery.unknownReceipt;
+    const alive = () => !cancelled && isCurrent() && recoveryEpoch.current === epoch;
+    const failLost = (message: string) => {
+      if (!alive()) return;
+      setRecovery(null);
+      setPhase({ kind: "lost", requestId: recovery.requestId, title: recovery.title, message });
+    };
+    const stopAtWaitBound = () => {
+      if (!alive()) return;
+      setRecovery(null);
+      if (lastUnknown) {
+        finish(lastUnknown, recovery.requestId, recovery.title);
+        return;
+      }
+      const suffix = "Automatic checks stopped at the host answer window. Use Check to read the latest state.";
+      failLost(recovery.transportNote ? `${recovery.transportNote} ${suffix}` : suffix);
+    };
+    const schedule = (delay: number) => {
+      clearTimeout(timer);
+      if (createCheckWaitExceeded(recovery.startedAt) || createCheckRemainingMs(recovery.startedAt) === 0) {
+        stopAtWaitBound();
+        return;
+      }
+      timer = setTimeout(step, capCreateCheckDelayMs(recovery.startedAt, delay));
+    };
+    const afterUnknown = (outcome: CreateOutcome) => {
+      lastUnknown = outcome;
+      if (createCheckWaitExceeded(recovery.startedAt)) {
+        stopAtWaitBound();
+        return;
+      }
+      recoveryAttempt.current++;
+      setPhase({ kind: "busy", requestId: recovery.requestId, label: "Still checking the host…" });
+      schedule(createCheckDelayMs(recoveryAttempt.current - 1));
+    };
+    const step = () => {
+      if (!alive()) return;
+      if (createCheckWaitExceeded(recovery.startedAt) || createCheckRemainingMs(recovery.startedAt) === 0) {
+        stopAtWaitBound();
+        return;
+      }
+      const ticket = ++checkTicket;
+      setPhase({ kind: "busy", requestId: recovery.requestId, label: recoveryAttempt.current === 0 && recovery.transportNote
+        ? "Still waiting for the host…" : "Checking the host…" });
+      clearTimeout(stallTimer);
+      const rpcMs = Math.min(CREATE_CHECK_RPC_MS, createCheckRemainingMs(recovery.startedAt));
+      const timed = new Promise<never>((_, reject) => {
+        stallTimer = setTimeout(() => reject(new Error("Check timed out")), rpcMs);
+      });
+      void Promise.race([check({ requestId: recovery.requestId }), timed]).then((outcome) => {
+        if (!alive() || ticket !== checkTicket) return;
+        if (createCheckWaitExceeded(recovery.startedAt)) {
+          lastUnknown = outcome.state === "unknown" ? outcome : lastUnknown;
+          stopAtWaitBound();
+          return;
+        }
+        if (outcome.requestId !== recovery.requestId) {
+          failLost("The host replied with a different request ID. Check this request before opening any session.");
+          return;
+        }
+        if (!shouldAutoRecoverCreate(outcome.state)) {
+          setRecovery(null);
+          finish(outcome, recovery.requestId, recovery.title);
+          openQuickVerified(outcome, recovery.requestId, recovery.quickChat);
+          return;
+        }
+        afterUnknown(outcome);
+      }, (error: unknown) => {
+        if (!alive() || ticket !== checkTicket) return;
+        const message = error instanceof Error ? error.message : String(error);
+        if (createCheckWaitExceeded(recovery.startedAt)) {
+          stopAtWaitBound();
+          return;
+        }
+        recoveryAttempt.current++;
+        schedule(createCheckDelayMs(recoveryAttempt.current - 1));
+      }).finally(() => { clearTimeout(stallTimer); });
+    };
+    schedule(firstCreateCheckDelay(recovery.transportNote));
+    return () => { cancelled = true; checkTicket++; recoveryEpoch.current++; clearTimeout(timer); clearTimeout(stallTimer); };
+  }, [recovery, hostId]);
   const outcomeView = (outcome: CreateOutcome, providerLabel: string) => {
     const created = outcome.state === "verified" || outcome.state === "differences";
     let openNote: string | null = null;
@@ -310,22 +419,36 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
   };
   const dispatch = (input: CreateRequest, title: string) => {
     const { requestId } = input;
+    const wasQuickChat = !!input.quickChat;
+    setRecovery(null);
     setPicker(null);
     setPhase({ kind: "busy", requestId, label: `Creating “${title}”…` });
     setQuick(false);
     execute(input).then(outcome => {
       if (!isCurrent()) return;
-      if (input.quickChat && outcome.requestId === requestId && outcome.state === "refused") {
+      if (wasQuickChat && outcome.requestId === requestId && outcome.state === "refused") {
         chooseModel(outcome.message, outcome.chatProfile);
         return;
       }
-      finish(outcome, requestId, title);
-      if (input.quickChat && outcome.requestId === requestId && outcome.state === "verified" && outcome.agentId) {
-        if (isListed) setPendingOpen(outcome);
-        else openCreated(outcome);
+      if (shouldAutoRecoverCreate(outcome.state)) {
+        if (outcome.requestId !== requestId) {
+          setPhase({ kind: "lost", requestId, title, message: "The host replied with a different request ID. Check this request before opening any session." });
+          return;
+        }
+        beginRecovery({ requestId, title, startedAt: Date.now(), quickChat: wasQuickChat, unknownReceipt: outcome });
+        return;
       }
+      finish(outcome, requestId, title);
+      openQuickVerified(outcome, requestId, wasQuickChat);
     }, (error: unknown) => {
-      if (isCurrent()) setPhase({ kind: "lost", requestId, title, message: `The Kontor server did not answer (${error instanceof Error ? error.message : String(error)}).` });
+      if (!isCurrent()) return;
+      const message = error instanceof Error ? error.message : String(error);
+      if (isCreateTransportFailure(message)) {
+        beginRecovery({ requestId, title, startedAt: Date.now(), quickChat: wasQuickChat,
+          transportNote: `The Kontor server did not answer (${message}).` });
+        return;
+      }
+      setPhase({ kind: "lost", requestId, title, message: `The Kontor server did not answer (${message}).` });
     });
   };
   const submit = async () => {
