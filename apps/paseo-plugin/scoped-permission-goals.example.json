@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "enabled": true,
+  "goals": [
+    {
+      "id": "review-9560",
+      "revision": "rev-1",
+      "state": "active",
+      "summary": "Read the approved review note for this task.",
+      "actor": {
+        "serverId": "host-placeholder",
+        "projectId": "project-placeholder",
+        "workspaceId": "workspace-placeholder",
+        "agentId": "agent-placeholder",
+        "provider": "opencode",
+        "sessionId": "session-placeholder",
+        "cwd": "/srv/example/worktree",
+        "parentAgentId": null
+      },
+      "expiresAt": "2030-01-01T00:15:00.000Z",
+      "maxSteps": 4,
+      "steps": [
+        {
+          "operation": "read",
+          "resource": {
+            "kind": "file",
+            "path": "/srv/example/worktree/review.txt"
+          },
+          "action": "allow_once",
+          "maxUses": 4
+        }
+      ]
+    }
+  ]
+}

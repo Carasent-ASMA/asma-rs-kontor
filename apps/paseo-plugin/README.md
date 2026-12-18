@@ -9,6 +9,74 @@ The manifest requires Paseo `>=0.19.1`, with no upper version bound. Older
 versions are unsupported. Features still require their runtime capabilities;
 meeting the version floor alone does not qualify every feature.
 
+## Scoped permission recovery
+
+One operator-owned opt-in file grants bounded automatic recovery for declared
+read-only steps without a repeated human request for each routine round. The
+file is `$PASEO_HOME/plugin-config/kontor/scoped-permission-goals.json`, mode
+`0600` (owner-only, no group or other bits). The resolved Paseo home and its
+`plugin-config` and `kontor` directories must be real operator-owned
+directories without group or other write permission. An absent, disabled,
+invalid, expired or ended file grants nothing new; existing v1
+`pinned-permission-dispositions.json` exact pins keep their own behavior and
+claims. The neutral example is
+[`scoped-permission-goals.example.json`](scoped-permission-goals.example.json).
+
+An active goal binds its revision, server, project, workspace, agent, provider
+session, working directory, parent Paseo envelope, expiry, total step limit
+(`maxSteps`) and per-step `maxUses`. It can cover multiple fresh native request
+ids for the same exact declared resource until one of those limits is reached.
+Each use is claimed durably before dispatch in the same private SQLite store as
+the exact pin claims, and the policy, snapshot, workspace, deny conflicts and
+claims are rechecked before sending. A replay, restart or overlapping worker
+never sends the same request twice; an unknown send remains uncertain and is
+never retried automatically. Completion, revocation, expiry or exhaustion ends
+the goal.
+
+Only the live Paseo 0.21.5 OpenCode v1 `read` tool projection is accepted:
+`kind: "tool"`, `name: "read"`, one exact canonical absolute path in
+`input.patterns` and the matching `detail.input` (`type: "unknown"`,
+`permission: "read"`, tool `messageID`/`callID`, empty `metadata`, null
+`output`), plus exactly one eligible `allow_once` action. V2 action vocabulary
+(`once`/`always`/`reject`), other providers, extra fields, non-empty metadata,
+alternate target fields, synthetic `path` shorthand, options, relative,
+traversal, wildcard or symlink-ambiguous paths are declined and the native
+request stays pending. The goal also names an optional route to an independently
+verified existing executor in the same server and project; only the fixed
+policy `reference` is sent once with a durable message id, and the original
+permission is never answered by a route.
+
+The host can prove the Paseo agent envelope, its provider session identity and
+the exact pending request surface; it cannot prove file usage, references,
+ownership, backup or that the operation itself succeeded. After an answered
+permission, arrival of the request at the session only shows that the request
+is no longer pending (`operationOutcome: "unverified"`); it is not proof that
+the file operation completed. A routed message confirms only dispatch
+acceptance. OpenCode v1 child/subsession permission events projected onto one
+Paseo parent have no child id in this surface, so the plugin cannot distinguish
+them from the parent's own request: use an isolated Paseo agent and session per
+subsession or leave those requests to the operator. No goal grants shell,
+write, deletion, broad wildcard, self-approval or permanent authority.
+
+To inspect or revoke, read the operator file and the private claim/evidence
+tables under `$PASEO_HOME/plugin-state/kontor/pinned-permission-dispositions-v1/claims.sqlite`.
+Set `enabled: false`, set the goal `state` to `"revoked"` (or `"completed"`),
+or remove the file; the next observation rechecks and stops using it. Prefer a
+new `revision` for any scope edit. If a send is unconfirmed, inspect the native
+session and its outcome before any manual action; the plugin never resends the
+unknown request.
+
+The Kontor Questions review never offers or bulk-accepts consequential changes
+or unknown/effectful tool requests; the server recomputes that refusal on
+answer, while the host's own per-request choice remains available. Read-only
+shell commands and web lookups stay pending through the native host when
+unsupported, without a second warning in the review. A plain-language decision
+paragraph is shown only for a structured file write/edit/patch/delete: it uses
+operator-owned goal evidence, never untrusted request titles, commands or raw
+paths, and names a deletion target only when its structured path exactly
+matches an operator-declared path; otherwise it says the item is unknown.
+Decision rows replace the raw request title with a safe label.
+
 ## AI capacity
 
 **Overview → AI capacity** covers all projects on the current host. **More →

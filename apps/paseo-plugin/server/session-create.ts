@@ -107,6 +107,9 @@ export const RELEASE_REFUSAL_RULE = "For each blocked attempt, record the issue,
 /** Shared recovery rule for desk leads: permitted recovery stays scoped and never grants authority. */
 export const RECOVERY_COORDINATION_RULE = "Attempt permitted recovery before escalating a failure. Coordinate missing-prerequisite recovery through an eligible delivery seat; never restore or install packages personally. A separate approved setup workflow authorizes the eligible executor to restore declared dependencies in isolation only where the role and runtime already permit it. Coordinate authorized installations, releases and maintenance through the appropriate delivery seats. Suspend only the affected operation or scope and continue unrelated work within existing authorization. Preserve mandatory ticket-level stops. Record unresolved blockers with evidence, owner, resolution conditions and review date. Escalate when authority or evidence is missing; there is no auto-approval. Never broaden your own authority or bypass enforced controls.";
 
+/** Shared rule for real operator decisions: plain, specific and once while facts are unchanged. */
+export const OPERATOR_DECISION_RULE = "Continue routine retries and review rounds under existing authority; do not ask the operator about routine progress. Before asking about a destructive change, assess actual usage, references, ownership and backup; pursue reversible alternatives first and never assume old or unobserved data is disposable. For a real operator decision, explain in plain everyday English the goal being pursued, the affected item, what went wrong and why, what could happen if they act or wait, why it matters, what the evidence does and does not prove, your recommended safest action and reason, and ask one concrete question. State the safe default: preserve existing or uncertain data and keep unrelated work going. Do not repeat the same question while the facts are unchanged.";
+
 const PERSONA_HEAD = [
   "You are Adam, playing {role} in a Kontor desk session.",
   "Placement: desk {desk}, workspace {workspace} ({workspaceId}). {scope} Topic: {topic}.",
@@ -115,6 +118,7 @@ const PERSONA_HEAD = [
   RELEASE_AUTHORIZATION_RULE,
   RELEASE_REFUSAL_RULE,
   RECOVERY_COORDINATION_RULE,
+  OPERATOR_DECISION_RULE,
   "This workspace is a shared checkout: do not edit files in it. Make any change in an isolated worktree created through the project's own workflow.",
   "Before acting, load the orchestration instructions and skills this repository declares (start with AGENTS.md).",
   "Record the blocker and stop only the affected work when a decision belongs to the operator, evidence cannot be read, or a gate cannot be satisfied; mandatory ticket-wide stops still apply, and continue unrelated work within existing authorization.",
@@ -166,10 +170,10 @@ const BOUND_TPM_TEMPLATE = [
 // The previous revision hashes (ASMA-9552, ASMA-9520 and the pre-ASMA-9520 revisions) are kept
 // for supported reissue only; no previous prompt text is retained or issued.
 const PERSONAS = {
-  "lsa-chat": { template: CHAT_TEMPLATE, version: `kontor-lsa-chat@${hash(CHAT_TEMPLATE)}`, previous: ["c7a9c7547e38", "1c0e8f6e6ee6", "6eec3c52d7f6"] },
-  "lsa-ad-hoc": { template: ADHOC_LSA_TEMPLATE, version: `kontor-lsa-adhoc@${hash(ADHOC_LSA_TEMPLATE)}`, previous: ["108802271652", "6897453290bd", "af322735f939"] },
-  "lsa-bound": { template: BOUND_LSA_TEMPLATE, version: `kontor-lsa-bound@${hash(BOUND_LSA_TEMPLATE)}`, previous: ["810bab78621d", "a7fb22855cd9", "221f330876c5"] },
-  "tpm-bound": { template: BOUND_TPM_TEMPLATE, version: `kontor-tpm-bound@${hash(BOUND_TPM_TEMPLATE)}`, previous: ["85b625734f46", "c7fe2396c1ac", "f2dd71d1af35"] },
+  "lsa-chat": { template: CHAT_TEMPLATE, version: `kontor-lsa-chat@${hash(CHAT_TEMPLATE)}`, previous: ["1a470872b7c7", "c7a9c7547e38", "1c0e8f6e6ee6", "6eec3c52d7f6"] },
+  "lsa-ad-hoc": { template: ADHOC_LSA_TEMPLATE, version: `kontor-lsa-adhoc@${hash(ADHOC_LSA_TEMPLATE)}`, previous: ["d2c11a8d1fc4", "108802271652", "6897453290bd", "af322735f939"] },
+  "lsa-bound": { template: BOUND_LSA_TEMPLATE, version: `kontor-lsa-bound@${hash(BOUND_LSA_TEMPLATE)}`, previous: ["64700cb1a9f8", "810bab78621d", "a7fb22855cd9", "221f330876c5"] },
+  "tpm-bound": { template: BOUND_TPM_TEMPLATE, version: `kontor-tpm-bound@${hash(BOUND_TPM_TEMPLATE)}`, previous: ["496bf80c8f76", "85b625734f46", "c7fe2396c1ac", "f2dd71d1af35"] },
 } as const;
 export type PersonaKind = keyof typeof PERSONAS;
 function hash(text: string): string { return createHash("sha256").update(text).digest("hex").slice(0, 12); }
@@ -191,11 +195,11 @@ export function personaRevision(label: string): { kind: PersonaKind; previous: b
 }
 /**
  * Exact lsa-ad-hoc revisions that could have issued a verified chained ADAM successor under an earlier or
- * current host. The prior ASMA-9552 host issued 108802271652 and the prior ASMA-9520 host issued
- * 6897453290bd (both supported and bootstrap); pre-ASMA-9520 af322735f939 predates the chain rule and is
- * deliberately not accepted. Current revisions stay eligible.
+ * current host. The 068d3869 host issued d2c11a8d1fc4, the prior ASMA-9552 host issued 108802271652 and
+ * the prior ASMA-9520 host issued 6897453290bd (all supported and bootstrap); pre-ASMA-9520
+ * af322735f939 predates the chain rule and is deliberately not accepted. Current revisions stay eligible.
  */
-const ADAM_LINEAGE_ISSUER_REVISIONS = ["108802271652", "6897453290bd"] as const;
+const ADAM_LINEAGE_ISSUER_REVISIONS = ["d2c11a8d1fc4", "108802271652", "6897453290bd"] as const;
 export function adamLineagePersona(label: string): boolean {
   const known = personaRevision(label);
   if (!known || known.kind !== "lsa-ad-hoc") return false;

@@ -1341,6 +1341,45 @@ class KontorCommunicationTests(unittest.TestCase):
         self.assertIn("PR #123", mutated)
         self.assertTrue(naming_reference_errors(mutated))
 
+    def test_real_operator_decisions_require_a_plain_complete_explanation(self) -> None:
+        self.assertIn("### Real operator decisions", self.text)
+        for phrase in (
+            "plain everyday English",
+            "what goal is being pursued and which",
+            "item is affected",
+            "if they act or wait",
+            "what remains unverified",
+            "safest recommended",
+            "one concrete question",
+            "preserve existing or uncertain data",
+            "Do not turn a",
+            "routine retry or review round",
+            "Continue routine retries and review rounds under existing authority",
+            "assess actual usage, references, ownership and backup",
+            "pursue\nreversible alternatives first",
+            "never assume old or unobserved data is\ndisposable",
+        ):
+            self.assertIn(phrase, self.text)
+
+    def test_the_operator_decision_example_is_self_contained_and_asks_once(self) -> None:
+        example = self.text.split("**Example:**", 1)[1].split("\n\n", 1)[0]
+        for phrase in (
+            "The goal is",
+            "The affected item is",
+            "does not show whether",
+            "does not prove why",
+            "If you approve",
+            "If you wait",
+            "Nothing here confirms",
+            "age does not prove",
+            "Recommended:",
+            "Safe default: preserve the data",
+        ):
+            self.assertIn(phrase, example)
+        self.assertEqual(example.count("?"), 1)
+        for raw in ("rm -rf", "Bearer ", "/Users/", "stack trace"):
+            self.assertNotIn(raw, example)
+
 
 class NeutralityTests(unittest.TestCase):
     def test_marked_example_blocks_are_closed(self) -> None:

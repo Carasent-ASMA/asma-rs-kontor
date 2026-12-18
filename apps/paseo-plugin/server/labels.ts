@@ -90,7 +90,31 @@ export function seatBinding(labels: AgentLabels): SeatBinding {
   return { seat: seat ?? null };
 }
 
-/** The session's native parent, else its Paseo-direct owner label; null when neither names one. */
+export type AgentParentBinding =
+  | { readonly status: "ok"; readonly parent: string | null }
+  | { readonly status: "conflict" };
+
+/**
+ * The session's parent from both representations, rejecting conflict or malformed values.
+ * Paseo 0.21.5 derives the lifecycle event's parentAgentId from the
+ * `paseo.parent-agent-id` label while the refreshed snapshot carries only the
+ * label, so both forms are accepted only when they agree when both are present.
+ */
+export function parentBinding(agent: { readonly labels?: AgentLabels; readonly parentAgentId?: unknown }): AgentParentBinding {
+  const topRaw = agent.parentAgentId;
+  const labelRaw = agent.labels?.["paseo.parent-agent-id"];
+  if ((topRaw !== undefined && topRaw !== null && typeof topRaw !== "string") || (labelRaw !== undefined && typeof labelRaw !== "string")) {
+    return { status: "conflict" };
+  }
+  const top = typeof topRaw === "string" ? topRaw.trim() : null;
+  const label = typeof labelRaw === "string" ? labelRaw.trim() : null;
+  if ((typeof topRaw === "string" && !top) || (typeof labelRaw === "string" && !label)) return { status: "conflict" };
+  if (top !== null && label !== null && top !== label) return { status: "conflict" };
+  return { status: "ok", parent: top ?? label };
+}
+
+/** The session's native parent, else its Paseo-direct owner label; null when neither names one or they conflict. */
 export function parent(agent: { readonly labels?: AgentLabels; readonly parentAgentId?: unknown }): string | null {
-  return (typeof agent.parentAgentId === "string" ? agent.parentAgentId : null) ?? agent.labels?.["paseo.parent-agent-id"] ?? null;
+  const binding = parentBinding(agent);
+  return binding.status === "ok" ? binding.parent : null;
 }

@@ -1,0 +1,450 @@
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, posix } from "node:path";
+import { parseDocument } from "yaml";
+import { z } from "zod";
+import { parentBinding } from "./labels";
+import {
+  requiresConsequentialDecisionText, stableJson, type DecisionExplanation, type PermissionRequestLike,
+} from "../shared/session-questions";
+
+
+const MAX_GOAL_BYTES = 64 * 1024;
+const MAX_GOALS = 16;
+const MAX_STEPS = 24;
+const MAX_USES = 32;
+const PROVIDER = "opencode";
+
+const key = z.string().min(1).max(400);
+const goalId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/);
+const revision = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/);
+const reference = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
+const summary = z.string().min(1).max(240).refine(
+  (value) => !/[\u0000-\u001f\u007f]/.test(value),
+  "summary must be one line",
+).refine(
+  (value) => value.trim().split(/\s+/).length <= 8,
+  "summary must be a short sentence of at most eight words",
+);
+
+/** Future scopes accept only canonical absolute paths without wildcard or ambiguous segments. */
+function canonicalAbsolutePath(value: string): boolean {
+  if (!isAbsolute(value) || value.startsWith("//") || value.length < 2 || value.endsWith("/")) return false;
+  if (/[\u0000-\u001f\u007f*?[\]{}<>|"`\\]/.test(value)) return false;
+  const parts = value.split("/").slice(1);
+  if (parts.some((part) => part.length === 0 || part === "." || part === "..")) return false;
+  return posix.normalize(value) === value;
+}
+
+/** The exact read target must exist as a regular file and resolve to its own declared path. */
+function trustedScopeFile(path: string): boolean {
+  if (!canonicalAbsolutePath(path)) return false;
+  try {
+    const info = lstatSync(path);
+    if (!info.isFile() || info.isSymbolicLink()) return false;
+    return realpathSync(path) === path;
+  } catch {
+    return false;
+  }
+}
+
+const filePath = z.string().min(1).max(1000).refine(canonicalAbsolutePath, "resource path must be an exact canonical absolute path");
+const cwd = z.string().min(1).max(1000).refine(canonicalAbsolutePath, "cwd must be a canonical absolute path");
+const parentAgentId = z.string().min(1).max(400).nullable();
+
+const actorSchema = z.object({
+  serverId: key,
+  projectId: key,
+  workspaceId: key,
+  agentId: key,
+  provider: z.literal(PROVIDER),
+  sessionId: key,
+  cwd,
+  parentAgentId,
+}).strict();
+
+const stepSchema = z.object({
+  operation: z.literal("read"),
+  resource: z.object({ kind: z.literal("file"), path: filePath }).strict(),
+  action: z.literal("allow_once"),
+  maxUses: z.number().int().min(1).max(MAX_USES),
+}).strict();
+
+const routeSchema = z.object({
+  executor: actorSchema,
+  reference,
+}).strict();
+
+const goalSchema = z.object({
+  id: goalId,
+  revision,
+  state: z.enum(["active", "completed", "revoked"]),
+  summary,
+  actor: actorSchema,
+  expiresAt: z.iso.datetime(),
+  maxSteps: z.number().int().min(1).max(MAX_STEPS),
+  steps: z.array(stepSchema).min(1).max(MAX_STEPS),
+  route: routeSchema.optional(),
+}).strict();
+
+const documentSchema = z.object({
+  version: z.literal(1),
+  enabled: z.boolean(),
+  goals: z.array(goalSchema).max(MAX_GOALS),
+}).strict();
+
+export type ScopedGoalActor = z.infer<typeof actorSchema>;
+export type ScopedGoalStep = z.infer<typeof stepSchema>;
+export type ScopedGoalPolicy = z.infer<typeof goalSchema>;
+export type ScopedGoal = ScopedGoalPolicy & { read: true; ruleId: string; stepKeys: readonly string[] };
+export type ScopedGoalRead = {
+  readonly status: "absent" | "disabled" | "invalid" | "expired" | "ended" | "enabled";
+  readonly goals: readonly ScopedGoal[];
+};
+
+/** The operator-owned scoped goal policy file beside the exact pin file. */
+export function scopedGoalPolicyFile(home: string): string {
+  return join(realpathSync(home), "plugin-config", "kontor", "scoped-permission-goals.json");
+}
+
+const owner = (info: ReturnType<typeof fstatSync>, mask: number) =>
+  info.uid === process.getuid?.() && (Number(info.mode) & mask) === 0;
+
+const hash = (value: unknown) => createHash("sha256").update(stableJson(value)).digest("hex");
+
+export function goalRuleId(goal: ScopedGoalPolicy): string {
+  return hash(goal);
+}
+
+export function goalStepKey(goal: ScopedGoalPolicy, step: ScopedGoalStep): string {
+  return hash([goal.id, goal.revision, step.operation, step.resource, step.action]);
+}
+
+/** The exact typed request surface this recovery understands; every other shape is declined. */
+const supportedActionSchema = z.object({
+  id: key,
+  label: z.string(),
+  behavior: z.enum(["allow", "deny"]),
+  variant: z.enum(["primary", "secondary", "danger"]).optional(),
+  intent: z.string().optional(),
+}).strict();
+
+const toolContextSchema = z.object({ messageID: key, callID: key }).strict();
+const emptyMetadataSchema = z.object({}).strict();
+
+// Paseo's live v1 OpenCode read projection carries the exact resource in input.patterns
+// and repeats it, with the tool provenance, in detail.input. Both are checked together.
+// Arbitrary metadata/options and alternate target fields are not accepted.
+const providerReadInputSchema = z.object({
+  patterns: z.array(filePath).length(1),
+  metadata: emptyMetadataSchema,
+  tool: toolContextSchema,
+}).strict();
+const providerReadDetailSchema = z.object({
+  type: z.literal("unknown"),
+  input: z.object({
+    permission: z.literal("read"),
+    patterns: z.array(filePath).length(1),
+    metadata: emptyMetadataSchema,
+    tool: toolContextSchema,
+  }).strict(),
+  output: z.null(),
+}).strict();
+const providerReadRequestSchema = z.object({
+  id: key,
+  provider: z.literal(PROVIDER),
+  kind: z.literal("tool"),
+  name: z.literal("read"),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  input: providerReadInputSchema,
+  detail: providerReadDetailSchema,
+  actions: z.array(supportedActionSchema).min(1).max(32),
+}).strict();
+
+export type ParsedGoalRequest = {
+  readonly request: PermissionRequestLike & { readonly id: string; readonly provider: string };
+  readonly resource: string;
+  readonly fullHash: string;
+  readonly shape: "provider-v1";
+};
+
+function validActions(actions: readonly z.infer<typeof supportedActionSchema>[]): boolean {
+  const seen = new Set<string>();
+  for (const action of actions) {
+    if (seen.has(action.id)) return false;
+    seen.add(action.id);
+    if (action.id === "allow_once") {
+      if (action.behavior !== "allow" || action.variant === "danger" || action.intent !== undefined) return false;
+    } else if (action.id === "allow_always") {
+      if (action.behavior !== "allow") return false;
+    } else if (action.id === "deny") {
+      if (action.behavior !== "deny") return false;
+    } else {
+      return false;
+    }
+  }
+  return actions.filter((action) => action.id === "allow_once").length === 1;
+}
+
+/**
+ * Validate the whole provider request surface, not only the v1 pin digest.
+ * Unknown fields, another provider, a non-read tool, a V2 action vocabulary,
+ * arbitrary metadata/options, alternate targets, or a lossy/mismatched
+ * resource are declined for goal recovery. Existing exact operator pins keep
+ * their v1 rule.
+ */
+export function parseGoalRequest(request: PermissionRequestLike & { id?: unknown; provider?: unknown }): ParsedGoalRequest | null {
+  const parsed = providerReadRequestSchema.safeParse(request);
+  if (!parsed.success) return null;
+  const data = parsed.data;
+  const resource = data.input.patterns[0]!;
+  if (stableJson(data.detail.input.patterns) !== stableJson(data.input.patterns) ||
+      stableJson(data.detail.input.metadata) !== stableJson(data.input.metadata) ||
+      stableJson(data.detail.input.tool) !== stableJson(data.input.tool)) return null;
+  if (data.description !== undefined && data.description !== `Scope: ${resource}`) return null;
+  if (!validActions(data.actions)) return null;
+  // V2's once/always/reject ids never reach here. The whole typed surface is pinned.
+  const fullHash = hash(data);
+  return { request: data as ParsedGoalRequest["request"], resource, fullHash, shape: "provider-v1" };
+}
+
+export function requestMatchesGoalStep(goal: ScopedGoalPolicy, step: ScopedGoalStep, parsed: ParsedGoalRequest): boolean {
+  return step.operation === "read" && step.action === "allow_once" &&
+    step.resource.kind === "file" && step.resource.path === parsed.resource &&
+    parsed.request.name === step.operation;
+}
+
+/** Read the operator-owned goal policy with the same private-file discipline as the pin file. */
+export function readScopedGoalPolicies(file: string, now = Date.now()): ScopedGoalRead {
+  const empty = (status: ScopedGoalRead["status"]): ScopedGoalRead => ({ status, goals: [] });
+  if (!isAbsolute(file)) return empty("invalid");
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    return empty((error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "invalid");
+  }
+  try {
+    let raw: string;
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.nlink !== 1 || !owner(info, 0o077) || info.size > MAX_GOAL_BYTES) return empty("invalid");
+      const bytes = Buffer.alloc(MAX_GOAL_BYTES + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        const read = readSync(fd, bytes, length, bytes.length - length, null);
+        if (read === 0) break;
+        length += read;
+      }
+      if (length !== info.size || length > MAX_GOAL_BYTES) return empty("invalid");
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length));
+    } finally {
+      closeSync(fd);
+    }
+    const document = documentSchema.parse(JSON.parse(raw));
+    if (parseDocument(raw).errors.length) return empty("invalid");
+    if (!document.enabled || document.goals.length === 0) return empty("disabled");
+
+    const unique = new Map<string, ScopedGoal>();
+    for (const goal of document.goals) {
+      if (!Number.isFinite(Date.parse(goal.expiresAt))) return empty("invalid");
+      if (goal.steps.some((step) => step.maxUses > goal.maxSteps)) return empty("invalid");
+      if (goal.steps.some((step) => !trustedScopeFile(step.resource.path))) return empty("invalid");
+      const stepKeys = new Set<string>();
+      for (const step of goal.steps) {
+        const stepKey = goalStepKey(goal, step);
+        if (stepKeys.has(stepKey)) return empty("invalid");
+        stepKeys.add(stepKey);
+      }
+      if (unique.has(goal.id)) return empty("invalid");
+      const ruleId = goalRuleId(goal);
+      unique.set(goal.id, { ...goal, read: true, ruleId, stepKeys: [...stepKeys] });
+    }
+    const all = [...unique.values()];
+    const active = all.filter((goal) => goal.state === "active" && Date.parse(goal.expiresAt) > now);
+    if (active.length) return { status: "enabled", goals: active };
+    if (all.some((goal) => goal.state === "revoked" || goal.state === "completed")) return empty("ended");
+    return empty("expired");
+  } catch {
+    return empty("invalid");
+  }
+}
+
+/** Read from the private plugin config folder, refusing links and directories another user can write. */
+export function readScopedGoalPoliciesAtHome(home: string, now = Date.now()): ScopedGoalRead {
+  const invalid = { status: "invalid" as const, goals: [] };
+  try {
+    if (!isAbsolute(home)) return invalid;
+    const homeInfo = lstatSync(home);
+    if (!homeInfo.isDirectory() || homeInfo.isSymbolicLink() || !owner(homeInfo, 0o022)) return invalid;
+    const root = realpathSync(home);
+    const rootInfo = lstatSync(root);
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink() || !owner(rootInfo, 0o022)) return invalid;
+    const file = join(root, "plugin-config", "kontor", "scoped-permission-goals.json");
+    for (const path of [join(root, "plugin-config"), dirname(file)]) {
+      try {
+        const info = lstatSync(path);
+        if (!info.isDirectory() || info.isSymbolicLink() || !owner(info, 0o022)) return invalid;
+      } catch (error) {
+        return { status: (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "invalid", goals: [] };
+      }
+    }
+    return readScopedGoalPolicies(file, now);
+  } catch {
+    return invalid;
+  }
+}
+
+export type TrustedDecisionContext = {
+  readonly activeGoal?: boolean;
+  readonly goalSummary?: string | null;
+  /** Full canonical paths declared by the operator in the active goal policy. */
+  readonly trustedPaths?: readonly string[] | null;
+};
+
+function cleanGoalSummary(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  const words = cleaned.split(" ");
+  const clipped = words.slice(0, 8).join(" ");
+  return `${clipped.replace(/[.!?]+$/, "")}.`;
+}
+
+function trustedFileLabel(path: string): string | null {
+  if (!canonicalAbsolutePath(path)) return null;
+  const leaf = basename(path);
+  return /^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$/.test(leaf) && !/^\.+$/.test(leaf) ? leaf : null;
+}
+
+function structuredDeleteTarget(request: PermissionRequestLike): string | null {
+  if (request.kind !== "tool") return null;
+  const input = request.input as { filePath?: unknown; path?: unknown; patterns?: unknown } | undefined;
+  const detail = (request as { detail?: unknown }).detail as {
+    filePath?: unknown; path?: unknown; input?: { patterns?: unknown };
+  } | undefined;
+  const candidates: string[] = [];
+  let ambiguous = false;
+  const addPatterns = (value: unknown) => {
+    if (value === undefined) return;
+    if (!Array.isArray(value) || value.length !== 1 || typeof value[0] !== "string") {
+      ambiguous = true;
+      return;
+    }
+    candidates.push(value[0]);
+  };
+  addPatterns(input?.patterns);
+  addPatterns(detail?.input?.patterns);
+  for (const value of [input?.filePath, input?.path, detail?.filePath, detail?.path]) {
+    if (value !== undefined) {
+      if (typeof value === "string") candidates.push(value);
+      else ambiguous = true;
+    }
+  }
+  if (ambiguous || candidates.length === 0) return null;
+  const unique = new Set(candidates);
+  if (unique.size !== 1) return null;
+  const target = candidates[0]!;
+  return canonicalAbsolutePath(target) ? target : null;
+}
+
+function decisionShape(request: PermissionRequestLike, trustedPaths: readonly string[]): {
+  readonly act: string;
+  readonly data: string;
+  readonly subject: string;
+} {
+  if (request.name === "delete" || request.name === "remove") {
+    const target = structuredDeleteTarget(request);
+    const matched = target === null ? undefined : trustedPaths.find((path) => path === target);
+    const label = matched === undefined ? null : trustedFileLabel(matched);
+    if (label) {
+      const named = `the file "${label}"`;
+      return { act: `remove ${named}`, data: "that file and its contents", subject: named };
+    }
+    return { act: "remove an item whose identity is not known", data: "existing data", subject: "the item" };
+  }
+  return { act: "change an existing file in this task's workspace", data: "files or settings", subject: "the file" };
+}
+
+/**
+ * Build one self-contained plain-language explanation for a genuinely
+ * consequential file change or deletion. It uses only the trusted operation
+ * category, an exact deletion target when it matches an operator-declared
+ * path, and operator-owned goal evidence; it never repeats provider command
+ * text, request input, or untrusted title/label prose.
+ */
+export function explainPermissionDecision(
+  request: PermissionRequestLike,
+  options: TrustedDecisionContext = {},
+): DecisionExplanation | null {
+  if (!requiresConsequentialDecisionText(request)) return null;
+  const trustedPaths = [...new Set((options.trustedPaths ?? [])
+    .filter((path) => canonicalAbsolutePath(path)))].slice(0, 4);
+  const files = [...new Set(trustedPaths
+    .map((path) => trustedFileLabel(path))
+    .filter((value): value is string => value !== null))].slice(0, 2);
+  const shape = decisionShape(request, trustedPaths);
+  const goal = cleanGoalSummary(options.goalSummary);
+  const activeGoal = options.activeGoal ?? (goal !== null || files.length > 0);
+  const goalSentence = goal ?? (activeGoal ? "An approved goal covers this session but not this step." : "No approved goal note covers this request.");
+  const cause = activeGoal
+    ? "The request does not say why it was paused; it is outside the approved read-only scope."
+    : "The request does not say why it was paused; no approved plan covers it.";
+  const evidence = files.length
+    ? `The approved steps only allow reading ${files.length === 1 ? files[0] : `${files.slice(0, -1).join(", ")} and ${files.at(-1)}`}.`
+    : activeGoal ? "The approved steps do not cover this request." : "No approved read-only step covers this request.";
+  const message = [
+    goalSentence,
+    `This step would ${shape.act}.`,
+    cause,
+    `Approving could change or lose ${shape.data}.`,
+    `Waiting keeps ${shape.subject} safe and other work continues.`,
+    "Others may still need it.",
+    evidence,
+    "I cannot confirm who still needs it, who owns it, or whether a backup exists.",
+    `I recommend keeping ${shape.subject} unchanged and preparing a safer alternative to protect existing data.`,
+    `Should I leave ${shape.subject} unchanged while a safer alternative is prepared?`,
+  ].join(" ");
+  return { message };
+}
+
+export type AgentGoalEvidence = {
+  readonly activeGoal: boolean;
+  readonly goalSummary: string | null;
+  readonly trustedPaths: readonly string[];
+};
+
+/** Trusted goal summary and approved read targets for the exact native session, if any. */
+export function goalEvidenceForAgent(goals: readonly ScopedGoal[], agent: {
+  readonly id: string;
+  readonly workspaceId?: string | null;
+  readonly provider?: string;
+  readonly parentAgentId?: unknown;
+  readonly labels?: Record<string, string> | null;
+  readonly persistence?: { readonly provider?: string; readonly sessionId?: string | null } | null;
+  readonly runtimeInfo?: { readonly provider?: string; readonly sessionId?: string | null } | null;
+}): AgentGoalEvidence {
+  const persistenceSession = agent.persistence?.provider === PROVIDER ? agent.persistence.sessionId : null;
+  const runtimeSession = agent.runtimeInfo?.provider === PROVIDER ? agent.runtimeInfo.sessionId : null;
+  const sessionId = persistenceSession ?? runtimeSession;
+  if (agent.provider !== PROVIDER || !sessionId) return { activeGoal: false, goalSummary: null, trustedPaths: [] };
+  const binding = parentBinding(agent);
+  if (binding.status === "conflict") return { activeGoal: false, goalSummary: null, trustedPaths: [] };
+  const matches = goals.filter((goal) =>
+    goal.actor.agentId === agent.id && goal.actor.workspaceId === agent.workspaceId &&
+    goal.actor.provider === PROVIDER && goal.actor.sessionId === sessionId &&
+    goal.actor.parentAgentId === binding.parent);
+  if (matches.length === 0) return { activeGoal: false, goalSummary: null, trustedPaths: [] };
+  const summaries = [...new Set(matches.map((goal) => goal.summary))];
+  const paths = [...new Set(matches.flatMap((goal) => goal.steps.map((step) => step.resource.path)))].slice(0, 4);
+  return {
+    activeGoal: true,
+    goalSummary: summaries.length === 1 ? summaries[0]! : null,
+    trustedPaths: paths,
+  };
+}
+
+export const GOAL_POLICY_PATH = "plugin-config/kontor/scoped-permission-goals.json";
+export const GOAL_POLICY_VERSION = 1;
+export const GOAL_POLICY_PROVIDER = PROVIDER;

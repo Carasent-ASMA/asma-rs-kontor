@@ -1,9 +1,13 @@
 import type { PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { dirname } from "node:path";
 import {
   acceptPendingQuestions, readPendingQuestions, recommendPermission, questionRequestHash, type AcceptQuestionsInput, type AcceptQuestionsItem,
   type PendingQuestions, type PermissionRequestLike, type SessionQuestionItem, type SessionQuestionResult,
 } from "../shared/session-questions";
+import { readConfig } from "./config";
+import { explainPermissionDecision, goalEvidenceForAgent, readScopedGoalPoliciesAtHome, type ScopedGoal, type ScopedGoalRead } from "./scoped-permission-goals";
+import { requiresOperatorDecision } from "../shared/session-questions";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 
@@ -46,23 +50,34 @@ async function liveAgents(client: SessionQuestionsClient): Promise<Agent[]> {
 }
 
 /** One review row per pending request. The recommendation and the hash come from the request content only. */
-export function pendingQuestionItems(agents: readonly Agent[]): SessionQuestionItem[] {
-  return agents.flatMap((agent) => (agent.pendingPermissions ?? []).map((request) => {
-    const recommendation = recommendPermission(request as PermissionRequestLike);
-    return {
-      agentId: agent.id,
-      agentTitle: agent.title?.trim() || agent.id,
-      agentStatus: agent.status,
-      requestId: request.id,
-      kind: request.kind,
-      title: request.title?.trim() || request.name?.trim() || request.kind,
-      label: recommendation.label,
-      response: recommendation.response,
-      hash: questionRequestHash(request as PermissionRequestLike),
-      supported: recommendation.supported,
-      reason: recommendation.reason,
-    };
-  }));
+export function pendingQuestionItems(
+  agents: readonly Agent[],
+  context: { readonly goals?: readonly ScopedGoal[] } = {},
+): SessionQuestionItem[] {
+  return agents.flatMap((agent) => {
+    const goalEvidence = goalEvidenceForAgent(context.goals ?? [], agent);
+    return (agent.pendingPermissions ?? []).map((request) => {
+      const recommendation = recommendPermission(request as PermissionRequestLike);
+      const decision = explainPermissionDecision(request as PermissionRequestLike, goalEvidence);
+      const title = requiresOperatorDecision(request as PermissionRequestLike)
+        ? "A permission request that needs your decision"
+        : request.title?.trim() || request.name?.trim() || request.kind;
+      return {
+        agentId: agent.id,
+        agentTitle: agent.title?.trim() || agent.id,
+        agentStatus: agent.status,
+        requestId: request.id,
+        kind: request.kind,
+        title,
+        label: recommendation.label,
+        response: recommendation.response,
+        hash: questionRequestHash(request as PermissionRequestLike),
+        supported: recommendation.supported,
+        reason: recommendation.reason,
+        ...(decision ? { decision } : {}),
+      };
+    });
+  });
 }
 
 export type SessionQuestionsOptions = {
@@ -73,6 +88,8 @@ export type SessionQuestionsOptions = {
   readonly now?: () => number;
   /** Pins whose earlier answer was not confirmed; this worker never sends one of them again. */
   readonly uncertain?: Set<string>;
+  /** Read the operator-owned scoped goal policy for a human-readable goal summary only. */
+  readonly readGoals?: () => ScopedGoalRead;
 };
 
 const defaultWait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -156,7 +173,13 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
 
   return {
     async read(): Promise<PendingQuestions> {
-      return { items: pendingQuestionItems(await liveAgents(client)) };
+      let goals: readonly ScopedGoal[] = [];
+      try {
+        goals = options.readGoals?.().goals ?? [];
+      } catch {
+        goals = [];
+      }
+      return { items: pendingQuestionItems(await liveAgents(client), { goals }) };
     },
     async accept(input: AcceptQuestionsInput): Promise<{ results: SessionQuestionResult[] }> {
       const seen = new Set<string>();
@@ -176,6 +199,8 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
 
 export function contributeSessionQuestions(server: PluginServerContext) {
   const uncertain = new Set<string>();
-  server.handle(readPendingQuestions, (_input, { paseo }) => createSessionQuestionsService(paseo, { uncertain }).read());
-  server.handle(acceptPendingQuestions, (input, { paseo }) => createSessionQuestionsService(paseo, { uncertain }).accept(input));
+  const home = dirname(readConfig().paseoWorktreesRoot);
+  const readGoals = (): ScopedGoalRead => readScopedGoalPoliciesAtHome(home, Date.now());
+  server.handle(readPendingQuestions, (_input, { paseo }) => createSessionQuestionsService(paseo, { uncertain, readGoals }).read());
+  server.handle(acceptPendingQuestions, (input, { paseo }) => createSessionQuestionsService(paseo, { uncertain, readGoals }).accept(input));
 }

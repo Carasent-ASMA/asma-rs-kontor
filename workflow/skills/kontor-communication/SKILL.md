@@ -86,6 +86,36 @@ status documents and READMEs use the project's authoring skills.
 | Sync failure or recovery | What succeeded, the intended state and pending destination, effect/evidence link, and retry/recovery owner. One update when the situation materially changes. |
 | Handoff | Current result, exact artifact/evidence and the receiving owner's next action. Put the full history in the linked record. |
 
+### Real operator decisions
+
+Continue routine retries and review rounds under existing authority; do not
+ask the operator about routine progress. Before asking about a destructive
+change, assess actual usage, references, ownership and backup; pursue
+reversible alternatives first, and never assume old or unobserved data is
+disposable.
+
+When a human decision is truly needed, write for someone who has no prior
+context. Use plain everyday English. Say what goal is being pursued and which
+item is affected, what is wrong and why (say when the cause is unknown), what
+could happen if they act or wait, why it matters, what the evidence shows about
+current use and recovery or what remains unverified, the safest recommended
+action and why, and end with one concrete question. State the safe default:
+preserve existing or uncertain data and keep unrelated work going. Never use
+raw commands, stack traces, identifiers as the only context, untrusted content
+or secret values. Ask once for the same unchanged decision. Do not turn a
+routine retry or review round into an operator question.
+
+**Example:** "The goal is to finish cleaning up the old import folder for the
+review. The affected item is the `draft-exports` folder in the `example-service`
+workspace. A step wants to remove it, but the request does not show whether
+this task created it and it may be a copy of existing files. This check also
+does not prove why the platform paused the step. If you approve, files could be
+permanently lost. If you wait, the folder stays as it is and unrelated work can
+continue. Nothing here confirms who uses the folder or whether a backup
+exists, and its age does not prove it is safe to delete. Recommended: keep the
+folder and first make a copy you can restore. Safe default: preserve the data.
+Approve removing the folder now, or keep it and prepare a copy you can restore?"
+
 Aim for one short paragraph or up to five brief bullets. Routine updates
 normally fit within 80 words; a finding normally fits within 120. These are
 editing targets, not permission to hide evidence or omit blockers. If more is

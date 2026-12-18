@@ -286,6 +286,10 @@ export function SessionQuestionsSheet({ questions, colors }: {
           <Text style={muted}>{`${item.kind} · ${item.title}`}</Text>
           <Text style={{ color: item.supported ? colors.foreground : colors.statusWarning, fontSize: 12, lineHeight: 17 }}>{item.supported ? item.label : "Needs the operator"}</Text>
           {!item.supported && item.reason ? <Text style={muted}>{item.reason}</Text> : null}
+          {item.decision ? <View testID={`session-question-decision-${item.requestId}`} style={{ gap: 3, paddingTop: 4 }}>
+            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>What you need to decide</Text>
+            <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 18 }}>{item.decision.message}</Text>
+          </View> : null}
           {result ? <Text role="status" style={{ color: result.outcome === "answered" ? colors.statusSuccess : result.outcome === "already-answered" ? colors.foregroundMuted : colors.statusWarning, fontSize: 12, lineHeight: 17 }}>
             {`${QUESTION_OUTCOME_LABELS[result.outcome]}${result.message ? ` · ${result.message}` : ""}`}
           </Text> : null}
