@@ -396,7 +396,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const [bulkOpen, setBulkOpen] = useState<false | "review" | "run">(false);
   const ops = useSessionOperations({ hostId, online: hostStatus === "online", colors, compact, entries, opened,
     newLead: (source, revision) => startNew({ entry: source, summary: revision }), onOpenTakeover, onTakeoverStart: () => selection.clear() });
-  const totals = useUsageTotals(ops.totals, rows.map((entry) => entry.id), usageTotalsRevision(hostId, rows));
+  const totals = useUsageTotals(ops.totals, rows.map((entry) => entry.id), usageTotalsRevision(hostId, rows),
+    { paused: mode === "new", coalesceMs: 300 });
   const seats = selection.selected.flatMap((id) => entries.filter((entry) => entry.id === id));
   const takeover = ops.takeover(seats);
   const complete = directory.status === "ready" && directory.inventoryComplete === true;
