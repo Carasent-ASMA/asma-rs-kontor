@@ -20,6 +20,8 @@ import * as readSources from "../server/read-sources";
 import * as teamsAdapter from "../server/teams-source-adapter";
 import { createStateRoot, createSessionCreateService, SCOPE_LABEL_RULE, personaVersion, reissuePersona, type JiraSearch } from "../server/session-create";
 import { createPromotionService } from "../server/session-promotion";
+import { builtinCatalog, resolveSessionPrompts, type PromptCatalog } from "../server/session-prompts";
+import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import { contributeSessionSwitch } from "../server/session-switch";
 import { contributeSessionRename } from "../server/session-rename";
 import { switchProvider } from "../shared/session-switch";
@@ -2161,7 +2163,8 @@ describe("PR506 review rework", () => {
     expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
     const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
     expect(successor.title).toBe(title);
-    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true) });
+    expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true),
+      "persona.revision": builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision });
     const config = h.effects.create[0]!.config as { systemPrompt?: string };
     expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
     expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
@@ -2173,6 +2176,37 @@ describe("PR506 review rework", () => {
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(h.agents.get(predecessor.id)!.archivedAt).not.toBeNull();
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  it.each(["active", "default", "unknown"] as const)("reissues exactly the pinned %s revision, its messages included, when two revisions differ only in messages", async (pinned) => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin;
+    const current = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML.replace("Handoff summary from the source session", "Messages-only handoff"));
+    expect(current.templates).toEqual(builtin.templates);
+    const catalog: PromptCatalog = { builtin, current, projectKey: "EXM", active: null, problem: null, known: [builtin, current] };
+    const pin = pinned === "active" ? current.revision : pinned === "default" ? builtin.revision : "f".repeat(64);
+    const requestId = "0f1e2d3c-4b5a-4968-8776-655443322112", title = "LSA • ASMA-100 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true), "persona.revision": pin, "create.request": requestId } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
+    const reader = vi.fn(async () => catalog);
+    h.deps.prompts = reader;
+    h.deps.create = { ...h.deps.create, record: async () => ({
+      request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: predecessor.labels!, provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" },
+      outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Verified", differences: [], persona: "supported", checkedAt: "2026-10-25T08:00:00Z" },
+    }) };
+    const review = await h.ready();
+    expect(reader).toHaveBeenCalledWith(WORKSPACE.projectId);
+    if (pinned === "unknown") {
+      expect(review).toMatchObject({ state: "refused", message: expect.stringContaining("not a revision this project can reissue") });
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+      return;
+    }
+    expect(review.state, review.message).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    expect(successor.labels).toMatchObject({ persona: personaVersion("lsa-bound", true), "persona.revision": pin });
+    const sent = String(h.effects.create[0]!.prompt);
+    expect(sent).toContain(pinned === "active" ? "Messages-only handoff" : "Handoff summary from the source session");
+    expect(sent).not.toContain(pinned === "active" ? "Handoff summary from the source session" : "Messages-only handoff");
   });
 
   it.each([
@@ -3677,12 +3711,16 @@ describe("created and promoted lead refresh under supported takeover", () => {
   async function asPriorHostAdamSuccessor(first: FirstAdam, persona = PRIOR_ASMA_9520_ADHOC) {
     const successorId = first.successor.id, requestId = first.firstReview.successor!.requestId;
     const successor = first.h.agents.get(successorId)!;
-    first.h.agents.set(successorId, { ...successor, labels: { ...successor.labels, persona } });
+    // A prior host wrote only the persona label: no session-prompts revision pin.
+    const { "persona.revision": _pin, ...priorLabels } = successor.labels ?? {};
+    first.h.agents.set(successorId, { ...successor, labels: { ...priorLabels, persona } });
     await patchJsonFile(join(first.h.createRoot, `${requestId}.json`), (value) => {
       value.request.labels.persona = persona;
+      delete value.request.labels["persona.revision"];
     });
     await patchJsonFile(chainReviewPath(first), (value) => {
       value.pinned.spec.labels.persona = persona;
+      delete value.pinned.spec.labels["persona.revision"];
       if (value.review.successor) value.review.successor.persona = persona;
       value.review.digest = hash(JSON.stringify([value.nonce, value.review.reviewId, value.review.revision, value.review.agentId, value.pinned]));
     });

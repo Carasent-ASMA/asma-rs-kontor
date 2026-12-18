@@ -143,6 +143,25 @@ describe("New lead default", () => {
     expect(draft).toMatchObject({ provider: null, model: null, problem: `Codex default unknown: ${why}. Choose a model for this lead.` });
   });
 
+  it("starts on the project's configured lead default, while a saved operator default still wins", () => {
+    const project = { ...OPTIONS, leadDefault: { provider: "claude", model: null } };
+    expect(resolveDraft(project, { topic: "Route review" })).toMatchObject({ provider: { id: "claude" }, model: { id: "claude-opus-5-5" }, effort: { id: "max" }, problem: null,
+      codex: { provider: "claude", model: "claude-opus-5-5", effort: "max" } });
+    expect(resolveDraft({ ...OPTIONS, leadDefault: { provider: "codex", model: "gpt-6.1-sol" } }, { topic: "Route review" })).toMatchObject({ model: { id: "gpt-6.1-sol" }, effort: { id: "high" } });
+    const saved = { provider: "codex", model: "gpt-6.1-sol", effort: "xhigh" };
+    expect(resolveDraft(project, { topic: "Route review" }, saved)).toMatchObject({ model: { id: "gpt-6.1-sol" }, lead: { saved: true } });
+    expect(resolveDraft(project, { topic: "Route review" }, { ...saved, model: "gpt-5-retired" }).defaultNote)
+      .toBe("The saved new-lead default gpt-5-retired is not offered here now, so this lead starts on the Project default.");
+    expect(resolveDraft({ ...OPTIONS, leadDefault: { provider: "claude", model: "claude-gone" } }, { topic: "Route review" }))
+      .toMatchObject({ provider: null, model: null, problem: "Project default unknown: Claude does not offer claude-gone here. Choose a model for this lead." });
+  });
+
+  it("names the project's lead default on the form", async () => {
+    const f = mount(NewLsaForm, formProps({ options: { status: "ready", options: { ...OPTIONS, leadDefault: { provider: "claude", model: null } } } }));
+    await settle(); f.render();
+    expect(byTestId(f.tree, "kontor-new-lead-model-tag")?.props.children).toBe("Project default");
+  });
+
   it("never takes a provider's first model as its default", () => {
     expect(resolveDraft(OPTIONS, { topic: "Route review", provider: "opencode" })).toMatchObject({ model: null, problem: "OpenCode flags no default model. Choose a model for this lead." });
   });

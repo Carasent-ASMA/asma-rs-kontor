@@ -87,7 +87,7 @@ function SwitchSheet({ source, colors, compact, onDone, onSwitched }: { source: 
   const vendors = options && typeof options === "object" ? options.providers.filter((entry) => entry.id !== source.provider) : [];
   return <Modal title="Switch model" open onOpenChange={(open) => { if (!open) dismiss(); }}>
     <Modal.Content scrollable={false} contentContainerStyle={{ padding: 8, gap: 8 }}>
-      {!choice ? (options && typeof options === "object" ? <ModelPicker colors={colors} compact={compact} providers={vendors} projectId={options.catalogProjectId} value={null} codex={codexDefault(vendors)}
+      {!choice ? (options && typeof options === "object" ? <ModelPicker colors={colors} compact={compact} providers={vendors} projectId={options.catalogProjectId} value={null} codex={codexDefault(vendors, options.leadDefault)}
         subtitle={`In ${source.title}`} permissions={{ inherited: source.mode ?? null, provider: source.provider }} modeChoice={{ source: source.provider, mode: source.mode ?? null }}
         note="Keeps this session, title and history · Defaults stay unchanged."
         action={(alias) => `Continue${alias ? ` with ${alias}` : ""}`} onUse={setChoice} onCancel={dismiss} />
@@ -183,7 +183,7 @@ function TakeoverPicker({ seats, disclosures, colors, compact, onUse, onCancel }
   // Several seats keep their own per-seat refusals and current behaviour.
   return <Modal title={seat ? "Replace session" : "Take over"} open onOpenChange={(open) => { if (!open) onCancel(); }}>
     <Modal.Content scrollable={false} contentContainerStyle={{ padding: 8, gap: 8 }}>
-      {options && typeof options === "object" ? <ModelPicker colors={colors} compact={compact} providers={options.providers} projectId={options.catalogProjectId} value={null} codex={codexDefault(options.providers)}
+      {options && typeof options === "object" ? <ModelPicker colors={colors} compact={compact} providers={options.providers} projectId={options.catalogProjectId} value={null} codex={codexDefault(options.providers, options.leadDefault)}
         subtitle={count === 1 ? `For ${seats[0]!.title}` : `For ${count} selected seats`} permissions={seat ? { inherited: seat.mode ?? null, provider: seat.provider } : { seats: count }} modeChoice={seat ? { source: seat.provider, mode: seat.mode ?? null } : undefined}
         note={seat ? "Archives this session and starts a new one." : "Only this takeover · Defaults stay unchanged."} noteDetails={disclosures}
         action={(alias) => `${seat ? "Replace session" : `Take over ${count}`}${alias ? ` with ${alias}` : ""}`} onAuto={() => onUse(null)}

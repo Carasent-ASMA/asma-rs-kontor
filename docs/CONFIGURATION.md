@@ -127,6 +127,7 @@ until clean empty-state startup, project isolation and admission are qualified.
   orchestration/pr-desk.yml         PR desk policy: start budget, active-PR policy, silence windows, round limits
   tracker/*.yml                     tracker connection, field/workflow specs and credential references
   packs/*.yml                       team and profile overlay, committee presets and role prompts
+  packs/session-prompts.yml         Paseo session prompts, launch switches and lead default; plugin-activated
   forge/github-app.example.yml      committed GitHub App placeholder
   attention.yml                     optional attention policy
   attention.env                     placeholder sample for <state-root>/.env; never loaded here
@@ -190,6 +191,7 @@ effect.
 | --- | --- | --- | --- |
 | Bootstrap | folder selection, `host.yml`, state root, endpoints and ports, credential references | before daemon start | restart required for new placements; invalid input refuses start; active runs keep their frozen `resolved_route` snapshot |
 | Activated policy | fleet policy, orchestration bundle, Core Team roster, route qualification records, tracker specs, team/profile packs, committee presets | preview → publish → activate, bound by content hash | no live effect until activated; running work keeps its pins |
+| Plugin-activated | `packs/session-prompts.yml` (Paseo session prompts) | the plugin's preview → activate, per project, bound by content hash | no effect until activated; new sessions pin the revision; running sessions, takeovers and promotions keep theirs |
 | Startup-read | Selected folder's `quota-signals.yml`, `attention.yml` and `paseo-supervision.yml` (Paseo watchdog) | daemon start | validated then, invalid input refuses start |
 | Generated projection | a native-format file rendered from YAML | consumer read | never hand-edited; regenerate from its YAML source |
 | Test data | fixtures under `tests/fixtures/` | tests only | not deployment configuration |
@@ -732,6 +734,85 @@ cannot acquire authority from today's project selection. Qualifying those projec
 consumers needs a separate snapshot/recovery contract. Native consultation
 placement remains a later WP-08 checkpoint; selecting its pinned kind does not
 change its placement contract.
+
+### Session prompts (`packs/session-prompts.yml`)
+
+The Paseo plugin builds every Kontor lead session's role card from this file.
+It covers the LSA project chat, desk chat, ad hoc, ticket and epic launches,
+the TPM ticket and epic launches, and the handoff and bootstrap messages.
+
+- **Sections and variants.** Shared `sections` compose into one variant per
+  role and launch context.
+- **Switching a launch off.** A variant with `enabled: false` turns that
+  launch off for the project.
+- **Fleet seat.** The desk-chat variant may name a `fleet_slot`, which must be
+  an ad hoc LSA seat of the selected core team. One-tap chats then read that
+  seat's fleet binding.
+- **Lead default.** `lead_default: {provider, model?}` replaces the Codex
+  fallback for a new lead. An operator's saved New lead default still wins.
+
+Code still owns several things: which role and context pairs exist, the
+placeholders each launch may use, the persona label grammar, and the
+historical revisions it still recognises. The file grants no permission, scope
+or authority. Placeholders are filled from the verified launch, and fleet
+eligibility stays with the activated fleet policy.
+
+**Paseo-direct activation.** The plugin keeps per-project state under
+`<PASEO_HOME>/plugin-state/kontor/session-prompts-v1/`. Run these commands from
+a Kontor checkout:
+
+```sh
+node apps/paseo-plugin/scripts/install.mjs --config-dir "$CONFIG" --paseo-project <paseo project id>
+node apps/paseo-plugin/scripts/session-prompts.mjs preview --config-dir "$CONFIG"
+node apps/paseo-plugin/scripts/session-prompts.mjs activate --config-dir "$CONFIG" --revision <sha256> --expected-active <sha256|none>
+node apps/paseo-plugin/scripts/session-prompts.mjs status --config-dir "$CONFIG"
+node apps/paseo-plugin/scripts/session-prompts.mjs rollback --config-dir "$CONFIG" --revision <sha256|builtin> --expected-active <sha256>
+```
+
+- **`install.mjs`** is the one installation and upgrade entry point. It first
+  plans without writing, then runs the supported `paseo plugin install`, then
+  applies the plan. The
+  [plugin README](../apps/paseo-plugin/README.md#install-and-uninstall)
+  describes it in full.
+  - **Absent file.** It is created from the compiled-in default.
+  - **Shipped content.** The current default, or an unchanged earlier default
+    (refreshed to the current one), activates without review while no custom
+    revision is active.
+  - **Custom content.** It is never rewritten. It activates only with the
+    `--revision` that `preview` printed.
+  - **Bindings.** The named Paseo projects are bound to the folder's
+    `project.key`.
+  - Rerun it after each upgrade.
+- **`activate`** needs two values: the revision that `preview` printed and the
+  active revision you read. If either has changed since, it refuses.
+- **Bindings.** Each Paseo project is bound to exactly one project key. An
+  unbound Paseo project uses the compiled-in default. If a binding, pointer or
+  retained revision cannot be verified, new launches are refused in that
+  project only, and the refusal names the problem.
+- **Revision pins.** Every new session carries a `persona.revision` label
+  holding the full revision.
+  - Takeover and promotion reissue exactly that revision, including its
+    messages.
+  - A session without the label is reissued from the compiled-in default or a
+    recognised historical revision.
+  - Activation, rollback and `unbind` affect new sessions only.
+
+**Governed epics.** The `governed` entries hold the role prompts for kontord
+seats. `project-governed --revision <sha256>` writes them into the selected
+operational domain's `role_prompts`. You then publish and activate that domain
+through the existing bundle path. An existing governed epic keeps its domain
+pin.
+
+**Prompts that stay in code.** These are not configurable, for the reasons
+given:
+
+| Prompt | Why it stays in code |
+| --- | --- |
+| The saved-summary generator prompt | Code parses its output contract. |
+| The Kontor system-prompt line added by the plugin hook | It describes the plugin's own tool contract. |
+| Takeover binding context and prepared procedural brief | They are generated per takeover from verified records. |
+| Daemon role and application prompts | kontord owns them and versions them with its binary. |
+| `config/prompts/same-seat-recovery.md` and `config/prompts/seat-watchdog.md` | They are already files that their own consumers read. |
 
 ### The PR desk contract
 

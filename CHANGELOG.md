@@ -7,6 +7,36 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
+  --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
+  installs through `paseo plugin install`, then seeds, activates and binds the
+  project's `packs/session-prompts.yml`. Shipped content activates
+  automatically. Custom content is never rewritten and needs its reviewed
+  `--revision`. Running `paseo plugin install` alone leaves Paseo projects
+  unbound, and they use the compiled-in default (ASMA-9561).
+- The compiled-in default is project-neutral. Its ticket and epic role cards
+  say "Tracker duty" where they said "Jira duty". A project that needs its own
+  wording activates its own revision.
+
+### Added
+
+- Configurable Kontor sessions: `packs/session-prompts.yml` defines the Paseo
+  plugin's LSA and TPM role cards, handoff and bootstrap messages, per-launch
+  switches, the desk-chat fleet seat and the New lead default.
+  - Activation is per project and bound by content hash, with preview, status
+    and rollback, and needs no release.
+  - Each new session carries `persona.revision`. Takeover and promotion
+    reissue exactly that revision.
+  - The `governed` entries project into the operational domain's
+    `role_prompts` for kontord (ASMA-9561).
+
+### Fixed
+
+- A lead started from a ticket now gets the ticket role card instead of the
+  epic one (ASMA-9561).
+
 ## [0.3.0] - 2026-12-13
 
 ### Upgrade notes

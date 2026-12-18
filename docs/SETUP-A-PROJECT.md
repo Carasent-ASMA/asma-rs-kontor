@@ -569,6 +569,8 @@ The rules are:
   invalid YAML is refused by name.
 - The same selected YAML source serves Paseo-direct and Kontor-governed work.
   Setting up the direct option does not require `kontord`.
+- The Kontor Paseo plugin reads its session prompts from the same folder, in
+  `packs/session-prompts.yml`. §9.1 installs the plugin and activates them.
 - Relative config references (`fleet`, `core_team`, `project.team_pack`,
   `project.fleet`, `project.supervision`, `project.tracker.spec`,
   `project.pr_desk.settings`) resolve from the selected folder root.
@@ -829,6 +831,31 @@ and again after §10 creates the first plan. It checks:
 
 A failure names the file and the rule. Fix the source, re-render when a skill
 changed, and do not disable a check to get a pass.
+
+### 9.1 Install the Paseo plugin for this project
+
+Skip this step when the project does not use the Kontor Paseo plugin. Each
+desk's Paseo project id is the `projectId` that `paseo workspace ls --json`
+prints. One command installs the plugin and sets up the project's session
+prompts:
+
+```sh
+node "$PACK/apps/paseo-plugin/scripts/install.mjs" --config-dir "$CONFIG" --paseo-project <paseo project id>
+```
+
+It plans first and refuses before any effect. It then installs the plugin
+through `paseo plugin install`, and finally seeds, validates, activates and
+binds the project's prompts.
+
+- **Folders with shipped content.** A folder copied in §7.1 holds the shipped
+  default, and it activates without review. So does a folder that has no
+  `packs/session-prompts.yml`, because the command creates the file.
+- **Custom content.** A custom file activates only after review: run
+  `session-prompts.mjs preview` and pass the printed revision as `--revision`.
+- **Upgrades.** Rerun the same command after each plugin upgrade.
+
+Edits, rollback and governed projection are described in
+[Session prompts](CONFIGURATION.md#session-prompts-packssession-promptsyml).
 
 ## 10. The first Paseo-direct epic
 

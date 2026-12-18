@@ -22,8 +22,10 @@ const roster = z.object({ schema_version: z.literal(1), value: z.object({ seats:
 })) }) });
 
 /** Only the configured operator source can associate this project. Read the
- * activated bytes by hash. The local resolver still owns eligibility. */
-export async function chatFleet(projectId: string, config = readConfig(), sources = sourceCatalog()) {
+ * activated bytes by hash. The local resolver still owns eligibility. `slot`, from
+ * the project's session prompts, names which ad hoc LSA seat to read; it never
+ * widens eligibility. */
+export async function chatFleet(projectId: string, config = readConfig(), sources = sourceCatalog(), slot?: string) {
   const operator = sources.sources.find(entry => entry.id === "operator");
   if (!operator || !teamsSourceBindings(sources.sources).formats.operator ||
     operator.path !== join(config.stateRoot, "fleet.yml") || (operator.projectId && operator.projectId !== projectId))
@@ -35,8 +37,9 @@ export async function chatFleet(projectId: string, config = readConfig(), source
   if (snapshot.status !== "ready" || snapshot.data?.kind !== "fleet" || snapshot.data.schemaVersion !== 2) throw new Error("No verified fleet.");
   const bytes = await boundedRead(join(config.stateRoot, "core-team-history", active.core_team_revision_hash + ".json"));
   if (createHash("sha256").update(bytes).digest("hex") !== active.core_team_revision_hash) throw new Error("Roster digest changed.");
-  const seats = roster.parse(JSON.parse(bytes)).value.seats.filter(s => s.role.role_code === "LSA" && s.ad_hoc_allowed);
-  if (seats.length !== 1) throw new Error("No unique ad hoc LSA seat.");
+  const seats = roster.parse(JSON.parse(bytes)).value.seats.filter(s => s.role.role_code === "LSA" && s.ad_hoc_allowed
+    && (slot === undefined || s.role_slot_id === slot));
+  if (seats.length !== 1) throw new Error(slot === undefined ? "No unique ad hoc LSA seat." : `The configured seat ${slot} is not an ad hoc LSA seat of the active core team.`);
   const matches = snapshot.data.bindings.filter(b => b.groupKind === "leadership" && b.slotId === seats[0]!.role_slot_id && b.chainResolved && BINDING_KEY.test(b.reference));
   const binding = matches[0];
   if (matches.length !== 1 || !binding || binding.groupId !== active.core_team_revision_hash)
@@ -52,10 +55,14 @@ type RouteResult = { problem: string; profile?: ChatProfile } | {
 };
 export type ChatDefaults = () => Promise<NewLeadDefault | null>;
 
+/** Without a saved operator default, a one-tap chat starts on this provider's own catalog default. */
+export const LEAD_FALLBACK = { provider: "codex", model: null } as const;
+
 /** Never reassign a provider/account or translate permissions on a one-tap action.
- * An unrelated session's refusal is not a health observation for a new chat. */
+ * An unrelated session's refusal is not a health observation for a new chat.
+ * `fallback` is the project's configured lead default; a saved operator default still wins. */
 export async function chatRoute(client: CreateClient, cwd: string, input: CreateRequest, defaults: ChatDefaults,
-  fleet = chatFleet, run?: ResolverRun): Promise<RouteResult> {
+  fleet = chatFleet, run?: ResolverRun, fallback: { provider: string; model: string | null } = LEAD_FALLBACK): Promise<RouteResult> {
   const saved = await defaults();
   const config = await client.config.get();
   const overrides = config.config.providers;
@@ -74,7 +81,7 @@ export async function chatRoute(client: CreateClient, cwd: string, input: Create
   const model = provider.models.find(m => m.id === input.model);
   if (saved ? saved.provider !== input.provider || saved.model !== input.model || saved.effort !== input.effort ||
     !isDeepStrictEqual(saved.featureValues ?? {}, input.featureValues ?? {})
-    : input.provider !== "codex" || input.model !== provider.defaultModel || input.effort !== model?.defaultEffort || input.featureValues)
+    : input.provider !== fallback.provider || input.model !== (fallback.model ?? provider.defaultModel) || input.effort !== model?.defaultEffort || input.featureValues)
     return { problem: "The New lead default changed or is unconfirmed." };
   if (provider.available && model) {
     const problem = createChoiceProblem(providers, input);

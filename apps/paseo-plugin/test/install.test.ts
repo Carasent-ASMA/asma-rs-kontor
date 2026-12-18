@@ -1,0 +1,98 @@
+import { execFile } from "node:child_process";
+import { chmod, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
+// @ts-expect-error The installer is a plain ES module script without declarations.
+import { main } from "../scripts/install.mjs";
+import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
+import { activate, loadPromptCatalog, preview, promptsRoot } from "../server/session-prompts";
+
+const PLUGIN = resolve(__dirname, "..");
+const EXAMPLES = join(PLUGIN, "..", "..", "config", "examples");
+const dirs: string[] = [];
+afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
+
+type Outcome = { code: number; document: Record<string, unknown> & { ok: boolean } };
+/** A temporary Paseo home, a config folder copied from the examples, and a fake Paseo CLI that records each call. */
+async function scene({ installerExit = 0 } = {}) {
+  const root = await mkdtemp(join(tmpdir(), "kontor-install-")); dirs.push(root);
+  const config = join(root, "config"), home = join(root, "paseo"), log = join(root, "installer.log"), installer = join(root, "fake-paseo");
+  await cp(EXAMPLES, config, { recursive: true });
+  await writeFile(installer, `#!/usr/bin/env node
+require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+if (${installerExit}) { process.stderr.write("fake install refused\\n"); process.exit(${installerExit}); }
+process.stdout.write(JSON.stringify({ id: "kontor", installed: true }));
+`);
+  await chmod(installer, 0o755);
+  const source = join(config, "packs", "session-prompts.yml"), state = promptsRoot(home);
+  const run = (...extra: string[]): Promise<Outcome> => main(["--config-dir", config, "--paseo-project", "prj-exm", "--paseo-home", home, "--paseo-command", installer, ...extra], {});
+  const calls = async () => existsSync(log) ? (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]) : [];
+  return { root, config, home, source, state, installer, run, calls };
+}
+const supported = (home: string) => ["plugin", "install", PLUGIN, "--json", "--home", home];
+
+describe("plugin installation entry point", () => {
+  it("installs through the supported path, seeds the neutral default for a fresh folder, activates and binds; a rerun upgrades without changing it", async () => {
+    const s = await scene();
+    await rm(s.source);
+    const first = await s.run();
+    expect(first).toMatchObject({ code: 0, document: { ok: true, plugin: { id: "kontor" },
+      session_prompts: { project_key: "EXM", source: "absent", written: "create", activated: true, paseo_projects: ["prj-exm"] } } });
+    expect(await s.calls()).toEqual([supported(s.home)]);
+    expect(await readFile(s.source, "utf8")).toBe(DEFAULT_SESSION_PROMPTS_YAML);
+    const revision = (await preview({ configDir: s.config })).revision;
+    expect((await loadPromptCatalog(s.state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).current!.revision).toBe(revision);
+    expect(await s.run()).toMatchObject({ code: 0, document: { session_prompts: { source: "default", written: null, activated: false, pending: null, active: { revision } } } });
+    expect(await s.calls()).toEqual([supported(s.home), supported(s.home)]);
+  });
+
+  it("activates a copied neutral sample without review, but custom content only at its reviewed revision, never rewriting it", async () => {
+    const sample = await scene();
+    expect(await sample.run()).toMatchObject({ code: 0, document: { session_prompts: { source: "default", written: null, activated: true } } });
+    const custom = await scene();
+    const edited = (await readFile(custom.source, "utf8")).replace("for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    await writeFile(custom.source, edited);
+    const refused = await custom.run();
+    expect(refused).toMatchObject({ code: 1, document: { ok: false, stage: "plan", problem: expect.stringContaining("has custom content"), note: "Nothing was installed or changed." } });
+    expect(await custom.calls()).toEqual([]);
+    expect(existsSync(custom.state)).toBe(false);
+    const revision = (await preview({ configDir: custom.config })).revision;
+    expect(await custom.run("--revision", revision)).toMatchObject({ code: 0, document: { session_prompts: { source: "custom", activated: true, revision } } });
+    expect(await readFile(custom.source, "utf8")).toBe(edited);
+  });
+
+  it("fails safe: a failed install or a Paseo project bound elsewhere changes no prompts", async () => {
+    const failing = await scene({ installerExit: 3 });
+    await rm(failing.source);
+    expect(await failing.run()).toMatchObject({ code: 1, document: { ok: false, stage: "plugin-install", note: "The session prompts were not changed." } });
+    expect(await failing.calls()).toEqual([supported(failing.home)]);
+    expect(existsSync(failing.source)).toBe(false);
+    expect(existsSync(failing.state)).toBe(false);
+    const other = await scene();
+    const elsewhere = join(other.root, "elsewhere");
+    await cp(EXAMPLES, elsewhere, { recursive: true });
+    const entry = join(elsewhere, "orchestration", "orchestration.yml");
+    await writeFile(entry, (await readFile(entry, "utf8")).replace("  key: EXM\n", "  key: OTH\n"));
+    await activate(other.state, { configDir: elsewhere, revision: (await preview({ configDir: elsewhere })).revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    expect(await other.run()).toMatchObject({ code: 1, document: { stage: "plan", problem: expect.stringContaining("is bound to project OTH") } });
+    expect(await other.calls()).toEqual([]);
+  });
+
+  it("refuses without an explicit folder and Paseo project", async () => {
+    const s = await scene();
+    expect(await main(["--paseo-project", "prj-exm", "--paseo-command", s.installer], {})).toMatchObject({ code: 2, document: { ok: false } });
+    expect(await main(["--config-dir", s.config, "--paseo-command", s.installer], {})).toMatchObject({ code: 2 });
+    expect(await s.calls()).toEqual([]);
+  });
+
+  it("runs as a Node command outside the test runner", async () => {
+    const s = await scene();
+    const { stdout } = await promisify(execFile)(process.execPath, [join(PLUGIN, "scripts", "install.mjs"), "--config-dir", s.config, "--paseo-project", "prj-exm",
+      "--paseo-home", s.home, "--paseo-command", s.installer], { env: { PATH: process.env.PATH ?? "" } });
+    expect(JSON.parse(stdout)).toMatchObject({ ok: true, session_prompts: { source: "default", activated: true } });
+    expect(await s.calls()).toEqual([supported(s.home)]);
+  });
+});

@@ -2446,12 +2446,59 @@ host, an unread status or a failed read shows `unknown`, with no mode or time. T
 
 ## Install and uninstall
 
-Install from this repository path; no registry is involved:
+Install and upgrade with one command per project. It needs the project's
+selected config folder and every desk's Paseo project id (the `projectId` from
+`paseo workspace ls --json`). No registry is involved:
 
 ```bash
-paseo plugin install /path/to/asma-rs-kontor/apps/paseo-plugin --json
+node /path/to/asma-rs-kontor/apps/paseo-plugin/scripts/install.mjs \
+  --config-dir "$CONFIG" --paseo-project <paseo project id>
 paseo plugin ls --json
 ```
+
+`install.mjs` runs three steps in order and prints one JSON document:
+
+1. **Plan, writing nothing.**
+   - It classifies `packs/session-prompts.yml` as absent, the shipped default,
+     an unchanged earlier default, or custom content.
+   - It validates whatever would be activated, verifies the project's retained
+     activation, and checks that no named Paseo project is bound to another
+     project.
+   - Any refusal stops here, with nothing installed or changed.
+2. **Install the plugin** through the supported path:
+   `paseo plugin install <this directory> --json --home <Paseo home>`.
+3. **Apply the plan** to the session prompts.
+   - **Absent file.** It is created from the compiled-in default. Any custom
+     `role_prompts` in the operational domain move into `governed`.
+   - **Earlier shipped default, unchanged.** It is refreshed to the current
+     default, keeping its file permissions.
+   - **Activation.** Shipped content is activated while the project has no
+     custom activation. Custom content is never rewritten. It is activated
+     only with `--revision`, using the revision that
+     `session-prompts.mjs preview` printed after your review. Until then
+     `install.mjs` reports it as pending.
+   - **Bindings.** The Paseo projects are bound to the folder's
+     `project.key`.
+
+Rerun the same command after every upgrade. It keeps custom files, the active
+revision and existing bindings.
+
+- **State.** The prompts state lives under
+  `<Paseo home>/plugin-state/kontor/session-prompts-v1/`. The Paseo home is
+  `--paseo-home`, else `$PASEO_HOME`, else `~/.paseo`.
+- **Failure.** Exit code 1 means the run was refused or failed. The JSON names
+  the stage:
+  - `plan` means nothing was installed or changed.
+  - `plugin-install` means the prompts were not changed.
+  - `session-prompts` means the plugin was installed; fix the problem and
+    rerun.
+
+**Remaining boundary.** Running `paseo plugin install` on its own still
+installs only the plugin. Until `install.mjs` binds a Paseo project, that
+project's new sessions use the compiled-in default. `session-prompts.mjs status`
+shows what each Paseo project uses. Editing, preview, activation, rollback and
+governed projection are described in
+[Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
 
 Uninstall stops the plugin and returns Paseo to its previous behaviour:
 

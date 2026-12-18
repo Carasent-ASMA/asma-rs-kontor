@@ -13,7 +13,8 @@ import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
 import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, transferPromotion } from "./session-canonical";
 import { isProtectedLabel, protectedLabels } from "./label-match";
-import { adamLineagePersona, bootstrapPrompt, createSessionCreateService, createStateRoot, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type SeatCreateSpec } from "./session-create";
+import { adamLineagePersona, bootstrapPrompt, builtinPrompts, createSessionCreateService, createStateRoot, installedPrompts, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type PromptReader, type ReissuedPersona, type SeatCreateSpec } from "./session-create";
+import type { PromptCatalog } from "./session-prompts";
 import { createSessionSummaryService, summaryStateRoot } from "./session-summaries";
 import { summaryPlacementReady } from "./stock-summary-generator";
 import {
@@ -28,7 +29,7 @@ import { createBackgroundReader } from "./background-reader";
 import { verifiedVendorRoute } from "./vendor-usage";
 import { createPaseoPublicCli, type PaseoPublicCli } from "./paseo-cli";
 import { createCompleteScheduleReader, type CompleteScheduleReader } from "./paseo-host";
-import { CREATE_REQUEST_LABEL, CREATE_SCOPE, JIRA_KEY_PATTERN, TITLE_AUTO_LABEL, TITLE_SEPARATOR, deskName, type CreateOutcome } from "../shared/session-create";
+import { CREATE_REQUEST_LABEL, CREATE_SCOPE, JIRA_KEY_PATTERN, PROMPTS_REVISION_LABEL, TITLE_AUTO_LABEL, TITLE_SEPARATOR, deskName, type CreateOutcome } from "../shared/session-create";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import {
   TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, LIFECYCLE_BUDGET_MS, LIFECYCLE_EXECUTE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
@@ -792,6 +793,8 @@ export type TakeoverDeps = {
   settleMs?: number;
   /** Bound for waiting on a successor's bootstrap turn before its task is released. */
   bootstrapWaitMs?: number;
+  /** The session prompts of the session's Paseo project. Recovery reads only the revisions that project retained. */
+  prompts?: PromptReader;
 };
 /** Everything a confirmation pins; apply recomputes it and refuses any difference. */
 type Pinned = {
@@ -1037,7 +1040,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
    * archived session and a verified creation receipt at the same workspace/checkout. Labels or titles alone prove
    * nothing. Returns null only when the complete chain is established.
    */
-  async function adamLineageProblem(agentId: string, record: CreateRecord): Promise<string | null> {
+  async function adamLineageProblem(agentId: string, record: CreateRecord, catalog: PromptCatalog): Promise<string | null> {
     const refusal = (detail: string) => `This session's current lsa-ad-hoc persona in the historical ADAM placement cannot continue: ${detail} Reconcile the verified upgrade chain on its host or start a fresh lead through New session; nothing was retired.`;
     const workspaceId = record.request?.workspaceId, cwd = record.request?.cwd;
     if (typeof workspaceId !== "string" || !workspaceId || typeof cwd !== "string" || !cwd)
@@ -1076,7 +1079,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
         }
         return null;
       }
-      if (!adamLineagePersona(persona) || request.labels.role !== "LSA")
+      if (!adamLineagePersona(persona, catalog, request.labels[PROMPTS_REVISION_LABEL]) || request.labels.role !== "LSA")
         return refusal("a predecessor receipt does not carry an accepted upgraded lsa-ad-hoc LSA identity.");
       if (!isDeepStrictEqual(protectedLabels(currentAgent.labels ?? {}), protectedLabels(request.labels)))
         return refusal("a live session's protected labels do not match its verified creation receipt.");
@@ -1190,6 +1193,10 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     const historicalAdamPlacement = workspaceName.toUpperCase() === "ADAM"
       && (deskName(workspace.projectCustomName ?? workspace.projectDisplayName ?? "") ?? "").toUpperCase() === "ADAM";
     if (workspace.workspaceDirectory !== first.cwd) return answer("refused", CWD_DRIFT);
+    // Takeover reissues the revision a persona label names in this project, never whatever is active now.
+    let prompts: PromptCatalog;
+    try { prompts = await (deps.prompts ?? builtinPrompts)(workspace.projectId ?? null); }
+    catch (error) { return answer("unknown", `This project's session prompts could not be read: ${errorText(error)}.`); }
     const sourceSettings = sourceFeatureValues(first);
     let children: Agent[];
     try { children = childrenOf(first, await inventory(client)); }
@@ -1226,8 +1233,8 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
           return answer("refused", `Legacy epic ownership for ${epic} is not exclusively established: ${detail} Reconcile canonical ownership before takeover; nothing was retired.`);
         }
       }
-      if (adamLineagePersona(reconciledLabels.persona ?? "") && historicalAdamPlacement) {
-        const lineageProblem = await adamLineageProblem(agentId, record);
+      if (adamLineagePersona(reconciledLabels.persona ?? "", prompts, reconciledLabels[PROMPTS_REVISION_LABEL]) && historicalAdamPlacement) {
+        const lineageProblem = await adamLineageProblem(agentId, record, prompts);
         if (lineageProblem) return answer("refused", lineageProblem);
         const autoTitle = reconciledLabels[TITLE_AUTO_LABEL] ?? "";
         const [titleRole, titleScope] = autoTitle.split(TITLE_SEPARATOR);
@@ -1367,10 +1374,10 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     }
     if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);
     const selected = route.selected, labels = reconciledLabels ?? first.labels ?? {};
-    let persona: { text: string; supported: boolean; version: string } | null = null;
+    let persona: ReissuedPersona | null = null;
     if (labels.persona !== undefined) {
       const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id },
-        legacyAdamPlacement ? { legacyAdamPlacement } : undefined);
+        legacyAdamPlacement ? { legacyAdamPlacement } : undefined, prompts);
       if ("refused" in issued) return answer("refused", issued.refused);
       if (!issued.supported) return answer("refused", "This route only sends the role card as a bootstrap message. Instruction delivery and acceptance are not qualified for that profile, so this session cannot be taken over on it.");
       persona = issued;
@@ -1408,14 +1415,14 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     const spec: SeatCreateSpec = {
       requestId, title: first.title!, provider: selected.account, model: selected.model, effort: selected.effort, modeId: mode,
       ...(featureValues && Object.keys(featureValues).length ? { featureValues } : {}),
-      labels: { ...carried, ...(recovered ? { epic: recovered } : {}), ...(parent(first) ? { "paseo.parent-agent-id": parent(first)! } : {}), ...(persona ? { persona: persona.version } : {}), [CREATE_REQUEST_LABEL]: requestId, [TAKEOVER_PREDECESSOR_LABEL]: agentId },
+      labels: { ...carried, ...(recovered ? { epic: recovered } : {}), ...(parent(first) ? { "paseo.parent-agent-id": parent(first)! } : {}), ...(persona ? { persona: persona.version, [PROMPTS_REVISION_LABEL]: persona.revision } : {}), [CREATE_REQUEST_LABEL]: requestId, [TAKEOVER_PREDECESSOR_LABEL]: agentId },
       workspaceId: workspace.id, anchorWorkspaceId: workspace.id, workspaceName: (workspace.title ?? workspace.name ?? "").trim(), cwd: first.cwd,
       expectedPlacement: { workspaceId: workspace.id, cwd: first.cwd },
       effectValidity: { route: route.validity, continuity: { observedAt: continuity.observedAt, validUntil: new Date(Date.parse(continuity.observedAt) + 60_000).toISOString() } },
       createWorkspace: null, revalidate: null,
       // A plain session stays plain: no persona, no system prompt.
       persona: persona ? { text: persona.text, supported: persona.supported } : { text: "", supported: false },
-      bootstrap: bootstrapPrompt(persona?.text ?? "", saved?.text ?? RUNNING_SUMMARY_PREVIEW, persona?.supported ?? true) + bindingContext,
+      bootstrap: bootstrapPrompt(persona?.text ?? "", saved?.text ?? RUNNING_SUMMARY_PREVIEW, persona?.supported ?? true, persona?.messages) + bindingContext,
     };
     if (prepared) {
       spec.labels[TITLE_AUTO_LABEL] = prepared.brief.originalTitle;
@@ -2004,6 +2011,7 @@ export function installedTakeoverDeps(paseo: PaseoApi, root: string): TakeoverDe
   const publicCli = createPaseoPublicCli(config), completeSchedules = createCompleteScheduleReader(config);
   return {
     config, create: createSessionCreateService(paseo, createStateRoot(), createSwitchFile()), promotionRoot: createStateRoot(), operatorFleetDiscovery: readOperatorFleetDiscovery,
+    prompts: installedPrompts(),
     summaries: createSessionSummaryService(paseo, summaryStateRoot()),
     summaryPlacement: () => summaryPlacementReady(paseo),
     snapshot: (input) => paseo.providers.snapshot({ cwd: input.cwd }),

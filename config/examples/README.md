@@ -47,6 +47,7 @@ may sit anywhere on the machine and have any name.
   packs/profiles.yml           neutral profile/team candidates
   packs/operational-domain.yml topology, roles and delivery correspondence
   packs/committee-presets.yml  neutral committee candidates
+  packs/session-prompts.yml    Paseo session prompts, launch switches and lead default
   tracker/jira.yml             tracker specification entry and catalog
   tracker/connectors.yml       optional operator binding, absent from the example
   tracker/ticket-fields.yml    neutral ticket-field specification
@@ -102,6 +103,12 @@ Paths are classified, not resolved uniformly:
   absolute or PATH-resolved host state.
 - **Conventions** such as `worktree_layout` are patterns, not paths.
 - **Credential references** name a secret-store entry; they are never values.
+
+`packs/session-prompts.yml` holds the project-neutral role cards that the
+Kontor Paseo plugin issues to new LSA and TPM sessions. Its `governed` entries
+match `role_prompts` in `packs/operational-domain.yml`. The plugin activates
+the file per project, and edits have no effect until then. See
+[Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
 
 ## Bootstrap and activated settings
 

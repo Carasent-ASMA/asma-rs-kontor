@@ -1,0 +1,383 @@
+import { createHash } from "node:crypto";
+import { chmod, cp, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
+import {
+  KINDS, SessionPromptsError, activate, builtinCatalog, loadPromptCatalog, preview, projectGoverned, projectGovernedRolePrompts, promptsRoot,
+  resolveSessionPrompts, rollback, setup, status, templateVersion, unbind, type PromptCatalog,
+} from "../server/session-prompts";
+import { bootstrapPrompt, effectivePersonaVersion, personaRevision, personaVersion, reissuePersona } from "../server/session-create";
+import { PROMPTS_REVISION_LABEL } from "../shared/session-create";
+
+const EXAMPLES = join(__dirname, "..", "..", "..", "config", "examples");
+const dirs: string[] = [];
+afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
+
+async function scratch() {
+  const root = await mkdtemp(join(tmpdir(), "kontor-session-prompts-")); dirs.push(root);
+  return { root, state: promptsRoot(join(root, "paseo")) };
+}
+/** A config folder copied from the examples, with its own project key. */
+async function folder(root: string, name: string, key = "EXM") {
+  const dir = join(root, name);
+  await cp(EXAMPLES, dir, { recursive: true });
+  if (key !== "EXM") {
+    const entry = join(dir, "orchestration", "orchestration.yml");
+    await writeFile(entry, (await readFile(entry, "utf8")).replace("  key: EXM\n", `  key: ${key}\n`));
+  }
+  return dir;
+}
+const sourceOf = (dir: string) => join(dir, "packs", "session-prompts.yml");
+async function edit(dir: string, from: string, to: string) {
+  const text = await readFile(sourceOf(dir), "utf8");
+  expect(text).toContain(from);
+  await writeFile(sourceOf(dir), text.replace(from, to));
+}
+const swap = (from: string, to: string) => DEFAULT_SESSION_PROMPTS_YAML.replace(from, to);
+const refused = (source: string, selected?: Parameters<typeof resolveSessionPrompts>[1]) => {
+  try { resolveSessionPrompts(source, selected); } catch (error) { expect(error).toBeInstanceOf(SessionPromptsError); return (error as Error).message; }
+  throw new Error("accepted");
+};
+const TICKET_PLACE = { desk: "DESK • TICKETS", workspace: "LSA", workspaceId: "wks-tickets-lsa" };
+const DESK_PLACE = { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" };
+
+describe("the shipped default", () => {
+  it("is compiled in byte for byte from the example the setup seeds", async () => {
+    expect(DEFAULT_SESSION_PROMPTS_YAML).toBe(await readFile(join(EXAMPLES, "packs", "session-prompts.yml"), "utf8"));
+  });
+
+  it("keeps every chat persona label the compiled prompts issued, so no live session becomes legacy", () => {
+    const resolved = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML);
+    expect(KINDS.filter((kind) => resolved.templates[kind] === null)).toEqual([]);
+    // 068d3869: lsa-project 66f4022f4d01, lsa-chat 1a470872b7c7, lsa-ad-hoc d2c11a8d1fc4.
+    expect(templateVersion("lsa-project", resolved.templates["lsa-project"]!, true)).toBe("kontor-lsa-project@66f4022f4d01");
+    expect(personaVersion("lsa-chat", true)).toBe("kontor-lsa-chat@1a470872b7c7");
+    expect(personaVersion("lsa-ad-hoc", true)).toBe("kontor-lsa-adhoc@d2c11a8d1fc4");
+    // The bound prompts' tracker wording became project-neutral; their 068d3869 labels stay reissuable as the default.
+    for (const [kind, hash] of [["lsa-bound", "64700cb1a9f8"], ["tpm-bound", "496bf80c8f76"]] as const) {
+      expect(personaVersion(kind, true)).not.toContain(hash);
+      expect(personaRevision(`kontor-${kind}@${hash}`)).toEqual({ kind, previous: true });
+    }
+  });
+
+  it("matches the example domain's role_prompts exactly, so the first governed projection changes nothing", async () => {
+    const domain = await readFile(join(EXAMPLES, "packs", "operational-domain.yml"), "utf8");
+    expect(projectGovernedRolePrompts(domain, resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML).governed)).toBe(domain);
+  });
+
+  it("gives a ticket its own persona and keeps the epic text off it", () => {
+    const { templates } = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML);
+    for (const kind of ["lsa-ticket", "tpm-ticket"] as const) {
+      expect(templates[kind]).toContain("Scope: ticket {key}.");
+      expect(templates[kind]).not.toMatch(/Scope: epic|for this epic/);
+    }
+  });
+});
+
+describe("resolveSessionPrompts", () => {
+  it.each([
+    ["an unknown top-level key", swap("schema_version: 1\n", "schema_version: 1\nextra: true\n"), "unknown key extra"],
+    ["another schema", swap("schema_version: 1\n", "schema_version: 2\n"), "schema_version"],
+    ["a repeated key", swap("schema_version: 1\n", "schema_version: 1\nschema_version: 1\n"), "not valid YAML"],
+    ["an alias", swap("  shared_checkout: |-", "  shared_checkout: &shared |-").replace("      - section: promotion_rule\n", "      - text: *shared\n"), "aliases"],
+    ["CRLF line endings", DEFAULT_SESSION_PROMPTS_YAML.replace("\n", "\r\n"), "LF line endings"],
+    ["a raw bidi control", swap("Scope: ADHOC. Topic", "Scope: ADHOC.‮ Topic"), "invisible"],
+    ["an escaped control character", swap('handoff_intro: "Handoff', 'handoff_intro: "\\u0007Handoff'), "messages.handoff_intro"],
+    ["an unknown launch value", swap("Topic: {topic}.", "Topic: {secret}."), "uses {secret}"],
+    ["{key} outside a scoped launch", swap("Scope: ADHOC. Topic: {topic}.", "Scope: {key}. Topic: {topic}."), "uses {key}"],
+    ["a launch value in a project chat", swap("for the selected project.", "for {desk}."), "uses {desk}"],
+    ["an undeclared section", swap("      - section: promotion_rule\n", "      - section: no_such_rule\n"), "names no declared section"],
+    ["a part with section and text", swap("      - section: promotion_rule\n", "      - section: promotion_rule\n        text: both\n"), "exactly one"],
+    ["a role and context the code does not launch", swap("  - role: TPM\n    context: ticket\n", "  - role: TPM\n    context: ad-hoc\n"), "no supported ad-hoc launch"],
+    ["a repeated launch", swap("  - role: TPM\n    context: ticket\n", "  - role: TPM\n    context: epic\n"), "repeats TPM epic"],
+    ["a non-boolean switch", swap("  - role: TPM\n    context: ticket\n", "  - role: TPM\n    context: ticket\n    enabled: \"no\"\n"), "enabled: must be true or false"],
+    ["a fleet seat on a launch that reads none", swap("  - role: TPM\n    context: ticket\n", "  - role: TPM\n    context: ticket\n    fleet_slot: tpm\n"), "only by the desk-chat launch"],
+    ["a repeated governed role", swap("  - role: TPM\n    parts:\n      - text: |-\n          You are the TPM", "  - role: LSA\n    parts:\n      - text: |-\n          You are the TPM"), "repeats LSA"],
+  ])("refuses %s", (_name, source, problem) => {
+    expect(refused(source)).toContain(problem);
+  });
+
+  it("refuses a missing launch instead of falling back", () => {
+    const without = DEFAULT_SESSION_PROMPTS_YAML.replace(/  - role: TPM\n    context: ticket\n[\s\S]*?(?=  - role: TPM\n    context: epic)/, "");
+    expect(refused(without)).toContain("has no TPM ticket variant");
+  });
+
+  it("checks role codes against the selected catalog and fleet seats against the selected core team", () => {
+    expect(refused(DEFAULT_SESSION_PROMPTS_YAML, { roles: new Set(["LSA"]) })).toContain("TPM, which is not a current role");
+    const chat = swap("  - role: LSA\n    context: desk-chat\n", "  - role: LSA\n    context: desk-chat\n    fleet_slot: lsa-chat\n");
+    const seats = [{ slot: "lsa-chat", role: "LSA", adHoc: true }, { slot: "lsa", role: "LSA", adHoc: false }, { slot: "tpm", role: "TPM", adHoc: true }];
+    expect(resolveSessionPrompts(chat, { seats }).fleetSlots).toEqual({ "lsa-chat": "lsa-chat" });
+    expect(refused(chat.replace("fleet_slot: lsa-chat", "fleet_slot: missing"), { seats })).toContain("not a seat in the selected core team");
+    expect(refused(chat.replace("fleet_slot: lsa-chat", "fleet_slot: lsa"), { seats })).toContain("does not allow ad hoc");
+    expect(refused(chat.replace("fleet_slot: lsa-chat", "fleet_slot: tpm"), { seats })).toContain("a TPM seat, not LSA");
+  });
+
+  it("switches a launch off without its text and keeps every other launch", () => {
+    const off = DEFAULT_SESSION_PROMPTS_YAML.replace(/  - role: TPM\n    context: ticket\n    parts:\n[\s\S]*?(?=\n  - role: TPM\n    context: epic)/, "  - role: TPM\n    context: ticket\n    enabled: false\n");
+    const resolved = resolveSessionPrompts(off);
+    expect(resolved.templates["tpm-ticket"]).toBeNull();
+    expect(KINDS.filter((kind) => resolved.templates[kind] === null)).toEqual(["tpm-ticket"]);
+    expect(refused(off.replace("    enabled: false\n", ""))).toContain("is missing parts");
+  });
+});
+
+describe("per-project activation", () => {
+  it("activates only the previewed bytes, only for an explicit project and only in the Paseo projects bound to it", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await edit(exm, "Topic: {topic}.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: shared_checkout\n      - section: chat_instructions",
+      "Topic: {topic}. EXM wording.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: shared_checkout\n      - section: chat_instructions");
+    const { revision } = await preview({ configDir: exm });
+    expect(revision).not.toBe(builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision);
+
+    // No binding named: an activation that reaches no session is refused.
+    await expect(activate(state, { configDir: exm, revision, expectedActive: "none" })).rejects.toThrow("--paseo-project");
+    // A stale fence, or an edit after the preview, is refused.
+    await expect(activate(state, { configDir: exm, revision, expectedActive: "0".repeat(64), paseoProjects: ["prj-exm"] })).rejects.toThrow("active revision is none");
+    await edit(exm, "EXM wording.", "EXM wording, edited.");
+    await expect(activate(state, { configDir: exm, revision, expectedActive: "none", paseoProjects: ["prj-exm"] })).rejects.toThrow("changed after the preview");
+    await edit(exm, "EXM wording, edited.", "EXM wording.");
+
+    const done = await activate(state, { configDir: exm, revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    expect(done).toMatchObject({ active: { project_key: "EXM", revision, previous_revision: null }, paseo_projects: ["prj-exm"] });
+    expect((await stat(join(state, "projects", "EXM", "active.json"))).mode & 0o777).toBe(0o600);
+
+    const bound = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm");
+    expect(bound).toMatchObject({ projectKey: "EXM", problem: null, current: { revision } });
+    expect(bound.current!.templates["lsa-chat"]).toContain("EXM wording.");
+    const unbound = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-other");
+    expect(unbound).toMatchObject({ projectKey: null, problem: null });
+    expect(unbound.current).toBe(unbound.builtin);
+    expect(unbound.known.map((entry) => entry.revision)).toEqual([unbound.builtin.revision]);
+  });
+
+  it("keeps one project's prompts out of another project and refuses a Paseo project bound elsewhere", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm"), oth = await folder(root, "oth", "OTH");
+    await edit(exm, "Scope: ticket {key}. Topic: {topic}.\n      - section: desk_tool_profile", "Scope: ticket {key}. Topic: {topic}. EXM only.\n      - section: desk_tool_profile");
+    await edit(oth, "Scope: ticket {key}. Topic: {topic}.\n      - section: desk_tool_profile", "Scope: ticket {key}. Topic: {topic}. OTH only.\n      - section: desk_tool_profile");
+    const a = await preview({ configDir: exm }), b = await preview({ configDir: oth });
+    await activate(state, { configDir: exm, revision: a.revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    await activate(state, { configDir: oth, revision: b.revision, expectedActive: "none", paseoProjects: ["prj-oth"] });
+    await expect(activate(state, { configDir: oth, revision: b.revision, expectedActive: b.revision, paseoProjects: ["prj-exm"] }))
+      .rejects.toThrow("is bound to project EXM");
+
+    const exmCatalog = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm");
+    const othCatalog = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-oth");
+    expect(exmCatalog.current!.templates["lsa-ticket"]).toContain("EXM only.");
+    expect(othCatalog.current!.templates["lsa-ticket"]).toContain("OTH only.");
+    expect(othCatalog.known.map((entry) => entry.revision)).not.toContain(a.revision);
+    // EXM's issued label is not a revision OTH can reissue.
+    const label = templateVersion("lsa-ticket", exmCatalog.current!.templates["lsa-ticket"]!, true);
+    const labels = { role: "LSA", ticket: "ASMA-103", persona: label, [PROMPTS_REVISION_LABEL]: a.revision, "title.auto": "LSA • ASMA-103 • Route review" };
+    expect(reissuePersona(labels, "claude", TICKET_PLACE, undefined, exmCatalog)).toMatchObject({ version: label });
+    expect(reissuePersona(labels, "claude", TICKET_PLACE, undefined, othCatalog)).toHaveProperty("refused");
+
+    // Unbinding is explicit, per folder, and returns that Paseo project to the default.
+    await expect(unbind(state, { configDir: oth, paseoProjects: ["prj-exm"] })).rejects.toThrow("bound to project EXM, not OTH");
+    await unbind(state, { configDir: exm, paseoProjects: ["prj-exm"] });
+    expect((await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).projectKey).toBeNull();
+    await activate(state, { configDir: oth, revision: b.revision, expectedActive: b.revision, paseoProjects: ["prj-exm"] });
+    expect((await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).projectKey).toBe("OTH");
+  });
+
+  it("changes only new sessions: an earlier revision's label still reissues its own exact text", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await edit(exm, "Scope: ADHOC. Topic: {topic}.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: shared_checkout\n      - section: load_instructions",
+      "Scope: ADHOC. Topic: {topic}. First wording.\n      - section: desk_tool_profile\n      - section: release_rules\n      - section: recovery_rule\n      - section: shared_checkout\n      - section: load_instructions");
+    const first = await preview({ configDir: exm });
+    await activate(state, { configDir: exm, revision: first.revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    const issued = (await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).current!;
+    const label = templateVersion("lsa-ad-hoc", issued.templates["lsa-ad-hoc"]!, true);
+
+    await edit(exm, "First wording.", "Second wording.");
+    const second = await preview({ configDir: exm });
+    await activate(state, { configDir: exm, revision: second.revision, expectedActive: first.revision });
+    const now = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm");
+    expect(now.current!.templates["lsa-ad-hoc"]).toContain("Second wording.");
+    const labels = { role: "LSA", persona: label, [PROMPTS_REVISION_LABEL]: first.revision, "title.auto": "LSA • ADHOC • Route review" };
+    const again = reissuePersona(labels, "claude", DESK_PLACE, undefined, now);
+    expect(again).toMatchObject({ version: label, supported: true, revision: first.revision });
+    if ("text" in again) { expect(again.text).toContain("First wording."); expect(again.text).not.toContain("Second wording."); }
+    // Promotion reads the issuing revision too: an earlier activation is current for its own session, not legacy.
+    expect(personaRevision(label, now, first.revision)).toEqual({ kind: "lsa-ad-hoc", previous: false });
+    expect(effectivePersonaVersion(label, now, first.revision)).toBe(label);
+    // Without its pin, or in a catalog without that revision, the label is not one this project can reissue.
+    expect(personaRevision(label, now)).toBeNull();
+    expect(personaRevision(label, undefined, first.revision)).toBeNull();
+    expect(reissuePersona({ ...labels, [PROMPTS_REVISION_LABEL]: second.revision }, "claude", DESK_PLACE, undefined, now)).toHaveProperty("refused");
+  });
+
+  it("pins the exact revision when only the bootstrap messages differ, and keeps unpinned sessions on the default", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await edit(exm, 'handoff_intro: "Handoff summary from the source session (read this before your first task):"', 'handoff_intro: "EXM handoff, read first:"');
+    const custom = await preview({ configDir: exm });
+    await activate(state, { configDir: exm, revision: custom.revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    const catalog = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm");
+    // Same template, so the same persona label; only the pin tells the two revisions apart.
+    expect(catalog.current!.templates["lsa-ad-hoc"]).toBe(catalog.builtin.templates["lsa-ad-hoc"]);
+    const labels = { role: "LSA", persona: personaVersion("lsa-ad-hoc", true), "title.auto": "LSA • ADHOC • Route review" };
+    const pinned = reissuePersona({ ...labels, [PROMPTS_REVISION_LABEL]: custom.revision }, "claude", DESK_PLACE, undefined, catalog);
+    const unpinned = reissuePersona(labels, "claude", DESK_PLACE, undefined, catalog);
+    const pinnedDefault = reissuePersona({ ...labels, [PROMPTS_REVISION_LABEL]: catalog.builtin.revision }, "claude", DESK_PLACE, undefined, catalog);
+    if (!("text" in pinned) || !("text" in unpinned) || !("text" in pinnedDefault)) throw new Error("refused");
+    expect([pinned.revision, unpinned.revision, pinnedDefault.revision]).toEqual([custom.revision, catalog.builtin.revision, catalog.builtin.revision]);
+    expect(bootstrapPrompt(pinned.text, "summary", true, pinned.messages)).toContain("EXM handoff, read first:\nsummary");
+    for (const other of [unpinned, pinnedDefault])
+      expect(bootstrapPrompt(other.text, "summary", true, other.messages)).toContain("Handoff summary from the source session (read this before your first task):\nsummary");
+  });
+
+  it("rolls back to a retained revision or the default, fenced, and reads back what new sessions use", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await edit(exm, "for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    const one = await preview({ configDir: exm });
+    await activate(state, { configDir: exm, revision: one.revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision;
+    await expect(rollback(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, revision: "builtin", expectedActive: "none" })).rejects.toThrow("active revision is");
+    expect(await rollback(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, revision: "builtin", expectedActive: one.revision }))
+      .toMatchObject({ active: { revision: builtin, previous_revision: one.revision } });
+    expect(await status(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: ["prj-exm", "prj-free"] })).toMatchObject({
+      project: { project_key: "EXM", active: { revision: builtin }, paseo_projects: ["prj-exm"], source: { revision: one.revision, matches_active: false } },
+      paseo_projects: [{ paseo_project: "prj-exm", effective_revision: builtin, effective_from: "activation" },
+        { paseo_project: "prj-free", project_key: null, effective_from: "builtin" }],
+    });
+    await rollback(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, revision: one.revision, expectedActive: builtin });
+    expect((await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).current!.revision).toBe(one.revision);
+  });
+
+  it("refuses new launches, in that project only, when its activation cannot be verified", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await edit(exm, "for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    const one = await preview({ configDir: exm });
+    await activate(state, { configDir: exm, revision: one.revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    await writeFile(join(state, "projects", "EXM", "history", `${one.revision}.yml`), "schema_version: 1\n");
+    const tampered: PromptCatalog = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm");
+    expect(tampered.current).toBeNull();
+    expect(tampered.problem).toContain("not retained intact");
+    expect(tampered.known.map((entry) => entry.revision)).toEqual([tampered.builtin.revision]);
+    expect((await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-other")).problem).toBeNull();
+  });
+
+  it("refuses an activation without a project key", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    const entry = join(exm, "orchestration", "orchestration.yml");
+    await writeFile(entry, (await readFile(entry, "utf8")).replace("  key: EXM\n", ""));
+    const { revision } = await preview({ configDir: exm });
+    await expect(activate(state, { configDir: exm, revision, expectedActive: "none", paseoProjects: ["prj-exm"] })).rejects.toThrow("names no project.key");
+  });
+});
+
+describe("governed projection", () => {
+  it("writes only role_prompts, from the previewed revision, and is then in sync", async () => {
+    const { root } = await scratch();
+    const exm = await folder(root, "exm");
+    const domainPath = join(exm, "packs", "operational-domain.yml"), before = await readFile(domainPath, "utf8");
+    await edit(exm, "          The Kontor task graph is the resumable record. Make changes only through the supported Kontor surfaces your seat is granted, and read back what you change.\n      - section: release_rules\n      - section: recovery_rule\n  - role: TPM",
+      "          The Kontor task graph is the resumable record. Make changes only through the supported Kontor surfaces your seat is granted, and read back what you change.\n          Governed EXM note.\n      - section: release_rules\n      - section: recovery_rule\n  - role: TPM");
+    const pending = await preview({ configDir: exm });
+    expect(pending.governed.domain_in_sync).toBe(false);
+    await expect(projectGoverned({ configDir: exm })).rejects.toThrow("name the revision");
+    expect(await projectGoverned({ configDir: exm, revision: pending.revision })).toMatchObject({ changed: true, roles: ["LSA", "TPM"] });
+    const after = await readFile(domainPath, "utf8");
+    expect(after.slice(0, after.indexOf("role_prompts:"))).toBe(before.slice(0, before.indexOf("role_prompts:")));
+    expect(after).toContain("Governed EXM note.");
+    expect((await preview({ configDir: exm })).governed.domain_in_sync).toBe(true);
+    expect(await projectGoverned({ configDir: exm, revision: pending.revision })).toMatchObject({ changed: false });
+  });
+});
+
+describe("plugin setup", () => {
+  it("seeds an absent file from the default, migrating custom role prompts, activates it and binds the Paseo project", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await rm(sourceOf(exm));
+    const domainPath = join(exm, "packs", "operational-domain.yml");
+    const original = await readFile(domainPath, "utf8");
+    const domain = original.replace("      You are the TPM (Technical Program Manager) seat", "      Custom TPM line.\n      You are the TPM (Technical Program Manager) seat");
+    expect(domain).not.toBe(original);
+    await writeFile(domainPath, domain);
+    await expect(setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm })).rejects.toThrow("--paseo-project");
+    const first = await setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: ["prj-exm"] });
+    expect(first).toMatchObject({ source: "absent", written: "create", migrated: ["LSA", "TPM"], activated: true, active: { project_key: "EXM" }, paseo_projects: ["prj-exm"] });
+    // The seeded governed entries are the domain's own prompts, so projection changes nothing.
+    expect(await preview({ configDir: exm })).toMatchObject({ revision: first.revision, governed: { domain_in_sync: true } });
+    expect(await readFile(domainPath, "utf8")).toBe(domain);
+    expect(await readFile(sourceOf(exm), "utf8")).toContain("Custom TPM line.");
+    expect((await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).current!.revision).toBe(first.revision);
+  });
+
+  it("seeds the exact neutral default when the domain still carries the default's role prompts", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await rm(sourceOf(exm));
+    expect(await setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: ["prj-exm"] })).toMatchObject({ source: "absent", written: "create", migrated: [], activated: true });
+    expect(await readFile(sourceOf(exm), "utf8")).toBe(DEFAULT_SESSION_PROMPTS_YAML);
+  });
+
+  it("is repeatable on upgrade: keeps an edited file and the active revision, only adds bindings, and reports the pending edit", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    // A copied neutral sample is shipped content: it activates without review.
+    const first = await setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: ["prj-exm"] });
+    expect(first).toMatchObject({ source: "default", written: null, activated: true, pending: null });
+    await edit(exm, "for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    const edited = await readFile(sourceOf(exm), "utf8");
+    const again = await setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: ["prj-exm", "prj-exm-tickets"] });
+    expect(again).toMatchObject({ source: "custom", written: null, activated: false, active: { revision: first.active!.revision },
+      paseo_projects: expect.arrayContaining(["prj-exm", "prj-exm-tickets"]), pending: expect.stringContaining("differs from the active") });
+    expect(await readFile(sourceOf(exm), "utf8")).toBe(edited);
+    // The reviewed revision activates it, fenced on what was active.
+    expect(await setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: ["prj-exm"], revision: (await preview({ configDir: exm })).revision }))
+      .toMatchObject({ activated: true, active: { previous_revision: first.active!.revision } });
+  });
+
+  it("never activates custom content without its previewed revision, and refuses before any effect", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm");
+    await edit(exm, "for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    await expect(setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: ["prj-exm"] })).rejects.toThrow("has custom content");
+    await expect(setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: ["prj-exm"], revision: "0".repeat(64) })).rejects.toThrow("preview it again");
+    expect((await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).projectKey).toBeNull();
+  });
+
+  it("refreshes an unchanged earlier default, keeping its permissions, but never under a custom activation", async () => {
+    const { root, state } = await scratch();
+    const earlier = swap("for this ticket. Keep its plan", "for this ticket, as shipped earlier. Keep its plan");
+    const previous = [createHash("sha256").update(earlier).digest("hex")];
+    for (const activeFirst of [false, true]) {
+      const exm = await folder(root, `exm-${activeFirst}`, activeFirst ? "EXA" : "EXM");
+      await writeFile(sourceOf(exm), earlier);
+      await chmod(sourceOf(exm), 0o640);
+      if (activeFirst) await activate(state, { configDir: exm, revision: previous[0], expectedActive: "none", paseoProjects: [`prj-${activeFirst}`] });
+      expect(await setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: exm, paseoProjects: [`prj-${activeFirst}`] }, previous))
+        .toMatchObject({ source: "previous-default", written: "refresh", activated: true, active: { previous_revision: activeFirst ? previous[0] : null } });
+      expect(await readFile(sourceOf(exm), "utf8")).toBe(DEFAULT_SESSION_PROMPTS_YAML);
+      expect((await stat(sourceOf(exm))).mode & 0o777).toBe(0o640);
+    }
+    const custom = await folder(root, "custom", "CUS");
+    await edit(custom, "for this ticket. Keep its plan", "for this ticket only. Keep its plan");
+    await activate(state, { configDir: custom, revision: (await preview({ configDir: custom })).revision, expectedActive: "none", paseoProjects: ["prj-cus"] });
+    await writeFile(sourceOf(custom), earlier);
+    expect(await setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: custom, paseoProjects: ["prj-cus"] }, previous))
+      .toMatchObject({ source: "previous-default", written: null, activated: false, pending: expect.stringContaining("differs from the active") });
+    expect(await readFile(sourceOf(custom), "utf8")).toBe(earlier);
+  });
+});
+
+describe("lead default", () => {
+  it("is optional, validated and part of the revision", () => {
+    expect(resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML).leadDefault).toBeNull();
+    const withDefault = swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n  model: opus\n");
+    expect(resolveSessionPrompts(withDefault).leadDefault).toEqual({ provider: "claude", model: "opus" });
+    expect(resolveSessionPrompts(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n")).leadDefault).toEqual({ provider: "claude", model: null });
+    expect(refused(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  model: opus\n"))).toContain("lead_default: is missing provider");
+    expect(refused(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: \"two words\"\n"))).toContain("lead_default.provider");
+  });
+});

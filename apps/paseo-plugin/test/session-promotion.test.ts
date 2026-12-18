@@ -9,7 +9,10 @@ import { promotionBindingFor } from "../server/session-canonical";
 import { promotionRecordSchema } from "../shared/session-promotion";
 import { PERSONA_VERSION, personaVersion, reissuePersona } from "../server/session-create";
 import { TITLE_AUTO_LABEL } from "../shared/session-create";
-import type { JiraSearch } from "../server/session-create";
+import type { JiraSearch, PromptReader } from "../server/session-create";
+import { builtinCatalog, resolveSessionPrompts, templateVersion, type PromptCatalog } from "../server/session-prompts";
+import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
+import { PROMPTS_REVISION_LABEL } from "../shared/session-create";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 const dirs: string[] = [];
@@ -35,7 +38,7 @@ function workspace(id: string, name: string, patch: Partial<PaseoWorkspace> = {}
     statusEnteredAt: null, activityAt: null, scripts: [], ...patch };
 }
 
-async function setup({ source = agent("agent-adhoc"), others = [] as Agent[], runText = ack, sendError = null as Error | null, timeline = summary as string | null } = {}) {
+async function setup({ source = agent("agent-adhoc"), others = [] as Agent[], runText = ack, sendError = null as Error | null, timeline = summary as string | null, prompts = undefined as PromptReader | undefined } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kontor-promotion-")); dirs.push(root);
   const switchFile = join(root, "create.json");
   const agents = new Map([source, ...others].map((value) => [value.id, value]));
@@ -63,11 +66,30 @@ async function setup({ source = agent("agent-adhoc"), others = [] as Agent[], ru
   } as unknown as PromotionClient;
   const jira = vi.fn<JiraSearch>(async ({ query }) => ({ issues: [{ id: "100", key: query, summary: "Epic", created: "2026-10-01", type: "Epic", epic: true,
     status: "In Development", statusCategory: "In Progress", open: true, parent: null }], hasMore: false, nextPageToken: null, failure: null }));
-  const service = createPromotionService(client, root, switchFile, jira);
+  const service = createPromotionService(client, root, switchFile, jira, prompts);
   return { service, send, run, agents, homes, root, switchFile, jira, list, timelineRefetch };
 }
 
 describe("ADHOC LSA conditional promotion", () => {
+  it("promotes a lead issued by its project's configured revision only through that revision's pin", async () => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin;
+    const current = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML.replaceAll("Scope: ADHOC. Topic: {topic}.", "Scope: ADHOC. Topic: {topic}. Configured."));
+    const issued = templateVersion("lsa-ad-hoc", current.templates["lsa-ad-hoc"]!, true);
+    expect(issued).not.toBe(personaVersion("lsa-ad-hoc", true));
+    const catalog: PromptCatalog = { builtin, current, projectKey: "EXM", active: null, problem: null, known: [builtin, current] };
+    const reader = vi.fn<PromptReader>(async () => catalog);
+    const labels = { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: issued };
+    const pinned = await setup({ source: agent("agent-adhoc", { labels: { ...labels, [PROMPTS_REVISION_LABEL]: current.revision } }), prompts: reader });
+    expect(await pinned.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
+    expect(reader).toHaveBeenCalledWith("prj-adam");
+    for (const [patch, prompts] of [[{}, reader], [{ [PROMPTS_REVISION_LABEL]: current.revision }, undefined]] as const) {
+      const s = await setup({ source: agent("agent-adhoc", { labels: { ...labels, ...patch } }), prompts });
+      expect(await s.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" }))
+        .toMatchObject({ state: "refused", message: expect.stringContaining("legacy fixed ADHOC persona") });
+      expect(s.send).not.toHaveBeenCalled();
+    }
+  });
+
   it("promotes the same native session when no epic lead exists and keeps native and logical placement separate", async () => {
     const s = await setup();
     const source = s.agents.get("agent-adhoc")!;

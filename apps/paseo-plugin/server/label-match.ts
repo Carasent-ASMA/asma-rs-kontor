@@ -3,7 +3,7 @@
  * (for example review/takeover routing or parent-server identifiers) is neither authority nor a mismatch.
  */
 const PROTECTED_LABEL_KEYS = new Set([
-  "role", "epic", "task", "ticket", "title.auto", "persona", "create.request",
+  "role", "epic", "task", "ticket", "title.auto", "persona", "persona.revision", "create.request",
   "orchestration", "workflow", "paseo.parent-agent-id", "supervisor", "write.scope",
 ]);
 
