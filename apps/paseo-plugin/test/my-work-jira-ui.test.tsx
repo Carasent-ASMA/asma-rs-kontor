@@ -298,4 +298,67 @@ describe("My work Jira panel, rendered", () => {
     expect(ui.has("my-work-jira-private")).toBe(false);
     await ui.unmount();
   });
+
+  it("paginates beyond 24, handles ws: prefix, and resets on filter/expiry/scope change", async () => {
+    runtime.hub.opened = 0;
+    runtime.hub.released = 0;
+    const many = Array.from({ length: 30 }, (_, index) => `stream-${index}`);
+    const ui = await mount();
+    await ui.press("my-work-jira-connect");
+    await ui.status("live");
+    await ui.emit({ state: "pairing", code: "AB3D-EFGH-JK7M", expiresAt: new Date(Date.now() + 120_000).toISOString() });
+    await ui.emit(ready(IDENTITY, many, Date.now() + 60_000));
+
+    // Page 1 shows first 24
+    expect(ui.text("my-work-jira-count")).toBe(`1–${MAX_LISTED} of 30 shown.`);
+    expect(ui.has("my-work-jira-key-stream-0")).toBe(true);
+    expect(ui.has("my-work-jira-key-stream-23")).toBe(true);
+    expect(ui.has("my-work-jira-key-stream-24")).toBe(false);
+
+    // Next reaches page 2
+    await ui.press("my-work-jira-next");
+    expect(ui.text("my-work-jira-count")).toBe(`${MAX_LISTED + 1}–30 of 30 shown.`);
+    expect(ui.has("my-work-jira-key-stream-24")).toBe(true);
+    expect(ui.has("my-work-jira-key-stream-29")).toBe(true);
+    expect(ui.has("my-work-jira-key-stream-0")).toBe(false);
+
+    // Previous goes back
+    await ui.press("my-work-jira-previous");
+    expect(ui.text("my-work-jira-count")).toBe(`1–${MAX_LISTED} of 30 shown.`);
+    expect(ui.has("my-work-jira-key-stream-0")).toBe(true);
+
+    // ws: prefix in filter is ignored
+    await runtime.act(() => runtime.hub.filter?.("ws:stream-2"));
+    expect(ui.has("my-work-jira-key-stream-2")).toBe(true);
+    expect(ui.has("my-work-jira-key-stream-20")).toBe(true);
+    expect(ui.text("my-work-jira-count")).toBe("11 shown.");
+
+    // Filter reset goes back to page 1 with all keys
+    await runtime.act(() => runtime.hub.filter?.(""));
+    expect(ui.text("my-work-jira-count")).toBe(`1–${MAX_LISTED} of 30 shown.`);
+    expect(ui.has("my-work-jira-key-stream-0")).toBe(true);
+
+    // 128-character keys: page through all
+    const longKeys = Array.from({ length: 26 }, (_, index) => `k${String(index).padStart(4, "0")}${"a".repeat(123)}`);
+    await ui.emit(ready(IDENTITY, longKeys, Date.now() + 60_000));
+    expect(ui.has("my-work-jira-key-k0000" + "a".repeat(123))).toBe(true);
+    await ui.press("my-work-jira-next");
+    expect(ui.has("my-work-jira-key-k0024" + "a".repeat(123))).toBe(true);
+    expect(ui.has("my-work-jira-key-k0025" + "a".repeat(123))).toBe(true);
+
+    // Filter reset on new scope (OTHER_PROJECT)
+    await runtime.act(() => runtime.hub.filter?.("stream-0"));
+    await ui.emit(ready(OTHER_PROJECT, many, Date.now() + 60_000));
+    expect(ui.has("my-work-jira-filter")).toBe(true);
+    expect(ui.text("my-work-jira-count")).toBe(`1–${MAX_LISTED} of 30 shown.`); // filter cleared
+    expect(ui.text("my-work-jira-filter")).toBe(""); // input cleared
+
+    // Expiry clears the filter and page
+    await ui.emit(ready(IDENTITY, ["alpha"], Date.now() + 40));
+    await runtime.act(() => new Promise((resolve) => setTimeout(resolve, 80)));
+    expect(ui.has("my-work-jira-private")).toBe(false);
+    expect(ui.body()).toContain("too old to show");
+
+    await ui.unmount();
+  });
 });

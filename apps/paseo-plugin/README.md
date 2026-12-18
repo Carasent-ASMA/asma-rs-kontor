@@ -2334,17 +2334,17 @@ text is printed without control characters.
 the sorted workstream keys into a connection-private file at
 `<PASEO_HOME>/plugin-state/kontor/my-work/<scope>/configs/workstreams.yaml`,
 where `<scope>` is a SHA-256 of a random per-connection value with the verified
-site, cloud, account and project. The file contains only the format version,
-the state (`refreshing` | `ready` | `unavailable` | `expired`), the `updatedAt`
-and `expiresAt` timestamps, and the sorted keys. It never contains credentials,
-account details, project names, counts, or any host detail. The file is not
-permission; the panel checks `state` and `expiresAt`, and only the live pairing
-decides what My work shows. The end of the pairing removes the file and its own
-empty folders; a crash can leave an expired copy or a `.workstreams.yaml.*.tmp`
-beside it—neither carries permission and both may be deleted by hand. There is
-no 60-second timer; the reader sweeps every 60 seconds but a view is valid for
-300 seconds from its own sweep, and the panel drops it at the reader's deadline
-or 300 seconds after arrival, whichever comes first.
+site, cloud, account and project. The file is **write-only for the plugin**; it
+contains only the format version, the state (`refreshing` | `ready` | `unavailable`
+| `expired`), the `updatedAt` and `expiresAt` timestamps, and the sorted keys.
+It never contains credentials, account details, project names, counts, or any
+host detail. **The panel never reads this file for permission**; only the live
+pairing decides what My work shows, checking `state` and `expiresAt` in memory.
+The end of the pairing removes the file and its own empty folders; a crash can
+leave an expired copy or a `.workstreams.yaml.*.tmp` beside it—neither carries
+permission and both may be deleted by hand. The reader sweeps every 60 seconds
+but a view is valid for 300 seconds from its own sweep; the panel drops it at
+the reader's deadline or 300 seconds after arrival, whichever comes first.
 
 **Limits.** The reader sweeps every 60 seconds and a view is valid for 300
 seconds from its own sweep, the longest time a revoked permission can still
@@ -2359,7 +2359,7 @@ long. A view is delivered whole: the reader's walk stops at 5,000 epics and
 fails rather than return part of a project, so a view holds at most 5,000
 keys. Its message may be up to 1 MiB once both sides have confirmed; before
 that, a message over 64 KiB ends the pairing. The panel lists 24 keys at a time and offers a local filter from nine
-keys on; choosing a key shows its `ws:` label as selectable text to copy.
+keys on; choosing a key shows its `ws:` label as selectable text to copy. Use **Previous** and **Next** to browse all results beyond 24, with the full 128-character filter preserved; filtering alone hides non-matching keys.
 If Jira refuses the account or project (401 or 403), or the terminal signs in as
 another account than the one confirmed, the reader stops and the pairing ends for
 good: account, site, project and view are cleared, later events are ignored, and

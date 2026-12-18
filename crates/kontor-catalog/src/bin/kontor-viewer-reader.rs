@@ -13,7 +13,14 @@
 //! * `{"type":"verified","cloudId","accountId","displayName","project":{"id","key","name"}}`;
 //! * `{"type":"view","workstreams":[...],"unlabelled","conflicting","invalid","expiresAtMs"}`;
 //! * `{"type":"status","state":"pending"|"no_access"|"unavailable"}`;
+//! * `{"type":"held","seconds":N}`: a requested read waits for Jira's backoff;
 //! * `{"type":"error","failure":F}` before a non-zero exit.
+//!
+//! It reads once after `start`, then only when the person asks with
+//! `refresh`: no timer, no idle request. A request while a read runs joins
+//! that read; one during Jira's backoff waits for it, and repeating it adds
+//! nothing. Every complete sweep is reported, removals and an empty project
+//! included.
 //!
 //! `expiresAtMs` is the view's own deadline in Unix milliseconds on this
 //! machine's clock, counted from the sweep that verified it: forwarding never
@@ -25,7 +32,8 @@
 //! In (stdin):
 //! * `{"type":"answer","id":N,"status":S,"retryAfter":R|null,"body":TEXT}`;
 //! * `{"type":"failed","id":N,"timeout":BOOL}`;
-//! * `{"type":"start"}` after the person confirmed; end of input stops it.
+//! * `{"type":"start"}` after the person confirmed;
+//! * `{"type":"refresh"}` to read again; end of input stops it.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
@@ -45,9 +53,8 @@ use tokio::sync::{oneshot, watch};
 
 const MAX_LINE: usize = 6 * 1024 * 1024;
 const RELAY_BOUND: Duration = Duration::from_secs(45);
-const DEFAULT_REFRESH: Duration = Duration::from_secs(60);
+/// Also the longest: My work refuses a view claiming more.
 const DEFAULT_STALE: Duration = Duration::from_secs(300);
-const MIN_REFRESH: Duration = Duration::from_secs(15);
 
 type Answer = Result<JiraRelayAnswer, JiraReadFailure>;
 
@@ -108,40 +115,41 @@ fn emit(value: &Value) {
 
 struct Args {
     project_key: String,
-    refresh: Duration,
     stale: Duration,
 }
 
 fn args() -> Result<Args, &'static str> {
     let mut project_key = None;
-    let (mut refresh, mut stale) = (DEFAULT_REFRESH, DEFAULT_STALE);
+    let mut stale = DEFAULT_STALE;
     let mut raw = std::env::args().skip(1);
     while let Some(flag) = raw.next() {
         let value = raw.next().ok_or("a flag is missing its value")?;
         match flag.as_str() {
             "--project-key" => project_key = Some(value),
-            "--refresh-seconds" => {
-                refresh = Duration::from_secs(value.parse().map_err(|_| "bad --refresh-seconds")?);
-            }
             "--stale-seconds" => {
                 stale = Duration::from_secs(value.parse().map_err(|_| "bad --stale-seconds")?);
             }
             _ => return Err("unknown flag"),
         }
     }
-    if refresh < MIN_REFRESH || stale <= refresh {
-        return Err("the refresh must be at least 15 seconds and shorter than the stale window");
+    if stale.is_zero() || stale > DEFAULT_STALE {
+        return Err("the stale window must be 1 to 300 seconds");
     }
     Ok(Args {
         project_key: project_key.ok_or("--project-key is required")?,
-        refresh,
         stale,
     })
 }
 
-/// Read the relay's lines on a plain thread: dispatch answers, signal start,
-/// and close everything at end of input or on a line it cannot accept.
-fn listen(relay: Arc<StdioRelay>, start: watch::Sender<bool>, closed: watch::Sender<bool>) {
+/// Read the relay's lines on a plain thread: dispatch answers, signal start
+/// and refresh requests, and close everything at end of input or on a line it
+/// cannot accept.
+fn listen(
+    relay: Arc<StdioRelay>,
+    start: watch::Sender<bool>,
+    requests: watch::Sender<u64>,
+    closed: watch::Sender<bool>,
+) {
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     loop {
@@ -189,6 +197,7 @@ fn listen(relay: Arc<StdioRelay>, start: watch::Sender<bool>, closed: watch::Sen
             Some("start") => {
                 let _ = start.send(true);
             }
+            Some("refresh") => requests.send_modify(|asked| *asked = asked.wrapping_add(1)),
             _ => break,
         }
     }
@@ -196,10 +205,26 @@ fn listen(relay: Arc<StdioRelay>, start: watch::Sender<bool>, closed: watch::Sen
     let _ = closed.send(true);
 }
 
-/// The pause before the next sweep: the refresh interval, or Jira's backoff
-/// when that is longer.
-fn next_wait(refresh: Duration, backoff: Option<Duration>) -> Duration {
-    backoff.map_or(refresh, |backoff| backoff.max(refresh))
+/// Wait for the person's next request to read again; false once the relay is
+/// gone. Nothing else starts a read.
+async fn requested(
+    requests: &mut watch::Receiver<u64>,
+    closed: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = closed.wait_for(|closed| *closed) => false,
+        changed = requests.changed() => changed.is_ok(),
+    }
+}
+
+/// Hold a requested read for Jira's backoff; false once the relay is gone.
+async fn held(wait: Duration, closed: &mut watch::Receiver<bool>) -> bool {
+    tokio::select! {
+        biased;
+        _ = closed.wait_for(|closed| *closed) => false,
+        () = tokio::time::sleep(wait) => true,
+    }
 }
 
 /// A view's deadline in Unix milliseconds: `left` of its validity from the
@@ -228,9 +253,10 @@ async fn main() -> ExitCode {
     };
     let relay = Arc::new(StdioRelay::default());
     let (start, mut started) = watch::channel(false);
+    let (ask, mut requests) = watch::channel(0_u64);
     let (closed_tx, mut closed) = watch::channel(false);
     let listener = Arc::clone(&relay);
-    std::thread::spawn(move || listen(listener, start, closed_tx));
+    std::thread::spawn(move || listen(listener, start, ask, closed_tx));
 
     let connection = match JiraViewerConnection::new(
         relay,
@@ -299,14 +325,19 @@ async fn main() -> ExitCode {
             cache.invalidate_all();
             return ExitCode::from(3);
         }
-        // Jira's backoff outlasts a refresh interval when it says so.
-        let wait = next_wait(
-            args.refresh,
-            cache.retry_after(viewer, project.id(), Instant::now()),
-        );
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            _ = closed.wait_for(|closed| *closed) => break,
+        // A request made while this read ran is answered by it.
+        requests.borrow_and_update();
+        if !requested(&mut requests, &mut closed).await {
+            break;
+        }
+        if let Some(wait) = cache.retry_after(viewer, project.id(), Instant::now()) {
+            let seconds = wait
+                .as_secs()
+                .saturating_add(u64::from(wait.subsec_nanos() > 0));
+            emit(&json!({"type": "held", "seconds": seconds}));
+            if !held(wait, &mut closed).await {
+                break;
+            }
         }
     }
     cache.invalidate_all();
@@ -325,14 +356,46 @@ mod tests {
         assert_eq!(expires_at_ms(at, Duration::MAX), 0);
     }
 
-    #[test]
-    fn jira_backoff_outlasts_the_refresh_interval() {
-        let refresh = Duration::from_secs(60);
-        assert_eq!(next_wait(refresh, None), refresh);
-        assert_eq!(next_wait(refresh, Some(Duration::from_secs(5))), refresh);
-        assert_eq!(
-            next_wait(refresh, Some(Duration::from_secs(120))),
-            Duration::from_secs(120)
+    #[tokio::test(start_paused = true)]
+    async fn nothing_reads_again_until_the_person_asks() {
+        let (ask, mut requests) = watch::channel(0_u64);
+        let (_close, mut closed) = watch::channel(false);
+        let idle = tokio::time::timeout(
+            Duration::from_secs(7 * 24 * 3600),
+            requested(&mut requests, &mut closed),
+        )
+        .await;
+        assert!(
+            idle.is_err(),
+            "a week passed without a request, and no read started"
         );
+
+        // Repeated requests before the reader looks are one read.
+        ask.send_modify(|asked| *asked += 1);
+        ask.send_modify(|asked| *asked += 1);
+        assert!(requested(&mut requests, &mut closed).await);
+        let again = tokio::time::timeout(
+            Duration::from_secs(3600),
+            requested(&mut requests, &mut closed),
+        )
+        .await;
+        assert!(again.is_err(), "two requests started two reads");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_relay_ends_the_wait_for_a_request_or_a_backoff() {
+        let (_ask, mut requests) = watch::channel(0_u64);
+        let (close, mut closed) = watch::channel(false);
+        close.send_replace(true);
+        assert!(!requested(&mut requests, &mut closed).await);
+        assert!(!held(Duration::MAX, &mut closed).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_requested_read_waits_out_jiras_backoff() {
+        let (_close, mut closed) = watch::channel(false);
+        let began = tokio::time::Instant::now();
+        assert!(held(Duration::from_secs(120), &mut closed).await);
+        assert_eq!(began.elapsed(), Duration::from_secs(120));
     }
 }
