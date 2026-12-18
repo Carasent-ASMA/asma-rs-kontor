@@ -140,19 +140,38 @@ const SAFE_ENTRY_CONFLICT_KIND = "entry_conflict";
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
+ * Normalize a UTC timestamp to canonical form with exactly 3 fractional digits.
+ * Examples:
+ *   "2026-10-25T06:14:01Z"         -> "2026-10-25T06:14:01.000Z"
+ *   "2026-10-25T06:14:01.1Z"       -> "2026-10-25T06:14:01.100Z"
+ *   "2026-10-25T06:14:01.12Z"      -> "2026-10-25T06:14:01.120Z"
+ *   "2026-10-25T06:14:01.123Z"     -> "2026-10-25T06:14:01.123Z"
+ *   "2026-10-25T06:14:01.1234Z"    -> "2026-10-25T06:14:01.123Z" (truncated)
+ */
+function normalizeToCanonicalUtc(value: string): string {
+  const match = value.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/);
+  if (!match) return value; // shouldn't happen if regex validated
+  const [, base, frac = ""] = match;
+  const frac3 = (frac + "000").slice(0, 3);
+  return `${base}.${frac3}Z`;
+}
+
+/**
  * Validate that a string is a strictly valid ISO 8601 UTC timestamp.
- * Returns the string if valid, otherwise null.
- * Accepts formats like "2026-10-25T06:14:01Z" or "2026-10-25T06:14:01.000Z".
+ * Returns the original input string if valid, otherwise null.
+ * Accepts formats like "2026-10-25T06:14:01Z" or "2026-10-25T06:14:01.000Z" or "2026-10-25T06:14:01.1Z" etc.
  */
 function validateIsoUtcTimestamp(value: string | null | undefined): string | null {
   if (!value || typeof value !== "string") return null;
-  // Strict ISO 8601 UTC regex: YYYY-MM-DDTHH:mm:ss(.sss)?Z
+  // Strict ISO 8601 UTC regex: YYYY-MM-DDTHH:mm:ss(.sss)?Z (1-3 fractional digits)
   const isoUtcRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
   if (!isoUtcRegex.test(value)) return null;
   const date = new Date(value);
   if (isNaN(date.getTime())) return null;
-  // Ensure the parsed date serializes back to the same UTC string (no timezone offset)
-  return date.toISOString() === value ? value : null;
+  // Compare canonical forms: both normalized to exactly 3 fractional digits
+  const canonicalInput = normalizeToCanonicalUtc(value);
+  const canonicalDate = date.toISOString(); // always has .000
+  return canonicalInput === canonicalDate ? value : null;
 }
 
 function parse(text: string): unknown {
