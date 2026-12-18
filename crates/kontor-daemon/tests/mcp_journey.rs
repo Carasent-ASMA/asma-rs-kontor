@@ -914,6 +914,10 @@ async fn an_empty_realm_is_bootstrapped_through_mcp_tools_alone() {
     // written would make the journey pass or fail on the wall clock, and an
     // authorization that has silently expired refuses with `authorization_expired`
     // — which looks like a grant that needs re-arming, not like missing a grant.
+    //
+    // The arm omits the runaway budget. A bounded budget admits and launches
+    // nothing until its use is proven (`budget_evidence_missing`); loopback_api's
+    // `an_explicit_budget_without_proven_use_admits_and_launches_nothing` pins it.
     ok(
         &lead,
         "kontor_execution_arm",
@@ -925,13 +929,6 @@ async fn an_empty_realm_is_bootstrapped_through_mcp_tools_alone() {
             "allowed_start": "2020-01-01T00:00:00Z",
             "allowed_end": "2099-01-01T00:00:00Z",
             "max_concurrency": 1,
-            "budget": {
-                "max_tokens": 100_000,
-                "max_commands": 100,
-                "max_duration_seconds": 3_600,
-                "max_cost_minor_units": 1_000,
-                "cost_currency": "NOK",
-            },
             "granted_by": account["account_profile_id"],
             "reason": "the journey is authorized",
         }),
