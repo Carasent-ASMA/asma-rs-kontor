@@ -7,6 +7,65 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Install and upgrade the Paseo plugin with `apps/paseo-plugin/scripts/install.mjs
+  --config-dir "$CONFIG" --paseo-project <id>`.** It plans and validates first,
+  installs through `paseo plugin install`, then seeds, activates and binds the
+  project's `packs/session-prompts.yml`. Shipped content activates
+  automatically. Custom content is never rewritten and needs its reviewed
+  `--revision`. Running `paseo plugin install` alone leaves Paseo projects
+  unbound, and they use the compiled-in default (ASMA-9561).
+- The compiled-in default carries the ASMA-9560 operator decision rule in every
+  desk role card. Desk-chat and ad hoc labels keep the 664a5e72 revisions;
+  ticket and epic sessions started under 664a5e72 or earlier are reissued as
+  the current default on takeover (ASMA-9561).
+- `install.mjs` reloads a `kontor` plugin already configured from its own
+  directory and refuses one configured from another directory. It completes
+  only when Paseo reports the plugin as running. It refuses symlinked `packs/`,
+  `orchestration/` and state directories, and creates the prompts file
+  owner-only (ASMA-9561).
+- Takeover and promotion refuse a `persona.revision` pin the project cannot
+  reissue, including beside the compiled-in label. Promotion records keep the
+  full pin and recheck it around every effect. `unbind` keeps the revisions a
+  Paseo project could reissue, so its existing sessions stay recoverable, and
+  its new launches use the default or its new project's own revisions
+  (ASMA-9561).
+- The compiled-in default is project-neutral. Its ticket and epic role cards
+  say "Tracker duty" where they said "Jira duty". A project that needs its own
+  wording activates its own revision.
+- The bundle reader accepts the optional `orchestration_surface` block in
+  `orchestration.yml` and checks only its shape; it selects nothing. A 0.3.0
+  daemon starts with the block but refuses to preview or publish entry bytes
+  that carry it (O-01) (ASMA-9561).
+- kontord accepts an optional `project.branch.display_order` that is a
+  permutation of `project.branch.types`, at startup and in the bundle reader.
+  It changes no branch rule; any other order or unknown `project.branch` key
+  still refuses. A 0.3.0 daemon refuses to start on a folder that carries it
+  (ASMA-9561).
+- Governed prompts that `project-governed` writes into the operational domain
+  reach kontord only after its owner restarts it on the folder, then previews,
+  publishes and activates the bundle. A running daemon keeps the domain it
+  captured at startup, and existing governed epics keep their domain pin
+  (ASMA-9561).
+
+### Added
+
+- Configurable Kontor sessions: `packs/session-prompts.yml` defines the Paseo
+  plugin's LSA and TPM role cards, handoff and bootstrap messages, per-launch
+  switches, the desk-chat fleet seat and the New lead default.
+  - Activation is per project and bound by content hash, with preview, status
+    and rollback, and needs no release.
+  - Each new session carries `persona.revision`. Takeover and promotion
+    reissue exactly that revision.
+  - The `governed` entries project into the operational domain's
+    `role_prompts` for kontord (ASMA-9561).
+
+### Fixed
+
+- A lead started from a ticket now gets the ticket role card instead of the
+  epic one (ASMA-9561).
+
 ## [0.3.0] - 2026-12-13
 
 ### Upgrade notes

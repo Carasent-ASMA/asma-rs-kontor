@@ -6,9 +6,11 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
-import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, SUMMARY_DELIVERY_NOT_VERIFIED, adamLineagePersona, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
+import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, type PromptReader, SUMMARY_DELIVERY_NOT_VERIFIED, adamLineagePersona, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
+import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
+import { builtinCatalog, resolveSessionPrompts, templateVersion, type PromptCatalog } from "../server/session-prompts";
 import type { SummaryRevision } from "../shared/session-navigator";
-import { deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
+import { PROMPTS_REVISION_LABEL, deskIssueProblem, deskKind, issueDesk, issueTopic, leadTitle, leadWorkspaceName, normalizeTopic, takeoverModeChoice, topicProblem, type CreateProvider, type CreateRequest, type JiraIssue } from "../shared/session-create";
 import { promotionRecordSchema } from "../shared/session-promotion";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
@@ -68,7 +70,7 @@ const dirs: string[] = [];
 afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
 
 async function setup({ switchText = null as string | null, answerMs = 5_000, existing = [] as Agent[], offline = false, timelineText = "Handoff: the plan is approved." as string | null,
-  workspaceProblem = null as string | null, failWorkspaceCreate = false, mirrorBootstrapOnTimeline = true } = {}) {
+  workspaceProblem = null as string | null, failWorkspaceCreate = false, mirrorBootstrapOnTimeline = true, prompts = undefined as PromptReader | undefined } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kontor-create-test-")); dirs.push(root);
   const switchFile = join(root, "create.json"), stateRoot = join(root, "state"), summaryRoot = join(root, "summaries");
   if (switchText !== null) await writeFile(switchFile, switchText);
@@ -140,7 +142,7 @@ async function setup({ switchText = null as string | null, answerMs = 5_000, exi
   } as unknown as CreateClient;
   // The OpenCode configuration is never read from the machine running the test: a synthetic host with no documents.
   const host = { env: {}, home: join(root, "home"), system: false, stopAt: root };
-  const service = createSessionCreateService(client, stateRoot, switchFile, answerMs, jira, summaryRoot, host);
+  const service = createSessionCreateService(client, stateRoot, switchFile, answerMs, jira, summaryRoot, host, undefined, undefined, undefined, prompts);
   return { service, client, create, workspacesCreate, list, snapshot, listFeatures, refresh, host, agents, intents, stateRoot, summaryRoot, switchFile, timeline, jira, live,
     setReadback: (patch: Partial<Agent>) => { readbackPatch = patch; }, setOffline: (value: boolean) => { offline = value; } };
 }
@@ -487,7 +489,8 @@ describe("new session create", () => {
     expect(s.create).toHaveBeenCalledTimes(1);
     const sent = s.create.mock.calls[0]![0];
     expect(sent).toEqual({ idempotencyKey: input.requestId, title,
-      labels: { role: "LSA", "title.auto": title, persona: personaVersion("lsa-chat", true), "create.request": input.requestId },
+      labels: { role: "LSA", "title.auto": title, persona: personaVersion("lsa-chat", true), [PROMPTS_REVISION_LABEL]: builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision,
+        "create.request": input.requestId },
       config: { provider: "claude/opus", modeId: "default", thinkingOptionId: "max", systemPrompt: expect.stringContaining("may be promoted in place") } });
     expect(Object.keys(sent.labels!).some((key) => key.startsWith("kontor.") || key.includes("orchestration"))).toBe(false);
     expect(sent.config.systemPrompt).toContain("desk DESK • ADAM, workspace ADHOC (wks-created)");
@@ -542,7 +545,7 @@ describe("new session create", () => {
     expect(sent.title).toBe(title);
     expect(sent.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": title, "create.request": expect.any(String) });
     expect(sent.labels).not.toHaveProperty("ticket");
-    expect(sent.config.systemPrompt).toContain("Jira duty:");
+    expect(sent.config.systemPrompt).toContain("Tracker duty:");
     expect(sent.config.systemPrompt).toContain("Wall protocol.");
     expect(sent.config.systemPrompt).toContain("A widen this ticket");
     expect(sent).not.toHaveProperty("prompt");
@@ -564,6 +567,74 @@ describe("new session create", () => {
     expect(s.create).toHaveBeenCalledTimes(1);
   });
 
+  describe("project session prompts", () => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin;
+    const catalogOf = (text: string, problem: string | null = null): PromptCatalog => {
+      const current = resolveSessionPrompts(text);
+      return { builtin, current: problem ? null : current, projectKey: "EXM", active: null, problem, known: [builtin, current] };
+    };
+    const marked = (marker: string) => DEFAULT_SESSION_PROMPTS_YAML.replace("for this ticket. Your outputs", `for this ticket (${marker}). Your outputs`);
+
+    it("pins each new session to the revision active for its Paseo project when it is created", async () => {
+      let text = marked("first");
+      const reader = vi.fn<PromptReader>(async () => catalogOf(text));
+      const s = await setup({ prompts: reader });
+      expect(await s.service.create(request({ projectId: "prj-tickets", start: "from-jira", issueKey: "ASMA-103", topic: undefined }))).toMatchObject({ state: "verified" });
+      text = marked("second");
+      expect(await s.service.create(request({ projectId: "prj-tickets", start: "from-jira", issueKey: "ASMA-102", topic: undefined }))).toMatchObject({ state: "verified" });
+      expect(reader).toHaveBeenCalledWith("prj-tickets");
+      const [first, second] = s.create.mock.calls.map(([input]) => input);
+      for (const [sent, marker] of [[first!, "first"], [second!, "second"]] as const) {
+        const revision = resolveSessionPrompts(marked(marker));
+        expect(sent.labels).toMatchObject({ persona: templateVersion("lsa-ticket", revision.templates["lsa-ticket"]!, true), [PROMPTS_REVISION_LABEL]: revision.revision });
+        expect(String(sent.config.systemPrompt)).toContain(`for this ticket (${marker}).`);
+      }
+    });
+
+    it("pins a session created on the compiled-in default to the default revision", async () => {
+      const s = await setup();
+      expect(await s.service.create(request())).toMatchObject({ state: "verified" });
+      expect(s.create.mock.calls[0]![0].labels).toMatchObject({ persona: personaVersion("lsa-chat", true), [PROMPTS_REVISION_LABEL]: builtin.revision });
+    });
+
+    it("refuses a launch the project switched off, and every launch while its prompts cannot be verified", async () => {
+      const off = DEFAULT_SESSION_PROMPTS_YAML.replace(/  - role: TPM\n    context: ticket\n    parts:\n[\s\S]*?(?=\n  - role: TPM\n    context: epic)/, "  - role: TPM\n    context: ticket\n    enabled: false\n");
+      const s = await setup({ prompts: async () => catalogOf(off) });
+      expect(await s.service.create(request({ role: "TPM", projectId: "prj-tickets", start: "from-jira", issueKey: "ASMA-103", topic: undefined })))
+        .toMatchObject({ state: "refused", message: expect.stringContaining("A TPM for a ticket is switched off") });
+      expect(await s.service.options({ projectId: "prj-tickets" })).toMatchObject({ notes: expect.arrayContaining([expect.stringContaining("A TPM for a ticket")]) });
+      // The LSA ticket launch stays on.
+      expect(await s.service.create(request({ projectId: "prj-tickets", start: "from-jira", issueKey: "ASMA-103", topic: undefined }))).toMatchObject({ state: "verified" });
+      const broken = await setup({ prompts: async () => catalogOf(DEFAULT_SESSION_PROMPTS_YAML, "project EXM: names revision 0123456789ab, which is not retained intact") });
+      expect(await broken.service.create(request())).toMatchObject({ state: "refused", message: expect.stringContaining("could not be verified") });
+      expect(broken.create).not.toHaveBeenCalled();
+      expect(s.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("offers the project's lead default instead of the Codex fallback", async () => {
+      const configured = DEFAULT_SESSION_PROMPTS_YAML.replace("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n  model: opus\n");
+      expect(await (await setup({ prompts: async () => catalogOf(configured) })).service.options({ projectId: "prj-adam" }))
+        .toMatchObject({ leadDefault: { provider: "claude", model: "opus" } });
+      expect(await (await setup()).service.options({ projectId: "prj-adam" })).toMatchObject({ leadDefault: null });
+    });
+
+    it("routes a one-tap chat through the project's lead default and fleet seat, else the Codex fallback and the unique seat", async () => {
+      const configured = DEFAULT_SESSION_PROMPTS_YAML.replace("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n  model: opus\n")
+        .replace("  - role: LSA\n    context: desk-chat\n", "  - role: LSA\n    context: desk-chat\n    fleet_slot: pairing\n");
+      for (const [text, fallback, seat] of [[configured, { provider: "claude", model: "opus" }, "function"], [DEFAULT_SESSION_PROMPTS_YAML, undefined, "undefined"]] as const) {
+        const s = await setup();
+        s.live.push(workspace("wks-adam-adhoc", "prj-adam", "DESK • ADAM", "ADHOC"));
+        const select = vi.fn(async (..._args: unknown[]) => ({ model: "opus", effort: "max", validUntil: Date.now() + 60000 }));
+        const service = createSessionCreateService(s.client, s.stateRoot, s.switchFile, undefined, undefined, undefined, s.host, async () => null, select as never, undefined,
+          async () => catalogOf(text));
+        expect(await service.create(request({ topic: undefined, autoTopic: true, quickChat: {}, modeId: "default" }))).toMatchObject({ state: "verified" });
+        const [, , , , fleet, , given] = select.mock.calls[0]!;
+        expect(given).toEqual(fallback);
+        expect(typeof fleet).toBe(seat);
+      }
+    });
+  });
+
   it("places a bound TPM from an epic in TPM", async () => {
     const s = await setup();
     expect(await s.service.create(request({ role: "TPM", start: "from-jira", issueKey: "ASMA-100", topic: undefined })))
@@ -578,8 +649,12 @@ describe("new session create", () => {
     const s = await setup();
     expect(await s.service.create(request({ projectId: "prj-tickets", start: "from-jira", issueKey: key, topic: undefined })))
       .toMatchObject({ state: "verified", workspaceId: "wks-tickets-lsa" });
-    expect(s.create.mock.calls[0]![0].labels).toMatchObject({ ticket: key });
+    expect(s.create.mock.calls[0]![0].labels).toMatchObject({ ticket: key, persona: personaVersion("lsa-ticket", true) });
     expect(s.create.mock.calls[0]![0].labels).not.toHaveProperty("epic");
+    // A ticket gets the ticket persona, never the epic one.
+    const prompt = String(s.create.mock.calls[0]![0].config.systemPrompt);
+    expect(prompt).toContain(`Scope: ticket ${key}.`);
+    expect(prompt).not.toMatch(/Scope: epic|for this epic/);
   });
 
   it.each([
@@ -635,7 +710,7 @@ describe("new session create", () => {
     const sent = s.create.mock.calls[0]![0];
     expect(sent.config).toEqual({ provider: "opencode/big" });
     expect(sent.prompt).toContain("You are Adam, playing TPM");
-    expect(sent.prompt).toContain("Jira duty:");
+    expect(sent.prompt).toContain("Tracker duty:");
     expect(sent.prompt).toContain("Wall protocol.");
     expect(sent.prompt).toContain("bootstrap message, not a task");
     expect(sent.labels!.persona).toMatch(/^kontor-tpm-bound\+bootstrap@[a-f0-9]{12}$/);
@@ -1093,6 +1168,10 @@ describe("lead prompt routing and revision reissue", () => {
   });
 
   const previousRevisions = [
+    { kind: "lsa-bound" as const, label: "kontor-lsa-bound@45f06ec082fe", bootstrap: "kontor-lsa-bound+bootstrap@45f06ec082fe", title: "LSA • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa" } },
+    { kind: "tpm-bound" as const, label: "kontor-tpm-bound@98c59773a1f2", bootstrap: "kontor-tpm-bound+bootstrap@98c59773a1f2", title: "TPM • ASMA-100 • Route review",
+      place: { desk: "DESK • ADAM", workspace: "TPM", workspaceId: "wks-tpm" } },
     { kind: "lsa-chat" as const, label: "kontor-lsa-chat@1a470872b7c7", bootstrap: "kontor-lsa-chat+bootstrap@1a470872b7c7", title: "LSA • ADHOC • Route review",
       place: { desk: "DESK • ADAM", workspace: "ADHOC", workspaceId: "wks-adhoc" } },
     { kind: "lsa-ad-hoc" as const, label: "kontor-lsa-adhoc@d2c11a8d1fc4", bootstrap: "kontor-lsa-adhoc+bootstrap@d2c11a8d1fc4", title: "LSA • ADHOC • Route review",
@@ -1244,13 +1323,13 @@ describe("lead prompt routing and revision reissue", () => {
       { revision: "c9784085c889", commit: "14974094", workspace: "ADAM", support: ["kontor-lsa-adhoc"], desk: "DESK • ADAM" },
     ] as const;
 
-    it("recognizes exactly the 37 observed older labels with exact provenance", () => {
+    it("recognizes exactly the 41 observed older labels with exact provenance", () => {
       const older = [
         ...previousRevisions.flatMap((entry) => [entry.label, entry.bootstrap]),
         ...HISTORICAL.flatMap((entry) => entry.support.map((prefix) => `${prefix}@${entry.revision}`)),
       ];
-      expect(new Set(older).size).toBe(37);
-      // The 068d3869, ASMA-9552, ASMA-9520 and older pre-ASMA-9520 revisions stay
+      expect(new Set(older).size).toBe(41);
+      // The 664a5e72 bound, 068d3869, ASMA-9552, ASMA-9520 and older pre-ASMA-9520 revisions stay
       // recognized in supported and bootstrap form.
       for (const entry of previousRevisions) {
         for (const [label, expected] of [[entry.label, entry.kind], [entry.bootstrap, entry.kind]] as const) {
@@ -1341,9 +1420,10 @@ describe("lead prompt routing and revision reissue", () => {
         .toHaveProperty("refused");
     });
 
-    it("recognizes current, 068d3869, ASMA-9552 and ASMA-9520 lsa-ad-hoc revisions for chained ADAM lineage", () => {
+    it("recognizes current, 664a5e72, 068d3869, ASMA-9552 and ASMA-9520 lsa-ad-hoc revisions for chained ADAM lineage", () => {
       for (const persona of [
         personaVersion("lsa-ad-hoc", true), personaVersion("lsa-ad-hoc", false),
+        "kontor-lsa-adhoc@02a97a78d109", "kontor-lsa-adhoc+bootstrap@02a97a78d109",
         "kontor-lsa-adhoc@d2c11a8d1fc4", "kontor-lsa-adhoc+bootstrap@d2c11a8d1fc4",
         "kontor-lsa-adhoc@108802271652", "kontor-lsa-adhoc+bootstrap@108802271652",
         "kontor-lsa-adhoc@6897453290bd", "kontor-lsa-adhoc+bootstrap@6897453290bd",
@@ -1358,6 +1438,8 @@ describe("lead prompt routing and revision reissue", () => {
         "kontor-lsa-chat@6897453290bd",
         "kontor-lsa-chat+bootstrap@6897453290bd",
         "kontor-lsa-adhoc@000000000000",
+        "kontor-lsa-chat@7b53a381ef0b",
+        "kontor-lsa-chat+bootstrap@7b53a381ef0b",
       ]) expect(adamLineagePersona(persona), persona).toBe(false);
       for (const kind of ["lsa-chat", "lsa-bound", "tpm-bound"] as const) {
         for (const supported of [true, false]) {
@@ -1367,10 +1449,12 @@ describe("lead prompt routing and revision reissue", () => {
       }
     });
 
-    it("reissues prior-host 068d3869, ASMA-9552 and ASMA-9520 chained ADAM successors only with verified lineage", () => {
+    it("reissues prior-host 664a5e72, 068d3869, ASMA-9552 and ASMA-9520 chained ADAM successors only with verified lineage", () => {
       const place = { desk: "DESK • ADAM", workspace: "ADAM", workspaceId: "wks-adam" };
       const lineage = (epic: string | null) => ({ legacyAdamPlacement: { epic } });
       for (const [persona, provider, supported] of [
+        ["kontor-lsa-adhoc@02a97a78d109", "claude", true],
+        ["kontor-lsa-adhoc+bootstrap@02a97a78d109", "opencode", false],
         ["kontor-lsa-adhoc@d2c11a8d1fc4", "claude", true],
         ["kontor-lsa-adhoc@d2c11a8d1fc4", "opencode", false],
         ["kontor-lsa-adhoc+bootstrap@d2c11a8d1fc4", "claude", true],

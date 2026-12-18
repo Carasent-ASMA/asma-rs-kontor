@@ -64,9 +64,93 @@ pub struct OrchestrationSource {
     pub fleet: String,
     /// The Core Team source: [`CORE_TEAM_SOURCE`].
     pub core_team: String,
+    /// Optional surface spellings; shape-checked and never read.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orchestration_surface: Option<SurfaceSpellings>,
     /// Project data; its publication policy resolves into the immutable manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<serde_yaml_ng::Value>,
+}
+
+/// The optional `orchestration_surface` block: each orchestration surface's
+/// plan and tracker spellings (`docs/GLOSSARY.md`). The bundle reader checks
+/// its shape, exactly as the Paseo plugin does, and nothing reads it: it
+/// selects no role, binding, permission, route or activation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceSpellings {
+    /// Both surfaces, each spelled once.
+    pub surfaces: Surfaces,
+}
+
+/// The two orchestration surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Surfaces {
+    /// Paseo-direct.
+    pub paseo: SurfaceSpelling,
+    /// Kontor-governed.
+    pub kontor: SurfaceSpelling,
+}
+
+/// One surface's spellings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceSpelling {
+    /// Plan field values, at least one.
+    pub field_values: Vec<Spelling>,
+    /// The plan marker.
+    pub marker: Spelling,
+    /// The tracker label; present, and null when the surface has none.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub label: Option<Spelling>,
+    /// Further tracker labels read as this surface.
+    pub label_aliases: Vec<Spelling>,
+}
+
+/// One spelling: YAML text. A number, boolean or null is refused rather
+/// than read as text, as the Paseo plugin's reader refuses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Spelling(pub String);
+
+impl<'de> Deserialize<'de> for Spelling {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match serde_yaml_ng::Value::deserialize(deserializer)? {
+            serde_yaml_ng::Value::String(text) => Ok(Self(text)),
+            _ => Err(serde::de::Error::custom("a spelling is text")),
+        }
+    }
+}
+
+/// A present `orchestration_surface` must be the block: `null` is refused,
+/// not read as absent.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<SurfaceSpellings>, D::Error> {
+    SurfaceSpellings::deserialize(deserializer).map(Some)
+}
+
+impl SurfaceSpellings {
+    /// Every spelling is non-empty text without a control character, and
+    /// each surface has at least one field value.
+    fn valid(&self) -> bool {
+        let text =
+            |Spelling(value): &Spelling| !value.is_empty() && !value.chars().any(char::is_control);
+        [&self.surfaces.paseo, &self.surfaces.kontor]
+            .into_iter()
+            .all(|surface| {
+                !surface.field_values.is_empty()
+                    && surface.field_values.iter().all(text)
+                    && text(&surface.marker)
+                    && surface.label.as_ref().is_none_or(text)
+                    && surface.label_aliases.iter().all(text)
+            })
+    }
 }
 
 /// `teams/core-team.yml`: the explicit selected roster.
@@ -171,7 +255,12 @@ pub fn resolve_bundle(
         crate::project_policy::parse(sources.orchestration).map_err(invalid)?;
     let selector: OrchestrationSource =
         serde_yaml_ng::from_str(sources.orchestration).map_err(|_| invalid(O01))?;
-    if selector.schema_version != SOURCE_SCHEMA_VERSION {
+    if selector.schema_version != SOURCE_SCHEMA_VERSION
+        || !selector
+            .orchestration_surface
+            .as_ref()
+            .is_none_or(SurfaceSpellings::valid)
+    {
         return Err(invalid(O01));
     }
     if !matches!(
@@ -311,6 +400,7 @@ pub fn propose_orchestration() -> Result<String, FleetError> {
         schema_version: SOURCE_SCHEMA_VERSION,
         fleet: FLEET_SOURCE.to_owned(),
         core_team: CORE_TEAM_SOURCE.to_owned(),
+        orchestration_surface: None,
         project: None,
     })
     .map_err(|_| invalid(O01))
@@ -473,6 +563,92 @@ mod tests {
         assert_eq!(
             refused(resolve_bundle(&source.sources(), &source.catalog, &domain)),
             "invalid project.consultation_layout"
+        );
+    }
+
+    #[test]
+    fn a_branch_display_order_changes_no_bundle_rule() {
+        let mut source = authoring();
+        source.orchestration = edited(&source.orchestration, |value| {
+            value["project"] = serde_yaml_ng::from_str(
+                "key: EXM\nworktree_layout: managed/trees/<key-slug>/<module>\nconsultation_layout: consultations/<key-slug>/<node>\nforge: {base_branch: trunk}\nbranch:\n  types: [feat, chore]\n  pattern: '^(feat|chore)/<KEY>-<number>-<slug>$'\n  commit_pattern: '^<KEY>-<number> <summary>$'\n",
+            )
+            .unwrap();
+        });
+        let domain = kontor_profiles::bundled_operational_domain().unwrap();
+        let without = resolve_bundle(&source.sources(), &source.catalog, &domain).unwrap();
+        let with_order = |order: &str| {
+            edited(&source.orchestration, |value| {
+                value["project"]["branch"]["display_order"] =
+                    serde_yaml_ng::from_str(order).unwrap();
+            })
+        };
+        let ordered = with_order("[chore, feat]");
+        let with = resolve_bundle(
+            &BundleSources {
+                orchestration: &ordered,
+                ..source.sources()
+            },
+            &source.catalog,
+            &domain,
+        )
+        .unwrap();
+        let mut expected = without.manifest.clone();
+        for key in [
+            ORCHESTRATION_SOURCE,
+            kontor_fleet_activation::routes::PROJECT_SOURCE,
+        ] {
+            expected
+                .sources
+                .insert(key.to_owned(), ContentHash::of(ordered.as_bytes()));
+        }
+        assert_eq!(with.manifest, expected);
+        let rules = &with
+            .manifest
+            .consultation_layout
+            .as_ref()
+            .unwrap()
+            .branch_rules;
+        assert!(
+            rules
+                .types
+                .iter()
+                .map(|kind| kind.as_str())
+                .eq(["feat", "chore"])
+        );
+        for refused_order in [
+            "[chore]",
+            "[chore, feat, fix]",
+            "[chore, chore]",
+            "[feat, chore, feat]",
+        ] {
+            let orchestration = with_order(refused_order);
+            assert_eq!(
+                refused(resolve_bundle(
+                    &BundleSources {
+                        orchestration: &orchestration,
+                        ..source.sources()
+                    },
+                    &source.catalog,
+                    &domain,
+                )),
+                "project.branch.display_order must be a permutation of project.branch.types",
+                "{refused_order}"
+            );
+        }
+        let unknown = edited(&source.orchestration, |value| {
+            value["project"]["branch"]["order"] = "feat".into();
+        });
+        assert_eq!(
+            refused(resolve_bundle(
+                &BundleSources {
+                    orchestration: &unknown,
+                    ..source.sources()
+                },
+                &source.catalog,
+                &domain,
+            )),
+            "unknown project.branch field"
         );
     }
 
@@ -684,6 +860,72 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SurfaceCases {
+        cases: Vec<SurfaceCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SurfaceCase {
+        name: String,
+        accept: bool,
+        block: String,
+    }
+
+    /// The cases the Paseo plugin's reader asserts too, so both readers agree.
+    const SURFACE_CASES: &str =
+        include_str!("../../../tests/fixtures/config/orchestration-surface-cases.json");
+
+    #[test]
+    fn surface_spellings_are_checked_by_shape_and_select_nothing() {
+        let authoring = authoring();
+        let domain = kontor_profiles::bundled_operational_domain().unwrap();
+        let resolve = |orchestration: &str| {
+            resolve_bundle(
+                &BundleSources {
+                    orchestration,
+                    ..authoring.sources()
+                },
+                &authoring.catalog,
+                &domain,
+            )
+        };
+        let without = resolve(&authoring.orchestration).expect("the selector alone");
+        let cases: SurfaceCases = serde_json::from_str(SURFACE_CASES).expect("the shared cases");
+        assert!(cases.cases.iter().filter(|case| case.accept).count() >= 4);
+        assert!(cases.cases.iter().filter(|case| !case.accept).count() >= 20);
+        for case in cases.cases {
+            let orchestration = format!("{}{}", authoring.orchestration, case.block);
+            match resolve(&orchestration) {
+                Ok(with) => {
+                    assert!(case.accept, "{} was accepted", case.name);
+                    // Only the selector's own source hashes change: the policy,
+                    // roster, catalog pin, publication and consultation do not.
+                    let mut expected = without.manifest.clone();
+                    for source in [
+                        ORCHESTRATION_SOURCE,
+                        kontor_fleet_activation::routes::PROJECT_SOURCE,
+                    ] {
+                        expected
+                            .sources
+                            .insert(source.to_owned(), ContentHash::of(orchestration.as_bytes()));
+                    }
+                    assert_eq!(with.manifest, expected, "{}", case.name);
+                    assert_eq!(with.roster.hash(), without.roster.hash(), "{}", case.name);
+                    assert_eq!(with.revision, without.revision, "{}", case.name);
+                    assert_eq!(
+                        with.orchestration_source.as_deref(),
+                        Some(orchestration.as_str())
+                    );
+                }
+                Err(error) => {
+                    assert!(!case.accept, "{} was refused: {error:?}", case.name);
+                    assert_eq!(refused(Err::<(), _>(error)), O01, "{}", case.name);
+                }
+            }
+        }
     }
 
     #[test]

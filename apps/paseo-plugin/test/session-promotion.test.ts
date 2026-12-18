@@ -1,15 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { createPromotionService, type PromotionClient } from "../server/session-promotion";
-import { promotionBindingFor } from "../server/session-canonical";
+import { promotionBindingFor, records, transferPromotion } from "../server/session-canonical";
 import { promotionRecordSchema } from "../shared/session-promotion";
 import { PERSONA_VERSION, personaVersion, reissuePersona } from "../server/session-create";
 import { TITLE_AUTO_LABEL } from "../shared/session-create";
-import type { JiraSearch } from "../server/session-create";
+import type { JiraSearch, PromptReader } from "../server/session-create";
+import { builtinCatalog, resolveSessionPrompts, templateVersion, type PromptCatalog } from "../server/session-prompts";
+import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
+import { PROMPTS_REVISION_LABEL } from "../shared/session-create";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 const dirs: string[] = [];
@@ -35,7 +39,7 @@ function workspace(id: string, name: string, patch: Partial<PaseoWorkspace> = {}
     statusEnteredAt: null, activityAt: null, scripts: [], ...patch };
 }
 
-async function setup({ source = agent("agent-adhoc"), others = [] as Agent[], runText = ack, sendError = null as Error | null, timeline = summary as string | null } = {}) {
+async function setup({ source = agent("agent-adhoc"), others = [] as Agent[], runText = ack, sendError = null as Error | null, timeline = summary as string | null, prompts = undefined as PromptReader | undefined } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kontor-promotion-")); dirs.push(root);
   const switchFile = join(root, "create.json");
   const agents = new Map([source, ...others].map((value) => [value.id, value]));
@@ -63,11 +67,120 @@ async function setup({ source = agent("agent-adhoc"), others = [] as Agent[], ru
   } as unknown as PromotionClient;
   const jira = vi.fn<JiraSearch>(async ({ query }) => ({ issues: [{ id: "100", key: query, summary: "Epic", created: "2026-10-01", type: "Epic", epic: true,
     status: "In Development", statusCategory: "In Progress", open: true, parent: null }], hasMore: false, nextPageToken: null, failure: null }));
-  const service = createPromotionService(client, root, switchFile, jira);
+  const service = createPromotionService(client, root, switchFile, jira, prompts);
   return { service, send, run, agents, homes, root, switchFile, jira, list, timelineRefetch };
 }
 
 describe("ADHOC LSA conditional promotion", () => {
+  it("promotes a lead issued by its project's configured revision only through that revision's pin", async () => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin;
+    const current = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML.replaceAll("Scope: ADHOC. Topic: {topic}.", "Scope: ADHOC. Topic: {topic}. Configured."));
+    const issued = templateVersion("lsa-ad-hoc", current.templates["lsa-ad-hoc"]!, true);
+    expect(issued).not.toBe(personaVersion("lsa-ad-hoc", true));
+    const catalog: PromptCatalog = { builtin, current, projectKey: "EXM", active: null, problem: null, known: [builtin, current] };
+    const reader = vi.fn<PromptReader>(async () => catalog);
+    const labels = { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: issued };
+    const pinned = await setup({ source: agent("agent-adhoc", { labels: { ...labels, [PROMPTS_REVISION_LABEL]: current.revision } }), prompts: reader });
+    expect(await pinned.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
+    expect(reader).toHaveBeenCalledWith("prj-adam");
+    // Unpinned, the label can only be a fixed legacy one; pinned to a revision this project does not hold, it fails closed.
+    for (const [patch, prompts, refusal] of [[{}, reader, "legacy fixed ADHOC persona"], [{ [PROMPTS_REVISION_LABEL]: current.revision }, undefined, "persona.revision pin is not a revision"]] as const) {
+      const s = await setup({ source: agent("agent-adhoc", { labels: { ...labels, ...patch } }), prompts });
+      expect(await s.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" }))
+        .toMatchObject({ state: "refused", message: expect.stringContaining(refusal) });
+      expect(s.send).not.toHaveBeenCalled();
+    }
+  });
+
+  const foreign = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML.replace("Handoff summary from the source session", "Another project's handoff")).revision;
+  it.each([
+    ["unknown", "f".repeat(64)],
+    ["foreign", foreign],
+    ["empty", ""],
+    ["short", "abc123"],
+    ["uppercase", builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision.toUpperCase()],
+  ])("fails closed on an %s persona.revision pin beside the compiled-in ADHOC label, before any effect or record", async (_name, pin) => {
+    const canonical = agent("agent-canonical", { workspaceId: "wks-lsa", title: "LSA • ASMA-100 • Other topic",
+      labels: { role: "LSA", epic: "ASMA-100", [TITLE_AUTO_LABEL]: "LSA • ASMA-100 • Other topic", persona: personaVersion("lsa-bound", true) } });
+    const source = agent("agent-adhoc", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: PERSONA_VERSION, [PROMPTS_REVISION_LABEL]: pin } });
+    for (const others of [[], [canonical]]) {
+      const s = await setup({ source, others });
+      expect(await s.service.promote({ requestId: randomUUID(), agentId: source.id, epic: "ASMA-100", ...(others.length ? { summary: { text: summary, revision: summaryRevision } } : {}) }))
+        .toMatchObject({ state: "refused", message: expect.stringContaining("persona.revision pin is not a revision this project issued") });
+      expect([s.send.mock.calls.length, s.run.mock.calls.length, existsSync(join(s.root, "promotion-v1"))]).toEqual([0, 0, false]);
+    }
+  });
+
+  it("promotes an exactly pinned compiled-in label, keeps the full revision and still promotes an unpinned one", async () => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision;
+    for (const pin of [builtin, null]) {
+      const labels: Record<string, string> = { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: PERSONA_VERSION, ...(pin ? { [PROMPTS_REVISION_LABEL]: pin } : {}) };
+      const s = await setup({ source: agent("agent-adhoc", { labels }) });
+      const requestId = randomUUID();
+      expect(await s.service.promote({ requestId, agentId: "agent-adhoc", epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
+      const record = promotionRecordSchema.parse(JSON.parse(await readFile(join(s.root, "promotion-v1", `${requestId}.json`), "utf8")));
+      expect(record.persona).toEqual({ issued: PERSONA_VERSION, effective: PERSONA_VERSION, revision: pin });
+    }
+  });
+
+  it.each([
+    ["changed", "builtin", "f".repeat(64)],
+    ["removed", "builtin", undefined],
+    ["added", undefined, "builtin"],
+  ] as const)("refuses when the persona.revision pin is %s during discovery, before any effect", async (_name, before, after) => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision;
+    const value = (pin: string | undefined): Record<string, string> => pin === undefined ? {} : { [PROMPTS_REVISION_LABEL]: pin === "builtin" ? builtin : pin };
+    const s = await setup({ source: agent("agent-adhoc", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: PERSONA_VERSION, ...value(before) } }) });
+    const original = s.list.getMockImplementation()!;
+    s.list.mockImplementationOnce(async (options) => {
+      const result = await original(options);
+      const source = s.agents.get("agent-adhoc")!;
+      const { [PROMPTS_REVISION_LABEL]: _pin, ...rest } = source.labels ?? {};
+      s.agents.set(source.id, { ...source, labels: { ...rest, ...value(after) } });
+      return result;
+    });
+    expect(await s.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" }))
+      .toMatchObject({ state: "refused", message: expect.stringContaining("persona.revision pin changed, appeared or was removed") });
+    expect([s.send.mock.calls.length, existsSync(join(s.root, "promotion-v1"))]).toEqual([0, false]);
+  });
+
+  it("does not claim a promotion or handoff when the source pin changes around the effect", async () => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision;
+    const labels = { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: PERSONA_VERSION, [PROMPTS_REVISION_LABEL]: builtin };
+    const drop = (s: Awaited<ReturnType<typeof setup>>) => {
+      const source = s.agents.get("agent-adhoc")!;
+      s.agents.set(source.id, { ...source, labels: { ...labels, [PROMPTS_REVISION_LABEL]: "f".repeat(64) } });
+    };
+    const promoted = await setup({ source: agent("agent-adhoc", { labels }) });
+    promoted.send.mockImplementationOnce(async () => drop(promoted));
+    expect(await promoted.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" })).toMatchObject({ state: "unknown" });
+    const canonical = agent("agent-canonical", { workspaceId: "wks-lsa", title: "LSA • ASMA-100 • Other topic",
+      labels: { role: "LSA", epic: "ASMA-100", [TITLE_AUTO_LABEL]: "LSA • ASMA-100 • Other topic", persona: personaVersion("lsa-bound", true) } });
+    const handed = await setup({ source: agent("agent-adhoc", { labels }), others: [canonical] });
+    handed.run.mockImplementationOnce(async () => { drop(handed); return { status: "idle", lastMessage: ack, permission: null }; });
+    expect(await handed.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100", summary: { text: summary, revision: summaryRevision } }))
+      .toMatchObject({ state: "unknown", acknowledgement: "unknown" });
+  });
+
+  it("marks a promoted binding stale when its pin changes, appears or disappears, and carries the successor's pin on takeover", async () => {
+    const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision;
+    const base = { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: PERSONA_VERSION };
+    for (const [before, after] of [[builtin, "f".repeat(64)], [builtin, undefined], [undefined, builtin]] as const) {
+      const pinned = (pin: string | undefined): Record<string, string> => pin === undefined ? base : { ...base, [PROMPTS_REVISION_LABEL]: pin };
+      const s = await setup({ source: agent("agent-adhoc", { labels: pinned(before) }) });
+      expect(await s.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
+      expect((await s.service.list())[0]!.validation.state).toBe("current");
+      s.agents.set("agent-adhoc", { ...s.agents.get("agent-adhoc")!, labels: pinned(after) });
+      expect((await s.service.list())[0]!.validation).toMatchObject({ state: "stale", message: expect.stringContaining("persona.revision pin changed, appeared or was removed") });
+    }
+    const s = await setup({ source: agent("agent-adhoc", { labels: { ...base, [PROMPTS_REVISION_LABEL]: builtin } }) });
+    expect(await s.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
+    const native = { workspaceId: "wks-adhoc", workspace: "ADHOC", title: sourceTitle, titleAuto: sourceTitle, observedAt: "2026-10-28T00:00:00.000Z", revision: "r2" };
+    expect(await transferPromotion(s.root, "agent-adhoc", { agentId: "agent-next", native, persona: PERSONA_VERSION, revision: builtin }, "ASMA-100")).toBeNull();
+    const moved = (await records(s.root)).find((entry) => entry.agentId === "agent-next")!;
+    expect(moved.persona).toEqual({ issued: PERSONA_VERSION, effective: PERSONA_VERSION, revision: builtin });
+  });
+
   it("promotes the same native session when no epic lead exists and keeps native and logical placement separate", async () => {
     const s = await setup();
     const source = s.agents.get("agent-adhoc")!;

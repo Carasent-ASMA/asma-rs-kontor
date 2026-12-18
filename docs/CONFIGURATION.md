@@ -117,7 +117,7 @@ until clean empty-state startup, project isolation and admission are qualified.
 
 ```text
 <config folder>/                    explicitly selected; any path, any name
-  orchestration/orchestration.yml   entry: schema_version, bundle selectors, project: block
+  orchestration/orchestration.yml   entry: schema_version, bundle selectors, optional orchestration_surface, project: block
   orchestration/orchestration.schema.yml  the project: block's required-key schema
   orchestration/fleet.yml           fleet policy (schema_version 2)
   orchestration/route-qualifications.yml  hash-bound route qualification records
@@ -127,6 +127,7 @@ until clean empty-state startup, project isolation and admission are qualified.
   orchestration/pr-desk.yml         PR desk policy: start budget, active-PR policy, silence windows, round limits
   tracker/*.yml                     tracker connection, field/workflow specs and credential references
   packs/*.yml                       team and profile overlay, committee presets and role prompts
+  packs/session-prompts.yml         Paseo session prompts, launch switches and lead default; plugin-activated
   forge/github-app.example.yml      committed GitHub App placeholder
   attention.yml                     optional attention policy
   attention.env                     placeholder sample for <state-root>/.env; never loaded here
@@ -190,6 +191,7 @@ effect.
 | --- | --- | --- | --- |
 | Bootstrap | folder selection, `host.yml`, state root, endpoints and ports, credential references | before daemon start | restart required for new placements; invalid input refuses start; active runs keep their frozen `resolved_route` snapshot |
 | Activated policy | fleet policy, orchestration bundle, Core Team roster, route qualification records, tracker specs, team/profile packs, committee presets | preview → publish → activate, bound by content hash | no live effect until activated; running work keeps its pins |
+| Plugin-activated | `packs/session-prompts.yml` (Paseo session prompts) | the plugin's preview → activate, per project, bound by content hash | no effect until activated; new sessions pin the revision; running sessions, takeovers and promotions keep theirs |
 | Startup-read | Selected folder's `quota-signals.yml`, `attention.yml` and `paseo-supervision.yml` (Paseo watchdog) | daemon start | validated then, invalid input refuses start |
 | Generated projection | a native-format file rendered from YAML | consumer read | never hand-edited; regenerate from its YAML source |
 | Test data | fixtures under `tests/fixtures/` | tests only | not deployment configuration |
@@ -564,6 +566,52 @@ to another account; it fails closed with a typed reason and follows the normal
 recovery path. Implementation belongs to WP-08; this contract is what its
 consumers must record and preserve.
 
+### The optional `orchestration_surface` block
+
+The entry file may also hold `orchestration_surface`: the spellings that plans
+and the tracker use for the two
+[orchestration surfaces](GLOSSARY.md#orchestration-surface-spellings).
+
+```yaml
+orchestration_surface:
+  surfaces:
+    paseo:
+      field_values: [paseo, paseo-direct]
+      marker: "Orchestration: paseo"
+      label: null
+      label_aliases: []
+    kontor:
+      field_values: [kontor, kontor-governed]
+      marker: "Orchestration: kontor"
+      label: orchestration-kontor
+      label_aliases: [kontor-governed]
+```
+
+Nothing reads its values. It selects no project, prompt, role, permission,
+route or activation, and a bundle that carries it differs from one without it
+only in the entry file's own source hash. Readers check its shape only:
+
+- Both surfaces are required, each with exactly these four keys.
+- `field_values` is a non-empty list.
+- `label` is present, and null when the surface has no tracker label.
+- Every spelling is non-empty text without a control character. A number,
+  boolean or null is not text.
+
+Readers differ in how they treat the entry file's other top-level keys:
+
+- **Configured startup** reads only the keys it needs and ignores any other
+  top-level key, so 0.3.0 and later start with the block present.
+- **The bundle reader** behind `kontor_fleet_bundle_preview` and
+  `kontor_fleet_bundle_publish` refuses unknown top-level keys (O-01). Before
+  ASMA-9561 that included this block, so an older daemon refuses to preview or
+  publish entry bytes that carry it. From ASMA-9561 it accepts the block and
+  checks its shape.
+- **The Paseo plugin's** `install.mjs` and `session-prompts.mjs` check the
+  block's shape the same way.
+
+The bundle reader and the plugin still refuse any other key, in the block or
+at the top level of the entry file.
+
 ### The `project:` block in `orchestration.yml`
 
 The block extends the selector (`schema_version`, `fleet`, `core_team`).
@@ -583,7 +631,7 @@ and ASMA's concrete values are the test case in
 | `owner` | string | Role, not a person; the escalation owner. |
 | `decision_authorities` | mapping | `platform`, `architecture`, `decision_records_root`. |
 | `tracker` | mapping | `kind`, `site`, `project_key`, `key_pattern`, `credential_alias`, `spec`. |
-| `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. |
+| `branch` | mapping | `types`, `pattern`, `commit_pattern`; the grammar, not a copy of one branch. Optional `display_order` is a permutation of `types`, the order a project CLI lists them in. kontord checks it at startup and in the bundle reader, then ignores it: `types` keeps its authored order and stays the grammar. kontord refuses any other key, and a daemon older than ASMA-9561 refuses `display_order` too. |
 | `forge` | mapping | `kind`, `organization`, `repositories`, `base_branch`. |
 | `runtime` | mapping | `matrix` of `{name, harness, provider}` launch combinations. |
 | `cli` | mapping | `command` and `verbs` for text and checks that must not hard-code one tool; `host.project_cli.<command>` binds the executable. |
@@ -732,6 +780,125 @@ cannot acquire authority from today's project selection. Qualifying those projec
 consumers needs a separate snapshot/recovery contract. Native consultation
 placement remains a later WP-08 checkpoint; selecting its pinned kind does not
 change its placement contract.
+
+### Session prompts (`packs/session-prompts.yml`)
+
+The Paseo plugin builds every Kontor lead session's role card from this file.
+It covers the LSA project chat, desk chat, ad hoc, ticket and epic launches,
+the TPM ticket and epic launches, and the handoff and bootstrap messages.
+
+- **Sections and variants.** Shared `sections` compose into one variant per
+  role and launch context.
+- **Switching a launch off.** A variant with `enabled: false` turns that
+  launch off for the project.
+- **Fleet seat.** The desk-chat variant may name a `fleet_slot`, which must be
+  an ad hoc LSA seat of the selected core team. One-tap chats then read that
+  seat's fleet binding.
+- **Lead default.** `lead_default: {provider, model?}` replaces the Codex
+  fallback for a new lead. An operator's saved New lead default still wins.
+
+Code still owns several things: which role and context pairs exist, the
+placeholders each launch may use, the persona label grammar, and the
+historical revisions it still recognises. The file grants no permission, scope
+or authority. Placeholders are filled from the verified launch, and fleet
+eligibility stays with the activated fleet policy.
+
+**Paseo-direct activation.** The plugin keeps per-project state under
+`<PASEO_HOME>/plugin-state/kontor/session-prompts-v1/`. Run these commands from
+a Kontor checkout:
+
+```sh
+node apps/paseo-plugin/scripts/install.mjs --config-dir "$CONFIG" --paseo-project <paseo project id>
+node apps/paseo-plugin/scripts/session-prompts.mjs preview --config-dir "$CONFIG"
+node apps/paseo-plugin/scripts/session-prompts.mjs activate --config-dir "$CONFIG" --revision <sha256> --expected-active <sha256|none>
+node apps/paseo-plugin/scripts/session-prompts.mjs status --config-dir "$CONFIG"
+node apps/paseo-plugin/scripts/session-prompts.mjs rollback --config-dir "$CONFIG" --revision <sha256|builtin> --expected-active <sha256>
+```
+
+- **`install.mjs`** is the one installation and upgrade entry point. It first
+  plans without writing, then runs the supported `paseo plugin install`, then
+  applies the plan. The
+  [plugin README](../apps/paseo-plugin/README.md#install-and-uninstall)
+  describes it in full.
+  - **Absent file.** It is created from the compiled-in default.
+  - **Shipped content.** The current default, or an unchanged earlier default
+    (refreshed to the current one), activates without review while no custom
+    revision is active.
+  - **Custom content.** It is never rewritten. It activates only with the
+    `--revision` that `preview` printed.
+  - **Bindings.** The named Paseo projects are bound to the folder's
+    `project.key`.
+  - **Plugin step.** A `kontor` plugin already configured from the same
+    directory is reloaded rather than installed again. One configured from
+    another directory refuses before any change. The step succeeds only when
+    Paseo reports `kontor` as `running`.
+  - Rerun it after each upgrade.
+- **Fixed paths.** `packs/`, `orchestration/` and the state directories below
+  `session-prompts-v1/` must be real directories, not symlinks. The selected
+  folder and the Paseo home may themselves be reached through a symlink. A
+  created `packs/session-prompts.yml` is owner-only; a refreshed one keeps its
+  mode.
+- **`activate`** needs two values: the revision that `preview` printed and the
+  active revision you read. If either has changed since, it refuses.
+- **Bindings.** Each Paseo project is bound to exactly one project key. An
+  unbound Paseo project uses the compiled-in default. If a binding, pointer or
+  retained revision cannot be verified, new launches are refused in that
+  project only, and the refusal names the problem.
+- **Revision pins.** Every new session carries a `persona.revision` label
+  holding the full revision.
+  - Takeover and promotion reissue exactly that revision, including its
+    messages.
+  - A present label must name a revision this Paseo project can reissue for
+    that persona label. An unknown, foreign, empty or malformed pin refuses
+    takeover and promotion with no effects, even beside the compiled-in label.
+  - A session without the label is reissued from the compiled-in default or a
+    recognised historical revision.
+  - Promotion keeps the full pin in its record. A pin that changes, appears or
+    disappears before an effect refuses it, and afterwards makes the binding
+    stale.
+  - Activation, rollback and `unbind` affect new sessions only. Before `unbind`
+    removes a binding, it records in the owner-only `unbound/` state the
+    revisions that Paseo project could reissue at that moment. Its existing
+    sessions stay recoverable from those revisions, read again from their own
+    project's history. Revisions that project retains later are not added.
+  - A Paseo project rebound to another project launches only from that
+    project's own retained revisions. A missing or changed retained file is
+    never reissued, and an unreadable `unbound/` record refuses new launches in
+    that Paseo project only.
+
+**Governed epics.** The `governed` entries hold the role prompts for kontord
+seats. `project-governed --revision <sha256>` writes them into the selected
+operational domain's `role_prompts` and changes nothing else.
+
+A running kontord does not read that edit. Configured startup captures the
+selected domain once, and every bundle preview and publication uses that
+captured copy. To roll the prompts out:
+
+1. Run `project-governed` against the folder the daemon selects.
+2. The operation that owns the daemon restarts it on that folder, so startup
+   captures the projected domain.
+3. Preview the bundle. Check that the manifest's `operational_domain` names
+   the domain source and the hash of the projected file.
+4. Publish the previewed bytes, then activate that bundle.
+
+Until that activation, the present activation stays authoritative.
+Restarting, previewing and publishing activate nothing. An existing governed
+epic keeps its domain pin; only epics pinned to the new bundle use the new
+prompts. A daemon older than ASMA-9561 refuses entry bytes that carry
+`orchestration_surface` (see
+[the optional block](#the-optional-orchestration_surface-block)), and does
+not start on a folder whose `project.branch` carries `display_order`.
+
+**Prompts that stay in code.** These are not configurable, for the reasons
+given:
+
+| Prompt | Why it stays in code |
+| --- | --- |
+| The saved-summary generator prompt | Code parses its output contract. |
+| The Kontor system-prompt line added by the plugin hook | It describes the plugin's own tool contract. |
+| Takeover binding context and prepared procedural brief | They are generated per takeover from verified records. |
+| Daemon role and application prompts | kontord owns them and versions them with its binary. |
+| `config/prompts/same-seat-recovery.md` and `config/prompts/seat-watchdog.md` | They are already files that their own consumers read. |
 
 ### The PR desk contract
 

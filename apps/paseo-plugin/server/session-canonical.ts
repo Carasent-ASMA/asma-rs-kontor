@@ -3,7 +3,7 @@ import { mkdir, open, readFile, readdir, rename } from "node:fs/promises";
 import { join } from "node:path";
 import type { PaseoAgentListOptions, PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { logicalPromotionPlacementSchema, nativePromotionPlacementSchema, promotionRecordSchema, type NativePromotionPlacement, type PromotionRecord } from "../shared/session-promotion";
-import { TITLE_AUTO_LABEL } from "../shared/session-create";
+import { PROMPTS_REVISION_LABEL, TITLE_AUTO_LABEL } from "../shared/session-create";
 
 type Agent = PaseoAgentListResult["entries"][number]["agent"];
 type Page<T> = { entries: T[]; pageInfo: { hasMore: boolean; nextCursor?: string | null } };
@@ -101,10 +101,17 @@ async function writePromotionRecord(root: string, record: PromotionRecord): Prom
   await rename(temporary, path);
 }
 
+/** A session's persona.revision pin: its exact value when the label is present (even empty), null when absent. */
+export function revisionPin(labels: Record<string, string> | null | undefined): string | null {
+  return labels && Object.hasOwn(labels, PROMPTS_REVISION_LABEL) ? labels[PROMPTS_REVISION_LABEL]! : null;
+}
+
 function promotedBindingProblem(record: PromotionRecord, current: { agent: Agent; native: NativePromotionPlacement }): string | null {
   if (record.state !== "promoted" || record.agentId !== current.agent.id) return null;
   if (current.native.workspaceId !== record.native.workspaceId) return "The promoted session moved out of its recorded native workspace.";
   if ((current.agent.labels?.persona ?? "") !== record.persona.effective) return "The promoted session's persona revision drifted after binding.";
+  // A record written before pins existed binds an unpinned session.
+  if (revisionPin(current.agent.labels) !== (record.persona.revision ?? null)) return "The promoted session's persona.revision pin changed, appeared or was removed after binding.";
   return null;
 }
 
@@ -241,7 +248,7 @@ export async function promotionBindingFor(root: string, agentId: string, expecte
 }
 
 /** After an authorized takeover, move a promoted/handoff canonical binding to the successor's exact native ID. */
-export async function transferPromotion(root: string, predecessorAgentId: string, successor: { agentId: string; native: NativePromotionPlacement; persona: string }, expectedEpic: string | null = null): Promise<string | null> {
+export async function transferPromotion(root: string, predecessorAgentId: string, successor: { agentId: string; native: NativePromotionPlacement; persona: string; revision: string | null }, expectedEpic: string | null = null): Promise<string | null> {
   const all = await records(root);
   const promoted = all.filter((entry) => entry.state === "promoted" && entry.agentId === predecessorAgentId && (!expectedEpic || entry.epic === expectedEpic))
     .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt)).at(-1);
@@ -251,11 +258,11 @@ export async function transferPromotion(root: string, predecessorAgentId: string
   if (all.some((entry) => entry.epic === source.epic && entry.agentId === successor.agentId && entry.state === "promoted")) return null;
   const persona = successor.persona || source.persona.effective;
   const logical = logicalPromotionPlacementSchema.parse({ workspace: "LSA", node: `epic:${source.epic}`,
-    bindingRevision: digest({ agentId: successor.agentId, epic: source.epic, persona, native: successor.native }) });
+    bindingRevision: digest({ agentId: successor.agentId, epic: source.epic, persona, native: successor.native, ...(successor.revision === null ? {} : { revision: successor.revision }) }) });
   const stamp = new Date().toISOString();
   try {
     await writePromotionRecord(root, promotionRecordSchema.parse({ schemaVersion: 1, requestId: randomUUID(), agentId: successor.agentId, epic: source.epic,
-      branch: "promote", state: "promoted", native: successor.native, logical, persona: { issued: persona, effective: persona },
+      branch: "promote", state: "promoted", native: successor.native, logical, persona: { issued: persona, effective: persona, revision: successor.revision },
       canonicalAgentId: successor.agentId, summarySha256: null, summaryRevision: null, acknowledgement: "not-required",
       message: "Canonical epic LSA binding transferred to the authorized takeover successor.", createdAt: stamp, updatedAt: stamp }));
     return null;

@@ -22,7 +22,7 @@ import { useOrganizationSettings } from "./use-organization-settings";
 import { Choices, Disclosure, featureLabels, featureValue, ModelPicker, useCreateFeatures, type PickedModel } from "./model-picker";
 import { DenseSessionRow } from "./dense-session-row";
 import { useClock } from "./session-time";
-import { CODEX, codexDefault, leadDefault, type LeadModel } from "./new-lead-defaults";
+import { CODEX, codexDefault, defaultWord, leadDefault, type LeadModel, type PreferredLead } from "./new-lead-defaults";
 import { LeadSourcePicker, type LeadSource } from "./new-lead-source";
 import { modelAlias, modelVendor, routeLabel } from "./session-usage";
 import { VendorMark } from "./vendor-mark";
@@ -49,11 +49,12 @@ function deskShortName(project: string): string {
   return prefixBeforeSeparator(project)?.toLocaleLowerCase() === "desk" ? project.slice(project.indexOf("\u2022") + 1).trim() || project : project;
 }
 
-/** Why no Codex default can stand in for a model the operator has not chosen. */
-function codexUnknown(providers: readonly CreateProvider[]): string {
-  const codex = providers.find((entry) => entry.id === CODEX);
-  const why = !codex ? "this host lists no Codex provider" : !codex.available ? `${codex.label}: ${(codex.note ?? "not available").replace(/\.$/, "")}` : "Codex flags no default model here";
-  return `Codex default unknown: ${why}. Choose a model for this lead.`;
+/** Why no fallback default can stand in for a model the operator has not chosen. */
+function codexUnknown(providers: readonly CreateProvider[], preferred: PreferredLead): string {
+  const id = preferred?.provider ?? CODEX, codex = providers.find((entry) => entry.id === id);
+  const why = !codex ? `this host lists no ${preferred ? id : "Codex"} provider` : !codex.available ? `${codex.label}: ${(codex.note ?? "not available").replace(/\.$/, "")}`
+    : preferred?.model ? `${codex.label} does not offer ${preferred.model} here` : `${codex.label} flags no default model here`;
+  return `${defaultWord(preferred)} unknown: ${why}. Choose a model for this lead.`;
 }
 
 /**
@@ -69,7 +70,7 @@ export function resolveDraft(options: CreateOptions, draft: CreateDraft, saved: 
   const route = issue ? issueDesk(options.desks, issue) : null;
   const desk = start === FROM_JIRA ? route?.desk ?? null : (draft.projectId ? options.desks.find((entry) => entry.projectId === draft.projectId)
     : options.desks.find((entry) => entry.projectId === options.catalogProjectId) ?? options.desks[0]) ?? null;
-  const lead = leadDefault(options.providers, saved), codex = codexDefault(options.providers);
+  const lead = leadDefault(options.providers, saved, options.leadDefault), codex = codexDefault(options.providers, options.leadDefault);
   const auto: LeadModel | null = draft.provider === undefined && draft.model === undefined ? lead.choice : null;
   const providerId = draft.provider ?? auto?.provider;
   const provider = options.providers.find((entry) => entry.id === providerId) ?? null;
@@ -99,7 +100,7 @@ export function resolveDraft(options: CreateOptions, draft: CreateDraft, saved: 
   else if (role === "TPM" && start === AD_HOC) problem = "Ad hoc creates an LSA only. Choose LSA, or start from a Jira ticket.";
   else if (!autoTopic && topicProblem(topic)) problem = topicProblem(topic);
   // A chosen provider this host has switched off is named with why, and never substituted.
-  else if (!provider?.available) problem = !providerId ? options.providers.some((entry) => entry.available) ? codexUnknown(options.providers) : "No active provider is available for this desk."
+  else if (!provider?.available) problem = !providerId ? options.providers.some((entry) => entry.available) ? codexUnknown(options.providers, options.leadDefault) : "No active provider is available for this desk."
     : `${provider ? `${provider.label}: ${provider.note}` : `Provider ${providerId} is no longer active.`} Choose an active provider.`;
   else if (!model) problem = modelId ? `Model ${modelId} is no longer active for ${provider.label}. Choose an active model.` : `${provider.label} flags no default model. Choose a model for this lead.`;
   else if (staleEffort) problem = `Effort ${effortId ?? "none"} is no longer offered for ${model.label}. Choose an available effort.`;
@@ -553,7 +554,8 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
     onRefresh(scopeOf({ ...next, projectId: undefined }, patch.projectId ?? choice.desk?.projectId ?? listedDesk(ready.catalogProjectId) ?? listedDesk(next.projectId)));
   };
   const same = (lead: LeadModel | null) => !!lead && !!choice.model && lead.provider === choice.provider?.id && lead.model === choice.model.id && lead.effort === (choice.effort?.id ?? null);
-  const tag = same(choice.codex) ? "Codex default" : choice.lead.saved && same(choice.lead.choice) ? "New-lead default" : !choice.codex ? "Codex default unknown" : null;
+  const word = defaultWord(ready.leadDefault);
+  const tag = same(choice.codex) ? word : choice.lead.saved && same(choice.lead.choice) ? "New-lead default" : !choice.codex ? `${word} unknown` : null;
   // Only listed settings are named; an unreadable list names none rather than guessing.
   const listedSettings = lastListed.current?.model === modelKey ? lastListed.current.features : [];
   const shown = featureLabels(listedSettings.filter((feature) => feature.id !== SPEED), choice.featureValues);
@@ -562,8 +564,8 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
   const chipDetail = [choice.effort?.label, ...shown.selects].filter(Boolean).join(" · ");
   const settingsLine = [choice.mode ? `${choice.mode.label}${choice.mode.dangerous ? " ⚠" : ""}` : null, ...shown.toggles,
     choice.provider ? routeLabel(choice.provider.id, choice.provider.label) : null].filter(Boolean).join(" | ");
-  const defaultName = choice.lead.saved ? leadName(ready.providers, choice.lead.choice) ?? "Codex default unknown"
-    : choice.codex ? `Codex default (${leadName(ready.providers, choice.codex)})` : "Codex default unknown";
+  const defaultName = choice.lead.saved ? leadName(ready.providers, choice.lead.choice) ?? `${word} unknown`
+    : choice.codex ? `${word} (${leadName(ready.providers, choice.codex)})` : `${word} unknown`;
   const saveDefault = (newLeadDefault: NewLeadDefault | null, failed: string) => {
     setDefaultProblem(null);
     settings.save({ newLeadDefault }).then((ok) => { if (!ok && isCurrent()) setDefaultProblem(failed); });

@@ -18,6 +18,8 @@ export const TOPIC_MAX = 48;
 export const CREATE_REQUEST_LABEL = "create.request";
 /** The title the session or Kontor last wrote; a native rename that differs stops automation. */
 export const TITLE_AUTO_LABEL = "title.auto";
+/** The exact session-prompts revision a lead was issued from: its persona text and its bootstrap messages. */
+export const PROMPTS_REVISION_LABEL = "persona.revision";
 /** Distinct while two fresh chats are still waiting for their first topic. */
 export const openingTopic = (requestId: string) => `NEW CONVERSATION ${requestId.slice(0, 8).toUpperCase()}`;
 /** Providers whose `systemPrompt` mapping was confirmed on the host; any other gets a bootstrap prompt. */
@@ -222,6 +224,8 @@ export const createOptionsSchema = z.object({
   pending: createOutcomeSchema.nullable(),
   /** Read problems that do not stop the form, such as an unreadable profile list. */
   notes: z.array(z.string()),
+  /** The project's configured lead default when the operator saved none; absent or null keeps the Codex default. */
+  leadDefault: z.object({ provider: z.string(), model: z.string().nullable() }).nullable().optional(),
 }).strict();
 export type CreateOptions = z.infer<typeof createOptionsSchema>;
 

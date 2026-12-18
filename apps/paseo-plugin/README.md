@@ -1418,11 +1418,22 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   installation permission or runtime guard. The persona goes in the system
   prompt for Claude and Codex. For every other provider it is sent as one
   labelled bootstrap prompt with no task; its `persona` label carries
-  `+bootstrap`. A supported takeover successor reissues the current prompt
-  revision from the same verified persona label, title and workspace,
-  including the prior ASMA-9520 and pre-ASMA-9520 hash-only revisions; unknown
-  or mismatched revisions refuse. No previous prompt text is retained or
-  issued, and no stored transcript or creation record is rewritten.
+  `+bootstrap`. A supported takeover successor is built from the same
+  verified persona label, title and workspace. No stored transcript or
+  creation record is rewritten. Which prompt it receives depends on the
+  session's `persona.revision` label:
+  - **Pinned.** Every session this plugin starts carries its full revision
+    in `persona.revision`. The project retains that revision's full text, and
+    takeover reissues it exactly, including its handoff and bootstrap
+    messages, whatever revision is active now. An unknown, foreign, empty or
+    malformed pin, or one that does not match the persona label, refuses with
+    no effects.
+  - **Legacy hash-only.** A session without the label was started by an
+    earlier plugin. Only the hashes of the compiled 664a5e72, 068d3869,
+    ASMA-9552, ASMA-9520 and pre-ASMA-9520 revisions are kept, never their
+    text. Takeover reissues a recognized hash as the running plugin's
+    compiled-in default, including its messages, never as the project's
+    active revision. An unknown or mismatched hash refuses.
 
   **Existing-session rollout and protected scope.** Active sessions keep their
   stored prompt until a supported successor. For a verified New-session lead,
@@ -1486,7 +1497,7 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   The historical hashes come from those commits' actual prompt and record
   code, not retained copies of old prompt text. Unknown, crossed or
   malformed hashes refuse; earlier verified labels upgrade only through a
-  qualified supported takeover that reissues the current prompt. For the
+  qualified supported takeover that reissues the compiled-in default. For the
   `c9784085c889` shape the old self-promotion rule allowed a matching keyed
   `title.auto` (`LSA • <KEY> • <topic>`) and `epic` label; those raw labels
   are a claim only, never authority. Takeover requires an existing settled,
@@ -1531,14 +1542,17 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   (never an inferred promotion), or supported operator reconciliation or a
   fresh bound lead. Existing promoted records whose effective persona names a
   previous revision stay valid, and a supported takeover of that lead
-  upgrades it to the current prompt and version. A previous `+bootstrap`
-  label is likewise upgraded only through a supported takeover on a qualified
-  route; an unqualified route still refuses with the role-card bootstrap gap.
+  upgrades it to the compiled-in default and its version. A previous
+  `+bootstrap` label is likewise upgraded only through a supported takeover on
+  a qualified route; an unqualified route still refuses with the role-card
+  bootstrap gap.
   In-place promotion keeps the same native ID, history, model, operator title
   and native ADHOC workspace, records the logical epic LSA binding, and does
   not itself migrate the prompt; a later supported takeover reissues the
-  current prompt and transfers canonical ownership. No stored transcript,
-  prompt or creation receipt is rewritten, and old prompt text is not issued.
+  prompt its labels name (the pinned revision exactly, or the compiled-in
+  default for a legacy hash-only label) and transfers canonical ownership. No
+  stored transcript, prompt or creation receipt is rewritten, and the text of
+  a legacy hash-only revision is never issued.
 
   **Rollout, recovery and rollback limits.** Rollout installs and reloads the
   accepted build, then reads back the installed revision and effective prompt;
@@ -2568,12 +2582,99 @@ host, an unread status or a failed read shows `unknown`, with no mode or time. T
 
 ## Install and uninstall
 
-Install from this repository path; no registry is involved:
+Install and upgrade with one command per project. It needs the project's
+selected config folder and every desk's Paseo project id (the `projectId` from
+`paseo workspace ls --json`). No registry is involved:
 
 ```bash
-paseo plugin install /path/to/asma-rs-kontor/apps/paseo-plugin --json
+node /path/to/asma-rs-kontor/apps/paseo-plugin/scripts/install.mjs \
+  --config-dir "$CONFIG" --paseo-project <paseo project id>
 paseo plugin ls --json
 ```
+
+`install.mjs` runs three steps in order and prints one JSON document:
+
+1. **Plan, writing nothing.**
+   - It classifies `packs/session-prompts.yml` as absent, the shipped default,
+     an unchanged earlier default, or custom content.
+   - It validates whatever would be activated, verifies the project's retained
+     activation, and checks that no named Paseo project is bound to another
+     project.
+   - `packs/`, `orchestration/` and the state directories must be real
+     directories inside their folder, not symlinks, even when the file is
+     still absent.
+   - It reads `paseo plugin ls`. A `kontor` plugin configured from another
+     directory refuses: run the installer of that directory, or remove that
+     plugin first.
+   - Any refusal stops here, with nothing installed or changed.
+2. **Install the plugin** through the supported path:
+   `paseo plugin install <this directory> --json --home <Paseo home>`. Paseo
+   refuses a second install of a configured id, so a `kontor` plugin already
+   configured from this directory is upgraded with
+   `paseo plugin reload kontor --json --home <Paseo home>` instead. Either
+   answer counts only when it reports `kontor` as `running` with no error:
+   Paseo can report a plugin that did not start in otherwise successful JSON.
+3. **Apply the plan** to the session prompts. It first checks again that the
+   folder has not moved and that its fixed paths are still inside it.
+   - **Absent file.** It is created owner-only (`0600`, and `packs/` as `0700`
+     when it is new) from the compiled-in default. Any custom `role_prompts`
+     in the operational domain move into `governed`.
+   - **Earlier shipped default, unchanged.** It is refreshed to the current
+     default, keeping its file permissions.
+   - **Activation.** Shipped content is activated while the project has no
+     custom activation. Custom content is never rewritten. It is activated
+     only with `--revision`, using the revision that
+     `session-prompts.mjs preview` printed after your review. Until then
+     `install.mjs` reports it as pending.
+   - **Bindings.** The Paseo projects are bound to the folder's
+     `project.key`.
+
+Rerun the same command after every upgrade. It keeps custom files, the active
+revision and existing bindings.
+
+- **State.** The prompts state lives under
+  `<Paseo home>/plugin-state/kontor/session-prompts-v1/`. The Paseo home is
+  `--paseo-home`, else `$PASEO_HOME`, else `~/.paseo`.
+- **Failure.** Exit code 1 means the run was refused or failed. The JSON names
+  the stage:
+  - `plan` means nothing was installed or changed.
+  - `plugin-install` means the prompts were not changed, including when Paseo
+    reported the plugin as not running.
+  - `session-prompts` means the plugin was installed; fix the problem and
+    rerun.
+
+**Remaining boundary.** Running `paseo plugin install` on its own still
+installs only the plugin. Until `install.mjs` binds a Paseo project, that
+project's new sessions use the compiled-in default. `session-prompts.mjs status`
+shows what each Paseo project uses. Editing, preview, activation, rollback and
+governed projection are described in
+[Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
+
+**Rolling back to the 664a5e72 plugin.** That plugin does not read the
+session-prompts state, so the state can stay in place. It ignores the
+`persona.revision` pin and always sends its own compiled handoff and bootstrap
+messages. On takeover:
+- It recognizes desk-chat and ad hoc sessions whose role-card hash matches its
+  own (`kontor-lsa-chat@7b53a381ef0b`, `kontor-lsa-adhoc@02a97a78d109`) and
+  reissues them with its compiled role card and messages. A session issued
+  from the shipped default gets the same text. Messages that an activated
+  revision customized are lost, even when its role card is unchanged.
+- It refuses, with no effects, sessions started here from a ticket, an epic or
+  a project chat, and any session whose role card differs from its compiled
+  template.
+- It cannot read a promotion record this plugin wrote, because the record's
+  persona carries a `revision` field it does not accept. Once one exists, it
+  refuses every takeover and every promotion on the host, with no effects.
+  Do not edit or delete promotion state by hand; reinstall this plugin to
+  recover.
+
+Until this plugin writes a promotion record, keep the sessions it would refuse
+or reissue differently on this plugin, or complete a verified handoff, before
+rolling back. Once this plugin has written a promotion record, no handoff makes
+the downgrade safe: recovery is forward only, by reinstalling this plugin. To
+undo a prompt change, use the session-prompts rollback on this plugin, described
+in [Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml);
+it is separate from a plugin downgrade.
 
 Uninstall stops the plugin and returns Paseo to its previous behaviour:
 
