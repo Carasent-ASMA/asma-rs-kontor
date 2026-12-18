@@ -60,9 +60,16 @@ keeps the request pending, consumes no goal use or claim, and emits one
 redacted explanation in the hook log and Questions review:
 "Paseo cannot confirm who would receive this request at the moment it is sent.
 The request is still waiting. Use the original session to review it." The
-Questions review does not offer bulk acceptance for a routed goal; continue
-coordination manually in the original session. The route check proves only
-eligibility at observation time, never dispatch, execution or consumption.
+Questions list and accept handler share one conservative refusal rule
+independent of grant eligibility: any active route on that caller holds bulk
+reads even when detail or action eligibility is incomplete, only permanent
+allowance is offered, the target is ambiguous or missing, or session, parent
+or workspace evidence conflicts or drifts. An invalid or unreadable policy
+also holds bulk reads rather than treating them as unrouted. Reads for callers
+without an active route and ordinary questions keep their normal rules;
+continue routed coordination manually in the original session. The route check
+proves only eligibility at observation time, never dispatch, execution or
+consumption.
 
 The host can prove the Paseo agent envelope, its provider session identity and
 the exact pending request surface; it cannot prove file usage, references,
@@ -92,8 +99,9 @@ session and its outcome before any manual action; the plugin never resends the
 unknown request.
 
 The Kontor Questions review never offers or bulk-accepts consequential changes,
-routed goals or unknown/effectful tool requests; the server recomputes that
-refusal on answer, while the host's own per-request choice remains available.
+reads held by an active route or an invalid/unreadable goal policy, or
+unknown/effectful tool requests; the server recomputes the same refusal rule on
+answer, while the host's own per-request choice remains available.
 Read-only shell commands and web lookups stay pending through the native host
 when unsupported, without a second question or warning in the review. For an
 opaque shell request, the inline reason says that we cannot verify what the

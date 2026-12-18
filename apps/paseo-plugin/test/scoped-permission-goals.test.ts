@@ -15,11 +15,13 @@ import {
 import {
   ROUTE_HANDOFF_MESSAGE,
   ROUTE_HANDOFF_REASON,
+  ROUTE_POLICY_HOLD_MESSAGE,
   explainPermissionDecision,
   parseGoalRequest,
   readScopedGoalPolicies,
   readScopedGoalPoliciesAtHome,
   type ScopedGoal,
+  type ScopedGoalRead,
 } from "../server/scoped-permission-goals";
 import { createSessionQuestionsService, pendingQuestionItems } from "../server/session-questions";
 import { questionRequestHash, type PermissionAction } from "../shared/session-questions";
@@ -1424,5 +1426,191 @@ describe("verified route eligibility holds for manual handoff without automatic 
       expect(unresolved()).toMatchObject([{ reason: change === "deny-pin" ? "operator-denial-conflict" : "goal-revoked-or-completed" }]);
       worker.close();
     }
+  });
+});
+
+describe("conservative Questions route hold and ordinary controls", () => {
+  type QuestionAgent = {
+    id: string; provider: string; workspaceId: string; cwd: string; title: string; status: string;
+    parentAgentId: string | null; labels: Record<string, string>; archivedAt: null;
+    pendingPermissions: ProviderRequest[];
+    persistence: { provider: string; sessionId: string };
+    runtimeInfo: { provider: string; sessionId: string };
+  };
+  const routePatch = { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } };
+  const questionAgent = (request: ProviderRequest, patch: Partial<QuestionAgent> = {}): QuestionAgent => ({
+    id: AGENT, provider: "opencode", workspaceId: WORKSPACE, cwd: CWD, title: "Fixture session", status: "running",
+    parentAgentId: null, labels: {}, archivedAt: null, pendingPermissions: [request],
+    persistence: { provider: "opencode", sessionId: SESSION },
+    runtimeInfo: { provider: "opencode", sessionId: SESSION },
+    ...patch,
+  });
+  const questionsHost = (agent: QuestionAgent, readGoals: () => ScopedGoalRead) => {
+    const current = structuredClone(agent);
+    const respond = vi.fn(async (input: { requestId: string; response: unknown }) => {
+      current.pendingPermissions = current.pendingPermissions.filter((entry) => entry.id !== input.requestId);
+    });
+    const client = {
+      agents: {
+        list: async () => ({ entries: [{ agent: current }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }),
+        ref: () => ({ refresh: async () => ({ agent: current }), respondToPermission: respond }),
+      },
+    };
+    const service = createSessionQuestionsService(client as never, {
+      confirmMs: 0, pollMs: 0, wait: async () => {}, readGoals,
+    });
+    return { service, respond, current };
+  };
+  type IncompleteCase = {
+    readonly name: string;
+    readonly mutate: (request: ProviderRequest, paths: { inert: string; outside: string }) => ProviderRequest;
+    readonly agentPatch?: Partial<QuestionAgent>;
+  };
+  const incompleteCases: readonly IncompleteCase[] = [
+    { name: "missing detail", mutate: (request: ProviderRequest) => {
+      const next = structuredClone(request);
+      delete next.detail;
+      return next;
+    } },
+    { name: "only permanent allowance", mutate: (request: ProviderRequest) => ({
+      ...request, actions: request.actions.filter((action) => action.id !== "allow_once"),
+    }) },
+    { name: "dangerous one-shot variant", mutate: (request: ProviderRequest) => ({
+      ...request, actions: request.actions.map((action) => action.id === "allow_once" ? { ...action, variant: "danger" } : action),
+    }) },
+    { name: "ambiguous target", mutate: (request: ProviderRequest, paths: { inert: string; outside: string }) => {
+      const next = structuredClone(request);
+      next.input.patterns = [paths.inert, paths.outside];
+      next.detail = { ...next.detail!, input: { ...(next.detail!.input as Record<string, unknown>), patterns: [paths.inert, paths.outside] } };
+      return next;
+    } },
+    { name: "no target", mutate: (request: ProviderRequest) => {
+      const next = structuredClone(request);
+      next.input.patterns = [];
+      next.detail = { ...next.detail!, input: { ...(next.detail!.input as Record<string, unknown>), patterns: [] } };
+      return next;
+    } },
+    { name: "new request and tool id", mutate: (request: ProviderRequest) => {
+      const next = structuredClone(request);
+      next.id = "req-route-shape-new-id";
+      next.input.tool = { messageID: "m-new-shape", callID: "c-new-shape" };
+      next.detail = { ...next.detail!, input: { ...(next.detail!.input as Record<string, unknown>), tool: next.input.tool } };
+      return next;
+    } },
+    { name: "conflicting session", mutate: (request: ProviderRequest) => request, agentPatch: {
+      persistence: { provider: "opencode", sessionId: "ses-drifted" },
+      runtimeInfo: { provider: "opencode", sessionId: "ses-other-drifted" },
+    } },
+    { name: "conflicting parent labels", mutate: (request: ProviderRequest) => request, agentPatch: {
+      labels: { "paseo.parent-agent-id": "agt-other-parent" },
+    } },
+    { name: "workspace drift", mutate: (request: ProviderRequest) => request, agentPatch: { workspaceId: "wks-drifted" } },
+  ];
+
+  it.each(incompleteCases)("holds $name in both Questions list and actual accept", async ({ name, mutate, agentPatch }) => {
+    const { home, inert, writeGoal } = storage();
+    writeGoal(goalDocument(inert, routePatch));
+    const outside = join(dirname(inert), "outside-shape.txt");
+    const base = providerRead(inert, `req-route-shape-${name.replace(/\W+/g, "-")}`);
+    const request = mutate(base, { inert, outside });
+    const agent = questionAgent(request, agentPatch);
+    const { service, respond, current } = questionsHost(agent, () => readScopedGoalPoliciesAtHome(home, NOW));
+    const listing = await service.read();
+    expect(listing.items).toEqual([expect.objectContaining({
+      requestId: request.id, supported: false, response: null, label: "Needs the operator",
+      title: "A permission request that needs your decision", reason: ROUTE_HANDOFF_MESSAGE,
+    })]);
+    expect(listing.items[0]!.decision).toBeUndefined();
+    const accepted = await service.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+    expect(respond).not.toHaveBeenCalled();
+    expect(accepted.results[0]).toMatchObject({ outcome: "unsupported", message: ROUTE_HANDOFF_MESSAGE });
+    expect(current.pendingPermissions).toHaveLength(1);
+  });
+
+  it.each(incompleteCases.filter(({ agentPatch }) => agentPatch === undefined))(
+    "route hook never auto-answers incomplete routed read ($name)", async ({ name, mutate }) => {
+      const { home, inert, writeGoal, goalClaims } = storage();
+      writeGoal(goalDocument(inert, routePatch));
+      const outside = join(dirname(inert), "outside-hook-shape.txt");
+      const request = mutate(providerRead(inert, `req-route-hook-${name.replace(/\W+/g, "-")}`), { inert, outside });
+      const worker = start(home);
+      const host = fakeHost(request, { executor: true });
+      await runWith(worker, observationFor(request), host.context);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(host.sendCalls).toHaveLength(0);
+      expect(host.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+      expect(goalClaims()).toEqual([]);
+      worker.close();
+    },
+  );
+
+  it("refuses forged bulk acceptance for an incomplete routed read without a listing", async () => {
+    const { home, inert, writeGoal } = storage();
+    writeGoal(goalDocument(inert, routePatch));
+    const request = { ...providerRead(inert, "req-forged-bulk"), actions: [denyAction, alwaysAction] };
+    const { service, respond, current } = questionsHost(questionAgent(request), () => readScopedGoalPoliciesAtHome(home, NOW));
+    const accepted = await service.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+    expect(respond).not.toHaveBeenCalled();
+    expect(accepted.results[0]).toMatchObject({ outcome: "unsupported", message: ROUTE_HANDOFF_MESSAGE });
+    expect(current.pendingPermissions).toHaveLength(1);
+    const forged = await service.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: "f".repeat(64) }] });
+    expect(forged.results[0]).toMatchObject({ outcome: "changed" });
+    expect(respond).not.toHaveBeenCalled();
+  });
+
+  it("holds reads when the policy read fails or is invalid", async () => {
+    const { inert } = storage();
+    for (const readGoals of [
+      () => ({ status: "invalid" as const, goals: [] }),
+      () => { throw new Error("policy unreadable"); },
+    ] as (() => ScopedGoalRead)[]) {
+      const request = providerRead(inert, "req-invalid-policy");
+      const { service, respond, current } = questionsHost(questionAgent(request), readGoals);
+      const listing = await service.read();
+      expect(listing.items[0]).toMatchObject({
+        supported: false, response: null, label: "Needs the operator", reason: ROUTE_POLICY_HOLD_MESSAGE,
+      });
+      const accepted = await service.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+      expect(respond).not.toHaveBeenCalled();
+      expect(accepted.results[0]).toMatchObject({ outcome: "unsupported", message: ROUTE_POLICY_HOLD_MESSAGE });
+      expect(current.pendingPermissions).toHaveLength(1);
+    }
+  });
+
+  it("preserves ordinary reads and questions without an active route on their caller", async () => {
+    const controls = [
+      { name: "absent policy", prepare: (_store: ReturnType<typeof storage>) => {} },
+      { name: "direct goal without route", prepare: (store: ReturnType<typeof storage>) => store.writeGoal(goalDocument(store.inert)) },
+      { name: "route for another caller", prepare: (store: ReturnType<typeof storage>) => store.writeGoal(
+        goalDocument(store.inert, { route: routePatch.route, goal: { actor: { ...ACTOR, agentId: "agt-other" } } }),
+      ) },
+    ] as const;
+    for (const control of controls) {
+      const store = storage();
+      control.prepare(store);
+      const request = providerRead(store.inert, `req-control-${control.name.replace(/\W+/g, "-")}`);
+      const { service, respond, current } = questionsHost(questionAgent(request), () => readScopedGoalPoliciesAtHome(store.home, NOW));
+      const listing = await service.read();
+      expect(listing.items[0], control.name).toMatchObject({ supported: true, response: ALLOW_ONCE, reason: null });
+      expect(listing.items[0]!.decision, control.name).toBeUndefined();
+      const accepted = await service.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+      expect(respond, control.name).toHaveBeenCalledExactlyOnceWith({ requestId: request.id, response: ALLOW_ONCE });
+      expect(accepted.results[0], control.name).toMatchObject({ outcome: "answered" });
+      expect(current.pendingPermissions, control.name).toEqual([]);
+    }
+
+    const routed = storage();
+    routed.writeGoal(goalDocument(routed.inert, routePatch));
+    const question: ProviderRequest = {
+      id: "req-ordinary-question", provider: "opencode", kind: "question", name: "AskUserQuestion", title: "Choose",
+      input: { questions: [{ header: "Choice", question: "Which?", options: [{ label: "Wait (Recommended)" }] }] },
+      actions: [{ id: "answer", label: "Answer", behavior: "allow", variant: "primary" }],
+    };
+    const { service, respond } = questionsHost(questionAgent(question), () => readScopedGoalPoliciesAtHome(routed.home, NOW));
+    const listing = await service.read();
+    expect(listing.items[0]).toMatchObject({ supported: true, reason: null });
+    const accepted = await service.accept({ items: [{ agentId: AGENT, requestId: question.id, hash: questionRequestHash(question) }] });
+    expect(respond).toHaveBeenCalledOnce();
+    expect(accepted.results[0]).toMatchObject({ outcome: "answered" });
   });
 });

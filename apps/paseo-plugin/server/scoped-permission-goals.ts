@@ -466,17 +466,53 @@ export function goalEvidenceForAgent(goals: readonly ScopedGoal[], agent: GoalAg
   };
 }
 
-/** True when a routed goal covers this exact pending request; no route dispatch is available on this host. */
-export function routeGoalCoversRequest(goals: readonly ScopedGoal[], agent: GoalAgentLike, request: PermissionRequestLike): boolean {
-  const parsed = parseGoalRequest(request as PermissionRequestLike & { id?: unknown; provider?: unknown });
-  if (!parsed) return false;
-  return goalsBoundToAgent(goals, agent).some((goal) =>
-    goal.route !== undefined && goal.steps.some((step) => requestMatchesGoalStep(goal, step, parsed)));
+/** Conservative bulk-hold classification, independent from strict grant eligibility. */
+export type RouteHoldDecision = {
+  readonly reason: string;
+  readonly message: string;
+};
+
+/** A read-like tool request cannot be bulk-accepted when a route may govern it. */
+function isReadToolRequest(request: PermissionRequestLike): boolean {
+  if (request.kind !== "tool") return false;
+  const name = typeof request.name === "string" ? request.name.trim().toLowerCase() : "";
+  if (name === "read") return true;
+  const detail = (request as { detail?: unknown }).detail as {
+    type?: unknown; input?: { permission?: unknown };
+  } | undefined;
+  return detail?.type === "read" || detail?.input?.permission === "read";
+}
+
+/**
+ * A conservative hold for Questions bulk actions, not a permission grant and not
+ * a route match. Any active routed goal on this caller holds bulk reads even when
+ * the full grant projection, action eligibility, target or session evidence is
+ * missing, conflicting or drifted. An unreadable or invalid policy cannot prove
+ * that no route applies, so reads stay held for individual review. Ordinary
+ * reads without an active route remain under their normal rules.
+ */
+export function routeHoldForRequest(
+  policy: ScopedGoalRead | null | undefined,
+  agent: GoalAgentLike,
+  request: PermissionRequestLike,
+): RouteHoldDecision | null {
+  if (!isReadToolRequest(request) || !policy) return null;
+  if (policy.status === "invalid") {
+    return { reason: ROUTE_POLICY_HOLD_REASON, message: ROUTE_POLICY_HOLD_MESSAGE };
+  }
+  if (policy.status !== "enabled") return null;
+  const routeActiveForCaller = policy.goals.some((goal) =>
+    goal.route !== undefined && goal.actor.agentId === agent.id);
+  return routeActiveForCaller
+    ? { reason: ROUTE_HANDOFF_REASON, message: ROUTE_HANDOFF_MESSAGE }
+    : null;
 }
 
 /** Paseo 0.21.5 sends by agent id and has no atomic condition on both the pending caller request and receiver binding. */
 export const ROUTE_HANDOFF_REASON = "route-host-atomic-dispatch-unavailable";
 export const ROUTE_HANDOFF_MESSAGE = "Paseo cannot confirm who would receive this request at the moment it is sent. The request is still waiting. Use the original session to review it.";
+export const ROUTE_POLICY_HOLD_REASON = "goal-policy-unreadable-or-invalid";
+export const ROUTE_POLICY_HOLD_MESSAGE = "The operator permission policy cannot be read safely, so this read stays pending for individual review. Use the original session to review it.";
 
 export const GOAL_POLICY_PATH = "plugin-config/kontor/scoped-permission-goals.json";
 export const GOAL_POLICY_VERSION = 1;

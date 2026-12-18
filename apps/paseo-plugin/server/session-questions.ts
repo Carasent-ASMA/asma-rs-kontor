@@ -7,8 +7,8 @@ import {
 } from "../shared/session-questions";
 import { readConfig } from "./config";
 import {
-  ROUTE_HANDOFF_MESSAGE, explainPermissionDecision, goalEvidenceForAgent, readScopedGoalPoliciesAtHome,
-  routeGoalCoversRequest, type ScopedGoal, type ScopedGoalRead,
+  explainPermissionDecision, goalEvidenceForAgent, readScopedGoalPoliciesAtHome,
+  routeHoldForRequest, type ScopedGoal, type ScopedGoalRead,
 } from "./scoped-permission-goals";
 import { requiresOperatorDecision } from "../shared/session-questions";
 
@@ -55,14 +55,17 @@ async function liveAgents(client: SessionQuestionsClient): Promise<Agent[]> {
 /** One review row per pending request. The recommendation and the hash come from the request content only. */
 export function pendingQuestionItems(
   agents: readonly Agent[],
-  context: { readonly goals?: readonly ScopedGoal[] } = {},
+  context: { readonly goals?: readonly ScopedGoal[]; readonly goalsRead?: ScopedGoalRead } = {},
 ): SessionQuestionItem[] {
+  const goals = context.goals ?? context.goalsRead?.goals ?? [];
+  const policy: ScopedGoalRead = context.goalsRead
+    ?? { status: goals.length > 0 ? "enabled" : "absent", goals };
   return agents.flatMap((agent) => {
-    const goalEvidence = goalEvidenceForAgent(context.goals ?? [], agent);
+    const goalEvidence = goalEvidenceForAgent(goals, agent);
     return (agent.pendingPermissions ?? []).map((request) => {
-      const routeHold = routeGoalCoversRequest(context.goals ?? [], agent, request as PermissionRequestLike);
+      const routeHold = routeHoldForRequest(policy, agent, request as PermissionRequestLike);
       const recommendation = routeHold
-        ? { supported: false, response: null, label: NEEDS_OPERATOR, reason: ROUTE_HANDOFF_MESSAGE }
+        ? { supported: false, response: null, label: NEEDS_OPERATOR, reason: routeHold.message }
         : recommendPermission(request as PermissionRequestLike);
       const decision = routeHold ? null : explainPermissionDecision(request as PermissionRequestLike, goalEvidence);
       const title = requiresOperatorDecision(request as PermissionRequestLike) || routeHold
@@ -122,11 +125,17 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
   const result = (item: AcceptQuestionsItem, outcome: SessionQuestionResult["outcome"], message: string | null): SessionQuestionResult =>
     ({ agentId: item.agentId, requestId: item.requestId, outcome, message });
 
-  const currentGoals = (): readonly ScopedGoal[] => {
+  const goalsState = (): ScopedGoalRead => {
+    if (!options.readGoals) return { status: "absent", goals: [] };
     try {
-      return options.readGoals?.().goals ?? [];
+      const read = options.readGoals();
+      if (!read || !Array.isArray(read.goals) ||
+          !["absent", "disabled", "invalid", "expired", "ended", "enabled"].includes(read.status)) {
+        return { status: "invalid", goals: [] };
+      }
+      return read;
     } catch {
-      return [];
+      return { status: "invalid", goals: [] };
     }
   };
 
@@ -148,8 +157,9 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
     if (questionRequestHash(request as PermissionRequestLike) !== item.hash) {
       return result(item, "changed", "The request changed since the review; read it again.");
     }
-    if (routeGoalCoversRequest(currentGoals(), agent, request as PermissionRequestLike)) {
-      return result(item, "unsupported", ROUTE_HANDOFF_MESSAGE);
+    const routeHold = routeHoldForRequest(goalsState(), agent, request as PermissionRequestLike);
+    if (routeHold) {
+      return result(item, "unsupported", routeHold.message);
     }
     const recommendation = recommendPermission(request as PermissionRequestLike);
     if (!recommendation.supported || recommendation.response === null) {
@@ -190,7 +200,7 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
 
   return {
     async read(): Promise<PendingQuestions> {
-      return { items: pendingQuestionItems(await liveAgents(client), { goals: currentGoals() }) };
+      return { items: pendingQuestionItems(await liveAgents(client), { goalsRead: goalsState() }) };
     },
     async accept(input: AcceptQuestionsInput): Promise<{ results: SessionQuestionResult[] }> {
       const seen = new Set<string>();
