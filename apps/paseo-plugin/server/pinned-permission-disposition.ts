@@ -760,6 +760,16 @@ async function applyGoal(
       finishGoal(db, { requestKey, goal, state: "uncertain", outcome: executorAfter.outcome, detail: executorAfter.reason, now: now() });
       return fin(executorAfter.outcome, { reason: executorAfter.reason, executorAgentId: routeConfig.executor.agentId });
     }
+    // The last awaited call re-reads the exact caller and pending request before dispatch.
+    const actorAtDispatch = await verifyActor();
+    if (!actorAtDispatch.ok) {
+      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: actorAtDispatch.outcome, detail: actorAtDispatch.reason, now: now() });
+      return fin(actorAtDispatch.outcome, { reason: actorAtDispatch.reason, executorAgentId: routeConfig.executor.agentId });
+    }
+    if (signal.aborted) {
+      finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "stale", detail: "request-cancelled", now: now() });
+      return fin("stale", { reason: "request-cancelled", executorAgentId: routeConfig.executor.agentId });
+    }
     const policyAtDispatch = recheckPolicy();
     if (!policyAtDispatch.ok) {
       finishGoal(db, { requestKey, goal, executorAgentId: routeConfig.executor.agentId, state: "uncertain", outcome: "stale", detail: policyAtDispatch.reason, now: now() });
@@ -784,6 +794,16 @@ async function applyGoal(
     return fin("routed", { executorAgentId: routeConfig.executor.agentId, clearance: "dispatch-accepted", operationOutcome: "unverified" });
   }
 
+  // The last awaited call re-reads the exact caller and pending request before dispatch.
+  const actorAtDispatch = await verifyActor();
+  if (!actorAtDispatch.ok) {
+    finishGoal(db, { requestKey, goal, state: "uncertain", outcome: actorAtDispatch.outcome, detail: actorAtDispatch.reason, now: now() });
+    return fin(actorAtDispatch.outcome, { reason: actorAtDispatch.reason });
+  }
+  if (signal.aborted) {
+    finishGoal(db, { requestKey, goal, state: "uncertain", outcome: "stale", detail: "request-cancelled", now: now() });
+    return fin("stale", { reason: "request-cancelled" });
+  }
   const policyBeforeSend = dispatchPolicy();
   if (policyBeforeSend) {
     finishGoal(db, { requestKey, goal, state: "uncertain", outcome: "stale", detail: policyBeforeSend.reason, now: now() });
@@ -796,7 +816,7 @@ async function applyGoal(
     return fin("unresolved", { reason: conflictBeforeSend, silent: !first });
   }
   const sent = await bounded(
-    actorAfter.handle.respondToPermission({ requestId: request.id, response: ALLOW_ONCE }).then(() => true),
+    actorAtDispatch.handle.respondToPermission({ requestId: request.id, response: ALLOW_ONCE }).then(() => true),
     DEFAULT_LABEL_READ_TIMEOUT_MS,
     signal,
   );
@@ -808,7 +828,7 @@ async function applyGoal(
   do {
     if (signal.aborted) break;
     const remaining = deadline - performance.now();
-    const after = await bounded(actorAfter.handle.refresh(), Math.max(1, Math.min(DEFAULT_LABEL_READ_TIMEOUT_MS, remaining)), signal);
+    const after = await bounded(actorAtDispatch.handle.refresh(), Math.max(1, Math.min(DEFAULT_LABEL_READ_TIMEOUT_MS, remaining)), signal);
     if (!signal.aborted && after && exactSession(after.agent, goal.actor) &&
         (after.agent as { cwd?: unknown }).cwd === goal.actor.cwd &&
         Array.isArray(after.agent.pendingPermissions) &&

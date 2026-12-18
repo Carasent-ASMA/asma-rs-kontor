@@ -58,9 +58,16 @@ ownership, backup or that the operation itself succeeded. After an answered
 permission, arrival of the request at the session only shows that the request
 is no longer pending (`operationOutcome: "unverified"`); it is not proof that
 the file operation completed. A routed message confirms only dispatch
-acceptance. OpenCode v1 child/subsession permission events projected onto one
-Paseo parent have no child id in this surface, so the plugin cannot distinguish
-them from the parent's own request: use an isolated Paseo agent and session per
+acceptance. Immediately before a response or route dispatch, the plugin
+re-reads the exact caller and pending request as its last awaited step, then
+synchronously rechecks policy, pins, expiry and cancellation. A host-side race
+after that final read, such as a simultaneous manual resolution, changed or
+denied request, permission decision or cancellation between the read and the
+send, can only be arbitrated by the host; the plugin does not loop snapshots,
+retry or send a second message. OpenCode v1 child/subsession permission events
+projected onto one Paseo parent have no child id in this surface, so the plugin
+cannot distinguish them from the parent's own request: use an isolated Paseo
+agent and session per
 subsession or leave those requests to the operator. No goal grants shell,
 write, deletion, broad wildcard, self-approval or permanent authority.
 

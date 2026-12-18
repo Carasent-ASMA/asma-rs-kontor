@@ -198,6 +198,7 @@ type FakeOptions = {
   sendError?: Error;
   neverClearPending?: boolean;
   onRefresh?: (agentId: string, count: number, state: HostState) => void;
+  onWorkspaceRefresh?: (workspaceId: string, count: number, state: HostState) => void;
   hosts?: { list: () => Promise<unknown> } | null;
   workspaces?: boolean;
   executor?: boolean;
@@ -234,10 +235,13 @@ function fakeHost(request: ProviderRequest, options: FakeOptions = {}) {
   const respondCalls: { agentId: string; input: { requestId: string; response: unknown } }[] = [];
   const sendCalls: { agentId: string; text: string; options: unknown }[] = [];
   const workspaceCalls: string[] = [];
+  const workspaceRefreshCounts: Record<string, number> = {};
   const hostsList = vi.fn(async () => options.hosts === null ? null : options.hosts?.list() ?? { self: { serverId: SERVER, label: "Fixture host" }, hosts: [] });
   const workspacesRef = vi.fn((workspaceId: string) => ({
     refresh: vi.fn(async () => {
       workspaceCalls.push(workspaceId);
+      const count = (workspaceRefreshCounts[workspaceId] = (workspaceRefreshCounts[workspaceId] ?? 0) + 1);
+      options.onWorkspaceRefresh?.(workspaceId, count, state);
       const row = workspacesData[workspaceId];
       return row ? { ...row } : null;
     }),
@@ -281,7 +285,7 @@ function fakeHost(request: ProviderRequest, options: FakeOptions = {}) {
     state.agents.get(AGENT)!.snapshot.pendingPermissions = next ? [next] : [];
   };
   return {
-    context, state, refreshCalls, respondCalls, sendCalls, workspaceCalls, hostsList, workspacesRef, agentsRef, setPending,
+    context, state, refreshCalls, respondCalls, sendCalls, workspaceCalls, workspaceRefreshCounts, hostsList, workspacesRef, agentsRef, setPending,
   };
 }
 
@@ -481,7 +485,7 @@ describe("real plugin entry scoped goal recovery", () => {
       log.mockRestore();
     }
     expect(host.respondCalls).toEqual([{ agentId: AGENT, input: { requestId: request.id, response: ALLOW_ONCE } }]);
-    expect(host.refreshCalls.filter((id) => id === AGENT)).toHaveLength(3);
+    expect(host.refreshCalls.filter((id) => id === AGENT)).toHaveLength(4);
     expect(store.goalClaims()).toMatchObject([{
       goal_id: "goal-review", revision: "rev-1", action: "allow_once", state: "confirmed", outcome: "permission-cleared",
     }]);
@@ -997,6 +1001,45 @@ describe("real plugin entry scoped goal recovery", () => {
     expect(goalClaims()).toMatchObject([{ state: "uncertain", outcome: "already-resolved" }]);
   });
 
+  it("re-reads actor and pending request after final placement and refuses cleared, changed or denied direct requests", async () => {
+    for (const mutation of ["clear", "changed", "denied"] as const) {
+      const { home, inert, writeGoal, goalClaims } = storage();
+      writeGoal(goalDocument(inert));
+      const worker = start(home);
+      const request = providerRead(inert, `req-direct-final-${mutation}`);
+      const host = fakeHost(request, {
+        onWorkspaceRefresh: (workspaceId, count, state) => {
+          if (workspaceId !== WORKSPACE || count !== 2) return;
+          if (mutation === "clear") state.agents.get(AGENT)!.snapshot.pendingPermissions = [];
+          else if (mutation === "changed") state.agents.get(AGENT)!.snapshot.pendingPermissions = [
+            providerRead(inert, request.id, { tool: { messageID: "m-changed-final", callID: "c-changed-final" } }),
+          ];
+          else state.agents.get(AGENT)!.snapshot.pendingPermissions = [
+            { ...request, actions: [denyAction, alwaysAction] },
+          ];
+        },
+      });
+      await runWith(worker, observationFor(request), host.context);
+      expect(host.respondCalls).toHaveLength(0);
+      expect(host.sendCalls).toHaveLength(0);
+      expect(worker.goalResults().at(-1)).toMatchObject({
+        outcome: mutation === "clear" ? "already-resolved" : "mismatched",
+        reason: mutation === "clear" ? "request-no-longer-pending" : "pending-request-changed",
+      });
+      expect(goalClaims()).toMatchObject([{ state: "uncertain", outcome: mutation === "clear" ? "already-resolved" : "mismatched" }]);
+      worker.close();
+    }
+    const control = storage();
+    control.writeGoal(goalDocument(control.inert));
+    const controlWorker = start(control.home);
+    const controlRequest = providerRead(control.inert, "req-direct-final-control");
+    const controlHost = fakeHost(controlRequest);
+    await runWith(controlWorker, observationFor(controlRequest), controlHost.context);
+    expect(controlHost.respondCalls).toHaveLength(1);
+    expect(controlHost.respondCalls[0]!.input).toEqual({ requestId: controlRequest.id, response: ALLOW_ONCE });
+    controlWorker.close();
+  });
+
   it("does not resend after an ambiguous send, lost reply or restart", async () => {
     for (const mode of ["throw", "never-clear"] as const) {
       const base = storage();
@@ -1123,6 +1166,51 @@ describe("routing to a verified existing executor and refusal", () => {
     await runWith(replay, observationFor(request), host.context);
     expect(host.sendCalls).toHaveLength(1);
     expect(replay.goalResults().at(-1)?.outcome).toBe("stale");
+  });
+
+  it("re-reads actor and pending request after final route executor and placement verification", async () => {
+    for (const timing of ["executor", "placement"] as const) {
+      for (const mutation of ["clear", "changed", "denied"] as const) {
+        const { home, inert, writeGoal, goalClaims } = storage();
+        writeGoal(goalDocument(inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
+        const worker = start(home);
+        const request = providerRead(inert, `req-route-final-${timing}-${mutation}`);
+        const mutate = (state: HostState) => {
+          if (mutation === "clear") state.agents.get(AGENT)!.snapshot.pendingPermissions = [];
+          else if (mutation === "changed") state.agents.get(AGENT)!.snapshot.pendingPermissions = [
+            providerRead(inert, request.id, { tool: { messageID: "m-route-changed", callID: "c-route-changed" } }),
+          ];
+          else state.agents.get(AGENT)!.snapshot.pendingPermissions = [
+            { ...request, actions: [denyAction, alwaysAction] },
+          ];
+        };
+        const host = fakeHost(request, {
+          executor: true,
+          ...(timing === "executor"
+            ? { onRefresh: (agentId, count, state) => { if (agentId === EXECUTOR_AGENT && count === 2) mutate(state); } }
+            : { onWorkspaceRefresh: (workspaceId, count, state) => { if (workspaceId === EXECUTOR_WORKSPACE && count === 2) mutate(state); } }),
+        });
+        await runWith(worker, observationFor(request), host.context);
+        expect(host.sendCalls).toHaveLength(0);
+        expect(host.respondCalls).toHaveLength(0);
+        expect(worker.goalResults().at(-1)).toMatchObject({
+          outcome: mutation === "clear" ? "already-resolved" : "mismatched",
+          reason: mutation === "clear" ? "request-no-longer-pending" : "pending-request-changed",
+        });
+        expect(goalClaims()).toMatchObject([{ action: "route", state: "uncertain", outcome: mutation === "clear" ? "already-resolved" : "mismatched" }]);
+        worker.close();
+      }
+    }
+    const control = storage();
+    control.writeGoal(goalDocument(control.inert, { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } }));
+    const controlWorker = start(control.home);
+    const controlRequest = providerRead(control.inert, "req-route-final-control");
+    const controlHost = fakeHost(controlRequest, { executor: true });
+    await runWith(controlWorker, observationFor(controlRequest), controlHost.context);
+    expect(controlHost.sendCalls).toHaveLength(1);
+    expect(controlHost.sendCalls[0]).toMatchObject({ agentId: EXECUTOR_AGENT, text: "goal-review-rev-1" });
+    expect(controlHost.respondCalls).toHaveLength(0);
+    controlWorker.close();
   });
 
   it("refuses a route when the verified executor is in another project and only for the exact approved target", async () => {
