@@ -17,8 +17,8 @@ const question = (options: readonly string[], patch: Record<string, unknown> = {
   },
 });
 
-const tool = (actions: PermissionRequestLike["actions"]): PermissionRequestLike => ({
-  kind: "tool", name: "bash", title: "Run command", input: { command: "npm test" }, actions,
+const tool = (actions: PermissionRequestLike["actions"], name = "read", input: Record<string, unknown> = {}): PermissionRequestLike => ({
+  kind: "tool", name, title: name === "read" ? "Read review" : "Run request", input, actions,
 });
 
 describe("permission recommendation", () => {
@@ -88,7 +88,7 @@ describe("permission recommendation", () => {
     expect(result).toEqual({
       supported: true,
       response: { behavior: "allow", selectedActionId: "allow-primary" },
-      label: "Always allow · bash",
+      label: "Always allow · read",
       reason: null,
     });
   });
@@ -100,7 +100,7 @@ describe("permission recommendation", () => {
     ]))).toEqual({
       supported: true,
       response: { behavior: "allow", selectedActionId: "safe-allow" },
-      label: "Allow once · bash",
+      label: "Allow once · read",
       reason: null,
     });
   });
@@ -114,13 +114,36 @@ describe("permission recommendation", () => {
     });
   });
 
-  it("allows the host's plain allow when no actions are offered", () => {
+  it("allows the host's plain allow for an ordinary read-only request when no actions are offered", () => {
     expect(recommendPermission(tool(undefined))).toEqual({
       supported: true,
       response: { behavior: "allow" },
-      label: "Allow · bash",
+      label: "Allow · read",
       reason: null,
     });
+  });
+
+  it("never offers a consequential or unknown tool request for bulk acceptance", () => {
+    const actions = [{ id: "allow-once", label: "Allow once", behavior: "allow" as const, variant: "primary" as const }];
+    for (const request of [
+      tool(actions, "bash", { command: "npm test" }),
+      tool(actions, "write", { filePath: "/workspace/notes.md", content: "x" }),
+      tool(actions, "webfetch", { url: "https://example.invalid" }),
+      tool(actions, "unknown-tool", {}),
+      { kind: "other", name: "unknown", title: "Unknown", input: {}, actions } as PermissionRequestLike,
+    ]) {
+      const result = recommendPermission(request);
+      expect(result).toMatchObject({ supported: false, response: null, label: "Needs the operator" });
+      if (request.name === "write") {
+        expect(result.reason).toContain("specific decision");
+      } else if (request.name === "bash") {
+        expect(result.reason).toBe("We cannot verify what this command could change. Leave it paused unless its effect is understood.");
+        expect(result.reason).not.toContain("?");
+        expect(result.reason).not.toContain("npm test");
+      } else {
+        expect(result.reason).toContain("own answer in the session");
+      }
+    }
   });
 });
 

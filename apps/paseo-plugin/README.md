@@ -9,6 +9,128 @@ The manifest requires Paseo `>=0.19.1`, with no upper version bound. Older
 versions are unsupported. Features still require their runtime capabilities;
 meeting the version floor alone does not qualify every feature.
 
+## Scoped permission recovery
+
+One operator-owned opt-in file grants bounded automatic recovery for declared
+read-only steps without a repeated human request for each routine round. The
+file is `$PASEO_HOME/plugin-config/kontor/scoped-permission-goals.json`, mode
+`0600` (owner-only, no group or other bits). `$PASEO_HOME` may be a normal
+operator-owned private directory or one direct absolute symlink owned by the
+current user inside a safe containing directory, resolving to an
+operator-owned private physical directory. The plugin validates the raw
+`PASEO_HOME` (or normal `~/.paseo` fallback) once at entry before registering
+Questions or the permission hook, shares that one validated physical identity
+between both, and anchors Questions, pin and goal reads, claims and rechecks
+to that same physical path. Invalid startup authority or later identity drift,
+untrusted chains, writable intermediates, traversal, or an unavailable,
+broken, group/world-writable or unsafe home fails closed as invalid, never
+absent, without registering the hook, opening a claim store or bulk-answering
+reads. Nested `plugin-config` and `kontor`
+directories must remain real operator-owned directories without group or other
+write permission, and the policy and pin files keep their owner-only `0600`
+controls. The plugin registers its
+permission hook when its worker starts only if an operator policy is enabled
+then; a first opt-in when neither this file nor the exact pin file is enabled
+at startup needs a supported `paseo plugin reload` (or install/restart) before
+the hook exists. Once registered, each observation re-reads both operator
+files. An absent, disabled, invalid, expired or ended file grants nothing new;
+existing v1 `pinned-permission-dispositions.json` exact pins keep their own
+behavior and claims. An invalid or contradictory exact pin file (for example
+allow and deny for one binding, or unreadable authority) also blocks goal
+recovery and manual handoff, because the absence of a denial cannot be
+established from an untrusted pin source. The neutral example is
+[`scoped-permission-goals.example.json`](scoped-permission-goals.example.json).
+
+An active goal binds its revision, server, project, workspace, agent, provider
+session, working directory, parent Paseo envelope, expiry, total step limit
+(`maxSteps`) and per-step `maxUses`. It can cover multiple fresh native request
+ids for the same exact declared resource until one of those limits is reached.
+Each use is claimed durably before dispatch in the same private SQLite store as
+the exact pin claims, and the policy, snapshot, workspace, deny conflicts and
+claims are rechecked before sending. A replay, restart or overlapping worker
+never sends the same request twice; an unknown send remains uncertain and is
+never retried automatically. Completion, revocation, expiry or exhaustion ends
+the goal.
+
+Only the live Paseo 0.21.5 OpenCode v1 `read` tool projection is accepted:
+`kind: "tool"`, `name: "read"`, one exact canonical absolute path in
+`input.patterns` and the matching `detail.input` (`type: "unknown"`,
+`permission: "read"`, tool `messageID`/`callID`, empty `metadata`, null
+`output`), plus exactly one eligible `allow_once` action. V2 action vocabulary
+(`once`/`always`/`reject`), other providers, extra fields, non-empty metadata,
+alternate target fields, synthetic `path` shorthand, options, relative,
+traversal, wildcard or symlink-ambiguous paths are declined and the native
+request stays pending. A goal may also declare an optional route to a distinct,
+operator-authorized existing executor in the same server and verified project.
+The plugin verifies the caller, executor and both workspace placements for the
+exact approved step and target and requires the verified project identities to
+match. Paseo 0.21.5 sends by agent id and has no atomic conditional dispatch
+bound to both the caller's pending request and the executor's exact envelope,
+so the plugin never sends the declared `reference` or any delegate message
+automatically, and never falls back to a direct allow for a routed goal. It
+keeps the request pending, consumes no goal use or claim, and emits one
+redacted explanation in the hook log and Questions review:
+"Paseo cannot confirm who would receive this request at the moment it is sent.
+The request is still waiting. Use the original session to review it." The
+Questions list and accept handler share one conservative refusal rule
+independent of grant eligibility: any active route on that caller holds bulk
+reads even when detail or action eligibility is incomplete, only permanent
+allowance is offered, the target is ambiguous or missing, or session, parent
+or workspace evidence conflicts or drifts. An invalid or unreadable policy
+also holds bulk reads rather than treating them as unrouted. Reads for callers
+without an active route and ordinary questions keep their normal rules;
+continue routed coordination manually in the original session. The route check
+proves only eligibility at observation time, never dispatch, execution or
+consumption.
+
+The host can prove the Paseo agent envelope, its provider session identity and
+the exact pending request surface; it cannot prove file usage, references,
+ownership, backup or that the operation itself succeeded. After an answered
+direct permission, arrival of the request at the session only shows that the
+request is no longer pending (`operationOutcome: "unverified"`); it is not
+proof that the file operation completed. Immediately before a direct response,
+the plugin re-reads the exact caller and pending request as its last awaited
+step, then synchronously rechecks policy, pins, expiry and cancellation. A
+host-side race after that final read, such as a simultaneous manual resolution,
+changed or denied request, permission decision or cancellation between the read
+and the send, can only be arbitrated by the host; the plugin does not loop
+snapshots, retry or send a second answer. Routed goals never dispatch on this
+host, so they claim neither execution nor consumption. OpenCode v1
+child/subsession permission events projected onto one Paseo parent have no
+child id in this surface, so the plugin cannot distinguish them from the
+parent's own request: use an isolated Paseo agent and session per subsession or
+leave those requests to the operator. No goal grants shell, write, deletion,
+broad wildcard, self-approval or permanent authority.
+
+To inspect or revoke, read the operator file and the private claim/evidence
+tables under `$PASEO_HOME/plugin-state/kontor/pinned-permission-dispositions-v1/claims.sqlite`.
+Set `enabled: false`, set the goal `state` to `"revoked"` (or `"completed"`),
+or remove the file; the next observation rechecks and stops using it. Prefer a
+new `revision` for any scope edit. If a send is unconfirmed, inspect the native
+session and its outcome before any manual action; the plugin never resends the
+unknown request.
+
+The Kontor Questions review never offers or bulk-accepts consequential changes,
+reads held by an active route or an invalid/unreadable goal policy, or
+unknown/effectful tool requests; the server recomputes the same refusal rule on
+answer, while the host's own per-request choice remains available.
+Read-only shell commands and web lookups stay pending through the native host
+when unsupported, without a second question or warning in the review. For an
+opaque shell request, the inline reason says that we cannot verify what the
+command could change and to leave it paused unless its effect is understood;
+it uses no command parsing or raw input. A short plain-language explanation is
+shown only for a structured file write/edit/patch/delete. It is goal-aware and
+plain: it says why the action is paused, the potential irreversible loss, the
+unknowns about need and backup, a safer recommendation and the explicit safe
+default if the operator waits, then asks one question about the consequential
+action (for example, "Should I change this file?") rather than asking whether
+to choose the safe default. It never claims facts about workspace placement,
+ownership or other activity, uses operator-owned goal evidence and never
+untrusted request titles, commands or raw paths. It names a deletion target
+only when its structured path exactly matches an operator-declared path;
+otherwise it says the item's identity cannot be confirmed. Decision rows
+replace the raw request title with a safe label.
+
 ## AI capacity
 
 **Overview → AI capacity** covers all projects on the current host. **More →

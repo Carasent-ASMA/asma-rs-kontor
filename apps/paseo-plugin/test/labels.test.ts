@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { claimsWorkflow, hasKontorLabels, isKontorSeat, seatBinding } from "../server/labels";
+import { claimsWorkflow, hasKontorLabels, isKontorSeat, parent, parentBinding, seatBinding } from "../server/labels";
 import { epicProjectKey } from "../shared/session-create";
 
 describe("hasKontorLabels", () => {
@@ -76,6 +76,21 @@ describe("claimsWorkflow", () => {
     for (const labels of marked) expect(claimsWorkflow(labels)).toBe(true);
     const unmarked: (Record<string, string> | null | undefined)[] = [null, undefined, {}, { workflow: "free" }, { orchestration: "none" }, { "kontor.summary.source": "a", "kontor.summary.job": "j" }, { pr: "310", epic: "ASMA-1" }];
     for (const labels of unmarked) expect(claimsWorkflow(labels)).toBe(false);
+  });
+});
+
+describe("parent helpers", () => {
+  it("keeps legacy parent() behavior while strict parentBinding refuses conflicts", () => {
+    expect(parent({ parentAgentId: "native-parent" })).toBe("native-parent");
+    expect(parent({ labels: { "paseo.parent-agent-id": "label-parent" } })).toBe("label-parent");
+    expect(parent({ parentAgentId: "native-parent", labels: { "paseo.parent-agent-id": "label-parent" } })).toBe("native-parent");
+    expect(parent({})).toBeNull();
+    expect(parentBinding({ parentAgentId: "native-parent", labels: { "paseo.parent-agent-id": "label-parent" } }))
+      .toEqual({ status: "conflict" });
+    expect(parentBinding({ labels: { "paseo.parent-agent-id": "label-parent" } }))
+      .toEqual({ status: "ok", parent: "label-parent" });
+    expect(parentBinding({ parentAgentId: "native-parent", labels: { "paseo.parent-agent-id": "native-parent" } }))
+      .toEqual({ status: "ok", parent: "native-parent" });
   });
 });
 

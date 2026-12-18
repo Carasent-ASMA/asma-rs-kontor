@@ -52,7 +52,7 @@ const colors = {
 
 const item = (patch: Partial<SessionQuestionItem> = {}): SessionQuestionItem => ({
   agentId: "agent-a", agentTitle: "Fix the tests", agentStatus: "running", requestId: "request-1", kind: "tool",
-  title: "Run command", label: "Allow once · bash", response: { behavior: "allow", selectedActionId: "allow-once" },
+  title: "Read the review", label: "Allow once · read", response: { behavior: "allow", selectedActionId: "allow-once" },
   hash: "a".repeat(64), supported: true, reason: null, ...patch,
 });
 const unsupportedItem = (patch: Partial<SessionQuestionItem> = {}): SessionQuestionItem => item({
@@ -98,7 +98,7 @@ describe("pending questions review sheet", () => {
     const tree = draw(SessionQuestionsSheet({ questions: questions({ review: pending(item(), unsupportedItem()) }), colors }) as Element);
     const body = texts(tree);
     expect(body).toEqual(expect.arrayContaining([
-      "Fix the tests", "tool · Run command", "Allow once · bash",
+      "Fix the tests", "tool · Read the review", "Allow once · read",
       "Ask the operator", "question · Choose a release", "Needs the operator", "Release: a written answer is required.",
     ]));
     expect(body).toContain("1 request will be answered · 1 request needs the operator.");
@@ -141,7 +141,23 @@ describe("pending questions review sheet", () => {
     expect(body).toContain("1 answered · 1 already answered · 1 changed · 1 unsupported · 1 not confirmed · 1 request needs the operator");
     const check = walk(tree).filter((element) => element.props.label === "Check" && typeof element.props.onPress === "function");
     expect(check).toHaveLength(1);
-    expect(check[0]!.props.accessibilityLabel).toBe("Check Run command without resending");
+    expect(check[0]!.props.accessibilityLabel).toBe("Check Read the review without resending");
+  });
+
+  it("shows one plain-language decision message for a consequential request and none for a routine one", () => {
+    const message = "Goal: Prepare the quarterly report. This step would write to or change a file. It is paused because the approved steps only allow reading review.txt. Approving could overwrite or permanently lose any current contents. I cannot confirm whether it is still needed or whether a backup exists. I recommend keeping it unchanged and preparing a safer alternative first. If you wait, the safe default is to leave the file unchanged. Should I change this file?";
+    const consequential = unsupportedItem({
+      kind: "tool", title: "Change a file", label: "Needs the operator", reason: "This consequential change needs your specific decision and is not offered for bulk acceptance.",
+      response: null, supported: false, decision: { message },
+    });
+    const tree = draw(SessionQuestionsSheet({ questions: questions({ review: pending(consequential, item()) }), colors }) as Element);
+    const body = texts(tree);
+    expect(body).toContain("What you need to decide");
+    expect(body.filter((text) => text === message)).toHaveLength(1);
+    expect(body.filter((text) => text === "What you need to decide")).toHaveLength(1);
+    expect(walk(tree).filter((element) => element.props.testID === "session-question-decision-request-2")).toHaveLength(1);
+    expect(walk(tree).filter((element) => element.props.testID === "session-question-decision-request-1")).toHaveLength(0);
+    expect(body.join(" ").split("? ").length - 1).toBe(1);
   });
 });
 

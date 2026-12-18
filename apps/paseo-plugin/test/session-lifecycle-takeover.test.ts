@@ -523,6 +523,26 @@ describe("direct takeover continuity", () => {
     expect(h.effects.create).toHaveLength(1);
   });
 
+  it("AUD refuses to retire the predecessor after conflicting synthetic detach readback", async () => {
+    const child = agent("child-1", { labels: { "paseo.parent-agent-id": "agent-1" }, status: "idle", title: "Synthetic child" });
+    const h = productionContinuity(await host({ others: [child] }), { forAgent: async () => ({ entries: [] }) });
+    const original = h.client.agents.ref;
+    h.client.agents.ref = (id) => {
+      const handle = original(id);
+      if (id !== child.id) return handle;
+      return { ...handle, detach: async () => {
+        h.effects.detach.push(id);
+        Object.assign(h.agents.get(id)!, { parentAgentId: "agent-1", labels: { "paseo.parent-agent-id": "other-synthetic-parent" } });
+      } };
+    };
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(review.state).toBe("ready");
+    const applied = await h.apply(review);
+    expect(applied).toMatchObject({ state: "uncertain", phase: "preserve" });
+    expect(h.effects.detach).toEqual([child.id]);
+    expect(h.effects.archive).toEqual([]);
+  });
+
   it("refuses before stop when the complete schedule host changes after review", async () => {
     let reads = 0;
     const reader = async () => ({ complete: true as const, hostId: reads++ === 0 ? "host-A" : "host-B", schedules: [] });
