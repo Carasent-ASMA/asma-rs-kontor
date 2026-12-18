@@ -1,8 +1,8 @@
 import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseDocument } from "yaml";
 import { z } from "zod";
@@ -11,7 +11,8 @@ import { DEFAULT_LABEL_READ_TIMEOUT_MS, readConfig } from "./config";
 import { parentBinding } from "./labels";
 import { QUESTION_CONFIRM_MS, QUESTION_POLL_MS } from "./session-questions";
 import {
-  ROUTE_HANDOFF_MESSAGE, ROUTE_HANDOFF_REASON, goalStepKey, parseGoalRequest, readScopedGoalPoliciesAtHome, requestMatchesGoalStep,
+  ROUTE_HANDOFF_MESSAGE, ROUTE_HANDOFF_REASON, goalStepKey, parseGoalRequest, readScopedGoalPoliciesAtTrustedHome, requestMatchesGoalStep,
+  resolveTrustedPaseoHome, verifyTrustedPaseoHome,
   type ScopedGoal, type ScopedGoalRead, type ScopedGoalStep,
 } from "./scoped-permission-goals";
 import { questionRequestHash, stableJson, type PermissionRequestLike } from "../shared/session-questions";
@@ -835,18 +836,11 @@ export function contributePinnedPermissionDisposition(server: PluginServerContex
   const inactive = () => {};
   let db: DatabaseSync | undefined;
   try {
-    if (!isAbsolute(home)) throw new Error("An absolute Paseo home is required.");
-    const homeInfo = lstatSync(home);
-    if (!homeInfo.isDirectory() || homeInfo.isSymbolicLink() || !owner(homeInfo, 0o022)) {
-      throw new Error("The Paseo home is not a private directory.");
-    }
-    const root = realpathSync(home);
-    const rootInfo = lstatSync(root);
-    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink() || !owner(rootInfo, 0o022)) {
-      throw new Error("The resolved Paseo home is not a private directory.");
-    }
+    const trustedHome = resolveTrustedPaseoHome(home);
+    const root = trustedHome.root;
     const file = join(root, "plugin-config", "kontor", "pinned-permission-dispositions.json");
     const readPins = (): PinRead => {
+      if (!verifyTrustedPaseoHome(trustedHome)) return { status: "invalid", pins: [] };
       const directory = dirname(file);
       try {
         for (const path of [dirname(directory), directory]) {
@@ -858,7 +852,7 @@ export function contributePinnedPermissionDisposition(server: PluginServerContex
       }
       return readPinnedDispositions(file, now());
     };
-    const readGoals = (): ScopedGoalRead => readScopedGoalPoliciesAtHome(root, now());
+    const readGoals = (): ScopedGoalRead => readScopedGoalPoliciesAtTrustedHome(trustedHome, now());
     const initial = readPins();
     const initialGoals = readGoals();
     if (initial.status !== "enabled") {

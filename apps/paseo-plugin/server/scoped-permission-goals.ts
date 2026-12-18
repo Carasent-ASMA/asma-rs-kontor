@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, posix } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readlinkSync, realpathSync, type Stats } from "node:fs";
+import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { z } from "zod";
 import { parentBinding } from "./labels";
@@ -104,11 +104,153 @@ export type ScopedGoalRead = {
 
 /** The operator-owned scoped goal policy file beside the exact pin file. */
 export function scopedGoalPolicyFile(home: string): string {
-  return join(realpathSync(home), "plugin-config", "kontor", "scoped-permission-goals.json");
+  return join(resolveTrustedPaseoHome(home).root, "plugin-config", "kontor", "scoped-permission-goals.json");
 }
 
 const owner = (info: ReturnType<typeof fstatSync>, mask: number) =>
   info.uid === process.getuid?.() && (Number(info.mode) & mask) === 0;
+
+export type TrustedPaseoHome = {
+  readonly home: string;
+  readonly root: string;
+  readonly homeDev: number;
+  readonly homeIno: number;
+  readonly rootDev: number;
+  readonly rootIno: number;
+  readonly linkTarget: string | null;
+};
+
+const pathPrefixes = (path: string): string[] => {
+  const parts = path.split("/").filter((part) => part.length > 0);
+  const prefixes: string[] = [];
+  let prefix = "";
+  for (const part of parts) {
+    prefix = `${prefix}/${part}`;
+    prefixes.push(prefix);
+  }
+  return prefixes;
+};
+
+/** A directory that other users cannot replace or redirect: owner is the current user or root, no world write, and group write only for root:root. */
+const protectedDirectory = (info: Stats): boolean => {
+  const uid = process.getuid?.();
+  if (uid === undefined || !info.isDirectory() || info.isSymbolicLink()) return false;
+  if (info.uid !== uid && info.uid !== 0) return false;
+  const mode = Number(info.mode);
+  if ((mode & 0o002) !== 0) return false;
+  return (mode & 0o020) === 0 || (info.uid === 0 && info.gid === 0);
+};
+
+/** Ancestors may also pass through a root-owned sticky temporary directory; the private user subtree below remains protected. */
+const protectedAncestor = (info: Stats): boolean => {
+  if (protectedDirectory(info)) return true;
+  const mode = Number(info.mode);
+  if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== 0 || (mode & 0o1000) === 0) return false;
+  return (mode & 0o020) === 0 || info.gid === 0;
+};
+
+/** The physical home itself must be an owner-only directory, not a link. */
+const privateOwnedDirectory = (info: Stats): boolean =>
+  process.getuid?.() !== undefined && info.isDirectory() && !info.isSymbolicLink() && owner(info, 0o022);
+
+/** Reject lexical traversal before resolving, so a link/.. cannot hide an untrusted component. */
+const assertNoTraversal = (path: string): void => {
+  if (!isAbsolute(path) || path.startsWith("//") || path.split("/").some((part) => part === "." || part === "..")) {
+    throw new Error("The Paseo home path must be canonical absolute without traversal.");
+  }
+};
+
+/** Only root-owned system links may appear in a path before the trusted home alias itself. */
+const assertProtectedSystemPrefixes = (path: string): void => {
+  for (const prefix of pathPrefixes(path)) {
+    const info = lstatSync(prefix);
+    if (!info.isSymbolicLink()) continue;
+    if (info.uid !== 0) throw new Error("The Paseo home path resolves through an untrusted link.");
+    const parent = dirname(prefix);
+    if (parent === prefix || !protectedDirectory(lstatSync(parent))) {
+      throw new Error("The Paseo home path resolves through a writable intermediary.");
+    }
+  }
+};
+
+const assertProtectedAncestors = (directory: string): void => {
+  for (const prefix of pathPrefixes(directory)) {
+    const info = lstatSync(prefix);
+    if (!protectedAncestor(info)) throw new Error("The Paseo home directory path is not protected.");
+  }
+};
+
+/**
+ * Resolve a normal private Paseo home, or one direct absolute symlink alias
+ * owned by the current user in a safe containing directory. The resolved
+ * physical directory is validated once by the caller and passed through all
+ * reads, claims and rechecks; nested config and state files keep their own
+ * no-symlink, owner-only checks under that root.
+ */
+export function resolveTrustedPaseoHome(home: string): TrustedPaseoHome {
+  assertNoTraversal(home);
+  const logical = resolve(home);
+  const initial = lstatSync(logical);
+  let linkTarget: string | null = null;
+  if (initial.isSymbolicLink()) {
+    const uid = process.getuid?.();
+    if (uid === undefined || initial.uid !== uid) {
+      throw new Error("The Paseo home alias is not owned by the current user.");
+    }
+    const rawTarget = readlinkSync(logical);
+    assertNoTraversal(rawTarget);
+    const parent = dirname(logical);
+    assertProtectedSystemPrefixes(parent);
+    const parentInfo = lstatSync(parent);
+    if (!protectedDirectory(parentInfo)) throw new Error("The Paseo home alias containing directory is not safe.");
+    assertProtectedAncestors(realpathSync(parent));
+    assertProtectedSystemPrefixes(resolve(rawTarget));
+    linkTarget = rawTarget;
+  } else if (initial.isDirectory()) {
+    if (!owner(initial, 0o022)) throw new Error("The Paseo home is not a private directory.");
+    assertProtectedSystemPrefixes(dirname(logical));
+  } else {
+    throw new Error("The Paseo home is not a directory.");
+  }
+  const root = realpathSync(logical);
+  if (!isAbsolute(root)) throw new Error("The resolved Paseo home is not absolute.");
+  const rootInfo = lstatSync(root);
+  if (!privateOwnedDirectory(rootInfo)) throw new Error("The resolved Paseo home is not a private owned directory.");
+  const rootParent = dirname(root);
+  const rootParentInfo = lstatSync(rootParent);
+  if (!protectedDirectory(rootParentInfo)) throw new Error("The Paseo home parent directory is not safe.");
+  assertProtectedAncestors(rootParent);
+  if (realpathSync(logical) !== root) throw new Error("The Paseo home resolution changed.");
+  const finalHome = lstatSync(logical);
+  if (finalHome.dev !== initial.dev || finalHome.ino !== initial.ino || finalHome.uid !== initial.uid) {
+    throw new Error("The Paseo home changed during validation.");
+  }
+  if (initial.isSymbolicLink() && readlinkSync(logical) !== linkTarget) {
+    throw new Error("The Paseo home alias changed during validation.");
+  }
+  return {
+    home: logical,
+    root,
+    homeDev: initial.dev,
+    homeIno: initial.ino,
+    rootDev: rootInfo.dev,
+    rootIno: rootInfo.ino,
+    linkTarget,
+  };
+}
+
+/** Revalidate the startup home and reject identity drift instead of following a retargeted alias or replaced root. */
+export function verifyTrustedPaseoHome(home: TrustedPaseoHome): boolean {
+  try {
+    const current = resolveTrustedPaseoHome(home.home);
+    return current.root === home.root &&
+      current.homeDev === home.homeDev && current.homeIno === home.homeIno &&
+      current.rootDev === home.rootDev && current.rootIno === home.rootIno &&
+      current.linkTarget === home.linkTarget;
+  } catch {
+    return false;
+  }
+}
 
 const hash = (value: unknown) => createHash("sha256").update(stableJson(value)).digest("hex");
 
@@ -271,16 +413,9 @@ export function readScopedGoalPolicies(file: string, now = Date.now()): ScopedGo
   }
 }
 
-/** Read from the private plugin config folder, refusing links and directories another user can write. */
-export function readScopedGoalPoliciesAtHome(home: string, now = Date.now()): ScopedGoalRead {
+function readScopedGoalPoliciesAtRoot(root: string, now: number): ScopedGoalRead {
   const invalid = { status: "invalid" as const, goals: [] };
   try {
-    if (!isAbsolute(home)) return invalid;
-    const homeInfo = lstatSync(home);
-    if (!homeInfo.isDirectory() || homeInfo.isSymbolicLink() || !owner(homeInfo, 0o022)) return invalid;
-    const root = realpathSync(home);
-    const rootInfo = lstatSync(root);
-    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink() || !owner(rootInfo, 0o022)) return invalid;
     const file = join(root, "plugin-config", "kontor", "scoped-permission-goals.json");
     for (const path of [join(root, "plugin-config"), dirname(file)]) {
       try {
@@ -291,6 +426,22 @@ export function readScopedGoalPoliciesAtHome(home: string, now = Date.now()): Sc
       }
     }
     return readScopedGoalPolicies(file, now);
+  } catch {
+    return invalid;
+  }
+}
+
+/** Read from the private plugin config folder using a startup-validated physical home and failing closed on identity drift. */
+export function readScopedGoalPoliciesAtTrustedHome(home: TrustedPaseoHome, now = Date.now()): ScopedGoalRead {
+  if (!verifyTrustedPaseoHome(home)) return { status: "invalid", goals: [] };
+  return readScopedGoalPoliciesAtRoot(home.root, now);
+}
+
+/** Read from a normal private home or a trusted protected home alias; invalid home authority is invalid, never absent. */
+export function readScopedGoalPoliciesAtHome(home: string, now = Date.now()): ScopedGoalRead {
+  const invalid = { status: "invalid" as const, goals: [] };
+  try {
+    return readScopedGoalPoliciesAtRoot(resolveTrustedPaseoHome(home).root, now);
   } catch {
     return invalid;
   }

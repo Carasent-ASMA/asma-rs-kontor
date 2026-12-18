@@ -1,5 +1,5 @@
 import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,8 +23,8 @@ import {
   type ScopedGoal,
   type ScopedGoalRead,
 } from "../server/scoped-permission-goals";
-import { createSessionQuestionsService, pendingQuestionItems } from "../server/session-questions";
-import { questionRequestHash, type PermissionAction } from "../shared/session-questions";
+import { contributeSessionQuestions, createSessionQuestionsService, pendingQuestionItems } from "../server/session-questions";
+import { questionRequestHash, type AcceptQuestionsInput, type PendingQuestions, type PermissionAction, type SessionQuestionResult } from "../shared/session-questions";
 
 const NOW = Date.parse("2030-01-01T00:00:00.000Z");
 const EXPIRES = "2030-01-01T00:15:00.000Z";
@@ -407,7 +407,8 @@ describe("scoped goal policy, root provenance and provider surface", () => {
     chmodSync(config, 0o755);
     const linkHome = join(dirname(home), `${basename(home)}-link`);
     symlinkSync(home, linkHome);
-    expect(readScopedGoalPoliciesAtHome(linkHome, NOW)).toEqual({ status: "invalid", goals: [] });
+    cleanup.push(() => rmSync(linkHome, { force: true }));
+    expect(readScopedGoalPoliciesAtHome(linkHome, NOW)).toMatchObject({ status: "enabled" });
     chmodSync(home, 0o777);
     expect(readScopedGoalPoliciesAtHome(home, NOW)).toEqual({ status: "invalid", goals: [] });
     chmodSync(home, 0o700);
@@ -1612,5 +1613,431 @@ describe("conservative Questions route hold and ordinary controls", () => {
     const accepted = await service.accept({ items: [{ agentId: AGENT, requestId: question.id, hash: questionRequestHash(question) }] });
     expect(respond).toHaveBeenCalledOnce();
     expect(accepted.results[0]).toMatchObject({ outcome: "answered" });
+  });
+});
+
+describe("trusted Paseo home alias compatibility", () => {
+  type HomeKind = "normal" | "alias";
+  const kinds: readonly HomeKind[] = ["normal", "alias"];
+
+  function privateRoot(prefix = "asma-9560-home-") {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    return root;
+  }
+
+  function homeFixture(kind: HomeKind) {
+    const root = privateRoot();
+    const physical = join(root, "paseo-home");
+    mkdirSync(physical, { mode: 0o700 });
+    const alias = join(root, "paseo-home-link");
+    if (kind === "alias") symlinkSync(physical, alias);
+    const home = kind === "alias" ? alias : physical;
+    const inert = join(root, "review.txt");
+    writeFileSync(inert, "inert fixture; no test acts on this file\n", { mode: 0o600 });
+    const config = join(physical, "plugin-config", "kontor");
+    const goalFile = join(config, "scoped-permission-goals.json");
+    const pinFile = join(config, "pinned-permission-dispositions.json");
+    const claims = join(physical, "plugin-state", "kontor", "pinned-permission-dispositions-v1", "claims.sqlite");
+    const write = (file: string, value: unknown) => {
+      mkdirSync(dirname(file), { recursive: true });
+      const next = file + ".next";
+      writeFileSync(next, typeof value === "string" ? value : JSON.stringify(value), { mode: 0o600 });
+      renameSync(next, file);
+    };
+    const rows = (query: string) => {
+      if (!existsSync(claims)) return [] as Record<string, unknown>[];
+      const db = new DatabaseSync(claims, { readOnly: true });
+      try {
+        return db.prepare(query).all().map((row) => ({ ...row })) as Record<string, unknown>[];
+      } finally {
+        db.close();
+      }
+    };
+    return {
+      root, physical, alias, home, config, goalFile, pinFile, claims, inert,
+      writeGoal: (value: unknown) => write(goalFile, value),
+      writePins: (value: unknown) => write(pinFile, value),
+      goalClaims: () => rows("SELECT request_key, goal_id, revision, rule_id, step_key, action, executor_agent_id, message_id, state, outcome, confirmed_at FROM goal_claims ORDER BY rowid"),
+      pinClaims: () => rows("SELECT pin_id, state FROM permission_claims ORDER BY rowid"),
+    };
+  }
+
+  type ContributorAgent = ReturnType<typeof agentSnapshot> & {
+    parentAgentId?: unknown;
+    labels?: Record<string, string>;
+    pendingPermissions: ProviderRequest[];
+  };
+  const questionAgentFor = (request: ProviderRequest, patch: Partial<ContributorAgent> = {}): ContributorAgent => ({
+    ...agentSnapshot(AGENT, WORKSPACE, SESSION, CWD, [request], null, {}),
+    ...patch,
+  });
+
+  function contributorQuestions(home: string, agent: ContributorAgent) {
+    vi.stubEnv("PASEO_HOME", home);
+    vi.stubEnv("KONTOR_PLUGIN_PASEO_HOME", "");
+    const current = agent;
+    const respond = vi.fn(async (input: { requestId: string; response: unknown }) => {
+      current.pendingPermissions = current.pendingPermissions.filter((entry) => entry.id !== input.requestId);
+    });
+    const paseo = {
+      agents: {
+        list: async () => ({ requestId: "fixture", entries: [{ agent: current }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } }),
+        ref: () => ({ refresh: async () => ({ agent: current }), respondToPermission: respond }),
+      },
+    };
+    type Handler = (input: unknown, context: { paseo: unknown }) => Promise<unknown>;
+    const handlers = new Map<string, Handler>();
+    const server = {
+      handle: (contract: { name: string }, handler: Handler) => { handlers.set(contract.name, handler); },
+    } as unknown as PluginServerContext;
+    contributeSessionQuestions(server);
+    const read = () => handlers.get("sessions.pending-questions")!(undefined, { paseo }) as Promise<PendingQuestions>;
+    const accept = (input: AcceptQuestionsInput) =>
+      handlers.get("sessions.accept-questions")!(input, { paseo }) as Promise<{ results: SessionQuestionResult[] }>;
+    return { read, accept, respond, current };
+  }
+
+  const expectRejectedHome = (home: string, request: ProviderRequest) => {
+    expect(readScopedGoalPoliciesAtHome(home, NOW)).toEqual({ status: "invalid", goals: [] });
+    const worker = start(home);
+    expect(worker.addHook).not.toHaveBeenCalled();
+    worker.close();
+    const q = contributorQuestions(home, questionAgentFor(request));
+    return q.read().then(async (listing) => {
+      expect(listing.items[0]).toMatchObject({
+        supported: false, response: null, label: "Needs the operator", reason: ROUTE_POLICY_HOLD_MESSAGE,
+      });
+      const accepted = await q.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+      expect(accepted.results[0]).toMatchObject({ outcome: "unsupported", message: ROUTE_POLICY_HOLD_MESSAGE });
+      expect(q.respond).not.toHaveBeenCalled();
+      expect(q.current.pendingPermissions).toHaveLength(1);
+    });
+  };
+
+  const routePatch = { route: { executor: EXECUTOR, reference: "goal-review-rev-1" } };
+  const pinFor = (request: ProviderRequest) => ({
+    scope: { serverId: SERVER, workspaceId: WORKSPACE, agentId: AGENT, provider: "opencode", sessionId: SESSION },
+    requestHash: questionRequestHash(request), expiresAt: EXPIRES, response: ALLOW_ONCE,
+  });
+
+  it.each(kinds)("keeps no-file ordinary bulk reads and inert startup working via %s home", async (kind) => {
+    const fx = homeFixture(kind);
+    expect(readScopedGoalPoliciesAtHome(fx.home, NOW)).toEqual({ status: "absent", goals: [] });
+    const request = providerRead(fx.inert, `req-home-absent-${kind}`);
+    const q = contributorQuestions(fx.home, questionAgentFor(request));
+    const listing = await q.read();
+    expect(listing.items[0]).toMatchObject({ supported: true, response: ALLOW_ONCE, reason: null });
+    const accepted = await q.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+    expect(accepted.results[0]).toMatchObject({ outcome: "answered" });
+    expect(q.respond).toHaveBeenCalledExactlyOnceWith({ requestId: request.id, response: ALLOW_ONCE });
+    expect(q.current.pendingPermissions).toEqual([]);
+    const worker = start(fx.home);
+    expect(worker.addHook).not.toHaveBeenCalled();
+    expect(worker.lines).toEqual([]);
+  });
+
+  it.each(kinds)("answers a valid direct goal once per fresh round via %s home", async (kind) => {
+    const fx = homeFixture(kind);
+    fx.writeGoal(goalDocument(fx.inert, {
+      maxSteps: 3,
+      steps: [{ operation: "read", resource: { kind: "file", path: fx.inert }, action: "allow_once", maxUses: 2 }],
+    }));
+    expect(readScopedGoalPoliciesAtHome(fx.home, NOW)).toMatchObject({ status: "enabled" });
+    const worker = start(fx.home);
+    expect(worker.addHook).toHaveBeenCalledExactlyOnceWith("agent.permission.before", expect.any(Function));
+    for (const id of [`req-home-direct-${kind}-1`, `req-home-direct-${kind}-2`]) {
+      const request = providerRead(fx.inert, id);
+      const host = fakeHost(request);
+      await runWith(worker, observationFor(request), host.context);
+      expect(host.respondCalls).toHaveLength(1);
+      expect(host.respondCalls[0]!.input).toEqual({ requestId: request.id, response: ALLOW_ONCE });
+      expect(worker.goalResults().at(-1)?.outcome).toBe("answered");
+    }
+    expect(fx.goalClaims()).toHaveLength(2);
+    expect(fx.goalClaims().every((row) => row.state === "confirmed")).toBe(true);
+    worker.close();
+  });
+
+  it.each(kinds)("answers an exact v1 pin once via %s home", async (kind) => {
+    const fx = homeFixture(kind);
+    const request = providerRead(fx.inert, `req-home-pin-${kind}`);
+    fx.writePins({ version: 1, enabled: true, rules: [pinFor(request)] });
+    const worker = start(fx.home);
+    expect(worker.addHook).toHaveBeenCalledExactlyOnceWith("agent.permission.before", expect.any(Function));
+    const host = fakeHost(request);
+    await runWith(worker, observationFor(request), host.context);
+    expect(host.respondCalls).toEqual([{ agentId: AGENT, input: { requestId: request.id, response: ALLOW_ONCE } }]);
+    expect(worker.goalResults().at(-1)?.outcome).toBe("answered");
+    expect(fx.pinClaims()).toMatchObject([{ state: "confirmed" }]);
+    expect(fx.goalClaims()).toEqual([]);
+    worker.close();
+  });
+
+  it.each(kinds)("holds invalid policy files as invalid and not absent via %s home", async (kind) => {
+    const fx = homeFixture(kind);
+    fx.writeGoal("{ not valid json");
+    expect(readScopedGoalPoliciesAtHome(fx.home, NOW)).toEqual({ status: "invalid", goals: [] });
+    const request = providerRead(fx.inert, `req-home-invalid-${kind}`);
+    const q = contributorQuestions(fx.home, questionAgentFor(request));
+    const listing = await q.read();
+    expect(listing.items[0]).toMatchObject({
+      supported: false, response: null, label: "Needs the operator", reason: ROUTE_POLICY_HOLD_MESSAGE,
+    });
+    const accepted = await q.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+    expect(accepted.results[0]).toMatchObject({ outcome: "unsupported", message: ROUTE_POLICY_HOLD_MESSAGE });
+    expect(q.respond).not.toHaveBeenCalled();
+    expect(q.current.pendingPermissions).toHaveLength(1);
+    const worker = start(fx.home);
+    expect(worker.addHook).not.toHaveBeenCalled();
+    expect(worker.lines.find((line) => line.event === SCOPED_GOAL_MODE_EVENT)).toMatchObject({ status: "invalid", registered: false });
+  });
+
+  it.each(kinds)("holds complete and incomplete routed reads in Questions list and accept via %s home", async (kind) => {
+    const fx = homeFixture(kind);
+    fx.writeGoal(goalDocument(fx.inert, routePatch));
+    expect(readScopedGoalPoliciesAtHome(fx.home, NOW)).toMatchObject({ status: "enabled" });
+    const variants: { name: string; mutate: (request: ProviderRequest) => ProviderRequest; agentPatch?: Partial<ContributorAgent> }[] = [
+      { name: "complete", mutate: (request) => request },
+      { name: "missing detail", mutate: (request) => {
+        const next = structuredClone(request);
+        delete next.detail;
+        return next;
+      } },
+      { name: "permanent allowance only", mutate: (request) => ({
+        ...request, actions: request.actions.filter((action) => action.id !== "allow_once"),
+      }) },
+      { name: "ambiguous target", mutate: (request) => {
+        const next = structuredClone(request);
+        const targets = [fx.inert, join(fx.root, "outside.txt")];
+        next.input.patterns = targets;
+        next.detail = { ...next.detail!, input: { ...(next.detail!.input as Record<string, unknown>), patterns: targets } };
+        return next;
+      } },
+      { name: "session drift", mutate: (request) => request, agentPatch: {
+        persistence: { provider: "opencode", sessionId: "ses-drifted" },
+        runtimeInfo: { provider: "opencode", sessionId: "ses-other-drifted" },
+      } },
+    ];
+    for (const variant of variants) {
+      const request = variant.mutate(providerRead(fx.inert, `req-home-route-${kind}-${variant.name.replace(/\W+/g, "-")}`));
+      const q = contributorQuestions(fx.home, questionAgentFor(request, variant.agentPatch));
+      const listing = await q.read();
+      expect(listing.items[0], `${kind} ${variant.name}`).toMatchObject({
+        supported: false, response: null, label: "Needs the operator", reason: ROUTE_HANDOFF_MESSAGE,
+      });
+      const accepted = await q.accept({ items: [{ agentId: AGENT, requestId: request.id, hash: questionRequestHash(request) }] });
+      expect(accepted.results[0], `${kind} ${variant.name}`).toMatchObject({ outcome: "unsupported", message: ROUTE_HANDOFF_MESSAGE });
+      expect(q.respond, `${kind} ${variant.name}`).not.toHaveBeenCalled();
+      expect(q.current.pendingPermissions, `${kind} ${variant.name}`).toHaveLength(1);
+    }
+  });
+
+  it.each(kinds)("fails closed on startup home identity drift for the hook and Questions via %s home", async (kind) => {
+    const fx = homeFixture(kind);
+    const request = providerRead(fx.inert, `req-home-drift-hook-${kind}`);
+    fx.writePins({ version: 1, enabled: true, rules: [pinFor(request)] });
+    fx.writeGoal(goalDocument(fx.inert));
+    const worker = start(fx.home);
+    expect(worker.addHook).toHaveBeenCalledOnce();
+    const host = fakeHost(request);
+    await runWith(worker, observationFor(request), host.context);
+    expect(host.respondCalls).toHaveLength(1);
+    const next = providerRead(fx.inert, `req-home-drift-hook-${kind}-after`);
+    const after = fakeHost(next);
+    const replacement = join(fx.root, "replacement-home");
+    mkdirSync(replacement, { mode: 0o700 });
+    const writeReplacement = (name: string, value: unknown) => {
+      const file = join(replacement, "plugin-config", "kontor", name);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+    };
+    writeReplacement("scoped-permission-goals.json", goalDocument(fx.inert));
+    writeReplacement("pinned-permission-dispositions.json", { version: 1, enabled: true, rules: [pinFor(next)] });
+    if (kind === "alias") {
+      unlinkSync(fx.alias);
+      symlinkSync(replacement, fx.alias);
+    } else {
+      rmSync(fx.physical, { recursive: true, force: true });
+      mkdirSync(fx.physical, { mode: 0o700 });
+      const file = join(fx.physical, "plugin-config", "kontor", "scoped-permission-goals.json");
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(goalDocument(fx.inert)), { mode: 0o600 });
+      const pinFile = join(fx.physical, "plugin-config", "kontor", "pinned-permission-dispositions.json");
+      writeFileSync(pinFile, JSON.stringify({ version: 1, enabled: true, rules: [pinFor(next)] }), { mode: 0o600 });
+    }
+    await runWith(worker, observationFor(next), after.context);
+    expect(after.respondCalls).toHaveLength(0);
+    expect(after.state.agents.get(AGENT)!.snapshot.pendingPermissions).toHaveLength(1);
+    worker.close();
+
+    const absent = homeFixture(kind);
+    const ordinary = providerRead(absent.inert, `req-home-drift-questions-${kind}`);
+    const q = contributorQuestions(absent.home, questionAgentFor(ordinary));
+    expect((await q.read()).items[0]).toMatchObject({ supported: true, response: ALLOW_ONCE });
+    const replacement2 = join(absent.root, "replacement-home-2");
+    mkdirSync(replacement2, { mode: 0o700 });
+    const writeReplacement2 = (file: string, value: unknown) => {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+    };
+    writeReplacement2(join(replacement2, "plugin-config", "kontor", "scoped-permission-goals.json"), goalDocument(absent.inert));
+    if (kind === "alias") {
+      unlinkSync(absent.alias);
+      symlinkSync(replacement2, absent.alias);
+    } else {
+      rmSync(absent.physical, { recursive: true, force: true });
+      mkdirSync(absent.physical, { mode: 0o700 });
+      writeReplacement2(join(absent.physical, "plugin-config", "kontor", "scoped-permission-goals.json"), goalDocument(absent.inert));
+    }
+    const listing = await q.read();
+    expect(listing.items[0]).toMatchObject({
+      supported: false, response: null, label: "Needs the operator", reason: ROUTE_POLICY_HOLD_MESSAGE,
+    });
+    const accepted = await q.accept({ items: [{ agentId: AGENT, requestId: ordinary.id, hash: questionRequestHash(ordinary) }] });
+    expect(accepted.results[0]).toMatchObject({ outcome: "unsupported", message: ROUTE_POLICY_HOLD_MESSAGE });
+    expect(q.respond).not.toHaveBeenCalled();
+  });
+
+  it("accepts only a trusted protected home alias and rejects chain, relative, broken, file and writable-parent aliases", async () => {
+    const makeAliasHome = () => {
+      const root = privateRoot();
+      const physical = join(root, "physical");
+      mkdirSync(physical, { mode: 0o700 });
+      const inert = join(root, "inert.txt");
+      writeFileSync(inert, "inert\n", { mode: 0o600 });
+      const config = join(physical, "plugin-config", "kontor");
+      mkdirSync(config, { recursive: true });
+      writeFileSync(join(config, "scoped-permission-goals.json"), JSON.stringify(goalDocument(inert)), { mode: 0o600 });
+      return { root, physical, inert };
+    };
+    let sequence = 0;
+    const rejectRequest = (inert: string) => providerRead(inert, `req-reject-alias-${++sequence}`);
+
+    const relative = makeAliasHome();
+    const relativeAlias = join(relative.root, "relative-alias");
+    symlinkSync("physical", relativeAlias);
+    await expectRejectedHome(relativeAlias, rejectRequest(relative.inert));
+
+    const broken = makeAliasHome();
+    const brokenAlias = join(broken.root, "broken-alias");
+    symlinkSync(join(broken.root, "missing-target"), brokenAlias);
+    await expectRejectedHome(brokenAlias, rejectRequest(broken.inert));
+
+    const notDirectory = makeAliasHome();
+    const fileAlias = join(notDirectory.root, "file-alias");
+    symlinkSync(join(notDirectory.root, "inert.txt"), fileAlias);
+    await expectRejectedHome(fileAlias, rejectRequest(notDirectory.inert));
+
+    const chain = makeAliasHome();
+    const intermediate = join(chain.root, "intermediate");
+    symlinkSync(chain.physical, intermediate);
+    const chainAlias = join(chain.root, "chain-alias");
+    symlinkSync(intermediate, chainAlias);
+    await expectRejectedHome(chainAlias, rejectRequest(chain.inert));
+
+    const traversal = makeAliasHome();
+    const traversalAlias = join(traversal.root, "traversal-alias");
+    symlinkSync(`${traversal.root}/inner-link/../physical`, traversalAlias);
+    symlinkSync(traversal.physical, join(traversal.root, "inner-link"));
+    await expectRejectedHome(traversalAlias, rejectRequest(traversal.inert));
+
+    const writableParent = makeAliasHome();
+    const shared = join(writableParent.root, "shared");
+    mkdirSync(shared, { mode: 0o700 });
+    chmodSync(shared, 0o777);
+    const aliasInWritable = join(shared, "alias");
+    symlinkSync(writableParent.physical, aliasInWritable);
+    await expectRejectedHome(aliasInWritable, rejectRequest(writableParent.inert));
+
+    const writableTargetParent = makeAliasHome();
+    const shared2 = join(writableTargetParent.root, "shared-target");
+    mkdirSync(shared2, { mode: 0o700 });
+    chmodSync(shared2, 0o777);
+    const target = join(shared2, "target");
+    mkdirSync(target, { mode: 0o700 });
+    const config = join(target, "plugin-config", "kontor");
+    mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, "scoped-permission-goals.json"), JSON.stringify(goalDocument(writableTargetParent.inert)), { mode: 0o600 });
+    const safeAlias = join(writableTargetParent.root, "safe-alias");
+    symlinkSync(target, safeAlias);
+    await expectRejectedHome(safeAlias, rejectRequest(writableTargetParent.inert));
+
+    const trustedRoot = privateRoot();
+    const trustedPhysical = join(trustedRoot, "physical");
+    mkdirSync(trustedPhysical, { mode: 0o700 });
+    const trustedAlias = join(trustedRoot, "alias");
+    symlinkSync(trustedPhysical, trustedAlias);
+    expect(readScopedGoalPoliciesAtHome(trustedAlias, NOW)).toEqual({ status: "absent", goals: [] });
+
+    // A root-owned system symlink such as macOS /var is not a user-owned untrusted chain.
+    const rawRoot = mkdtempSync(join(tmpdir(), "asma-9560-raw-"));
+    cleanup.push(() => rmSync(rawRoot, { recursive: true, force: true }));
+    const rawPhysical = join(rawRoot, "physical");
+    mkdirSync(rawPhysical, { mode: 0o700 });
+    const rawAlias = join(rawRoot, "alias");
+    symlinkSync(rawPhysical, rawAlias);
+    expect(readScopedGoalPoliciesAtHome(rawAlias, NOW)).toEqual({ status: "absent", goals: [] });
+
+    // A private user subdirectory below a root-owned sticky temp ancestor works; an alias directly in it does not.
+    const stickyRoot = realpathSync("/tmp");
+    const privateSubdir = mkdtempSync(join(stickyRoot, "asma-9560-sticky-"));
+    cleanup.push(() => rmSync(privateSubdir, { recursive: true, force: true }));
+    const stickyPhysical = join(privateSubdir, "physical");
+    mkdirSync(stickyPhysical, { mode: 0o700 });
+    const stickyAlias = join(privateSubdir, "alias");
+    symlinkSync(stickyPhysical, stickyAlias);
+    expect(readScopedGoalPoliciesAtHome(stickyAlias, NOW)).toEqual({ status: "absent", goals: [] });
+    const directAlias = join(stickyRoot, `asma-9560-direct-${process.pid}-${Date.now()}`);
+    cleanup.push(() => rmSync(directAlias, { force: true }));
+    symlinkSync(stickyPhysical, directAlias);
+    expect(readScopedGoalPoliciesAtHome(directAlias, NOW)).toEqual({ status: "invalid", goals: [] });
+    const rawTmpSubdir = mkdtempSync(join("/tmp", "asma-9560-rawtmp-"));
+    cleanup.push(() => rmSync(rawTmpSubdir, { recursive: true, force: true }));
+    const rawTmpPhysical = join(rawTmpSubdir, "physical");
+    mkdirSync(rawTmpPhysical, { mode: 0o700 });
+    const rawTmpAlias = join(rawTmpSubdir, "alias");
+    symlinkSync(rawTmpPhysical, rawTmpAlias);
+    expect(readScopedGoalPoliciesAtHome(rawTmpAlias, NOW)).toEqual({ status: "absent", goals: [] });
+  });
+
+  it("fails closed for unsafe, writable, missing and user-symlink-ancestor normal homes", async () => {
+    const root = privateRoot();
+    const physical = join(root, "physical");
+    mkdirSync(physical, { mode: 0o700 });
+    const inert = join(root, "inert.txt");
+    writeFileSync(inert, "inert\n", { mode: 0o600 });
+    const writePolicy = (home: string) => {
+      const config = join(home, "plugin-config", "kontor");
+      mkdirSync(config, { recursive: true });
+      writeFileSync(join(config, "scoped-permission-goals.json"), JSON.stringify(goalDocument(inert)), { mode: 0o600 });
+    };
+    writePolicy(physical);
+    expect(readScopedGoalPoliciesAtHome(physical, NOW)).toMatchObject({ status: "enabled" });
+    let sequence = 0;
+    const rejectRequest = () => providerRead(inert, `req-reject-normal-${++sequence}`);
+    chmodSync(physical, 0o775);
+    await expectRejectedHome(physical, rejectRequest());
+    chmodSync(physical, 0o777);
+    await expectRejectedHome(physical, rejectRequest());
+    chmodSync(physical, 0o700);
+    await expectRejectedHome(join(root, "missing-home"), rejectRequest());
+
+    const writableRoot = join(root, "writable-root");
+    mkdirSync(writableRoot, { mode: 0o700 });
+    const insideWritable = join(writableRoot, "home");
+    mkdirSync(insideWritable, { mode: 0o700 });
+    writePolicy(insideWritable);
+    chmodSync(writableRoot, 0o777);
+    await expectRejectedHome(insideWritable, rejectRequest());
+
+    const linkDir = join(root, "link-dir");
+    symlinkSync(physical, linkDir);
+    await expectRejectedHome(join(linkDir, "nothing"), rejectRequest());
+
+    const nested = join(physical, "nested-home");
+    mkdirSync(nested, { mode: 0o700 });
+    writePolicy(nested);
+    await expectRejectedHome(join(linkDir, "nested-home"), rejectRequest());
   });
 });

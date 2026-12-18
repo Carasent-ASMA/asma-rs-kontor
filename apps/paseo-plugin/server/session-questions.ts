@@ -7,8 +7,8 @@ import {
 } from "../shared/session-questions";
 import { readConfig } from "./config";
 import {
-  explainPermissionDecision, goalEvidenceForAgent, readScopedGoalPoliciesAtHome,
-  routeHoldForRequest, type ScopedGoal, type ScopedGoalRead,
+  explainPermissionDecision, goalEvidenceForAgent, readScopedGoalPoliciesAtTrustedHome, resolveTrustedPaseoHome,
+  routeHoldForRequest, type ScopedGoal, type ScopedGoalRead, type TrustedPaseoHome,
 } from "./scoped-permission-goals";
 import { requiresOperatorDecision } from "../shared/session-questions";
 
@@ -221,7 +221,15 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
 export function contributeSessionQuestions(server: PluginServerContext) {
   const uncertain = new Set<string>();
   const home = dirname(readConfig().paseoWorktreesRoot);
-  const readGoals = (): ScopedGoalRead => readScopedGoalPoliciesAtHome(home, Date.now());
+  let trustedHome: TrustedPaseoHome | null = null;
+  try {
+    trustedHome = resolveTrustedPaseoHome(home);
+  } catch {
+    trustedHome = null;
+  }
+  const readGoals = (): ScopedGoalRead => trustedHome
+    ? readScopedGoalPoliciesAtTrustedHome(trustedHome, Date.now())
+    : { status: "invalid", goals: [] };
   server.handle(readPendingQuestions, (_input, { paseo }) => createSessionQuestionsService(paseo, { uncertain, readGoals }).read());
   server.handle(acceptPendingQuestions, (input, { paseo }) => createSessionQuestionsService(paseo, { uncertain, readGoals }).accept(input));
 }

@@ -14,9 +14,17 @@ meeting the version floor alone does not qualify every feature.
 One operator-owned opt-in file grants bounded automatic recovery for declared
 read-only steps without a repeated human request for each routine round. The
 file is `$PASEO_HOME/plugin-config/kontor/scoped-permission-goals.json`, mode
-`0600` (owner-only, no group or other bits). The resolved Paseo home and its
-`plugin-config` and `kontor` directories must be real operator-owned
-directories without group or other write permission. The plugin registers its
+`0600` (owner-only, no group or other bits). `$PASEO_HOME` may be a normal
+operator-owned private directory or one direct absolute symlink owned by the
+current user inside a safe containing directory, resolving to an
+operator-owned private physical directory; the plugin resolves it once at
+startup and anchors Questions, pin and goal reads, claims and rechecks to that
+same physical path. Identity drift, untrusted chains, writable intermediates,
+traversal, or an unavailable, broken, group/world-writable or unsafe home
+fails closed as invalid, never absent. Nested `plugin-config` and `kontor`
+directories must remain real operator-owned directories without group or other
+write permission, and the policy and pin files keep their owner-only `0600`
+controls. The plugin registers its
 permission hook when its worker starts only if an operator policy is enabled
 then; a first opt-in when neither this file nor the exact pin file is enabled
 at startup needs a supported `paseo plugin reload` (or install/restart) before
