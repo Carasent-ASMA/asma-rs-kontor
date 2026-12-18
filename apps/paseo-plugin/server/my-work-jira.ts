@@ -18,6 +18,11 @@
  * who confirmed, and nothing is read or shown again on this pairing. A new subscription, including
  * Paseo's re-subscribe after a reconnect, starts unbound with a new code.
  *
+ * The reader reads once when the pairing starts and again only when the person presses Enter in that terminal: nothing
+ * here asks it to, and nothing reads on a timer. Every complete read replaces the view, removals and an empty list
+ * included. Each connected update is also mirrored into this connection's private generated file
+ * (`my-work-workstreams-file.ts`), which the end of the pairing removes.
+ *
  * A view carries the reader's own deadline (`expiresAtMs`, Unix milliseconds on this machine's
  * clock, counted from the sweep that verified it), so a slow or buffered relay never extends it.
  * A view already past it, or claiming more than the stale window from now (a bad time or a clock
@@ -32,6 +37,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { MAX_VIEW_KEYS, WORKSTREAM_KEY, myWorkJira, myWorkJiraIdentitySchema, type MyWorkJiraEvent, type MyWorkJiraIdentity } from "../shared/my-work-jira";
+import { generatedWorkstreams, myWorkHome, type GeneratedWorkstreams } from "./my-work-workstreams-file";
 
 /** Crockford base32, the alphabet the helper normalizes a typed code to. */
 const ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -92,6 +98,8 @@ export interface PairingOptions {
   directory?: string;
   pairingMs?: number;
   now?: () => number;
+  /** `<PASEO_HOME>` for the generated file; tests pass a temporary one. */
+  stateHome?: string;
 }
 
 /** Serves one subscription's pairing until its signal aborts or the pairing ends. */
@@ -121,6 +129,8 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
   let over = false;
   let identity: MyWorkJiraIdentity | null = null;
   let viewTimer: NodeJS.Timeout | undefined;
+  /** Opened at the first connected update, after it was pushed; `null` when this host offers no place for it. */
+  let generated: GeneratedWorkstreams | null | undefined;
   const listener = createServer(accept);
   const pairingTimer = setTimeout(() => end("expired"), options.pairingMs ?? PAIRING_MS);
 
@@ -133,6 +143,10 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
     if (listener.listening) listener.close();
     peer?.destroy();
     emit({ state: "ended", reason });
+    // The optional file goes last: the pairing has already ended, whatever the disk does.
+    const file = generated;
+    generated = null;
+    file?.remove();
   }
 
   function emit(event: MyWorkJiraEvent): void {
@@ -144,7 +158,12 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
   }
 
   function connected(status: "refreshing" | "ready" | "unavailable" | "expired", view: { workstreams: string[]; unlabelled: number; conflicting: number; invalid: number; expiresAt: string } | null): void {
-    if (identity && !over) emit({ state: "connected", identity, status, view });
+    if (!identity || over) return;
+    emit({ state: "connected", identity, status, view });
+    // Optional and never throwing: My work's own view and its deadlines are already set when the disk is touched.
+    if (over) return;
+    if (generated === undefined) generated = generatedWorkstreams(options.stateHome ?? myWorkHome(), identity, now);
+    generated?.update(status, view);
   }
 
   function refuse(socket: Socket): void {
@@ -202,9 +221,9 @@ export function pairMyWorkJira({ push, signal }: PairingContext, options: Pairin
     const at = now();
     // The reader's deadline as sent: never restarted on arrival. Already past, or further ahead than any view may live.
     if (expiresAtMs <= at || expiresAtMs > at + MAX_VALID_MS) return connected("expired", null);
-    connected("ready", { workstreams: [...new Set(workstreams)].sort(), unlabelled, conflicting, invalid, expiresAt: new Date(expiresAtMs).toISOString() });
-    // An expired view is denied, never shown as current.
+    // An expired view is denied, never shown as current: its timer runs from the reader's deadline before anything else.
     viewTimer = setTimeout(() => connected("expired", null), expiresAtMs - at);
+    connected("ready", { workstreams: [...new Set(workstreams)].sort(), unlabelled, conflicting, invalid, expiresAt: new Date(expiresAtMs).toISOString() });
   }
 
   function oversized(socket: Socket): void {

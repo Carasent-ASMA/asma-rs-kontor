@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import { parse } from "yaml";
 import { pairMyWorkJira } from "../server/my-work-jira";
 import { MAX_VIEW_KEYS, myWorkJiraEventSchema, type MyWorkJiraEvent } from "../shared/my-work-jira";
 
@@ -30,11 +31,14 @@ describe("My work Jira terminal helper", () => {
 });
 
 /** One subscription paired with the real helper and reader against the synthetic Jira. */
-async function paired(mode: "read" | "revoke" | "full") {
+async function paired(mode: "read" | "revoke" | "full" | "refresh" | "eof") {
   const root = await mkdtemp(join(tmpdir(), "my-work-e2e-"));
   temporary.push(root);
   const directory = join(root, "channel");
   await mkdir(directory, { mode: 0o700 });
+  // A synthetic PASEO_HOME for the generated file; nothing reaches a real one.
+  const home = join(root, "home");
+  await mkdir(home, { mode: 0o700 });
   const events: Array<{ at: number; event: MyWorkJiraEvent }> = [];
   const waiters: Array<() => void> = [];
   const controller = new AbortController();
@@ -44,7 +48,7 @@ async function paired(mode: "read" | "revoke" | "full") {
       waiters.splice(0).forEach((wake) => wake());
     },
     signal: controller.signal,
-  }, { directory });
+  }, { directory, stateHome: home });
   const next = async (predicate: (event: MyWorkJiraEvent) => boolean) => {
     for (;;) {
       const found = events.find(({ event }) => predicate(event));
@@ -66,7 +70,17 @@ async function paired(mode: "read" | "revoke" | "full") {
   let errors = "";
   terminal.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
   const exited = new Promise<number | null>((resolve) => terminal.on("exit", resolve));
-  return { events, next, controller, started, wallStarted, exited, output: () => output, errors: () => errors };
+  /** The generated keys under the synthetic home, or `null` when no file is there. */
+  const generated = async (): Promise<unknown> => {
+    const base = join(home, "plugin-state", "kontor", "my-work");
+    const scopes = await readdir(base).catch(() => [] as string[]);
+    for (const scope of scopes) {
+      const file = join(base, scope, "configs", "workstreams.yaml");
+      if (await lstat(file).then(() => true, () => false)) return (parse(await readFile(file, "utf8")) as { workstreams: unknown }).workstreams;
+    }
+    return null;
+  };
+  return { events, next, controller, started, wallStarted, exited, generated, output: () => output, errors: () => errors };
 }
 
 describe.skipIf(!READER)("My work Jira, terminal to subscription", () => {
@@ -127,6 +141,38 @@ describe.skipIf(!READER)("My work Jira, terminal to subscription", () => {
     expect(events.some(({ event }) => event.state === "connected" && event.status === "ready")).toBe(false);
     expect(errors()).toBe("");
     controller.abort();
+  }, 60_000);
+
+  it("reads again only when the person presses Enter, and the view and generated file follow removals and additions", async () => {
+    const { events, next, controller, exited, generated, output, errors } = await paired("refresh");
+    const first = await next((event) => event.state === "connected" && event.status === "ready");
+    expect(first.event.state === "connected" && first.event.view?.workstreams).toEqual(["alpha", "beta"]);
+    const second = await next((event) => event.state === "connected" && event.status === "ready" && event.view?.workstreams.includes("delta") === true);
+    expect(second.event.state === "connected" && second.event.view?.workstreams).toEqual(["beta", "delta"]);
+    expect(await generated()).toEqual(["beta", "delta"]);
+    expect(events.some(({ event }) => event.state === "ended")).toBe(false);
+    controller.abort();
+    expect(await exited).toBe(0);
+    expect(await generated()).toBeNull();
+    expect(output()).toContain("Press Enter here to read your Jira again.");
+    expect(output()).toContain("Reading your Jira again.");
+    const report = JSON.parse(output().trim().split("\n").at(-1)!) as { exit: number; seen: Seen[] };
+    // Two pages for the first read, one for the one the person asked for; nothing else.
+    expect(report.seen.filter((read) => read.path === "/rest/api/3/search/jql")).toHaveLength(3);
+    expect(errors()).toBe("");
+  }, 60_000);
+
+  it("ends the connection when the terminal's input closes, with no input left waiting", async () => {
+    const { events, next, exited, generated, output, errors } = await paired("eof");
+    await next((event) => event.state === "connected" && event.status === "ready");
+    expect(await generated()).toEqual(["alpha", "beta"]);
+    // No abort from this side: the terminal's end of input ends the helper, its reader and the pairing.
+    expect((await next((event) => event.state === "ended")).event).toEqual({ state: "ended", reason: "disconnected" });
+    expect(await exited).toBe(0);
+    expect(output()).toContain("This terminal's input closed, so the connection ends.");
+    expect(await generated()).toBeNull();
+    expect(events.filter(({ event }) => event.state === "ended")).toHaveLength(1);
+    expect(errors()).toBe("");
   }, 60_000);
 
   it("delivers the reader's largest complete walk whole: 5,000 epics, each with its own 128-character key", async () => {

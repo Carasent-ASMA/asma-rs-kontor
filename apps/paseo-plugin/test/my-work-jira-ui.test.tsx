@@ -43,7 +43,7 @@ vi.mock("react-native", () => ({
     runtime.React.createElement("button", { "data-testid": testID, onClick: onPress, disabled, "aria-checked": accessibilityState?.checked }, children),
 }));
 import React from "react";
-import { EMPTY_PANEL, MAX_LISTED, MAX_VIEW_MS, MyWorkJira, listedKeys, myWorkJiraText, panelReducer, visibleView, type PanelState } from "../client/my-work-jira";
+import { EMPTY_PANEL, MAX_LISTED, MAX_VIEW_MS, MyWorkJira, READ_AGAIN, listedKeys, myWorkJiraText, panelReducer, visibleView, type PanelState } from "../client/my-work-jira";
 
 const IDENTITY = { site: "site.example", cloudId: "0b6f9c1e-0000-4000-8000-000000000001", accountId: "557058:synthetic-account", displayName: "Synthetic Person", project: { id: "10001", key: "SYN", name: "Synthetic" } };
 const OTHER_PROJECT = { ...IDENTITY, project: { id: "10002", key: "ALT", name: "Alternate" } };
@@ -80,7 +80,7 @@ describe("My work Jira panel model", () => {
   it("drops the ready payload itself on expiry, and never keeps one it does not hold", () => {
     const held = panelReducer(apply(EMPTY_PANEL, ready(IDENTITY, ["alpha"], NOW + 60_000)), { type: "choose", key: "alpha" });
     const expired = panelReducer(held, { type: "expire", held: held.held! });
-    expect(expired).toEqual({ event: { state: "connected", identity: IDENTITY, status: "expired", view: null }, held: null, chosen: null, filter: "" });
+    expect(expired).toEqual({ event: { state: "connected", identity: IDENTITY, status: "expired", view: null }, held: null, chosen: null, filter: "", page: 0 });
     expect(JSON.stringify(expired)).not.toContain("alpha");
     // An event that arrives already expired leaves no payload behind either.
     expect(JSON.stringify(apply(EMPTY_PANEL, ready(IDENTITY, ["alpha"], NOW - 1)))).not.toContain("alpha");
@@ -109,9 +109,9 @@ describe("My work Jira panel model", () => {
 
   it("lists a bounded number of matching keys", () => {
     const many = Array.from({ length: 30 }, (_, index) => `stream-${index}`);
-    expect(listedKeys(many, "")).toEqual({ keys: many.slice(0, MAX_LISTED), more: 30 - MAX_LISTED });
-    expect(listedKeys(many, " STREAM-2 ")).toEqual({ keys: ["stream-2", "stream-20", "stream-21", "stream-22", "stream-23", "stream-24", "stream-25", "stream-26", "stream-27", "stream-28", "stream-29"], more: 0 });
-    expect(listedKeys(many, "nothing")).toEqual({ keys: [], more: 0 });
+    expect(listedKeys(many, "")).toEqual({ keys: many.slice(0, MAX_LISTED), page: 0, pages: 2, first: 0, total: 30 });
+    expect(listedKeys(many, " STREAM-2 ")).toEqual({ keys: ["stream-2", "stream-20", "stream-21", "stream-22", "stream-23", "stream-24", "stream-25", "stream-26", "stream-27", "stream-28", "stream-29"], page: 0, pages: 1, first: 0, total: 11 });
+    expect(listedKeys(many, "nothing")).toEqual({ keys: [], page: 0, pages: 1, first: 0, total: 0 });
   });
 
   it("keeps the reader's own deadline through a slow link and a clock that differs or steps", () => {
@@ -139,7 +139,7 @@ describe("My work Jira panel model", () => {
   it("ends for good when Jira refuses access: a late event restores nothing until a new subscription", () => {
     const held = panelReducer(apply(EMPTY_PANEL, ready(IDENTITY, ["alpha"], NOW + 60_000)), { type: "choose", key: "alpha" });
     const revoked = apply(held, { state: "ended", reason: "revoked" });
-    expect(revoked).toEqual({ event: { state: "ended", reason: "revoked" }, held: null, chosen: null, filter: "" });
+    expect(revoked).toEqual({ event: { state: "ended", reason: "revoked" }, held: null, chosen: null, filter: "", page: 0 });
     for (const late of [ready(IDENTITY, ["alpha"], NOW + 60_000), { state: "connected", identity: IDENTITY, status: "refreshing", view: null },
       { state: "pairing", code: "AB3D-EFGH-JK7M", expiresAt: new Date(NOW + 120_000).toISOString() }] as MyWorkJiraEvent[]) {
       expect(apply(revoked, late)).toBe(revoked);
@@ -172,6 +172,15 @@ describe("My work Jira panel model", () => {
       "Jira: reading your epics (Synthetic Person · SYN on site.example)",
       "Jira: unavailable (Synthetic Person · SYN on site.example)",
     ]);
+    // A miss, an outage and an expired read all point at the one refresh: Enter in the connected terminal.
+    const held = apply(EMPTY_PANEL, ready(IDENTITY, ["alpha"], NOW + 60_000));
+    for (const text of [
+      myWorkJiraText(held, visibleView(held, "live", NOW), "live"),
+      say({ state: "connected", identity: IDENTITY, status: "unavailable", view: null }),
+      myWorkJiraText(held, null, "live"),
+    ]) expect(text.detail).toContain(READ_AGAIN);
+    expect(READ_AGAIN).toBe("Press Enter in the connected terminal to read again; it waits if Jira asked to.");
+    expect(say({ state: "connected", identity: IDENTITY, status: "refreshing", view: null }).detail).toBeNull();
     const pairing = say({ state: "pairing", code: "AB3D-EFGH-JK7M", expiresAt: new Date(NOW + 120_000).toISOString() });
     expect(pairing.line).toBe("Jira: your code is AB3D-EFGH-JK7M");
     expect(pairing.detail).toMatch(/same computer/);
@@ -229,7 +238,7 @@ describe("My work Jira panel, rendered", () => {
     // Many keys: a bounded list and a local filter, which a new scope clears.
     const many = Array.from({ length: 30 }, (_, index) => `stream-${index}`);
     await ui.emit(ready(IDENTITY, many, Date.now() + 60_000));
-    expect(ui.text("my-work-jira-count")).toBe(`${MAX_LISTED} of 30 shown; filter to find the rest.`);
+    expect(ui.text("my-work-jira-count")).toBe(`1–${MAX_LISTED} of 30 shown.`);
     expect(ui.has("my-work-jira-key-stream-29")).toBe(false);
     await runtime.act(() => runtime.hub.filter?.("stream-29"));
     expect(ui.has("my-work-jira-key-stream-29") && !ui.has("my-work-jira-key-stream-1")).toBe(true);

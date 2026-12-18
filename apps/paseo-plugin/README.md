@@ -2330,6 +2330,22 @@ project, and level-one searches of the verified project id) on the configured
 HTTPS site root; anything else, a redirect, or another base URL ends it. Jira's
 text is printed without control characters.
 
+**Private workstream file.** While the pairing is live, the plugin also mirrors
+the sorted workstream keys into a connection-private file at
+`<PASEO_HOME>/plugin-state/kontor/my-work/<scope>/configs/workstreams.yaml`,
+where `<scope>` is a SHA-256 of a random per-connection value with the verified
+site, cloud, account and project. The file contains only the format version,
+the state (`refreshing` | `ready` | `unavailable` | `expired`), the `updatedAt`
+and `expiresAt` timestamps, and the sorted keys. It never contains credentials,
+account details, project names, counts, or any host detail. The file is not
+permission; the panel checks `state` and `expiresAt`, and only the live pairing
+decides what My work shows. The end of the pairing removes the file and its own
+empty folders; a crash can leave an expired copy or a `.workstreams.yaml.*.tmp`
+beside it—neither carries permission and both may be deleted by hand. There is
+no 60-second timer; the reader sweeps every 60 seconds but a view is valid for
+300 seconds from its own sweep, and the panel drops it at the reader's deadline
+or 300 seconds after arrival, whichever comes first.
+
 **Limits.** The reader sweeps every 60 seconds and a view is valid for 300
 seconds from its own sweep, the longest time a revoked permission can still
 show. The reader stamps each view with that absolute deadline. The plugin refuses

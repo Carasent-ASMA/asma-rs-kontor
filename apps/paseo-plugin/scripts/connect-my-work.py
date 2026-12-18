@@ -14,9 +14,12 @@ The reader shows the account, site and project Jira answers. You type the code M
 you choose Connect, then confirm that My work shows the same confirmation number as this terminal.
 Until then My work receives only the code; the account, site and project reach it after both sides
 confirmed. Only then does the reader start, and only its minimal workstream view reaches that one
-My work subscription, over a socket in a directory only your user can open. Closing either side
-ends both. Nothing is written to disk, and no credential leaves this process. It runs only in an
-interactive terminal, and prints Jira's and the channel's text without control characters.
+My work subscription, over a socket in a directory only your user can open. It reads once; press
+Enter in this terminal to read again, which waits for Jira when Jira asked to wait. Nothing reads on
+a timer. Closing either side, or this terminal's input (Ctrl-D), ends both. No credential leaves
+this process. My work's host keeps the confirmed keys in a private generated file that the end of
+the connection removes; a crash can leave an expired copy (see the plugin README). It runs only in
+an interactive terminal, and prints Jira's and the channel's text without control characters.
 """
 from __future__ import annotations
 
@@ -25,6 +28,7 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import stat
@@ -200,15 +204,18 @@ def connect(code: str) -> socket.socket:
     return sock
 
 
-def run(reader_path: str, relay: Relay, ask=input, say=print) -> int:
+def run(reader_path: str, relay: Relay, ask=input, say=print, keys: int | None = None) -> int:
+    """`keys` is where the person presses Enter to read again: this terminal's input unless a test passes a pipe."""
     reader = subprocess.Popen([reader_path, "--project-key", relay.project_key], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, env={}, text=True, bufsize=1)
     channel: list[Lines] = []
     done = threading.Event()
+    writing = threading.Lock()  # relay answers and the person's refresh share the reader's input
 
     def to_reader(message: dict) -> None:
-        reader.stdin.write(json.dumps(message) + "\n")
-        reader.stdin.flush()
+        with writing:
+            reader.stdin.write(json.dumps(message) + "\n")
+            reader.stdin.flush()
 
     def from_reader() -> dict | None:
         """Relay reads until the reader says something else."""
@@ -254,24 +261,43 @@ def run(reader_path: str, relay: Relay, ask=input, say=print) -> int:
         lines.sock.settimeout(None)
         relay.started = True
         to_reader({"type": "start"})
-        say("Connected. Keep this terminal open; close it or choose Disconnect in My work to end.")
+        say("Connected. Press Enter here to read your Jira again. Keep this terminal open; close it or choose Disconnect in "
+            "My work to end.")
 
         def forward() -> None:
             try:
                 while (message := from_reader()) is not None:
                     if message.get("type") in ("view", "status"):
                         lines.send(message)
+                    if message.get("type") == "held" and isinstance(message.get("seconds"), int):
+                        say(f"Jira asked to wait; this read starts in {message['seconds']} seconds. Pressing Enter again adds nothing.")
                     if message == {"type": "status", "state": "no_access"}:
                         say("Jira refused this account or project, or no longer signs you in as the person you confirmed. "
                             "The connection ended; choose Connect in My work again once your access is back.")
             except (OSError, ValueError, SystemExit):
                 pass
             done.set()
-            lines.sock.close()
+            try:
+                lines.sock.shutdown(socket.SHUT_RDWR)  # wakes the loop below; the socket closes there
+            except OSError:
+                pass
 
         threading.Thread(target=forward, daemon=True).start()
-        while not done.is_set() and lines.receive() is not None:
-            pass
+        # One loop, no input thread: My work's side of the socket, and this terminal, where only the person present can ask
+        # to read again. The reader keeps one read at a time and Jira's backoff.
+        source = sys.stdin.fileno() if keys is None else keys
+        while not done.is_set():
+            ready, _, _ = select.select([lines.sock, source], [], [])
+            if source in ready:
+                typed = os.read(source, 1024)
+                if not typed:
+                    say("This terminal's input closed, so the connection ends.")
+                    return 0
+                if b"\n" in typed or b"\r" in typed:
+                    to_reader({"type": "refresh"})
+                    say("Reading your Jira again.")
+            if lines.sock in ready and lines.receive() is None:
+                break
         say("My work disconnected.")
         return 0
     finally:
