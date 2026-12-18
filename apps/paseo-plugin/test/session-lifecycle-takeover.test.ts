@@ -2143,6 +2143,8 @@ describe("PR506 review rework", () => {
   });
 
   it.each([
+    "kontor-lsa-bound@810bab78621d",
+    "kontor-lsa-bound+bootstrap@810bab78621d",
     "kontor-lsa-bound@221f330876c5",
     "kontor-lsa-bound@a7fb22855cd9",
     "kontor-lsa-bound+bootstrap@a7fb22855cd9",
@@ -2166,6 +2168,8 @@ describe("PR506 review rework", () => {
     expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
     expect(config.systemPrompt).toContain("No release grant authorizes scheduler changes.");
     expect(config.systemPrompt).toContain("No package installs, hook installs or scheduler writes.");
+    expect(config.systemPrompt).toContain("never restore or install packages personally.");
+    expect(config.systemPrompt).toContain("Suspend only the affected operation or scope and continue unrelated work within existing authorization.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(h.agents.get(predecessor.id)!.archivedAt).not.toBeNull();
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
@@ -3319,9 +3323,11 @@ describe("created and promoted lead refresh under supported takeover", () => {
   });
 
   it.each([
+    "kontor-lsa-chat@c7a9c7547e38",
+    "kontor-lsa-chat+bootstrap@c7a9c7547e38",
     "kontor-lsa-chat@1c0e8f6e6ee6",
     "kontor-lsa-chat+bootstrap@1c0e8f6e6ee6",
-  ])("upgrades a promoted ASMA-9520 previous-revision lead %s through takeover", async persona => {
+  ])("upgrades a promoted ASMA-9552 or ASMA-9520 previous-revision lead %s through takeover", async persona => {
     const { h, sourceId } = await previousRevisionSeat("unchanged", persona);
     const review = await h.ready(sourceId);
     expect(review.state, review.message).toBe("ready");
@@ -3332,6 +3338,7 @@ describe("created and promoted lead refresh under supported takeover", () => {
     const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
     expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
     expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
+    expect(config.systemPrompt).toContain("never restore or install packages personally.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
@@ -3478,10 +3485,14 @@ describe("created and promoted lead refresh under supported takeover", () => {
   });
 
   it.each([
+    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: "kontor-lsa-bound@810bab78621d", providerSwitch: false },
+    { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: "kontor-lsa-bound+bootstrap@810bab78621d", providerSwitch: true },
     { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: "kontor-lsa-bound@221f330876c5", providerSwitch: false },
     { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: "kontor-lsa-bound@a7fb22855cd9", providerSwitch: false },
     { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: "kontor-lsa-bound+bootstrap@a7fb22855cd9", providerSwitch: true },
     { kind: "lsa-bound" as const, role: "LSA" as const, workspace: "LSA", title: "LSA • ASMA-100 • Route review", persona: personaVersion("lsa-bound", true), providerSwitch: true },
+    { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", persona: "kontor-tpm-bound@85b625734f46", providerSwitch: true },
+    { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", persona: "kontor-tpm-bound+bootstrap@85b625734f46", providerSwitch: false },
     { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", persona: "kontor-tpm-bound@f2dd71d1af35", providerSwitch: true },
     { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", persona: "kontor-tpm-bound@c7fe2396c1ac", providerSwitch: true },
     { kind: "tpm-bound" as const, role: "TPM" as const, workspace: "TPM", title: "TPM • ASMA-100 • Route review", persona: personaVersion("tpm-bound", true), providerSwitch: true },
@@ -3659,9 +3670,10 @@ describe("created and promoted lead refresh under supported takeover", () => {
     patch(value);
     await writeFile(path, JSON.stringify(value));
   }
+  const PRIOR_ASMA_9552_ADHOC = "kontor-lsa-adhoc@108802271652";
   const PRIOR_ASMA_9520_ADHOC = "kontor-lsa-adhoc@6897453290bd";
   const PRE_ASMA_9520_ADHOC = "kontor-lsa-adhoc@af322735f939";
-  /** Rewrite the exact issued artifacts of a just-completed first takeover to the prior ASMA-9520 host's revision. */
+  /** Rewrite the exact issued artifacts of a just-completed first takeover to a prior host's revision. */
   async function asPriorHostAdamSuccessor(first: FirstAdam, persona = PRIOR_ASMA_9520_ADHOC) {
     const successorId = first.successor.id, requestId = first.firstReview.successor!.requestId;
     const successor = first.h.agents.get(successorId)!;
@@ -3689,10 +3701,14 @@ describe("created and promoted lead refresh under supported takeover", () => {
   }
 
   it.each([
+    { bound: false, persona: PRIOR_ASMA_9552_ADHOC },
+    { bound: true, persona: PRIOR_ASMA_9552_ADHOC },
+    { bound: false, persona: "kontor-lsa-adhoc+bootstrap@108802271652" },
+    { bound: true, persona: "kontor-lsa-adhoc+bootstrap@108802271652" },
     { bound: false, persona: PRIOR_ASMA_9520_ADHOC },
     { bound: true, persona: PRIOR_ASMA_9520_ADHOC },
     { bound: false, persona: "kontor-lsa-adhoc+bootstrap@6897453290bd" },
-  ])("continues a prior-host ASMA-9520 ADAM successor after a candidate host update (bound=$bound, persona=$persona)", async ({ bound, persona }) => {
+  ])("continues a prior-host ASMA-9552 or ASMA-9520 ADAM successor after a candidate host update (bound=$bound, persona=$persona)", async ({ bound, persona }) => {
     const keyedTitle = "LSA • ASMA-100 • Route review";
     const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM",
       ...(bound ? { liveLabels: { epic: "ASMA-100", "title.auto": keyedTitle } } : {}) });
@@ -3715,6 +3731,8 @@ describe("created and promoted lead refresh under supported takeover", () => {
     const prompt = (first.h.effects.create.at(-1)!.config as { systemPrompt?: string }).systemPrompt!;
     expect(prompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
     expect(prompt).toContain("No release grant authorizes scheduler changes.");
+    expect(prompt).toContain("never restore or install packages personally.");
+    expect(prompt).toContain("Preserve mandatory ticket-level stops.");
     if (bound) {
       expect(await discoverCanonical(first.h.client as never, first.h.createRoot, "ASMA-100")).toMatchObject({ kind: "one", agent: { id: next.id } });
       const promotionDir = join(first.h.createRoot, "promotion-v1");
@@ -3770,8 +3788,10 @@ describe("created and promoted lead refresh under supported takeover", () => {
   });
 
   it.each([
+    ["crossed ASMA-9552 lsa-chat identity", "kontor-lsa-chat@108802271652"],
     ["crossed lsa-chat identity", "kontor-lsa-chat@6897453290bd"],
     ["crossed bootstrap identity", "kontor-lsa-chat+bootstrap@6897453290bd"],
+    ["crossed lsa-bound identity", "kontor-lsa-bound@810bab78621d"],
     ["unknown identity", "kontor-lsa-adhoc@000000000000"],
   ])("refuses a prior-host ADAM successor with %s before effects", async (_name, persona) => {
     const first = await firstAdamTakeover({ shape: "adam-v1", workspace: "ADAM" });
@@ -3786,9 +3806,11 @@ describe("created and promoted lead refresh under supported takeover", () => {
   });
 
   it.each([
+    "kontor-lsa-adhoc@108802271652",
+    "kontor-lsa-adhoc+bootstrap@108802271652",
     "kontor-lsa-adhoc@6897453290bd",
     "kontor-lsa-adhoc+bootstrap@6897453290bd",
-  ])("refuses an unverified prior ASMA-9520 lsa-ad-hoc lead in ADAM (%s) before effects", async (persona) => {
+  ])("refuses an unverified prior ASMA-9552 or ASMA-9520 lsa-ad-hoc lead in ADAM (%s) before effects", async (persona) => {
     const requestId = randomUUID(), title = originalTitle;
     const labels = { role: "LSA", "title.auto": title, persona, "create.request": requestId };
     const predecessor = agent("agent-prior", { title, status: "idle", provider: "claude", model: "opus", labels });

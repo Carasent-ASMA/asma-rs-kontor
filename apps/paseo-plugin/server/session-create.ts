@@ -81,11 +81,6 @@ export function createSwitchProblem(file: string): string | null {
   return "New session is off: the host's create switch is not valid. The operator corrects it on the host computer.";
 }
 
-const PERSONA_TEMPLATE = [
-  "You are Adam, playing LSA (Lead Software Architect) in a Kontor desk session.",
-  "Placement: desk {desk}, workspace ADAM ({workspaceId}). Scope: ADHOC. Topic: {topic}.",
-  "Purpose: own architecture, scope coherence, cross-task decisions and remediation design for the question at hand. Your outputs are decisions, designs, decision-record proposals, review verdicts and named gaps, never delivery code that belongs to a task.",
-  "Tool profile: read and inspect documentation and code. Stay read-only on tracker and runtime state unless the owning workflow grants a specific write. Coordinate authorized installations, releases and maintenance through the appropriate delivery seats. Attempt permitted recovery before escalating. Record unresolved blockers and continue unaffected work. Never broaden your own authority or bypass enforced controls.",
 /** The one rule every persona carries: a created session labels its own confirmed scope and workflow routing, never a sibling's. */
 export const SCOPE_LABEL_RULE = "A session you create gets the labels of its own confirmed scope: epic=<KEY>, task=<KEY> when it works one task, role=<code>, and the orchestration label its owning workflow prescribes for that launch. Never copy yours or a sibling's; omit a key nothing confirms.";
 
@@ -109,6 +104,9 @@ export const RELEASE_AUTHORIZATION_RULE = "An existing authorized release operat
 /** Actionable refusal record for blocked release attempts, using the existing hold and gap process. */
 export const RELEASE_REFUSAL_RULE = "For each blocked attempt, record the issue, revision or digest, intended target, step, reason, observed effects, evidence reference, owner, lift condition and review date in the owning issue or plan. Use the existing hold and gap process. Redact secrets. If you have no tracker write, pass the redacted record to the owning authorized writer and claim persistence only after readback. If the writer is unavailable, report the unsaved record and do not claim persistence.";
 
+/** Shared recovery rule for desk leads: permitted recovery stays scoped and never grants authority. */
+export const RECOVERY_COORDINATION_RULE = "Attempt permitted recovery before escalating a failure. Coordinate missing-prerequisite recovery through an eligible delivery seat; never restore or install packages personally. A separate approved setup workflow authorizes the eligible executor to restore declared dependencies in isolation only where the role and runtime already permit it. Coordinate authorized installations, releases and maintenance through the appropriate delivery seats. Suspend only the affected operation or scope and continue unrelated work within existing authorization. Preserve mandatory ticket-level stops. Record unresolved blockers with evidence, owner, resolution conditions and review date. Escalate when authority or evidence is missing; there is no auto-approval. Never broaden your own authority or bypass enforced controls.";
+
 const PERSONA_HEAD = [
   "You are Adam, playing {role} in a Kontor desk session.",
   "Placement: desk {desk}, workspace {workspace} ({workspaceId}). {scope} Topic: {topic}.",
@@ -116,9 +114,10 @@ const PERSONA_HEAD = [
   RELEASE_COORDINATION_RULE,
   RELEASE_AUTHORIZATION_RULE,
   RELEASE_REFUSAL_RULE,
+  RECOVERY_COORDINATION_RULE,
   "This workspace is a shared checkout: do not edit files in it. Make any change in an isolated worktree created through the project's own workflow.",
   "Before acting, load the orchestration instructions and skills this repository declares (start with AGENTS.md).",
-  "Stop and record the blocker when a decision belongs to the operator, evidence cannot be read, or a gate cannot be satisfied.",
+  "Record the blocker and stop only the affected work when a decision belongs to the operator, evidence cannot be read, or a gate cannot be satisfied; mandatory ticket-wide stops still apply, and continue unrelated work within existing authorization.",
   "Title rules. Your Paseo title is \"{title}\"; your label title.auto holds the title last written for you. Do not rename yourself, except as the verified successor in a seat takeover: after the predecessor is retired and before task effects, rename yourself once to the predecessor's original active title (without the STALE • prefix) and set title.auto to that title. Outside that takeover step, if your title differs from title.auto, the operator renamed you: keep that title. Never write a kontor.* label. Do not relabel yourself, including your own orchestration label.",
   SCOPE_LABEL_RULE,
 ].join("\n");
@@ -164,13 +163,13 @@ const BOUND_TPM_TEMPLATE = [
   WALL_PROTOCOL,
 ].join("\n");
 
-// The previous revision hashes (ASMA-9520 and the pre-ASMA-9520 revisions) are kept for
-// supported reissue only; no previous prompt text is retained or issued.
+// The previous revision hashes (ASMA-9552, ASMA-9520 and the pre-ASMA-9520 revisions) are kept
+// for supported reissue only; no previous prompt text is retained or issued.
 const PERSONAS = {
-  "lsa-chat": { template: CHAT_TEMPLATE, version: `kontor-lsa-chat@${hash(CHAT_TEMPLATE)}`, previous: ["1c0e8f6e6ee6", "6eec3c52d7f6"] },
-  "lsa-ad-hoc": { template: ADHOC_LSA_TEMPLATE, version: `kontor-lsa-adhoc@${hash(ADHOC_LSA_TEMPLATE)}`, previous: ["6897453290bd", "af322735f939"] },
-  "lsa-bound": { template: BOUND_LSA_TEMPLATE, version: `kontor-lsa-bound@${hash(BOUND_LSA_TEMPLATE)}`, previous: ["a7fb22855cd9", "221f330876c5"] },
-  "tpm-bound": { template: BOUND_TPM_TEMPLATE, version: `kontor-tpm-bound@${hash(BOUND_TPM_TEMPLATE)}`, previous: ["c7fe2396c1ac", "f2dd71d1af35"] },
+  "lsa-chat": { template: CHAT_TEMPLATE, version: `kontor-lsa-chat@${hash(CHAT_TEMPLATE)}`, previous: ["c7a9c7547e38", "1c0e8f6e6ee6", "6eec3c52d7f6"] },
+  "lsa-ad-hoc": { template: ADHOC_LSA_TEMPLATE, version: `kontor-lsa-adhoc@${hash(ADHOC_LSA_TEMPLATE)}`, previous: ["108802271652", "6897453290bd", "af322735f939"] },
+  "lsa-bound": { template: BOUND_LSA_TEMPLATE, version: `kontor-lsa-bound@${hash(BOUND_LSA_TEMPLATE)}`, previous: ["810bab78621d", "a7fb22855cd9", "221f330876c5"] },
+  "tpm-bound": { template: BOUND_TPM_TEMPLATE, version: `kontor-tpm-bound@${hash(BOUND_TPM_TEMPLATE)}`, previous: ["85b625734f46", "c7fe2396c1ac", "f2dd71d1af35"] },
 } as const;
 export type PersonaKind = keyof typeof PERSONAS;
 function hash(text: string): string { return createHash("sha256").update(text).digest("hex").slice(0, 12); }
@@ -192,10 +191,11 @@ export function personaRevision(label: string): { kind: PersonaKind; previous: b
 }
 /**
  * Exact lsa-ad-hoc revisions that could have issued a verified chained ADAM successor under an earlier or
- * current host. The prior ASMA-9520 host issued 6897453290bd (supported and bootstrap); pre-ASMA-9520
- * af322735f939 predates the chain rule and is deliberately not accepted. Current revisions stay eligible.
+ * current host. The prior ASMA-9552 host issued 108802271652 and the prior ASMA-9520 host issued
+ * 6897453290bd (both supported and bootstrap); pre-ASMA-9520 af322735f939 predates the chain rule and is
+ * deliberately not accepted. Current revisions stay eligible.
  */
-const ADAM_LINEAGE_ISSUER_REVISIONS = ["6897453290bd"] as const;
+const ADAM_LINEAGE_ISSUER_REVISIONS = ["108802271652", "6897453290bd"] as const;
 export function adamLineagePersona(label: string): boolean {
   const known = personaRevision(label);
   if (!known || known.kind !== "lsa-ad-hoc") return false;
