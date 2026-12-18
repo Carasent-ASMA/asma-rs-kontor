@@ -1392,7 +1392,7 @@ describe("modeled snapshot confinement at approval and use", () => {
       expect(await modeled.authority.take(modelCall(w))).toEqual({ status: "held", reason: "target-too-large" });
       io.expectNoContent();
       expect(modeled.operations()).toEqual([{ state: "failed", resourceId: "review", reason: "target-too-large" }]);
-      expect({ uses: modeled.uses(), snapshots: modeled.counts.snapshots, executions: modeled.executions }).toEqual({ uses: 1, snapshots: 1, executions: [] });
+      expect({ uses: modeled.uses(), snapshots: modeled.counts.snapshots, executions: modeled.executions }).toEqual({ uses: 0, snapshots: 1, executions: [] });
     } finally { io.restore(); }
   });
 
@@ -1459,5 +1459,198 @@ describe("modeled snapshot confinement at approval and use", () => {
       io.expectNoContent();
       expect({ uses: modeled.uses(), snapshots: modeled.counts.snapshots, operations: modeled.operations() }).toEqual({ uses: 0, snapshots: 0, operations: [] });
     } finally { io.restore(); }
+  });
+});
+
+
+describe("pre-admission budget", () => {
+  it.each(PROVIDERS)("%s: snapshot refusal preserves the sole use, failed key and a fresh valid admission", async (provider) => {
+    const { w, modeled, tool, host, caller } = await ready(provider, { maxUses: 1, maxBytes: Buffer.byteLength(`${ROUND_1}\n`) });
+    writeFileSync(w.approved, UNRELATED.repeat(200));
+    const failed = request("read");
+    let io = snapshotIO();
+    try {
+      expectHeld(await callTool(tool, failed, host, caller), "target-too-large");
+      expect(modeled.uses(), "a refused snapshot cannot consume the only approved use").toBe(0);
+      io.expectNoContent();
+      expect(modeled.operations()).toEqual([{ state: "failed", resourceId: "review", reason: "target-too-large" }]);
+    } finally { io.restore(); }
+    writeFileSync(w.approved, `${ROUND_1}\n`);
+    io = snapshotIO();
+    try {
+      expectHeld(await callTool(tool, failed, host, caller), "previous-attempt-failed");
+      expectHeld(await callTool(tool, { ...failed, operation: "diff" }, host, caller), "operation-key-conflict");
+      expect(io.open.mock.calls).toEqual([]);
+      io.expectNoContent();
+      expect({ uses: modeled.uses(), attemptedSnapshots: modeled.counts.snapshots, releases: modeled.executions }).toEqual({ uses: 0, attemptedSnapshots: 1, releases: [] });
+    } finally { io.restore(); }
+    const fresh = request("read");
+    const released = expectReleased(await callTool(tool, fresh, host, caller), "the sole use remains available");
+    expect(released.text).toBe(`${ROUND_1}\n`);
+    writeFileSync(w.approved, UNRELATED.repeat(200));
+    io = snapshotIO();
+    try {
+      expect(expectReleased(await callTool(tool, fresh, host, caller), "replay needs no second use or file read")).toEqual(released);
+      expectHeld(await callTool(tool, request("read"), host, caller), "budget-exhausted");
+      expect(io.open.mock.calls).toEqual([]);
+      io.expectNoContent();
+    } finally { io.restore(); }
+    expect({ uses: modeled.uses(), attemptedSnapshots: modeled.counts.snapshots, releases: modeled.executions.length }).toEqual({ uses: 1, attemptedSnapshots: 2, releases: 1 });
+  });
+});
+
+
+/** Finish a real descriptor read, then synchronously inject one deterministic boundary event. */
+function atCompleteSnapshot(action: () => void) {
+  const original = fs.readSync;
+  const io = snapshotIO();
+  let completed = false;
+  io.read.mockImplementation(((...args: unknown[]) => {
+    const length: number = Reflect.apply(original, fs, args);
+    if (!completed && Number(args[2]) + length === (args[1] as Uint8Array).byteLength) {
+      completed = true;
+      action();
+    }
+    return length;
+  }) as typeof fs.readSync);
+  return { ...io, completed: () => completed };
+}
+
+describe("snapshot admission boundary", () => {
+  it("records intent and key ownership before IO, with zero debits throughout snapshot reads", async () => {
+    const { w, modeled, tool, host, caller } = await ready("codex", { maxUses: 1 });
+    const observations: { point: string; uses: number; states: string[]; attempts: number }[] = [];
+    const observe = (point: string) => observations.push({ point, uses: modeled.uses(), states: modeled.operations().map((op) => op.state), attempts: modeled.counts.snapshots });
+    const original = fs.openSync;
+    const io = atCompleteSnapshot(() => observe("snapshot-complete"));
+    io.open.mockImplementation(((...args: unknown[]) => { observe("open"); return Reflect.apply(original, fs, args); }) as typeof fs.openSync);
+    modeled.hooks.afterTake = () => { observe("granted"); };
+    try {
+      expect(expectReleased(await callTool(tool, request("read"), host, caller), "bounded admission").text).toBe(`${ROUND_1}\n`);
+      expect(io.completed()).toBe(true);
+      expect(observations).toEqual([
+        { point: "open", uses: 0, states: ["taken"], attempts: 1 },
+        { point: "snapshot-complete", uses: 0, states: ["taken"], attempts: 1 },
+        { point: "granted", uses: 1, states: ["taken"], attempts: 1 },
+      ]);
+      expect(io.open.mock.calls.map(([path]) => path)).toEqual([w.approved]);
+      expect(modeled.executions).toHaveLength(1);
+    } finally { io.restore(); }
+  });
+
+  it("no async gap separates snapshot verification and spend; a later denial never refunds admission", async () => {
+    const { modeled, tool, host, caller } = await ready("codex", { maxUses: 1 });
+    let microtaskUses = -1;
+    const io = atCompleteSnapshot(() => queueMicrotask(() => { microtaskUses = modeled.uses(); modeled.deny("review"); }));
+    try {
+      expectHeld(await callTool(tool, request("read"), host, caller), "explicitly-denied");
+      expect(io.completed()).toBe(true);
+      expect(microtaskUses, "snapshot-to-spend section must finish before the queued event").toBe(1);
+      expect({ uses: modeled.uses(), attempts: modeled.counts.snapshots, releases: modeled.executions.length }).toEqual({ uses: 1, attempts: 1, releases: 0 });
+    } finally { io.restore(); }
+  });
+
+  it.each(["link", "identity", "oversized", "incomplete"])("%s snapshot refusal records failure without a debit or same-key retry", async (failure) => {
+    const { w, modeled, tool, host, caller } = await ready("codex", { maxUses: 1 });
+    const key = request("read");
+    const reason = failure === "link" ? "target-not-a-plain-file" : failure === "oversized" ? "target-too-large" : "target-changed";
+    let restoreTarget = () => {};
+    if (failure === "link") { unlinkSync(w.approved); symlinkSync(w.unrelated, w.approved); restoreTarget = () => { unlinkSync(w.approved); writeFileSync(w.approved, `${ROUND_1}\n`); }; }
+    if (failure === "oversized") { writeFileSync(w.approved, UNRELATED.repeat(200)); restoreTarget = () => { writeFileSync(w.approved, `${ROUND_1}\n`); }; }
+    if (failure === "identity") {
+      const original = fs.lstatSync.bind(fs);
+      const mismatch = vi.spyOn(fs, "lstatSync").mockImplementation(((path: string) => {
+        const info = original(path); return path === w.approved ? Object.assign(Object.create(info), { ino: info.ino + 1 }) : info;
+      }) as typeof fs.lstatSync);
+      syncBuiltinESMExports();
+      restoreTarget = () => { mismatch.mockRestore(); syncBuiltinESMExports(); };
+    }
+    const io = snapshotIO();
+    if (failure === "incomplete") io.read.mockReturnValue(0);
+    try {
+      expectHeld(await callTool(tool, key, host, caller), reason);
+      expect(modeled.uses()).toBe(0);
+      expect(modeled.operations()).toEqual([{ state: "failed", resourceId: "review", reason }]);
+      const opened = io.open.mock.calls.length, reads = io.read.mock.calls.length;
+      expectHeld(await callTool(tool, key, host, caller), "previous-attempt-failed");
+      expect(io.open.mock.calls).toHaveLength(opened);
+      expect(io.read.mock.calls).toHaveLength(reads);
+      expect({ uses: modeled.uses(), attempts: modeled.counts.snapshots, releases: modeled.executions.length }).toEqual({ uses: 0, attempts: 1, releases: 0 });
+    } finally { io.restore(); restoreTarget(); }
+    expect(expectReleased(await callTool(tool, request("read"), host, caller), "bounded admission").text).toBe(`${ROUND_1}\n`);
+    expect({ uses: modeled.uses(), attempts: modeled.counts.snapshots, releases: modeled.executions.length }).toEqual({ uses: 1, attempts: 2, releases: 1 });
+  });
+
+  it.each(["caller", "context", "revoke", "replace", "expiry", "cancel", "denial", "stop"])("late %s invalidation after valid bytes refuses admission without charging", async (change) => {
+    const { w, modeled, tool, host, caller, clock } = await ready("codex", { maxUses: 1 });
+    const controller = new AbortController();
+    const expected: Record<string, string> = { caller: "live-session-mismatch", context: "live-session-mismatch", revoke: "consent-revoked", replace: "consent-replaced", expiry: "consent-expired", cancel: "cancelled", denial: "explicitly-denied", stop: "stopped" };
+    let grants = 0;
+    modeled.hooks.afterTake = () => { grants += 1; };
+    const io = atCompleteSnapshot(() => {
+      if (change === "caller") host.agents.get(AGENT)!.modeledGeneration += 1;
+      if (change === "context") caller.cwd = w.other;
+      if (change === "revoke") modeled.revoke();
+      if (change === "replace") modeled.approve(consentFor("codex", w, { id: "replacement", maxUses: 1 }));
+      if (change === "expiry") clock.now = Date.parse(EXPIRES);
+      if (change === "cancel") controller.abort();
+      if (change === "denial") modeled.deny("review");
+      if (change === "stop") modeled.stop();
+    });
+    try {
+      expectHeld(await callTool(tool, request("read"), host, caller, { controller }), expected[change]!);
+      expect(io.completed(), "the invalidation ran only after a complete real read").toBe(true);
+      expect(modeled.uses()).toBe(0);
+      expect(grants, "no ticket was granted").toBe(0);
+      expect(modeled.settled, "no admitted outcome reached settlement").toEqual([]);
+      expect(modeled.operations()).toEqual([{ state: "failed", resourceId: "review", reason: expected[change] }]);
+      expect(modeled.executions).toEqual([]);
+    } finally { io.restore(); }
+  });
+
+  it.each(PROVIDERS)("%s: exactly 65536 bytes can be verified, charged once and released intact", async (provider) => {
+    const { w, modeled, tool, host, caller } = await ready(provider, { maxUses: 1, maxBytes: 65_536 });
+    const text = "x".repeat(65_536);
+    writeFileSync(w.approved, text);
+    const result = expectReleased(await callTool(tool, request("read"), host, caller), "bounded admission");
+    expect(Buffer.byteLength(result.text)).toBe(65_536);
+    expect(result.text).toBe(text);
+    expect(result.evidence.currentSha256).toBe(sha256(text));
+    expect({ uses: modeled.uses(), attempts: modeled.counts.snapshots, releases: modeled.executions.length }).toEqual({ uses: 1, attempts: 1, releases: 1 });
+  });
+
+  it.each(PROVIDERS)("%s: two competing fresh calls share only one admission and one snapshot", async (provider) => {
+    const { w, modeled, tool, host, caller } = await ready(provider, { maxUses: 1 });
+    const io = snapshotIO();
+    try {
+      const results = await Promise.all([callTool(tool, request("read"), host, caller), callTool(tool, request("read"), host, caller)]);
+      const released = results.filter((call) => !call.raw?.isError), held = results.filter((call) => call.raw?.isError);
+      expect(released).toHaveLength(1);expect(held).toHaveLength(1);
+      expect(expectReleased(released[0]!, "the admitted contender").text).toBe(`${ROUND_1}\n`);
+      expectHeld(held[0]!, "budget-exhausted");
+      expect(io.open.mock.calls.map(([path]) => path)).toEqual([w.approved]);
+      expect({ uses: modeled.uses(), attempts: modeled.counts.snapshots, releases: modeled.executions.length }).toEqual({ uses: 1, attempts: 1, releases: 1 });
+    } finally { io.restore(); }
+  });
+
+  it("an admitted content failure has no refund and its retry cannot execute again", async () => {
+    const { w, modeled, tool, host, caller } = await ready("codex", { maxUses: 1 });
+    writeFileSync(w.approved, Buffer.from([0xff]));
+    const key = request("read");
+    expectHeld(await callTool(tool, key, host, caller), "unsupported-content");
+    expect({ uses: modeled.uses(), attempts: modeled.counts.snapshots, releases: modeled.executions.length }).toEqual({ uses: 1, attempts: 1, releases: 0 });
+    const io = snapshotIO();
+    try {
+      expectHeld(await callTool(tool, key, host, caller), "previous-attempt-failed");
+      expectHeld(await callTool(tool, request("read"), host, caller), "budget-exhausted");
+      expect(io.open.mock.calls).toEqual([]);io.expectNoContent();
+    } finally { io.restore(); }
+  });
+
+  it.each(["afterTake", "duringSettle"] as const)("a denial at %s after admission withholds data without a refund", async (phase) => {
+    const { modeled, tool, host, caller } = await ready("codex", { maxUses: 1 });
+    modeled.hooks[phase] = () => { modeled.deny("review"); };
+    expectHeld(await callTool(tool, request("read"), host, caller), "explicitly-denied");
+    expect({ uses: modeled.uses(), attempts: modeled.counts.snapshots, releases: modeled.executions.length }).toEqual({ uses: 1, attempts: 1, releases: 0 });
   });
 });

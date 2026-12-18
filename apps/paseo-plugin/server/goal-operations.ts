@@ -60,7 +60,7 @@ export interface GoalOperationAuthority {
   readonly kind: typeof GOAL_OPERATION_AUTHORITY_KIND;
   /** Whether this open may be offered the tool at all. Offering grants nothing. */
   offer(open: GoalOpenFacts, signal: AbortSignal): Promise<boolean>;
-  /** Authenticate the call, check consent and budget, then spend one use and snapshot, or replay, or hold. */
+  /** Check authority and budget before I/O; verify the bounded snapshot, recheck authority and spend once on admission, or replay/hold. */
   take(call: { context: AgentToolContext; request: GoalOperationRequest }): Promise<GoalTake>;
   /** Record the outcome and decide, at release time, whether the result may leave. */
   settle(ticket: string, outcome: GoalOutcome, signal: AbortSignal): Promise<GoalRelease>;
@@ -193,7 +193,7 @@ export function contributeGoalOperations(server: PluginServerContext, authority?
       ...request,
       tools: [...request.tools, defineAgentTool({
         name: GOAL_OPERATION_TOOL,
-        description: "Read or diff one resource the operator approved for this goal, by its resource ID. Each fresh operation key spends one approved use; repeat the same key to retry.",
+        description: "Read or diff one resource the operator approved for this goal, by its resource ID. A fresh operation key spends one approved use only after its bounded snapshot is verified and admitted; refusals before admission spend none. Repeat the same key to retry the recorded outcome.",
         input: goalOperationRequest,
         execute: (input, context) => run(authority, input, context).catch(() => held("goal-operation-failed")),
       })],

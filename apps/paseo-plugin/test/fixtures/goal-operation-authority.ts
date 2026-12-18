@@ -154,8 +154,10 @@ export function modeledAuthority(options: { now?: () => number } = {}) {
   const keys = new Map<string, string>();
   const invocations = new Map<string, string>();
   const tickets = new Map<string, Ticket>();
+  // Verified release digests recorded at settlement, not snapshot attempts or returned deliveries.
   const executions: string[] = [];
   const settled: GoalOutcome[] = [];
+  // snapshots counts attempts; grant.uses counts admitted work, including later failed/withheld work.
   const counts = { authenticated: 0, snapshots: 0, takes: 0, fences: 0 };
   const hooks: ModeledAuthorityHooks = {};
   let failNextSettle: "lost-reply" | "before-record" | null = null;
@@ -218,7 +220,7 @@ export function modeledAuthority(options: { now?: () => number } = {}) {
       const contextUnchanged = () => contextBinding() === pinnedContext;
       if (!liveMatches(await readLive(), caller)) return held("live-session-mismatch");
       await hooks.duringTake?.();
-      // The final async read precedes one synchronous, single-process check-and-spend section.
+      // The final async read precedes the synchronous intent, snapshot and admission section.
       await readLive();
       const live = readCurrent();
       const after = inactive(grant);
@@ -249,17 +251,27 @@ export function modeledAuthority(options: { now?: () => number } = {}) {
         return { status: "replayed", ticket, ...replay };
       }
       if (grant!.uses >= grant!.maxUses) return held("budget-exhausted");
-      grant!.uses += 1;
       keys.set(keyOwner, requestDigest);
       const operation: Operation = { grant: grant!, resourceId: request.resourceId, state: "taken" };
       operations.set(key, operation);
+      const refuseSnapshot = (reason: string): GoalTake => {
+        operation.state = "failed";
+        operation.reason = reason;
+        return held(reason);
+      };
       counts.snapshots += 1;
       const snapshot = confinedSnapshot(resource);
-      if ("reason" in snapshot) {
-        operation.state = "failed";
-        operation.reason = snapshot.reason;
-        return held(snapshot.reason);
-      }
+      if ("reason" in snapshot) return refuseSnapshot(snapshot.reason);
+      // No use was charged for verification. Revalidate at spend without an intervening await.
+      const admittedCaller = readCurrent();
+      const admissionStop = inactive(grant);
+      if (admissionStop) return refuseSnapshot(admissionStop);
+      if (context.signal.aborted) return refuseSnapshot("cancelled");
+      if (!contextUnchanged() || !liveMatches(admittedCaller, caller)) return refuseSnapshot("live-session-mismatch");
+      if (denied.has(request.resourceId)) return refuseSnapshot("explicitly-denied");
+      if (grant!.uses >= grant!.maxUses) return refuseSnapshot("budget-exhausted");
+      // Admission spends exactly once; later failure, cancellation or withholding never refunds it.
+      grant!.uses += 1;
       const ticket = randomUUID();
       tickets.set(ticket, { key, replay: false, grant: grant!, resourceId: request.resourceId, requestDigest, request,
         baselineSha256: sha256(resource.baseline), currentSha256: sha256(snapshot.bytes), readLive, readCurrent, contextUnchanged });
