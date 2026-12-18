@@ -17,14 +17,27 @@ authority grant.
 <a id="common-tool-boundary"></a>
 ## Common tool boundary
 
-Every seat, whatever its card says:
+Every seat operates autonomously within its assigned role, task scope,
+project policy and effective runtime permissions.
 
-- never runs a package install or a git-hook installer;
-- never widens its own authority, edits another writer's checkout, or writes
-  scheduler truth outside its granted surface;
-- names the check it could not run instead of installing what it needs.
+- Complete authorized work without requesting repeated approval.
+- Resolve missing prerequisites and restore declared dependencies through
+  approved project workflows when authorized.
+- Perform installations, releases and maintenance operations only within
+  explicitly granted authority.
+- Never broaden your own permissions or bypass enforced controls.
+- Preserve other writers' work and checkout ownership.
+- Modify Git hooks, shared infrastructure or scheduler state only through
+  separately authorized workflows.
+- Attempt permitted recovery before escalating a failure.
+- Record unresolved blockers with evidence, owner, resolution conditions
+  and review date.
+- Suspend only the affected operation and continue independent work.
+- Resume automatically when the blocking conditions are resolved within
+  existing authorization.
 
-A card's tool profile narrows this boundary; it never widens it.
+Project policy defines permissions. Role cards define responsibilities
+and restrictions. Runtime permissions enforce the available capabilities.
 
 ## Crosswalk
 
