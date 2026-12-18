@@ -166,9 +166,16 @@ describe("per-project activation", () => {
     await expect(activate(state, { configDir: exm, revision, expectedActive: "none", paseoProjects: ["prj-exm"] })).rejects.toThrow("changed after the preview");
     await edit(exm, "EXM wording, edited.", "EXM wording.");
 
-    const done = await activate(state, { configDir: exm, revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
+    // A known process-local umask: under the common 022 an unmoded directory or file would be group- and world-readable.
+    const mask = process.umask(0o022);
+    let done: Awaited<ReturnType<typeof activate>>;
+    try { done = await activate(state, { configDir: exm, revision, expectedActive: "none", paseoProjects: ["prj-exm"] }); }
+    finally { process.umask(mask); }
     expect(done).toMatchObject({ active: { project_key: "EXM", revision, previous_revision: null }, paseo_projects: ["prj-exm"] });
     expect((await stat(join(state, "projects", "EXM", "active.json"))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(state, "projects", "EXM", "history", `${revision}.yml`))).mode & 0o777).toBe(0o600);
+    for (const dir of ["projects", "projects/EXM", "projects/EXM/history", "bindings"])
+      expect((await stat(join(state, dir))).mode & 0o777, dir).toBe(0o700);
 
     const bound = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm");
     expect(bound).toMatchObject({ projectKey: "EXM", problem: null, current: { revision } });
