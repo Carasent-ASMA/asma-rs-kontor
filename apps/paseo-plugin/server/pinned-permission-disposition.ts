@@ -7,13 +7,13 @@ import { DatabaseSync } from "node:sqlite";
 import { parseDocument } from "yaml";
 import { z } from "zod";
 import { bounded } from "./agent-labels";
-import { DEFAULT_LABEL_READ_TIMEOUT_MS, readConfig } from "./config";
+import { DEFAULT_LABEL_READ_TIMEOUT_MS } from "./config";
 import { parentBinding } from "./labels";
 import { QUESTION_CONFIRM_MS, QUESTION_POLL_MS } from "./session-questions";
 import {
   ROUTE_HANDOFF_MESSAGE, ROUTE_HANDOFF_REASON, goalStepKey, parseGoalRequest, readScopedGoalPoliciesAtTrustedHome, requestMatchesGoalStep,
-  resolveTrustedPaseoHome, verifyTrustedPaseoHome,
-  type ScopedGoal, type ScopedGoalRead, type ScopedGoalStep,
+  resolvePaseoHomeAuthority, verifyTrustedPaseoHome,
+  type PaseoHomeAuthority, type ScopedGoal, type ScopedGoalRead, type ScopedGoalStep,
 } from "./scoped-permission-goals";
 import { questionRequestHash, stableJson, type PermissionRequestLike } from "../shared/session-questions";
 
@@ -423,8 +423,10 @@ export const PINNED_DISPOSITION_EVENT = "kontor.pinned-disposition.result";
 export const SCOPED_GOAL_MODE_EVENT = "kontor.scoped-goal.mode";
 
 type Options = {
-  /** Defaults to the daemon's existing Paseo home. Test callers use a disposable directory. */
+  /** Explicit home for standalone callers; the plugin entry passes the shared startup authority instead. */
   home?: string;
+  /** One startup-resolved home authority shared with Questions; invalid never falls back. */
+  authority?: PaseoHomeAuthority;
   now?: () => number;
   confirmMs?: number;
   log?: (line: string) => void;
@@ -828,7 +830,7 @@ async function applyGoal(
 
 /** A valid initial pin or scoped goal policy opts in to the hook. Each observation and dispatch reads the operator file again. */
 export function contributePinnedPermissionDisposition(server: PluginServerContext, options: Options = {}): () => void {
-  const { home = dirname(readConfig().paseoWorktreesRoot), now = Date.now, confirmMs = QUESTION_CONFIRM_MS, log = console.log } = options;
+  const { home, authority, now = Date.now, confirmMs = QUESTION_CONFIRM_MS, log = console.log } = options;
   const mode = (status: PinRead["status"] | "storage-unavailable", pins = 0) =>
     log(JSON.stringify({ event: PINNED_DISPOSITION_MODE_EVENT, status, pins, registered: status === "enabled" }));
   const goalMode = (status: ScopedGoalRead["status"], goals = 0) =>
@@ -836,7 +838,13 @@ export function contributePinnedPermissionDisposition(server: PluginServerContex
   const inactive = () => {};
   let db: DatabaseSync | undefined;
   try {
-    const trustedHome = resolveTrustedPaseoHome(home);
+    const startup = authority ?? resolvePaseoHomeAuthority(home);
+    if (startup.status !== "trusted") {
+      mode("invalid");
+      goalMode("invalid");
+      return inactive;
+    }
+    const trustedHome = startup.home;
     const root = trustedHome.root;
     const file = join(root, "plugin-config", "kontor", "pinned-permission-dispositions.json");
     const readPins = (): PinRead => {
@@ -860,6 +868,11 @@ export function contributePinnedPermissionDisposition(server: PluginServerContex
     }
     if (initialGoals.status !== "absent") goalMode(initialGoals.status, initialGoals.goals.length);
     if (initial.status !== "enabled" && initialGoals.status !== "enabled") return inactive;
+    if (!verifyTrustedPaseoHome(trustedHome)) {
+      mode("invalid");
+      goalMode("invalid");
+      return inactive;
+    }
     const ledger = openClaims(root);
     db = ledger;
     const stop = server.addHook("agent.permission.before", async (event, context) => {

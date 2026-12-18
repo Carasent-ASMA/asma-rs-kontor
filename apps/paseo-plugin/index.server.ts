@@ -16,6 +16,7 @@ import { sourceCatalog, contributeReadSources } from "./server/read-sources";
 import { contributeSessionLifecycle } from "./server/session-lifecycle";
 import { contributeSessionQuestions } from "./server/session-questions";
 import { contributePinnedPermissionDisposition } from "./server/pinned-permission-disposition";
+import { resolvePaseoHomeAuthority } from "./server/scoped-permission-goals";
 import { contributeSessionCreate } from "./server/session-create";
 import { contributeSessionRename } from "./server/session-rename";
 import { contributeSessionSwitch } from "./server/session-switch";
@@ -30,11 +31,12 @@ import { contributeSessionSummaries } from "./server/session-summaries";
 import { contributeWorkCatalog } from "./server/work-catalog";
 
 export default function plugin(server: PluginServerContext): () => void {
+  const permissionHome = resolvePaseoHomeAuthority();
   contributeTokenomics(server);
   contributeDesk(server);
   contributeSessionLifecycle(server);
-  contributeSessionQuestions(server);
-  const stopPinnedPermissions = contributePinnedPermissionDisposition(server);
+  contributeSessionQuestions(server, permissionHome);
+  const stopPinnedPermissions = contributePinnedPermissionDisposition(server, { authority: permissionHome });
   contributeProceduralTakeover(server);
   // Registered whatever the floor; each request reads create.json: absent defaults on, explicit off or invalid/unreadable paths fail closed.
   const settings = server.registerSettings(organizationSettings);

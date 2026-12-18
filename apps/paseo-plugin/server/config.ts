@@ -37,6 +37,18 @@ function homeOf(env: NodeJS.ProcessEnv): string {
   return configured ? configured : homedir();
 }
 
+/**
+ * The permission home's original raw source: raw PASEO_HOME, or the normal
+ * HOME/.paseo fallback. Deliberately ignores KONTOR_PLUGIN_PASEO_HOME (a CLI
+ * host override) and keeps traversal visible before any join/dirname.
+ */
+export function rawPaseoHome(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = env.PASEO_HOME?.trim();
+  if (configured) return configured;
+  const home = homeOf(env).replace(/\/+$/, "");
+  return `${home}/.paseo`;
+}
+
 function parseRoots(value: string | undefined, home: string): readonly string[] {
   if (!value) {
     return [];

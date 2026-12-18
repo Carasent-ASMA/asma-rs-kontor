@@ -24,7 +24,7 @@ import {
   type ScopedGoalRead,
 } from "../server/scoped-permission-goals";
 import { contributeSessionQuestions, createSessionQuestionsService, pendingQuestionItems } from "../server/session-questions";
-import { questionRequestHash, type AcceptQuestionsInput, type PendingQuestions, type PermissionAction, type SessionQuestionResult } from "../shared/session-questions";
+import { acceptPendingQuestions, questionRequestHash, readPendingQuestions, type AcceptQuestionsInput, type PendingQuestions, type PermissionAction, type SessionQuestionResult } from "../shared/session-questions";
 
 const NOW = Date.parse("2030-01-01T00:00:00.000Z");
 const EXPIRES = "2030-01-01T00:15:00.000Z";
@@ -1698,6 +1698,77 @@ describe("trusted Paseo home alias compatibility", () => {
     return { read, accept, respond, current };
   }
 
+  function entryWorker(home: string, request: ProviderRequest, options: { betweenRegistrations?: () => void; kontrolPaseoHome?: string } = {}) {
+    vi.stubEnv("PASEO_HOME", home);
+    vi.stubEnv("KONTOR_PLUGIN_PASEO_HOME", options.kontrolPaseoHome ?? "");
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    type EntryHandler = (input: unknown, context: { paseo: unknown }) => Promise<unknown>;
+    const handlers = new Map<string, EntryHandler>();
+    const handlerNames: string[] = [];
+    const permissionHooks: Hook[] = [];
+    const stop = plugin({
+      addHook: (name: string, hook: Hook) => {
+        if (name === "agent.permission.before") permissionHooks.push(hook);
+        return () => {};
+      },
+      before: () => () => {},
+      on: () => () => {},
+      handle: (contract: { name: string }, handler: EntryHandler) => {
+        handlerNames.push(contract.name);
+        handlers.set(contract.name, handler);
+        if (contract.name === "sessions.accept-questions") options.betweenRegistrations?.();
+      },
+      registerSettings: () => ({ read: async () => ({ status: "ready", revision: "fixture", values: {} }), subscribe: () => () => {} }),
+    } as unknown as PluginServerContext);
+    cleanup.push(() => stop());
+    let pending: ProviderRequest[] = [request];
+    const snapshot = (agentId: string) => {
+      const receiver = agentId === EXECUTOR_AGENT;
+      return agentSnapshot(
+        agentId,
+        receiver ? EXECUTOR_WORKSPACE : WORKSPACE,
+        receiver ? EXECUTOR_SESSION : SESSION,
+        receiver ? EXECUTOR_CWD : CWD,
+        receiver ? [] : pending,
+        null,
+      );
+    };
+    const respond = vi.fn(async (input: { requestId: string; response: unknown }) => {
+      pending = pending.filter((entry) => entry.id !== input.requestId);
+    });
+    const send = vi.fn(async () => {});
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: SERVER } }) },
+      workspaces: { ref: (workspaceId: string) => ({ refresh: async () => ({ id: workspaceId, projectId: PROJECT, archivingAt: null }) }) },
+      agents: {
+        list: async () => ({
+          requestId: "fixture",
+          entries: [{ agent: snapshot(AGENT) }],
+          pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+        }),
+        ref: (agentId: string) => ({
+          address: { serverId: SERVER, agentId },
+          refresh: async () => ({ agent: snapshot(agentId) }),
+          respondToPermission: respond,
+          send,
+        }),
+      },
+    };
+    const read = () =>
+      handlers.get(readPendingQuestions.name)!(undefined, { paseo }) as Promise<PendingQuestions>;
+    const accept = (item: ProviderRequest = request) =>
+      handlers.get(acceptPendingQuestions.name)!({
+        items: [{ agentId: AGENT, requestId: item.id, hash: questionRequestHash(item) }],
+      }, { paseo }) as Promise<{ results: SessionQuestionResult[] }>;
+    const run = async (item: ProviderRequest = request) => {
+      pending = [item];
+      for (const hook of permissionHooks) {
+        await hook(observationFor(item), { paseo, signal: new AbortController().signal } as unknown as PluginHookContext);
+      }
+    };
+    return { stop, handlerNames, registered: permissionHooks.length > 0, run, read, accept, respond, send, pending: () => pending };
+  }
+
   const expectRejectedHome = (home: string, request: ProviderRequest) => {
     expect(readScopedGoalPoliciesAtHome(home, NOW)).toEqual({ status: "invalid", goals: [] });
     const worker = start(home);
@@ -1999,6 +2070,90 @@ describe("trusted Paseo home alias compatibility", () => {
     const rawTmpAlias = join(rawTmpSubdir, "alias");
     symlinkSync(rawTmpPhysical, rawTmpAlias);
     expect(readScopedGoalPoliciesAtHome(rawTmpAlias, NOW)).toEqual({ status: "absent", goals: [] });
+  });
+
+  it("rejects raw home traversal through the real plugin entry without hook, response, ledger or bulk read", async () => {
+    const fx = homeFixture("normal");
+    const nested = join(fx.root, "substitute", "nested");
+    mkdirSync(nested, { recursive: true, mode: 0o700 });
+    const middle = join(fx.root, "middle");
+    symlinkSync(nested, middle);
+    const configured = `${fx.root}/middle/../paseo-home`;
+    const request = providerRead(fx.inert, "req-entry-traversal");
+    fx.writeGoal(goalDocument(fx.inert));
+    const worker = entryWorker(configured, request, {
+      kontrolPaseoHome: fx.home,
+      betweenRegistrations: () => {
+        vi.stubEnv("PASEO_HOME", fx.home);
+        vi.stubEnv("KONTOR_PLUGIN_PASEO_HOME", fx.home);
+      },
+    });
+    const review = await worker.read();
+    const accepted = await worker.accept(request);
+    await worker.run(request);
+    expect({
+      registered: worker.registered,
+      offered: review.items[0]!.supported,
+      response: review.items[0]!.response,
+      reason: review.items[0]!.reason,
+      bulk: accepted.results[0]!.outcome,
+      message: accepted.results[0]!.message,
+      permissionResponses: worker.respond.mock.calls.length,
+      createdLedger: existsSync(fx.claims),
+      pending: worker.pending().length,
+      handlers: ["sessions.pending-questions", "sessions.accept-questions", "sessions.rename"].every((name) => worker.handlerNames.includes(name)),
+    }).toEqual({
+      registered: false,
+      offered: false,
+      response: null,
+      reason: ROUTE_POLICY_HOLD_MESSAGE,
+      bulk: "unsupported",
+      message: ROUTE_POLICY_HOLD_MESSAGE,
+      permissionResponses: 0,
+      createdLedger: false,
+      pending: 1,
+      handlers: true,
+    });
+  });
+
+  it("shares one startup authority between Questions and hook when the alias retargets during registration", async () => {
+    const fx = homeFixture("alias");
+    const substitute = join(fx.root, "substitute");
+    mkdirSync(substitute, { mode: 0o700 });
+    const config = join(substitute, "plugin-config", "kontor");
+    mkdirSync(config, { recursive: true, mode: 0o700 });
+    const request = providerRead(fx.inert, "req-entry-retarget");
+    fx.writeGoal(goalDocument(fx.inert));
+    writeFileSync(join(config, "scoped-permission-goals.json"), JSON.stringify(goalDocument(fx.inert)), { mode: 0o600 });
+    const substituteClaims = join(substitute, "plugin-state", "kontor", "pinned-permission-dispositions-v1", "claims.sqlite");
+    const worker = entryWorker(fx.home, request, {
+      betweenRegistrations: () => {
+        unlinkSync(fx.alias);
+        symlinkSync(substitute, fx.alias);
+      },
+    });
+    const review = await worker.read();
+    const accepted = await worker.accept(request);
+    await worker.run(request);
+    expect({
+      registered: worker.registered,
+      offered: review.items[0]!.supported,
+      reason: review.items[0]!.reason,
+      bulk: accepted.results[0]!.outcome,
+      permissionResponses: worker.respond.mock.calls.length,
+      oldLedger: existsSync(fx.claims),
+      newLedger: existsSync(substituteClaims),
+      pending: worker.pending().length,
+    }).toEqual({
+      registered: false,
+      offered: false,
+      reason: ROUTE_POLICY_HOLD_MESSAGE,
+      bulk: "unsupported",
+      permissionResponses: 0,
+      oldLedger: false,
+      newLedger: false,
+      pending: 1,
+    });
   });
 
   it("fails closed for unsafe, writable, missing and user-symlink-ancestor normal homes", async () => {

@@ -1,14 +1,12 @@
 import type { PaseoAgentListResult, PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { dirname } from "node:path";
 import {
   NEEDS_OPERATOR, acceptPendingQuestions, readPendingQuestions, recommendPermission, questionRequestHash, type AcceptQuestionsInput, type AcceptQuestionsItem,
   type PendingQuestions, type PermissionRequestLike, type SessionQuestionItem, type SessionQuestionResult,
 } from "../shared/session-questions";
-import { readConfig } from "./config";
 import {
-  explainPermissionDecision, goalEvidenceForAgent, readScopedGoalPoliciesAtTrustedHome, resolveTrustedPaseoHome,
-  routeHoldForRequest, type ScopedGoal, type ScopedGoalRead, type TrustedPaseoHome,
+  explainPermissionDecision, goalEvidenceForAgent, readScopedGoalPoliciesAtTrustedHome, resolvePaseoHomeAuthority,
+  routeHoldForRequest, type PaseoHomeAuthority, type ScopedGoal, type ScopedGoalRead,
 } from "./scoped-permission-goals";
 import { requiresOperatorDecision } from "../shared/session-questions";
 
@@ -218,15 +216,10 @@ export function createSessionQuestionsService(client: SessionQuestionsClient, op
   };
 }
 
-export function contributeSessionQuestions(server: PluginServerContext) {
+export function contributeSessionQuestions(server: PluginServerContext, authority?: PaseoHomeAuthority) {
   const uncertain = new Set<string>();
-  const home = dirname(readConfig().paseoWorktreesRoot);
-  let trustedHome: TrustedPaseoHome | null = null;
-  try {
-    trustedHome = resolveTrustedPaseoHome(home);
-  } catch {
-    trustedHome = null;
-  }
+  const startup = authority ?? resolvePaseoHomeAuthority();
+  const trustedHome = startup.status === "trusted" ? startup.home : null;
   const readGoals = (): ScopedGoalRead => trustedHome
     ? readScopedGoalPoliciesAtTrustedHome(trustedHome, Date.now())
     : { status: "invalid", goals: [] };

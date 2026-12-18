@@ -17,11 +17,15 @@ file is `$PASEO_HOME/plugin-config/kontor/scoped-permission-goals.json`, mode
 `0600` (owner-only, no group or other bits). `$PASEO_HOME` may be a normal
 operator-owned private directory or one direct absolute symlink owned by the
 current user inside a safe containing directory, resolving to an
-operator-owned private physical directory; the plugin resolves it once at
-startup and anchors Questions, pin and goal reads, claims and rechecks to that
-same physical path. Identity drift, untrusted chains, writable intermediates,
-traversal, or an unavailable, broken, group/world-writable or unsafe home
-fails closed as invalid, never absent. Nested `plugin-config` and `kontor`
+operator-owned private physical directory. The plugin validates the raw
+`PASEO_HOME` (or normal `~/.paseo` fallback) once at entry before registering
+Questions or the permission hook, shares that one validated physical identity
+between both, and anchors Questions, pin and goal reads, claims and rechecks
+to that same physical path. Invalid startup authority or later identity drift,
+untrusted chains, writable intermediates, traversal, or an unavailable,
+broken, group/world-writable or unsafe home fails closed as invalid, never
+absent, without registering the hook, opening a claim store or bulk-answering
+reads. Nested `plugin-config` and `kontor`
 directories must remain real operator-owned directories without group or other
 write permission, and the policy and pin files keep their owner-only `0600`
 controls. The plugin registers its

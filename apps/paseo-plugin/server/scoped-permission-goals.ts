@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readlin
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { parseDocument } from "yaml";
 import { z } from "zod";
+import { rawPaseoHome } from "./config";
 import { parentBinding } from "./labels";
 import {
   requiresConsequentialDecisionText, stableJson, type DecisionExplanation, type PermissionRequestLike,
@@ -179,6 +180,19 @@ const assertProtectedAncestors = (directory: string): void => {
     if (!protectedAncestor(info)) throw new Error("The Paseo home directory path is not protected.");
   }
 };
+
+export type PaseoHomeAuthority =
+  | { readonly status: "trusted"; readonly home: TrustedPaseoHome }
+  | { readonly status: "invalid" };
+
+/** Resolve the startup authority once from the raw home source; an invalid result is explicit and never falls back. */
+export function resolvePaseoHomeAuthority(home: string = rawPaseoHome()): PaseoHomeAuthority {
+  try {
+    return { status: "trusted", home: resolveTrustedPaseoHome(home) };
+  } catch {
+    return { status: "invalid" };
+  }
+}
 
 /**
  * Resolve a normal private Paseo home, or one direct absolute symlink alias
