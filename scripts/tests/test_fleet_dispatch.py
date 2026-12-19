@@ -1255,6 +1255,17 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
             )
         self.assertEqual(self.calls.count("switch"), 1)
 
+    def test_readiness_refusal_still_holds_with_empty_recovery_lists(self):
+        self.source, self.destination = "claude", "codex"
+        self.prepare_config()
+        self.config.write_text(self.config.read_text().split("  watch_bindings:")[0])
+        self.refusal = "[System Error] Rate limit exceeded"
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "pool exhaustion"):
+                self.deliver(supervise=True)
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
     def test_pre_task_refusal_does_not_release_a_pooled_route(self):
         self.source, self.destination = "claude", "codex"
         self.prepare_config()

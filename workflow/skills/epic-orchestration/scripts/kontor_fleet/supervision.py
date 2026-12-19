@@ -20,7 +20,7 @@ def parent_identity(parent: str) -> str:
 
 
 def registration(path: Path, binding: str) -> str | None:
-    """The project supplies its watcher authority. Config alone grants none."""
+    """Return a non-secret grant digest for storage, never a bearer credential."""
     return None
 
 
