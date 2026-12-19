@@ -451,6 +451,16 @@ try {
           (inspectPool && Date.now() >= reset)) throw Error();
       evidence.intent=intent;
       if (step==="switch") {
+        // The foreground caller must still own the work after handoff preparation.
+        if (operation.gate!==undefined) {
+          const fs=await import("node:fs"), response=Buffer.alloc(1);
+          if (fs.writeSync(operation.gate,"?")!==1 || fs.readSync(operation.gate,response)!==1 ||
+              response.toString()!=="!") throw Error();
+          if (Date.now()>=operation.expiry || (inspectPool && Date.now()>=reset)) {
+            fs.writeSync(operation.gate,"-");
+            throw Error();
+          }
+        }
         // The request ID is durable. Never queue a switch behind unrelated work.
         await client.switchAgentProvider(id,{provider:target.provider,model:target.model,modeId:target.mode,
           thinkingOptionId:target.effort,text,messageId});
@@ -859,7 +869,7 @@ def native_resume(attempt, place, title, record, *, reserve=None):
     return proof
 
 
-def native_switch(attempt, place, title, record, step):
+def native_switch(attempt, place, title, record, step, *, reserve=None):
     """Plan and prove the native handoff from the same pinned source history."""
     switch = record["switch"]
     message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
@@ -890,6 +900,10 @@ def native_switch(attempt, place, title, record, step):
         pool=pool,
         intent=switch.get("intent"),
     )
+    if reserve is not None:
+        if step != "switch":
+            raise ValueError("Only a switch may request release.")
+        return _native(attempt, operation, reserve=reserve)
     evidence = _native(attempt, operation)
     if step == "proof":
         proof = direct._mapping(evidence.get("admission"))

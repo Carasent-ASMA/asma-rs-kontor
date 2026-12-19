@@ -672,8 +672,22 @@ class NativeHandoff(unittest.TestCase):
             call("switch")
         self.assertFalse((cli / "sent.json").exists())
         save()
-        with self.assertRaises(ValueError):
-            call("switch")
+
+        def veto():
+            raise ValueError("Caller stopped before switch")
+
+        with self.assertRaisesRegex(ValueError, "Caller stopped"):
+            d.continuation.native_switch(attempt, place, "Task", record, "switch", reserve=veto)
+        self.assertFalse((cli / "sent.json").exists())
+        if pooled:
+            with self.assertRaises(ValueError):
+                call("switch")
+        else:
+            gates = []
+            d.continuation.native_switch(
+                attempt, place, "Task", record, "switch", reserve=lambda: gates.append(True)
+            )
+            self.assertEqual(gates, [True])
         sent = json.loads((cli / "sent.json").read_text())
         self.assertEqual(sent["options"]["messageId"], "reserved")
         agent.update(

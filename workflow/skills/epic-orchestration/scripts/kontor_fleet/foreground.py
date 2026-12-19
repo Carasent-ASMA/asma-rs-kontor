@@ -18,6 +18,14 @@ from .dispatch import require
 from .project import _digest, _read_local
 
 
+def _check_stop(project):
+    try:
+        (project.state / "STOP").lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("Foreground dispatch stopped.")
+
+
 def _inputs(project, arguments):
     pin, host, _, assignment, placement, _, _ = arguments
     profile = project._profile()
@@ -38,12 +46,7 @@ def _inputs(project, arguments):
     ledger = guidance._state_file(project.identity, create=False)
     info = ledger.stat()
     dispatch._deadline(place)
-    try:
-        (project.state / "STOP").lstat()
-    except FileNotFoundError:
-        pass
-    else:
-        raise ValueError("Foreground dispatch stopped.")
+    _check_stop(project)
     return dict(
         profile=profile,
         assignment=assignment_hash,
@@ -56,8 +59,12 @@ def _inputs(project, arguments):
 
 
 def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None):
-    def authorize():
-        require(inputs == _inputs(project, arguments), "Original inputs changed.")
+    def check_lease():
+        ledger = inputs["ledger"].stat()
+        require(
+            (ledger.st_dev, ledger.st_ino) == (inputs["device"], inputs["inode"]),
+            "Assignment ledger changed.",
+        )
         held = os.fstat(fd)
         lock = inputs["ledger"].parent / (guidance._hash(list(lease)) + ".lock")
         require(
@@ -68,11 +75,22 @@ def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None):
             and os.path.samestat(held, lock.lstat()),
             "Assignment lease changed.",
         )
+
+    def check_owner():
+        check_lease()
+        _check_stop(project)
         if parent is not None:
             require(
                 parent.pid == os.getppid() and parent.is_alive(),
                 "Initiating caller exited.",
             )
+
+    def authorize(*, lease_only=False):
+        if lease_only:
+            return check_lease()
+        require(inputs == _inputs(project, arguments), "Original inputs changed.")
+        check_owner()
+        return check_owner
 
     authorize()
     return dispatch._dispatch(
@@ -90,7 +108,12 @@ def _worker(channel, *args):
     """Receive a duplicate of the held lock only through the private socket."""
     parent = multiprocessing.parent_process()
     with channel:
-        ready, fds, _, _ = socket.recv_fds(channel, 1, 1)
+        try:
+            ready, fds, _, _ = socket.recv_fds(channel, 1, 1)
+        except ConnectionResetError:
+            return
+        if not ready and not fds:
+            return  # The initiating caller exited before transferring the lease.
         require(
             parent is not None and ready == b"+" and len(fds) == 1,
             "No initiating owner.",

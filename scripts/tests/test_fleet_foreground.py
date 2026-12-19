@@ -9,6 +9,7 @@ import socket
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -317,6 +318,71 @@ def test_stop_during_last_ledger_read_withholds_transport(local, phase):
     assert len(local.agents) == int(phase != "placing")
     assert local.sends == ([delivery.PROMPT] if continuing else [])
     assert not getattr(local, "sent", [])
+    if continuing:
+        state = dispatch._read_state(*local.lease)
+        assert state["phase"] == "accepted" and not state["recovery"]["attempts"]
+
+
+@pytest.mark.parametrize("exited", [False, True])
+def test_cancellation_while_creating_prompt_withholds_input(local, exited):
+    parent = SimpleNamespace(pid=os.getppid(), is_alive=lambda: True)
+    write = Path.write_text
+
+    def cancel(file, *args, **kwargs):
+        if file.name == "prompt":
+            if exited:
+                parent.is_alive = lambda: False
+            else:
+                (local.project.state / "STOP").touch()
+        return write(file, *args, **kwargs)
+
+    with (
+        owner(local) as request,
+        patch.object(dispatch.continuation, "enroll", return_value=None),
+        patch.object(Path, "write_text", cancel),
+        pytest.raises(ValueError, match="exited|stopped"),
+    ):
+        foreground._deliver(*request, parent=parent)
+    assert not local.sends and len(local.agents) == 1
+    assert dispatch._read_state(*local.lease)["phase"] == "placing"
+
+
+@pytest.mark.parametrize("phase", ["placing", "sending"])
+def test_concurrent_result_during_input_validation_blocks_release(local, phase):
+    pending = False
+    check = dispatch._check_pending
+    inputs = foreground._inputs
+
+    def checked(db, goal, slot, state):
+        nonlocal pending
+        check(db, goal, slot, state)
+        pending = state["phase"] == phase
+
+    def settle(*args):
+        if pending:
+            with guidance._history(local.lease[0], wait=False) as db:
+                db.execute("INSERT INTO pins VALUES ('pin', 'test', ?, '', 0, '', '', '')",
+                           (local.lease[1],))
+                db.execute("INSERT INTO results VALUES (1,'pin','intervention','a','b','c')")
+        return inputs(*args)
+
+    with (
+        owner(local) as request,
+        patch.object(dispatch.continuation, "enroll", return_value=None),
+        patch.object(dispatch, "_check_pending", checked),
+        patch.object(foreground, "_inputs", settle),
+        pytest.raises(ValueError, match="settled|already has a result"),
+    ):
+        initial(*request)
+    assert pending and not local.sends and len(local.agents) == int(phase == "sending")
+
+
+def test_initiator_exits_before_transferring_lease():
+    control, remote = socket.socketpair()
+    control.close()
+    with patch.object(foreground, "_deliver") as deliver:
+        foreground._worker(remote)
+    deliver.assert_not_called()
 
 
 def test_caller_cancels_before_worker_returns_receipt(local):

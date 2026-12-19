@@ -750,18 +750,36 @@ def _supervise(
             )
             previous.append(record)
             _save(project, goal, state, "resuming")
-            reserved = True
             if "initiator" in state:
-                # Last gate before release to the native transport.
-                with guidance._history(project, wait=False) as db:
-                    _check_pending(db, goal, state["slot"], state)
-                authorize()
-                require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
+                try:
+                    with guidance._history(project, wait=False) as db:
+                        _check_pending(db, goal, state["slot"], state)
+                    _release_guarded(project, goal, state, authorize)
+                    require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
+                except Exception:
+                    # We have not released the client gate or invoked a switch.
+                    # Withdraw only this unissued reservation while still owning it.
+                    with guidance._history(project, wait=False) as db:
+                        _check_pending(db, goal, state["slot"], state)
+                        authorize(lease_only=True)
+                        require(previous[-1] is record, "Continuation changed.")
+                        previous.pop()
+                        state.update(phase="accepted", revision=state["revision"] + 1)
+                        db.execute(
+                            "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
+                            (state["revision"], json.dumps(state, sort_keys=True), goal),
+                        )
+                    raise
+            reserved = True
 
         pending_until = None
         outcome = None
         try:
-            if switching:
+            if switching and "initiator" in state:
+                outcome = continuation.native_switch(
+                    attempt, place, title, record, "switch", reserve=reserve
+                )
+            elif switching:
                 reserve()
                 continuation.native_switch(attempt, place, title, record, "switch")
             else:
@@ -832,10 +850,11 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
     return receipt
 
 
-def _send(agent: str, prompt: str) -> None:
+def _send(agent: str, prompt: str, release) -> None:
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "prompt"
         path.write_text(prompt, encoding="utf-8")
+        release()
         _paseo(
             "send",
             agent,
@@ -1003,6 +1022,15 @@ def _check_pending(db, goal, slot, state):
     )
 
 
+def _release_guarded(project, goal, state, authorize):
+    # Slow input checks can overlap an independent settlement. Serialize the
+    # last lease and cancellation checks with a fresh read of this reservation.
+    check_owner = authorize()
+    with guidance._history(project, wait=False) as db:
+        _check_pending(db, goal, state["slot"], state)
+        check_owner()
+
+
 def _check_watch(db, goal, watch):
     require(
         db.execute(
@@ -1117,14 +1145,17 @@ def _dispatch(
             "Original assignment changed.",
         )
 
-    def guard():
+    def guard(*, lease_only=False):
+        if lease_only:
+            require(initiator is not None, "Missing initiating owner.")
+            return authorize(lease_only=True)
         if watch and owner:
             require(
                 owner == watch.get("parent")
                 and supervision.parent_identity(owner) == watch.get("parent_proof"),
                 "Original parent changed.",
             )
-        authorize()
+        check_owner = authorize()
         if require_watch or orphan is not None:
             if require_watch:
                 require(eligible(), "Watch authorization changed.")
@@ -1133,6 +1164,7 @@ def _dispatch(
                     _check_watch(db, goal, watch)
         if state.get("phase") == "checking":
             check_inputs()
+        return check_owner
 
     scope_fields = [
         fields,
@@ -1435,7 +1467,8 @@ def _dispatch(
             if initiator is not None:
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, slot, state)
-                authorize()
+                _release_guarded(project, goal, state, authorize)
+                _deadline(place)
                 route_window = route["receipt"]["body"]["selected_validity"]
                 _deadline({"expires_at": route_window["valid_until"]})
             _start(path, place, attempt, labels, title, check)
@@ -1494,6 +1527,25 @@ def _dispatch(
         enrolled = (state.get("recovery") or {}).get("watch")
         if not require_watch or enrolled:
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
+        issued = False
+
+        def release():
+            nonlocal issued
+            if enrolled:
+                guard()
+                if not require_watch:
+                    require(eligible(), "Watch authorization changed.")
+            check_inputs()
+            with guidance._history(project, wait=False) as db:
+                if enrolled:
+                    _check_watch(db, goal, watch)
+                _check_pending(db, goal, slot, state)
+            if initiator is not None:
+                _release_guarded(project, goal, state, authorize)
+            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
+            _deadline(place)
+            issued = True
+
         try:
             require(not require_watch or enrolled, "Cannot enroll this seat for recovery.")
             check_handoff(path, host, fresh)
@@ -1517,32 +1569,22 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
-            if enrolled:
-                guard()
-                if not require_watch:
-                    require(eligible(), "Watch authorization changed.")
-            check_inputs()
-            with guidance._history(project, wait=False) as db:
-                if enrolled:
-                    _check_watch(db, goal, watch)
-                _check_pending(db, goal, slot, state)
-            if initiator is not None:
-                authorize()
-            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
-            _deadline(place)
+            try:
+                _send(info["Id"], guide["prompt"], release)
+            except direct.DirectRouteError:
+                if not issued:
+                    raise
+                # The send may already have reached this agent.
         except Exception:
+            if issued:
+                raise
             # No transport call has been made. Keep this exact ready seat.
-            # Death, timeout or ambiguity inside _send never enters this path.
             state.pop("recovery", None)
             attempt.pop("send_expiry")
             attempt.pop("ready_id")
             attempt["unissued"] = readiness
             _save(project, goal, state, "placing", watch=watch if enrolled else None)
             raise
-        try:
-            _send(info["Id"], guide["prompt"])
-        except direct.DirectRouteError:
-            pass  # The send may already have reached this agent.
         info, rows = _inspect(place, attempt, labels, title, owner)
         return _supervise(
             project,
