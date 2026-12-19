@@ -1174,9 +1174,13 @@ class ConfigRefusalRenderTests(PackCase):
                     Path(".pack/_docs/decisions") / path.name: path.read_bytes()
                     for path in (REPO_ROOT / "_docs" / "decisions").glob("*.md")
                 }
-                # Preserve the fixed skill and resource baseline. New decisions
-                # must ship in both trees without changing a magic file count.
-                expected_files = 51 + len(decisions)
+                # Verify the shared fleet modules by name and content in both trees.
+                fleet = Path("epic-orchestration/scripts/kontor_fleet")
+                fleet_files = {
+                    fleet / name: (REPO_ROOT / "workflow/skills" / fleet / name).read_bytes()
+                    for name in ("__init__.py", "direct.py", "release.py", "replica.py", "tracking.py")
+                }
+                expected_files = 51 + len(decisions) + len(fleet_files)
                 self.assertIn(
                     Path(".pack/_docs/decisions/2026-12-16-21-31-decision-delegation-and-governance.md"),
                     decisions,
@@ -1195,7 +1199,7 @@ class ConfigRefusalRenderTests(PackCase):
                     if path.is_file()
                 }
                 self.assertEqual(len(canonical_files), expected_files)
-                for relative, expected in decisions.items():
+                for relative, expected in (decisions | fleet_files).items():
                     with self.subTest(resource=str(relative)):
                         self.assertEqual(canonical_files[relative], expected)
                 for name in PUBLIC_DOCS:

@@ -897,15 +897,24 @@ prompts. A daemon older than ASMA-9561 refuses entry bytes that carry
 [the optional block](#the-optional-orchestration_surface-block)), and does
 not start on a folder whose `project.branch` carries `display_order`.
 
-**Prompts that stay in code.** These are not configurable, for the reasons
-given:
+**Checking a release.** Compare the active project revision with the intended
+source and check the binding for each affected Paseo project. A fleet refresh
+can select a folder without a prompt source. Bound launches still resolve
+the retained activation. Locate the approved source before updating it.
+An absent file alone says nothing about the active prompts. Verify governed
+projection and activation separately, then check each existing session's pin
+when it resumes.
 
-| Prompt | Why it stays in code |
+**Other prompt sources.** Keep project policy in project configuration.
+When changing a prompt, distinguish the content a project can select from
+the contract its consumer enforces.
+
+| Prompt | Current owner and reason |
 | --- | --- |
 | The saved-summary generator prompt | Code parses its output contract. |
 | The Kontor system-prompt line added by the plugin hook | It describes the plugin's own tool contract. |
 | Takeover binding context and prepared procedural brief | They are generated per takeover from verified records. |
-| Daemon role and application prompts | kontord owns them and versions them with its binary. |
+| Built-in daemon prompts | The binary versions its built-ins. Check the selected domain for projected role prompts as described above. |
 | `config/prompts/same-seat-recovery.md` and `config/prompts/seat-watchdog.md` | They are already files that their own consumers read. |
 
 ### The PR desk contract
@@ -913,8 +922,7 @@ given:
 `project.pr_desk` is the owning parameter block for the project's PR desk:
 
 - `command` is the command line that invokes the desk in the project checkout.
-  ASMA's is `python3 _tools/ai-orchestration/pr_desk.py`; a neutral project
-  supplies its own executable or script.
+  Each project supplies its own executable or script.
 - `settings` is a config-file reference to the pinned name
   `orchestration/pr-desk.yml`. It resolves from the selected config folder,
   stays inside it, and must exist.
