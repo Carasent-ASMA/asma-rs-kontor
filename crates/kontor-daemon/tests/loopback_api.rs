@@ -39432,6 +39432,1383 @@ fn admission_route_for_slot<'a>(
         .unwrap_or_else(|| panic!("the admission block names the {slot} slot: {routes:?}"))
 }
 
+async fn activate_formal_review_fixture(
+    world: &World,
+    orchestration: &str,
+    fleet: &str,
+    core_team: &str,
+    key: &str,
+    expect_formal: bool,
+) -> ContentHash {
+    let standing = kontor_fleet_activation::read_activation(world.directory.path()).unwrap();
+    let mut sources = serde_json::json!({
+        "orchestration": orchestration, "fleet": fleet, "core_team": core_team,
+    });
+    let preview = Call::post("/v1/fleet/bundle:preview", &sources)
+        .signed_as(world, "admin")
+        .send(world)
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    let preview = preview.json();
+    let manifest = &preview["manifest"];
+    assert_eq!(
+        manifest["sources"][kontor_fleet_activation::FORMAL_REVIEW_SOURCE].is_string(),
+        expect_formal,
+        "{manifest}"
+    );
+    sources["preview_hash"] = preview["preview_hash"].clone();
+    let publication = Call::post("/v1/fleet/bundle:publish", &sources)
+        .signed_as(world, "admin")
+        .with_key(format!("{key}-publish"))
+        .send(world)
+        .await;
+    assert_eq!(publication.status, 200, "{}", publication.body);
+    assert_eq!(&publication.json()["manifest"], manifest);
+    let activated = Call::post(
+        "/v1/fleet/bundle:activate",
+        &serde_json::json!({
+            "source_bundle_hash": manifest["source_bundle_hash"],
+            "expected_active": {
+                "policy_hash": standing.policy_hash,
+                "source_bundle_hash": standing.source_bundle_hash,
+            },
+        }),
+    )
+    .signed_as(world, "admin")
+    .with_key(format!("{key}-activate"))
+    .send(world)
+    .await;
+    assert_eq!(activated.status, 200, "{}", activated.body);
+    ContentHash::parse(manifest["source_bundle_hash"].as_str().unwrap()).unwrap()
+}
+
+fn formal_fixture_orchestration(world: &World) -> (String, String) {
+    let folder = world.directory.path().join("selected config with spaces");
+    let entry = std::fs::read_to_string(folder.join("orchestration/orchestration.yml")).unwrap();
+    let mut orchestration: serde_json::Value = serde_yaml_ng::from_str(&entry).unwrap();
+    let host = std::fs::read_to_string(folder.join("host.yml")).unwrap();
+    let host: serde_json::Value = serde_yaml_ng::from_str(&host).unwrap();
+    let pairs: BTreeSet<_> = host["provider_accounts"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|account| {
+            (
+                account["harness"].as_str().unwrap(),
+                account["provider"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(pairs.iter().any(|(_, provider)| *provider == "codex"));
+    assert!(pairs.iter().any(|(_, provider)| *provider == "opencode"));
+    orchestration["project"]["runtime"]["matrix"] = serde_json::json!(
+        pairs
+            .into_iter()
+            .map(|(harness, provider)| serde_json::json!({
+                "harness": harness, "provider": provider,
+            }))
+            .collect::<Vec<_>>()
+    );
+    let allowed = serde_yaml_ng::to_string(&orchestration).unwrap();
+    orchestration["project"]
+        .as_object_mut()
+        .unwrap()
+        .remove("runtime");
+    (allowed, serde_yaml_ng::to_string(&orchestration).unwrap())
+}
+
+fn write_exact_formal_fixture_preset(world: &World) -> (ContentHash, ContentHash) {
+    let path = world
+        .directory
+        .path()
+        .join("selected config with spaces/packs/committee-presets.yml");
+    let example: serde_json::Value =
+        serde_yaml_ng::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let example = kontor_profiles::pack::parse_consultation_presets(&example.to_string()).unwrap();
+    assert!(
+        example
+            .committee_templates
+            .iter()
+            .any(|template| { template.template_id.to_string().starts_with("019f0c00") })
+    );
+    assert!(
+        example
+            .committee_templates
+            .iter()
+            .all(|template| { template.template_id.to_string() != COMMITTEE_PRESET })
+    );
+
+    let preset = kontor_profiles::seeds::bundled_consultation_presets()
+        .unwrap()
+        .committee_templates
+        .into_iter()
+        .find(|template| template.template_id.to_string() == COMMITTEE_PRESET)
+        .expect("the same exact formal preset that the fixture installed");
+    assert_eq!(preset.version.get(), 1);
+    let definition_hash = preset.canonicalize().unwrap().hash().clone();
+    let source = serde_yaml_ng::to_string(&serde_json::json!({
+        "schema_version": 1,
+        "committee_templates": [preset],
+    }))
+    .unwrap();
+    std::fs::write(path, &source).unwrap();
+    (ContentHash::of(source.as_bytes()), definition_hash)
+}
+
+fn assert_formal_recovery_ordered_hash(
+    profile: &serde_json::Value,
+    field: &str,
+    other_field: &str,
+) {
+    let ordered = profile[field].as_array().unwrap();
+    let first = ordered.first().unwrap();
+    let subject = &profile["formal_review_position"]["subject"];
+    let issued = subject["ordered_profile_hash"].as_str().unwrap();
+    let hash = |field: &str, entries: &[serde_json::Value]| {
+        kontor_core::id::CanonicalDocument::from_value(&serde_json::json!({
+            "schema_version": 1,
+            (field): entries,
+        }))
+        .unwrap()
+        .hash()
+        .clone()
+    };
+
+    assert!(profile.get(other_field).is_none());
+    assert_eq!(issued, hash(field, ordered).as_str());
+    assert_ne!(issued, hash(other_field, ordered).as_str());
+    if let Some(index) = ordered.iter().position(|entry| entry != first) {
+        let mut reordered = ordered.clone();
+        reordered.swap(0, index);
+        assert_ne!(issued, hash(field, &reordered).as_str());
+    }
+    let mut repeated = ordered.clone();
+    repeated.push(first.clone());
+    assert_ne!(issued, hash(field, &repeated).as_str());
+    let mut malformed = ordered.clone();
+    malformed[0] = serde_json::Value::Null;
+    assert_ne!(issued, hash(field, &malformed).as_str());
+}
+
+fn formal_fixture_database(world: &World) -> rusqlite::Connection {
+    rusqlite::Connection::open(world.directory.path().join(kontor_daemon::DATABASE_FILE)).unwrap()
+}
+
+fn formal_fixture_recovery_counts(world: &World, binding: SeatBindingId) -> (i64, i64) {
+    let database = formal_fixture_database(world);
+    let attempts = database
+        .query_row(
+            "SELECT COUNT(*) FROM consultation_seat_recovery_attempts WHERE seat_binding_id = ?1",
+            [binding.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let receipts = database
+        .query_row("SELECT COUNT(*) FROM command_receipts", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    (attempts, receipts)
+}
+
+// Compare locally recorded observations in the fake-runtime fixture.
+fn formal_fixture_usage_rows(world: &World) -> Vec<Vec<rusqlite::types::Value>> {
+    let database = formal_fixture_database(world);
+    let mut statement = database
+        .prepare("SELECT * FROM provider_usage_observations")
+        .unwrap();
+    let columns = statement.column_count();
+    let rows = statement
+        .query_map([], |row| {
+            (0..columns)
+                .map(|column| row.get(column))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .unwrap();
+    rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+}
+
+fn formal_fixture_recovery_attempt(
+    world: &World,
+    project: &str,
+    run: &str,
+    native_id: &str,
+) -> kontor_core::repository::StoredConsultationRecoveryAttempt {
+    world.daemon.state().with_store(|store| {
+        store
+            .get_consultation_recovery_attempt(
+                project_id_of(project),
+                ConsultationRunId::Committee(kontor_core::id::CommitteeRunId::parse(run).unwrap()),
+                &RoleSlotId::parse("reviewer-a").unwrap(),
+                &ExternalId::parse(native_id).unwrap(),
+            )
+            .unwrap()
+            .unwrap()
+    })
+}
+
+async fn recover_formal_fixture_reviewer(
+    mut realm: ConsultationRealm,
+    run: &str,
+    reason: &str,
+    key: &str,
+) -> (ConsultationRealm, serde_json::Value, SeatBindingId) {
+    let world = &realm.world;
+    let project = &realm.project;
+    let read = committee_readback(world, project, run).await;
+    let reviewer = read["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seat| seat["role_slot_id"] == "reviewer-a")
+        .unwrap();
+    let binding = SeatBindingId::parse(reviewer["seat_binding_id"].as_str().unwrap()).unwrap();
+    let native_id = reviewer["observed_binding"]["native_id"].as_str().unwrap();
+    let generation = reviewer["occupancy_generation"].as_u64().unwrap();
+    let body = serde_json::json!({
+        "expected_revision": read["revision"],
+        "expected_native_id": native_id,
+        "reason": reason,
+        "recovery_profile": [],
+    });
+    let url = format!("/v1/projects/{project}/committee-runs/{run}/seats/{binding}/recover");
+    let before = world.fake.calls();
+    let (attempts_before, receipts_before) = formal_fixture_recovery_counts(world, binding);
+    let usage_before = formal_fixture_usage_rows(world);
+    let mut retry_body = body.clone();
+    let prepared = if reason == "provider_unavailable" {
+        let mut ambiguous = body.clone();
+        let route = serde_json::json!({
+            "provider": "codex-b",
+            "model": "gpt-5.6-terra",
+            "effort": "xhigh",
+        });
+        ambiguous["recovery_profile"] = serde_json::json!([route, route]);
+        let refused = Call::post(url.clone(), &ambiguous)
+            .signed_as(world, "admin")
+            .with_key(format!("{key}-ambiguous"))
+            .send(world)
+            .await;
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        assert_eq!(
+            refused.json()["rule"],
+            "formal review occurrence proof is stale or incomplete"
+        );
+        assert_eq!(world.fake.calls(), before);
+        assert_eq!(
+            formal_fixture_recovery_counts(world, binding),
+            (attempts_before, receipts_before)
+        );
+        assert_eq!(formal_fixture_usage_rows(world), usage_before);
+
+        formal_fixture_database(world)
+            .execute_batch(
+                "CREATE TRIGGER formal_fixture_interrupt_retirement
+                 BEFORE UPDATE OF state ON consultation_seat_recovery_attempts
+                 WHEN OLD.state = 'prepared' AND NEW.state = 'predecessor_retired'
+                 BEGIN SELECT RAISE(ABORT, 'injected retirement persistence interruption'); END;",
+            )
+            .unwrap();
+        let interrupted = Call::post(url.clone(), &body)
+            .signed_as(world, "admin")
+            .with_key(key)
+            .send(world)
+            .await;
+        formal_fixture_database(world)
+            .execute_batch("DROP TRIGGER formal_fixture_interrupt_retirement")
+            .unwrap();
+        assert_eq!(interrupted.status, 409, "{}", interrupted.body);
+        let interruption = interrupted.json();
+        assert_eq!(interruption["code"], "revision_conflict");
+        assert_eq!(interruption["subject"], "storage");
+        assert_eq!(
+            interruption["rule"],
+            "a uniqueness, check or immutability constraint refused the write"
+        );
+        assert!(interruption["current_revision"].is_null());
+        let attempt = formal_fixture_recovery_attempt(world, project, run, native_id);
+        assert_eq!(attempt.state, "prepared");
+        assert_eq!(attempt.seat_binding_id, binding);
+        assert_eq!(attempt.predecessor_native_id.as_str(), native_id);
+        assert_eq!(attempt.recovery_reason, reason);
+        assert_eq!(attempt.predecessor_occupancy_generation, generation);
+        assert_eq!(attempt.successor_occupancy_generation, generation + 1);
+        assert_eq!(
+            body["expected_revision"],
+            attempt.predecessor_run_revision.get()
+        );
+        assert_eq!(
+            attempt.prepared_run_revision.get(),
+            attempt.predecessor_run_revision.get() + 1
+        );
+        assert!(attempt.retired_at.is_none());
+        assert!(attempt.successor_native_identity.is_none());
+        assert_formal_recovery_ordered_hash(
+            &attempt.recovery_profile,
+            "ordered_rungs",
+            "ordered_routes",
+        );
+        assert_eq!(
+            &world.fake.calls()[before.len()..],
+            &[AdapterCall::RetireConsultation(binding)]
+        );
+        assert_eq!(
+            formal_fixture_recovery_counts(world, binding),
+            (attempts_before + 1, receipts_before)
+        );
+        assert_eq!(formal_fixture_usage_rows(world), usage_before);
+
+        realm.world = realm.world.restart_native_consultations().await;
+        let persisted = formal_fixture_recovery_attempt(&realm.world, project, run, native_id);
+        assert_eq!(persisted.state, "prepared");
+        assert_eq!(
+            persisted.predecessor_native_id,
+            attempt.predecessor_native_id
+        );
+        assert!(persisted.retired_at.is_none());
+        assert!(persisted.successor_native_identity.is_none());
+        assert_eq!(
+            persisted.recovery_profile_hash,
+            attempt.recovery_profile_hash
+        );
+        assert_eq!(persisted.request_intent_hash, attempt.request_intent_hash);
+        let current = committee_readback(&realm.world, project, run).await;
+        let revision = current["revision"].as_u64().unwrap();
+        assert!(revision >= persisted.prepared_run_revision.get());
+        retry_body["expected_revision"] = serde_json::json!(revision);
+        Some(attempt)
+    } else {
+        None
+    };
+
+    let world = &realm.world;
+    let recovered = Call::post(url.clone(), &retry_body)
+        .signed_as(world, "admin")
+        .with_key(key)
+        .send(world)
+        .await;
+    assert_eq!(recovered.status, 200, "{}", recovered.body);
+    let response = recovered.json();
+    assert_ne!(response["successor_native_id"], native_id);
+    let successor = response["committee"]["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seat| seat["role_slot_id"] == "reviewer-a")
+        .unwrap();
+    assert_eq!(successor["occupancy_generation"], generation + 1);
+    let after = world.fake.calls();
+    for effect in [
+        AdapterCall::RetireConsultation(binding),
+        AdapterCall::LaunchConsultation(binding),
+    ] {
+        assert_eq!(
+            after[before.len()..]
+                .iter()
+                .filter(|call| *call == &effect)
+                .count(),
+            1,
+            "{effect:?}"
+        );
+    }
+    assert_eq!(
+        formal_fixture_recovery_counts(world, binding),
+        (attempts_before + 1, receipts_before + 1)
+    );
+    assert_eq!(formal_fixture_usage_rows(world), usage_before);
+    let replay = Call::post(url, &retry_body)
+        .signed_as(world, "admin")
+        .with_key(key)
+        .send(world)
+        .await;
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    assert_eq!(
+        replay.json()["successor_native_id"],
+        response["successor_native_id"]
+    );
+    assert_eq!(world.fake.calls(), after);
+    assert_eq!(
+        formal_fixture_recovery_counts(world, binding),
+        (attempts_before + 1, receipts_before + 1)
+    );
+    assert_eq!(formal_fixture_usage_rows(world), usage_before);
+
+    let attempt = formal_fixture_recovery_attempt(world, project, run, native_id);
+    assert_eq!(attempt.state, "installed");
+    if let Some(prepared) = prepared {
+        assert_eq!(attempt.prepared_at, prepared.prepared_at);
+        assert_eq!(attempt.request_intent_hash, prepared.request_intent_hash);
+        assert_eq!(
+            attempt.recovery_profile_hash,
+            prepared.recovery_profile_hash
+        );
+        assert_eq!(attempt.recovery_profile, prepared.recovery_profile);
+    }
+    let receipt = attempt.recovery_profile;
+    let subject = &receipt["formal_review_position"]["subject"];
+    assert_eq!(subject["operation"], "recover_consultation_seat");
+    assert_eq!(subject["run"], run);
+    assert_eq!(subject["seat"], binding.to_string());
+    assert_eq!(subject["revision"], body["expected_revision"]);
+    assert_eq!(subject["generation"], generation + 1);
+    assert_eq!(subject["predecessor_native_id"], native_id);
+    assert_eq!(subject["input"], attempt.request_intent_hash.as_str());
+    assert_formal_recovery_ordered_hash(&receipt, "ordered_rungs", "ordered_routes");
+    (realm, receipt, binding)
+}
+
+fn record_formal_fixture_provider_headroom(world: &World, project: &str, provider: &str) {
+    use kontor_core::id::ProviderUsageObservationId;
+    use kontor_core::quota::{QuotaWindow, QuotaWindowKind};
+    use kontor_core::repository::{NewProviderUsageObservation, ProviderUsageObservation};
+    use kontor_core::spec::ProviderQuotaSource;
+
+    let project_id = project_id_of(project);
+    world.daemon.state().with_store(|store| {
+        let accounts = store.list_account_profiles(project_id).unwrap();
+        let mut selectable = accounts.iter().filter(|account| {
+            account.enabled
+                && kontor_accounts::selectable_providers(account)
+                    .unwrap()
+                    .iter()
+                    .any(|alias| alias == provider)
+        });
+        let account = selectable
+            .next()
+            .expect("one enabled account for the recovery alias");
+        assert!(
+            selectable.next().is_none(),
+            "ambiguous account for {provider}"
+        );
+
+        let previous = store
+            .list_provider_quota_states(project_id)
+            .unwrap()
+            .into_iter()
+            .find(|state| state.account_profile_id == account.id && state.provider == provider)
+            .expect("the fixture classified the exact recovery account");
+        assert_eq!(previous.state, ProviderQuotaKind::CannotReport);
+
+        let now = kontor_api::now();
+        let windows = vec![QuotaWindow {
+            kind: QuotaWindowKind::Weekly,
+            resets_at: now
+                .checked_add(jiff::SignedDuration::from_secs(3_600))
+                .unwrap(),
+            used_percent: 1,
+        }];
+        let evidence_hash =
+            ContentHash::of(format!("synthetic formal recovery report for {provider}").as_bytes());
+        let observation = ProviderUsageObservation {
+            id: ProviderUsageObservationId::generate(),
+            project_id,
+            account_profile_id: account.id,
+            provider: provider.to_owned(),
+            evidence_hash: evidence_hash.clone(),
+            state: ProviderQuotaKind::Available,
+            resets_at: None,
+            windows: windows.clone(),
+            observed_at: now,
+        };
+        store
+            .record_provider_usage_observation(&NewProviderUsageObservation {
+                observation: observation.clone(),
+                quota_state: Some(NewProviderQuotaState {
+                    project_id,
+                    account_profile_id: account.id,
+                    provider: provider.to_owned(),
+                    state: ProviderQuotaKind::Available,
+                    resets_at: None,
+                    windows,
+                    credit: None,
+                    evidence_hash,
+                    provenance: None,
+                    source: ProviderQuotaSource::ProviderReport,
+                    observed_at: now,
+                    expected_revision: previous.revision,
+                    updated_at: now,
+                }),
+                idempotency_key: None,
+                intent_hash: None,
+            })
+            .expect("record one matching synthetic observation and projection");
+        assert_eq!(
+            store
+                .latest_provider_usage_observation(project_id, account.id, provider)
+                .unwrap(),
+            Some(observation)
+        );
+    });
+}
+
+async fn reroute_formal_fixture_native_less(realm: &ConsultationRealm, issuer: &ContentHash) {
+    let world = &realm.world;
+    let project = &realm.project;
+    let slot = RoleSlotId::parse("reviewer-a").unwrap();
+    let invoke_key = "formal-qualified-native-less";
+    world.fake.refusing_launch_of(&slot);
+    let refused = invoke_fleet_committee(realm, "Native-less formal review", invoke_key).await;
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    let stuck = world.daemon.state().with_store(|store| {
+        store
+            .get_consultation_run_by_key(
+                project_id_of(project),
+                &IdempotencyKey::parse(invoke_key).unwrap(),
+            )
+            .unwrap()
+            .unwrap()
+    });
+    let ConsultationRunId::Committee(id) = stuck.id else {
+        panic!("expected a materializing Committee");
+    };
+    assert_eq!(stuck.state, ConsultationRunState::Materializing);
+    let read = committee_readback(world, project, &id.to_string()).await;
+    let reviewer = read["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seat| seat["role_slot_id"] == slot.as_str())
+        .unwrap();
+    assert!(reviewer["observed_binding"].is_null());
+    let binding = reviewer["seat_binding_id"].as_str().unwrap();
+    let url = format!(
+        "/v1/projects/{project}/committee-runs/{id}/seats/{binding}/reroute-unmaterialized"
+    );
+    let route = &reviewer["model_route"];
+    let provider = route["provider"].as_str().unwrap();
+    assert_eq!(provider, "codex-b");
+    assert_eq!(route["model"], "gpt-5.6-sol");
+    let alternate = read["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|seat| &seat["model_route"])
+        .find(|route| route["provider"] == "opencode-b")
+        .unwrap();
+    // The receipt hashes the request routes after DTO deserialization.
+    let alternate = serde_json::from_value::<kontor_api::applications::RuntimeModelRouteRequest>(
+        alternate.clone(),
+    )
+    .unwrap();
+    let replacement = serde_json::json!({
+        "provider": route["provider"],
+        "model": "gpt-5.6-terra",
+        "effort": "xhigh",
+    });
+    let body = serde_json::json!({
+        "expected_revision": read["revision"],
+        "expected_occupancy_generation": 1,
+        "expected_model_route": route,
+        "reason": "permission_mode_unsupported",
+        "recovery_profile": [replacement, alternate, alternate],
+    });
+    let before = world.fake.calls();
+    let seat_binding = SeatBindingId::parse(binding).unwrap();
+    let (attempts_before, receipts_before) = formal_fixture_recovery_counts(world, seat_binding);
+    let usage_without_report = formal_fixture_usage_rows(world);
+    let refused = Call::post(url.clone(), &body)
+        .signed_as(world, "admin")
+        .with_key("formal-qualified-native-less-no-report")
+        .send(world)
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.json()["code"], "placement_blocked");
+    assert_eq!(
+        refused.json()["rule"],
+        "no recovery route has fresh provider-reported admissibility for its exact governed account"
+    );
+    assert_eq!(world.fake.calls(), before);
+    assert_eq!(
+        formal_fixture_recovery_counts(world, seat_binding),
+        (attempts_before, receipts_before)
+    );
+    assert_eq!(formal_fixture_usage_rows(world), usage_without_report);
+
+    record_formal_fixture_provider_headroom(world, project, provider);
+    let usage_before = formal_fixture_usage_rows(world);
+    assert_eq!(usage_before.len(), usage_without_report.len() + 1);
+    let mut malformed = body.clone();
+    malformed["recovery_profile"][0] = serde_json::Value::Null;
+    let refused = Call::post(url.clone(), &malformed)
+        .signed_as(world, "admin")
+        .with_key("formal-qualified-native-less-malformed")
+        .send(world)
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["code"], "invalid_request");
+    assert_eq!(
+        refused.json()["rule"],
+        "the request body is valid JSON but does not match this route's schema"
+    );
+
+    let mut generic_alias = body.clone();
+    generic_alias["recovery_profile"][0]["provider"] = serde_json::json!("codex");
+    let refused = Call::post(url.clone(), &generic_alias)
+        .signed_as(world, "admin")
+        .with_key("formal-qualified-native-less-generic-alias")
+        .send(world)
+        .await;
+    assert_eq!(refused.status, 400, "{}", refused.body);
+    assert_eq!(refused.json()["code"], "invalid_request");
+    assert_eq!(
+        refused.json()["rule"],
+        "a materialization recovery profile must name exact catalogued governed aliases"
+    );
+    let mut ambiguous = body.clone();
+    ambiguous["recovery_profile"] =
+        serde_json::json!([body["recovery_profile"][0], body["recovery_profile"][0]]);
+    let refused = Call::post(url.clone(), &ambiguous)
+        .signed_as(world, "admin")
+        .with_key("formal-qualified-native-less-ambiguous")
+        .send(world)
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.json()["code"], "placement_blocked");
+    assert_eq!(
+        refused.json()["rule"],
+        "formal review occurrence proof is stale or incomplete"
+    );
+    assert_eq!(world.fake.calls(), before);
+    assert_eq!(
+        formal_fixture_recovery_counts(world, seat_binding),
+        (attempts_before, receipts_before)
+    );
+    assert_eq!(formal_fixture_usage_rows(world), usage_before);
+    let unchanged = committee_readback(world, project, &id.to_string()).await;
+    assert_eq!(unchanged["revision"], read["revision"]);
+    let applied = Call::post(url.clone(), &body)
+        .signed_as(world, "admin")
+        .with_key("formal-qualified-native-less-reroute")
+        .send(world)
+        .await;
+    assert_eq!(applied.status, 200, "{}", applied.body);
+    let applied = applied.json();
+    assert_eq!(applied["active_occupancy_generation"], 2);
+    assert_eq!(applied["active_model_route"]["provider"], provider);
+    assert_eq!(applied["active_model_route"]["model"], "gpt-5.6-terra");
+    assert_eq!(applied["active_model_route"]["effort"], "xhigh");
+    let replay = Call::post(url.clone(), &body)
+        .signed_as(world, "admin")
+        .with_key("formal-qualified-native-less-reroute")
+        .send(world)
+        .await;
+    assert_eq!(replay.status, 200, "{}", replay.body);
+    let replay = replay.json();
+    assert_eq!(replay["active_occupancy_generation"], 2);
+    assert_eq!(replay["active_model_route"], applied["active_model_route"]);
+
+    let mut reordered = body.clone();
+    reordered["recovery_profile"]
+        .as_array_mut()
+        .unwrap()
+        .swap(0, 1);
+    let refused = Call::post(url, &reordered)
+        .signed_as(world, "admin")
+        .with_key("formal-qualified-native-less-reroute")
+        .send(world)
+        .await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert_eq!(refused.json()["code"], "idempotency_conflict");
+    assert_eq!(world.fake.calls(), before);
+    assert_eq!(
+        formal_fixture_recovery_counts(world, seat_binding),
+        (attempts_before, receipts_before + 1)
+    );
+    assert_eq!(formal_fixture_usage_rows(world), usage_before);
+
+    let (profile, state) = world.daemon.state().with_store(|store| {
+        let project_id = project_id_of(project);
+        let seats = store
+            .list_consultation_seats(project_id, ConsultationRunId::Committee(id))
+            .unwrap();
+        let seat = seats.iter().find(|seat| seat.role_slot_id == slot).unwrap();
+        assert_eq!(seat.occupancy_generation, 2);
+        store
+            .get_consultation_generation_profile(project_id, seat)
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(state, "installed");
+    let profile: serde_json::Value = profile.deserialize().unwrap();
+    assert_eq!(profile["ordered_routes"], body["recovery_profile"]);
+    let proof = &profile["formal_review_position"];
+    assert_eq!(
+        proof["subject"]["operation"],
+        "reroute_unmaterialized_consultation_seat"
+    );
+    assert_eq!(proof["subject"]["run"], id.to_string());
+    assert_eq!(proof["subject"]["seat"], binding);
+    assert_eq!(proof["subject"]["revision"], body["expected_revision"]);
+    assert_eq!(proof["subject"]["generation"], 2);
+    assert_eq!(proof["position"]["issuer"], issuer.as_str());
+    assert_eq!(
+        proof["position"]["binding_key"],
+        committee_fleet_key("reviewer-a")
+    );
+    assert_eq!(proof["position"]["candidate"]["rung"]["provider"], provider);
+    assert_eq!(
+        proof["position"]["candidate"]["rung"]["model"],
+        "gpt-5.6-terra"
+    );
+    assert_eq!(proof["position"]["candidate"]["vendor"], "openai");
+    assert_eq!(proof["position"]["candidate"]["step"], 2);
+    assert_eq!(proof["position"]["candidate"]["sub_step"], 1);
+    assert_eq!(proof["position"]["declared_sub_step"], 1);
+    assert_eq!(proof["position"]["rank"], 3);
+    assert_eq!(proof["position"]["occurrence"], 3);
+    assert_formal_recovery_ordered_hash(&profile, "ordered_routes", "ordered_rungs");
+}
+
+async fn record_formal_fixture_findings(
+    realm: &ConsultationRealm,
+    run: &str,
+    verdict: &str,
+    key: &str,
+) {
+    let world = &realm.world;
+    let project = &realm.project;
+    let initial = committee_readback(world, project, run).await;
+    let mut revision = initial["revision"].clone();
+    let judge = initial["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seat| seat["role_slot_id"] == "judge")
+        .unwrap();
+    assert!(judge["observed_binding"].is_null());
+    for slot in ["reviewer-a", "reviewer-b", "judge"] {
+        let read = committee_readback(world, project, run).await;
+        let seat = read["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|seat| seat["role_slot_id"] == slot)
+            .unwrap();
+        assert!(seat["observed_binding"].is_object(), "{slot}: {seat}");
+        let binding = SeatBindingId::parse(seat["seat_binding_id"].as_str().unwrap()).unwrap();
+        let token = world
+            .daemon
+            .state()
+            .credentials()
+            .consultation_seat_credential_for_generation(
+                binding,
+                seat["occupancy_generation"].as_u64().unwrap(),
+            );
+        let body = serde_json::json!({
+            "round": 1,
+            "verdict": verdict,
+            "evidence_complete": true,
+            "rationale": "The independent fixture evidence was reviewed.",
+            "evidence_refs": [format!("evidence:{slot}")],
+            "expected_revision": revision,
+        });
+        let url = format!("/v1/projects/{project}/committee-runs/{run}/findings:record");
+        let recorded = Call::post(&url, &body)
+            .with_token(token.clone())
+            .with_key(format!("{key}-{slot}"))
+            .send(world)
+            .await;
+        assert_eq!(recorded.status, 200, "{}", recorded.body);
+        revision = recorded.json()["receipt"]["revision"].clone();
+        let before_replay = world.fake.calls();
+        let replay = Call::post(&url, &body)
+            .with_token(token)
+            .with_key(format!("{key}-{slot}"))
+            .send(world)
+            .await;
+        assert_eq!(replay.status, 200, "{}", replay.body);
+        assert_eq!(world.fake.calls(), before_replay);
+    }
+    let read = committee_readback(world, project, run).await;
+    let findings = read["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 3);
+    for slot in ["reviewer-a", "reviewer-b", "judge"] {
+        let finding = findings
+            .iter()
+            .find(|finding| finding["role_slot_id"] == slot)
+            .unwrap();
+        assert_eq!(finding["verdict"], verdict, "{finding}");
+    }
+    let mut settlement = serde_json::json!({"expected_revision": revision});
+    if verdict == "non_compliant" {
+        settlement["recommendation"] = serde_json::json!("Correct the independent finding.");
+        settlement["tried_path"] =
+            serde_json::json!("The fixture evidence was reviewed by all seats.");
+    }
+    let settled = Call::post(
+        format!("/v1/projects/{project}/committee-runs/{run}/settle"),
+        &settlement,
+    )
+    .signed_as(world, "operator")
+    .with_key(format!("{key}-settle"))
+    .send(world)
+    .await;
+    assert_eq!(settled.status, 200, "{}", settled.body);
+}
+#[tokio::test]
+async fn governed_formal_admission_uses_the_selected_preset_occurrence() {
+    exercise_governed_formal_review(false).await;
+}
+
+#[tokio::test]
+async fn governed_native_less_formal_recovery_reaches_the_receipt_guard() {
+    exercise_governed_formal_review(true).await;
+}
+
+async fn exercise_governed_formal_review(native_less: bool) {
+    for (second_case, expected) in [
+        (
+            false,
+            [
+                ("openai", 1, 1, 1),
+                ("anthropic", 1, 1, 1),
+                ("deepseek", 3, 1, 3),
+            ],
+        ),
+        (
+            true,
+            [
+                ("openai", 1, 1, 1),
+                ("deepseek", 4, 1, 3),
+                ("zhipu", 1, 1, 1),
+            ],
+        ),
+    ] {
+        let (reviewer_b, judge, unavailable) = if second_case {
+            (
+                "[ [sol@xhigh], [opus@xhigh], [grok@xhigh], [deepseek] ]",
+                "[[glm]]",
+                "[claude, cursor]",
+            )
+        } else {
+            (
+                "[[opus@xhigh]]",
+                "[ [opus@xhigh], [grok@xhigh], [deepseek] ]",
+                "[cursor]",
+            )
+        };
+        let mut policy: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&permitted_family_fleet_yaml(&[
+                (&committee_fleet_key("reviewer-a"), "formal-a"),
+                (&committee_fleet_key("reviewer-b"), "formal-b"),
+                (&committee_fleet_key("judge"), "formal-judge"),
+            ]))
+            .unwrap();
+        policy["models"]["glm"]["id"] = serde_yaml_ng::to_value("z-ai/glm-5.3-flash").unwrap();
+        policy["domains"]["cursor"] =
+            serde_yaml_ng::from_str("{provider: cursor, accounts: [cursor]}").unwrap();
+        policy["models"]["grok"] = serde_yaml_ng::from_str(
+            "{domain: cursor, id: grok-4.7, vendor: xai, efforts: [xhigh]}",
+        )
+        .unwrap();
+        policy["models"]["terra"] = serde_yaml_ng::to_value(serde_json::json!({
+            "domain": "codex",
+            "id": "gpt-5.6-terra",
+            "vendor": "openai",
+            "efforts": ["xhigh"],
+        }))
+        .unwrap();
+        policy["domains"]["review-router"] =
+            serde_yaml_ng::from_str("{provider: opencode, accounts: [opencode-openrouter]}")
+                .unwrap();
+        policy["models"]["review-free"] = serde_yaml_ng::from_str(
+            "{domain: review-router, id: 'openrouter/example/review:free', vendor: deepseek, permission_eligible: true}",
+        ).unwrap();
+        policy["models"]["review-paid"] = serde_yaml_ng::from_str(
+            "{domain: review-router, id: 'OpEnRoUtEr/example/review', vendor: deepseek, permission_eligible: true}",
+        ).unwrap();
+        for model in ["review-free", "review-paid"] {
+            policy["consultation_permissions"].as_sequence_mut().unwrap().push(
+                serde_yaml_ng::to_value(serde_json::json!({
+                    "account": "opencode-openrouter", "model": model, "effort": null, "mode": "plan",
+                })).unwrap()
+            );
+        }
+        policy["chains"]["formal-a"] =
+            serde_yaml_ng::from_str("[[sol@xhigh], [deepseek]]").unwrap();
+        policy["chains"]["formal-terra"] = serde_yaml_ng::from_str("[[terra@xhigh]]").unwrap();
+        policy["chains"]["formal-b"] = serde_yaml_ng::from_str(reviewer_b).unwrap();
+        policy["chains"]["formal-judge"] = serde_yaml_ng::from_str(judge).unwrap();
+        policy["unavailable"] =
+            serde_yaml_ng::from_str(&format!("{{domains: {unavailable}}}")).unwrap();
+        // Bootstrap groups the two models so each generated Codex account
+        // serves both of them before the control seats materialize.
+        let mut catalog = policy.clone();
+        catalog["bindings"] = serde_yaml_ng::Value::Mapping(Default::default());
+        catalog["unavailable"] = serde_yaml_ng::Value::Mapping(Default::default());
+
+        if native_less {
+            let mut terra_domain = policy["domains"]["codex"].clone();
+            terra_domain["model_prefix"] = serde_yaml_ng::to_value("gpt-5.6-terra").unwrap();
+            policy["domains"]["codex"]["model_prefix"] =
+                serde_yaml_ng::to_value("gpt-5.6-sol").unwrap();
+            policy["domains"]["codex-terra"] = terra_domain;
+            policy["models"]["terra"]["domain"] = serde_yaml_ng::to_value("codex-terra").unwrap();
+        }
+        let fleet = serde_yaml_ng::to_string(&policy).unwrap();
+        assert!(kontor_fleet::FleetSnapshot::parse_policy(&fleet).is_ok());
+        let mut realm = consultation_realm_with_catalog(
+            if second_case {
+                "/tmp/kontor-formal-reviewer-four"
+            } else {
+                "/tmp/kontor-formal-judge-three"
+            },
+            &[
+                ("OpenCode A", "opencode-a"),
+                ("OpenCode B", "opencode-b"),
+                ("OpenRouter fixture", "opencode-openrouter"),
+            ],
+            &serde_yaml_ng::to_string(&catalog).unwrap(),
+        )
+        .await;
+        if native_less {
+            let path = realm
+                .world
+                .directory
+                .path()
+                .join("selected config with spaces/host.yml");
+            let mut host: serde_json::Value =
+                serde_yaml_ng::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let slots = serde_json::json!(["codex-b", "codex"]);
+            let serves = serde_json::json!({
+                "sol": "gpt-5.6-sol",
+                "terra": "gpt-5.6-terra",
+            });
+            assert_eq!(host["routes"]["codex"], slots);
+            for slot in ["codex-b", "codex"] {
+                assert_eq!(host["provider_accounts"][slot]["serves"], serves, "{slot}");
+            }
+            assert!(host["routes"].get("codex-terra").is_none());
+            // Expose the same fixture accounts to the second domain while
+            // retaining the generated model mappings and runtime identities.
+            host["routes"]["codex-terra"] = slots.clone();
+            std::fs::write(&path, serde_yaml_ng::to_string(&host).unwrap()).unwrap();
+            realm.world = realm.world.restart_native_consultations().await;
+
+            let installed: serde_json::Value =
+                serde_yaml_ng::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for domain in ["codex", "codex-terra"] {
+                assert_eq!(installed["routes"][domain], slots, "{domain}");
+            }
+            for slot in ["codex-b", "codex"] {
+                assert_eq!(
+                    installed["provider_accounts"][slot]["serves"], serves,
+                    "{slot}"
+                );
+            }
+        }
+        let world = &realm.world;
+        let standing = kontor_fleet_activation::load(world.directory.path()).unwrap();
+        let standing_bundle = standing.bundle.as_ref().unwrap();
+        let roster: serde_json::Value = standing_bundle.roster.deserialize().unwrap();
+        let revision: kontor_teams::CoreTeamRevision =
+            serde_json::from_value(roster["value"].clone()).unwrap();
+        let core_team = core_team_source_for_revision(
+            revision.version,
+            standing_bundle.manifest.role_catalog.clone(),
+            &revision.seats,
+        );
+        let (orchestration, missing_matrix) = formal_fixture_orchestration(world);
+        // Restrict A only in this negative control. Otherwise the allocator can
+        // legally backtrack to DeepSeek/Sol/GLM without using a deep position.
+        let mut example_policy = policy.clone();
+        example_policy["chains"]["formal-a"] = serde_yaml_ng::from_str("[[sol@xhigh]]").unwrap();
+        activate_formal_review_fixture(
+            world,
+            &orchestration,
+            &serde_yaml_ng::to_string(&example_policy).unwrap(),
+            &core_team,
+            "example-preset",
+            false,
+        )
+        .await;
+        assert!(
+            kontor_fleet_activation::load(world.directory.path())
+                .unwrap()
+                .formal_review()
+                .is_none()
+        );
+        let before = world.fake.calls();
+        let example = invoke_fleet_committee(
+            &realm,
+            "Example preset cannot qualify the formal chain",
+            "formal-example",
+        )
+        .await;
+        assert_eq!(example.status, 409, "{}", example.body);
+        assert_eq!(world.fake.calls(), before);
+
+        let (preset_source_hash, definition_hash) = write_exact_formal_fixture_preset(world);
+        realm.world = realm.world.restart_native_consultations().await;
+        let world = &realm.world;
+        activate_formal_review_fixture(
+            world,
+            &missing_matrix,
+            &fleet,
+            &core_team,
+            "formal-missing-matrix",
+            true,
+        )
+        .await;
+        let calls_before = world.fake.calls();
+        let refusal = invoke_fleet_committee(
+            &realm,
+            "Formal missing runtime matrix",
+            "formal-missing-matrix",
+        )
+        .await;
+        assert_eq!(refusal.status, 409, "{}", refusal.body);
+        assert_eq!(refusal.json()["rule"], "runtime_pair_not_allowed");
+        assert_eq!(world.fake.calls(), calls_before);
+
+        let issuer = activate_formal_review_fixture(
+            world,
+            &orchestration,
+            &fleet,
+            &core_team,
+            "formal-qualified",
+            true,
+        )
+        .await;
+        let active = kontor_fleet_activation::load(world.directory.path()).unwrap();
+        assert_eq!(active.record.source_bundle_hash.as_ref(), Some(&issuer));
+        assert!(active.formal_review().is_some());
+        let manifest = &active.bundle.as_ref().unwrap().manifest;
+        assert_eq!(
+            manifest.sources.get("packs/committee-presets.yml"),
+            Some(&preset_source_hash)
+        );
+        if native_less {
+            let mut native_less_policy = policy.clone();
+            native_less_policy["chains"]["formal-a"] =
+                serde_yaml_ng::from_str("[[sol@xhigh], [terra@xhigh], [deepseek]]").unwrap();
+            let native_less_fleet = serde_yaml_ng::to_string(&native_less_policy).unwrap();
+            kontor_fleet::FleetSnapshot::parse_policy(&native_less_fleet)
+                .expect("the native-less chain has three distinct domains");
+            let native_less_issuer = activate_formal_review_fixture(
+                world,
+                &orchestration,
+                &native_less_fleet,
+                &core_team,
+                "formal-native-less-start",
+                true,
+            )
+            .await;
+            reroute_formal_fixture_native_less(&realm, &native_less_issuer).await;
+            continue;
+        }
+
+        let proof_source = manifest.sources[kontor_fleet_activation::FORMAL_REVIEW_SOURCE].clone();
+        let project = &realm.project;
+        let epic = &realm.epic;
+        let read = Call::get(format!("/v1/projects/{project}/epics/{epic}"))
+            .signed_as(world, "observer")
+            .send(world)
+            .await;
+        assert_eq!(read.status, 200, "{}", read.body);
+        let before = world.fake.calls();
+        let claimed = Call::post(
+            format!("/v1/projects/{project}/epics/{epic}/committee-runs:invoke"),
+            &serde_json::json!({
+                "profile": {"id": COMMITTEE_PRESET, "version": 1},
+                "topic": "Unsupported allowance claim",
+                "question": "Does the evidence hold?",
+                "caller_seat_binding_id": realm.caller,
+                "expected_revision": read.json()["revision"],
+                "initial_recovery_profiles": [{
+                    "role_slot_id": "judge",
+                    "ordered_routes": [],
+                    "fallback_evidence": {"schema_version": 1, "unavailable": true, "coverage": "exhausted"},
+                }],
+            }),
+        ).signed_as(world, "admin").with_key("formal-unsupported-allowance").send(world).await;
+        assert_eq!(claimed.status, 400, "{}", claimed.body);
+        let rejection = claimed.json();
+        assert_eq!(rejection["code"], "invalid_request");
+        assert_eq!(
+            rejection["rule"],
+            "the request body is valid JSON but does not match this route's schema"
+        );
+        for field_or_value in [
+            "fallback_evidence",
+            "schema_version",
+            "unavailable",
+            "exhausted",
+        ] {
+            assert!(
+                !claimed.body.contains(field_or_value),
+                "the schema rejection echoed the unsupported evidence"
+            );
+        }
+        assert_eq!(world.fake.calls(), before);
+        let invoked =
+            invoke_fleet_committee(&realm, "Formal qualified allocation", "formal-qualified").await;
+        assert_eq!(invoked.status, 200, "{}", invoked.body);
+        let issued = invoked.json();
+        let id =
+            kontor_core::id::CommitteeRunId::parse(issued["committee_run_id"].as_str().unwrap())
+                .unwrap();
+        let context =
+            frozen_consultation_context(world, &realm.project, ConsultationRunId::Committee(id));
+        let routes = context["admission"]["routes"].as_array().unwrap();
+        for (slot, (vendor, step, sub_step, rank)) in ["reviewer-a", "reviewer-b", "judge"]
+            .into_iter()
+            .zip(expected)
+        {
+            let route = admission_route_for_slot(routes, slot);
+            let proof = &route["formal_review_position"];
+            assert_eq!(proof["position"]["issuer"], issuer.as_str());
+            assert_eq!(
+                proof["position"]["definition_hash"],
+                definition_hash.as_str()
+            );
+            assert_eq!(
+                proof["position"]["definition_hash"],
+                context["template_hash"]
+            );
+            let filtered_rank = proof["subject"]["filtered_rank"].as_u64().unwrap();
+            assert!(
+                (1..=u64::from(rank as u32)).contains(&filtered_rank),
+                "{proof}"
+            );
+            assert!(proof["subject"]["headroom_basis_account_id"].is_string());
+            let occurrence = match (second_case, slot) {
+                (true, "reviewer-b") => 6,
+                (false, "judge") => 4,
+                _ => rank,
+            };
+            assert_eq!(proof["position"]["occurrence"], occurrence);
+            assert_eq!(proof["position"]["declared_sub_step"], sub_step);
+            assert_eq!(proof["position"]["binding_key"], committee_fleet_key(slot));
+            assert_eq!(proof["position"]["rank"], rank);
+            assert_eq!(proof["subject"]["generation"], 1);
+            assert_eq!(route["rank"], rank);
+            assert_eq!(route["fleet_provenance"]["step"], step);
+            assert_eq!(route["fleet_provenance"]["sub_step"], sub_step);
+            assert_eq!(route["fleet_provenance"]["vendor"], vendor);
+        }
+        let run = id.to_string();
+        let before_replay = world.fake.calls();
+        let replay =
+            invoke_fleet_committee(&realm, "Formal qualified allocation", "formal-qualified").await;
+        assert_eq!(replay.status, 200, "{}", replay.body);
+        assert_eq!(
+            replay.json()["committee_run_id"],
+            issued["committee_run_id"]
+        );
+        let duplicate = invoke_fleet_committee(
+            &realm,
+            "Formal qualified allocation",
+            "formal-qualified-duplicate",
+        )
+        .await;
+        assert_eq!(duplicate.status, 409, "{}", duplicate.body);
+        assert_eq!(world.fake.calls(), before_replay);
+
+        let originally_admitted =
+            admission_route_for_slot(routes, "reviewer-a")["formal_review_position"]["position"]
+                .clone();
+        let (recovered_realm, same, _) = recover_formal_fixture_reviewer(
+            realm,
+            &run,
+            "credential_propagation",
+            "formal-same-occurrence",
+        )
+        .await;
+        realm = recovered_realm;
+        assert_eq!(
+            same["formal_review_position"]["position"],
+            originally_admitted
+        );
+        assert_eq!(same["formal_review_position"]["subject"]["generation"], 2);
+
+        let world = &realm.world;
+        let mut replacement = policy.clone();
+        replacement["bindings"][committee_fleet_key("reviewer-a").as_str()] =
+            serde_yaml_ng::to_value("formal-terra").unwrap();
+        let replacement = serde_yaml_ng::to_string(&replacement).unwrap();
+        let successor_issuer = activate_formal_review_fixture(
+            world,
+            &orchestration,
+            &replacement,
+            &core_team,
+            "formal-replacement-bundle",
+            true,
+        )
+        .await;
+        assert_ne!(successor_issuer, issuer);
+        realm.world = realm.world.restart_native_consultations().await;
+        let world = &realm.world;
+        let profile_path =
+            kontor_fleet_activation::routes::source_path(world.directory.path(), &proof_source);
+        let valid_profile = std::fs::read(&profile_path).unwrap();
+        std::fs::write(&profile_path, b"{}").unwrap();
+        let snapshot = committee_readback(world, &realm.project, &run).await;
+        let reviewer = snapshot["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|seat| seat["role_slot_id"] == "reviewer-a")
+            .unwrap();
+        let binding = reviewer["seat_binding_id"].as_str().unwrap();
+        let before = world.fake.calls();
+        let seat_binding = SeatBindingId::parse(binding).unwrap();
+        let counts_before = formal_fixture_recovery_counts(world, seat_binding);
+        let usage_before = formal_fixture_usage_rows(world);
+        let stale = Call::post(
+            format!(
+                "/v1/projects/{}/committee-runs/{run}/seats/{binding}/recover",
+                realm.project
+            ),
+            &serde_json::json!({
+                "expected_revision": snapshot["revision"],
+                "expected_native_id": reviewer["observed_binding"]["native_id"],
+                "reason": "provider_unavailable",
+                "recovery_profile": [],
+            }),
+        )
+        .signed_as(world, "admin")
+        .with_key("formal-stale-peer")
+        .send(world)
+        .await;
+        std::fs::write(&profile_path, valid_profile).unwrap();
+        assert_eq!(stale.status, 409, "{}", stale.body);
+        assert!(
+            stale
+                .body
+                .contains("formal review occurrence proof is stale"),
+            "{}",
+            stale.body
+        );
+        assert_eq!(world.fake.calls(), before);
+        assert_eq!(
+            formal_fixture_recovery_counts(world, seat_binding),
+            counts_before
+        );
+        assert_eq!(formal_fixture_usage_rows(world), usage_before);
+        let current = committee_readback(world, &realm.project, &run).await;
+        assert_eq!(current["revision"], snapshot["revision"]);
+
+        let (recovered_realm, recovery, _) = recover_formal_fixture_reviewer(
+            realm,
+            &run,
+            "provider_unavailable",
+            "formal-different-occurrence",
+        )
+        .await;
+        realm = recovered_realm;
+        let proof = &recovery["formal_review_position"];
+        assert_eq!(proof["position"]["issuer"], successor_issuer.as_str());
+        assert_eq!(
+            proof["position"]["candidate"]["rung"]["model"],
+            "gpt-5.6-terra"
+        );
+        assert_eq!(proof["subject"]["generation"], 3);
+        assert_eq!(recovery["consultation_route_source"], "fleet_configuration");
+        let selected = &proof["position"]["candidate"]["rung"];
+        assert!(
+            recovery["ordered_rungs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| *entry == selected)
+                .count()
+                > 1,
+            "account expansion must repeat the selected projection"
+        );
+        let world = &realm.world;
+        let active = kontor_fleet_activation::load(world.directory.path()).unwrap();
+        let selected = serde_json::from_value(selected.clone()).unwrap();
+        let position = active
+            .formal_review()
+            .unwrap()
+            .unique_position(
+                "reviewer-a",
+                kontor_fleet::AllocationRole::Reviewer,
+                &selected,
+            )
+            .unwrap();
+        assert_eq!(proof["position"], serde_json::to_value(position).unwrap());
+        record_formal_fixture_findings(&realm, &run, "compliant", "formal-compliant").await;
+
+        activate_formal_review_fixture(
+            world,
+            &orchestration,
+            &fleet,
+            &core_team,
+            "formal-initial-again",
+            true,
+        )
+        .await;
+        let opposite =
+            invoke_fleet_committee(&realm, "Formal independent refusal", "formal-non-compliant")
+                .await;
+        assert_eq!(opposite.status, 200, "{}", opposite.body);
+        let opposite = opposite.json();
+        let opposite_run = opposite["committee_run_id"].as_str().unwrap();
+        record_formal_fixture_findings(
+            &realm,
+            opposite_run,
+            "non_compliant",
+            "formal-non-compliant",
+        )
+        .await;
+
+        let tail_chain = if second_case {
+            "formal-b"
+        } else {
+            "formal-judge"
+        };
+        for (model, label) in [("review-free", "free"), ("review-paid", "paid")] {
+            let mut with_tail = policy.clone();
+            with_tail["chains"][tail_chain]
+                .as_sequence_mut()
+                .unwrap()
+                .push(serde_yaml_ng::to_value([model]).unwrap());
+            let with_eligible = serde_yaml_ng::to_string(&with_tail).unwrap();
+            activate_formal_review_fixture(
+                world,
+                &orchestration,
+                &with_eligible,
+                &core_team,
+                &format!("formal-{label}-tail"),
+                true,
+            )
+            .await;
+            let earlier = invoke_fleet_committee(
+                &realm,
+                &format!("Earlier eligible with {label} tail"),
+                &format!("formal-{label}-earlier"),
+            )
+            .await;
+            assert_eq!(earlier.status, 200, "{}", earlier.body);
+
+            with_tail["unavailable"]["domains"]
+                .as_sequence_mut()
+                .unwrap()
+                .push(serde_yaml_ng::to_value("opencode-b").unwrap());
+            let held = serde_yaml_ng::to_string(&with_tail).unwrap();
+            activate_formal_review_fixture(
+                world,
+                &orchestration,
+                &held,
+                &core_team,
+                &format!("formal-{label}-held"),
+                true,
+            )
+            .await;
+            let before = world.fake.calls();
+            let refused = invoke_fleet_committee(
+                &realm,
+                &format!("Earlier unavailable with {label} tail"),
+                &format!("formal-{label}-blocked"),
+            )
+            .await;
+            assert_eq!(refused.status, 409, "{}", refused.body);
+            assert_eq!(world.fake.calls(), before);
+        }
+    }
+}
 /// LF-04: with the fleet bound, the first reviewer keeps step 1 and the second
 /// descends its own chain until it reaches a vendor its peer does not hold.
 #[tokio::test]
@@ -39598,10 +40975,22 @@ async fn a_fleet_bound_committee_seats_reviewers_on_different_vendors() {
     // vendors (`zhipu` for GLM, `deepseek` for DeepSeek). Independence must be
     // decided by the vendor the fleet lists; a key that collapses to the family
     // seats the second reviewer on its step 2 instead of letting it keep step 1.
+    let non_free_glm = "z-ai/glm-5.3-flash";
+    let catalog = committee_family_fleet_yaml(&[])
+        .replace("openrouter/z-ai/glm-5.3-flash", non_free_glm)
+        .replace("bindings:\n", "bindings: {}\n");
+    let realm = consultation_realm_with_catalog(
+        "/tmp/kontor-lf04-vendor-family-distinction",
+        &[("OpenCode A", "opencode-a"), ("OpenCode B", "opencode-b")],
+        &catalog,
+    )
+    .await;
+    let world = &realm.world;
     let fleet = permitted_family_fleet_yaml(&[
         (&committee_fleet_key("reviewer-a"), "opencode-a-then-codex"),
         (&committee_fleet_key("reviewer-b"), "opencode-b-then-claude"),
-    ]);
+    ])
+    .replace("openrouter/z-ai/glm-5.3-flash", non_free_glm);
     activate_through_the_registry(world, &fleet, "permission-family-fixture").await;
     let fleet_hash = ContentHash::of(fleet.as_bytes());
     let invoked = invoke_fleet_committee(
@@ -39635,7 +41024,7 @@ async fn a_fleet_bound_committee_seats_reviewers_on_different_vendors() {
         reviewer_a
     );
     assert_eq!(
-        reviewer_a["model_route"]["model"], "openrouter/z-ai/glm-5.3-flash",
+        reviewer_a["model_route"]["model"], non_free_glm,
         "{}",
         reviewer_a
     );
