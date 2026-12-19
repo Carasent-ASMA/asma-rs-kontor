@@ -178,6 +178,7 @@ class Job:
     daemon: Path | None
     state_root: Path | None
     port: int | None
+    guarded: tuple[str, ...] = ()
 
     @property
     def service(self) -> str:
@@ -196,6 +197,7 @@ def resolve_job(
     production_deploy: str | None,
     host: Host,
     command: str,
+    guarded: tuple[str, ...] = (),
 ) -> Job:
     """The target guard: name the job, or refuse before any process starts."""
     if not LABEL_PATTERN.fullmatch(label):
@@ -235,12 +237,20 @@ def resolve_job(
             f"--production-deploy declares a production deploy, but {label} is not "
             f"{PRODUCTION_LABEL}",
         )
+    if guarded and (
+        command != "replace" or label != PRODUCTION_LABEL or domain_uid != host.uid
+    ):
+        raise Refused("guard_scope", "only the owning user's declared production replace")
     if plist is None:
         if command != "bootout":
             raise Refused("plist_required", f"{command} needs --plist")
         return Job(label, domain, None, None, None, None)
     try:
         data, document = _read_plist(plist)
+        if guarded:
+            target = verify_guarded_target(host, plist, guarded)
+            assert target.port is not None
+            return Job(label, domain, None, target.daemon, target.state_root, target.port, guarded)
         daemon, state_root, port = _program(document, plist)
     except Refused:
         if command == "bootout":
@@ -357,7 +367,9 @@ def _recorded_production_target(home: Path) -> ProductionTarget | None:
     return ProductionTarget(Path(daemon), Path(state_root), port_value)
 
 
-def _loaded_production_target(host: Host, domain_uid: int) -> ProductionTarget | None:
+def _loaded_production_target(
+    host: Host, domain_uid: int, guarded_arguments: list[str] | None = None
+) -> ProductionTarget | None:
     service = f"gui/{domain_uid}/{PRODUCTION_LABEL}"
     try:
         result = host.run(["launchctl", "print", service])
@@ -391,8 +403,16 @@ def _loaded_production_target(host: Host, domain_uid: int) -> ProductionTarget |
             in_arguments = True
         elif line.startswith("working directory = "):
             working_directory = line.split("=", 1)[1].strip().strip('"')
-    if not arguments:
+    if not arguments or in_arguments:
         raise unreadable()
+    if guarded_arguments is not None:
+        programs = [line.strip().removeprefix("program = ") for line in result.stdout.splitlines()
+                    if line.strip().startswith("program = ")]
+        if (programs != [guarded_arguments[0]] or arguments != guarded_arguments
+                or working_directory is not None
+                or result.stdout.count("arguments = {") != 1):
+            raise unreadable()
+        return _guarded_command(arguments)
     daemon = Path(arguments[0])
     state_root = _option(arguments, "--state-root")
     if not daemon.is_absolute() or daemon.name != "kontor-daemon" or state_root is None:
@@ -406,6 +426,56 @@ def _loaded_production_target(host: Host, domain_uid: int) -> ProductionTarget |
     port = _option(arguments, "--port")
     port_value = int(port) if port is not None and port.isdigit() else None
     return ProductionTarget(daemon, state_root_path, port_value)
+
+
+def _guarded_command(arguments: list[str]) -> ProductionTarget:
+    """Parse only the pinned volume guard contract, never search argv for a daemon."""
+    try:
+        interpreter, flags, guard, verb, raw, daemon, root_opt, root, port_opt, port, cfg_opt, cfg = arguments
+        settings = json.loads(raw)
+        if not (
+            Path(interpreter).name == "python3" and flags == "-IBS"
+            and Path(guard).name == "require.py" and verb == "start"
+            and isinstance(settings, dict) and settings.get("job") == PRODUCTION_LABEL
+            and isinstance(settings.get("uuid"), str) and settings["uuid"]
+            and isinstance(settings.get("folders"), list) and settings["folders"]
+            and all(isinstance(folder, str) and folder and not Path(folder).is_absolute()
+                    and ".." not in Path(folder).parts for folder in settings["folders"])
+            and all(Path(path).is_absolute() for path in
+                    (interpreter, guard, settings["mount"], settings["cwd"], daemon, root, cfg))
+            and Path(daemon).name == "kontor-daemon"
+            and (root_opt, port_opt, cfg_opt) == ("--state-root", "--port", "--config-dir")
+            and port.isascii() and port.isdigit() and 0 < int(port) <= 65535
+        ):
+            raise ValueError
+    except (TypeError, ValueError, KeyError, AttributeError) as error:
+        raise Refused("guard_command", "unsupported guarded launch contract") from error
+    return ProductionTarget(Path(daemon), Path(root), int(port))
+
+
+def verify_guarded_target(host: Host, plist: Path, pins: tuple[str, ...]) -> ProductionTarget:
+    """Require independent release digests, a matching loaded job and the guard's own check."""
+    data, document = _read_plist(plist)
+    arguments = document.get("ProgramArguments")
+    if (len(pins) != 4 or hashlib.sha256(data).hexdigest() != pins[0]
+            or document.get("Label") != PRODUCTION_LABEL
+            or set(document) - {"Label", "ProgramArguments", "RunAtLoad", "KeepAlive",
+                                "ProcessType", "ThrottleInterval"}
+            or document.get("KeepAlive") != {"SuccessfulExit": False}
+            or not isinstance(arguments, list) or not all(isinstance(a, str) for a in arguments)):
+        raise Refused("guard_definition", "guarded job does not match the approved definition")
+    target = _guarded_command(arguments)
+    try:
+        if (tuple(digest(Path(path)) for path in (arguments[0], arguments[2], target.daemon)) != pins[1:]
+                or _recorded_production_target(host.home) != target
+                or _loaded_production_target(host, host.uid, arguments) != target):
+            raise Refused("guard_identity", "installed, recorded and loaded targets must agree")
+        probe = host.run([*arguments[:3], "check", *arguments[4:]])
+        if probe.returncode or not probe.stdout.startswith(f"PASS {PRODUCTION_LABEL} "):
+            raise Refused("guard_unavailable", "volume guard did not confirm the target")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused("guard_unreadable", "cannot verify the approved installation") from error
+    return target
 
 
 def _same_path(left: Path, right: Path) -> bool:
@@ -492,6 +562,9 @@ def launchctl(host: Host, *arguments: str) -> None:
 
 def stop_job(job: Job, host: Host) -> None:
     """The launchctl call alone, so the caller knows the job is unloaded."""
+    if job.guarded:
+        launchctl(host, "kill", "SIGINT", job.service)
+        return
     launchctl(host, "bootout", job.service)
 
 
@@ -505,7 +578,12 @@ def wait_port_free(job: Job, host: Host) -> None:
     for _ in range(_poll_attempts(host)):
         listening = host.run(["lsof", "-nP", f"-iTCP:{job.port}", "-sTCP:LISTEN", "-t"])
         if not listening.stdout.strip():
-            return
+            if not job.guarded:
+                return
+            status = host.run(["launchctl", "print", job.service])
+            if (listening.returncode == 1 and not listening.stderr.strip() and not status.returncode
+                    and "state = not running" in status.stdout and "pid = " not in status.stdout):
+                return
         host.sleep(POLL_INTERVAL)
     raise Failed(f"port {job.port} still listens after the bootout of {job.service}")
 
@@ -516,6 +594,9 @@ def bootout(job: Job, host: Host) -> None:
 
 
 def bootstrap(job: Job, host: Host) -> None:
+    if job.guarded:
+        launchctl(host, "kickstart", job.service)
+        return
     assert job.plist is not None
     launchctl(host, "bootstrap", job.domain, str(job.plist))
 
@@ -673,6 +754,12 @@ def replace(
     previous = back_up(job, backup_dir)
     before = {old.name: digest(old.backup) for old in previous}
 
+    if job.guarded:
+        canonical = host.home / "Library" / "LaunchAgents" / f"{PRODUCTION_LABEL}.plist"
+        if verify_guarded_target(host, canonical, job.guarded) != ProductionTarget(
+            job.daemon, job.state_root, job.port
+        ):
+            raise Refused("guard_changed", "release target changed during preparation")
     stopped = installing = started = False
     try:
         stop_job(job, host)
@@ -742,6 +829,11 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--guarded-release", nargs=4, metavar=("PLIST", "INTERPRETER", "GUARD", "DAEMON"),
+        help="SHA-256 pins from the approved installation for a guarded production replace. "
+             "Verify the loaded job and volume, gracefully stop and kickstart without re-registration.",
     )
     parser.add_argument("--label", required=True, help="the job's launchd label")
     parser.add_argument(
@@ -839,6 +931,7 @@ def main(argv: Sequence[str] | None = None, host: Host | None = None) -> int:
             arguments.production_deploy,
             host,
             arguments.command,
+            tuple(arguments.guarded_release or ()),
         )
     except Refused as refusal:
         print(f"kontor-deploy: refused {refusal}", file=sys.stderr)
@@ -859,6 +952,9 @@ def main(argv: Sequence[str] | None = None, host: Host | None = None) -> int:
                 arguments.expected_sha256,
             )
             print(json.dumps(receipt, indent=2, sort_keys=True))
+    except Refused as refusal:
+        print(f"kontor-deploy: refused {refusal}", file=sys.stderr)
+        return EXIT_REFUSED
     except (Failed, OSError, subprocess.SubprocessError) as error:
         print(f"kontor-deploy: failed: {error}", file=sys.stderr)
         return EXIT_FAILED
