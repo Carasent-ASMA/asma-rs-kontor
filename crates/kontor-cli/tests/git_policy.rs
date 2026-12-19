@@ -186,6 +186,132 @@ const PREVIEW: [&str; 6] = [
     "Repair cold-start setup",
 ];
 
+const TOOLING: &str = "schema_version: 1
+git:
+  commit_types: [feat, style]
+  subject_max_length: 28
+  ai_subject_max_length: 19
+  hook_subject_max_length: 32
+  summary_initial: uppercase_ascii
+";
+
+#[test]
+fn checkpoint_settings_are_opt_in_and_project_specific() {
+    let root = project(CONFIG);
+    let file = root.path().join("orchestration/tooling.yml");
+    let standalone = ["--commit-subject", "feat: Add feature"];
+    for content in [None, Some("schema_version: 1\n")] {
+        if let Some(text) = content {
+            fs::write(&file, text).unwrap();
+        }
+        assert!(policy(root.path(), &PREVIEW, 0)["body"]["git"].is_null());
+        policy(root.path(), &["--commit-subject", "ICE-1 legacy."], 0);
+        policy(root.path(), &standalone, 2);
+    }
+    fs::write(&file, TOOLING).unwrap();
+    let result = policy(root.path(), &standalone, 0);
+    assert!(result["body"]["commit_key"].is_null());
+    assert_eq!(
+        result["body"]["git"],
+        json!({
+            "commit_types": ["feat", "style"], "summary_initial": "uppercase_ascii",
+            "subject_max_length": 28, "ai_subject_max_length": 19, "hook_subject_max_length": 32,
+        })
+    );
+    policy(root.path(), &["--branch", "fix/ICE-1-title"], 0);
+    for (subject, exit) in [
+        ("ICE-1 Title", 0),
+        ("feat: ICE-1 Add feature", 0),
+        ("style!(a-2): ICE-1 Title", 0),
+        ("feat: Add feature", 2),
+        ("feat: ICE-10 Add feature", 2),
+        ("feat: EXM-1 Add", 2),
+        ("feat(UI): ICE-1 Add", 2),
+        ("fix: ICE-1 Add", 2),
+        ("ICE-1 update", 2),
+        ("feat: ICE-1 title", 0),
+        ("feat: ICE-1 Title.", 2),
+        ("ICE-1 Title.", 2),
+        ("feat(a)!: ICE-1 Add", 2),
+    ] {
+        policy(
+            root.path(),
+            &["--branch", "fix/ICE-1-title", "--commit-subject", subject],
+            exit,
+        );
+    }
+    for subject in ["style: add", "style: Åpne", "feat:  Add", "feat: Add\nMore"] {
+        policy(root.path(), &["--commit-subject", subject], 2);
+    }
+    fs::write(&file, TOOLING.replace("style", "audit")).unwrap();
+    policy(root.path(), &["--commit-subject", "audit: Check data"], 0);
+    policy(root.path(), &["--commit-subject", "style: Check data"], 2);
+}
+
+#[test]
+fn final_preview_and_direct_input_share_capitalization_and_character_limits() {
+    let root = project(CONFIG);
+    let file = root.path().join("orchestration/tooling.yml");
+    fs::write(&file, TOOLING).unwrap();
+    let mut args = PREVIEW;
+    policy(root.path(), &args, 2);
+    args[5] = "Title.";
+    policy(root.path(), &args, 2);
+    args[5] = "lowercase";
+    policy(root.path(), &args, 2);
+    fs::write(&file, TOOLING.replace("uppercase_ascii", "any")).unwrap();
+    policy(root.path(), &args, 0);
+    for (count, exit) in [(21, 0), (22, 2)] {
+        let summary = "ø".repeat(count);
+        let mut args = PREVIEW;
+        args[5] = &summary;
+        policy(root.path(), &args, exit);
+        policy(
+            root.path(),
+            &["--commit-subject", &format!("ICE-72 {summary}")],
+            exit,
+        );
+    }
+}
+
+#[test]
+fn malformed_checkpoint_settings_never_disable_checks() {
+    let root = project(CONFIG);
+    for (from, to) in [
+        ("[feat, style]", "[]"),
+        ("feat, style", "feat, feat"),
+        ("feat, style", "Feat"),
+        ("feat, style", "aé"),
+        ("feat, style", "feat!"),
+        ("feat, style", "feat, 3"),
+        (": 28", ": 0"),
+        (": 19", ": -1"),
+        (": 32", ": true"),
+        ("uppercase_ascii", "other"),
+        ("git:", "git:\n  private-marker: 1"),
+        ("  subject_max_length: 28\n", ""),
+    ] {
+        fs::write(
+            root.path().join("orchestration/tooling.yml"),
+            TOOLING.replace(from, to),
+        )
+        .unwrap();
+        policy(root.path(), &[], 2);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_or_dangling_tooling_files_are_not_missing_settings() {
+    let root = project(CONFIG);
+    let other = tempfile::tempdir().unwrap();
+    let target = other.path().join("tooling.yml");
+    std::os::unix::fs::symlink(&target, root.path().join("orchestration/tooling.yml")).unwrap();
+    policy(root.path(), &[], 2);
+    fs::write(target, TOOLING).unwrap();
+    policy(root.path(), &[], 2);
+}
+
 #[test]
 fn preview_uses_the_selected_root_catalog_and_module_base_in_order() {
     let config = project(CONFIG);
