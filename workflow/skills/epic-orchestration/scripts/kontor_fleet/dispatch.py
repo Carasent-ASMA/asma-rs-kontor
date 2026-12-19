@@ -954,6 +954,15 @@ def _dispatch(
         sorted(excluded),
     ]
     state = _read_state(project, goal)
+    if state.get("phase") == "resuming":
+        pending = (state.get("recovery") or {}).get("attempts")
+        require(
+            isinstance(pending, list)
+            and bool(pending)
+            and isinstance(pending[-1], dict)
+            and "accepted_id" not in pending[-1],
+            "Missing continuation reservation.",
+        )
     if orphan is not None:
         guard()
         require(

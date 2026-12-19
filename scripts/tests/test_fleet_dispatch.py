@@ -557,6 +557,16 @@ class Supervised(unittest.TestCase):
         self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
         self.assertFalse(self.sent)
 
+    def test_incomplete_resuming_record_never_authorizes_a_fresh_send(self):
+        self.start()
+        project = d.guidance._config(self.root)[0]
+        state = d._read_state(project, GOAL)
+        d._save(project, GOAL, state, "resuming")
+        with self.assertRaisesRegex(d.DispatchError, "Missing continuation reservation"):
+            self.deliver(supervise=True)
+        self.assertEqual(d._read_state(project, GOAL), state)
+        self.assertFalse(self.sent)
+
     def test_unknown_send_stays_reserved_and_late_reply_settles(self):
         self.start()
         self.drop = "before"
