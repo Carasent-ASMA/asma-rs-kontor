@@ -1117,6 +1117,21 @@ describe("Start or switch sheet", () => {
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
+  it.each(["sessions", "archived", "provider_blocked"])("retains the saved folder ID for the %s handoff", async action => {
+    const project = { id: "folder:" + "b".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS,
+      projectLibrary: { hostId: "host-a", selected: project.id, projects: [project], roots: [], ignored: [] } };
+    const s = sheet({ sidebar: true });
+    await settle(); s.render();
+    search(s, "  rose  ");
+    choose(s, "kontor-switch-more");
+    press(byTestId(s.tree, "kontor-switch-more-" + action));
+    expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({
+      folderId: project.id, query: "rose", membership: action === "archived" ? "archived" : "sessions",
+      status: action === "archived" ? "all" : action === "provider_blocked" ? "provider_blocked" : "activity",
+    });
+  });
+
   it.each([true, false])("includes native project workspaces outside the folder (sidebar %s)", async sidebar => {
     const root = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
     const nested = { ...root, id: "folder:" + "b".repeat(64), path: "/work/garden/tools" };

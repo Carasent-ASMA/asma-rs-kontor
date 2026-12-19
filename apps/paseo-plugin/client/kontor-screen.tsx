@@ -9,6 +9,7 @@ import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import type { ReadSourceSummary } from "../shared/read-sources";
 import { ControlHelpProvider } from "./control-help";
 import { declaredScope } from "./session-organization";
+import { useSessionFolder } from "./use-session-folder";
 import { SessionsScreen } from "./sessions-screen";
 import { useOrganizationSettings } from "./use-organization-settings";
 import { useKeyboardSettings } from "./use-keyboard-settings";
@@ -83,6 +84,7 @@ function HostScreen(props: PluginScreenProps) {
   const keyboard = useKeyboardSettings();
   const hostMonitor = useHostMonitorSettings();
   const [route, setRoute] = useState(() => hostNavigation(host.id).route);
+  const folder = useSessionFolder(host.id, saved.projectLibrary, route.folderId);
   const [sessionsRevision, setSessionsRevision] = useState(0);
   const [menu, setMenu] = useState<"more" | "context" | "switch" | null>(null);
   // Attach summary's New lead opens the switcher's New lead with that source pinned; any other open starts clean.
@@ -143,7 +145,7 @@ function HostScreen(props: PluginScreenProps) {
     if (bareEntry || props.params.tab === "Overview") showOverview();
   }, [host.id, bareEntry, props.params.tab, props.params.at]);
   // Only an explicit list request replaces the Sessions filters.
-  const showView = (view: SwitchView) => visit({ tab: "Sessions", ...NO_SCOPE }, undefined, (next) => {
+  const showView = (view: SwitchView, projectId: string | null = null) => visit({ tab: "Sessions", ...NO_SCOPE, projectId, folderId: view.folderId }, undefined, (next) => {
     const scope = sessionScopeKey(host.id, next);
     const current = readSessionView(scope);
     patchSessionView(scope, sessionViewTransition(current, switchViewPatch(current, view)));
@@ -222,8 +224,8 @@ function HostScreen(props: PluginScreenProps) {
   const demandKey = demandedSourceIds.join("\u0000");
   useEffect(() => { sourceState.demand(demandedSourceIds); }, [demandKey]);
   const epics = [...new Set([...directory.state.entries.map(confirmedEpic), ...sourceState.sources.map((source) => sourceEpic(source, sourceState.reads[source.id]))].filter((key): key is string => key !== null))].sort();
-  const projectName = route.projectId === null ? null : projects.find(([id]) => id === route.projectId)?.[1] ?? null;
-  const projectLabel = route.epicKey ?? (route.projectId === null ? "All projects" : projectName ?? "Project unavailable");
+  const projectName = folder ? folder.project?.name ?? null : route.projectId === null ? null : projects.find(([id]) => id === route.projectId)?.[1] ?? null;
+  const projectLabel = route.epicKey ?? (!folder && route.projectId === null ? "All projects" : projectName ?? "Project unavailable");
   const heading = contextHeading(route, sourceState.sources, sourceState.reads, linkedContext ? associationIds : null, projectName, projectEpics, sourceState.error);
   const pickerPlans = contextPlanSources(linkedContext ? { ...route, epicKey: null, projectId: null } : route, sourceState.sources, sourceState.reads, linkedContext ? associationIds : null, projectEpics);
   const visitContext = (patch: Partial<KontorRoute>, queryOverride?: string) => {
@@ -240,7 +242,10 @@ function HostScreen(props: PluginScreenProps) {
       originAgentId: linkedContext && associationIds?.includes(sourceId) ? route.originAgentId : null });
   };
   const primary = layout.compact ? PRIMARY_MOBILE : PRIMARY_DESKTOP;
-  const tabPress = (tab: Destination) => visitContext({ tab, ...tabScope(host.id, tab) });
+  const tabPress = (tab: Destination) => {
+    if (folder && tab === "Sessions") { setMenu(null); return; }
+    visitContext({ tab, ...tabScope(host.id, tab) });
+  };
   const toggle = (kind: "more" | "context" | "switch") => { setPickerQuery(""); setMenu(menu === kind ? null : kind); };
   const back = () => { const next = goBack(host.id); setRoute({ ...next }); setQuery(readRouteView(host.id, next).query); setMenu(null); };
   useBackShortcut(keyboard.state.status === "ready" ? keyboard.state.values.backShortcut : "off", layout.platform === "web", rootRef, () => hostNavigation(host.id).back.length > 0, back);
@@ -272,11 +277,11 @@ function HostScreen(props: PluginScreenProps) {
   // Desktop keeps Back in place, disabled when there is nowhere to go, so the views beside it never move.
   const backButton = <IconButton label="Back" icon="ChevronLeft" colors={colors} disabled={!canGoBack} onPress={back} />;
   let contextKind: "Project" | "Epic" | "Plan" | null = null;
-  if (route.projectId) contextKind = "Project";
+  if (folder || route.projectId) contextKind = "Project";
   if (route.epicKey) contextKind = "Epic";
   if (route.sourceId || heading.plan) contextKind = "Plan";
   const sessionScopeLabel = route.tab === "Sessions" && contextKind === "Plan" ? route.epicKey ? "Epic sessions" : route.projectId ? "Project sessions" : "All sessions" : null;
-  const contextPicker = <ContextPicker ref={contextRef} label={heading.title} epicKey={heading.key} projectLabel={route.projectId === null ? "All projects" : `Project: ${projectName ?? "unavailable"}`} kind={contextKind} sessionScopeLabel={sessionScopeLabel} compact={layout.compact} expanded={menu === "context"} colors={colors} onPress={() => toggle("context")} />;
+  const contextPicker = <ContextPicker ref={contextRef} label={heading.title} epicKey={heading.key} projectLabel={!folder && route.projectId === null ? "All projects" : `Project: ${projectName ?? "unavailable"}`} kind={contextKind} sessionScopeLabel={sessionScopeLabel} compact={layout.compact} expanded={menu === "context"} colors={colors} onPress={() => toggle("context")} />;
   const switchTrigger = layout.compact
     ? <IconButton ref={switchRef} label="Start or switch session" icon="History" colors={colors} expanded={menu === "switch"} onPress={() => toggle("switch")} />
     : <Action ref={switchRef} small colors={colors} icon="History" label="Start or switch" accessibilityLabel="Start or switch session" expanded={menu === "switch"} onPress={() => toggle("switch")} />;
@@ -304,7 +309,7 @@ function HostScreen(props: PluginScreenProps) {
   const epicChoices = linkedContext ? [] : epics.filter((epicKey) => !boundEpics.has(epicKey) && matches(epicKey));
   const projectChoices = linkedContext ? [] : projects.filter(([id, name]) => matches(name, id));
   const group = (label: string) => <Text key={`group:${label}`} style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600", letterSpacing: 0.4, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}>{label.toLocaleUpperCase()}</Text>;
-  const unscoped = route.projectId === null && route.epicKey === null && route.sourceId === null;
+  const unscoped = !folder && route.projectId === null && route.epicKey === null && route.sourceId === null;
   let sourceChoiceNote = "No plan sources configured. Native project selection remains available.";
   if (sourceState.loading) sourceChoiceNote = "Reading plan sources…";
   else if (sourceState.error) sourceChoiceNote = "Plan sources unavailable. Native project selection remains available.";
@@ -342,9 +347,13 @@ function HostScreen(props: PluginScreenProps) {
   if (route.tab === "Tokenomics") page = <TokenomicsPage key={routeViewKey(route)} hostId={host.id} online={hostStatus === "online"} colors={colors} compact={layout.compact}
     initialQuery={readPageView(host.id, route, tokenomicsQuerySchema.parse({}))} onQuery={(value) => writePageView(host.id, route, value)} onCopy={copyText}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => writeRouteView(host.id, route, { offset })} />;
-  else if (route.tab === "Sessions") page = <SessionsScreen key={`${sessionScopeKey(host.id, route)}:${sessionsRevision}`} viewScope={sessionScopeKey(host.id, route)} {...props} theme={{ ...props.theme, colors }} directory={directory} retirement={retirement} organization={presentation} projectId={route.projectId} epicKey={route.epicKey} onIncludeArchived={setIncludeArchived}
+  else if (folder && !folder.project) page = <View testID="sessions-folder-unavailable" style={{ gap: 8, padding: 12 }}>
+    <Text style={{ color: colors.foreground }}>{organization.state.status === "loading" ? "Reading saved project…" : "Saved project unavailable on this host."}</Text>
+    <Action colors={colors} label="All sessions" onPress={() => visit({ ...NO_SCOPE })} />
+  </View>;
+  else if (route.tab === "Sessions") page = <SessionsScreen folder={folder} key={`${sessionScopeKey(host.id, route)}:${sessionsRevision}`} viewScope={sessionScopeKey(host.id, route)} {...props} theme={{ ...props.theme, colors }} directory={directory} retirement={retirement} organization={presentation} projectId={route.projectId} epicKey={route.epicKey} onIncludeArchived={setIncludeArchived}
     onNewLead={(source) => { setLeadSource(source); setMenu("switch"); }}
-    scopeLabel={route.epicKey ?? (route.projectId === null ? null : projectName ?? "Project unavailable")} onClearScope={() => visit({ ...NO_SCOPE })}
+    scopeLabel={folder?.project?.name ?? route.epicKey ?? (route.projectId === null ? null : projectName ?? "Project unavailable")} onClearScope={() => visit({ ...NO_SCOPE })}
     planMappings={planMappings} workstreamRegistry={sourceState.registry} workstreamSources={sourcesInContext} workstreamReads={sourceState.reads} responsibility={responsibility}
     workstreamNote={sourceState.error ?? (sourceState.registry?.diagnostics.join(" ") || null)}
     planSources={planSources} onEpicTab={(tab, epicKey, sourceId) => visitContext({ tab, epicKey, sourceId, sourceRevision: sourceId ? sourceState.reads[sourceId]?.revision ?? null : null, originAgentId: null })}
@@ -390,6 +399,7 @@ function HostScreen(props: PluginScreenProps) {
     teamsSnapshots={sourceState.teamsSnapshots} teamsErrors={sourceState.teamsErrors} teamsBindingDiagnostics={sourceState.teamsBindingDiagnostics} teamsAvailable={sourceState.available} catalog={workCatalog}
     sourceError={sourceState.error} kontord={kontord} query={query} setQuery={setSearch} onSource={(sourceId) => selectSource(sourceId, "Plan")} onOpen={open} onTab={(tab) => visit({ tab, originAgentId: null })}
     onEpicTab={(tab, epicKey, sourceId) => visitContext({ tab, epicKey, sourceId, sourceRevision: sourceId ? sourceState.reads[sourceId]?.revision ?? null : null, originAgentId: null })}
+    onProjectSessions={(projectId) => showView({ status: "all", membership: "sessions", query: "" }, projectId)}
     scoped={!unscoped} epicScoped={scopedEpic !== null} onGraph={() => visit({ tab: "Graph" })}
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
     teamsView={readPageView(host.id, route, DEFAULT_TEAMS_VIEW)} onTeamsView={(view) => { writePageView(host.id, route, view); setTeamsViewRevision((revision) => revision + 1); }}

@@ -15,6 +15,7 @@ import { Linking } from "react-native";
 const model = vi.hoisted(() => ({
   projects: [] as PaseoProject[],
   workspaces: [] as import("@getpaseo/client").PaseoWorkspace[],
+  workspaceRefs: [] as { hostId: string; id: string; projectRootPath: string }[],
   slots: [] as unknown[], cursor: 0, entries: [] as DirectoryEntry[], sources: [] as ReadSourceSummary[], reads: {} as Record<string, SourceRead>, values: {} as object,
   hosts: [] as PluginHostSummary[], toastError: vi.fn(), toastShow: vi.fn(), copyText: vi.fn(async (_text: string) => {}), updates: 0,
   directoryInputs: [] as Array<{ hostId: string; includeArchived: boolean }>, sourceCalls: 0,
@@ -45,7 +46,9 @@ vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
   Linking: { openURL: vi.fn(async () => {}) },
   SafeAreaView: "SafeAreaView", KeyboardAvoidingView: "KeyboardAvoidingView", ScrollView: "ScrollView", View: "View", Text: "Text", Pressable: "Pressable",
 }));
-vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useRpc: () => async () => null }));
+vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useRpc: () => async () => null,
+  useWorkspaces: ({ hosts, where }: { hosts: string[]; where: (w: typeof model.workspaceRefs[number]) => boolean }) =>
+    model.workspaceRefs.filter(w => hosts.includes(w.hostId) && where(w)).map(({ id, hostId }) => ({ id, hostId })) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({
   Modal: Object.assign(() => null, { Content: () => null }), ScrollView: "ScrollView", FlatList: "FlatList", TextInput: "TextInput", Icon: "Icon", useToast: () => ({ error: model.toastError, show: model.toastShow }),
   copyText: (text: string) => model.copyText(text),
@@ -95,7 +98,7 @@ function elements(value: ReactNode): ReactElement<Record<string, unknown>>[] {
   return [value, ...elements(value.props.children as ReactNode)];
 }
 let sequence = 0;
-beforeEach(() => { model.nativeRetry = vi.fn(); model.projects = []; model.workspaces = []; vi.clearAllMocks(); model.slots = []; model.cursor = 0; model.updates = 0; model.values = DEFAULT_ORGANIZATION_SETTINGS; model.entries = [sessionEntry("native", { labels: { epic: "ASMA-1" } })]; model.sources = []; model.reads = {}; model.hosts = []; model.keyboard = { status: "loading" }; model.shortcut = null; model.kontorStatus = null; model.directory = null; model.catalog = null; model.directoryInputs = []; model.sourceCalls = 0; model.effects = []; });
+beforeEach(() => { model.nativeRetry = vi.fn(); model.projects = []; model.workspaces = []; model.workspaceRefs = []; vi.clearAllMocks(); model.slots = []; model.cursor = 0; model.updates = 0; model.values = DEFAULT_ORGANIZATION_SETTINGS; model.entries = [sessionEntry("native", { labels: { epic: "ASMA-1" } })]; model.sources = []; model.reads = {}; model.hosts = []; model.keyboard = { status: "loading" }; model.shortcut = null; model.kontorStatus = null; model.directory = null; model.catalog = null; model.directoryInputs = []; model.sourceCalls = 0; model.effects = []; });
 /** Renders the header selector as the screen would, so its own semantics and style are visible. */
 function pickerField(picker: ReactElement<Record<string, unknown>>): ReactElement<Record<string, unknown>> {
   return (picker.type as (props: Record<string, unknown>) => ReactElement<Record<string, unknown>>)(picker.props);
@@ -987,6 +990,24 @@ describe("Start or switch entry", () => {
     expect(screen.elements().some((node) => node.type === StartSwitchSheet)).toBe(false);
   });
 
+  it.each([true, false])("opens the exact native project from Overview independent of an old view (compact=%s)", compact => {
+    const projectId = "native-garden";
+    model.entries = ["native-garden", "another"].map(id => sessionEntry(id, { projectKey: id, projectName: "Garden" }));
+    const screen = mount(compact, { tab: "Overview" });
+    const host = screen.props.host.id;
+    const target = { ...hostNavigation(host).route, ...NO_SCOPE, tab: "Sessions" as const, projectId };
+    const scope = sessionScopeKey(host, target);
+    patchSessionView(scope, { query: "old", status: "running", includeArchived: true, membership: "archived",
+      task: { jira: "ASMA-2", kontorId: null, label: "Other" }, layout: "flat" });
+    const page = screen.elements().find(node => node.type === ReadOnlyPage)!;
+    (page.props.onProjectSessions as (id: string) => void)(projectId);
+    screen.render();
+    expect(hostNavigation(host).route).toEqual(target);
+    expect(screen.elements().find(node => node.type === SessionsScreen)!.props.viewScope).toBe(scope);
+    expect(readSessionView(scope)).toMatchObject({ query: "", status: "all", task: null, membership: "sessions", includeArchived: false, layout: "flat" });
+    expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("replaces seeded destination predicates with the sheet's exact state and non-archived matches (compact=%s)", (compact) => {
     model.entries = Array.from({ length: 23 }, (_, index) => sessionEntry(`match-${index}`, { title: `Route review ${index}`, status: index % 2 ? "closed" : "error" }));
     model.entries.push(sessionEntry("archived-match", { title: "Route review archived", archivedAt: "2026-10-22" }), sessionEntry("other", { title: "Unrelated" }));
@@ -1069,6 +1090,61 @@ describe("composer popover hand-off", () => {
     screen.render(); screen.commit();
     expect(readSessionView(scope).status).toBe(status);
     expect(readRecent(host).record.visits).toEqual([]);
+  });
+
+  it("pins a saved folder independently of the native project, updates links and preserves the host inventory", () => {
+    const folder = { id: "folder:" + "b".repeat(64), name: "Garden", path: "/garden" };
+    const nested = { id: "folder:" + "c".repeat(64), name: "Nested", path: "/garden/tools" };
+    const library = { hostId: host, projects: [folder, nested], selected: folder.id };
+    model.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    const row = (id: string, workspaceId: string | null, cwd = "/elsewhere") =>
+      sessionEntry(id, { workspaceId, cwd, projectName: folder.name, projectKey: "unrelated-id" });
+    model.entries = [row("direct", null, folder.path), row("external", "linked"), row("other", "unrelated"),
+      row("outside", "foreign"), row("child", "linked", nested.path), row("unknown", null)];
+    model.workspaceRefs = [
+      { hostId: host, id: "linked", projectRootPath: folder.path },
+      { hostId: host, id: "empty", projectRootPath: folder.path },
+      { hostId: host, id: "unrelated", projectRootPath: folder.path + "-old" },
+      { hostId: "another", id: "foreign", projectRootPath: folder.path },
+    ];
+    const all = sessionScopeKey(host, navigate(host, { tab: "Sessions", ...NO_SCOPE }));
+    patchSessionView(all, { query: "untouched" });
+    const key = handOffOpen(host, { kind: "view", status: "idle", query: "Garden", membership: "sessions", folderId: folder.id });
+    const screen = arrive(host, key, { tab: "Sessions", ...NO_SCOPE });
+    const sessions = () => screen.elements().find(node => node.type === SessionsScreen);
+    const displayed = () => {
+      const props = sessions()!.props;
+      const entries = (props.directory as { state: DirectoryState }).state.entries;
+      expect(entries.map(e => e.id)).toEqual(model.entries.map(e => e.id));
+      return entries.filter((props.folder as { includes(e: DirectoryEntry): boolean }).includes).map(e => e.id);
+    };
+    const route = hostNavigation(host).route, scope = sessionScopeKey(host, route);
+    expect(route).toMatchObject({ tab: "Sessions", projectId: null, folderId: folder.id });
+    expect(scope).not.toBe(all);
+    expect(scope).not.toBe(sessionScopeKey(host, { ...route, folderId: nested.id }));
+    expect(readSessionView(all).query).toBe("untouched");
+    expect(readSessionView(scope)).toMatchObject({ status: "idle", query: "Garden", membership: "sessions" });
+    expect(sessions()!.props).toMatchObject({ viewScope: scope, scopeLabel: "Garden" });
+    expect(screen.picker()?.props.label).toBe("Garden");
+    expect(displayed()).toEqual(["direct", "external"]);
+    expect(Array.from((sessions()!.props.folder as { workspaces: Set<string> }).workspaces)).toEqual(["linked", "empty"]);
+    model.workspaceRefs = []; screen.render();
+    expect(displayed()).toEqual(["direct"]);
+    library.selected = nested.id;
+    folder.name = "Renamed"; screen.render();
+    expect(sessions()!.props.scopeLabel).toBe("Renamed");
+    expect(displayed()).toEqual(["direct"]);
+    library.projects = [nested]; screen.render();
+    expect(sessions()).toBeUndefined();
+    expect(screen.elements().some(node => node.props.testID === "sessions-folder-unavailable")).toBe(true);
+    library.projects = [folder, nested]; library.hostId = "other"; screen.render();
+    expect(sessions()).toBeUndefined();
+    model.values = DEFAULT_ORGANIZATION_SETTINGS; screen.render();
+    expect(sessions()).toBeUndefined();
+    screen.click("All sessions");
+    expect(sessions()!.props.viewScope).toBe(all);
+    expect(readSessionView(all).query).toBe("untouched");
+    expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
   });
 
   it("opens the exact host and session ID once; a re-render, a remount, Back or a StrictMode rerun replays nothing", () => {

@@ -480,7 +480,7 @@ function scrollEvent(
   } as NativeSyntheticEvent<NativeScrollEvent>;
 }
 
-function renderScreen(organization?: Parameters<typeof SessionsScreen>[0]["organization"], compact = false, platform: "ios" | "web" = compact ? "ios" : "web", native?: Pick<Parameters<typeof SessionsScreen>[0], "projects" | "workspaces" | "projectId" | "epicKey" | "workstreamSources" | "workstreamReads" | "workstreamRegistry" | "planMappings">) {
+function renderScreen(organization?: Parameters<typeof SessionsScreen>[0]["organization"], compact = false, platform: "ios" | "web" = compact ? "ios" : "web", native?: Pick<Parameters<typeof SessionsScreen>[0], "projects" | "workspaces" | "projectId" | "folder" | "epicKey" | "workstreamSources" | "workstreamReads" | "workstreamRegistry" | "planMappings">) {
   const navigation = {
     openAgent: () => undefined,
     openBrowser: () => undefined,
@@ -998,6 +998,22 @@ describe("SessionsScreen toolbar events", () => {
       advancedOpen: saved.advancedOpen,
       scrollOffset: 1389 + header,
     });
+  });
+
+  it("shows only linked empty workspaces and native project choices in a saved folder", () => {
+    patchSessionView("host-a", { query: "", layout: "grouped", work: "all", status: "all", advancedOpen: true, shortcut: null, toolbarOpen: true });
+    const project = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" } as const;
+    const folder = { project, workspaces: new Set(["linked"]), includes: () => false };
+    const projects = [{ id: "garden", name: "DESK • GARDEN" }, { id: "other", name: "DESK • OTHER" }];
+    const workspaces = [
+      { id: "linked", name: "CSW • garden", projectKey: "garden", projectName: "DESK • GARDEN" },
+      { id: "other", name: "CSW • other", projectKey: "other", projectName: "DESK • OTHER" },
+    ];
+    renderScreen(undefined, false, "web", { projects, workspaces, folder });
+    const scope = walk(harness.current()).find(node => node.type === SessionScopeSelector && node.props.id === "scope")!.props as Parameters<typeof SessionScopeSelector>[0];
+    expect(scope.options.filter(choice => choice.detail).map(choice => choice.detail)).toEqual(["garden"]);
+    expect(groupRows().filter(row => row.group.kind === "workspace").map(row => row.group.label)).toEqual(["CSW • garden"]);
+    expect(sessionRowIds()).toEqual([]);
   });
 
   it("selects an empty native desk by ID, distinguishes duplicate names and retains selection across rename", () => {

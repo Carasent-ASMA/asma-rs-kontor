@@ -82,6 +82,8 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   testID?: string;
 }) {
   const state = sessionState(entry);
+  const finished = state === "attention" && entry.attentionReason === "finished";
+  const stateLabel = finished ? "Turn finished" : STATE_LABELS[state];
   const { title, origin } = rowOrigin(entry, clock.now, originTime);
   const model = rowModel(entry);
   const tokens = tokenTotals(totals);
@@ -90,7 +92,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   const catalogCopy = entry.catalogCopyAt ? `catalog copy · as of ${entry.catalogCopyAt}` : null;
   const visibleNote = [backgroundWorkLabel(entry), note, catalogCopy].filter(Boolean).join(" · ") || null;
   const openedAge = current ? "now" : compactAge(opened, clock.now);
-  const stateHelp = useActionHelp(`${STATE_LABELS[state]}. ${times}.${onSelectStart ? " Double-tap to select sessions." : ""}`);
+  const stateHelp = useActionHelp(`${stateLabel}. ${times}.${onSelectStart ? " Double-tap to select sessions." : ""}`);
   // A single tap on the state icon opens only after the double-tap window. Any press on any row drops that open; a
   // change of this row's mode or its unmounting drops only its own, so it can never land late or twice.
   const self = useRef({}).current;
@@ -105,7 +107,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   };
   const choice = mode.kind === "open" ? null : mode.selected;
   const unavailable = mode.kind === "open" ? null : mode.unavailable ?? null;
-  const spoken = [`${entry.title}. ${STATE_LABELS[state]}. ${origin.join(", ")}. ${vendorName(model.vendor)} ${model.full}${model.effort ? `, effort ${model.effort}` : ""}. ${tokens.spoken}. ${times}.`,
+  const spoken = [`${entry.title}. ${stateLabel}. ${origin.join(", ")}. ${vendorName(model.vendor)} ${model.full}${model.effort ? `, effort ${model.effort}` : ""}. ${tokens.spoken}. ${times}.`,
     visibleNote, spokenDetail, unavailable].filter(Boolean).join(" ");
   const press = ({ pressed, hovered, focused }: { pressed: boolean; hovered?: boolean; focused?: boolean }) => ({
     flex: 1, minWidth: 0, minHeight: TARGET, flexDirection: "row" as const, alignItems: "center" as const, gap: 8, paddingVertical: 3, paddingRight: 4, borderRadius: 6,
@@ -117,7 +119,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
   return <View testID={testID ?? `session-row-${entry.id}`} style={{ flexDirection: "row", alignItems: "flex-start", borderRadius: 6,
     backgroundColor: marked ? colors.surface2 : undefined, borderLeftWidth: marked ? 2 : 0, borderColor: colors.accent }}>
     <Pressable {...stateHelp.bindings} testID="session-row-state" accessibilityRole="button"
-      accessibilityLabel={`${STATE_LABELS[state]}: ${entry.title}`} accessibilityHint={onSelectStart ? "Double-tap to select sessions" : undefined}
+      accessibilityLabel={`${stateLabel}: ${entry.title}`} accessibilityHint={onSelectStart ? "Double-tap to select sessions" : undefined}
       onPress={tapState} style={{ width: TARGET, minHeight: TARGET, alignItems: "center", justifyContent: "center" }}>
       <SessionStateMarker state={state} colors={colors} size={22} session />
     </Pressable>
@@ -132,7 +134,7 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
           <Text numberOfLines={1} style={{ ...TITLE, flex: 1, minWidth: 0, color: colors.foreground, fontWeight: current ? "600" : "400" }}>{title}</Text>
           {openedAge ? <Text testID="session-row-opened" style={{ ...OPENED, color: colors.foregroundMuted }}>open {openedAge}</Text> : null}
         </View>
-        {origin.length ? <Text testID="session-row-origin" numberOfLines={1} style={{ ...ORIGIN, color: colors.foregroundMuted }}>{origin.join(" · ")}</Text> : null}
+        {finished || origin.length ? <Text testID="session-row-origin" numberOfLines={1} style={{ ...ORIGIN, color: colors.foregroundMuted }}>{(finished ? [stateLabel, ...origin] : origin).join(" · ")}</Text> : null}
         <View testID="session-row-model" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           <VendorMark vendor={model.vendor} size={9} colors={colors} />
           <Text numberOfLines={1} style={{ ...MODEL, minWidth: 0, flexShrink: 1, color: colors.foreground, fontVariant: ["tabular-nums"] }}>{[model.alias, model.effort].filter(Boolean).join(" · ")}</Text>

@@ -1123,11 +1123,14 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   The footer reads **N of M**; **Clear recent** appears on **Last visited**.
 - **Return to Overview.** **Kontor** in the sidebar, composer popover or
   switcher opens **Overview** for all projects, as do **Open Kontor** and
-  **Back to Kontor**. To carry the current filter and search into the full
-  session list, choose **Filter → Open in Sessions**. **Archived sessions**
+  **Back to Kontor**. **Filter → Open in Sessions** carries the saved project,
+  state and search into Sessions. The list follows the project's current folders
+  and linked workspaces. A missing shortcut or a host mismatch leaves the list
+  unavailable. **All sessions** clears the folder scope without replacing the
+  host-wide filters. **Archived sessions**
   shows the host total before search. Opening Filter reads the difference
   between two first-page totals, with and without archived sessions. It shows
-  **…** while reading and **—** if unavailable. Selecting it keeps the search.
+  **…** while reading and **—** if unavailable. Selecting it keeps the saved project and search.
 - **Layout.** ListTree (grouped) and List (flat) sit beside the search and use
   the saved Sessions layout; the tree is Kontor's own organization tree with its
   groups opened. **Last visited** and **Last activity** are always one list and

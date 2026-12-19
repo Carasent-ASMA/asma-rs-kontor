@@ -1,4 +1,4 @@
-import { hasSessionAttention, knownWhen, type DirectoryEntry, type EpicIdentitySource, type IdentityIssue, type JiraCapture, type Known } from "./session-directory";
+import { hasSessionAttention, isArchivedSession, knownWhen, type DirectoryEntry, type EpicIdentitySource, type IdentityIssue, type JiraCapture, type Known } from "./session-directory";
 import { sessionEpic } from "./session-organization";
 import type { EpicIdentity, SourceRead } from "../shared/read-sources";
 export function jiraIssueUrl(key: string): string | null {
@@ -90,6 +90,30 @@ export function nativeSummary(entries: readonly DirectoryEntry[]) {
     attention: entries.filter(hasSessionAttention).length,
     needsInput: entries.filter((entry) => entry.needsInput).length,
     errors: entries.filter((entry) => entry.status === "error").length };
+}
+/** The current host's scoped directory, in its native order. Only the project ID establishes membership. */
+export function nativeProjects(entries: readonly DirectoryEntry[], labelsComplete: boolean) {
+  const groups = new Map<string, DirectoryEntry[]>();
+  let unresolved = 0, archived = 0;
+  for (const entry of entries) {
+    if (isArchivedSession(entry)) { archived++; continue; }
+    const id = entry.projectKey;
+    if (!id?.trim()) { unresolved++; continue; }
+    const group = groups.get(id);
+    if (group) group.push(entry);
+    else groups.set(id, [entry]);
+  }
+  const names = new Map<string, number>();
+  const rows = [...groups].map(([projectId, group]) => {
+    const name = group.find(entry => entry.projectName?.trim())?.projectName?.trim() || projectId;
+    names.set(name, (names.get(name) ?? 0) + 1);
+    return { projectId, name, sessions: nativeSummary(group),
+      initializing: group.filter(entry => entry.status === "initializing").length,
+      missingWorkspace: group.filter(entry => !entry.workspaceId?.trim()).length,
+      unlinked: labelsComplete ? group.filter(entry => confirmedEpic(entry) === null).length : null };
+  });
+  for (const row of rows) if (names.get(row.name)! > 1) row.name += ` · ${row.projectId}`;
+  return { rows, unresolved, archived };
 }
 export function recordedDecisions(reads: readonly SourceRead[]) {
   const sources = reads.filter((read) => read.source.kind === "decisions");

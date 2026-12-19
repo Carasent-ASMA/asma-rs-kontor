@@ -66,6 +66,58 @@ const catalogRead = (nativeTruncated: boolean, entriesTruncated = false, options
 const meta = (tree: ReactNode) => String(elements(tree).find((node) => node.props.testID === "overview-meta")!.props.accessibilityLabel);
 const tile = (tree: ReactNode, label: string) => elements(tree).find((node) => node.props.accessibilityRole === "button" && String(node.props.accessibilityLabel).startsWith(`${label}: `))!;
 beforeEach(() => { model.open = false; });
+describe("native projects on Overview", () => {
+  const snapshot = { entries: [sessionEntry("outside", { projectName: "Outside" })], status: "stale" as const, live: false,
+    lastUpdatedAt: 1, error: null, staleReason: "Last known", pages: 1, includeArchived: true, source: "catalog-snapshot" as const,
+    labelsComplete: false, inventoryComplete: false };
+  it.each([true, false])("keeps the exact session scope and opens each same-name project independently (compact=%s)", compact => {
+    const onProjectSessions = vi.fn();
+    const tree = overview({}, { compact, scoped: true, onProjectSessions, directory: snapshot, entries: [
+      sessionEntry("first", { projectKey: "native-a", projectName: "One", workspaceId: null, status: "closed" }),
+      sessionEntry("second", { projectKey: "native-b", projectName: "One", status: "initializing" }),
+      { ...sessionEntry("no-id"), projectKey: null },
+      sessionEntry("old", { projectName: "Former", archivedAt: "2026-11-09T11:00Z" }),
+    ] });
+    const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
+    const shown = text(section);
+    for (const label of ["One · native-a", "One · native-b", "1 closed", "1 initializing", "1 without workspace ID", "1 without project ID", "1 archived", "snapshot", "partial", "labels unavailable"]) expect(shown).toContain(label);
+    expect(shown).not.toMatch(/Outside|Former|unlinked|delivered|completed|https:/i);
+    const actions = elements(section).filter(node => node.props.accessibilityRole === "button");
+    expect(actions).toHaveLength(2);
+    for (const button of actions) (button.props.onPress as () => void)();
+    expect(onProjectSessions.mock.calls).toEqual([["native-a"], ["native-b"]]);
+  });
+  it("keeps missing and unavailable reads distinct from an empty project list", () => {
+    for (const directory of [snapshot, { ...snapshot, status: "error" as const, source: "unavailable" as const, lastUpdatedAt: null }]) {
+      const tree = overview({}, { directory, entries: [], scoped: true, epicScoped: true });
+      const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
+      expect(text(section)).toContain("Project count unknown");
+      expect(text(section)).not.toMatch(/No projects|0 projects|Outside/);
+    }
+    const directory = { ...snapshot, source: "direct" as const, status: "ready" as const, live: true, staleReason: null, inventoryComplete: true };
+    expect(text(overview({}, { directory, entries: [] }))).toContain("No project sessions in this read");
+    expect(text(overview({}, { directory, entries: [{ ...sessionEntry("hidden"), projectKey: null }] }))).toContain("Project count unknown");
+    expect(text(overview({}, { directory, entries: [], epicScoped: true }))).toContain("partial scope · labels unavailable");
+  });
+  it("keeps a compact preview with access to remaining projects regardless of the portfolio filter", () => {
+    const entries = [1, 2, 3, 4].map(id => sessionEntry(String(id), { projectName: `Project ${id}`, projectKey: String(id) }));
+    const tree = overview({}, { entries, query: "completed", compact: true });
+    const shown = text(elements(tree).find(node => node.props.testID === "overview-projects")!);
+    expect(shown).toContain("4 projects observed");
+    expect(shown).toContain("Project 3");
+    expect(shown).not.toContain("Project 4");
+    expect(shown).toContain("Show more projects · 1 remaining");
+  });
+  it("shows tracker-free sessions without creating epic records or requiring a click handler", () => {
+    const tree = overview({}, { entries: [sessionEntry("first", { projectName: "Atlas", labels: { epic: "EXT-2" } })] });
+    const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
+    expect(text(section)).toContain("Atlas");
+    expect(text(section)).toContain("1 idle");
+    expect(text(section)).toContain("1 without a confirmed Jira epic");
+    expect(elements(section).some(node => node.props.accessibilityRole === "button")).toBe(false);
+    expect(text(tree)).toContain("0 epics");
+  });
+});
 describe("compact Overview source evidence", () => {
   it("presents the six prototype filters, keeps unsupported ones Unknown and stores the choice in the route query", () => {
     const setQuery = vi.fn(); const tree = overview({ plan, jira: read }, { setQuery, scoped: true });

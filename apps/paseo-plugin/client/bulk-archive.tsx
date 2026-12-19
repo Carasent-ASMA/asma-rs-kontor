@@ -19,8 +19,12 @@ const progress = (rows: readonly LifecycleRow[]) => { const sent = rows.filter((
  * The exact session IDs chosen on one host. A change of filters never adds or drops one: `hidden` counts the selected
  * sessions the current view no longer shows. Only a shown session can be added; any selected one can be removed.
  */
-export function useArchiveSelection(hostId: string, shown: readonly string[]) {
-  const [selecting, setSelecting] = useState(false), [selected, setSelected] = useState<string[]>([]);
+export function useArchiveSelection(hostId: string, shown: readonly string[], folderEntries?: readonly { id: string }[]) {
+  const [selecting, setSelecting] = useState(false), [chosen, setSelected] = useState<string[]>([]);
+  // Search and status can hide a chosen row. Leaving the saved folder drops it immediately,
+  // including from the next preview, even if the workspace later returns.
+  const selected = folderEntries ? chosen.filter(id => folderEntries.some(entry => entry.id === id)) : chosen;
+  useEffect(() => { if (selected.length !== chosen.length) setSelected(selected); }, [chosen, selected]);
   useEffect(() => { setSelecting(false); setSelected([]); }, [hostId]);
   const toggle = (id: string) => {
     if (!shown.includes(id) && !selected.includes(id)) return;

@@ -81,6 +81,9 @@ describe("pending questions button", () => {
       props: { label: "Accept 3", accessibilityLabel: "Accept 3 pending permission requests" },
     });
     expect(button(1)).toMatchObject({ props: { label: "Accept 1", accessibilityLabel: "Accept 1 pending permission request" } });
+    expect(PendingQuestionsButton({ count: 3, scoped: true, colors, compact: true, onPress: vi.fn() })).toMatchObject({
+      props: { label: "Review 3 on host", accessibilityLabel: "Review 3 pending permission requests across this host" },
+    });
   });
 
   it("sums the directory's native count over live rows only", () => {
