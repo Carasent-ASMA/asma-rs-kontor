@@ -205,12 +205,12 @@ Promotion into an epic is not a brain change by default.
 
 ## Brain-change handoff (new work)
 
-Healing reuses the existing lifecycle skills: recovery uses
-[seat-takeover](../seat-takeover/SKILL.md), [seat-handoff](SKILL.md) and the
-configured Paseo watchdog/recovery policy (`<state-root>/supervision.yml`,
-sampled by [`config/examples/paseo-supervision.yml`](../../../config/examples/paseo-supervision.yml)).
-`{{ project.supervision }}` is the TPM cadence profile, not this file. No
-special recovery rules are added.
+Start recovery with [seat takeover](../seat-takeover/SKILL.md) and the
+current occupant's native timeline. Reconcile existing work before sending
+anything. A missing callback alone never justifies a second delivery.
+The TPM cadence profile is `{{ project.supervision }}`. Governed recovery
+also respects the daemon's optional `<config-dir>/paseo-supervision.yml`.
+Its absence grants no automatic succession.
 
 A planned brain change follows this rule:
 

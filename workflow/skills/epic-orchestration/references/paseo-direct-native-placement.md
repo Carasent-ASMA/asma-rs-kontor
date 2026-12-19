@@ -205,18 +205,21 @@ key/value metadata and not the seat's display name:
 - Keep the same placement owner and native ancestry; a heartbeat is not a new seat.
 - During an approved root-led execution exception, root holds integration and
   admission authority; frozen supervisors do not resume delivery on their own.
-- Read the Paseo watchdog/recovery policy at `<state-root>/supervision.yml`
-  (the sample is [`config/examples/paseo-supervision.yml`](../../../../config/examples/paseo-supervision.yml))
-  before dispatch. `{{ project.supervision }}` is the TPM cadence profile, not
-  this file.
+- Use the project's TPM cadence profile `{{ project.supervision }}`.
+  Direct dispatch works without a daemon or its optional watchdog policy
+  at `<config-dir>/paseo-supervision.yml`.
 - Rely on seat finished (Paseo's background notification), then end the
   placement owner's turn and leave its session idle. Never keep it alive with
   `sleep` or status polling.
 - The stalled-turn watchdog is only for a turn that never completes. It needs
   every configured stale-evidence predicate, reconciles the same seat first, and
   never creates a duplicate.
-- A runtime that cannot report seat finished may use the configured
-  bounded-polling fallback.
+- If a notification is missing, use the configured bounded fallback.
+  For a dispatched assignment, use `fleet dispatch --observe` with the
+  original arguments and pinned config. Match the native work message
+  before crediting a reply. Never resend on silence. When an authorized
+  deterministic observer is available, filter unchanged scans before
+  invoking a model.
 
 <a id="capacity"></a>
 ## Capacity

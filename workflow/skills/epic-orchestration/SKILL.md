@@ -211,14 +211,14 @@ This heading stays as a stable inbound anchor.
 
 Before dispatching work:
 
-1. Read the project entry file, the Paseo watchdog/recovery policy at
-   `<state-root>/supervision.yml` (sample
-   [`config/examples/paseo-supervision.yml`](../../../config/examples/paseo-supervision.yml)),
-   and the TPM cadence profile (`{{ project.supervision }}` in the selected
-   config folder); for Paseo-direct placement, the
+1. Read the project entry file and the TPM cadence profile
+   (`{{ project.supervision }}` in the selected config folder).
+   For Paseo-direct follow the
    [native placement reference](references/paseo-direct-native-placement.md).
-   The two supervision files stay distinct; `project.supervision` is not the
-   Paseo watchdog policy.
+   For governed runs check the daemon's optional watchdog policy at
+   `<config-dir>/paseo-supervision.yml`. Absence leaves automatic succession
+   off. The [example](../../../config/examples/paseo-supervision.yml)
+   enables it and requires explicit adoption.
 2. For memory context, follow the project's
    [experience-memory procedure](../experience-memory/SKILL.md): cite the
    existing frozen binding or use bounded eligible recall after verifying its
