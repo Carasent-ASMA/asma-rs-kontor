@@ -75,10 +75,21 @@ function trustedTail(page: History, id: string, record: CreateRecord, turnId: st
   return page.agentId === id && eligible(page.agent, record, id) && !!provider && page.epoch.trim() !== "" && page.direction === "tail"
     && (page.projection === "canonical" || page.projection === "projected")
     && page.error === null && page.gap === false && page.staleCursor === false && page.reset === false && page.hasNewer === false
-    && !page.retirements?.length && !page.activeSegmentStartSeq && Number.isSafeInteger(maxSeq) && page.window.nextSeq === maxSeq + 1
+    && !page.retirements?.length && Number.isSafeInteger(maxSeq) && page.window.nextSeq === maxSeq + 1
     && page.endCursor?.epoch === page.epoch && page.endCursor.seq === maxSeq
     && latest?.turnId === turnId && latest.provider === provider
     && latest.seqStart >= page.window.minSeq && latest.seqStart <= latest.seqEnd && latest.seqEnd <= maxSeq;
+}
+
+// A switch is safe for an opening only on a complete page where every user row is on the current
+// provider strictly after the active marker. Hidden markers are allowed; no marker keeps the old path.
+function proposalMarker(page: History) {
+  const marker = page.activeSegmentStartSeq;
+  if (marker === undefined || marker === 0) return 0;
+  const provider = page.agent?.provider;
+  if (!provider || !Number.isSafeInteger(marker) || marker <= 0 || page.hasOlder !== false || page.window.minSeq !== 1) return null;
+  const users = page.entries.filter(entry => entry.item.type === "user_message");
+  return users.length > 0 && users.every(user => user.provider === provider && user.seqStart > marker) ? marker : null;
 }
 
 // Even a canonical request can return projected rows. Hidden events and overlapping
@@ -110,6 +121,7 @@ type BoundProposal = Proposal & {
   requestId: string; creation: string; turnId: string; epoch: string; through: number; signal: AbortSignal;
   sessionId?: string;
   opening: ReturnType<typeof openingMessage>;
+  marker: number;
 };
 
 async function once(path: string, value: string): Promise<boolean> {
@@ -201,11 +213,13 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
         const turnId = page.agent?.activeTurn?.turnId;
         if (!turnId?.trim() || !verified || digest(verified.request) !== opened || !matchesSession(agent, verified.request)
           || !trustedTail(page, agentId, verified, turnId) || signal.aborted || pending.get(agentId) !== slot) return skipped;
+        const marker = proposalMarker(page);
+        if (marker === null) return skipped;
         const opening = input.handoff ? null : openingMessage(page, verified, turnId, invokedAt);
         if (!input.handoff && (!opening || agent.title !== verified.request.title || page.agent?.title !== agent.title
           || page.agent.labels[TITLE_AUTO_LABEL] !== agent.title || verified.request.labels[TITLE_AUTO_LABEL] !== agent.title)) return skipped;
         const proposal = { topic, handoff: input.handoff, requestId: key.data, creation: digest(verified), turnId,
-          epoch: page.epoch, through: page.window.maxSeq, sessionId: page.agent?.persistence?.sessionId, opening, signal };
+          epoch: page.epoch, through: page.window.maxSeq, sessionId: page.agent?.persistence?.sessionId, opening, marker, signal };
         if (input.handoff) {
           slot.offer = proposal;
           return { text: "Proposal received. Finish the reply. No action is confirmed." };
@@ -262,7 +276,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
       // Check continuity and supersession only. A later steer or relay cannot replace the initiator.
       const history = await handle.timeline.refetch({ direction: "tail", projection: "canonical", limit: opening ? 1 : 200 });
       if (!trustedTail(history, id, record, turnId) || !valid(history.agent) || history.epoch !== proposal.epoch
-        || history.window.maxSeq < proposal.through) return;
+        || (history.activeSegmentStartSeq ?? 0) !== proposal.marker || history.window.maxSeq < proposal.through) return;
       await mkdir(dir, { recursive: true, mode: 0o700 });
       if (proposal.handoff) {
         const latest = history.entries.findLast(entry => entry.item.type === "user_message");
