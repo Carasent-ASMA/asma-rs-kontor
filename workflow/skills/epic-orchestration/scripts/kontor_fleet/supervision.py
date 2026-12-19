@@ -147,6 +147,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                     tuple(request["unavailable"]),
                     tuple(request["excluded"]),
                     guard,
+                    lease=(project, goal),
                     supervise=True,
                     watch=request,
                     orphan=goal,

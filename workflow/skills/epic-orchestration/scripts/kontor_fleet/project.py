@@ -88,7 +88,7 @@ def _private(path: Path) -> None:
 class Project:
     """One private selector per established identity. Never infer from cwd."""
 
-    def __init__(self, config_dir: Path):
+    def __init__(self, config_dir: Path, *, create_state: bool = True):
         self.config = _folder(config_dir)
         self.identity = _identity(self.config)
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -96,7 +96,7 @@ class Project:
             raise SelectionError("Invalid state root.")
         # A machine may mount its existing XDG state via a home-directory alias.
         # Resolve that root once. Never create the mount or follow a project link.
-        if not root.exists() and not os.environ.get("XDG_STATE_HOME"):
+        if create_state and not root.exists() and not os.environ.get("XDG_STATE_HOME"):
             home = Path.home().resolve(strict=True)
             if root.resolve().is_relative_to(home):
                 root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -236,6 +236,18 @@ class Project:
                 tracking.write_selection(self.selector, pin)
             return pin
 
+    def selected(self) -> Path:
+        """Read the recorded selector without refreshing the source or writing a pin."""
+        _private(self.state)
+        info = self.selector.lstat()
+        if info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise SelectionError("Unsafe project selector.")
+        raw = _regular(self.selector).decode("utf-8").removesuffix("\n")
+        pin = self.retained(Path(raw).name)
+        if raw != str(pin):
+            raise SelectionError("Invalid snapshot selector.")
+        return pin
+
     def retained(self, digest: str) -> Path:
         """Verify a historical snapshot without moving the default selector."""
         profile = self._profile()
@@ -248,11 +260,13 @@ class Project:
             tracker.verify_snapshot(
                 pin, tracking._blobs(Path(profile["repo"]), digest), self.identity
             )
-        else:
+        elif profile["source"] == "local":
             pin = self.history / digest
             _private(self.history)
             if _digest(_read_local(pin, None)) != digest or _identity(pin) != self.identity:
                 raise SelectionError("Modified configuration history.")
+        else:
+            raise SelectionError("Unknown configuration source.")
         return pin
 
     def report(self, pin: Path) -> dict:

@@ -156,8 +156,10 @@ def test_tracks_nested_configs_without_touching_checkout(projects, tmp_path):
     assert project.current(force=True) == first
     _fleet(config).write_bytes(_fleet(config).read_bytes() + b"# approved\n")
     git(upstream, "commit", "-qam", "second")
+    assert project.selected() == first
     latest = project.current(force=True)
     assert latest != first and _fleet(latest).read_bytes() == _fleet(config).read_bytes()
+    assert project.selected() == latest
     assert project.retained(first.name) == first
     assert _fleet(root).read_bytes().endswith(b"# unpublished\n")
     assert project.report(latest)["source"] == "tracked"
@@ -231,6 +233,59 @@ def test_rebinding_with_lost_pointer_keeps_original_registration(projects, tmp_p
         project.bind()
 
 
+def test_observe_reads_recorded_selector_without_sync_or_bootstrap(projects, monkeypatch, capsys):
+    from kontor_fleet import dispatch
+
+    config = projects[0]
+    project = Project(config)
+    observed = []
+
+    def inspect(pin, *args, **kwargs):
+        assert kwargs["observe"] and not kwargs["supervise"]
+        observed.append(pin)
+        return {"status": "accepted"}
+
+    monkeypatch.setattr(dispatch, "dispatch", inspect)
+    flags = [
+        "kontor_fleet", "--config-dir", str(config), "dispatch", "--observe",
+        "--binding-key", "team/a/b", "--assignment", "task", "--placement", "place",
+    ]
+    monkeypatch.setattr(sys, "argv", flags)
+    assert main() == 1 and not project.state.exists()
+    assert json.loads(capsys.readouterr().out)["status"] == "held"
+    pin = project.bind()
+    _fleet(config).write_bytes(_fleet(config).read_bytes() + b"# not yet selected\n")
+    assert main() == 0 and json.loads(capsys.readouterr().out)["snapshot"] == pin.name
+    assert observed == [pin] and list(project.history.iterdir()) == [pin]
+    assert project.selector.read_text().strip() == str(pin)
+
+    project.selector.unlink()
+    assert main() == 1 and not project.selector.exists()
+    capsys.readouterr()
+    project.selector.write_text(str(pin.parent / ".." / "history" / pin.name))
+    project.selector.chmod(0o600)
+    assert main() == 1
+    capsys.readouterr()
+    target = project.state / "other"
+    project.selector.rename(target)
+    target.write_text(str(pin))
+    project.selector.symlink_to(target)
+    assert main() == 1 and observed == [pin]
+    assert list(project.history.iterdir()) == [pin]
+
+
+def test_observe_without_default_state_root_does_not_create_it(projects, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.setattr(sys, "argv", [
+        "kontor_fleet", "--config-dir", str(projects[0]), "dispatch", "--observe",
+        "--binding-key", "team/a/b", "--assignment", "task", "--placement", "place",
+    ])
+    assert main() == 1 and not (home / ".local").exists()
+
+
 def test_historical_snapshot_is_for_observation_only(projects, monkeypatch, capsys):
     import kontor_fleet.dispatch as dispatch
 
@@ -288,10 +343,11 @@ def labeled(monkeypatch):
         client.project = cli.guidance._config(client.root)[0]
         selected = SimpleNamespace(
             current=lambda **_: client.root,
+            selected=lambda: client.root,
             tracker=lambda: None,
             identity=client.project,
         )
-        monkeypatch.setattr(cli, "Project", lambda _: selected)
+        monkeypatch.setattr(cli, "Project", lambda _, **kw: selected)
         monkeypatch.setattr(cli, "_identity", lambda _: client.project)
         monkeypatch.setattr(cli.watcher, "check_handoff", lambda *_: None)
         monkeypatch.setattr(cli.watcher.Watcher, "registration", lambda *_: client.grant)

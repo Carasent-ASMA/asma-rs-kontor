@@ -110,24 +110,30 @@ def _fields(path: Path, expected: set[str], *variants: set[str]) -> dict[str, st
     return {k: _text(v) for k, v in fields.items()}
 
 
-def _state_file(project: str) -> Path:
+def _state_file(project: str, *, create: bool = True) -> Path:
     base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     if not base.is_absolute():
         raise GuidanceError("Expected an absolute state directory.")
+    if not create:
+        # Resolve the machine's state alias once, before inspecting private entries.
+        base = base.resolve(strict=True)
     root = base / "kontor"
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.is_symlink():
         raise GuidanceError("Cannot use a linked state directory.")
     folder = root / "guidance"
-    folder.mkdir(mode=0o700, exist_ok=True)
+    if create:
+        folder.mkdir(mode=0o700, exist_ok=True)
     info = folder.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise GuidanceError("Expected a private guidance directory.")
     path = folder / f"{project}.sqlite3"
-    try:
-        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    except FileExistsError:
-        pass
+    if create:
+        try:
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            pass
     info = path.lstat()
     if (
         not stat.S_ISREG(info.st_mode)

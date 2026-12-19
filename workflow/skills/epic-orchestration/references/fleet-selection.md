@@ -142,10 +142,29 @@ domain holds the placement. A refusal from one login cannot prove that
 its pool is exhausted. This also applies to single aliases explicitly
 managed by ZeroSub. Wait for the pool owner and reconcile the existing
 seat. The terminal pool check below applies only after task admission.
-Exclude failed accounts for this goal when advancing. A retry uses the original files and arguments
-with the pinned `--config-dir` before `fleet`. Add `--observe` to check the
-same placement without starting or sending work. On ambiguity reconcile
-the original identity. Never change the goal ID to force a new send.
+Exclude failed accounts for this goal when advancing. A retry uses the
+original files and arguments with the pinned `--config-dir` before `fleet`.
+Every dispatch that can start, send or resume work holds the same
+project and goal lock as a watcher, including an asynchronous handoff
+without enrollment. Process exit releases the lock. If another caller
+holds it, use `--observe` for passive readback. It can report newly
+confirmed acceptance or continuation evidence while leaving the durable
+reservation and watch unchanged. It reads the existing ledger without
+creating or migrating it. The standalone command checks the recorded
+selector without refreshing it. Use `--observe --pin DIGEST` for an
+earlier snapshot. Missing state holds observation until the original
+owner reconciles it. Only the owner records the transition.
+
+Observation opens the SQLite ledger in read-only mode and respects
+active writer locks. The workflow uses SQLite's default journal mode.
+If another tool has converted a dormant ledger to write-ahead logging,
+SQLite may create its own `-wal` and `-shm` files even for a reader.
+Never change the goal ID to force a new send.
+
+Fresh reservations bind this lock requirement into their scope. Older
+versions cannot take them over after rollback. Use a compatible version
+to resume them. Existing assignments retain their original scope and
+permissions.
 
 `accepted` identifies one observed native input. `reply_observed` records
 a response for independent verification. `held`, `later_input` and
@@ -212,8 +231,8 @@ assignment. Keep required independent review and lifecycle holds.
   watcher grant and invoke the sweep on each authorized tick. The
   registration hook must return only a non-secret digest or reference.
   Its value is stored in the private ledger. Never supply a credential.
-  With no hook the foreground caller retains supervision. An active process holds the assignment lock.
-  An exited process releases it. A scan can resume registered work but
+  With no hook the foreground caller retains supervision.
+  A scan can resume registered work but
   cannot create a placement, impersonate a parent or extend the window.
 
 An interrupted `checking` phase has no new send intent. Recompute the route
