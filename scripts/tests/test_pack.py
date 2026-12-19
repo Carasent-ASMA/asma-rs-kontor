@@ -44,6 +44,13 @@ def clean_env(**overrides: str) -> dict[str, str]:
 
 
 class YamlReaderTests(unittest.TestCase):
+    def test_nested_hold_date_matches_the_text_reader(self) -> None:
+        text = "---\nhold:\n  review_by: 2020-01-01\n---\n"
+        with mock.patch.object(pack, "_pyyaml", None):
+            expected = pack._frontmatter(text)
+        self.assertEqual(json.loads(expected["hold"]), {"review_by": "2020-01-01"})
+        self.assertEqual(pack._frontmatter(text), expected)
+
     def test_an_unindented_sequence_under_a_key_is_read(self) -> None:
         data = pack.load_yaml_text(
             "seats:\n"
