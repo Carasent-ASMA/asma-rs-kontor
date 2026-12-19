@@ -31,6 +31,14 @@ verify [policy activation](#activated-fleet-policy-asma-8280) and
 [qualification steps](SETUP-A-PROJECT.md#12-qualify-governed-orchestration)
 cover the pilot and the decision to change the default.
 
+Use the [rule layers](PRINCIPLES.md#where-a-rule-belongs) when updating the
+fleet. Keep model names, effort, account order and budget values in the
+selected policy and configuration. A preferred route can become unavailable
+without invalidating the authority of another qualified route for the same
+role. Verify the effective selection for new work, preserve active assignments
+through safe transitions and honor revocations immediately. Verify each
+consumer separately before claiming propagation.
+
 ## The selected config folder (YAML-only)
 
 > **Status:** the folder contract, `host.yml` schema and `project:` block are
@@ -158,7 +166,7 @@ its own base and validation:
 one project can span several repositories. ASMA, for example, declares
 `modules: Carasent-ASMA/asma-modules` and
 `kontor: Carasent-ASMA/asma-rs-kontor`, then writes
-`documentation_roots: [modules/_docs, kontor/docs]`. A path whose root is not
+`documentation_roots: [modules/_docs, kontor/_docs]`. A path whose root is not
 declared, whose root is not one of the project's forge repositories, or that is
 absolute or contains `..` is refused by name rather than guessed.
 
@@ -794,8 +802,23 @@ the TPM ticket and epic launches, and the handoff and bootstrap messages.
 - **Fleet seat.** The desk-chat variant may name a `fleet_slot`, which must be
   an ad hoc LSA seat of the selected core team. One-tap chats then read that
   seat's fleet binding.
-- **Lead default.** `lead_default: {provider, model?}` replaces the Codex
-  fallback for a new lead. An operator's saved New lead default still wins.
+- **Lead default.** A saved New lead selection takes precedence over the
+  activated `lead_default: {provider, model?}`. With neither, the client and
+  server inherit the same default generated from the shipped prompt pack.
+- **Delivery and recovery.** The shipped `delivery_progress` section applies
+  to the six desk variants and both governed roles. Ticket desk instructions
+  apply only to ticket variants. A private project chat gains no delivery
+  authority. For a custom pack, compare the resolved variants and governed
+  roles before activation. Existing custom sources keep their own sections.
+- **Project identity.** The plugin reads the host's absolute `KONTOR_CONFIG_DIR`
+  and checks `project.key` against `project.tracker.project_key` in
+  `orchestration/orchestration.yml`. The configured tracker origin and forge
+  organization determine verified desk links. A malformed selection blocks
+  project-bound work. Hosts without the variable retain the legacy ASMA
+  adapter until migrated. Profile lookup failures preserve the current owner.
+  An interrupted profile read can be retried before any effect. A new chat
+  can change a vanished fleet model before intent only within the verified
+  binding, account, effort, operating mode and policy revision.
 
 Code still owns several things: which role and context pairs exist, the
 placeholders each launch may use, the persona label grammar, and the
@@ -889,15 +912,24 @@ prompts. A daemon older than ASMA-9561 refuses entry bytes that carry
 [the optional block](#the-optional-orchestration_surface-block)), and does
 not start on a folder whose `project.branch` carries `display_order`.
 
-**Prompts that stay in code.** These are not configurable, for the reasons
-given:
+**Checking a release.** Compare the active project revision with the intended
+source and check the binding for each affected Paseo project. A fleet refresh
+can select a folder without a prompt source. Bound launches still resolve
+the retained activation. Locate the approved source before updating it.
+An absent file alone says nothing about the active prompts. Verify governed
+projection and activation separately, then check each existing session's pin
+when it resumes.
 
-| Prompt | Why it stays in code |
+**Other prompt sources.** Keep project policy in project configuration.
+When changing a prompt, distinguish the content a project can select from
+the contract its consumer enforces.
+
+| Prompt | Current owner and reason |
 | --- | --- |
 | The saved-summary generator prompt | Code parses its output contract. |
 | The Kontor system-prompt line added by the plugin hook | It describes the plugin's own tool contract. |
 | Takeover binding context and prepared procedural brief | They are generated per takeover from verified records. |
-| Daemon role and application prompts | kontord owns them and versions them with its binary. |
+| Built-in daemon prompts | The binary versions its built-ins. Check the selected domain for projected role prompts as described above. |
 | `config/prompts/same-seat-recovery.md` and `config/prompts/seat-watchdog.md` | They are already files that their own consumers read. |
 
 ### The PR desk contract
@@ -905,8 +937,7 @@ given:
 `project.pr_desk` is the owning parameter block for the project's PR desk:
 
 - `command` is the command line that invokes the desk in the project checkout.
-  ASMA's is `python3 _tools/ai-orchestration/pr_desk.py`; a neutral project
-  supplies its own executable or script.
+  Each project supplies its own executable or script.
 - `settings` is a config-file reference to the pinned name
   `orchestration/pr-desk.yml`. It resolves from the selected config folder,
   stays inside it, and must exist.
@@ -952,7 +983,7 @@ ASMA's values, exercised by the schema test:
 | `project.pr_desk.settings`, `project.pr_desk.history_root` | `orchestration/pr-desk.yml`, `pr-review` |
 | `host.paths.pr_desk` | ASMA's `host.yml` sets it to the current desk folder (host data, not committed), so the learning log stays there |
 | `orchestration/pr-desk.yml` policy | `poll_start_budget: 3`, `active_pr_policy: unlimited`, `ready_silence_days: 3`, `draft_silence_days: 15`, `fix_round_limit: 2`, `revise_round_limit: 2` |
-| `documentation_roots` | `modules/_docs`, `kontor/docs` |
+| `documentation_roots` | `modules/_docs`, `kontor/_docs` |
 | `check_runs` | `asma/publication-branch-title`, `asma/publication-identity` |
 | `capacity` | `max_delivery_seats: 2` (owner-set, per team run), `max_parallel_tasks: 7` (Paseo-direct placement ceiling), `start_admission: 4` (placement start) |
 | `time_zone`, `holiday_countries`, `currency` | `Europe/Oslo`, `['NO']`, `NOK` |
@@ -969,7 +1000,7 @@ recorded as such instead of being migrated.
 | --- | --- | --- | --- | --- |
 | `config/examples/orchestration/fleet.yml` | neutral example; tests | Keep neutral schema-version-2 example. The runtime/parser tests use `tests/fixtures/config/fleet.yml`. | None; no real account is named. | WP-02 (fixed) |
 | `config/examples/quota-signals.yml` | neutral example; tests | Keep neutral example. The parser tests use `tests/fixtures/config/quota-signals.yml`. | None; example markers match no live vendor copy. | WP-02 (fixed) |
-| `docs/CONFIGURATION.md` GitHub App example | documentation | Placeholders only. | None. | WP-02 (fixed) |
+| `_docs/CONFIGURATION.md` GitHub App example | documentation | Placeholders only. | None. | WP-02 (fixed) |
 | `<state-root>/jira.json` | Legacy connector binding | Selected `tracker/connectors.yml` | Compare migrated bindings and keychain aliases. Keep the tracker specification at `project.tracker.spec` separate. | WP-08, WP-10 |
 | `<state-root>/config/github-app.json` | human-edited; daemon publication gateway | YAML `forge/github-app.yml` plus a credential/PEM reference. | Same backup/equivalence migration; keep the PEM outside the repository. Native JSON is a generated projection with provenance. | WP-08 |
 | `<state-root>/memory-cognee.json` | human-edited; daemon experience transport | YAML `orchestration/memory.yml`. | Same migration; disabled stays the default. | WP-08 |
@@ -1069,7 +1100,7 @@ the operator. This document adds no tool authority.
 | Original row | Disposition |
 | --- | --- |
 | `config/examples/orchestration/fleet.yml`, `quota-signals.yml` carried owner aliases, dated switch-offs and real account wording | Neutral examples hold placeholder accounts and fake markers; the test fixtures' narrative comments are stripped. Tests use `tests/fixtures/config/` and pass without the owner's fleet. |
-| `docs/CONFIGURATION.md` GitHub App example carried a real project UUID, a home path and Carasent repositories | The example uses placeholders only. |
+| `_docs/CONFIGURATION.md` GitHub App example carried a real project UUID, a home path and Carasent repositories | The example uses placeholders only. |
 | ASMA `config/orchestration/fleet.yml` carried the owner's four provider aliases | `host.yml` owns the host-local account mapping; the fleet policy names domains and account slots. The schema is defined here; WP-08/WP-10 migrate the ASMA reader and file. |
 
 ## Where configuration lives

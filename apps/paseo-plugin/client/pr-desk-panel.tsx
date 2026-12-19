@@ -5,7 +5,6 @@ import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { Pressable, Text, View } from "react-native";
 import { deskFilters, readDesk, type DeskRow, type DeskSnapshot } from "../shared/pr-desk";
 import { Action, Copy, Disclosure, type Colors } from "./page-controls";
-import { jiraIssueUrl } from "./page-data";
 import { CountFilter, filterRow } from "./count-filter";
 import { compactCount } from "./capacity-view";
 import { readableInk } from "./session-status-ink";
@@ -52,7 +51,7 @@ function DeskItem({ row: r, colors, onLink, compact, open, toggle }: Pick<Props,
 }) {
   const [actor, action] = next(r);
   const [repo, number] = r.ref.split("#");
-  const jira = jiraIssueUrl(r.key);
+  const jira = r.key && r.trackerSite ? `${r.trackerSite}/browse/${r.key}` : null;
   const basis = r.stage === "failed" ? "Start failed" : r.stage === "queued" ? "Queued" : "Last event";
   const matched = !!r.head && !!r.github && !r.changed;
   const state = [r.stage === "done" ? "Review done" : r.stage, r.draft && "Draft", r.ready && "Marked ready",
@@ -81,7 +80,7 @@ function DeskItem({ row: r, colors, onLink, compact, open, toggle }: Pick<Props,
     {open ? <View style={{ gap: 6, padding: 8 }}>
       <Copy colors={colors}>Suggested · {actor} · {action}</Copy>
       <View style={filterRow}>
-        {r.prVerified ? <Action small label="Open PR" colors={colors} onPress={() => onLink(`https://github.com/Carasent-ASMA/${repo}/pull/${number}`)} />
+        {r.prVerified && r.forgeOwner ? <Action small label="Open PR" colors={colors} onPress={() => onLink(`https://github.com/${r.forgeOwner}/${repo}/pull/${number}`)} />
           : <Copy small muted colors={colors}>PR link unverified</Copy>}
         {jira ? <Action small label="Open Jira" colors={colors} onPress={() => onLink(jira)} /> : null}
       </View>

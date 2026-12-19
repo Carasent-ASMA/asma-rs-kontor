@@ -11,7 +11,7 @@ workstream: kontor
 
 # Configuration-Driven Native Naming and Live Migration Plan
 
-> **Resolution 2026-09-05:** KBI migration is verified by deployed `1a4320f7` and receipt `01a062dd-b092-7593-b64e-c385d2eb7c07`; see [Native naming](../../docs/NATIVE_NAMING.md). Preserve this original execution plan as history. Other epics require their own pinned-definition upgrade, not a replay of this completed KBI migration.
+> **Resolution 2026-09-05:** KBI migration is verified by deployed `1a4320f7` and receipt `01a062dd-b092-7593-b64e-c385d2eb7c07`; see [Native naming](../../_docs/NATIVE_NAMING.md). Preserve this original execution plan as history. Other epics require their own pinned-definition upgrade, not a replay of this completed KBI migration.
 
 > **Jira:** `ASMA-8062`
 > **Kontor task:** `01a05d9b-8014-7182-9b96-921fc9386900` (`KBI-8062`)

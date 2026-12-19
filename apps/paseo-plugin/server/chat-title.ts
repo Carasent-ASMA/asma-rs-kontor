@@ -185,7 +185,7 @@ export function contributeChatTitles(server: PluginServerContext, root: string, 
     const propose = async (input: Proposal, { agent, paseo, signal }: AgentToolContext) => {
       const invokedAt = Date.now(), agentId = agent.id;
       const topic = cleanTopic(input.topic);
-      if (!topic || agentId !== request.agentId || (input.handoff && /\bASMA-\d+\b|\b(?:password|bearer|api[- ]?key|secret)\s*[:= ]\s*\S+/i.test(topic + " " + input.handoff))) {
+      if (!topic || agentId !== request.agentId || (input.handoff && /\b[A-Z][A-Z0-9_]*-\d+\b|\b(?:password|bearer|api[- ]?key|secret)\s*[:= ]\s*\S+/i.test(topic + " " + input.handoff))) {
         return { isError: true, text: "Use a short, safe, unbound topic of 3–6 words or follow the existing lead's handoff rules." };
       }
       const skipped = { text: "No new proposal recorded. Continue the conversation without changing the title." };

@@ -18,7 +18,8 @@ import { discoverCanonical } from "../server/session-canonical";
 import { promotionRecordSchema } from "../shared/session-promotion";
 import * as readSources from "../server/read-sources";
 import * as teamsAdapter from "../server/teams-source-adapter";
-import { createStateRoot, createSessionCreateService, SCOPE_LABEL_RULE, personaVersion, reissuePersona, type JiraSearch } from "../server/session-create";
+import { createStateRoot, createSessionCreateService, personaVersion, reissuePersona, type JiraSearch } from "../server/session-create";
+import { SCOPE_LABEL_RULE } from "./prompt-expectations";
 import { createPromotionService } from "../server/session-promotion";
 import { activate, builtinCatalog, loadPromptCatalog, preview, promptsRoot, resolveSessionPrompts, unbind, type PromptCatalog } from "../server/session-prompts";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
@@ -629,13 +630,24 @@ describe("takeover review", () => {
     expect(reads).toBe(1);
   });
 
-  it("offers a model choice when operator profiles cannot be read and no chain is recorded", async () => {
+  it("recovers an interrupted profile read on the same binding without dispatching during review", async () => {
+    const h = await host();
+    const discovery = vi.fn(h.deps.operatorFleetDiscovery)
+      .mockRejectedValueOnce(Object.assign(new Error("interrupted"), { code: "EINTR" }));
+    h.deps.operatorFleetDiscovery = discovery;
+    const review = await h.service.review({ agentId: "agent-1", bindingKey: KEY });
+    expect(discovery).toHaveBeenCalledTimes(2);
+    expect(review).toMatchObject({ state: "ready", association: { bindingKey: KEY } });
+    expect([...h.effects.archive, ...h.effects.create, ...h.effects.send]).toEqual([]);
+  });
+
+  it("holds an unreadable catalog without asking for a model when no chain is recorded", async () => {
     const h = await host();
     h.deps.operatorFleetDiscovery = async () => { throw new Error("Source ID is not an authorized Teams adapter entry in the host catalog"); };
     const review = await h.service.review({ agentId: "agent-1", bindingKey: null });
-    expect(review).toMatchObject({ state: "choose", successor: null, association: { bindingKey: null, source: null, choices: [] } });
+    expect(review).toMatchObject({ state: "unknown", successor: null, association: { bindingKey: null, source: null, choices: [] } });
     expect(review.message).toContain("Source ID is not an authorized Teams adapter entry in the host catalog");
-    expect(review.message).toContain("Take over model menu");
+    expect(review.message).not.toContain("Take over model menu");
     expect([h.effects.archive, h.effects.create, h.effects.send, h.effects.resolve, h.effects.detach]).toEqual([[], [], [], [], []]);
     expect([...h.agents.keys()]).toEqual(["agent-1"]);
   });
@@ -2234,12 +2246,12 @@ describe("PR506 review rework", () => {
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
 
-  it.each(["active", "default", "unknown"] as const)("reissues exactly the pinned %s revision, its messages included, when two revisions differ only in messages", async (pinned) => {
+  it.each(["active", "default", "unknown", "foreign"] as const)("reissues exactly the pinned %s revision, its messages included, when two revisions differ only in messages", async (pinned) => {
     const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin;
     const current = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML.replace("Handoff summary from the source session", "Messages-only handoff"));
     expect(current.templates).toEqual(builtin.templates);
-    const catalog: PromptCatalog = { builtin, current, projectKey: "EXM", active: null, problem: null, known: [builtin, current] };
-    const pin = pinned === "active" ? current.revision : pinned === "default" ? builtin.revision : "f".repeat(64);
+    const catalog: PromptCatalog = { builtin, current, projectKey: pinned === "foreign" ? "EXM" : "ASMA", active: null, problem: null, known: [builtin, current] };
+    const pin = pinned === "active" || pinned === "foreign" ? current.revision : pinned === "default" ? builtin.revision : "f".repeat(64);
     const requestId = "0f1e2d3c-4b5a-4968-8776-655443322112", title = "LSA • ASMA-100 • Route review";
     const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona: personaVersion("lsa-bound", true), "persona.revision": pin, "create.request": requestId } });
     const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
@@ -2251,8 +2263,9 @@ describe("PR506 review rework", () => {
     }) };
     const review = await h.ready();
     expect(reader).toHaveBeenCalledWith(WORKSPACE.projectId);
-    if (pinned === "unknown") {
-      expect(review).toMatchObject({ state: "refused", message: expect.stringContaining("not a revision this project can reissue") });
+    if (pinned === "unknown" || pinned === "foreign") {
+      expect(review).toMatchObject({ state: "refused", message: expect.stringContaining(pinned === "foreign"
+        ? "outside this project's prompt binding" : "not a revision this project can reissue") });
       expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
       return;
     }

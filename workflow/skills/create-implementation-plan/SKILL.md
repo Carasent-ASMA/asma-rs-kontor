@@ -8,7 +8,10 @@ description: "Write a durable, executable plan for scoped feature, refactor, des
 Write one plan file that an agent or a human can execute. State outcomes,
 constraints, acceptance evidence and decision owners. Link the governing
 contracts instead of copying them, and mark unverified assumptions. Leave
-routine implementation choices to the executor.
+routine implementation choices to the executor. Include what must remain
+safe in the existing acceptance criteria. For a new restriction, explain
+the risk and when a simpler approach could replace it under the
+[rule change procedure](../../../_docs/WORKFLOW.md#changing-a-rule).
 
 ## Rules owned elsewhere
 
@@ -18,7 +21,7 @@ routine implementation choices to the executor.
   owns the full rule.
 - **Orchestration and workflow fields:** every new or explicitly amended plan
   records `orchestration` and `workflow` per the
-  [plan field and workflow field](../../../docs/WORKFLOW.md#the-kontor-workflow)
+  [plan field and workflow field](../../../_docs/WORKFLOW.md#the-kontor-workflow)
   and the
   [transition rule](../epic-orchestration/references/orchestration-surface-transition.md#orchestration-surface-transition-rule);
   Paseo-direct is the default.
@@ -32,7 +35,7 @@ routine implementation choices to the executor.
 <a id="ambiguity-and-uncertainty"></a>
 ## Ambiguity and uncertainty
 
-Use the canonical [planning terms](../../../docs/GLOSSARY.md#work-and-planning).
+Use the canonical [planning terms](../../../_docs/GLOSSARY.md#work-and-planning).
 This rule makes the existing outcome, assumption and decision-ownership guidance
 actionable during preparation, execution and re-planning, on both orchestration
 surfaces. It is agent guidance; it does not install runtime admission enforcement.
@@ -159,7 +162,7 @@ readers; the detailed phases and waves remain in the plan.
 - Identify genuinely independent tasks and declare dependencies and serialization constraints
 - Include known affected paths, contracts and acceptance checks; mark unverified implementation assumptions rather than inventing exact functions or line numbers
 - Assign consequential scope/risk decisions to an owner and allow routine implementation judgment within those boundaries
-- Every plan must carry a **Dependency Graph and Waves** section (template §2.5). Phases say *what each group delivers*; **Waves** say *what launches at the same time*. The two are distinct and both are required — see the glossary's [work and planning terms](../../../docs/GLOSSARY.md#work-and-planning). A plan with phases but no waves cannot be scheduled, because nothing states which phases may run concurrently or what the collision rule is.
+- Every plan must carry a **Dependency Graph and Waves** section (template §2.5). Phases say *what each group delivers*; **Waves** say *what launches at the same time*. The two are distinct and both are required — see the glossary's [work and planning terms](../../../_docs/GLOSSARY.md#work-and-planning). A plan with phases but no waves cannot be scheduled, because nothing states which phases may run concurrently or what the collision rule is.
 - The waves section uses the [canonical plan-graph v1 contract](references/plan-graph-contract.md): exactly one strict JSON `plan-graph` fence, its generated wave/binding view, and scheduling facts. Author only sibling `depends_on` edges in the JSON; waves and identifier diagrams are derived. The generated binding view joins local task codes, confirmed tracker keys and governed Kontor IDs. Migrate all current, unfinished implementation plans; preserve completed/history records. Consumers read only the canonical graph, with no legacy ASCII/Mermaid/prose extractor or guessed fallback.
 - Plan **useful concurrency** after grouping tasks by outcome. Account for integration/review capacity, collisions and runtime limits. Do not split tasks to manufacture roots or add dependency edges for presentation. Name each cross-stream join and its actual dependency or safety reason.
 - An **externally fenced** item — one blocked by another plan's work item — appears `ready` in the graph, because `depends_on` names only siblings. The plan must say so explicitly, or someone will arm it off the back of that state.

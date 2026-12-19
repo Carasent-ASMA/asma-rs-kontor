@@ -1,3 +1,4 @@
+import { projectIdentity, selectedIssue, type ProjectIdentity } from "./project-identity";
 import { z } from "zod";
 import { deskSnapshot, type DeskRow, type DeskSnapshot } from "../shared/pr-desk";
 
@@ -33,12 +34,12 @@ function setupReason(error?: string | null) {
   if (/pnpm/i.test(error ?? "")) return "Dependency setup failed";
   return "Workspace setup failed";
 }
-function row(ref: string, stage: string, key: string | null | undefined, since: string | null | undefined, now: number): DeskRow {
+function row(project: ProjectIdentity, ref: string, stage: string, key: string | null | undefined, since: string | null | undefined, now: number): DeskRow {
   const at = observed(since, now);
   const elapsed = now - Date.parse(at ?? "");
   return { ref, prVerified: false, since: at, events: [], limit: null, completedAt: null, reviewedAt: null, confirmed: null,
-    key: key && key.length <= 32 && /^ASMA-[1-9]\d*$/.test(key) ? key : "", stage, minutes: elapsed >= 0 ? Math.floor(elapsed / 60000) : null,
-    head: "", github: "", ci: "", draft: false, ready: false, ordered: false, attempted: false, takeover: false,
+    key: key && key.length <= 32 && selectedIssue(key, project) ? key : "", stage, minutes: elapsed >= 0 ? Math.floor(elapsed / 60000) : null,
+    trackerSite: project.site, head: "", github: "", ci: "", draft: false, ready: false, ordered: false, attempted: false, takeover: false,
     reviewExhausted: false, correctionExhausted: false, attempts: null, setup: "", mergeIssue: "", changed: false,
     flagged: false, blockers: 0, alerts: null, round: "" };
 }
@@ -81,13 +82,14 @@ const hash = (s: string | null | undefined) => s && /^(?:[a-f0-9]{40}|[a-f0-9]{6
 const timestamp = (s: string | null | undefined) => s && Number.isFinite(Date.parse(s)) ? s : null;
 
 export function projectDesk(raw: unknown, now: number, history?: History): DeskSnapshot {
+  const project = projectIdentity();
   const s = source.parse(raw);
   const age = now - Date.parse(s.updated_at);
   const stale = age > 15 * 60000 || age < -5 * 60000;
   const alertsAvailable = !!s.attention && !s.attention_failure;
   const rows = new Map<string, DeskRow>();
   for (const [ref, e] of Object.entries(s.active)) {
-    const r = row(ref, stages.includes(e.stage) ? e.stage : "other", e.key, e.last_event_at, now);
+    const r = row(project, ref, stages.includes(e.stage) ? e.stage : "other", e.key, e.last_event_at, now);
     const head = hash(e.head_sha), github = hash(e.github_head);
     const current = !!head && head === github;
     const budget = e.review_budget;
@@ -125,19 +127,20 @@ export function projectDesk(raw: unknown, now: number, history?: History): DeskS
     const entry = s.active[ref]!, b = entry.review_budget;
     if (entry.head_sha === alert.head && alert.round === (b?.active?.id || b?.pending?.id || "")) r.alerts++;
   }
-  for (const q of s.queue) if (!rows.has(q.pr)) rows.set(q.pr, row(q.pr, "queued", s.seen[q.pr]?.key, q.since, now));
+  for (const q of s.queue) if (!rows.has(q.pr)) rows.set(q.pr, row(project, q.pr, "queued", s.seen[q.pr]?.key, q.since, now));
   for (const [ref, f] of Object.entries(s.failed)) {
     if (s.seen[ref]?.status === "closed" || rows.has(ref)) continue;
-    rows.set(ref, { ...row(ref, "failed", f.key ?? s.seen[ref]?.key, f.failed_at, now), setup: setupReason(f.error) });
+    rows.set(ref, { ...row(project, ref, "failed", f.key ?? s.seen[ref]?.key, f.failed_at, now), setup: setupReason(f.error) });
   }
   for (const e of (s.events ?? []).slice(-200)) {
     const r = e.pr && rows.get(e.pr), at = observed(e.at, now), label = eventNames.get(e.kind ?? "");
     if (r && label && at) r.events.push({ at, label });
   }
   for (const r of rows.values()) {
-    const repo = "Carasent-ASMA/" + r.ref.split("#")[0];
+    const repo = project.organization + "/" + r.ref.split("#")[0];
     const recorded = [s.active[r.ref]?.repo, s.seen[r.ref]?.repo].filter(value => value != null);
     r.prVerified = recorded.length > 0 && recorded.every(value => value === repo);
+    if (r.prVerified) r.forgeOwner = project.organization;
     r.events = r.events.sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, 4);
   }
   return deskSnapshot.parse({ readAt: new Date(now).toISOString(), asOf: s.updated_at, stale, alertsAvailable, rows: [...rows.values()], trend: deskTrend(s, history ?? {}, now) });

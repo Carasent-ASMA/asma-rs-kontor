@@ -82,7 +82,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Choose a configuration folder before starting the daemon.** Pass
   `--config-dir` or set `KONTOR_CONFIG_DIR`. The flag wins. Move legacy
-  editable state-root settings to the [selected YAML folder](docs/CONFIGURATION.md#daemon-startup)
+  editable state-root settings to the [selected YAML folder](_docs/CONFIGURATION.md#daemon-startup)
   before startup. Missing, invalid or conflicting sources stop startup
   (#435, #624).
 - The store advances to schema 145. Use matching binary and snapshot
@@ -180,7 +180,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Added fleet model routing for delivery, Committee and Advisor placement.
   The compatibility reader can reload a valid schema 1 edit while unpinned.
   With an active pin, only a verified activation changes routing. See
-  [fleet configuration](docs/CONFIGURATION.md#fleet-configuration-fleetyml)
+  [fleet configuration](_docs/CONFIGURATION.md#fleet-configuration-fleetyml)
   (#292, #435, #624).
 - Added Admin recovery off a disabled provider. Seat succession may retire a
   seat that already ran when an explicit Admin `model_route` names a different
@@ -415,7 +415,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fresh EXM projects on the 0.3.0 release candidate. With either parser, the rendered
   entry showed `| Holidays | NO |` for the quoted example and
   `| Holidays | false |` for the unquoted control. All four passed
-  `pack check`. WP-09’s decision on [G-03](docs/SETUP-A-PROJECT.md) remains open.
+  `pack check`. WP-09’s decision on [G-03](_docs/SETUP-A-PROJECT.md) remains open.
 - Catalog reads are bounded and configuration migration is serialized
   (#605, #608). Bulk archive stays within the plugin request budget (#611).
 - Session visit history keeps the latest visit per session on the selected

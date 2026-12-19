@@ -259,11 +259,12 @@ verification. Review seats remain read-only.
   unresolved finding. Reuse initial evidence only while its head/base,
   criteria and policy remain applicable. An incomplete fix may take the next
   bounded attempt. Never reapply a fix the author rejected, changed or reverted.
-- Per PR, allow three full reviews, two correction attempts and two delta
-  verifications, counted separately and durably. Pushes, comments, callbacks,
-  tier changes, replacement seats and retries never reset these counters.
-  Repeated/no-progress findings exhaust the bounded path: stop once with the
-  evidence, remaining blockers and next decision for LSA/configured owner.
+- Enforce the project's separate durable limits for full reviews, correction
+  attempts and delta verifications per PR. Check the remaining allowance
+  before dispatch. Pushes, comments, callbacks, tier changes, replacement
+  seats and retries never reset these counters. When progress stops or the
+  relevant allowance runs out, hand off once to the LSA or configured owner
+  with evidence, remaining blockers and the resumption condition.
   Exhaustion never supplies approval or hides a blocker; it does not prevent
   an already qualified clean merge.
 - Final outcomes are `verified`, `rejected`, `duplicate`, `pre-existing` or

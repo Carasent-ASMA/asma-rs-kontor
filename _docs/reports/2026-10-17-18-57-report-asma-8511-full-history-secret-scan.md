@@ -169,7 +169,7 @@ preset, the generated contract, the Tokenomics labels, and the doc comments and
 tests that follow them. Renaming them waits on a host decision, an open KR-30
 gap. `scripts/public_tree.py` now refuses all three kinds anywhere else. None
 of these is a secret, so none needs revoking. The evidence README records the
-clean-up: [`docs/evidence/README.md`](../../docs/evidence/README.md).
+clean-up: [`docs/evidence/README.md`](../../_docs/evidence/README.md).
 
 ## Rerunning
 

@@ -115,7 +115,7 @@ config folder, which may live outside the repository.
   .agents/skills/<skill>/         byte-for-byte mirror for Codex and OpenCode
   .claude/skills/<skill>          symlinks into .github/skills for Claude Code
   .local/                         local setup records and harness logs; git-ignored
-  docs/                           the documentation root for this example
+  _docs/                           the documentation root for this example
     index.md                      the router: one row per document
     WORKFLOW.md
     GLOSSARY.md
@@ -162,7 +162,7 @@ forge organization, `Carasent-ASMA/asma-modules` and
 `Carasent-ASMA/asma-rs-kontor` as the repositories, `master` as the base branch
 and `asma` as the project CLI. In `Carasent-ASMA/asma-modules` at `09d38f47`,
 `config/orchestration/orchestration.yml` contains the `project:` block, including
-the `modules/_docs` and `kontor/docs` documentation roots. Neither the public
+the `modules/_docs` and `kontor/_docs` documentation roots. Neither the public
 fixture nor a repository checkout selects a folder for a realm. ASMA keeps
 the absolute selection in its local setup record and service environment.
 Never publish that path here.
@@ -211,13 +211,13 @@ Copy the three method documents into the project's documentation root at the
 pack revision, then write the project's own router and records:
 
 ```sh
-mkdir -p "$PROJECT/docs/decisions" "$PROJECT/docs/plans" \
-  "$PROJECT/docs/operations"
-cp "$PACK/docs/WORKFLOW.md" "$PACK/docs/GLOSSARY.md" \
-  "$PACK/docs/PRINCIPLES.md" "$PROJECT/docs/"
+mkdir -p "$PROJECT/_docs/decisions" "$PROJECT/_docs/plans" \
+  "$PROJECT/_docs/operations"
+cp "$PACK/_docs/WORKFLOW.md" "$PACK/_docs/GLOSSARY.md" \
+  "$PACK/_docs/PRINCIPLES.md" "$PROJECT/_docs/"
 ```
 
-The project's `docs/index.md` is the router. Use
+The project's `_docs/index.md` is the router. Use
 [`workflow/templates/index-router.md`](../workflow/templates/index-router.md)
 as the shape. A minimal router is:
 
@@ -228,7 +228,7 @@ as the shape. A minimal router is:
 | --- | --- | --- | --- |
 | [Workflow](WORKFLOW.md) | The Kontor method on both surfaces | Current | Every delivery task |
 | [Glossary](GLOSSARY.md) | The one dictionary | Current | When a term is unclear |
-| [Principles](PRINCIPLES.md) | The governing principles | Current | When a rule needs its reason |
+| [Principles](PRINCIPLES.md) | Constitution and current commitments | Current | When choosing where a rule belongs or checking its purpose |
 | [Plans](plans/index.md) | Active plans | Current | Before an epic |
 | [Decisions](decisions/README.md) | Project decision records | Current | Before an architectural change |
 | [Gap ledger](GAPS.md) | One gap ledger | Current | When recording a gap |
@@ -236,13 +236,13 @@ as the shape. A minimal router is:
 
 `plans/index.md` is the owning router for plan documents. It uses the same
 table header. The gap ledger and decision index are project-owned files; the
-pack's [`docs/decisions/README.md`](decisions/README.md) is the shape, not the
+pack's [`_docs/decisions/README.md`](decisions/README.md) is the shape, not the
 project's decisions.
 
 The minimum project-owned files are:
 
 ```markdown
-<!-- docs/GAPS.md -->
+<!-- _docs/GAPS.md -->
 # Project gap ledger
 
 | Id | Type | Severity | Gap | Evidence | Observed revision | Owner | Closes when | Status |
@@ -251,7 +251,7 @@ The minimum project-owned files are:
 ```
 
 ```markdown
-<!-- docs/decisions/README.md -->
+<!-- _docs/decisions/README.md -->
 # Project decisions
 
 Project product and architecture decisions live here. Kontor decisions stay in
@@ -266,7 +266,7 @@ accepted only by the authority that owns its scope.
 ```
 
 ```markdown
-<!-- docs/plans/index.md -->
+<!-- _docs/plans/index.md -->
 # Project plans documentation index
 
 | Document | Summary | Status | When to load |
@@ -332,7 +332,7 @@ paths and compares bytes with `--check`. The public pack ships no harness
 projection generator. Leave those files absent unless the project owns a
 generator. WP-08 owns policy activation.
 
-The **router** in this runbook is the documentation router `docs/index.md`. The
+The **router** in this runbook is the documentation router `_docs/index.md`. The
 harnesses read it on demand through the file tools; the entry file and the
 skills are loaded automatically. A task/path procedure router is optional and
 project-owned: if you add `.github/agent-policy-routing.md`, it points at the
@@ -656,14 +656,14 @@ required key is in
 | Parameter group | Keys | ASMA example (public) | Neutral example |
 | --- | --- | --- | --- |
 | Identity | `key`, `name`, `owner` | `ASMA`, `ASMA`, `platform owner` | `EXM`, `Example Project`, `Platform Owner` |
-| Resources | `resource_roots`, `decision_authorities` | `modules: Carasent-ASMA/asma-modules`, `kontor: Carasent-ASMA/asma-rs-kontor`; decisions in `modules/_docs/adr/` | `project: example-org/example-project`; decisions in `project/docs/decisions/` |
+| Resources | `resource_roots`, `decision_authorities` | `modules: Carasent-ASMA/asma-modules`, `kontor: Carasent-ASMA/asma-rs-kontor`; decisions in `modules/_docs/adr/` | `project: example-org/example-project`; decisions in `project/_docs/decisions/` |
 | Tracker | `tracker.kind`, `site`, `project_key`, `key_pattern`, `credential_alias`, `spec` | Jira, `ASMA-<n>`, `tracker/jira.yml` | Jira, `EXM-<n>`, `tracker/jira.yml` |
 | Branch and commit | `branch.types`, `pattern`, `commit_pattern` | `<type>/ASMA-<number>-<slug>`, `^ASMA-<number> <summary>$` | `<type>/<KEY>-<number>-<slug>` |
 | Forge | `forge.kind`, `organization`, `repositories`, `base_branch` | GitHub, `Carasent-ASMA`, both repositories, `master` | GitHub, `example-org`, one repository, `main` |
 | Runtime and CLI | `runtime.matrix`, `cli.command`, `cli.verbs` | Paseo harness pairs; `asma` | Paseo/OpenCode pairs; `example` |
 | Team and fleet | `team_pack`, `fleet`, `supervision` | `packs/team.yml`, `orchestration/fleet.yml`, `orchestration/tpm-supervision.yml` | Same paths |
 | Desk and merge | `pr_desk.command`, `settings`, `history_root`; `merge_authority.role`, `policy` | The project desk command; independent review then owner | `example-pr-desk`; `independent-review-then-owner` |
-| Documentation | `documentation_roots`, `gap_ledger`, `attention_channel`, `glossary` | `modules/_docs`, `kontor/docs`; `modules/_docs/ai-orchestration/index.md`; `desk:adam`; `modules/UBIQUITOUS_LANGUAGE.md` | `project/docs`; `project/docs/GAPS.md`; `attention:platform-owner`; `project/docs/GLOSSARY.md` |
+| Documentation | `documentation_roots`, `gap_ledger`, `attention_channel`, `glossary` | `modules/_docs`, `kontor/_docs`; `modules/_docs/ai-orchestration/index.md`; `desk:adam`; `modules/UBIQUITOUS_LANGUAGE.md` | `project/_docs`; `project/_docs/GAPS.md`; `attention:platform-owner`; `project/_docs/GLOSSARY.md` |
 | Checkout and checks | `worktree_layout`, `check_runs` | `.worktrees/<key-slug>/<module>`; the project's check names | `.worktrees/<key-slug>/<module>`; `publication-branch-title` |
 | Capacity | `capacity.max_delivery_seats`, `max_parallel_tasks`, `start_admission` | `2`, `7`, `4` | `1`, `2`, `1` |
 | Calendar | `time_zone`, `holiday_countries`, `currency` | `Europe/Oslo`, `['NO']`, `NOK` | `Europe/Oslo`, `['NO']`, `NOK` |
@@ -929,9 +929,9 @@ The default surface is Paseo-direct. It needs no daemon and no `kontord`.
 
    ```sh
    python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" sync \
-     "$PROJECT/docs/plans/<plan>.md"
+     "$PROJECT/_docs/plans/<plan>.md"
    python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" validate \
-     "$PROJECT/docs/plans/<plan>.md"
+     "$PROJECT/_docs/plans/<plan>.md"
    ```
 
 4. **Create the tracker items** through the project CLI and the
@@ -967,8 +967,8 @@ The pack validates both plan markers against that one folder:
 
 ```sh
 python3 -B "$PACK/scripts/pack.py" --config-dir "$CONFIG" validate \
-  "$PROJECT/docs/plans/<paseo-plan>.md" \
-  "$PROJECT/docs/plans/<kontor-plan>.md"
+  "$PROJECT/_docs/plans/<paseo-plan>.md" \
+  "$PROJECT/_docs/plans/<kontor-plan>.md"
 ```
 
 Each `PASS` line proves the plan's key pattern, epic binding and task bindings
@@ -1127,7 +1127,7 @@ The setup is complete when all of these are true:
 - [ ] `.github/skills` is the canonical rendered tree; `.agents/skills` is its
       byte mirror; `.claude/skills` points at the canonical tree, including
       `.pack`.
-- [ ] `docs/index.md` routes every document once, and each plan validates.
+- [ ] `_docs/index.md` routes every document once, and each plan validates.
 - [ ] `config/host.yml` exists for this machine and is ignored by version
       control.
 - [ ] Claude Code, Codex and OpenCode pass the repeatable checks in §15: the
@@ -1154,7 +1154,7 @@ claude -p --allowedTools Read --output-format text \
   --debug-file .local/setup/claude-debug.log "Reply with OK."
 grep -E "Loaded [0-9]+ unique skills" .local/setup/claude-debug.log
 claude -p --allowedTools Read --output-format text \
-  "Reply with exactly two lines and nothing else. Line 1: the 'Project' row of the 'Project facts' table in your project instructions. Line 2: the markdown table row in docs/index.md that starts with '| [Workflow]'."
+  "Reply with exactly two lines and nothing else. Line 1: the 'Project' row of the 'Project facts' table in your project instructions. Line 2: the markdown table row in _docs/index.md that starts with '| [Workflow]'."
 ```
 
 Expected: the debug line reports `project: $SKILLS` (for example `project: 19`),
@@ -1169,7 +1169,7 @@ rg -o 'r[0-9]+` = `[^`]*\.agents/skills`|\| Project \| [^|]*\|' \
   .local/setup/codex-prompt-input.json \
   | rg -F -e "$PROJECT/" -e '| Project |'
 codex exec --sandbox read-only -C "$PROJECT" \
-  "Reply with exactly two lines and nothing else. Line 1: the 'Project' row of the 'Project facts' table in your project instructions. Line 2: use your shell tool to find the line starting with '| [Workflow]' in docs/index.md and reply with that line."
+  "Reply with exactly two lines and nothing else. Line 1: the 'Project' row of the 'Project facts' table in your project instructions. Line 2: use your shell tool to find the line starting with '| [Workflow]' in _docs/index.md and reply with that line."
 ```
 
 Expected: the prompt-input output names the project `.agents/skills` root and
@@ -1181,13 +1181,13 @@ the Project row, and the run prints both rows.
 opencode debug skill > .local/setup/opencode-skills.json
 rg -F "$PROJECT/" .local/setup/opencode-skills.json | wc -l
 opencode run --pure -m <provider/model> \
-  "Reply with exactly two lines and nothing else. Line 1: the 'Project' row of the 'Project facts' table in your project instructions. Line 2: use your file-read tool to read docs/index.md and reply with the table row that starts with '| [Workflow]'. Copy the row exactly; do not paraphrase."
+  "Reply with exactly two lines and nothing else. Line 1: the 'Project' row of the 'Project facts' table in your project instructions. Line 2: use your file-read tool to read _docs/index.md and reply with the table row that starts with '| [Workflow]'. Copy the row exactly; do not paraphrase."
 ```
 
 Expected: the count is `$SKILLS`, and the run prints both rows. Choose a
 configured model from `opencode models`; the model id is host data, not a
 project value.
 
-A paraphrase is not a pass. The router row must match `docs/index.md`, and the
+A paraphrase is not a pass. The router row must match `_docs/index.md`, and the
 skill count must match the rendered tree. Keep the harness logs local; do not
 commit them.

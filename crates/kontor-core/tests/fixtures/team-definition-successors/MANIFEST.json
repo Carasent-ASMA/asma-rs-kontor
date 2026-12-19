@@ -1,5 +1,5 @@
 {
-  "authority": "docs/evidence/ASMA-8117/HIGH-SCOPE-RECORD.md",
+  "authority": "_docs/evidence/ASMA-8117/HIGH-SCOPE-RECORD.md",
   "note": "Naming-only successors. Each candidate differs from its exact source only in its immutable version and the listed container-template token substitutions. These documents are deliberately outside the bundled operational profile: ASMA-8117 does not validate, publish, select, deploy or migrate them. ASMA-8120 owns those receipts once the compatible fleet is deployed.",
   "open_question": "OQ-8117-01 resolved as option (a): next unused version in the existing lineage.",
   "prepared_at": "2026-09-06",

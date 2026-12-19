@@ -25,7 +25,7 @@ Resolve the surface first with the
 [transition rule](references/orchestration-surface-transition.md#orchestration-surface-transition-rule).
 This skill applies to `workflow: kontor` plans; a `workflow: free` plan follows
 only the safety floor plus the pieces it asks for
-([workflow field](../../../docs/WORKFLOW.md#1-words-before-rules)).
+([workflow field](../../../_docs/WORKFLOW.md#1-words-before-rules)).
 The short `orchestration` field
 ([plan field](../../../workflow/templates/plan.md)) never replaces the paired
 governance marker.
@@ -107,13 +107,18 @@ may give the operator combined LSA/TPM/lead responsibility.
 
 Applies to new work.
 
-- Seats heal and finish their own work; no one babysits them.
-- Only a real human decision that seats, advisors and committees cannot
-  resolve goes to `{{ project.decision_authorities.platform }}`. No status
-  questions, no "what next" questions, no heartbeat-like pings.
-- When a real decision is missing: notify `{{ project.decision_authorities.platform }}`,
-  start advisor children the decision owner can talk to, and stop only the
-  blocked ticket and the tickets that depend on it. All other work keeps moving.
+- Own the agreed outcome through authorized delivery and verification.
+  [Recover within the mandate](../../../_docs/WORKFLOW.md#after-the-human-team-says-go).
+  Check the original effect, available remedies and remaining budget.
+  A routine correction, handoff or eligible fallback needs no new approval.
+- Keep one decision with the original operation in the owning plan or issue.
+  Check for an existing answer or pending request before asking. Share a
+  valid answer across coordinators. Reopen only on material change.
+- Consult on the [defined triggers](../agent-dispatch/SKILL.md#adam-lsa-and-advisor-triggers).
+  Take a reserved decision directly to its owner. For platform matters
+  that is `{{ project.decision_authorities.platform }}`. When safe authority
+  runs out, give the evidence, options, recommendation and resume condition
+  once. Hold only dependent work. Silence grants nothing.
 - Merge, build and release happen only as `{{ project.merge_authority.role }}`
   grants under `{{ project.merge_authority.policy }}`. Without a grant, prepare
   the change and stop at the gate.

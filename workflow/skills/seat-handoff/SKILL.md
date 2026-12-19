@@ -11,9 +11,9 @@ preserving evidence. Distinguishes **handoff** (job done for this phase),
 completion rejection with bounded repair). Peer messages and chat delivery alone
 do not advance gates.
 
-Vocabulary: [Kontor glossary](../../../docs/GLOSSARY.md#roles-seats-and-personas).
-Gate fence: [the workflow guide](../../../docs/WORKFLOW.md#35-review-and-gates).
-Contract: [the workflow guide](../../../docs/WORKFLOW.md#3-kickoff-to-closeout).
+Vocabulary: [Kontor glossary](../../../_docs/GLOSSARY.md#roles-seats-and-personas).
+Gate fence: [the workflow guide](../../../_docs/WORKFLOW.md#35-review-and-gates).
+Contract: [the workflow guide](../../../_docs/WORKFLOW.md#3-kickoff-to-closeout).
 
 ## When to use
 
@@ -140,7 +140,7 @@ a universal number in this skill.
 ### Parked gate and bounded disposition
 
 When a gate rejection parks the work under the selected workflow's parking
-rule, apply [review and gates](../../../docs/WORKFLOW.md#35-review-and-gates).
+rule, apply [review and gates](../../../_docs/WORKFLOW.md#35-review-and-gates).
 Do not hard-code a universal rejection threshold in this skill. Keep the parked
 gate, the same independent gate, retained provenance, history, all failed
 findings, and all rejection and retry counters across sessions, takeovers, and

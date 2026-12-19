@@ -11,6 +11,20 @@ One immutable pinned Team Definition JSON revision owns hierarchy, prefixes,
 separators, templates, exact seat labels and capabilities. Historical evidence
 must not be rewritten to resemble the current convention.
 
+## Find one record
+
+Start with a ticket or historical key and the revision under investigation.
+From the repository root, list matching files before opening any evidence.
+
+```sh
+git ls-files '_docs/evidence/<key>/*' '_docs/evidence/<key>-*' '_docs/reports/evidence/<key>/*'
+```
+
+Use the ticket's index, handoff or report first. Open individual receipts
+only for a specific claim. Preserve paths embedded in dated evidence.
+Look up the original commit when a record names an earlier location.
+For a current rule return to the [documentation index](../index.md).
+
 ## Public tree, 2026-10-17 (ASMA-8511)
 
 The repository is public, so evidence here holds no run receipts, no home

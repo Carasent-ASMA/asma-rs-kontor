@@ -47,7 +47,11 @@ async function main(argv) {
     // Development only: regenerate the compiled-in default from the checked-in example.
     "sync-default": () => {
       const source = readFileSync(join(here, "../../../config/examples/packs/session-prompts.yml"), "utf8");
-      prompts.resolveSessionPrompts(source);
+      const { leadDefault } = prompts.resolveSessionPrompts(source);
+      if (!leadDefault) throw new Error("The shipped prompt pack must specify lead_default");
+      writeFileSync(join(here, "../shared/lead-default.ts"),
+        "// Generated from config/examples/packs/session-prompts.yml by scripts/session-prompts.mjs sync-default.\n"
+        + `export const SHIPPED_LEAD: { provider: string; model: string | null } = ${JSON.stringify(leadDefault)};\n`);
       // The default being replaced stays recognisable, so an unchanged copy of it is refreshed rather than kept as custom.
       const earlier = source === builtin ? previous : [...new Set([...previous, prompts.sha256(builtin)])];
       writeFileSync(join(here, "../server/session-prompts-default.ts"), defaultModule(source, earlier));

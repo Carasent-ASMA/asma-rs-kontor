@@ -2446,7 +2446,7 @@ fn supervision_names_the_tpm_profile_not_the_paseo_watchdog() {
         "the schema names the selected-folder Paseo watchdog path"
     );
 
-    let docs = text("docs/CONFIGURATION.md");
+    let docs = text("_docs/CONFIGURATION.md");
     assert!(docs.contains("project.supervision"));
     assert!(docs.contains(
         "configured daemon startup reads\n`paseo-supervision.yml` from the selected folder"

@@ -10,8 +10,8 @@ Turns a bounded short request into one correctly placed, briefed occupant for a
 the selected workflow; it does not resolve model chains, publish YAML, route
 through the task/path router, or substitute for [epic-orchestration](../epic-orchestration/SKILL.md) admission.
 
-Vocabulary: [Kontor glossary](../../../docs/GLOSSARY.md#roles-seats-and-personas).
-Contract: [the workflow guide](../../../docs/WORKFLOW.md#3-kickoff-to-closeout).
+Vocabulary: [Kontor glossary](../../../_docs/GLOSSARY.md#roles-seats-and-personas).
+Contract: [the workflow guide](../../../_docs/WORKFLOW.md#3-kickoff-to-closeout).
 
 ## When to use
 
@@ -107,14 +107,18 @@ tab the operator talks to. The **LSA is an on-demand premium advisor child**:
 Adam starts it for a hard question and it reports back to him. It is not a
 standing second coordinator.
 
-Start an advisor child when any fixed trigger holds:
+First check the mandate, prior decisions and available evidence. Resolve
+routine facts and setup within scope. A reserved choice goes directly to
+its owner. Advice cannot grant authority. For a question requiring advice,
+reuse the existing consultation for that decision or start an advisor child
+when a fixed trigger holds:
 
 - an architecture or decision-record question;
 - a scope change;
 - two reviewers disagree on a blocking finding;
 - a second rejection;
 - security, tenant data or money is involved;
-- Adam is not sure.
+- Adam remains unsure after checking the available facts.
 
 A fleet-declared hard-decision chain in `{{ project.fleet }}`, when the
 selected fleet defines one, is for these rare questions only. Choose it on

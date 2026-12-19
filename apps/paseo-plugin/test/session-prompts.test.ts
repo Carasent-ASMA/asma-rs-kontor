@@ -1,20 +1,22 @@
+import { SHIPPED_LEAD } from "../shared/lead-default";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SESSION_PROMPTS_YAML, PREVIOUS_DEFAULT_REVISIONS } from "../server/session-prompts-default";
 import {
   KINDS, SessionPromptsError, activate, applySetup, builtinCatalog, loadPromptCatalog, planSetup, preview, projectGoverned, projectGovernedRolePrompts, promptsRoot,
   resolveSessionPrompts, rollback, selectedProject, setup, sha256, status, templateVersion, unbind, type PromptCatalog,
 } from "../server/session-prompts";
-import { OPERATOR_DECISION_RULE, RETIRED_DEFAULT_TEMPLATES, adamLineagePersona, bootstrapPrompt, effectivePersonaVersion, personaRevision, personaVersion, reissuePersona } from "../server/session-create";
+import { RETIRED_DEFAULT_TEMPLATES, adamLineagePersona, bootstrapPrompt, effectivePersonaVersion, personaRevision, personaVersion, reissuePersona } from "../server/session-create";
+import { OPERATOR_DECISION_RULE } from "./prompt-expectations";
 import { PROMPTS_REVISION_LABEL } from "../shared/session-create";
 
 const EXAMPLES = join(__dirname, "..", "..", "..", "config", "examples");
 const dirs: string[] = [];
-afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
+afterEach(async () => { vi.unstubAllEnvs(); for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
 
 async function scratch() {
   const root = await mkdtemp(join(tmpdir(), "kontor-session-prompts-")); dirs.push(root);
@@ -101,17 +103,17 @@ describe("the shipped default", () => {
     expect(DEFAULT_SESSION_PROMPTS_YAML).toBe(await readFile(join(EXAMPLES, "packs", "session-prompts.yml"), "utf8"));
   });
 
-  it("keeps the project chat and TPM labels, and keeps every earlier unpinned LSA label reissuable", () => {
+  it("pins the current templates and keeps earlier unpinned LSA labels reissuable", () => {
     const resolved = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML);
     expect(KINDS.filter((kind) => resolved.templates[kind] === null)).toEqual([]);
-    // ASMA-9626 changed only the LSA desk launches: the project chat and both TPM launches keep their ASMA-9561 labels.
+    // Only the project chat omits delivery policy.
     expect(templateVersion("lsa-project", resolved.templates["lsa-project"]!, true)).toBe("kontor-lsa-project@66f4022f4d01");
-    expect(personaVersion("tpm-ticket", true)).toBe("kontor-tpm-ticket@181edbefdd3c");
-    expect(personaVersion("tpm-bound", true)).toBe("kontor-tpm-bound@afe0edef79e2");
-    expect(personaVersion("lsa-chat", true)).toBe("kontor-lsa-chat@4e635481f228");
-    expect(personaVersion("lsa-ad-hoc", true)).toBe("kontor-lsa-adhoc@ae8e19ad03a8");
-    expect(personaVersion("lsa-ticket", true)).toBe("kontor-lsa-ticket@7276aec7015e");
-    expect(personaVersion("lsa-bound", true)).toBe("kontor-lsa-bound@dca53f0709ba");
+    expect(personaVersion("tpm-ticket", true)).toBe("kontor-tpm-ticket@d7416a06be97");
+    expect(personaVersion("tpm-bound", true)).toBe("kontor-tpm-bound@07fb6c3e6726");
+    expect(personaVersion("lsa-chat", true)).toBe("kontor-lsa-chat@4f6027df5340");
+    expect(personaVersion("lsa-ad-hoc", true)).toBe("kontor-lsa-adhoc@a59c95883df1");
+    expect(personaVersion("lsa-ticket", true)).toBe("kontor-lsa-ticket@bfeb31a6997d");
+    expect(personaVersion("lsa-bound", true)).toBe("kontor-lsa-bound@d61037520cf6");
     // The 664a5e72 chat labels (also ASMA-9561's), the bound prompts' 664a5e72 and 068d3869 labels, and the 068d3869
     // chat labels from before the operator decision rule stay reissuable as the default.
     for (const [kind, hash] of [["lsa-chat", "7b53a381ef0b"], ["lsa-ad-hoc", "02a97a78d109"], ["lsa-bound", "45f06ec082fe"], ["tpm-bound", "98c59773a1f2"],
@@ -137,7 +139,7 @@ describe("the shipped default", () => {
     expect(adamLineagePersona("kontor-lsa-adhoc@02a97a78d109", later)).toBe(true);
   });
 
-  it("gives every LSA launch and the governed LSA the operator-requested delivery authority, and leaves TPM unchanged (ASMA-9626)", () => {
+  it("gives every LSA launch and the governed LSA the operator-requested delivery authority, without extending TPM authority (ASMA-9626)", () => {
     const resolved = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML);
     const governed = Object.fromEntries(resolved.governed.map((entry) => [entry.role_code, entry.prompt]));
     const lsa: [string, string][] = [...LSA_DESK.map((kind) => [kind, resolved.templates[kind]!] as [string, string]), ["governed LSA", governed.LSA!]];
@@ -152,7 +154,7 @@ describe("the shipped default", () => {
       expect(resolved.templates[kind], kind).toContain(SHARED_CHECKOUT);
     }
     expect(governed.LSA).toContain("Change Kontor state only through the supported Kontor surfaces your seat is granted");
-    // TPM keeps its exact text, every original restriction and no LSA authority; the project chat gains none either.
+    // TPM keeps every original restriction and no LSA authority; the project chat gains none either.
     const tpm = [resolved.templates["tpm-ticket"]!, resolved.templates["tpm-bound"]!, governed.TPM!];
     for (const text of tpm) {
       for (const phrase of REMOVED_FROM_LSA.slice(2, 7)) expect(text).toContain(phrase);
@@ -161,7 +163,7 @@ describe("the shipped default", () => {
       expect(installGrants(text)).toEqual([]);
     }
     for (const text of tpm.slice(0, 2)) for (const phrase of REMOVED_FROM_LSA.slice(0, 2)) expect(text).toContain(phrase);
-    expect(sha256(governed.TPM!).slice(0, 12)).toBe("e45eed78e8b5");
+    expect(sha256(governed.TPM!).slice(0, 12)).toBe("bf323818e38b");
     expect(resolved.templates["lsa-project"]).not.toContain("sufficient task authority");
   });
 
@@ -177,6 +179,24 @@ describe("the shipped default", () => {
     expect(projectGovernedRolePrompts(domain, resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML).governed)).toBe(domain);
   });
 
+  it("keeps ticket decisions off epic launches and protects review across all delivery roles", () => {
+    const { templates, governed, leadDefault } = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML);
+    expect(leadDefault).toEqual(SHIPPED_LEAD);
+    expect(KINDS).toHaveLength(7);
+    for (const kind of KINDS) {
+      const text = templates[kind]!;
+      expect(text.includes("Wall protocol.")).toBe(kind.endsWith("-ticket"));
+      expect(text.includes("A recurring finding calls")).toBe(kind !== "lsa-project");
+      expect(text).not.toContain("after two fix rounds");
+    }
+    for (const text of [...Object.values(templates).filter(t => t !== templates["lsa-project"]), ...governed.map(g => g.prompt)]) {
+      expect(text).toContain("Check for an existing effect");
+      expect(text).toContain("A retry count alone never reserves");
+      expect(text).toContain("Reuse the recorded decision");
+      if (text?.includes("Operator delivery request.")) expect(text).toContain("every applicable independent review");
+    }
+  });
+
   it("gives a ticket its own persona and keeps the epic text off it", () => {
     const { templates } = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML);
     for (const kind of ["lsa-ticket", "tpm-ticket"] as const) {
@@ -188,6 +208,7 @@ describe("the shipped default", () => {
 
 describe("a pin naming a retired compiled-in default (ASMA-9626)", () => {
   // The ASMA-9561 default, recorded before ASMA-9626 changed it, with the template hash it issued per kind.
+  const PRE_PROGRESS = "6b3886478ecb1abcfa0be0f1fcfe6bfe2e0ff07e8c5349531a5837553e6c1503";
   const RETIRED = "a6512f562c64fd19453e2a6599d97027ba867a0b12065c1c57915434223bf332";
   const BOUND_PLACE = { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa" };
   const cases = [
@@ -204,15 +225,19 @@ describe("a pin naming a retired compiled-in default (ASMA-9626)", () => {
 
   it("lists exactly the retired defaults the generated module names, with every reissuable kind's issued hash", () => {
     expect([...RETIRED_DEFAULT_TEMPLATES.keys()].sort()).toEqual([...PREVIOUS_DEFAULT_REVISIONS].sort());
-    expect(PREVIOUS_DEFAULT_REVISIONS).toEqual([RETIRED]);
+    expect(PREVIOUS_DEFAULT_REVISIONS).toEqual([RETIRED, PRE_PROGRESS]);
+    expect(RETIRED_DEFAULT_TEMPLATES.get(PRE_PROGRESS)).toEqual({
+      "lsa-chat": "4e635481f228", "lsa-ad-hoc": "ae8e19ad03a8", "lsa-ticket": "7276aec7015e",
+      "lsa-bound": "dca53f0709ba", "tpm-ticket": "181edbefdd3c", "tpm-bound": "afe0edef79e2",
+    });
     expect(RETIRED_DEFAULT_TEMPLATES.get(RETIRED)).toEqual(Object.fromEntries(cases.map((entry) => [entry.kind, entry.hash])));
   });
 
   it.each(cases)("recovers $kind issued under the retired default exactly, as the current default", (entry) => {
     for (const bootstrap of [false, true]) {
       const persona = labelOf(entry.kind, entry.hash, bootstrap);
-      // An unchanged TPM template stays current; a changed LSA template upgrades.
-      expect(personaRevision(persona, undefined, RETIRED), persona).toEqual({ kind: entry.kind, previous: entry.lsa });
+      // Both roles have new delivery instructions.
+      expect(personaRevision(persona, undefined, RETIRED), persona).toEqual({ kind: entry.kind, previous: true });
       expect(effectivePersonaVersion(persona, undefined, RETIRED), persona).toBe(personaVersion(entry.kind, true));
       const issued = reissuePersona(labels(entry, persona), "claude", entry.place);
       if (!("text" in issued)) throw new Error(`${persona}: ${issued.refused}`);
@@ -226,9 +251,9 @@ describe("a pin naming a retired compiled-in default (ASMA-9626)", () => {
     const others = cases.filter((other) => other.kind !== entry.kind && other.hash !== entry.hash).map((other) => other.hash);
     const older = { "lsa-chat": ["1a470872b7c7", "6eec3c52d7f6"], "lsa-ad-hoc": ["d2c11a8d1fc4", "af322735f939"], "lsa-ticket": [], "lsa-bound": ["45f06ec082fe", "221f330876c5"],
       "tpm-ticket": [], "tpm-bound": ["98c59773a1f2", "f2dd71d1af35"] }[entry.kind];
-    // A changed LSA template's new hash is the current label; TPM's current label is its retired one and stays valid.
+    // The latest hash under an older pin must fail for both roles.
     const current = personaVersion(entry.kind, true).split("@")[1]!;
-    const refusedHashes = [...(entry.lsa ? [current] : []), ...older, ...others, "000000000000"];
+    const refusedHashes = [current, ...older, ...others, "000000000000"];
     for (const hash of refusedHashes) {
       for (const bootstrap of [false, true]) {
         const persona = labelOf(entry.kind, hash, bootstrap);
@@ -240,6 +265,17 @@ describe("a pin naming a retired compiled-in default (ASMA-9626)", () => {
     // The exact pair under any other pin refuses: an unrelated revision, an empty pin, or a near miss of the retired one.
     for (const pin of ["0".repeat(64), "", RETIRED.slice(0, 63) + "0", RETIRED.slice(0, 12)])
       expect(personaRevision(labelOf(entry.kind, entry.hash), undefined, pin), pin).toBeNull();
+  });
+
+  it.each(cases)("reissues $kind only under its matching pre-progress pin", (entry) => {
+    const hash = RETIRED_DEFAULT_TEMPLATES.get(PRE_PROGRESS)![entry.kind]!;
+    for (const bootstrap of [false, true]) {
+      const label = labelOf(entry.kind, hash, bootstrap);
+      const issued = reissuePersona(labels(entry, label, PRE_PROGRESS), "claude", entry.place);
+      expect(issued).toMatchObject({ version: personaVersion(entry.kind, true) });
+      expect(personaRevision(personaVersion(entry.kind, bootstrap), undefined, PRE_PROGRESS)).toBeNull();
+      if (entry.kind === "lsa-ad-hoc") expect(adamLineagePersona(label, undefined, PRE_PROGRESS)).toBe(true);
+    }
   });
 
   it("keeps the unpinned path to the hash-only revisions issued before configuration", () => {
@@ -262,7 +298,7 @@ describe("a pin naming a retired compiled-in default (ASMA-9626)", () => {
 
   it("keeps the retained-configuration path exact and separate from the retired table", async () => {
     const { root, state } = await scratch();
-    const exm = await folder(root, "exm");
+    const exm = await folder(root, "exm", "ASMA");
     // A pin the project retains reissues its own text; the retired table never answers for it.
     await edit(exm, "for this ticket. Keep its plan", "for this ticket, retained. Keep its plan");
     const retained = await preview({ configDir: exm });
@@ -330,8 +366,8 @@ describe("per-project activation", () => {
   it("activates only the previewed bytes, only for an explicit project and only in the Paseo projects bound to it", async () => {
     const { root, state } = await scratch();
     const exm = await folder(root, "exm");
-    await edit(exm, "Topic: {topic}.\n      - section: lsa_tool_profile\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: operator_decision_rule\n      - section: shared_checkout\n      - section: chat_instructions",
-      "Topic: {topic}. EXM wording.\n      - section: lsa_tool_profile\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: operator_decision_rule\n      - section: shared_checkout\n      - section: chat_instructions");
+    await edit(exm, "Topic: {topic}.\n      - section: lsa_tool_profile\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: operator_decision_rule\n      - section: delivery_progress\n      - section: shared_checkout\n      - section: chat_instructions",
+      "Topic: {topic}. EXM wording.\n      - section: lsa_tool_profile\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: operator_decision_rule\n      - section: delivery_progress\n      - section: shared_checkout\n      - section: chat_instructions");
     const { revision } = await preview({ configDir: exm });
     expect(revision).not.toBe(builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision);
 
@@ -381,7 +417,9 @@ describe("per-project activation", () => {
     expect(othCatalog.known.map((entry) => entry.revision)).not.toContain(a.revision);
     // EXM's issued label is not a revision OTH can reissue.
     const label = templateVersion("lsa-ticket", exmCatalog.current!.templates["lsa-ticket"]!, true);
-    const labels = { role: "LSA", ticket: "ASMA-103", persona: label, [PROMPTS_REVISION_LABEL]: a.revision, "title.auto": "LSA • ASMA-103 • Route review" };
+    vi.stubEnv("KONTOR_CONFIG_DIR", EXAMPLES);
+    const labels = { role: "LSA", ticket: "EXM-103", persona: label, [PROMPTS_REVISION_LABEL]: a.revision, "title.auto": "LSA • EXM-103 • Route review" };
+    expect(reissuePersona({ ...labels, ticket: "ASMA-103" }, "claude", TICKET_PLACE, undefined, exmCatalog)).toHaveProperty("refused");
     expect(reissuePersona(labels, "claude", TICKET_PLACE, undefined, exmCatalog)).toMatchObject({ version: label });
     expect(reissuePersona(labels, "claude", TICKET_PLACE, undefined, othCatalog)).toHaveProperty("refused");
 
@@ -396,8 +434,8 @@ describe("per-project activation", () => {
   it("changes only new sessions: an earlier revision's label still reissues its own exact text", async () => {
     const { root, state } = await scratch();
     const exm = await folder(root, "exm");
-    await edit(exm, "Scope: ADHOC. Topic: {topic}.\n      - section: lsa_tool_profile\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: operator_decision_rule\n      - section: shared_checkout\n      - section: load_instructions",
-      "Scope: ADHOC. Topic: {topic}. First wording.\n      - section: lsa_tool_profile\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: operator_decision_rule\n      - section: shared_checkout\n      - section: load_instructions");
+    await edit(exm, "Scope: ADHOC. Topic: {topic}.\n      - section: lsa_tool_profile\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: operator_decision_rule\n      - section: delivery_progress\n      - section: shared_checkout\n      - section: load_instructions",
+      "Scope: ADHOC. Topic: {topic}. First wording.\n      - section: lsa_tool_profile\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: operator_decision_rule\n      - section: delivery_progress\n      - section: shared_checkout\n      - section: load_instructions");
     const first = await preview({ configDir: exm });
     await activate(state, { configDir: exm, revision: first.revision, expectedActive: "none", paseoProjects: ["prj-exm"] });
     const issued = (await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm")).current!;
@@ -562,8 +600,8 @@ describe("governed projection", () => {
     const { root } = await scratch();
     const exm = await folder(root, "exm");
     const domainPath = join(exm, "packs", "operational-domain.yml"), before = await readFile(domainPath, "utf8");
-    await edit(exm, "          The Kontor task graph is the resumable record. Change Kontor state only through the supported Kontor surfaces your seat is granted, and read back what you change.\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n  - role: TPM",
-      "          The Kontor task graph is the resumable record. Change Kontor state only through the supported Kontor surfaces your seat is granted, and read back what you change.\n          Governed EXM note.\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n  - role: TPM");
+    await edit(exm, "          The Kontor task graph is the resumable record. Change Kontor state only through the supported Kontor surfaces your seat is granted, and read back what you change.\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: delivery_progress\n  - role: TPM",
+      "          The Kontor task graph is the resumable record. Change Kontor state only through the supported Kontor surfaces your seat is granted, and read back what you change.\n          Governed EXM note.\n      - section: lsa_delivery\n      - section: release_refusal\n      - section: lsa_recovery_rule\n      - section: delivery_progress\n  - role: TPM");
     const pending = await preview({ configDir: exm });
     expect(pending.governed.domain_in_sync).toBe(false);
     await expect(projectGoverned({ configDir: exm })).rejects.toThrow("name the revision");
@@ -711,12 +749,12 @@ describe("plugin setup", () => {
 
 describe("lead default", () => {
   it("is optional, validated and part of the revision", () => {
-    expect(resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML).leadDefault).toBeNull();
-    const withDefault = swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n  model: opus\n");
+    expect(resolveSessionPrompts(swap("lead_default: {provider: codex}\n", "")).leadDefault).toBeNull();
+    const withDefault = swap("lead_default: {provider: codex}\n", "lead_default:\n  provider: claude\n  model: opus\n");
     expect(resolveSessionPrompts(withDefault).leadDefault).toEqual({ provider: "claude", model: "opus" });
-    expect(resolveSessionPrompts(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n")).leadDefault).toEqual({ provider: "claude", model: null });
-    expect(refused(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  model: opus\n"))).toContain("lead_default: is missing provider");
-    expect(refused(swap("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: \"two words\"\n"))).toContain("lead_default.provider");
+    expect(resolveSessionPrompts(swap("lead_default: {provider: codex}\n", "lead_default:\n  provider: claude\n")).leadDefault).toEqual({ provider: "claude", model: null });
+    expect(refused(swap("lead_default: {provider: codex}\n", "lead_default:\n  model: opus\n"))).toContain("lead_default: is missing provider");
+    expect(refused(swap("lead_default: {provider: codex}\n", "lead_default:\n  provider: \"two words\"\n"))).toContain("lead_default.provider");
   });
 });
 

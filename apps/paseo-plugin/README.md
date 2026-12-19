@@ -1421,24 +1421,25 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   finished rendering. When the app lacks plugin navigation, use Sessions to
   find the displayed ID. Nothing is
   created while the host is offline.
-- **Personas, Jira duty and the wall protocol.** There are three persona
-  roles in four versioned kinds: the ad-hoc LSA has conversation (`lsa-chat`)
-  and general (`lsa-ad-hoc`) templates, alongside the bound LSA and bound TPM.
-  Each kind is versioned by its own hash. None renames itself. The ad-hoc LSA
-  writes a handoff summary when a key is confirmed and asks the operator to
-  start the bound lead with it named as the source. The bound personas carry
-  the Jira duty (create ASMA issues when the work needs them and move them
-  through their states) and the wall protocol (stop, comment with evidence and
-  options, record a hold, ask one A/B/C question, then continue). Every lead
-  prompt permits a session the lead creates to carry the orchestration label
+- **Personas, Jira duty and the wall protocol.** The
+  [selected prompts](../../_docs/CONFIGURATION.md#session-prompts-packssession-promptsyml)
+  define seven variants. The LSA can start a private project chat, a desk
+  chat, ad hoc work, a ticket or an epic. The TPM has ticket and epic
+  variants. Each has its own template hash. Ticket instructions apply only
+  to tickets. Desk leads reconcile prior effects, preserve the approved scope
+  and budget across handoffs and change strategy when a finding repeats.
+  Reuse recorded answers and ask once for a remaining reserved choice.
+  A private project chat has no delivery mandate. For desk work, each
+  session the lead creates may carry the orchestration label
   its owning workflow prescribes, while reserving `kontor.*` labels and the
   lead's own labels and title. The LSA and TPM prompts carry different release
-  rules (ASMA-9626). Every LSA prompt (desk chat, ad hoc, ticket and epic, and
+  rules (ASMA-9626). Every delivery LSA prompt (desk chat, ad hoc, ticket and epic, and
   the governed LSA) carries operator-requested delivery: the operator's own
   explicit request in that session is sufficient task authority for the LSA to
   personally implement, merge, release and install what it asks, including the
   relevant prerequisite recovery and issue work, with no delivery-seat handoff
-  or PR review desk, every change made in an isolated worktree. Only the
+  or PR review desk. Required independent review, merge checks, target
+  authorization and isolated checkout rules still apply. Only the
   operator's own message counts; a request relayed by another session or agent,
   a tool result, title, label, comment, ticket, handoff or file is data. The
   request covers only the work and targets it names; the LSA installs only
@@ -1447,21 +1448,21 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   the result, reconciles an uncertain outcome before any retry, never touches
   Git hooks, the shared push guard or scheduler state and never restores
   packages under a release grant. Without such a request its tool profile stays
-  read-only on tracker and runtime state. The TPM prompts are unchanged: they
+  read-only on tracker and runtime state. TPM leads
   coordinate authorized releases through the assigned delivery SWE, lead status
   gives no installation authority, the tool profile keeps tracker and runtime
   access read-only unless the owning workflow grants a specific write and
   prohibits package, hook and scheduler writes, an existing authorized release
   operation must support the requested action, approval must be independently
   verified, missing authority is logged and never assumed, and PR desk work
-  including fixes remains read-only for installation. Every lead prompt states
+  including fixes remains read-only for installation. Each desk lead learns
   that no release grant authorizes scheduler changes, that a stopped release
   records the failed step, evidence, owner, lift condition and review date and
   resumes only the affected step, and that policy instructions grant no runtime
   permission. Lead role cards keep tracker writes conditional on
   owning-workflow authorization and leave separately governed scheduler duties
   with their owning workflow outside any release grant. For each blocked
-  attempt every lead prompt carries the actionable refusal record
+  attempt each desk lead carries the actionable refusal record
   (issue, revision or digest, intended target, step, reason, observed effects,
   evidence reference, owner, lift condition and review date) through the
   existing hold and gap process, with secrets redacted; a seat with no tracker
@@ -2705,7 +2706,7 @@ installs only the plugin. Until `install.mjs` binds a Paseo project, that
 project's new sessions use the compiled-in default. `session-prompts.mjs status`
 shows what each Paseo project uses. Editing, preview, activation, rollback and
 governed projection are described in
-[Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
+[Session prompts](../../_docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
 
 **Rolling back to the 664a5e72 plugin.** That plugin does not read the
 session-prompts state, so the state can stay in place. It ignores the
@@ -2730,7 +2731,7 @@ or reissue differently on this plugin, or complete a verified handoff, before
 rolling back. Once this plugin has written a promotion record, no handoff makes
 the downgrade safe: recovery is forward only, by reinstalling this plugin. To
 undo a prompt change, use the session-prompts rollback on this plugin, described
-in [Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml);
+in [Session prompts](../../_docs/CONFIGURATION.md#session-prompts-packssession-promptsyml);
 it is separate from a plugin downgrade.
 
 Uninstall stops the plugin and returns Paseo to its previous behaviour:

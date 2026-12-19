@@ -1,3 +1,4 @@
+import { projectIdentity, selectedIssue } from "./project-identity";
 import { execFile } from "node:child_process";
 import { lstatSync, statSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
@@ -25,7 +26,7 @@ import { DEFAULT_SESSION_PROMPTS_YAML } from "./session-prompts-default";
 import { KINDS, PERSONA_KINDS, SESSION_PROMPTS_STATE, builtinCatalog, loadPromptCatalog, sha256, templateVersion,
   type PersonaKind, type PromptCatalog, type ResolvedPrompts } from "./session-prompts";
 import {
-  CREATE_REQUEST_LABEL, CREATE_ROLES, PROMPTS_REVISION_LABEL, CREATE_SCOPE, CREATE_STARTS, JIRA_KEY_PATTERN, PERSONA_PROVIDERS, TITLE_AUTO_LABEL, TITLE_SEPARATOR, checkCreate, createChoiceProblem, createOutcomeSchema, createProviders, createRequestSchema,
+  CREATE_REQUEST_LABEL, CREATE_ROLES, PROMPTS_REVISION_LABEL, CREATE_SCOPE, CREATE_STARTS, PERSONA_PROVIDERS, TITLE_AUTO_LABEL, TITLE_SEPARATOR, checkCreate, createChoiceProblem, createOutcomeSchema, createProviders, createRequestSchema,
   deskIssueProblem, deskKind, deskName, executeCreate, featureValuesProblem, featureValuesSchema, issueTopic, jiraIssueSchema, leadTitle, leadWorkspaceName, normalizeTopic, openingTopic, readCreateFeatures, readCreateOptions, settingIdProblem, topicProblem,
   type CreateDesk, type CreateFeature, type CreateOptions, type CreateOutcome, type CreateRequest, type CreateRole, type CreateScope, type CreateStart, type FeatureValues, type JiraIssue, type JiraIssueClass, type LeadWorkspace,
 } from "../shared/session-create";
@@ -83,15 +84,6 @@ export function createSwitchProblem(file: string): string | null {
   return "New session is off: the host's create switch is not valid. The operator corrects it on the host computer.";
 }
 
-/**
- * The one rule every desk persona carries: a created session labels its own confirmed scope and workflow routing,
- * never a sibling's. The text lives in the shipped default; this copy is the regression oracle for it.
- */
-export const SCOPE_LABEL_RULE = "A session you create gets the labels of its own confirmed scope: epic=<KEY>, task=<KEY> when it works one task, role=<code>, and the orchestration label its owning workflow prescribes for that launch. Never copy yours or a sibling's; omit a key nothing confirms.";
-
-/** The operator decision rule every desk persona carries (ASMA-9560). The text lives in the shipped default; this copy is its regression oracle. */
-export const OPERATOR_DECISION_RULE = "Continue routine retries and review rounds under existing authority; do not ask the operator about routine progress. Before asking about a destructive change, assess actual usage, references, ownership and backup; pursue reversible alternatives first and never assume old or unobserved data is disposable. For a real operator decision, explain in plain everyday English the goal being pursued, the affected item, what went wrong and why, what could happen if they act or wait, why it matters, what the evidence does and does not prove, your recommended safest action and reason, and ask one concrete question. State the safe default: preserve existing or uncertain data and keep unrelated work going. Do not repeat the same question while the facts are unchanged.";
-
 const LAUNCH_NAMES: Record<PersonaKind, string> = {
   "lsa-project": "A project chat", "lsa-chat": "An Adam desk chat", "lsa-ad-hoc": "An ad hoc LSA", "lsa-ticket": "An LSA for a ticket",
   "lsa-bound": "An LSA for an epic", "tpm-ticket": "A TPM for a ticket", "tpm-bound": "A TPM for an epic",
@@ -127,6 +119,11 @@ const LEGACY_REVISIONS: Partial<Record<PersonaKind, readonly string[]>> = {
  * session-prompts.test.ts fails when sync-default retires a default that has no row here.
  */
 export const RETIRED_DEFAULT_TEMPLATES: ReadonlyMap<string, Readonly<Partial<Record<PersonaKind, string>>>> = new Map([
+  // The default before progress-aware delivery. Match both the exact pin and the issued persona.
+  ["6b3886478ecb1abcfa0be0f1fcfe6bfe2e0ff07e8c5349531a5837553e6c1503", {
+    "lsa-chat": "4e635481f228", "lsa-ad-hoc": "ae8e19ad03a8", "lsa-ticket": "7276aec7015e",
+    "lsa-bound": "dca53f0709ba", "tpm-ticket": "181edbefdd3c", "tpm-bound": "afe0edef79e2",
+  }],
   // ASMA-9561 (dc5bfd1d).
   ["a6512f562c64fd19453e2a6599d97027ba867a0b12065c1c57915434223bf332", { "lsa-chat": "7b53a381ef0b", "lsa-ad-hoc": "02a97a78d109",
     "lsa-ticket": "14af94c4d850", "lsa-bound": "ef62c1f8b151", "tpm-ticket": "181edbefdd3c", "tpm-bound": "afe0edef79e2" }],
@@ -180,7 +177,7 @@ export function effectivePersonaVersion(label: string, catalog: PromptCatalog = 
  * bootstrap); pre-ASMA-9520 af322735f939 predates the chain rule and is deliberately not accepted. Current
  * revisions, compiled or activated for this project, stay eligible.
  */
-const ADAM_LINEAGE_ISSUER_REVISIONS = ["02a97a78d109", "d2c11a8d1fc4", "108802271652", "6897453290bd"] as const;
+const ADAM_LINEAGE_ISSUER_REVISIONS = ["ae8e19ad03a8", "02a97a78d109", "d2c11a8d1fc4", "108802271652", "6897453290bd"] as const;
 export function adamLineagePersona(label: string, catalog: PromptCatalog = BUILTIN, pin?: string): boolean {
   const known = issuedPersona(label, pin, catalog);
   if (!known || known.kind !== "lsa-ad-hoc") return false;
@@ -254,7 +251,7 @@ function reissueHistoricalPersona(
     if (scope === CREATE_SCOPE) {
       if (autoTitle !== leadTitle("LSA", null, topic) || labels.epic !== undefined) return { refused: refusal };
     } else {
-      if (!JIRA_KEY_PATTERN.test(scope) || autoTitle !== leadTitle("LSA", scope, topic) || labels.epic !== scope) return { refused: refusal };
+      if (!selectedIssue(scope) || autoTitle !== leadTitle("LSA", scope, topic) || labels.epic !== scope) return { refused: refusal };
       allowed.push("epic");
     }
   } else {
@@ -284,6 +281,10 @@ export type LegacyAdamPlacement = { epic: string | null };
 export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string },
   lineage?: { legacyAdamPlacement: LegacyAdamPlacement }, catalog: PromptCatalog = BUILTIN): ReissuedPersona | { refused: string } {
   const supported = PERSONA_PROVIDERS.includes(provider);
+  for (const key of [labels.epic, labels.ticket]) {
+    if (key !== undefined && (!selectedIssue(key) || (catalog.projectKey && !key.startsWith(catalog.projectKey + "-"))))
+      return { refused: "The recorded issue is outside this project's prompt binding." };
+  }
   const historical = historicalPersonaProvenance(labels.persona ?? "");
   if (historical) return reissueHistoricalPersona(labels, historical, supported, place);
   const historicalProblem = historicalRevisionLabelProblem(labels.persona ?? "");
@@ -296,6 +297,8 @@ export function reissuePersona(labels: Record<string, string>, provider: string,
     supported, version: templateVersion(kind, prompts.templates[kind]!, supported), revision: prompts.revision, messages: prompts.messages });
   const autoTitle = labels[TITLE_AUTO_LABEL] ?? "", [role, scope, topic] = autoTitle.split(TITLE_SEPARATOR) as [CreateRole, string?, string?];
   const key = scope === CREATE_SCOPE ? null : scope ?? null, start: CreateStart = key ? "from-jira" : "ad-hoc";
+  if (key && (!selectedIssue(key) || (catalog.projectKey && !key.startsWith(catalog.projectKey + "-"))))
+    return { refused: "The title scope is outside this project's prompt binding." };
   // A successor created by the historical 14974094 ADAM adoption keeps its verified legacy placement only while the
   // caller has positively established the authoritative successor/predecessor receipt chain and current ownership.
   if (lineage) {
@@ -307,7 +310,7 @@ export function reissuePersona(labels: Record<string, string>, provider: string,
     if (key === null) {
       if (labels.epic !== undefined && labels.epic !== legacy.epic)
         return { refused: "This session's historical ADAM scope no longer matches its authoritative canon; reconcile it before takeover." };
-    } else if (!JIRA_KEY_PATTERN.test(key) || labels.epic !== key || legacy.epic !== key) {
+    } else if (!selectedIssue(key) || labels.epic !== key || legacy.epic !== key) {
       return { refused: "This session's historical ADAM scope no longer matches its authoritative canon; reconcile it before takeover." };
     }
     const titleIssue = titleProblem(autoTitle);
@@ -345,7 +348,9 @@ export type SeatCreateSpec = {
   autoTopic?: true;
   openingChat?: true;
   chatProjectId?: string;
-  quick?: { validUntil: number; notice?: string; profile?: CreateOutcome["chatProfile"]; check: () => Promise<string | null> };
+  quick?: { validUntil: number; notice?: string; profile?: CreateOutcome["chatProfile"];
+    reselect?: () => Promise<{ model: string; effort: string | null; notice: string } | null>;
+    check: () => Promise<string | null> };
   requireSafeMode?: true;
   requestId: string;
   title: string;
@@ -575,7 +580,7 @@ function keyedHistoricalAuto(labels: Record<string, string>): { key: string; top
   const autoTitle = labels[TITLE_AUTO_LABEL] ?? "", parts = autoTitle.split(TITLE_SEPARATOR);
   if (parts.length !== 3) return null;
   const [role, key, topic] = parts as [string, string, string];
-  if (role !== "LSA" || !key || !JIRA_KEY_PATTERN.test(key) || !topic || topicProblem(topic) || titleProblem(autoTitle)
+  if (role !== "LSA" || !key || !selectedIssue(key) || !topic || topicProblem(topic) || titleProblem(autoTitle)
     || leadTitle("LSA", key, topic) !== autoTitle) return null;
   return { key, topic, autoTitle };
 }
@@ -990,7 +995,10 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       const issueClass = scope.issueClass ?? (desk.kind === "adam" ? "epic" : desk.kind === "tickets" ? "non-epic" : "eligible");
       const result = await jira({ query: scope.issueKey ?? "", issueClass, openOnly: true });
       if (result.failure) jiraProblem = `Jira could not be read: ${result.failure}`;
-      else issues = result.issues;
+      else {
+        const project = projectIdentity();
+        issues = result.issues.filter(issue => selectedIssue(issue.key, project));
+      }
     }
     return { enabled: !disabledReason && !folderProblem, disabledReason: disabledReason ?? folderProblem, desks, catalogProjectId: desk?.projectId ?? null, providers,
       profile: profile ? { name: profile.name, provider: profile.provider, model: profile.model ?? null, modeId: profile.modeId ?? null, effort: profile.thinkingOptionId ?? null } : null,
@@ -1023,7 +1031,18 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       const withheld = catalog.problemFor(spec.provider);
       if (withheld) return { problem: withheld };
       const providers = createProviders(catalog);
-      const choice = createChoiceProblem(providers, spec);
+      let choice = createChoiceProblem(providers, spec);
+      // Reconcile a disappearing fallback before recording any intent. Both the original
+      // and replacement must be selected by the same verified fleet binding.
+      if (choice && spec.quick?.reselect) {
+        const next = await spec.quick.reselect();
+        if (next) {
+          spec.model = next.model;
+          spec.effort = next.effort;
+          spec.quick.notice = next.notice;
+          choice = createChoiceProblem(providers, spec);
+        }
+      }
       if (choice) return { problem: choice };
       if (spec.requireSafeMode && providers.find(p => p.id === spec.provider)?.modes.some(m => m.id === spec.modeId && m.dangerous))
         return { problem: "Review the operating mode in New lead before starting." };
@@ -1158,7 +1177,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     let key: string | null = null, canonicalEpic: string | null = null, topic: string;
     if (input.start === "from-jira") {
       const wanted = (input.issueKey ?? "").trim().toUpperCase();
-      if (!JIRA_KEY_PATTERN.test(wanted)) return refusal("Choose an ASMA issue key, for example ASMA-1234.");
+      if (!selectedIssue(wanted)) return refusal("Choose an issue key from the selected tracker project.");
       const read = await jira({ query: wanted, issueClass: null, openOnly: false });
       if (read.failure) return refusal(`Jira could not be read: ${read.failure}.`);
       const issue = read.issues.find((entry) => entry.key === wanted);
@@ -1215,6 +1234,8 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     // A non-epic issue is a ticket launch: it never receives an epic persona.
     const personaKind: PersonaKind = ordinary ? "lsa-project" : openingChat ? "lsa-chat" : personaFor(input.role, input.start, key && !canonicalEpic ? "ticket" : "epic");
     const catalog = await readPrompts(folder?.nativeProjectId ?? desk.projectId), prompts = catalog.current;
+    if (key && (!selectedIssue(key) || (catalog.projectKey && !key.startsWith(catalog.projectKey + "-"))))
+      return refusal("The issue and this desk's prompt binding belong to different projects.", title);
     if (!prompts) return refusal(`This project's session prompts could not be verified (${catalog.problem}). The operator reads them with the session-prompts status command.`, title);
     if (prompts.templates[personaKind] === null) return refusal(`${LAUNCH_NAMES[personaKind]} is switched off in this project's session prompts.`, title);
     const fleetSlot = prompts.fleetSlots[personaKind];
@@ -1232,21 +1253,34 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       // A private folder has no implicit association with the operator's fleet or role profiles.
       if (ordinary && original.quickChat?.profile) return refusal("Choose a model for this project in New lead.", title);
       // A configured seat is resolved by the same fleet resolver; only which eligible seat is read changes.
-      // The project's lead default replaces the Codex fallback only; a saved operator default still wins.
+      // The project's lead default replaces the shipped fallback only; a saved operator default still wins.
       const choose = () => selectChat(client, cwd, original, defaults, ordinary ? noProjectFleet
         : fleetSlot ? (projectId: string) => chatFleet(projectId, undefined, undefined, fleetSlot) : undefined, undefined, prompts.leadDefault ?? undefined);
-      const selection = await choose();
-      if ("problem" in selection) return { ...refusal(selection.problem, title), profile: selection.profile };
+      const initial = await choose();
+      if ("problem" in initial) return { ...refusal(initial.problem, title), profile: initial.profile };
+      let selection = initial;
+      const sameProfile = (other: typeof initial) => other.profile?.policyHash === initial.profile?.policyHash &&
+        other.profile?.bindingKey === initial.profile?.bindingKey && other.profile?.chain === initial.profile?.chain;
       input = { ...original, model: selection.model, effort: selection.effort };
-      quick = { validUntil: selection.validUntil, notice: selection.notice, profile: selection.profile, check: async () => {
-        const now = await choose();
-        if ("problem" in now) return now.problem;
-        if (now.model !== selection.model || now.effort !== selection.effort || now.profile?.policyHash !== selection.profile?.policyHash ||
-          now.profile?.bindingKey !== selection.profile?.bindingKey || Math.min(now.validUntil, selection.validUntil) < Date.now())
-          return "The model or its health changed. Choose a model again.";
-        quick!.validUntil = Math.min(now.validUntil, selection.validUntil);
-        return null;
-      } };
+      quick = { validUntil: selection.validUntil, notice: selection.notice, profile: selection.profile,
+        reselect: !initial.profile || ordinary || original.featureValues ? undefined : async () => {
+          const next = await choose();
+          if ("problem" in next || !next.notice || !sameProfile(next) || next.model === initial.model ||
+            next.effort !== initial.effort || !(Date.now() < next.validUntil)) return null;
+          selection = next;
+          quick!.validUntil = next.validUntil;
+          return { model: next.model, effort: next.effort, notice: next.notice };
+        },
+        check: async () => {
+          const now = await choose();
+          if ("problem" in now) return now.problem;
+          const expiry = Math.min(selection.validUntil, now.validUntil);
+          if (now.model !== selection.model || now.effort !== selection.effort || !sameProfile(now) || !(expiry > Date.now()))
+            return "The route changed or expired before dispatch. No session was created.";
+          quick!.validUntil = expiry;
+          return null;
+        },
+      };
     }
     const persona = personaPrompt(personaKind, { desk: folder ? "DESK • ADAM" : desk.project,
       workspace: workspaceName, workspaceId: workspaceId ?? "id assigned at creation", topic, title, key }, prompts);
@@ -1269,6 +1303,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       workspaceId, anchorWorkspaceId: desk.anchorWorkspaceId, workspaceName, cwd: checkout,
       createWorkspace: workspaceId || folder ? null : () => createLeadWorkspace(client, desk, slot, input.requestId),
       revalidate: key ? async () => {
+        if (!selectedIssue(key!)) return "The selected project changed before dispatch.";
         const current = await jira({ query: key!, issueClass: null, openOnly: false });
         if (current.failure) return `Jira could not be read: ${current.failure}.`;
         const issue = current.issues.find((entry) => entry.key === key);

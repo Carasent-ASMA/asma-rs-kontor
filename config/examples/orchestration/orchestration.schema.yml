@@ -1,5 +1,5 @@
 # Machine-readable companion to the `project:` block documented in
-# docs/CONFIGURATION.md. It states required key presence plus the named
+# _docs/CONFIGURATION.md. It states required key presence plus the named
 # cross-field rules; the schema tests in
 # crates/kontor-fleet/tests/config_examples.rs prove those against both the
 # neutral example and ASMA's concrete values.

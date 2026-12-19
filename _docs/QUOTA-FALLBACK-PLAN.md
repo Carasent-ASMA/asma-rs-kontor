@@ -20,7 +20,7 @@ account/provider/rung runs next" under that ticket. This document is the
 implementation record for the Kontor half; it is not a new plan.
 
 Continues: ASMA-7854 / KON-MVP-25, which built the *authoring* half of the model
-chain (`evidence/ASMA-7854-IMPLEMENT-HANDOFF.md`).
+chain (`_docs/evidence/ASMA-7854-IMPLEMENT-HANDOFF.md`).
 
 ## The incident
 

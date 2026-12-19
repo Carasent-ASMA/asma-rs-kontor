@@ -68,6 +68,16 @@ reviews continue to use their own selected activation and authority.
   Fleet changes do not silently migrate running occupants or erase frozen pins;
   use the supported policy-selection and lifecycle transition.
 
+## Fallback within the mandate
+
+Check authorized scope, actual capability, contributor independence,
+availability and remaining funds. Follow the selected order among eligible
+routes without asking the operator to choose equivalents. The same role
+has the same obligations at every eligible position. Before a handoff,
+reconcile outstanding effects, preserve work and counters, and verify
+that one owner resumes useful progress. A replacement never creates
+additional authority or budget.
+
 ## One policy source
 
 Keep model rosters, allow/deny lists and fallback order in the fleet. Skills,

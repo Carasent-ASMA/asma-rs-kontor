@@ -10,14 +10,14 @@ kontor --tier operator project-init --config-dir "$CONFIG"
 ```
 
 The starter includes `host.yml` and omits the alert and watchdog samples.
-It preserves existing folders. See [first start](../../docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly)
+It preserves existing folders. See [first start](../../_docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly)
 for the file states and migration procedure. Replace the synthetic settings
 before selecting the folder. Nothing is connected, activated or authorized
 by creating it.
 
-Links beginning with `../../docs/` apply in the pack checkout only. When
-reading a copied README, open `docs/SETUP-A-PROJECT.md` §7.1 and
-`docs/CONFIGURATION.md` in the pinned pack checkout.
+Links beginning with `../../_docs/` apply in the pack checkout only. When
+reading a copied README, open `_docs/SETUP-A-PROJECT.md` §7.1 and
+`_docs/CONFIGURATION.md` in the pinned pack checkout.
 
 ## Selection
 
@@ -114,7 +114,7 @@ Paths are classified, not resolved uniformly:
 Kontor Paseo plugin issues to new LSA and TPM sessions. Its `governed` entries
 match `role_prompts` in `packs/operational-domain.yml`. The plugin activates
 the file per project, and edits have no effect until then. See
-[Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
+[Session prompts](../../_docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
 
 ## Bootstrap and activated settings
 
@@ -234,4 +234,4 @@ edit changes only new placements; an active run keeps its snapshot and fails
 closed rather than being remapped.
 
 The schema and the migration contract are in
-[`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md#the-selected-config-folder-yaml-only).
+[`_docs/CONFIGURATION.md`](../../_docs/CONFIGURATION.md#the-selected-config-folder-yaml-only).

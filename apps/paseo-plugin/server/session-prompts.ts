@@ -60,7 +60,7 @@ export type ResolvedPrompts = {
   /** The core-team seat whose fleet binding a launch's route uses; absent keeps the code's own seat selection. */
   fleetSlots: Partial<Record<PersonaKind, string>>;
   messages: { handoffIntro: string; bootstrapNotice: string };
-  /** The model a new lead starts with when the operator saved none; null keeps the code's Codex default. */
+  /** The model a new lead starts with when the operator saved none; null inherits the shipped prompt pack. */
   leadDefault: { provider: string; model: string | null } | null;
   /** Sorted by role code, as projected into the operational domain's role_prompts. */
   governed: GovernedPrompt[];
@@ -289,7 +289,7 @@ async function yamlFile(path: string, what: string, limit = MAX_SOURCE_BYTES): P
 
 /**
  * The optional `orchestration_surface` block: each orchestration surface's plan and tracker spellings
- * (docs/GLOSSARY.md). Its shape is checked exactly as kontord's bundle reader checks it, and nothing reads it: it selects
+ * (_docs/GLOSSARY.md). Its shape is checked exactly as kontord's bundle reader checks it, and nothing reads it: it selects
  * no project, prompt, role, permission, route or activation.
  */
 function surfaceSpellings(value: unknown): void {

@@ -77,12 +77,17 @@ describe("ADHOC LSA conditional promotion", () => {
     const current = resolveSessionPrompts(DEFAULT_SESSION_PROMPTS_YAML.replaceAll("Scope: ADHOC. Topic: {topic}.", "Scope: ADHOC. Topic: {topic}. Configured."));
     const issued = templateVersion("lsa-ad-hoc", current.templates["lsa-ad-hoc"]!, true);
     expect(issued).not.toBe(personaVersion("lsa-ad-hoc", true));
-    const catalog: PromptCatalog = { builtin, current, projectKey: "EXM", active: null, problem: null, known: [builtin, current] };
+    const catalog: PromptCatalog = { builtin, current, projectKey: "ASMA", active: null, problem: null, known: [builtin, current] };
     const reader = vi.fn<PromptReader>(async () => catalog);
     const labels = { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: issued };
     const pinned = await setup({ source: agent("agent-adhoc", { labels: { ...labels, [PROMPTS_REVISION_LABEL]: current.revision } }), prompts: reader });
     expect(await pinned.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" })).toMatchObject({ state: "promoted" });
     expect(reader).toHaveBeenCalledWith("prj-adam");
+    const foreign = await setup({ source: agent("agent-adhoc", { labels: { ...labels, [PROMPTS_REVISION_LABEL]: current.revision } }),
+      prompts: async () => ({ ...catalog, projectKey: "EXM" }) });
+    expect(await foreign.service.promote({ requestId: randomUUID(), agentId: "agent-adhoc", epic: "ASMA-100" }))
+      .toMatchObject({ state: "refused", message: expect.stringContaining("different projects") });
+    expect(foreign.send).not.toHaveBeenCalled();
     // Unpinned, the label can only be a fixed legacy one; pinned to a revision this project does not hold, it fails closed.
     for (const [patch, prompts, refusal] of [[{}, reader, "legacy fixed ADHOC persona"], [{ [PROMPTS_REVISION_LABEL]: current.revision }, undefined, "persona.revision pin is not a revision"]] as const) {
       const s = await setup({ source: agent("agent-adhoc", { labels: { ...labels, ...patch } }), prompts });

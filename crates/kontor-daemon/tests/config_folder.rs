@@ -257,7 +257,7 @@ fn selected_resource_paths_and_worktree_layout_refuse_invalid_sources_without_gu
         "checkouts/tickets/<key-slug>/<module>"
     );
     assert!(
-        !folder.join("project/docs").exists(),
+        !folder.join("project/_docs").exists() && !folder.join("project/docs").exists(),
         "project resources are never config references"
     );
     assert!(

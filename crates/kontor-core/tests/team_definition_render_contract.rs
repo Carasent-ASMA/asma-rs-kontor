@@ -52,7 +52,7 @@ fn display_named_slot(id: &str, label: &str) -> TeamDefinitionSeatSlot {
 }
 
 /// The recommended ASMA definition: the contract table of
-/// `docs/NATIVE_NAMING.md`, expressed as one validated revision.
+/// `_docs/NATIVE_NAMING.md`, expressed as one validated revision.
 fn recommended() -> TeamDefinitionSpec {
     let container = |code: &str,
                      parent: Option<&str>,
