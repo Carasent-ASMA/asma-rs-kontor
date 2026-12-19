@@ -119,7 +119,7 @@ try {
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
   const hash = s => createHash("sha256").update(s).digest("hex");
-  console.log(JSON.stringify({
+  const evidence = {
     session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),
     provider:agent.provider,model:agent.model,mode:agent.currentModeId,
     effort:agent.effectiveThinkingOptionId??agent.thinkingOptionId??null,
@@ -128,12 +128,66 @@ try {
     started:typeof accepted.turnId==="string" && !!accepted.turnId.trim() &&
             (!tail.turnId || tail.turnId===accepted.turnId),
     error:agent.lastError?hash(agent.lastError):null
-  }));
+  };
+  if (operation) {
+    const {step, target, source, text, messageId} = operation;
+    const {buildProviderSwitchHandoff, prependHandoffAttachment, renderProviderPromptText} =
+      await import("../server/dist/server/server/agent/provider-switch/handoff-context.js");
+    const proof = step === "proof";
+    const expected = proof ? target : source;
+    const prior = operation.intent;
+    if (page.hasOlder || !evidence.started ||
+        (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) !== 0 ||
+        expected.provider!==agent.provider || expected.model!==agent.model ||
+        expected.mode!==evidence.mode || expected.effort!==evidence.effort ||
+        source.provider===target.provider || agent.workspaceId!==operation.workspace ||
+        agent.cwd!==operation.cwd || agent.title!==operation.title) throw Error();
+    const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
+    const history=page.entries.slice(0,boundary);
+    if (boundary<=0 || history.length>80 || history.at(-1).seqEnd!==operation.seq ||
+        history.findLast(e=>e.item.type==="user_message")?.item.messageId!==operation.priorInput ||
+        history.at(-1).item.type!=="assistant_message" ||
+        hash(history.at(-1).item.text)!==operation.last) throw Error();
+    const context=buildProviderSwitchHandoff({rows:history,hasOlder:false,
+      fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
+    if (!context.attachment || context.summary.truncated || !context.summary.includedItems) throw Error();
+    const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
+    const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),sourceSession:proof?prior.sourceSession:hash(sid),
+                    server:hash(instance.serverId),summary:hash(JSON.stringify(context.summary))};
+    if (step!=="plan" && Object.keys(intent).some(k=>intent[k]!==prior[k])) throw Error();
+    if (proof) {
+      const marker=page.entries[boundary].item;
+      const first=page.entries.slice(boundary+1).find(e=>e.item.type==="user_message");
+      if (marker.type!=="provider_switch" || marker.fromProvider!==source.provider ||
+          marker.fromModel!==source.model || marker.toProvider!==target.provider ||
+          marker.toModel!==target.model || !marker.fromSessionId ||
+          hash(marker.fromSessionId)!==intent.sourceSession ||
+          (marker.toSessionId && marker.toSessionId!==sid) ||
+          marker.context?.includedItems!==context.summary.includedItems ||
+          marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
+          first!==accepted || input.messageId!==messageId || input.text!==text ||
+          first.seqStart<=page.activeSegmentStartSeq) throw Error();
+      evidence.admission={marker:page.activeSegmentStartSeq,first:first.seqStart,
+                          turn:hash(first.turnId),composed:intent.composed,session:evidence.session};
+    } else {
+      if (!["plan","switch"].includes(step) || !client.getLastServerInfoMessage()?.features?.providerSwitching ||
+          typeof client.switchAgentProvider!=="function" || agent.status!=="error" ||
+          evidence.session!==operation.session || evidence.error!==operation.error ||
+          !Number.isFinite(operation.expiry) || Date.now() >= operation.expiry) throw Error();
+      evidence.intent=intent;
+      if (step==="switch") {
+        // The request ID is durable. Never queue a switch behind unrelated work.
+        await client.switchAgentProvider(id,{provider:target.provider,model:target.model,modeId:target.mode,
+          thinkingOptionId:target.effort,text,messageId});
+      }
+    }
+  }
+  console.log(JSON.stringify(evidence));
 } finally { await client.close(); }
 """
 
 
-def session(place: dict, attempt: dict, status: str, last: dict, input_id: str) -> tuple[str, int]:
+def _native(attempt, operation=None):
     base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     cli = base / "paseo/qualified-runtime/current/source/packages/cli"
     if not cli.is_absolute() or os.environ.get("PASEO_HOST"):
@@ -142,7 +196,7 @@ def session(place: dict, attempt: dict, status: str, last: dict, input_id: str) 
         raw = subprocess.run(
             ["node", "--input-type=module", "-", attempt["agent_id"]],
             cwd=cli,
-            input=_READ,
+            input="const operation=" + json.dumps(operation, allow_nan=False) + ";\n" + _READ,
             text=True,
             capture_output=True,
             check=True,
@@ -150,7 +204,11 @@ def session(place: dict, attempt: dict, status: str, last: dict, input_id: str) 
         )
     except (OSError, subprocess.SubprocessError):
         raise ValueError("Native queue or provider session unavailable.") from None
-    evidence = direct._mapping(json.loads(raw.stdout, object_pairs_hook=direct._unique))
+    return direct._mapping(json.loads(raw.stdout, object_pairs_hook=direct._unique))
+
+
+def session(place: dict, attempt: dict, status: str, last: dict, input_id: str) -> tuple[str, int]:
+    evidence = _native(attempt)
     expected_error = None
     if status == "error":
         error = guidance._text(last.get("text")).removeprefix("[System Error] ")
@@ -217,6 +275,13 @@ def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
         return None
     error = text.removeprefix("[System Error] ")
     if re.fullmatch(
+        r"(?:Insufficient Balance|Quota exceeded|Rate limit exceeded|Model retired|Provider unavailable)"
+        r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
+        error,
+        re.IGNORECASE,
+    ):
+        return "capacity"
+    if re.fullmatch(
         r"Codex app-server exited with code [1-9][0-9]* and signal null(?:\nprovider crashed)?",
         error,
     ):
@@ -242,3 +307,45 @@ def instruction(receipt: dict, nonce: str) -> str:
         "If already complete, return the evidence only. Respect any stop, permission, "
         "or ownership hold. Otherwise finish the remaining work and verify the outcome."
     )
+
+
+def native_switch(attempt, place, title, record, step):
+    """Plan and prove the native handoff from the same pinned source history."""
+    switch = record["switch"]
+    message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
+    if hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]:
+        raise ValueError("Changed continuation.")
+    operation = dict(
+        step=step,
+        cwd=place["cwd"],
+        workspace=place["workspace_id"],
+        title=title,
+        messageId=switch["id"],
+        text=message,
+        source=switch["source"],
+        target=switch["target"],
+        session=switch["session"],
+        seq=record["seq"],
+        priorInput=switch["prior_input"],
+        error=switch["error"],
+        last=switch["last"],
+        expiry=switch["expiry"],
+        intent=switch.get("intent"),
+    )
+    evidence = _native(attempt, operation)
+    if step == "proof":
+        proof = direct._mapping(evidence.get("admission"))
+        if (
+            type(proof.get("marker")) is not int
+            or type(proof.get("first")) is not int
+            or not record["seq"] < proof["marker"] < proof["first"]
+            or proof.get("composed") != switch["intent"]["composed"]
+        ):
+            raise ValueError("Missing first turn.")
+        guidance._sha(proof.get("session"))
+        guidance._sha(proof.get("turn"))
+        return proof
+    return {
+        k: guidance._sha(evidence["intent"][k])
+        for k in ("history", "composed", "sourceSession", "server", "summary")
+    }

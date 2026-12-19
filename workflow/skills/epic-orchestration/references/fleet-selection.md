@@ -108,7 +108,7 @@ permission mode by native provider. Without that configuration use the
 project's existing placement procedure. Keep the same ownership, capacity,
 budget, role and checkout checks. Supply all contributor vendor exclusions
 for independent work. This command does not admit work, perform a formal
-review, take over a session or authorize a provider change on active work.
+review, take over a session or grant a provider change by itself.
 
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
@@ -163,6 +163,39 @@ continuation was unavailable at admission. A `resume_unconfirmed`
 reservation requires readback of the exact follow-up message. Never
 resend the assignment, infer success from an edited file or continue
 past an unknown tool effect.
+
+### Recovery after a supervisor or provider stops
+
+Two optional lists under `direct_delivery` in `orchestration/tooling.yml`
+name existing team bindings. Both default to empty. Pin the approved
+configuration when dispatching. A new grant cannot expand an older
+assignment. Keep required independent review and lifecycle holds.
+
+- `native_switch_bindings` permits the native Paseo provider switch for
+  a confirmed balance, quota, rate, retirement or provider refusal after
+  turn admission. Preserve the original role and contributor exclusions.
+  The resolver excludes the failed native provider, keeps the same agent,
+  and requires an eligible model, effort and mode. Never create a successor
+  to resolve an ambiguous switch.
+- `watch_bindings` registers top-level supervised assignments with the
+  local recovery ledger. A separately authorized watcher can reconcile
+  one scan at a time. An active process holds the assignment lock.
+  An exited process releases it. A scan can resume registered work but
+  cannot create a placement, impersonate a parent or extend the window.
+
+Before a switch, reserve one message ID and separate digests for the
+original task, continuation and reconstructed provider prompt. Use the
+qualified runtime's handoff formatter. Truncated history or an unavailable
+formatter holds the switch. Observe the source session, segment marker,
+target configuration and first admitted turn on the same host. A settings
+change alone leaves `switch_unconfirmed`. Wait for late evidence without
+issuing the operation again. The reconstructed digest describes expected
+composition. It does not prove what the remote provider received.
+
+Watchers must retain the original private configuration and input files.
+Do not schedule a new watcher. A notification-only grant provides no
+permission to resume work. The normal independent verification requirement
+applies after either recovery path.
 
 ### Return an independent observation
 

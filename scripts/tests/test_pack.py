@@ -1187,7 +1187,7 @@ class ConfigRefusalRenderTests(PackCase):
                 fleet = Path("epic-orchestration/scripts/kontor_fleet")
                 fleet_files = {
                     fleet / name: (REPO_ROOT / "workflow/skills" / fleet / name).read_bytes()
-                    for name in ("__init__.py", "continuation.py", "direct.py", "dispatch.py", "guidance.py", "release.py", "replica.py", "tracking.py")
+                    for name in ("__init__.py", "continuation.py", "direct.py", "dispatch.py", "guidance.py", "release.py", "replica.py", "supervision.py", "tracking.py")
                 }
                 additions = {
                     Path(name): (REPO_ROOT / "workflow/skills" / name).read_bytes()

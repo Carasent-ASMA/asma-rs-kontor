@@ -667,3 +667,230 @@ class ContinuationEvidence(unittest.TestCase):
             ):
                 with self.assertRaises(ValueError):
                     session(**change)
+
+
+class NativeRecovery(unittest.TestCase):
+    setUp = Dispatch.setUp
+    deliver = Dispatch.deliver
+    guide = Dispatch.guide
+    paseo = Dispatch.paseo
+
+    def resolve(self, *args, **kwargs):
+        route = Dispatch.resolve(self, *args, **kwargs)
+        route.update(
+            host_hash=d._sha(self.host.read_text()),
+            receipt={"body": {"selected_validity": {"valid_until": self.placement["expires_at"]}}},
+        )
+        if kwargs["unavailable_accounts"]:
+            self.assertEqual(set(kwargs["unavailable_accounts"]), {"one", "same-provider"})
+        return route
+
+    def start(self):
+        self.config = self.root / "orchestration/tooling.yml"
+        self.config.write_text(
+            self.config.read_text()
+            + "  watch_bindings: [team/example/make]\n  native_switch_bindings: [team/example/make]\n"
+        )
+        self.host.write_text(
+            "provider_accounts: {one: {native_alias: local}, same-provider: {native_alias: local}}"
+        )
+        Supervised.start(self)
+        self.a["rows"][-1]["text"] = "[System Error] Quota exceeded"
+        self.project = d.guidance._config(self.root)[0]
+        self.calls = []
+        self.lost = False
+        self.unproven = False
+        self.failed = False
+
+        def native(attempt, operation):
+            step = operation["step"]
+            self.calls.append(step)
+            intent = dict.fromkeys(
+                ("history", "composed", "sourceSession", "server", "summary"), DIGEST
+            )
+            if step == "plan":
+                return dict(intent=intent)
+            if step == "proof":
+                if self.unproven:
+                    raise ValueError("No admitted first turn")
+                return dict(
+                    admission=dict(marker=6, first=7, session=DIGEST, turn=DIGEST, composed=DIGEST)
+                )
+            state = d._read_state(self.project, GOAL)
+            self.assertEqual(state["phase"], "resuming")
+            self.assertEqual(
+                state["recovery"]["attempts"][-1]["switch"]["id"], operation["messageId"]
+            )
+            self.assertEqual(operation["target"]["account"], "two")
+            self.assertNotIn(PROMPT, operation["text"])
+            if not self.failed:
+                self.session = DIGEST
+                self.a["info"].update(Provider="other", Mode="auto", Status="idle")
+                self.a["seat"]["status"] = "idle"
+                self.a["rows"].extend(
+                    [
+                        dict(
+                            type="provider_switch",
+                            fromProvider="local",
+                            toProvider="other",
+                            toModel="a/b",
+                        ),
+                        dict(
+                            type="user_message",
+                            text=operation["text"],
+                            messageId=operation["messageId"],
+                        ),
+                        dict(type="assistant_message", text="Verified."),
+                    ]
+                )
+                self.work = "corrected"
+            if self.lost or self.failed:
+                raise ValueError("lost acknowledgement")
+            return dict(intent=intent)
+
+        mock = patch.object(d.continuation, "_native", native)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def scan(self, authority=lambda: None):
+        return d.supervision.sweep(self.root, lambda *_: None, authority)
+
+    def test_lost_switch_ack_preserves_original_and_credits_only_admitted_destination(self):
+        self.start()
+        self.lost = True
+        self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
+        self.assertFalse(self.calls)
+        result = self.deliver(supervise=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertTrue(result["worktree_changed"])
+        self.assertEqual(result["message_id"], "task")
+        self.assertEqual(len(self.agents), 1)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertFalse(self.sent)
+        (step,) = result["recovery"]["attempts"]
+        self.assertEqual(step["switch"]["id"], step["accepted_id"])
+        self.assertEqual(step["switch"]["admission"]["first"], 7)
+        self.assertEqual(self.deliver(supervise=True), result)
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+        self.assertEqual(self.scan(), [])
+
+    def test_missing_admission_preserves_switch_until_late_proof(self):
+        self.start()
+        self.unproven = True
+        for _ in range(2):
+            r = self.deliver(supervise=True)
+            self.assertEqual(r["status"], "switch_unconfirmed")
+            self.assertEqual(r["phase"], "resuming")
+        self.unproven = False
+        self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_unacknowledged_switch_never_repeated_on_watcher_restart(self):
+        self.start()
+        self.failed = True
+        for _ in range(2):
+            self.assertEqual(self.scan()[0]["status"], "switch_unconfirmed")
+        self.assertEqual(self.calls, ["plan", "switch"])
+        self.assertFalse(self.sent)
+
+    def test_foreign_destination_message_is_not_acceptance(self):
+        self.start()
+        self.unproven = True
+        self.deliver(supervise=True)
+        self.a["rows"][-2]["messageId"] = "foreign"
+        self.assertEqual(self.deliver(observe=True)["status"], "later_input")
+        self.assertEqual(d._read_state(self.project, GOAL)["phase"], "resuming")
+
+    def test_scan_does_not_race_owner_then_resumes_in_place(self):
+        self.start()
+        with d.supervision.owner(self.project, GOAL) as locked:
+            self.assertTrue(locked)
+            self.assertEqual(self.scan(), [])
+        self.assertFalse(self.calls)
+        self.assertEqual(self.scan(), [dict(goal_id=GOAL, status="reply_observed")])
+        self.assertEqual(self.scan(), [])
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+
+    def test_authority_revocation_after_read_and_disabled_binding_never_send(self):
+        self.start()
+
+        def revoked():
+            if self.calls:
+                raise ValueError("revoked")
+
+        self.assertEqual(self.scan(revoked)[0]["status"], "held")
+        self.assertNotIn("switch", self.calls)
+        self.config.write_text(
+            self.config.read_text().replace(
+                "native_switch_bindings: [team/example/make]", "native_switch_bindings: []"
+            )
+        )
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertNotIn("switch", self.calls)
+        self.assertFalse(self.sent)
+
+    def test_changed_assignment_cannot_admit_another_task_through_sweep(self):
+        self.start()
+        self.assignment.write_text(self.assignment.read_text().replace(GOAL, "new-goal"))
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(len(self.agents), 1)
+
+    def test_watcher_never_waits_for_a_busy_seat(self):
+        self.start()
+        self.a["info"]["Status"] = "running"
+        with patch.object(d, "_wait_turn", side_effect=AssertionError("blocking scan")):
+            self.assertEqual(self.scan()[0]["status"], "accepted")
+        self.assertFalse(self.calls)
+        self.a["info"]["Status"] = "error"
+        self.a["rows"][-1]["text"] = "[System Error] Connection reset by peer"
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(self.calls)
+
+    def test_owner_process_exit_releases_only_its_registered_work(self):
+        # The child owns the foreground dispatch lease and exits after the
+        # test transport has accepted work. A new observer reads the same DB.
+        self.start()
+        program = """
+from kontor_fleet import supervision
+import os,sys
+with supervision.owner(sys.argv[2],sys.argv[3]) as held:
+    assert held
+    print('owned',flush=True)
+    sys.stdin.readline()
+    os._exit(73)
+"""
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", program, "owner", self.project, GOAL],
+            env={**os.environ, "PYTHONPATH": str(Path(d.__file__).resolve().parents[1])},
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        ) as proc:
+            self.assertEqual(proc.stdout.readline().strip(), "owned")
+            try:
+                self.assertEqual(self.scan(), [])
+                self.assertFalse(self.calls)
+            finally:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(timeout=10), 73)
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.scan(), [])
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_unavailable_or_removed_delegation_never_grants_contact(self):
+        self.start()
+        self.config.write_text(
+            self.config.read_text().replace(
+                "watch_bindings: [team/example/make]", "watch_bindings: []"
+            )
+        )
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+        with patch.dict(os.environ, PASEO_AGENT_ID="not-the-owner"):
+            with self.assertRaises(ValueError):
+                self.scan()
+        self.assertEqual(self.sends, [PROMPT])
