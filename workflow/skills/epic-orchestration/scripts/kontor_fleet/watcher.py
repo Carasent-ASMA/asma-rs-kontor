@@ -157,17 +157,24 @@ def _settings(pin: Path) -> dict:
     return direct._mapping(direct._mapping(policy).get("direct_delivery"))
 
 
-def _eligible(pin: Path, binding: str) -> tuple[str, frozenset[str]]:
+def _eligible(pin: Path, binding: str) -> tuple[str, frozenset[str], frozenset[tuple[str, str]]]:
     settings = _settings(pin)
     role = guidance._text(direct._mapping(settings.get("roles")).get(binding))
     policy = dispatch._policy(pin, binding, role)
     if binding not in policy.get("watch_bindings", []):
         raise ValueError("Binding is not enabled for supervision.")
-    return role, frozenset(
+    permissions = frozenset(
         name
         for name in ("native_switch_bindings", "zerosub_exhaustion_bindings")
         if binding in policy.get(name, [])
     )
+    modes = frozenset(
+        (guidance._text(provider), guidance._text(mode))
+        for provider, mode in policy["modes"].items()
+    )
+    if not modes:
+        raise ValueError("No permitted provider modes.")
+    return role, permissions, modes
 
 
 @dataclass(frozen=True)
@@ -203,7 +210,7 @@ class Watcher:
         root = self.tracker._root()
         self.tracker._check_root(root)
         selected = self._selected()
-        profile = tracking._profile(root)
+        profile = self.tracker.bound_profile(root)
         repo = Path(profile["repo"])
         if (
             profile.get("branch") != self.tracker.branch
@@ -311,13 +318,17 @@ class Watcher:
             source = self._source(pin, retained=retained)
             if any(grant.get(k) != v for k, v in source.items()):
                 return None
-            role, permissions = _eligible(pin, binding)
+            role, permissions, modes = _eligible(pin, binding)
             current = self._selected()
             if current != pin:
                 if not retained or self._source(current) != source:
                     return None
-                current_role, current_permissions = _eligible(current, binding)
-                if role != current_role or not permissions <= current_permissions:
+                current_role, current_permissions, current_modes = _eligible(current, binding)
+                if (
+                    role != current_role
+                    or not permissions <= current_permissions
+                    or not modes <= current_modes
+                ):
                     return None
             return token if self.read_grant()[1] == token and self._selected() == current else None
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError, KeyError):

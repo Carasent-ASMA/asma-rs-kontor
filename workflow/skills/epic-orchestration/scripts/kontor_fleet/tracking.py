@@ -146,6 +146,19 @@ class Tracker:
     fleet_path: Callable[[Path], Path]
     branch: str
     config_path: str = "config"
+    enrollment: Callable[[], dict] | None = None
+
+    def bound_profile(self, root: Path) -> dict[str, str]:
+        """Recheck project enrollment inside the selector lock and on watched effects."""
+        profile = _profile(root)
+        if self.enrollment is not None:
+            source = self.enrollment()
+            if source.get("source") != "tracked" or any(
+                source.get(k) != profile.get(k)
+                for k in ("repo", "origin", "project", "config_path", "branch")
+            ):
+                raise SelectionError("Tracked source drifted.")
+        return profile
 
     @property
     def ref(self) -> str:
@@ -283,7 +296,7 @@ class Tracker:
         if not (root / "follow.json").is_file():
             return config_dir
         self._check_root(root)
-        profile = _profile(root)
+        profile = self.bound_profile(root)
         if profile.get("consumer") != str(config_dir.resolve()):
             return config_dir
         saved = Path(self.selector.read_text().strip())
@@ -333,7 +346,7 @@ class Tracker:
                 r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved.name
             ):
                 raise SelectionError("machine selection changed")
-            profile = _profile(root)
+            profile = self.bound_profile(root)
             age = time.time() - float(profile["checked"])
             fetch = force or not 0 <= age < _MAX_AGE
             try:
@@ -364,7 +377,7 @@ class Tracker:
             "source": "saved" if automatic else "override",
         }
         if automatic and selected.parent == self._root():
-            profile = _profile(self._root())
+            profile = self.bound_profile(self._root())
             if Path(self.selector.read_text().strip()) != selected:
                 raise SelectionError("selection advanced during handoff")
             result.update(
@@ -384,7 +397,7 @@ class Tracker:
         with selection_lock(self.selector):
             if selected.parent != root or Path(self.selector.read_text().strip()) != selected:
                 raise SelectionError("upstream selection changed before release")
-            profile = _profile(root)
+            profile = self.bound_profile(root)
             targets = [Path(p) for p in json.loads(profile.get("targets", "[]"))]
             if not targets:
                 return {"status": "not_enrolled"}

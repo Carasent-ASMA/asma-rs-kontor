@@ -144,6 +144,24 @@ def test_retained_pin_obeys_current_revocations_without_refreshing(world, instal
     assert job.registration(pin, BINDING, retained=True) is None
 
 
+@pytest.mark.parametrize(
+    "modes,allowed",
+    [
+        ("codex: auto-review", False),
+        ("codex: auto-review, claude: read", False),
+        ("codex: auto-review, claude: auto, extra: read", True),
+    ],
+)
+def test_retained_pin_requires_original_modes(world, installed, modes, allowed):
+    job, pin = installed
+    token = authorize(installed)
+    policy = world[1] / "config/orchestration/tooling.yml"
+    policy.write_text(policy.read_text().replace("codex: auto-review, claude: auto", modes))
+    projects._git(world[1], "commit", "-qam", "change modes")
+    job.tracker.refresh(pin, force=True)
+    assert job.registration(pin, BINDING, retained=True) == (token if allowed else None)
+
+
 def test_release_source_is_pinned_and_legacy_schema_is_explicit(installed):
     job, pin = installed
     authorize(installed)

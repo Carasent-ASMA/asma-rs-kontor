@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(
-    0, str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts")
+    0,
+    str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts"),
 )
 from kontor_fleet import defaults, release  # noqa: E402
 
@@ -35,6 +36,20 @@ def run(install, apply=True):
 
 def actions(result):
     return {row["path"]: row["action"] for row in result["files"]}
+
+
+@pytest.mark.parametrize("suffix", ["example.yml", "example.yaml", "schema.yml"])
+def test_example_and_schema_can_be_live_policy(install, suffix):
+    local, manifest, source = install
+    name = "orchestration/routes." + suffix
+    for folder in (local, source):
+        (folder / name).write_text("routes: []")
+    run(install)
+    before = manifest.read_bytes()
+    (source / name).write_text("routes: [alternate]")
+    assert run(install)["status"] == "held"
+    assert (local / name).read_text() == "routes: []"
+    assert manifest.read_bytes() == before
 
 
 def test_first_run_records_only_upstream_hashes_and_preserves_deletions(install):
@@ -203,7 +218,13 @@ def test_installed_initializer_runs_in_isolation_and_requires_exact_receipt(inst
     staged = []
 
     def initialize(command):
-        assert command[:-1] == ["kontor", "--tier", "operator", "project-init", "--config-dir"]
+        assert command[:-1] == [
+            "kontor",
+            "--tier",
+            "operator",
+            "project-init",
+            "--config-dir",
+        ]
         root = Path(command[-1])
         assert not root.exists() and not root.is_relative_to(local)
         staged.append(root)

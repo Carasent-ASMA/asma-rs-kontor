@@ -163,6 +163,23 @@ def test_tracks_nested_configs_without_touching_checkout(projects, tmp_path):
     assert project.report(latest)["source"] == "tracked"
     with pytest.raises(SelectionError):
         project.tracker().tree(repo, "HEAD")
+    tracker = project.tracker()
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", str(upstream), str(other))
+    record = tracker._root() / "follow.json"
+    record.write_text(json.dumps(dict(json.loads(record.read_text()), repo=str(other))))
+    with pytest.raises(SelectionError, match="drifted"):
+        tracker.bound_profile(tracker._root())
+    with pytest.raises(SelectionError, match="drifted"):
+        project.current()
+
+
+def test_cli_signals_held_tick(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["kontor_fleet", "--config-dir", "/unused", "show"])
+    monkeypatch.setattr(
+        "kontor_fleet.__main__.run", lambda _: [{"status": "ok"}, {"status": "held"}]
+    )
+    assert main() == 1
 
 
 def test_cli_scoped_override(projects, tmp_path, monkeypatch, capsys):

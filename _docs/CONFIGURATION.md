@@ -2750,7 +2750,9 @@ a retained snapshot. `show --worktree "$OTHER_CONFIG"` inspects another
 checkout of the same project. Both leave the selected configuration alone.
 Use `defaults` to preview changes. On a local installation, run
 `defaults --apply` once to record the initial baseline. Later runs preserve
-local edits and intentional deletions. Resolve conflicting policy changes
+local edits and intentional deletions. Only documentation can update
+automatically. Even example and schema YAML can supply live policy.
+Resolve conflicting policy changes
 through the project owner. Update tracked sources through their normal
 publication process.
 

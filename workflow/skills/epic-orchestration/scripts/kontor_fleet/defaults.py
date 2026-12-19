@@ -55,7 +55,14 @@ def _installed() -> dict[str, bytes]:
         root = Path(temp).resolve() / "starter"
         result = direct._mapping(
             direct._query(
-                ["kontor", "--tier", "operator", "project-init", "--config-dir", str(root)]
+                [
+                    "kontor",
+                    "--tier",
+                    "operator",
+                    "project-init",
+                    "--config-dir",
+                    str(root),
+                ]
             )
         )
         body = direct._mapping(result.get("body"))
@@ -95,9 +102,8 @@ def _action(name: str, local: str | None, old: str | None, new: str | None, firs
         return "preserve" if local is not None else "deleted"
     if local != old:
         return "conflict"
-    # Examples, documentation and schemas are passive. An unknown new file
-    # can activate a route, a credential source, a hook or another live policy.
-    if not name.endswith((".md", ".txt", ".example.yml", ".example.yaml", ".schema.yml")):
+    # Even example and schema YAML may be selected as live project policy.
+    if not name.endswith((".md", ".txt")):
         return "review"
     return "add" if old is None else "update"
 
@@ -196,7 +202,11 @@ def update(
             elif action in ("add", "update"):
                 changes.append((path, local, incoming[name]))
         # Keep retired hashes so a later reintroduction cannot resurrect a deleted file.
-        state = {"schema": "kontor/defaults@1", "destination": target, "files": base | fingerprints}
+        state = {
+            "schema": "kontor/defaults@1",
+            "destination": target,
+            "files": base | fingerprints,
+        }
         data = (json.dumps(state, sort_keys=True, indent=2) + "\n").encode()
         if data != raw:
             changes.append((manifest, raw, data))

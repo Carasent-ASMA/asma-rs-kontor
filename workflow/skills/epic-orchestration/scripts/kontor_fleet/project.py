@@ -122,7 +122,12 @@ class Project:
         if conf["source"] != "tracked":
             raise SelectionError("A tracked project is required for delegated supervision.")
         return tracking.Tracker(
-            self.selector, _identity, _fleet, conf["branch"], conf["config_path"]
+            self.selector,
+            _identity,
+            _fleet,
+            conf["branch"],
+            conf["config_path"],
+            self._profile,
         )
 
     def bind(
@@ -197,12 +202,6 @@ class Project:
         source = self._profile()
         if source["source"] == "tracked":
             tracker = self.tracker()
-            profile = tracking._profile(tracker._root())
-            if any(
-                source.get(k) != profile.get(k)
-                for k in ("repo", "origin", "project", "config_path", "branch")
-            ):
-                raise SelectionError("Tracked source drifted.")
             if self.selector.is_symlink() or not self.selector.is_file():
                 raise SelectionError("Missing tracked selector.")
             saved = Path(self.selector.read_text().strip())

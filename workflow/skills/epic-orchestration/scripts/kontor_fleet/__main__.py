@@ -129,7 +129,8 @@ def main() -> int:
         print(json.dumps({"status": "held", "operation": args.action}))
         return 1
     print(json.dumps(result, sort_keys=True))
-    return int(isinstance(result, dict) and result.get("status") == "held")
+    rows = result if isinstance(result, list) else [result]
+    return int(any(isinstance(row, dict) and row.get("status") == "held" for row in rows))
 
 
 if __name__ == "__main__":
