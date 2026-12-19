@@ -9,8 +9,8 @@ documents link to them instead of restating them.
 
 | Term | Definition | Avoid |
 | --- | --- | --- |
-| **Kontor** | The workflow: roles, seats, skills, naming, handoffs, reviews, committees, gates and completion rules. It runs with or without `kontord`. | the daemon; a product host |
-| **Kontor workflow** | The full name of **Kontor** when the context could confuse it with the software. | daemon-only workflow |
+| **Kontor** | The organizational framework for [trusted autonomous delivery](#trusted-autonomous-delivery). Its workflow runs with or without `kontord`. | the daemon; a product host |
+| **Kontor workflow** | The method the Kontor AI team uses to deliver work through roles, seats, skills, naming, handoffs, reviews, committees, gates and completion rules. **Kontor** is the short form in workflow instructions. | daemon-only workflow |
 | **`kontord`** | The optional deterministic Rust control plane: daemon, store, `/v1` API, MCP server, CLI and console. | Kontor (bare); the workflow |
 | **Orchestration surface** | How an epic runs the workflow: **Paseo-direct** or **Kontor-governed**. Resolved before kickoff. | workflow definition; runtime; mode |
 | **Paseo-direct** (`orchestration: paseo`) | The workflow run by agents through Paseo, the plan, the tracker and the project CLI, without a daemon. The default. | a lesser workflow; legacy mode |
@@ -94,8 +94,9 @@ prose are surface display names, not written field, marker or label values.
 
 `workflow: kontor` and `orchestration: kontor` use the same word for two
 different things. The values are kept for parser and plan compatibility. In
-prose, write **Kontor** for the method, **Kontor-governed** for the surface and
-**`kontord`** for the daemon. A bare "Kontor" never selects daemon governance.
+workflow instructions, write **Kontor** for the method, **Kontor-governed**
+for the surface and **`kontord`** for the daemon. A bare "Kontor" never
+selects daemon governance.
 
 ## Work and planning
 
@@ -116,6 +117,17 @@ prose, write **Kontor** for the method, **Kontor-governed** for the surface and
 | **Gap ledger** | The project's one list of every gap report and typed operational gap, each with a type flag, owner and closure condition. The procedure is in [`WORKFLOW.md`](WORKFLOW.md#6-the-gap-ledger). | scattered bug lists |
 
 ## Roles, seats and personas
+
+The **Kontor AI team** is the enduring organization of AI agents that
+owns delivery within the human team's mandate. Its membership and
+structure can change. A single agent can handle an assignment within
+that organization.
+
+A **role** defines a responsibility. A **role slot** is a place for that
+role in a particular team. **Team composition** specifies which roles
+work together. **Hierarchy** describes how their work is grouped and
+coordinated across scopes. The mandate and applicable policy determine
+who may decide what.
 
 Role codes are canonical. A persona is a label on a role slot, never a separate
 source of authority.
