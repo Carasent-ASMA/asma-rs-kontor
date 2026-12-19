@@ -1,4 +1,11 @@
 # Public logical namespace only; no host paths, ports, URLs or credentials.
 schema_version: 1
+# Git checkpoints. The branch pattern and publication title stay in project.branch.
+git:
+  commit_types: [feat, fix, docs, style, refactor, test, chore, perf, ci, build]
+  subject_max_length: 72
+  ai_subject_max_length: 72
+  hook_subject_max_length: 78
+  summary_initial: uppercase_ascii
 launchd:
   namespace: com.example.kontor

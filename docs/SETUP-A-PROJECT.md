@@ -703,6 +703,25 @@ They can live outside the config tree.
 kontor git-policy --config-dir "$CONFIG" --catalog "$CATALOG" --publication-policy "$CI_POLICY"
 ```
 
+The catalog URL supplies the repository alias. The last segment of its
+checkout path supplies the worktree directory name. These can differ.
+
+Edit `git` in `orchestration/tooling.yml` for checkpoint subjects. The
+starter lists allowed conventional types, the subject, AI and hook limits
+in characters, and `summary_initial` (`uppercase_ascii` or `any`). The
+CLI applies the subject limit and reports the other two limits for the
+adapters that use them. No hook is installed. Older projects without this
+section retain the tracker-keyed check without a new length limit.
+
+```sh
+kontor git-policy --config-dir "$CONFIG" --commit-subject 'fix: Repair retries'
+kontor git-policy --config-dir "$CONFIG" --branch fix/EXM-42-retry --commit-subject 'fix: EXM-42 Repair retries'
+```
+
+Checking a subject alongside a branch requires a matching tracker key.
+A standalone checkpoint can omit the key. Keep the publication title
+tracker-keyed and verify its binding independently.
+
 Check the returned module aliases, paths and base branches. Include
 `--catalog "$CATALOG"` when previewing a module from that catalog. The CI
 comparison checks the project key, default branch and ordered branch types.
