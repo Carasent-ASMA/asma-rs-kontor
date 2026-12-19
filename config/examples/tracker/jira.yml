@@ -1,5 +1,5 @@
-# Neutral tracker connection example. The credential alias names a value in the
-# deployment's secret store; the value itself is never written here.
+# Tracker specification catalog. Configure optional live connector bindings in
+# tracker/connectors.yml separately. Only credential aliases belong in YAML.
 schema_version: 1
 kind: jira
 site: https://example.atlassian.invalid

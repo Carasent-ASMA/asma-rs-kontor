@@ -877,7 +877,7 @@ const IDLE_MS: ArgSpec = opt(
 pub enum OpKind {
     /// It reads, or computes a plan, and commits nothing.
     Read,
-    /// It is committed under a caller-supplied idempotency key.
+    /// A realm write has a caller-supplied idempotency key. Local setup uses its unique destination.
     Write,
     /// It reads a bounded prefix of one server-sent event stream.
     Stream,
@@ -889,7 +889,7 @@ pub enum OpKind {
 /// Almost every operation is [`Execution::Http`]: one request to one `/v1`
 /// route, advertised and dispatched over MCP and called by the CLI through the
 /// same dispatcher. [`Execution::Local`] is the other class — one in-process
-/// handler the `kontor` CLI runs against its state root before any connection
+/// handler the `kontor` CLI runs on local files before any connection
 /// exists. A local operation has no `/v1` route, so MCP neither advertises nor
 /// dispatches it; that follows from its class, not from a hiding list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -909,7 +909,7 @@ pub enum Execution {
 /// The closed set of in-process handlers a local operation names.
 ///
 /// Each is implemented once, in the `kontor` CLI, over a daemon-free library:
-/// a local operation is the same command surface reading the same state root,
+/// a local operation works on the selected project or state root,
 /// never a second control plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LocalOperation {
@@ -917,11 +917,16 @@ pub enum LocalOperation {
     /// names, resolve one canonical binding through the one fleet resolver and
     /// choose under stated eligibility (ASMA-8280 B-1).
     FleetPolicyResolve,
+    /// Inspect a selected project's Git rules without accessing a realm.
+    GitPolicy,
+    /// Initialize an editable project folder from the embedded defaults.
+    ProjectInit,
 }
 
 impl LocalOperation {
     /// Every handler, so the parity oracle can prove each is declared once.
-    pub const ALL: &'static [Self] = &[Self::FleetPolicyResolve];
+    pub const ALL: &'static [Self] =
+        &[Self::FleetPolicyResolve, Self::GitPolicy, Self::ProjectInit];
 }
 
 /// One tool: one name, one authority, one operation — a `/v1` route or an
@@ -7059,6 +7064,90 @@ pub static REGISTRY: &[ToolSpec] = &[
         about: "Propose an initial orchestration.yml and teams/core-team.yml, with the exact catalog revision they pin, for review. Writes and activates nothing.",
     },
     ToolSpec {
+        name: "kontor_git_policy",
+        tier: CallerTier::Observer,
+        execution: Execution::Local(LocalOperation::GitPolicy),
+        kind: OpKind::Read,
+        args: &[
+            req(
+                "config_dir",
+                Place::Body,
+                ArgType::Text,
+                "Selected project configuration directory.",
+            ),
+            opt(
+                "catalog",
+                Place::Body,
+                ArgType::Text,
+                "Read repository names, layout and base branches from this module catalog.",
+            ),
+            opt(
+                "publication_policy",
+                Place::Body,
+                ArgType::Text,
+                "Check this CI publication policy against the selected Git rules.",
+            ),
+            opt(
+                "ticket",
+                Place::Body,
+                ArgType::Text,
+                "Preview names for a supplied tracker key, together with branch-type and summary.",
+            ),
+            opt(
+                "branch_type",
+                Place::Body,
+                ArgType::Text,
+                "Configured branch type to preview.",
+            ),
+            opt(
+                "summary",
+                Place::Body,
+                ArgType::Text,
+                "Single-line ticket summary for the proposed branch and commit subject.",
+            ),
+            opt(
+                "module",
+                Place::Body,
+                ArgType::Text,
+                "Catalog repository alias for the proposed worktree. Defaults to the root checkout.",
+            ),
+            opt(
+                "branch",
+                Place::Body,
+                ArgType::Text,
+                "Branch to validate against this project.",
+            ),
+            opt(
+                "commit_subject",
+                Place::Body,
+                ArgType::Text,
+                "Commit subject to validate and compare with the branch key.",
+            ),
+        ],
+        about: "Inspect local Git policy and check branch and commit naming without touching a checkout.",
+    },
+    ToolSpec {
+        name: "kontor_project_init",
+        tier: CallerTier::Operator,
+        execution: Execution::Local(LocalOperation::ProjectInit),
+        kind: OpKind::Write,
+        args: &[
+            req(
+                "config_dir",
+                Place::Body,
+                ArgType::Text,
+                "Dedicated destination directory for editable project settings.",
+            ),
+            opt(
+                "preview",
+                Place::Body,
+                ArgType::Bool,
+                "Report differences from embedded defaults without writing.",
+            ),
+        ],
+        about: "Set up a project from embedded defaults. Preserve existing edits. No realm, credentials or network needed.",
+    },
+    ToolSpec {
         name: "kontor_fleet_policy_resolve",
         // Actionable placement selection is operator work: an observer reads
         // the realm but does not choose where a seat runs. Admin inherits it.
@@ -9815,6 +9904,17 @@ mod tests {
         for tool in REGISTRY {
             let keys = tool.args_in(Place::Header).count();
             match tool.kind {
+                OpKind::Write if tool.local() == Some(LocalOperation::ProjectInit) => {
+                    // A local create-once directory has no HTTP header. Its required
+                    // destination identifies the same operation on every retry.
+                    assert_eq!(keys, 0);
+                    assert!(
+                        tool.args
+                            .iter()
+                            .any(|arg| arg.name == "config_dir" && arg.required)
+                    );
+                    assert_eq!(tool.tier, CallerTier::Operator);
+                }
                 OpKind::Write => assert_eq!(
                     keys, 1,
                     "{} commits something and must take exactly one caller-supplied key",

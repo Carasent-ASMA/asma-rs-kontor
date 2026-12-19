@@ -595,16 +595,16 @@ fn command_refusal(
             if matches!(*arg, "-exec" | "-execdir" | "-ok" | "-okdir") {
                 let payload = &args[index + 1..];
                 let end = payload.iter().position(|arg| matches!(*arg, ";" | "+"));
-                if let Some(end) = end {
-                    if let Some(reason) = command_refusal(
+                if let Some(end) = end
+                    && let Some(reason) = command_refusal(
                         &payload[..end],
                         cwd,
                         shared_config,
                         depth + 1,
                         git_env.clone(),
-                    ) {
-                        return Some(reason);
-                    }
+                    )
+                {
+                    return Some(reason);
                 }
             }
         }

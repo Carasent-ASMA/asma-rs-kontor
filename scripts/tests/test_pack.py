@@ -44,6 +44,13 @@ def clean_env(**overrides: str) -> dict[str, str]:
 
 
 class YamlReaderTests(unittest.TestCase):
+    def test_nested_hold_date_matches_the_text_reader(self) -> None:
+        text = "---\nhold:\n  review_by: 2020-01-01\n---\n"
+        with mock.patch.object(pack, "_pyyaml", None):
+            expected = pack._frontmatter(text)
+        self.assertEqual(json.loads(expected["hold"]), {"review_by": "2020-01-01"})
+        self.assertEqual(pack._frontmatter(text), expected)
+
     def test_an_unindented_sequence_under_a_key_is_read(self) -> None:
         data = pack.load_yaml_text(
             "seats:\n"
@@ -378,10 +385,12 @@ class RenderTests(PackCase):
         )
         self.assertNotEqual(render.returncode, 0)
         diagnostic = (
-            "expected ',' or ']'" if pack._pyyaml is not None
+            "while parsing a flow sequence"
+            if pack._pyyaml is not None
             else "unclosed flow sequence"
         )
         self.assertIn(diagnostic, render.stderr)
+        self.assertEqual(list(project.iterdir()), [])
         checked = self.run_pack(
             "--config-dir", str(config), "check", str(project)
         )
@@ -1222,6 +1231,19 @@ class ConfigRefusalRenderTests(PackCase):
                 self.assertIn(b"## Constitution\n", mirror_files[constitution])
                 self.assertNotIn("| Holidays | false |", agents)
 
+    def test_neutral_project_bindings_match_under_both_parsers(self) -> None:
+        for parser_name, parser in self.parser_modes():
+            with self.subTest(parser=parser_name), mock.patch.object(
+                pack, "_pyyaml", parser
+            ):
+                entry = pack.load_yaml(EXAMPLES / "orchestration/orchestration.yml")
+                project = entry["project"]
+                team = pack.load_yaml(EXAMPLES / entry["core_team"])
+                app = pack.load_yaml(EXAMPLES / "forge/github-app.example.yml")
+                self.assertRegex(team["role_catalog"]["content_hash"], r"^[0-9a-f]{64}$")
+                self.assertEqual(app["project_id"], project["project_id"])
+                self.assertEqual(app["repositories"], project["forge"]["repositories"])
+
     def test_neutral_holiday_country_is_a_string_under_both_parsers(self) -> None:
         source = EXAMPLES / "orchestration" / "orchestration.yml"
         for parser_name, parser in self.parser_modes():
@@ -1718,7 +1740,7 @@ class CheckTests(PackCase):
             "  reason: waiting_on_dependency\n"
             "  owner: Platform Owner\n"
             "  lifts_when: the dependency closes\n"
-            "  review_by: '2020-01-01'\n"
+            "  review_by: 2020-01-01\n"
             "---\n\n"
             "# Held plan\n",
             encoding="utf-8",

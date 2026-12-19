@@ -1,12 +1,19 @@
 # Neutral config folder
 
-This is a project-neutral example with placeholders. Its optional watchdog
-sample **enables succession**. For a new installation use the pinned pack's
-[setup copy step](../../_docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly).
-It takes only committed files and excludes the watchdog and alert samples.
-Never copy over an existing selection. Preserve the operator's settings,
-replace placeholders in the new folder and pass its absolute path to every
-consumer.
+Set `$CONFIG` to an unused absolute path under an existing writable
+directory. Preview and create an editable copy of the defaults embedded
+in your Kontor CLI.
+
+```sh
+kontor --tier operator project-init --config-dir "$CONFIG" --preview true
+kontor --tier operator project-init --config-dir "$CONFIG"
+```
+
+The starter includes `host.yml` and omits the alert and watchdog samples.
+It preserves existing folders. See [first start](../../_docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly)
+for the file states and migration procedure. Replace the synthetic settings
+before selecting the folder. Nothing is connected, activated or authorized
+by creating it.
 
 Links beginning with `../../_docs/` apply in the pack checkout only. When
 reading a copied README, open `_docs/SETUP-A-PROJECT.md` §7.1 and
@@ -18,9 +25,8 @@ One folder holds the authored settings for one project/user installation. It
 may sit anywhere on the machine and have any name.
 
 - `--config-dir <path>` selects the folder and wins over `KONTOR_CONFIG_DIR`.
-- A relative input is resolved once, against the working directory of the setup
-  invocation, and the resolved absolute path is persisted for later commands and
-  service launches.
+- Resolve a relative input once against the working directory of the setup
+  invocation. Record the absolute path locally for commands and services.
 - There is no implicit fallback to the current directory, a state root or a
   legacy project path. A missing selection, a missing folder or invalid YAML is refused by
   name.
@@ -136,9 +142,10 @@ revisions and unresolved logical-role bindings refuse startup by source name.
 The daemon caches all four source hashes; it does not hot-read these files.
 
 The profile/team catalog advertises only the selected pack and explicitly
-registered packs. Omitting `project.team_pack` in a direct-only/empty daemon
-setup advertises no profiles or committee presets. Selected templates use the
-registered-input path, without the compiled-seed reconciliation privilege.
+registered packs. The starter supplies `project.team_pack` for the workflow
+pack. A daemon started without that optional input advertises no profiles
+or committee presets. Selected templates use the registered-input path
+without the compiled-seed reconciliation privilege.
 Existing project revisions and running snapshots retain their immutable bytes.
 Committee candidates must be submitted to the existing preview/apply surface;
 reading their catalog or restarting does not publish them. An existing preset
@@ -151,36 +158,43 @@ Preview/apply pins them with catalog and source hashes; an epic retains its
 frozen purposes until explicit roster upgrade. Legacy empty markers remain
 readable but refuse authority-dependent operations as `role_purpose_unpinned`.
 
-The neutral pack has no accounts, clinical roles, persona scenarios or project
-system prompt. Its worker templates leave model routes to activated fleet
-bindings; committee model ids are explicit placeholders to replace before
-publication. Domain candidates are validated here; delivery-purpose pinning and
-the domain's runtime installation belong to the following WP-08 checkpoint.
-A project overlay carries its own profiles, role prompts and presets separately.
+Worker templates use the selected fleet bindings. Replace committee model
+IDs before publication. Supply project profiles, role prompts and presets in
+the project overlay.
 
 ## Replace before use
 
-- every placeholder account alias in `orchestration/fleet.yml` and
-  `host.example.yml`;
-- every `native_alias`, harness and route order in `host.example.yml` with this
-  host's own mapping, and `project_cli.example` with the project's executable;
-- every canonical model id in `orchestration/fleet.yml` and every
-  route-native id in `host.example.yml` with ids the runtime catalog accepts;
-- the synthetic Core Team catalog identity, content hash and team/committee
-  ids;
-- the example tracker site and project key in `orchestration/orchestration.yml`
-  and `tracker/jira.yml`;
-- the organization, repositories, `resource_roots`, base branch,
+- Match logical account slots in `orchestration/fleet.yml` and `host.yml`.
+  Set the native aliases, harnesses and route order on this host. Replace
+  `project_cli.example` with the project command and its executable.
+- Check canonical model IDs, route-native IDs and efforts against the runtime
+  catalog. Keep model vendors distinct from account, provider and harness names.
+- Set the Core Team catalog identity, content hash, leadership revision
+  hashes and team, advisor and committee IDs. Bind actual slots to verified
+  revisions.
+- Match the tracker site and project key in `orchestration/orchestration.yml`
+  and `tracker/jira.yml`.
+- Set the organization, repositories, `resource_roots`, base branch,
   documentation roots, gap ledger, glossary, attention channel, worktree
-  layout, check-run names, capacity, time zone, holiday countries and currency
-  in the `project:` block;
-- the `project.pr_desk` command, settings reference and history root, and the
-  start budget, active-PR policy, silence windows and round limits in
-  `orchestration/pr-desk.yml`;
-- the example markers in `quota-signals.yml` with vendor wording captured from
-  the deployment;
-- the GitHub App ids, project id, repository and PEM path in
-  `forge/github-app.example.yml` with the App's own values.
+  layout, check names, capacity, time zone, holiday countries and currency
+  in the `project:` block.
+- Set the `project.pr_desk` command, settings reference and history root.
+  Review the start budget, active-PR policy, silence windows and round limits
+  in `orchestration/pr-desk.yml`.
+- Replace example markers in `quota-signals.yml` with actual vendor wording.
+- For an optional GitHub App, set the IDs, repository and external PEM path
+  in `forge/github-app.yml`. Match `project.project_id` and add the
+  `publication-identity` check to `project.check_runs`.
+
+For Git conventions, run `kontor git-policy --config-dir "$CONFIG"`. Add
+`--branch fix/EXM-42-retry --commit-subject 'EXM-42 Retry a failed check'`
+to check a sample pair. Replace the sample key for your project. The check
+does not create branches, change repository settings or grant a merge.
+
+For an AI-assisted edit, give the Kontor AI team the selected folder and
+the outcome. Ask for the smallest change to the owning YAML, a redacted diff
+and proof of the effective settings on the next assignment. Keep active work
+on its recorded snapshot.
 
 ## Route join
 

@@ -437,13 +437,23 @@ def load_yaml(path: Path) -> object:
         raise YamlError(f"{path}: {exc}") from exc
 
 
+def _metadata_scalar(value: object) -> str:
+    # PyYAML parses unquoted dates in nested hold records as date objects.
+    # Preserve the ISO text returned by the built-in reader.
+    if isinstance(value, date):
+        return value.isoformat()
+    raise PackError("unsupported nested frontmatter value")
+
+
 def _metadata_text(value: object) -> str:
     if value is None:
         return ""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+        return json.dumps(
+            value, ensure_ascii=False, sort_keys=True, default=_metadata_scalar
+        )
     return str(value)
 
 

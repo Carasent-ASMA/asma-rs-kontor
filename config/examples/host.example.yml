@@ -1,6 +1,6 @@
-# Neutral host example. Copy it to `host.yml` beside this file, replace every
-# value with this machine's own, and keep `host.yml` out of version control
-# (the folder's .gitignore already does that).
+# project-init creates an editable host.yml beside this template.
+# Replace the example values in host.yml and keep it out of version control.
+# Preserve an existing host.yml when upgrading.
 #
 # host.yml is a bootstrap input: it is read before the daemon starts, so a
 # change needs a restart for new placements. It holds paths, binaries,

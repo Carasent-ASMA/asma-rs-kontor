@@ -5,7 +5,8 @@
 //! the same name, tier and argument schema, and the same generated command —
 //! but it has no `/v1` route. `main` branches on that declared class before it
 //! connects, and this module runs the one handler the row names against
-//! `--state-root`, with no daemon, base URL, credential or network. The tier is
+//! the selected project folder or state root, with no daemon, base URL,
+//! credential or network. The tier is
 //! admitted by the same gate and the arguments are validated by the same rules
 //! the dispatcher applies to a routed call, so a local command cannot be a
 //! looser way in.
@@ -29,8 +30,11 @@ use kontor_mcp::{CallerTier, Envelope, Gate, LocalOperation, ToolSpec};
 use crate::output::{self, ExitClass};
 
 mod fallback;
+mod git_policy;
+mod git_setup;
 mod named_chain;
 mod prestart;
+mod project_init;
 
 /// The refusals that mean "nothing the activation names answers this", rather
 /// than an activation or artifact that failed a check.
@@ -43,13 +47,18 @@ const ABSENT: &[&str] = &[
     rule::D03,
 ];
 
+pub(crate) fn missing_state_root() -> ExitClass {
+    output::note("--state-root names the realm to act on, and there is no default");
+    ExitClass::Local
+}
+
 /// Admit, validate and run one local operation, printing exactly one document.
 #[must_use]
 pub(crate) fn run(
     tool: &'static ToolSpec,
     operation: LocalOperation,
     tier: CallerTier,
-    state_root: &Path,
+    state_root: Option<&Path>,
     arguments: &serde_json::Value,
 ) -> ExitClass {
     if let Err(denied) = Gate::new(tier).admit(tool.name, tool.required_tier(arguments)) {
@@ -69,7 +78,12 @@ pub(crate) fn run(
         );
     }
     match operation {
-        LocalOperation::FleetPolicyResolve => fleet_policy_resolve(tool, state_root, arguments),
+        LocalOperation::GitPolicy => git_policy::run(tool, arguments),
+        LocalOperation::ProjectInit => project_init::run(tool, arguments),
+        LocalOperation::FleetPolicyResolve => match state_root {
+            Some(root) => fleet_policy_resolve(tool, root, arguments),
+            None => missing_state_root(),
+        },
     }
 }
 
