@@ -936,7 +936,22 @@ def dispatch(
             "no_progress",
         ):
             supervision.retire(project, goal)
+        elif require_watch:
+            # Native acceptance alone does not establish ongoing supervision.
+            require(eligible(), "Watch authorization changed.")
+            with guidance._history(project, wait=False) as db:
+                _check_watch(db, goal, request)
         return receipt
+
+
+def _check_watch(db, goal, watch):
+    require(
+        db.execute(
+            "SELECT 1 FROM supervised WHERE goal=? AND request=?",
+            (goal, json.dumps(watch)),
+        ).fetchone(),
+        "Watch registration changed.",
+    )
 
 
 def _dispatch(
@@ -1038,20 +1053,7 @@ def _dispatch(
             "Original assignment changed.",
         )
 
-    def check_watch(db):
-        require(
-            db.execute(
-                "SELECT 1 FROM supervised WHERE goal=? AND request=?",
-                (goal, json.dumps(watch)),
-            ).fetchone(),
-            "Watch registration changed.",
-        )
-
     def guard():
-        if require_watch and state.get("phase") in ("sending", "accepted", "checking", "resuming"):
-            require(eligible(), "Watch authorization changed.")
-            with guidance._history(project, wait=False) as db:
-                check_watch(db)
         if watch and owner:
             require(
                 owner == watch.get("parent")
@@ -1059,6 +1061,12 @@ def _dispatch(
                 "Original parent changed.",
             )
         authorize()
+        if require_watch or orphan is not None:
+            if require_watch:
+                require(eligible(), "Watch authorization changed.")
+            if state.get("phase") in ("sending", "accepted", "checking", "resuming"):
+                with guidance._history(project, wait=False) as db:
+                    _check_watch(db, goal, watch)
         if state.get("phase") == "checking":
             check_inputs()
 
@@ -1319,10 +1327,9 @@ def _dispatch(
             )
         labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
         if placing:
-            if require_watch:
-                require(eligible(), "Watch authorization changed.")
-                guard()
             check_handoff(path, host, route)
+            if require_watch:
+                guard()
             require(_policy(path, binding, role) == settings, "Permission settings changed.")
             _deadline(place)
             attempt["placement_expiry"] = place["expires_at"]
@@ -1404,10 +1411,14 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
+            if enrolled:
+                guard()
+                if not require_watch:
+                    require(eligible(), "Watch authorization changed.")
             check_inputs()
             with guidance._history(project, wait=False) as db:
                 if enrolled:
-                    check_watch(db)
+                    _check_watch(db, goal, watch)
                 require(
                     db.execute(
                         """SELECT 1 FROM dispatch JOIN slots USING(goal)

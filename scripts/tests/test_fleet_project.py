@@ -419,6 +419,42 @@ def test_label_rechecks_registration_after_handoff(labeled, monkeypatch):
     assert not watcher.pending(labeled.project)
 
 
+@pytest.mark.parametrize("stage", ["handoff", "inspect"])
+def test_withdrawn_grant_stops_the_next_effect(labeled, monkeypatch, stage):
+    from kontor_fleet import dispatch, watcher
+
+    inspect = dispatch._inspect
+
+    def revoke(*_):
+        labeled.grant = None
+
+    def check(*args):
+        result = inspect(*args)
+        if dispatch._read_state(labeled.project, "test-1")["phase"] == "sending":
+            revoke()
+        return result
+
+    if stage == "inspect":
+        monkeypatch.setattr(dispatch, "_inspect", check)
+    else:
+        monkeypatch.setattr(watcher, "check_handoff", revoke)
+    with pytest.raises(ValueError, match="authorization changed"):
+        labeled.run_cli()
+    assert len(labeled.agents) == int(stage == "inspect")
+    assert not labeled.sends
+
+
+def test_active_enrollment_loss_is_reported_without_resending(labeled):
+    from kontor_fleet import supervision
+
+    assert labeled.run_cli()["status"] == "accepted"
+    supervision.retire(labeled.project, "test-1")
+    with pytest.raises(ValueError, match="registration changed"):
+        labeled.run_cli()
+    assert labeled.run_cli(observe=True)["status"] == "accepted"
+    assert len(labeled.agents) == len(labeled.sends) == 1
+
+
 def test_labeled_resume_and_retired_readback(labeled):
     from kontor_fleet import supervision, watcher
 

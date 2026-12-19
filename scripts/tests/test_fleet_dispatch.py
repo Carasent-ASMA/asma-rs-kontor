@@ -1178,6 +1178,19 @@ class NativeRecovery(unittest.TestCase):
         self.assertNotIn("switch", self.calls)
         self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
 
+    def test_sweep_loses_enrollment_during_handoff(self):
+        self.start()
+
+        def retire(*_):
+            if d._read_state(self.project, GOAL)["phase"] == "checking":
+                d.supervision.retire(self.project, GOAL)
+
+        result = d.supervision.sweep(self.root, retire, lambda: None)
+        self.assertEqual(result[0]["status"], "held")
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        self.assertEqual(self.scan(), [])
+
     def test_watcher_revalidates_after_preflight_process_exit(self):
         self.start()
         save = d._save
