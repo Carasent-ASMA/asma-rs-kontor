@@ -1,0 +1,531 @@
+"""Submit one newly admitted, routine team assignment using the native Paseo CLI.
+
+Only the authorized placement owner invokes this command. A fleet proposal is
+never a launch grant. Readiness receives no work. An ambiguous launch or send
+is reconciled by identity and cannot cause a second attempt.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import direct, guidance
+
+
+class DispatchError(ValueError):
+    """Placement or delivery needs reconciliation by the existing owner."""
+
+
+def require(ok: object, reason: str) -> None:
+    if not ok:
+        raise DispatchError(reason)
+
+
+def _paseo(*args: str) -> object:
+    command = ["paseo", *args, "--json"]
+    try:
+        return direct._query(command)
+    except direct.DirectRouteError:
+        # Re-read a transiently unavailable native view. Never replay an effect.
+        if args[0] not in {"project", "workspace", "ls", "inspect", "logs"}:
+            raise
+        return direct._query(command)
+
+
+def _rows(*args: str) -> list[dict]:
+    rows = _paseo(*args)
+    require(isinstance(rows, list), "Expected native placement records.")
+    return [direct._mapping(row) for row in rows]
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _workspace(place: dict) -> None:
+    project = "ESW • " + place["epic"]
+    space = "TSW • " + place["task"]
+    projects = [r["projectId"] for r in _rows("project", "ls") if r.get("name") == project]
+    require(projects == [place["project_id"]], "Project identity changed.")
+    rows = [
+        r
+        for r in _rows("workspace", "ls")
+        if r.get("project") == project and r.get("name") == space
+    ]
+    require(
+        len(rows) == 1
+        and rows[0].get("workspaceId") == place["workspace_id"]
+        and rows[0].get("isolation") == "worktree"
+        and rows[0].get("cwd") == place["cwd"],
+        "Workspace identity changed.",
+    )
+    root = Path(place["cwd"])
+    require(
+        root.is_absolute() and root.resolve(strict=True) == root and (root / ".git").is_file(),
+        "A dedicated worktree is required.",
+    )
+
+
+def _checkout(place: dict) -> None:
+    _workspace(place)
+    require(
+        not any(
+            k in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
+            for k in os.environ
+        ),
+        "Inherited Git checkout override.",
+    )
+    command = ["git", "-C", place["cwd"], "--no-optional-locks"]
+    try:
+        head = subprocess.check_output(command + ["rev-parse", "HEAD"], timeout=10)
+        dirty = subprocess.check_output(command + ["status", "--porcelain"], timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise DispatchError("Cannot verify the assigned checkout.") from None
+    require(
+        head.decode().strip() == place["commit"] and not dirty,
+        "Checkout changed. Preserve work.",
+    )
+
+
+def _deadline(place: dict) -> None:
+    expiry = datetime.strptime(place["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc
+    )
+    require(datetime.now(timezone.utc) < expiry, "Placement window expired.")
+
+
+def _read_state(project: str, goal: str) -> dict:
+    with guidance._history(project) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS dispatch (
+            goal TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL)""")
+        row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        return json.loads(row[0]) if row else {"revision": 0, "attempts": []}
+
+
+def _save(project: str, goal: str, state: dict, phase: str) -> None:
+    """A compare-and-set before each effect. Do not hold a transaction over the network."""
+    revision = state["revision"]
+    state.update(phase=phase, revision=revision + 1)
+    with guidance._history(project) as db:
+        if phase in {"placing", "sending"}:
+            require(
+                not db.execute(
+                    "SELECT 1 FROM pins JOIN results USING(assignment_id) WHERE goal_id=?",
+                    (goal,),
+                ).fetchone(),
+                "This goal already has a result.",
+            )
+        if "slot" in state and phase == "placing":
+            db.execute("CREATE TABLE IF NOT EXISTS slots (slot TEXT PRIMARY KEY, goal TEXT)")
+            db.execute(
+                """DELETE FROM slots WHERE slot=? AND goal IN
+                (SELECT goal_id FROM pins JOIN results USING(assignment_id))""",
+                (state["slot"],),
+            )
+            db.execute("INSERT OR IGNORE INTO slots VALUES (?,?)", (state["slot"], goal))
+            require(
+                db.execute("SELECT goal FROM slots WHERE slot=?", (state["slot"],)).fetchone()
+                == (goal,),
+                "Another assignment holds this checkout. Reconcile its outcome.",
+            )
+        body = json.dumps(state, sort_keys=True)
+        if revision:
+            cursor = db.execute(
+                "UPDATE dispatch SET revision=?, body=? WHERE goal=? AND revision=?",
+                (revision + 1, body, goal, revision),
+            )
+        else:
+            cursor = db.execute("INSERT OR IGNORE INTO dispatch VALUES (?,1,?)", (goal, body))
+        require(
+            cursor.rowcount == 1,
+            "Another coordinator advanced this assignment. Reconcile.",
+        )
+
+
+def _native(goal: str) -> list[dict]:
+    return _rows("ls", "-a", "-g", "--label", "operation=" + goal)
+
+
+def _vacant(place: dict, role: str, failed: set[str], ready: str | None = None) -> None:
+    seats = _rows("ls", "-g", "--background")
+    for seat in seats:
+        if seat.get("workspaceId") != place["workspace_id"] or seat.get("status") == "closed":
+            continue
+        if ready and seat.get("id") == ready and seat.get("status") == "idle":
+            continue
+        if seat.get("id") in failed and seat.get("status") in {"failed", "error"}:
+            continue
+        labels = direct._mapping(seat.get("labels"))
+        require(
+            labels.get("role") != role and seat.get("status") == "idle",
+            "An existing seat needs reuse or reconciliation.",
+        )
+
+
+def _inspect(place: dict, attempt: dict, labels: dict, title: str) -> tuple[dict, list[dict]]:
+    """Check full native identity, session labels and the timeline independently."""
+    _workspace(place)
+    seats = [
+        s
+        for s in _native(labels["operation"])
+        if s.get("labels", {}).get("attempt") == labels["attempt"]
+    ]
+    require(
+        len(seats) == 1,
+        "Missing or ambiguous placement. Reconcile the existing intent.",
+    )
+    seat = seats[0]
+    identity = direct._name(seat.get("id"))
+    require(
+        re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", identity),
+        "Expected full native ID.",
+    )
+    require(
+        seat.get("workspaceId") == place["workspace_id"]
+        and all(seat["labels"].get(k) == v for k, v in labels.items())
+        and attempt.get("agent_id", identity) == identity,
+        "Native placement mismatch.",
+    )
+    info = direct._mapping(_paseo("inspect", identity))
+    require(
+        info.get("Id") == identity
+        and info.get("Name") == title
+        and info.get("Cwd") == place["cwd"]
+        and info.get("Archived") is False
+        and info.get("ParentAgentId") == os.environ.get("PASEO_AGENT_ID"),
+        "Native session mismatch.",
+    )
+    ready = (
+        info.get("PendingPermissions") == []
+        and all(info.get(key.title()) == attempt[key] for key in ("provider", "model", "mode"))
+        and info.get("Thinking") == attempt["effort"]
+    )
+    if "ready_id" not in attempt:
+        require(ready, "Seat changed or permission pending.")
+    info["placement_unchanged"] = ready
+    timeline = direct._mapping(_paseo("logs", identity, "--tail", "1000"))
+    require(
+        timeline.get("agentId") == identity and isinstance(timeline.get("items"), list),
+        "Missing correlated timeline.",
+    )
+    rows = [direct._mapping(row) for row in timeline["items"]]
+    return info, [row for row in rows if row.get("type") != "reasoning"]
+
+
+def _probe(info: dict, rows: list[dict], check: str) -> str:
+    """Only an exact failed, work-free readiness exchange may exclude an account."""
+    require(
+        len(rows) == 2
+        and rows[0].get("type") == "user_message"
+        and rows[0].get("text") == check
+        and guidance._text(rows[0].get("messageId"))
+        and rows[1].get("type") == "assistant_message",
+        "Placement is not settled.",
+    )
+    reply = guidance._text(rows[1].get("text")).strip()
+    if info.get("Status") == "idle" and reply == "READY":
+        return "ready"
+    if info.get("Status") == "error" and re.fullmatch(
+        r"\[System Error\] (Insufficient Balance|Quota exceeded|Rate limit exceeded)"
+        r"(?: \(request_id: [A-Za-z0-9_-]+\))?",
+        reply,
+        re.IGNORECASE,
+    ):
+        return "capacity"
+    raise DispatchError("No verified capacity refusal. Reconcile this seat.")
+
+
+def _observe(
+    project: str, goal: str, state: dict, info: dict, rows: list[dict], check: str
+) -> dict:
+    """Accepted is not completed. Never infer non-delivery from a missing callback."""
+    attempt = state["attempts"][-1]
+    sends = [item for item in rows if item.get("type") == "user_message"]
+    receipt = {**state, "status": "uncertain"}
+    if (
+        len(sends) >= 2
+        and len(rows) >= 3
+        and rows[0] == sends[0]
+        and rows[2] == sends[1]
+        and rows[1].get("type") == "assistant_message"
+        and guidance._text(rows[1].get("text")).strip() == "READY"
+        and sends[0].get("text") == check
+        and sends[0].get("messageId") == attempt["ready_id"]
+        and _sha(guidance._text(sends[1].get("text"))) == attempt["prompt_hash"]
+        and guidance._text(sends[1].get("messageId"))
+        and sends[1]["messageId"] != attempt["ready_id"]
+    ):
+        message_id = sends[1]["messageId"]
+        if "accepted_id" not in attempt:
+            attempt["accepted_id"] = message_id
+            _save(project, goal, state, "accepted")
+        require(attempt["accepted_id"] == message_id, "Accepted message identity changed.")
+        receipt.update(state, status="accepted", message_id=message_id)
+        if not info["placement_unchanged"]:
+            receipt.update(status="held")
+        elif len(sends) > 2:
+            receipt.update(status="later_input")
+        elif info.get("Status") == "idle" and rows[-1].get("type") == "assistant_message":
+            receipt.update(
+                status="reply_observed",
+                reply_hash=_sha(guidance._text(rows[-1].get("text"))),
+            )
+        elif info.get("Status") == "error":
+            receipt.update(status="interrupted")
+    elif "accepted_id" in attempt:
+        receipt.update(status="history_unconfirmed", message_id=attempt["accepted_id"])
+    return receipt
+
+
+def _send(agent: str, prompt: str) -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "prompt"
+        path.write_text(prompt, encoding="utf-8")
+        _paseo(
+            "send",
+            agent,
+            "--behavior",
+            "queue",
+            "--no-wait",
+            "--prompt-file",
+            str(path),
+        )
+
+
+def _start(path: Path, place: dict, attempt: dict, labels: dict, title: str, check: str) -> None:
+    command = [
+        "run",
+        "--title",
+        title,
+        "--workspace",
+        place["workspace_id"],
+        "--cwd",
+        place["cwd"],
+        "--provider",
+        attempt["provider"] + "/" + attempt["model"],
+        "--mode",
+        attempt["mode"],
+        "--env",
+        "KONTOR_CONFIG_DIR=" + str(path),
+        "--no-wait",
+    ]
+    if attempt["effort"]:
+        command += ["--thinking", attempt["effort"]]
+    for k, v in labels.items():
+        command += ["--label", k + "=" + v]
+    try:
+        launch = direct._mapping(_paseo(*command, check))
+        attempt["agent_id"] = direct._name(launch["agentId"])
+    except direct.DirectRouteError:
+        return  # Inspect by reserved label. Never issue a second launch.
+    try:
+        _paseo("wait", attempt["agent_id"], "--timeout", "12")
+    except direct.DirectRouteError:
+        pass  # A failed turn may return a nonzero exit. Read its actual status.
+
+
+def _settings(path: Path, binding: str, role: str) -> dict:
+    config = direct._reference(path, "orchestration/tooling.yml")
+    try:
+        doc = direct._mapping(direct.yaml.load(config.read_bytes(), Loader=direct._UniqueKeyLoader))
+        settings = direct._mapping(doc.get("direct_delivery"))
+        require(
+            binding.startswith("team/")
+            and direct._mapping(settings.get("roles")).get(binding) == role,
+            "This team slot is not enabled for direct delivery.",
+        )
+        return direct._mapping(settings.get("modes"))
+    except direct.yaml.YAMLError:
+        raise DispatchError("Invalid direct delivery settings.") from None
+
+
+def dispatch(
+    path: Path,
+    host: Path,
+    binding: str,
+    assignment: Path,
+    placement: Path,
+    unavailable: tuple[str, ...],
+    excluded: tuple[str, ...],
+    check_handoff,
+    *,
+    observe: bool = False,
+) -> dict:
+    """Act only for a new role assignment. Replays read the original native turn."""
+    fields = guidance._fields(assignment, guidance._ASSIGNMENT)
+    place = guidance._fields(
+        placement,
+        {"project_id", "workspace_id", "cwd", "commit", "epic", "task", "expires_at"},
+    )
+    goal, role = fields["goal_id"], fields["role"]
+    for token in (
+        role,
+        place["epic"],
+        place["task"],
+        place["workspace_id"],
+        place["project_id"],
+    ):
+        direct._name(token)
+    require(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", goal),
+        "Invalid operation ID.",
+    )
+    title = fields["brief"].splitlines()[0]
+    require(
+        fields["risk"] == "routine"
+        and title.startswith(f"{role} • {place['task']} • ")
+        and len(title) <= 160,
+        "Require a routine assignment with an exact role and task title.",
+    )
+    check = (
+        title + "\nPlacement check only. No tools or task effects. Reply READY and end this turn."
+    )
+    project, _ = guidance._config(path)
+    modes = _settings(path, binding, role)
+    _, entry, policy, host_data = direct._sources(path, host)
+    try:
+        definition = direct._mapping(direct.yaml.load(policy, Loader=direct._UniqueKeyLoader))
+    except direct.yaml.YAMLError:
+        raise DispatchError("Invalid fleet policy.") from None
+    rules = direct._mapping(definition.get("rules", {}))
+    if binding in direct._mapping(rules.get("independent_of", {})):
+        require(direct._names(excluded), "Exclude all contributor vendors for independent work.")
+    policy_hash = hashlib.sha256(policy).hexdigest()
+    host_hash = hashlib.sha256(host_data).hexdigest()
+    owner = os.environ.get("PASEO_AGENT_ID")
+    scope_fields = [
+        fields,
+        place,
+        owner,
+        binding,
+        str(path),
+        modes,
+        policy_hash,
+        host_hash,
+        hashlib.sha256(entry).hexdigest(),
+        sorted(unavailable),
+        sorted(excluded),
+    ]
+    state = _read_state(project, goal)
+    # Previously captured pins retain their original expiry. New admissions
+    # can renew the UTC window only, with the same owner and exact work.
+    if state.get("scope") != guidance._hash(scope_fields):
+        scope_fields[1] = {k: v for k, v in place.items() if k != "expires_at"}
+    scope = guidance._hash(scope_fields)
+    require(
+        state.setdefault("scope", scope) == scope,
+        "Use the original assignment, owner and pin.",
+    )
+    state["slot"] = guidance._hash([place["project_id"], place["workspace_id"]])
+    attempts = state["attempts"]
+    labels = dict(
+        epic=place["epic"],
+        task=place["task"],
+        role=role,
+        orchestration="paseo-direct",
+        operation=goal,
+        fleet=policy_hash,
+    )
+    while True:
+        failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
+        placing = state.get("phase") in (None, "capacity")
+        if observe and state.get("phase") == "capacity":
+            return {**state, "status": "capacity"}
+        if placing:
+            require(not observe, "No pending effect to observe.")
+            _deadline(place)
+            require(
+                {s.get("id") for s in _native(goal)} == {a["agent_id"] for a in attempts},
+                "Existing operation needs reconciliation.",
+            )
+            _checkout(place)
+            _vacant(place, role, {a["agent_id"] for a in attempts})
+        else:
+            attempt = attempts[-1]
+            labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
+            info, rows = _inspect(place, attempt, labels, title)
+            if state["phase"] in ("sending", "accepted"):
+                return _observe(project, goal, state, info, rows, check)
+            status = _probe(info, rows, check)
+            if observe:
+                return {**state, "status": status}
+            if status == "capacity":
+                attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
+                _save(project, goal, state, "capacity")
+                continue
+        _deadline(place)
+        route = direct.resolve_direct(
+            path,
+            host,
+            binding,
+            unavailable_accounts=unavailable + failed,
+            excluded_vendors=excluded,
+        )
+        require(
+            route["policy_hash"] == policy_hash
+            and route["host_hash"] == host_hash
+            and route["account"] not in failed,
+            "Fleet or host changed. Reconcile this pin.",
+        )
+        mode = modes.get(route["provider"])
+        require(
+            mode in {"auto", "auto-review", "build", "default"},
+            "No eligible native permission mode for this provider.",
+        )
+        guide = guidance.prepare(path, route, assignment)
+        require(
+            guide["goal_id"] == goal
+            and guide["prompt"].startswith(fields["brief"] + "\n\n")
+            and guidance._fields(assignment, guidance._ASSIGNMENT) == fields,
+            "Assignment changed during preparation.",
+        )
+        pin = {key: route[key] for key in ("account", "provider", "model", "effort")}
+        pin.update(
+            mode=mode,
+            **{k: guide[k] for k in ("assignment_id", "prompt_hash", "level")},
+        )
+        if placing:
+            attempt = dict(pin, nonce=os.urandom(16).hex())
+            attempts.append(attempt)
+        else:
+            attempt = attempts[-1]
+            require(
+                all(attempt[key] == value for key, value in pin.items()),
+                "A reserved placement changed. Reconcile its native identity.",
+            )
+        labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
+        if placing:
+            check_handoff(path, host, route)
+            require(_settings(path, binding, role) == modes, "Permission settings changed.")
+            _deadline(place)
+            attempt["placement_expiry"] = place["expires_at"]
+            _save(project, goal, state, "placing")
+            _start(path, place, attempt, labels, title, check)
+        info, rows = _inspect(place, attempt, labels, title)
+        outcome = _probe(info, rows, check)
+        attempt["agent_id"] = info["Id"]
+        if outcome == "capacity":
+            attempt["refusal_id"] = rows[0]["messageId"]
+            _save(project, goal, state, "capacity")
+            continue
+        _checkout(place)
+        _vacant(place, role, {a["agent_id"] for a in attempts[:-1]}, ready=info["Id"])
+        check_handoff(path, host, route)
+        require(_settings(path, binding, role) == modes, "Permission settings changed.")
+        _deadline(place)
+        attempt["send_expiry"] = place["expires_at"]
+        attempt["ready_id"] = rows[0]["messageId"]
+        _save(project, goal, state, "sending")
+        try:
+            _send(info["Id"], guide["prompt"])
+        except direct.DirectRouteError:
+            pass  # The send may already have reached this agent.
+        info, rows = _inspect(place, attempt, labels, title)
+        return _observe(project, goal, state, info, rows, check)
