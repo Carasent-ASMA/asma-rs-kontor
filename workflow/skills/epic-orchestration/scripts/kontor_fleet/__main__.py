@@ -47,7 +47,7 @@ def _commands() -> argparse.ArgumentParser:
     run.add_argument("--observe", action="store_true")
     run.add_argument("--pin", help="Read an earlier admission with --observe only.")
     finish.add_argument("--pin", help="Verify evidence for the original snapshot.")
-    run.add_argument("--label", help="Existing independently authorized watcher.")
+    run.add_argument("--label", help="Require enrollment with this authorized watcher.")
     return parser
 
 
@@ -74,7 +74,7 @@ def run(args: argparse.Namespace):
             raise ValueError("Update tracked defaults through a reviewed source change.")
         return update(project.config, project.state / "defaults.json", apply=args.apply)
     owner = None
-    if getattr(args, "label", None):
+    if getattr(args, "label", None) is not None and not getattr(args, "observe", False):
         owner = watcher.Watcher(project.tracker(), watcher.LaunchAgent(args.label))
     if args.action == "tick":
         return owner.tick()
@@ -117,6 +117,7 @@ def run(args: argparse.Namespace):
         observe=args.observe,
         supervise=not args.observe,
         watch_grant=owner.registration if owner else None,
+        require_watch=owner is not None,
     )
     return dict(receipt, snapshot=pin.name)
 
