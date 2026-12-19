@@ -734,6 +734,8 @@ class NativeRecovery(unittest.TestCase):
             intent = dict.fromkeys(
                 ("history", "composed", "sourceSession", "server", "summary", "blocks"), DIGEST
             )
+            if operation.get("pool"):
+                intent["pool"] = DIGEST
             if step == "plan":
                 return dict(intent=intent)
             if step == "proof":
@@ -1051,6 +1053,158 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.start()
         self.assertEqual(self.scan()[0]["status"], "held")
         self.assertFalse(self.calls)
+
+    def enable_pool(self):
+        config = self.root / "orchestration/tooling.yml"
+        config.write_text(
+            config.read_text() + "  zerosub_exhaustion_bindings: [team/example/make]\n"
+        )
+
+    def terminal(self):
+        self.a["rows"].append(
+            dict(
+                type="plugin",
+                pluginId="zerosub",
+                kind="zerosub-switch",
+                version=1,
+                id="event",
+                data={"family": self.source},
+            )
+        )
+
+    def test_managed_single_alias_cannot_skip_pool_at_readiness_or_on_restart(self):
+        self.enable_pool()
+        self.prepare_config()
+        self.refusal = "[System Error] Quota exceeded"
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "pool exhaustion"):
+                self.deliver(supervise=True)
+            self.assertEqual(len(self.agents), 1)
+            self.assertFalse(self.sends)
+
+    def test_missing_file_probe_does_not_block_following_authorized_handoff(self):
+        marker = "KONTOR_HANDOFF test-1"
+        fields = {"goal_id": "test-1", "brief": marker}
+        cmd = "pwd && git rev-parse --show-toplevel && ls artifact.py 2>&1"
+        error = dict(
+            type="tool_result",
+            tool_use_id="probe",
+            is_error=True,
+            content="Exit code 1\n/work\n/work\nls: artifact.py: No such file or directory",
+        )
+        probe = dict(
+            type="tool_call",
+            callId="probe",
+            status="failed",
+            detail=dict(type="shell", command=cmd),
+            error=error,
+        )
+        rows = [
+            probe,
+            dict(type="tool_call", callId="write", status="completed"),
+            dict(type="assistant_message", text=marker),
+        ]
+        self.assertEqual(d.continuation.trigger(fields, "idle", rows), "handoff")
+        for command in (
+            cmd + "; touch other",
+            "ls $(touch other)",
+            "ls other",
+            "build",
+            None,
+        ):
+            with patch.dict(probe["detail"], command=command):
+                self.assertIsNone(d.continuation.trigger(fields, "idle", rows))
+        for change in (dict(tool_use_id="other"), dict(content="Timeout")):
+            with patch.dict(error, **change):
+                self.assertIsNone(d.continuation.trigger(fields, "idle", rows))
+
+    def test_idle_claude_refusal_waits_then_switches_only_once(self):
+        self.source, self.destination = "claude", "codex"
+        self.enable_pool()
+        self.start()
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+        self.a["rows"][-1]["text"] = "You've hit your 5-hour limit · resets at 11pm"
+        self.assertEqual(self.scan()[0]["status"], "pool_pending")
+        self.assertFalse(self.calls)
+        self.terminal()
+        self.lost = True
+
+        def validate(*args):
+            if len(args) == 6:
+                self.assertEqual(args[-1], d.continuation.pool_hash(self.a["rows"][-1]))
+                self.assertEqual(args[-2], "task")
+                return self.session, 6
+            return self.session, 9
+
+        with (
+            patch.object(d.continuation, "session", validate),
+            patch.object(d.direct, "resolve_direct", wraps=self.resolve) as resolve,
+        ):
+            self.assertEqual(self.scan()[0]["status"], "reply_observed")
+            self.assertEqual(
+                resolve.call_args.kwargs["unavailable_accounts"],
+                ("one", "same-provider"),
+            )
+        self.assertEqual(self.scan(), [])
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+        (record,) = d._read_state(self.project, GOAL)["recovery"]["attempts"]
+        self.assertEqual(record["reason"], "pool_exhausted")
+        self.assertIsNone(record["switch"]["error"])
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_pool_activation_cannot_apply_to_an_earlier_assignment(self):
+        self.start()
+        self.enable_pool()
+        self.terminal()
+        self.assertEqual(self.scan()[0]["status"], "interrupted")
+        self.assertFalse(self.calls)
+
+    def test_single_account_under_pool_management_still_needs_owner_evidence(self):
+        self.enable_pool()
+        self.start()
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.terminal()
+        with patch.object(d.continuation, "session", side_effect=ValueError("No release")):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        with patch.object(
+            d.continuation, "session", side_effect=[(self.session, 6), ValueError("Changed")]
+        ):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_pool_evidence_cannot_override_uncertain_tool_effect(self):
+        self.enable_pool()
+        self.start()
+        self.a["rows"].insert(-1, dict(type="tool_call", status="pending", callId="open"))
+        self.terminal()
+        self.assertEqual(self.scan()[0]["status"], "interrupted")
+        self.assertFalse(self.calls)
+
+    def test_pending_plugin_then_reply_never_settles_the_original_turn(self):
+        self.enable_pool()
+        self.start()
+        self.terminal()
+        self.a["rows"][-1]["data"].update(outcome="pending")
+        self.a["rows"].append(dict(type="assistant_message", text="All done"))
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+        for _ in range(2):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+
+    def test_pool_pending_does_not_consume_a_lost_switch(self):
+        self.enable_pool()
+        self.start()
+        self.terminal()
+        self.failed = True
+        with patch.object(d.continuation, "session", return_value=(self.session, 6)):
+            self.assertEqual(self.scan()[0]["status"], "switch_unconfirmed")
+        self.a["rows"][-1]["data"].update(outcome="pending")
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+        self.assertEqual(self.scan()[0]["status"], "switch_unconfirmed")
+        self.assertEqual(d._read_state(self.project, GOAL)["phase"], "resuming")
+        self.assertEqual(self.calls, ["plan", "switch"])
+        self.assertEqual(self.sends, [PROMPT])
 
     def test_provider_outage_and_retirement_are_distinct_from_family_quota(self):
         (self.root / "orchestration/fleet.yml").write_text(

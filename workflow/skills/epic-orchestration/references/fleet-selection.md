@@ -166,8 +166,8 @@ past an unknown tool effect.
 
 ### Recovery after a supervisor or provider stops
 
-Two optional lists under `direct_delivery` in `orchestration/tooling.yml`
-name existing team bindings. Both default to empty. Pin the approved
+Optional lists under `direct_delivery` in `orchestration/tooling.yml`
+name existing team bindings. All default to empty. Pin the approved
 configuration when dispatching. A new grant cannot expand an older
 assignment. Keep required independent review and lifecycle holds.
 
@@ -180,6 +180,12 @@ assignment. Keep required independent review and lifecycle holds.
   The resolver excludes the failed native provider, keeps the same agent,
   and requires an eligible model, effort and mode. Never create a successor
   to resolve an ambiguous switch.
+- `zerosub_exhaustion_bindings` is a subset of `native_switch_bindings`.
+  It permits checking a terminal ZeroSub 1.35.0 exhaustion event against
+  fresh pool state. Require the same assignment, routed account, future
+  resets for every member and an eligible destination subscription. A
+  single limit message, a ready member, a pending move or uncertain
+  continuation cannot release the source. Never change pool settings.
 - `watch_bindings` registers eligible supervised assignments with the
   local recovery ledger, including delegated work with a verifiable
   parent. Recheck the original parent session before each takeover. A separately authorized watcher can reconcile

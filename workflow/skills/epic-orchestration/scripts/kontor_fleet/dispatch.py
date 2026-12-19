@@ -22,6 +22,7 @@ from . import continuation, direct, guidance, supervision
 
 # Only these native adapters provide independent first-turn payload evidence.
 _SWITCH_DESTINATIONS = {"codex", "claude"}
+_SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
 
 
@@ -372,7 +373,7 @@ def _wait_turn(info, place, attempt):
     return True
 
 
-def _guard_work(place, attempt, info, rows, recovery):
+def _guard_work(place, attempt, info, rows, recovery, pool=None):
     if not info["placement_unchanged"]:
         raise DispatchError("Seat changed or permission pending.")
     anchor, work = continuation.snapshot(place)
@@ -380,7 +381,12 @@ def _guard_work(place, attempt, info, rows, recovery):
     last_input = (
         recovery["attempts"][-1]["accepted_id"] if recovery["attempts"] else attempt["accepted_id"]
     )
-    session, seq = continuation.session(place, attempt, info["Status"], rows[-1], last_input)
+    if pool:
+        session, seq = continuation.session(
+            place, attempt, info["Status"], rows[-2], last_input, pool
+        )
+    else:
+        session, seq = continuation.session(place, attempt, info["Status"], rows[-1], last_input)
     require(
         session == recovery["session"] and seq > (recovery["attempts"] or [recovery])[-1]["seq"],
         "Session or queue changed.",
@@ -412,6 +418,36 @@ def _supervise(
     pending_until = None
     while True:
         receipt = _observe(project, goal, state, info, rows, check, place, title)
+        pool = None
+        if (
+            recovery
+            and recovery.get("zerosub")
+            and attempt["provider"] in _SWITCH_DESTINATIONS
+            and receipt["status"] in ("accepted", "interrupted", "reply_observed")
+        ):
+            offset = next(
+                i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message"
+            )
+            if any(
+                row.get("type") == "plugin" and row.get("pluginId") == "zerosub"
+                for row in rows[offset + 1 : -1]
+            ):
+                # A later message cannot settle an in-flight or uncertain pool operation.
+                return {**receipt, "status": "held", "reason": "pool_changed"}
+            if receipt["status"] == "reply_observed" and continuation.quota_notice(
+                attempt["provider"], info["Status"], rows[-1]
+            ):
+                # A Claude limit can arrive as an idle reply before the plugin
+                # has made its decision. Keep the watch alive for that decision.
+                return {**receipt, "status": "pool_pending"}
+            if (
+                rows[-1].get("type") == "plugin"
+                and rows[-1].get("pluginId") == "zerosub"
+                and rows[-1].get("kind") == "zerosub-switch"
+                and info["Status"] in ("idle", "error")
+            ):
+                pool = continuation.pool_hash(rows[-1])
+                receipt.update(status="interrupted")
         if receipt["status"] == "reply_observed" and continuation.checkpoint(fields, rows[-1]):
             receipt.update(status="checkpoint")
         status = receipt["status"]
@@ -453,10 +489,12 @@ def _supervise(
         ):
             return receipt
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message")
-        reason = continuation.trigger(fields, info["Status"], rows[offset + 1 :])
+        reason = continuation.trigger(
+            fields, info["Status"], rows[offset + 1 :], pool=attempt["provider"] if pool else None
+        )
         if reason is None:
             return receipt
-        switching = reason in ("capacity", "handoff")
+        switching = reason in _SWITCH_REASONS
         if switching and not recovery.get("switch_policy"):
             return receipt
         if reason == "provider_exit" and attempt["provider"] != "codex":
@@ -464,7 +502,7 @@ def _supervise(
         previous = recovery["attempts"]
         try:
             before = guidance._hash(rows)
-            work, seq = _guard_work(place, attempt, info, rows, recovery)
+            work, seq = _guard_work(place, attempt, info, rows, recovery, pool)
             # A different failure or provider can require a different action
             # before the worker has a chance to write another byte.
             route_id = guidance._hash([attempt[k] for k in ("provider", "account", "model")])
@@ -486,7 +524,8 @@ def _supervise(
                 return {**receipt, "status": "no_progress"}
             # A confirmed capacity failure can change provider only under the
             # original binding. Re-read ownership and history after resolution.
-            route, target = renew(reason, rows[-1]["text"])
+            message = rows[-2 if pool else -1]["text"]
+            route, target = renew(reason, message)
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
             require(
                 {s["id"] for s in _native(goal)} == failed | {attempt["agent_id"]},
@@ -503,7 +542,7 @@ def _supervise(
             require(
                 latest["Status"] == info["Status"]
                 and guidance._hash(events) == before
-                and _guard_work(place, attempt, latest, events, recovery) == (work, seq),
+                and _guard_work(place, attempt, latest, events, recovery, pool) == (work, seq),
                 "New evidence appeared. Reconcile again.",
             )
             route()
@@ -526,7 +565,7 @@ def _supervise(
         if switching:
             until = min(place["expires_at"], attempt["send_expiry"], target.pop("valid_until"))
             deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            error = rows[-1]["text"]
+            error = rows[-2 if pool else -1]["text"]
             source = {k: attempt[k] for k in ("provider", "model", "mode", "effort", "account")}
             record["switch"] = dict(
                 id=str(uuid.uuid4()),
@@ -534,10 +573,14 @@ def _supervise(
                 target=target,
                 prior_input=rows[offset]["messageId"],
                 last=_sha(error),
-                error=None if reason == "handoff" else _sha(error.removeprefix("[System Error] ")),
+                error=None
+                if info["Status"] == "idle"
+                else _sha(error.removeprefix("[System Error] ")),
                 session=recovery["session"],
                 expiry=int(deadline.timestamp() * 1000),
             )
+            if pool:
+                record["switch"]["pool"] = pool
             try:
                 record["switch"]["intent"] = continuation.native_switch(
                     attempt, place, title, record, "plan"
@@ -690,13 +733,18 @@ def _policy(path: Path, binding: str, role: str) -> dict:
             and direct._mapping(settings.get("roles")).get(binding) == role,
             "This team slot is not enabled for direct delivery.",
         )
-        for key in ("watch_bindings", "native_switch_bindings"):
+        for key in ("watch_bindings", "native_switch_bindings", "zerosub_exhaustion_bindings"):
             allowed = settings.get(key, [])
             require(
                 isinstance(allowed, list)
                 and all(isinstance(name, str) and name in settings["roles"] for name in allowed),
                 "Unknown direct recovery binding.",
             )
+        require(
+            set(settings.get("zerosub_exhaustion_bindings", []))
+            <= set(settings.get("native_switch_bindings", [])),
+            "Pool recovery requires native switching.",
+        )
         direct._mapping(settings.get("modes"))
         return settings
     except direct.yaml.YAMLError:
@@ -900,8 +948,20 @@ def _dispatch(
         fleet=policy_hash,
     )
 
+    def check_refusal(attempt):
+        # A bare alias can represent a whole managed family, even when
+        # only one account name is mapped in the project's fleet.
+        require(
+            not _pooled(attempt, definition)
+            and not (
+                attempt["provider"] in _SWITCH_DESTINATIONS
+                and binding in settings.get("zerosub_exhaustion_bindings", [])
+            ),
+            "Account pool exhaustion unproven.",
+        )
+
     def renew(reason, message):
-        switching = reason in ("handoff", "capacity")
+        switching = reason in _SWITCH_REASONS
         active = _effective(state)
         rejected = set(unavailable + failed)
         recovery = state["recovery"]
@@ -921,9 +981,20 @@ def _dispatch(
             # outage affects the whole alias, a retired model need not.
             outage = message.casefold().startswith("[system error] provider unavailable")
             retired = message.casefold().startswith("[system error] model retired")
-            if reason == "capacity":
+            if reason == "pool_exhausted":
                 require(
-                    not _pooled(active, definition, usage=not (outage or retired)),
+                    recovery.get("zerosub")
+                    and binding in settings.get("zerosub_exhaustion_bindings", []),
+                    "No original pool recovery binding.",
+                )
+            elif reason == "capacity":
+                require(
+                    not _pooled(active, definition, usage=not (outage or retired))
+                    and not (
+                        recovery.get("zerosub")
+                        and active["provider"] in _SWITCH_DESTINATIONS
+                        and not (outage or retired)
+                    ),
                     "Account pool exhaustion unproven.",
                 )
             for key, value in accounts.items():
@@ -931,7 +1002,7 @@ def _dispatch(
                 if alias == active["provider"]:
                     # An explicit transfer requests another provider. A usage
                     # failure cannot bypass a better-ranked eligible account.
-                    if reason == "handoff" or outage:
+                    if reason in ("handoff", "pool_exhausted") or outage:
                         rejected.add(key)
                 elif alias not in _SWITCH_DESTINATIONS:
                     rejected.add(key)
@@ -1019,7 +1090,7 @@ def _dispatch(
             if observe:
                 return {**state, "status": status}
             if status == "capacity":
-                require(not _pooled(attempt, definition), "Account pool exhaustion unproven.")
+                check_refusal(attempt)
                 attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
                 _save(project, goal, state, "capacity")
                 continue
@@ -1077,7 +1148,7 @@ def _dispatch(
         outcome = _probe(info, rows, check)
         attempt["agent_id"] = info["Id"]
         if outcome == "capacity":
-            require(not _pooled(attempt, definition), "Account pool exhaustion unproven.")
+            check_refusal(attempt)
             attempt["refusal_id"] = rows[0]["messageId"]
             _save(project, goal, state, "capacity")
             continue
@@ -1114,6 +1185,8 @@ def _dispatch(
                     state["recovery"]["watch"] = state["watch_intent"]
                 if state.get("switch_intent") == guidance._hash(settings):
                     state["recovery"]["switch_policy"] = state["switch_intent"]
+                    if binding in settings.get("zerosub_exhaustion_bindings", []):
+                        state["recovery"]["zerosub"] = True
             require(_policy(path, binding, role) == settings, "Delivery settings changed.")
             check_handoff(path, host, fresh)
             _deadline(place)

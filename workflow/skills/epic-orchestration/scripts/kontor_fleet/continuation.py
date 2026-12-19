@@ -199,6 +199,10 @@ try {
   await client.connect();
   if (client.getLastServerInfoMessage()?.serverId !== instance.serverId) throw Error();
   const hash = s => createHash("sha256").update(s).digest("hex");
+  // The CLI and SDK may present equivalent plugin fields in different orders.
+  const pluginHash = item => hash(JSON.stringify(item, (_key, value) =>
+    value && typeof value==="object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])) : value));
   if (operation?.step==="parent") {
     // Validate the parent without entering its session or reading its messages.
     const parent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
@@ -213,9 +217,31 @@ try {
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
   } else {
+  // ZeroSub owns account changes. A terminal refusal and the live family must
+  // agree. Read public metadata only, without triggering a usage refresh.
+  const inspectPool = operation?.pool && operation.step!=="proof";
+  const destination = ["plan","switch"].includes(operation?.step) &&
+      ["claude","codex"].includes(operation?.target?.provider) ? operation.target.provider : null;
+  let pool, reset;
+  if (inspectPool || destination) {
+    const plugins=(await client.listPlugins()).filter(p=>p.id==="zerosub");
+    if (inspectPool || plugins.length) {
+      const plugin=plugins[0], install=plugin?.installation;
+      if (plugins.length!==1 || plugin.enabled!==true || plugin.status!=="running" ||
+          plugin.error || install?.identity?.kind!=="npm" ||
+          install.identity.packageName!=="@kapybara/zerosub" ||
+          install.currentRevision!=="1.35.0") throw Error();
+      pool=await client.invokePluginRpc("zerosub","zerosub.state",{});
+      if (pool?.version!==1 || pool.autoSwitch!==true ||
+          !Array.isArray(pool.accounts) || !pool.accounts.length ||
+          pool.accounts.some(a=>typeof a.id!=="string" || !a.id.trim() || a.id.trim()!==a.id) ||
+          new Set(pool.accounts.map(a=>a.id)).size!==pool.accounts.length) throw Error();
+    }
+  }
   const page = await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
   const tail = page.entries.at(-1);
-  const last = tail?.item;
+  const reply = inspectPool ? page.entries.at(-2) : tail;
+  const last = reply?.item;
   const accepted = page.entries.findLast(e=>e.item.type==="user_message");
   const input = accepted?.item;
   const agent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
@@ -240,7 +266,55 @@ try {
             (!tail.turnId || tail.turnId===accepted.turnId),
     error:agent.lastError?hash(agent.lastError):null
   };
-  if (operation) {
+  if (inspectPool) {
+    const family=agent.provider, item=tail.item, row=item.data;
+    const other=family==="claude" ? "ChatGPT" : "Claude";
+    const suggestion="Or continue on "+other+" in a new agent from the account button.";
+    const at=Date.parse(row.at), stamp=Date.parse(tail.timestamp), time=Date.now();
+    // The plugin writes its row after the turn ends. Some Paseo versions
+    // omit the turn ID on that row. Correlate both chronology and ordering.
+    if (!["codex","claude"].includes(family) || pool.providers?.[family]!==family ||
+        new Date(at).toISOString()!==row.at ||
+        !evidence.started || input.messageId!==operation.priorInput || page.hasOlder ||
+        [accepted,reply,tail].some(e=>e.provider!==family ||
+          (e.turnId!=null && e.turnId!==accepted.turnId)) ||
+        !(accepted.seqEnd<reply.seqStart && reply.seqEnd<tail.seqStart &&
+          Date.parse(accepted.timestamp)<=Date.parse(reply.timestamp) &&
+          Date.parse(reply.timestamp)<=at && at<=stamp && stamp<=time) ||
+        item.type!=="plugin" || item.pluginId!=="zerosub" || item.kind!=="zerosub-switch" ||
+        item.version!==1 || item.id!=="switch-"+at || pluginHash(item)!==operation.pool ||
+        row.family!==family || row.reason!=="exhausted" || row.outcome!=="stayed" ||
+        row.continued!==false || row.continuedIn!==null || row.toProvider!==null ||
+        row.toFamily!==null || "delivery" in row || "allowLimited" in row ||
+        "sameConversation" in row || typeof row.from!=="string" || !row.from || row.from!==row.to ||
+        (row.detail!==null && row.detail!==suggestion)) throw Error();
+    const seats=pool.agents.filter(a=>a.agentId===id), seat=seats[0];
+    const members=pool.accounts.filter(a=>a.family===family);
+    const current=members.find(a=>a.id===seat?.accountId);
+    if (seats.length!==1 || seat.family!==family || seat.allowLimited!==false ||
+        seat.pendingAccountId!==null || seat.waiting!==null || !current ||
+        current.label!==row.from || current.limitedUntil!==row.resetsAt ||
+        members.some(a=>a.status!=="limited" || a.disabled!==false || a.ceilingHit!==false ||
+                     typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
+    reset=Math.min(...members.map(a=>Date.parse(a.limitedUntil)));
+    if (operation.target && !destination) throw Error();
+    // Only a digest leaves this process. A change before effect invalidates
+    // the plan, even if every account is still limited.
+    evidence.pool=hash(JSON.stringify([id,family,seat.accountId,operation.pool,
+      members.map(a=>[a.id,a.limitedUntil]).sort()]));
+  }
+  if (destination && pool) {
+    // ZeroSub routes every new bare-provider session, including a deliberate
+    // handoff. A one-time pick belongs to its owner, even if it is not ready.
+    const members=pool.accounts.filter(a=>a.family===destination);
+    const ready=members.filter(a=>a.status==="ready");
+    if (pool.providers?.[destination]!==destination || !ready.length ||
+        members.some(a=>a.nextAgentUntil!=null) ||
+        ready.some(a=>a.auth!=="subscription" || a.disabled!==false || a.limitedUntil!==null ||
+                    a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null)) throw Error();
+    evidence.pool=hash(JSON.stringify([evidence.pool??null,destination,ready.map(a=>a.id).sort()]));
+  }
+  if (operation && operation.step!=="pool") {
     const {step, target, source, text, messageId} = operation;
     const {buildProviderSwitchHandoff, prependHandoffAttachment, renderProviderPromptText} =
       await import("../server/dist/server/server/agent/provider-switch/handoff-context.js");
@@ -255,10 +329,11 @@ try {
         agent.cwd!==operation.cwd || agent.title!==operation.title) throw Error();
     const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
     const history=page.entries.slice(0,boundary);
+    const cause=history.at(operation.pool ? -2 : -1)?.item;
     if (boundary<=0 || history.length>80 || history.at(-1).seqEnd!==operation.seq ||
         history.findLast(e=>e.item.type==="user_message")?.item.messageId!==operation.priorInput ||
-        history.at(-1).item.type!=="assistant_message" ||
-        hash(history.at(-1).item.text)!==operation.last) throw Error();
+        cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
+        (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
     const context=buildProviderSwitchHandoff({rows:history,hasOlder:false,
       fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
     if (!context.attachment || context.summary.truncated || !context.summary.includedItems) throw Error();
@@ -267,6 +342,9 @@ try {
     const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),blocks:hash(JSON.stringify(blocks)),
                     sourceSession:proof?prior.sourceSession:hash(sid),
                     server:hash(instance.serverId),summary:hash(JSON.stringify(context.summary))};
+    // A plugin appearing or disappearing after planning changes eligibility.
+    if (step==="switch" && !!pool!==Object.hasOwn(prior,"pool")) throw Error();
+    if (pool) intent.pool=evidence.pool;
     if (step!=="plan" && Object.keys(intent).some(k=>intent[k]!==prior[k])) throw Error();
     if (proof) {
       const marker=page.entries[boundary].item;
@@ -293,7 +371,8 @@ try {
           typeof client.switchAgentProvider!=="function" ||
           agent.status!==(operation.error===null ? "idle" : "error") ||
           evidence.session!==operation.session || evidence.error!==operation.error ||
-          !Number.isFinite(operation.expiry) || Date.now() >= operation.expiry) throw Error();
+          !Number.isFinite(operation.expiry) || Date.now() >= operation.expiry ||
+          (inspectPool && Date.now() >= reset)) throw Error();
       evidence.intent=intent;
       if (step==="switch") {
         // The request ID is durable. Never queue a switch behind unrelated work.
@@ -332,8 +411,14 @@ def _native(attempt, operation=None):
     return direct._mapping(json.loads(raw.stdout, object_pairs_hook=direct._unique))
 
 
-def session(place: dict, attempt: dict, status: str, last: dict, input_id: str) -> tuple[str, int]:
-    evidence = _native(attempt)
+def session(
+    place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None
+) -> tuple[str, int]:
+    if pool is None:
+        evidence = _native(attempt)
+    else:
+        evidence = _native(attempt, dict(step="pool", pool=pool, priorInput=input_id))
+        guidance._sha(evidence.get("pool"))
     expected_error = None
     if status == "error":
         error = guidance._text(last.get("text")).removeprefix("[System Error] ")
@@ -378,8 +463,80 @@ def checkpoint(fields: dict, row: dict) -> bool:
     return _requested(fields, row, "KONTOR_CHECKPOINT") or _requested(fields, row, "KONTOR_HANDOFF")
 
 
-def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
+def quota_notice(provider, status, row):
+    """A narrow candidate signal, never sufficient authority for a switch."""
+    text = row.get("text")
+    if row.get("type") != "assistant_message" or not isinstance(text, str):
+        return False
+    if status == "error" and text.startswith("[System Error] "):
+        text = text.removeprefix("[System Error] ")
+        if re.fullmatch(
+            r"(?:Quota exceeded|Rate limit exceeded)(?: \(request_id: [\w-]+\))?", text, re.I
+        ):
+            return True
+    elif status != "idle" or provider != "claude":
+        return False
+    if provider == "claude":
+        # A tool boundary can precede Claude's final limit message. Only a
+        # terminal ZeroSub decision can authorize a provider change.
+        text = text.rsplit("\n\n---\n\n", 1)[-1]
+        return bool(
+            re.match(
+                r"^(?:You['’]ve hit your (?:5-hour |session |weekly |usage |Opus |Sonnet |Fable )?limit"
+                r"|You['’]ve reached your (?:Opus|Sonnet|Fable|Haiku)(?: [\w.]{1,10})? limit"
+                r"|Claude AI usage limit reached\|[0-9]{9,})(?=\s*(?:·|\.|$))",
+                text,
+                re.I,
+            )
+        )
+    return provider == "codex" and bool(
+        re.match(
+            r"^(?:You['’]ve hit your usage limit|The usage limit has been reached)\b", text, re.I
+        )
+    )
+
+
+def pool_hash(row):
+    """Correlate the CLI projection to the exact terminal item in the native SDK."""
+    item = json.dumps(
+        row, sort_keys=True, allow_nan=False, ensure_ascii=False, separators=(",", ":")
+    )
+    return hashlib.sha256(item.encode()).hexdigest()
+
+
+def _failed_read(row: dict) -> bool:
+    """Recognize a completed lookup of a missing file, never an arbitrary shell failure."""
+    detail, error = row.get("detail"), row.get("error")
+    if not (
+        row.get("status") == "failed"
+        and isinstance(detail, dict)
+        and detail.get("type") == "shell"
+        and isinstance(error, dict)
+        and error.get("type") == "tool_result"
+        and error.get("tool_use_id") == row.get("callId")
+        and error.get("is_error") is True
+    ):
+        return False
+    command, output = detail.get("command"), error.get("content")
+    if not isinstance(command, str) or not isinstance(output, str):
+        return False
+    lookup = re.fullmatch(
+        r"(?:(?:pwd|git rev-parse --show-toplevel) && )*ls ([a-zA-Z0-9_./][a-zA-Z0-9_./-]*)(?: 2>&1)?",
+        command,
+    )
+    return bool(
+        lookup
+        and output.startswith("Exit code 1\n")
+        and output.rstrip().endswith("\nls: " + lookup[1] + ": No such file or directory")
+    )
+
+
+def trigger(fields: dict, status: str, rows: list[dict], *, pool=None) -> str | None:
     """Only a positively identified failure or an explicitly requested checkpoint."""
+    if pool:
+        if len(rows) < 2 or not quota_notice(pool, status, rows[-2]):
+            return None
+        rows = rows[:-1]  # The bridge independently verifies the terminal plugin row.
     if not rows or rows[-1].get("type") != "assistant_message":
         return None
     calls = set()
@@ -389,8 +546,7 @@ def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
         call = row.get("callId")
         if (
             row.get("type") != "tool_call"
-            or row.get("status") != "completed"
-            or row.get("error")
+            or ((row.get("status") != "completed" or row.get("error")) and not _failed_read(row))
             or not isinstance(call, str)
             or not call
             or call in calls
@@ -398,6 +554,8 @@ def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
             return None
         calls.add(call)
     text = rows[-1].get("text")
+    if pool:
+        return "pool_exhausted"
     if status == "idle" and _requested(fields, rows[-1], "KONTOR_HANDOFF"):
         return "handoff"
     if status == "idle" and checkpoint(fields, rows[-1]):
@@ -446,7 +604,12 @@ def native_switch(attempt, place, title, record, step):
     message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
     if hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]:
         raise ValueError("Changed continuation.")
-    if (switch["error"] is None) != (record.get("reason") == "handoff"):
+    pool = switch.get("pool")
+    if record.get("reason") == "pool_exhausted":
+        guidance._sha(pool)
+        if switch["error"] is None and switch["source"]["provider"] != "claude":
+            raise ValueError("Missing pool refusal.")
+    elif pool is not None or (switch["error"] is None) != (record.get("reason") == "handoff"):
         raise ValueError("Missing switch cause.")
     operation = dict(
         step=step,
@@ -463,6 +626,7 @@ def native_switch(attempt, place, title, record, step):
         error=switch["error"],
         last=switch["last"],
         expiry=switch["expiry"],
+        pool=pool,
         intent=switch.get("intent"),
     )
     evidence = _native(attempt, operation)
@@ -487,7 +651,7 @@ def native_switch(attempt, place, title, record, step):
         guidance._sha(proof.get("session"))
         guidance._sha(proof.get("turn"))
         return proof
-    return {
-        k: guidance._sha(evidence["intent"][k])
-        for k in ("history", "composed", "blocks", "sourceSession", "server", "summary")
-    }
+    keys = ("history", "composed", "blocks", "sourceSession", "server", "summary")
+    if pool or "pool" in evidence["intent"]:
+        keys += ("pool",)
+    return {k: guidance._sha(evidence["intent"][k]) for k in keys}

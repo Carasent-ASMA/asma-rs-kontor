@@ -26,6 +26,11 @@ export function createHostClient(){
   fetchAgentTimeline:async()=>load().page,
   fetchAgent:async()=>({agent:load().agent}),
   listAgentQueue:async()=>({held:false,items:load().queue}),
+  listPlugins:async()=>load().plugin?[load().plugin]:[],
+  invokePluginRpc:async(id,method,input)=>{
+    if(id!=="zerosub" || method!=="zerosub.state" || JSON.stringify(input)!=="{}") throw Error();
+    return load().pool;
+  },
   switchAgentProvider:async(id,options)=>{
     const {page,agent}=load();
     const {summary,attachment}=buildProviderSwitchHandoff({rows:page.entries,hasOlder:false,
@@ -56,11 +61,51 @@ export const isSameDaemonInstance=()=>true;
 """
 
 
+class QuotaNotices(unittest.TestCase):
+    def test_idle_claude_waits_for_plugin_evidence(self):
+        for text in (
+            "You’ve hit your usage limit · resets 4pm",
+            "You've hit your Opus limit · resets 4pm",
+            "Claude AI usage limit reached|1893400000",
+            "\n\n---\n\nYou've hit your weekly limit · resets 4pm",
+            "You've reached your Sonnet 4.6 limit.",
+        ):
+            with self.subTest(text=text):
+                row = dict(type="assistant_message", text=text)
+                self.assertTrue(d.continuation.quota_notice("claude", "idle", row))
+                self.assertFalse(d.continuation.quota_notice("codex", "idle", row))
+                self.assertIsNone(d.continuation.trigger(dict(goal_id="test"), "idle", [row]))
+                self.assertIsNone(
+                    d.continuation.trigger(dict(goal_id="test"), "idle", [row], pool="claude")
+                )
+
+    def test_prose_and_warnings_do_not_imply_a_refusal(self):
+        for text in (
+            "You’ve used 80% of your usage limit",
+            "You've hit your GitHub API rate limit.",
+            "You've hit your usage limit line in this file.",
+            "Claude AI usage limit reached|example",
+            "The message says: You've hit your limit.",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(
+                    d.continuation.quota_notice(
+                        "claude", "idle", dict(type="assistant_message", text=text)
+                    )
+                )
+
+
 @unittest.skipUnless(
     os.environ.get("PASEO_HANDOFF_FORMATTER"), "needs the qualified Paseo formatter"
 )
 class NativeHandoff(unittest.TestCase):
     def test_first_turn_not_settings_or_acknowledgement(self):
+        self.exercise(False)
+
+    def test_exhausted_pool_requires_owner_release_and_live_recheck(self):
+        self.exercise(True)
+
+    def exercise(self, pooled):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         root = Path(folder.name).resolve()
@@ -88,15 +133,85 @@ class NativeHandoff(unittest.TestCase):
         (cli / "formatter.js").symlink_to(native)
         rows = []
 
-        def add(turn, kind, **options):
+        def add(turn, row_type, **options):
             seq = len(rows) + 1
             rows.append(
-                dict(seqStart=seq, seqEnd=seq, turnId=turn, item=dict(type=kind, **options))
+                dict(seqStart=seq, seqEnd=seq, turnId=turn, item=dict(type=row_type, **options))
             )
 
         add("initial", "user_message", messageId="input", text="Continue the saved draft")
         last = "[System Error] Quota exceeded"
         add(None, "assistant_message", text=last)
+        install = dict(
+            identity=dict(kind="npm", packageName="@kapybara/zerosub"), currentRevision="1.35.0"
+        )
+        owner = dict(id="zerosub", enabled=True, status="running", installation=install)
+        plugin = owner if pooled else None
+        destination = dict(
+            id="account-3",
+            family="claude",
+            auth="subscription",
+            status="ready",
+            disabled=False,
+            limitedUntil=None,
+            ceilingHit=False,
+        )
+        spare = dict(destination, id="spare", status="disabled", disabled=True)
+        pool = dict(
+            version=1,
+            agents=[],
+            providers={"codex": "codex", "claude": "claude"},
+            autoSwitch=True,
+            accounts=[destination, spare],
+        )
+        if pooled:
+            expiry = "2099-12-31T23:59:59.000Z"
+            seat = dict(
+                agentId="id",
+                family="codex",
+                accountId="account-1",
+                pendingAccountId=None,
+                waiting=None,
+                allowLimited=False,
+            )
+            members = [
+                dict(
+                    id=f"account-{n}",
+                    label=f"label-{n} • 北",
+                    family="codex",
+                    status="limited",
+                    disabled=False,
+                    ceilingHit=False,
+                    limitedUntil=expiry,
+                )
+                for n in (1, 2)
+            ]
+            pool["agents"].append(seat)
+            pool["accounts"].extend(members)
+            data = dict(
+                family="codex",
+                reason="exhausted",
+                outcome="stayed",
+                continued=False,
+                continuedIn=None,
+                toProvider=None,
+                toFamily=None,
+                resetsAt=expiry,
+                detail=None,
+                at="2024-01-01T00:00:02.000Z",
+                **{"from": "label-1 • 北", "to": "label-1 • 北"},
+            )
+            add(
+                None,
+                "plugin",
+                pluginId="zerosub",
+                id="switch-1704067202000",
+                kind="zerosub-switch",
+                version=1,
+                data=data,
+            )
+            for i, row in enumerate(rows):
+                row.update(provider="codex", timestamp=f"2024-01-01T00:00:0{i}.000Z")
         page = dict(agentId="id", epoch="generation", activeSegmentStartSeq=0, entries=rows)
         agent = dict(
             id="id",
@@ -117,7 +232,9 @@ class NativeHandoff(unittest.TestCase):
 
         def save(queue=None):
             (cli / "page.json").write_text(
-                json.dumps(dict(page=page, agent=agent, queue=queue or []))
+                json.dumps(
+                    dict(page=page, agent=agent, queue=queue or [], plugin=plugin, pool=pool)
+                )
             )
 
         save()
@@ -135,7 +252,11 @@ class NativeHandoff(unittest.TestCase):
                 save()
                 parent = d.supervision.parent_identity("id")
                 self.assertEqual(len(parent), 64)
-                for change in (dict(pendingPermissions=[{}]), dict(waitingOn=1), dict(persistence={})):
+                for change in (
+                    dict(pendingPermissions=[{}]),
+                    dict(waitingOn=1),
+                    dict(persistence={}),
+                ):
                     with patch.dict(agent, **change):
                         save()
                         with self.assertRaises(ValueError):
@@ -143,7 +264,70 @@ class NativeHandoff(unittest.TestCase):
         save()
         with self.assertRaises(ValueError):
             d.supervision.parent_identity("id")
-        session, _ = d.continuation.session(place, attempt, "error", rows[-1]["item"], "input")
+
+        def read():
+            checksum = None
+            if pooled:
+                item = dict(reversed(rows[-1]["item"].items()))
+                item["data"] = dict(reversed(item["data"].items()))
+                checksum = d.continuation.pool_hash(item)
+            return d.continuation.session(
+                place, attempt, "error", rows[1]["item"], "input", checksum
+            )
+
+        session, seq = read()
+        if pooled:
+            with patch.dict(
+                data, detail="Or continue on Claude in a new agent from the account button."
+            ):
+                save()
+                self.assertEqual(read(), (session, seq))
+            for target, field, value in [
+                (install, "currentRevision", "1.34.0"),
+                (plugin, "status", "disabled"),
+                (pool, "version", 2),
+                (pool, "autoSwitch", False),
+                (pool, "agents", [seat, seat]),
+                (pool, "accounts", []),
+                (pool["providers"], "codex", "other"),
+                (seat, "pendingAccountId", "other"),
+                (seat, "waiting", "turn"),
+                (seat, "allowLimited", True),
+                (seat, "accountId", "account-2"),
+                (members[1], "status", "ready"),
+                (members[1], "status", "checking"),
+                (members[1], "ceilingHit", True),
+                (members[0], "ceilingHit", True),
+                (members[1], "limitedUntil", None),
+                (members[1], "limitedUntil", "2001-01-01T00:00:00Z"),
+                (members[0], "limitedUntil", "2099-01-01T00:00:00Z"),
+                (data, "family", "claude"),
+                (data, "to", "other"),
+                (data, "outcome", "pending"),
+                (data, "reason", "limit"),
+                (data, "continued", True),
+                (data, "continuedIn", {"agentId": "other"}),
+                (data, "delivery", "uncertain"),
+                (data, "toFamily", "claude"),
+                (data, "toProvider", "opencode"),
+                (data, "allowLimited", True),
+                (data, "detail", "Couldn't continue on Claude: timeout"),
+                (data, "detail", "Or continue on ChatGPT in a new agent from the account button."),
+                (rows[0]["item"], "messageId", "foreign"),
+                (rows[1], "turnId", "foreign"),
+                (rows[0], "timestamp", "2024-01-01T00:00:04Z"),
+                (rows[2], "timestamp", "2024-01-01T00:00:01Z"),
+                (rows[2]["item"], "pluginId", "other"),
+                (rows[2]["item"], "version", 2),
+                (rows[2]["item"], "id", "switch-unknown"),
+                (agent, "activeTurn", {"id": "in-flight"}),
+                (agent, "nextTurnPending", True),
+            ]:
+                with self.subTest(field=field, value=value), patch.dict(target, {field: value}):
+                    save()
+                    with self.assertRaises(ValueError):
+                        read()
+            save()
         switch = dict(
             id="reserved",
             source=attempt,
@@ -157,14 +341,84 @@ class NativeHandoff(unittest.TestCase):
         record = dict(
             switch=switch,
             nonce="nonce",
-            seq=2,
+            seq=seq,
             prompt_hash=d._sha(d.continuation.instruction({"message_id": "input"}, "nonce")),
         )
+        if pooled:
+            switch.update(pool=d.continuation.pool_hash(rows[-1]["item"]))
+            record.update(reason="pool_exhausted")
 
         def call(step):
             return d.continuation.native_switch(attempt, place, "Task", record, step)
 
         switch["intent"] = call("plan")
+        if not pooled:
+            self.assertNotIn("pool", switch["intent"])
+            plugin = owner
+            save()
+            with self.assertRaises(ValueError):
+                call("switch")  # A plugin appeared since planning.
+            with patch.dict(switch, intent=call("plan")):
+                self.assertIn("pool", switch["intent"])
+                plugin = None
+                save()
+                with self.assertRaises(ValueError):
+                    call("switch")
+            plugin = owner
+            for reason, status, message in (
+                ("handoff", "idle", "KONTOR_HANDOFF test"),
+                ("capacity", "error", "[System Error] Provider unavailable"),
+            ):
+                error = message.removeprefix("[System Error] ") if status == "error" else None
+                with (
+                    patch.dict(rows[1]["item"], text=message),
+                    patch.dict(agent, status=status, lastError=error),
+                    patch.dict(record, reason=reason),
+                    patch.dict(
+                        switch, last=d._sha(message), error=d._sha(error) if error else None
+                    ),
+                ):
+                    save()
+                    switch["intent"] = call("plan")
+                    self.assertIn("pool", switch["intent"])
+                    for member, change in (
+                        (destination, dict(id="replaced")),
+                        (spare, dict(nextAgentUntil="2099-01-01T00:00:00Z")),
+                        (destination, dict(auth="api")),
+                    ):
+                        with patch.dict(member, **change):
+                            save()
+                            with self.assertRaises(ValueError):
+                                call("switch")
+                            self.assertFalse((cli / "sent.json").exists())
+            plugin = None
+            save()
+        if pooled:
+            self.assertNotIn("label-1", json.dumps(switch["intent"]))
+            self.assertNotIn("account-1", json.dumps(switch["intent"]))
+            for member, change in (
+                (members[1], dict(status="ready")),
+                (members[1], dict(limitedUntil="2099-01-01T00:00:00Z")),
+                (destination, dict(status="limited")),
+                (destination, dict(auth="api")),
+                (destination, dict(id="replacement")),
+                (destination, dict(id="")),
+                (destination, dict(id=" ")),
+                (destination, dict(id=123)),
+                (destination, dict(id="account-1")),
+                (destination, dict(ceilingHit=True)),
+                (destination, dict(api={"configured": True})),
+                (destination, dict(nextAgentUntil="not-a-date")),
+                (destination, dict(nextAgentUntil="2099-01-01T00:00:00Z")),
+                (spare, dict(nextAgentUntil="not-a-date")),
+                (spare, dict(nextAgentUntil="2099-01-01T00:00:00Z")),
+                (spare, dict(status="ready", disabled=False)),
+            ):
+                with patch.dict(member, **change):
+                    save()
+                    with self.assertRaises(ValueError):
+                        call("switch")
+                    self.assertFalse((cli / "sent.json").exists())
         self.assertNotEqual(switch["intent"]["composed"], record["prompt_hash"])
         save(["other work"])
         with self.assertRaises(ValueError):
@@ -195,7 +449,7 @@ class NativeHandoff(unittest.TestCase):
             toSessionId="11111111-1111-4111-8111-111111111111",
             context=sent["summary"],
         )
-        page["activeSegmentStartSeq"] = 3
+        page["activeSegmentStartSeq"] = seq + 1
         save()
         with self.assertRaises(ValueError):
             call("proof")
@@ -222,14 +476,14 @@ class NativeHandoff(unittest.TestCase):
         proof = call("proof")
         self.assertEqual(proof["destination"]["blocks"], switch["intent"]["blocks"])
         self.assertNotEqual(proof["turn"], proof["destination"]["turn"])
-        self.assertEqual((proof["marker"], proof["first"]), (3, 4))
+        self.assertEqual((proof["marker"], proof["first"]), (seq + 1, seq + 2))
         self.assertNotEqual(proof["session"], session)
         for target, field, value in [
-            (rows[3], "turnId", None),
-            (rows[3]["item"], "messageId", "foreign"),
+            (rows[seq + 1], "turnId", None),
+            (rows[seq + 1]["item"], "messageId", "foreign"),
             (rows[0]["item"], "text", "changed"),
-            (rows[2]["item"], "fromSessionId", "foreign"),
-            (rows[2]["item"], "toSessionId", "foreign"),
+            (rows[seq]["item"], "fromSessionId", "foreign"),
+            (rows[seq]["item"], "toSessionId", "foreign"),
             (page, "activeSegmentStartSeq", 2),
             (agent, "currentModeId", "other"),
             (agent, "pendingPermissions", [{}]),
