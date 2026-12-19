@@ -226,6 +226,7 @@ mod tests {
             local,
             [
                 "git-policy",
+                "git-worktree-add",
                 "guidance",
                 "project-init",
                 "fleet-policy-resolve"
