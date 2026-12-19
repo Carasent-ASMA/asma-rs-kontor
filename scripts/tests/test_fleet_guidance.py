@@ -105,6 +105,179 @@ class GuidanceTests(unittest.TestCase):
     def record(self, pin, *args, **kwargs):
         return guidance.record(self.root, self.receipt(pin, *args, **kwargs))
 
+    def adverse(self, pin, first, *, prefix="adverse-", source="", payload=None, **changes):
+        fields = dict(
+            assignment_id=pin["assignment_id"],
+            executor="worker",
+            verifier="second-review",
+            outcome="failed",
+            original_evidence_hash=first["evidence_hash"],
+        )
+        fields.update(changes)
+        proof = write(
+            self.root / f"{prefix}proof.json",
+            {**fields, "evidence": payload if payload is not None else {"check": pin["goal_id"]}},
+        )
+        return write(
+            self.root / f"{prefix}result.json",
+            {
+                **fields,
+                "evidence_path": str(proof),
+                "original_evidence_path": str(self.root / f"{source}proof.json"),
+            },
+        )
+
+    def test_adverse_reassessment_preserves_settlement_and_both_pin_cutoffs(self):
+        one = self.prepare("one")
+        original = self.receipt(one)
+        first = guidance.record(self.root, original)
+        old = self.prepare("old")
+        prior = self.requests[-1]["history"]
+        correction = self.adverse(one, first)
+        amended = guidance.record(self.root, correction)
+        self.assertTrue(amended["recorded"])
+        self.assertFalse(guidance.record(self.root, correction)["recorded"])
+        self.assertEqual(amended["original_evidence_hash"], first["evidence_hash"])
+        self.assertEqual(guidance.record(self.root, original), dict(first, recorded=False))
+        self.assertEqual(self.prepare("old"), old)
+        self.assertEqual(self.requests[-1]["history"], prior)
+        new = self.prepare("new")
+        adjusted = [dict(prior[0], outcome="failed", evidence_hash=amended["evidence_hash"])]
+        self.assertEqual(self.requests[-1]["history"], adjusted)
+        self.prepare("unrelated", role="reviewer")
+        self.assertEqual(self.requests[-1]["history"], [])
+        other = self.prepare("one", {**ROUTE, "model": "fallback"})
+        with self.assertRaisesRegex(guidance.GuidanceError, "goal already"):
+            self.record(other, prefix="other-")
+        next_record = self.record(old)
+        self.assertTrue(guidance.record(self.root, self.adverse(old, next_record))["recorded"])
+        self.assertEqual(self.prepare("new"), new)
+        self.assertEqual(self.requests[-1]["history"], adjusted)
+        self.prepare("last")
+        self.assertEqual([x["outcome"] for x in self.requests[-1]["history"]], ["failed"] * 2)
+        with guidance._history(guidance._config(self.root)[0]) as db:
+            self.assertEqual(
+                db.execute("SELECT outcome FROM results").fetchall(), [("verified",)] * 2
+            )
+
+    def test_reassessment_requires_exact_original_executor_and_new_independent_proof(self):
+        pin = self.prepare("identity")
+        first = self.record(pin)
+        other = self.prepare("other")
+        for delta in (
+            {"verifier": " WORKER "},
+            {"executor": "other"},
+            {"assignment_id": other["assignment_id"]},
+            {"original_evidence_hash": "d" * 64},
+            {"outcome": "verified"},
+            {"outcome": "intervention"},
+            {"payload": {}},
+            {"payload": {"test_marker": "private-proof-identity"}},
+        ):
+            with self.subTest(delta=delta), self.assertRaises(guidance.GuidanceError):
+                guidance.record(self.root, self.adverse(pin, first, **delta))
+        correction = self.adverse(pin, first)
+        entry = json.loads(correction.read_text())
+        for key in ("original_evidence_hash", "original_evidence_path"):
+            with self.assertRaises(guidance.GuidanceError):
+                guidance.record(
+                    self.root, write(correction, {k: v for k, v in entry.items() if k != key})
+                )
+        write(correction, entry)
+        proof = Path(entry["evidence_path"])
+        tampered = json.loads(proof.read_text())
+        del tampered["original_evidence_hash"]
+        write(proof, tampered)
+        with self.assertRaises(guidance.GuidanceError):
+            guidance.record(self.root, correction)
+        self.adverse(pin, first)
+        original = Path(entry["original_evidence_path"])
+        original.write_text(original.read_text() + " ")
+        with self.assertRaises(guidance.GuidanceError):
+            guidance.record(self.root, correction)
+        self.prepare("unchanged")
+        self.assertEqual(self.requests[-1]["history"][0]["outcome"], "verified")
+
+    def test_no_positive_reassessment_or_upgrade_from_unsettled_or_adverse_results(self):
+        pin = self.prepare("open")
+        request = self.receipt(pin)
+        sha = hashlib.sha256((self.root / "proof.json").read_bytes()).hexdigest()
+        with self.assertRaises(guidance.GuidanceError):
+            guidance.record(self.root, self.adverse(pin, dict(evidence_hash=sha)))
+        self.assertTrue(guidance.record(self.root, request)["recorded"])
+        for status in ("inconclusive", "intervention", "failed"):
+            pin = self.prepare(status)
+            observation = self.record(pin, status)
+            for target in ("failed", "verified"):
+                with self.assertRaises(guidance.GuidanceError):
+                    guidance.record(self.root, self.adverse(pin, observation, outcome=target))
+
+    def test_concurrent_reassessments_commit_one_effect_and_block_proof_reuse(self):
+        pin = self.prepare("source")
+        first = self.record(pin)
+        request = self.adverse(pin, first)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            replies = list(pool.map(lambda _: guidance.record(self.root, request), range(4)))
+        self.assertEqual(sum(r["recorded"] for r in replies), 1)
+        with self.assertRaises(guidance.GuidanceError):
+            guidance.record(self.root, self.adverse(pin, first, payload={"different": True}))
+        other = self.prepare("other")
+        self.assertEqual(len(self.requests[-1]["history"]), 1)
+        with self.assertRaises(guidance.GuidanceError):
+            self.record(other, payload={"check": "source"})
+        second = self.record(other)
+        with self.assertRaises(guidance.GuidanceError):
+            guidance.record(self.root, self.adverse(other, second, payload={"check": "source"}))
+        self.assertTrue(guidance.record(self.root, self.adverse(other, second))["recorded"])
+
+    def test_reassessment_replay_uses_history_at_pin_even_with_no_result_between(self):
+        first, second = self.prepare("first"), self.prepare("second")
+        first_record = self.record(first)
+        one = self.adverse(first, first_record)
+        second_record = self.record(second, prefix="next-")
+        two = self.adverse(second, second_record, prefix="other-", source="next-")
+        guidance.record(self.root, one)
+        mid = self.prepare("middle")
+        middle = self.requests[-1]["history"]
+        self.assertEqual([r["outcome"] for r in middle], ["failed", "verified"])
+        guidance.record(self.root, two)
+        self.prepare("end")
+        self.assertEqual([r["outcome"] for r in self.requests[-1]["history"]], ["failed", "failed"])
+        self.assertEqual(self.prepare("middle"), mid)
+        self.assertEqual(self.requests[-1]["history"], middle)
+
+    def test_reassessment_cutoff_and_pin_commit_together(self):
+        pin = self.prepare("original")
+        first = self.record(pin)
+        guidance.record(self.root, self.adverse(pin, first))
+        project = guidance._config(self.root)[0]
+        with guidance._history(project) as db:
+            db.execute("""CREATE TRIGGER interrupt BEFORE INSERT ON pin_reassessments
+                BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+        with self.assertRaises(guidance.GuidanceError):
+            self.prepare("new")
+        with guidance._history(project) as db:
+            self.assertEqual(db.execute("SELECT goal_id FROM pins").fetchall(), [("original",)])
+            db.execute("DROP TRIGGER interrupt")
+        self.prepare("new", brief="unpinned on interruption")
+        self.assertEqual(self.requests[-1]["history"][0]["outcome"], "failed")
+
+    def test_stale_reassessment_cannot_influence_a_new_pin(self):
+        pin = self.prepare("stale")
+        first = self.record(pin)
+        correction = self.adverse(pin, first)
+        guidance.record(self.root, correction)
+        with guidance._history(guidance._config(self.root)[0]) as db:
+            # Corrupt only the synthetic test ledger.
+            db.execute("UPDATE results SET evidence_hash=?", ("b" * 64,))
+        with self.assertRaises(guidance.GuidanceError):
+            guidance.record(self.root, correction)
+        with self.assertRaises(guidance.GuidanceError):
+            self.prepare("new")
+        self.assertEqual(len(self.requests), 1)
+        self.prepare("unrelated", operation="other")
+        self.assertEqual(self.requests[-1]["history"], [])
+
     def test_pin_reuses_original_history_and_stores_no_prose(self):
         first = self.prepare("first", {**ROUTE, "receipt": {"ignored": "do not send"}})
         self.assertEqual(
