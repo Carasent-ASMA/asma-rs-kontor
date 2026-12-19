@@ -966,6 +966,14 @@ those seven are allowed beside them, including ASMA's `desk`,
 `skip_repositories` and `durable_seats`. The neutral example uses sample
 values; ASMA's values are in the schema test fixture.
 
+A direct desk supporting `runtime.review_admission` can select `evidence`
+for new PRs under an explicit project grant. Omission preserves legacy
+behavior. Check the installed consumer before selecting this policy.
+The [review admission rules](../workflow/skills/pr-review/SKILL.md#review-admission)
+describe which evidence supports further work. The runtime must retain
+earlier grants, their charges and unresolved operations. Before rollback
+to a reader without this capability, drain or reconcile affected PRs.
+
 ASMA's values, exercised by the schema test:
 
 | Key | ASMA value |

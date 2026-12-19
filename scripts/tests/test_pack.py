@@ -1166,7 +1166,7 @@ class ConfigRefusalRenderTests(PackCase):
                         "invalid project identity in orchestration.yml",
                     )
 
-    def test_asma_shape_renders_19_skills_and_byte_exact_decisions(self) -> None:
+    def test_asma_shape_renders_all_skills_and_byte_exact_decisions(self) -> None:
         for parser_name, parser in self.parser_modes():
             with self.subTest(parser=parser_name):
                 label = f"{parser_name}-asma"
@@ -1175,10 +1175,10 @@ class ConfigRefusalRenderTests(PackCase):
                 project.mkdir()
                 code, stdout, stderr = self.run_main(config, project, parser)
                 self.assertEqual(code, 0, stderr)
-                self.assertIn("rendered 19 skills", stdout)
+                self.assertIn(f"rendered {len(pack._skills(pack.PACK_SKILLS))} skills", stdout)
                 canonical = project / ".github" / "skills"
                 mirror = project / ".agents" / "skills"
-                self.assertEqual(len(pack._skills(canonical)), 19)
+                self.assertEqual(set(pack._skills(canonical)), set(pack._skills(pack.PACK_SKILLS)))
                 decisions = {
                     Path(".pack/_docs/decisions") / path.name: path.read_bytes()
                     for path in (REPO_ROOT / "_docs" / "decisions").glob("*.md")
@@ -1189,7 +1189,11 @@ class ConfigRefusalRenderTests(PackCase):
                     fleet / name: (REPO_ROOT / "workflow/skills" / fleet / name).read_bytes()
                     for name in ("__init__.py", "direct.py", "guidance.py", "release.py", "replica.py", "tracking.py")
                 }
-                expected_files = 51 + len(decisions) + len(fleet_files)
+                additions = {
+                    Path(name): (REPO_ROOT / "workflow/skills" / name).read_bytes()
+                    for name in ("pr-review/scripts/review_evidence.py", "kontor-product-ux/SKILL.md")
+                }
+                expected_files = 51 + len(decisions) + len(fleet_files) + len(additions)
                 self.assertIn(
                     Path(".pack/_docs/decisions/2026-12-16-21-31-decision-delegation-and-governance.md"),
                     decisions,
@@ -1208,7 +1212,7 @@ class ConfigRefusalRenderTests(PackCase):
                     if path.is_file()
                 }
                 self.assertEqual(len(canonical_files), expected_files)
-                for relative, expected in (decisions | fleet_files).items():
+                for relative, expected in (decisions | fleet_files | additions).items():
                     with self.subTest(resource=str(relative)):
                         self.assertEqual(canonical_files[relative], expected)
                 for name in PUBLIC_DOCS:

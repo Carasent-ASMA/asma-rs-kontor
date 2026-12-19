@@ -51,6 +51,7 @@ EXPECTED_SKILLS = (
     "tracker-linked-creation",
     "long-task-commit-checkpoints",
     "kontor-communication",
+    "kontor-product-ux",
     "pr-review",
     "committee-protocol",
     "seat-cards",

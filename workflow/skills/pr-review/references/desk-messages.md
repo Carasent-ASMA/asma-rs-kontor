@@ -292,9 +292,16 @@ Steps:
    Wait for the recorded correction writer to finish its batch; unfinished
    author work stays draft. Review the latest eligible head, not each partial
    push. Superseded rounds keep their spent budget; do not refund or reset it.
-   Check the project's separate full review, correction and delta verification
-   budgets. When progress stops or the applicable allowance runs out, hand off
-   once to the designated owner with evidence. Keep unresolved findings open.
+   Read the PR's recorded admission policy. Preserve legacy allowances.
+   For evidence admission, verify relevant changed work, an affected base or
+   unassessed feedback. A changed SHA alone is insufficient. Reconcile uncertain
+   operations first. A lost review needs an authorized, verified replacement.
+   A repeat correction requires independent proof against the last repair,
+   its repair_of commit, a failing case and a different fix. Keep unresolved
+   findings open. Diagnose a stall and resume on new evidence within the
+   grant. Never seek another attempt just because of a count on this policy.
+   Honor resource limits, STOP and independent verification. Escalate once
+   only for a decision outside current authority.
 7. Post the consolidated review through post-review with --blocking yes|no and
    optional --comments-file containing {"path":...,"line":...,"body":...}
    entries. Post once per head, include all finding dispositions and link

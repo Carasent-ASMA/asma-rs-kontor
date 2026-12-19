@@ -154,6 +154,9 @@ describe("the shipped default", () => {
       expect(resolved.templates[kind], kind).toContain(SHARED_CHECKOUT);
     }
     expect(governed.LSA).toContain("Change Kontor state only through the supported Kontor surfaces your seat is granted");
+    expect(governed.LSA).toContain("Verify how the parts work together");
+    expect(governed.LSA).toContain("Never waive a gate");
+    expect(governed.LSA).toContain("Preserve the checkpoint");
     // TPM keeps every original restriction and no LSA authority; the project chat gains none either.
     const tpm = [resolved.templates["tpm-ticket"]!, resolved.templates["tpm-bound"]!, governed.TPM!];
     for (const text of tpm) {
@@ -209,6 +212,7 @@ describe("the shipped default", () => {
 describe("a pin naming a retired compiled-in default (ASMA-9626)", () => {
   // The ASMA-9561 default, recorded before ASMA-9626 changed it, with the template hash it issued per kind.
   const PRE_PROGRESS = "6b3886478ecb1abcfa0be0f1fcfe6bfe2e0ff07e8c5349531a5837553e6c1503";
+  const PRE_PORTABLE = "81f22e7d40efca789b82d32ff1b5dc9a1f86d804a177392904952607ad93d28f";
   const RETIRED = "a6512f562c64fd19453e2a6599d97027ba867a0b12065c1c57915434223bf332";
   const BOUND_PLACE = { desk: "DESK • ADAM", workspace: "LSA", workspaceId: "wks-lsa" };
   const cases = [
@@ -225,12 +229,24 @@ describe("a pin naming a retired compiled-in default (ASMA-9626)", () => {
 
   it("lists exactly the retired defaults the generated module names, with every reissuable kind's issued hash", () => {
     expect([...RETIRED_DEFAULT_TEMPLATES.keys()].sort()).toEqual([...PREVIOUS_DEFAULT_REVISIONS].sort());
-    expect(PREVIOUS_DEFAULT_REVISIONS).toEqual([RETIRED, PRE_PROGRESS]);
+    expect(PREVIOUS_DEFAULT_REVISIONS).toEqual(expect.arrayContaining([RETIRED, PRE_PROGRESS, PRE_PORTABLE]));
+    expect(RETIRED_DEFAULT_TEMPLATES.get(PRE_PORTABLE)).toEqual({
+      "lsa-chat": "4f6027df5340", "lsa-ad-hoc": "a59c95883df1", "lsa-ticket": "bfeb31a6997d",
+      "lsa-bound": "d61037520cf6", "tpm-ticket": "d7416a06be97", "tpm-bound": "07fb6c3e6726",
+    });
     expect(RETIRED_DEFAULT_TEMPLATES.get(PRE_PROGRESS)).toEqual({
       "lsa-chat": "4e635481f228", "lsa-ad-hoc": "ae8e19ad03a8", "lsa-ticket": "7276aec7015e",
       "lsa-bound": "dca53f0709ba", "tpm-ticket": "181edbefdd3c", "tpm-bound": "afe0edef79e2",
     });
     expect(RETIRED_DEFAULT_TEMPLATES.get(RETIRED)).toEqual(Object.fromEntries(cases.map((entry) => [entry.kind, entry.hash])));
+  });
+
+  it.each(cases)("recognizes the exact prior $kind after a governed-only edit", (entry) => {
+    const hash = RETIRED_DEFAULT_TEMPLATES.get(PRE_PORTABLE)![entry.kind]!;
+    const exact = labelOf(entry.kind, hash);
+    expect(personaRevision(exact, undefined, PRE_PORTABLE)).toMatchObject({ kind: entry.kind });
+    expect(personaRevision(labelOf(entry.kind, entry.hash), undefined, PRE_PORTABLE)).toBeNull();
+    expect(reissuePersona(labels(entry, exact, PRE_PORTABLE), "claude", entry.place)).toMatchObject({ supported: true });
   });
 
   it.each(cases)("recovers $kind issued under the retired default exactly, as the current default", (entry) => {
