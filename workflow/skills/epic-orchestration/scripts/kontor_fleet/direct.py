@@ -77,7 +77,9 @@ def _unique(pairs: list[tuple[str, object]]) -> Document:
     return result
 
 
-def _query(command: list[str], payload: Document | None = None) -> object:
+def _query(
+    command: list[str], payload: Document | None = None, *, timeout: int = 15
+) -> object:
     """Never expose arbitrary process output, including stderr on failures."""
     try:
         result = subprocess.run(
@@ -86,7 +88,7 @@ def _query(command: list[str], payload: Document | None = None) -> object:
             capture_output=True,
             encoding="utf-8",
             check=False,
-            timeout=15,
+            timeout=timeout,
         )
         document: object = json.loads(result.stdout, object_pairs_hook=_unique)
         if result.returncode == 0:

@@ -36,7 +36,7 @@ def _paseo(*args: str) -> object:
         # Re-read a transiently unavailable native view. Never replay an effect.
         if args[0] not in {"project", "workspace", "ls", "inspect", "logs"}:
             raise
-        return direct._query(command)
+        return direct._query(command, timeout=direct.MAX_AGE)
 
 
 def _rows(*args: str) -> list[dict]:
@@ -517,7 +517,18 @@ def dispatch(
             continue
         _checkout(place)
         _vacant(place, role, {a["agent_id"] for a in attempts[:-1]}, ready=info["Id"])
-        check_handoff(path, host, route)
+        # Readiness may span a route validity window. Renew the same route,
+        # never silently transfer a reservation to a different account.
+        fresh = direct.resolve_direct(
+            path,
+            host,
+            binding,
+            unavailable_accounts=unavailable + failed,
+            excluded_vendors=excluded,
+        )
+        for key in ("account", "provider", "model", "effort", "policy_hash", "host_hash"):
+            require(route[key] == fresh[key], "Placement changed before delivery.")
+        check_handoff(path, host, fresh)
         require(_settings(path, binding, role) == modes, "Permission settings changed.")
         _deadline(place)
         attempt["send_expiry"] = place["expires_at"]

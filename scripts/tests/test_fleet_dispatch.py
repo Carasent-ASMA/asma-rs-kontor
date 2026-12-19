@@ -278,7 +278,7 @@ class Dispatch(unittest.TestCase):
         self.wrong = False
         with patch.object(d.direct, "resolve_direct", wraps=self.resolve) as resolve:
             self.assertEqual(self.deliver()["status"], "accepted")
-            self.assertEqual(resolve.call_count, 1)
+            self.assertEqual(resolve.call_count, 2)
             self.assertEqual(resolve.call_args.kwargs["unavailable_accounts"], ("one",))
 
     def test_two_goals_cannot_reserve_the_same_workspace(self):
@@ -344,3 +344,36 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["status"], "accepted")
         self.assertEqual(len(self.agents), 1)
         self.assertEqual(self.sends, [PROMPT])
+
+    def test_final_catalog_change_keeps_the_reserved_seat_unsent(self):
+        self.reject = False
+        old = self.resolve(
+            None, None, BINDING, unavailable_accounts=(), excluded_vendors=("excluded",)
+        )
+        with patch.object(
+            d.direct, "resolve_direct", side_effect=[old, {**old, "account": "changed"}]
+        ):
+            with self.assertRaisesRegex(ValueError, "before delivery"):
+                self.deliver()
+        self.assertFalse(self.sends)
+        self.assertEqual(len(self.agents), 1)
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(len(self.agents), 1)
+
+
+class ReadBudget(unittest.TestCase):
+    def test_late_read_can_settle_without_replaying_an_effect(self):
+        for action in ["run", "send", "logs", "inspect", "project", "workspace", "ls"]:
+            with (
+                self.subTest(action=action),
+                patch.object(
+                    d.direct, "_query", side_effect=[d.direct.DirectRouteError("timeout"), []]
+                ) as query,
+            ):
+                if action in {"run", "send"}:
+                    with self.assertRaises(ValueError):
+                        d._paseo(action)
+                    self.assertEqual(query.call_count, 1)
+                else:
+                    self.assertEqual(d._paseo(action), [])
+                    self.assertEqual(query.call_args.kwargs["timeout"], d.direct.MAX_AGE)

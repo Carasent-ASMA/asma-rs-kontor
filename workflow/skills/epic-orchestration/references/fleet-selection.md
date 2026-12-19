@@ -132,7 +132,10 @@ same placement without starting or sending work. On ambiguity reconcile
 the original identity. Never change the goal ID to force a new send.
 
 `accepted` identifies one observed native input. `reply_observed` records
-a response for independent verification. `interrupted`, `uncertain` and
+a response for independent verification. `held`, `later_input` and
+`history_unconfirmed` preserve earlier acceptance while the owner checks
+current permissions or intervening work. Only the authorized owner may
+renew the placement deadline. `interrupted`, `uncertain` and
 `capacity` retain the obligation. A previously reserved checkout remains
 occupied until its outcome is recorded. Use the normal seat lifecycle for
 an existing occupant. No message or process status proves completion.
