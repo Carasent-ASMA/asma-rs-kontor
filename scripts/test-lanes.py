@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -200,6 +201,9 @@ def run_streaming(
         process = subprocess.Popen(
             command,
             cwd=cwd or REPO_ROOT,
+            # The pinned pnpm otherwise runs an implicit install before
+            # run/exec. Surface missing setup without changing the checkout.
+            env={**os.environ, "pnpm_config_verify_deps_before_run": "error"},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

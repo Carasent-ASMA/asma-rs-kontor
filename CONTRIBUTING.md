@@ -126,6 +126,13 @@ last two modes are development evidence only. All modes check the public-tree
 boundary, then only the commands selected in the plan. There is no implicit
 Cargo workspace test, recursive pnpm test, whole-plugin suite or lock refresh.
 
+Verification runs pnpm with `verifyDepsBeforeRun` set to `error`. If a
+check needs missing dependencies, use the authorized isolated setup for
+the same export, then rerun the check. A reviewed `dependencies` step
+can explicitly run the frozen install before a build. For disconnected
+setup, both the package files and the matching pnpm supply-chain checks
+must be available locally. Keep the original lockfile and policy intact.
+
 The JSON plan uses this shape (replace identities and selection with the actual
 reviewed diff; these commands illustrate a Python-tooling-only change):
 
