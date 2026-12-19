@@ -266,3 +266,192 @@ def test_historical_snapshot_is_for_observation_only(projects, monkeypatch, caps
     assert main() == 0
     assert json.loads(capsys.readouterr().out)["snapshot"] == first.name
     assert project.current() == current
+
+
+@pytest.fixture
+def labeled(monkeypatch):
+    """Use the standalone entry point and real ledger with a simulated native seat."""
+    from types import SimpleNamespace
+
+    import test_fleet_dispatch as delivery
+    from kontor_fleet import __main__ as cli
+
+    client = delivery.Dispatch()
+    client.setUp()
+    try:
+        client.reject = False
+        client.config = client.root / "orchestration/tooling.yml"
+        client.config.write_text(
+            client.config.read_text() + f"  watch_bindings: [{delivery.BINDING}]\n"
+        )
+        client.grant = delivery.DIGEST
+        client.project = cli.guidance._config(client.root)[0]
+        selected = SimpleNamespace(
+            current=lambda **_: client.root,
+            tracker=lambda: None,
+            identity=client.project,
+        )
+        monkeypatch.setattr(cli, "Project", lambda _: selected)
+        monkeypatch.setattr(cli, "_identity", lambda _: client.project)
+        monkeypatch.setattr(cli.watcher, "check_handoff", lambda *_: None)
+        monkeypatch.setattr(cli.watcher.Watcher, "registration", lambda *_: client.grant)
+        client.enrollment = True
+        monkeypatch.setattr(
+            delivery.d.continuation,
+            "enroll",
+            lambda *_: {"attempts": []} if client.enrollment else None,
+        )
+
+        def run(label="example", observe=False):
+            flags = [
+                "--config-dir",
+                str(client.root),
+                "dispatch",
+                "--binding-key",
+                delivery.BINDING,
+                "--assignment",
+                str(client.assignment),
+                "--placement",
+                str(client.place),
+                "--host-file",
+                str(client.host),
+                "--excluded-vendor",
+                "excluded",
+            ]
+            if label is not None:
+                flags += ["--label", label]
+            if observe:
+                flags += ["--observe"]
+            return cli.run(cli._commands().parse_args(flags))
+
+        client.run_cli = run
+        yield client
+    finally:
+        client.doCleanups()
+
+
+@pytest.mark.parametrize("case", ["binding", "missing", "parent"])
+def test_label_requires_authority_before_placement(labeled, monkeypatch, case):
+    from kontor_fleet import supervision
+
+    if case == "binding":
+        labeled.config.write_text(labeled.config.read_text().split("  watch_bindings:")[0])
+    elif case == "missing":
+        labeled.grant = None
+    else:
+        monkeypatch.setenv("PASEO_AGENT_ID", "parent")
+
+        def unavailable(_):
+            raise ValueError("Cannot verify parent")
+
+        monkeypatch.setattr(supervision, "parent_identity", unavailable)
+    with pytest.raises(ValueError):
+        labeled.run_cli()
+    assert not labeled.agents and not labeled.sends
+
+
+def test_label_requires_enrollment_and_original_grant_on_retry(labeled):
+    from kontor_fleet import watcher
+
+    labeled.enrollment = False
+    with pytest.raises(ValueError):
+        labeled.run_cli()
+    assert len(labeled.agents) == 1 and not labeled.sends
+    assert not watcher.pending(labeled.project)
+    labeled.enrollment = True
+    original = labeled.grant
+    labeled.grant = "a" * 64
+    with pytest.raises(ValueError):
+        labeled.run_cli()
+    with pytest.raises(ValueError):
+        labeled.run_cli(label=None)
+    assert not labeled.sends
+    labeled.grant = original
+    assert labeled.run_cli()["status"] == "accepted"
+    assert watcher.pending(labeled.project)
+    assert labeled.run_cli()["status"] == "accepted"
+    labeled.grant = "b" * 64
+    with pytest.raises(ValueError):
+        labeled.run_cli()
+    assert labeled.run_cli(observe=True)["status"] == "accepted"
+    assert len(labeled.agents) == len(labeled.sends) == 1
+
+
+def test_unlabeled_foreground_does_not_acquire_a_later_grant(labeled):
+    from kontor_fleet import watcher
+
+    assert labeled.run_cli(label=None)["status"] == "accepted"
+    with pytest.raises(ValueError):
+        labeled.run_cli()
+    assert not watcher.pending(labeled.project)
+    assert len(labeled.agents) == len(labeled.sends) == 1
+
+
+def test_label_holds_if_watch_disappears_after_reservation(labeled, monkeypatch):
+    from kontor_fleet import dispatch, supervision
+
+    save = dispatch._save
+
+    def withdraw(project, goal, state, phase, **kwargs):
+        save(project, goal, state, phase, **kwargs)
+        if phase == "sending":
+            supervision.retire(project, goal)
+
+    monkeypatch.setattr(dispatch, "_save", withdraw)
+    with pytest.raises(ValueError):
+        labeled.run_cli()
+    assert not labeled.sends
+    assert labeled.run_cli(observe=True)["status"] == "uncertain"
+
+
+def test_label_rechecks_registration_after_handoff(labeled, monkeypatch):
+    from kontor_fleet import dispatch, supervision, watcher
+
+    def retire(*_):
+        goal = "test-1"
+        if dispatch._read_state(labeled.project, goal).get("phase") == "sending":
+            supervision.retire(labeled.project, goal)
+
+    monkeypatch.setattr(watcher, "check_handoff", retire)
+    with pytest.raises(ValueError):
+        labeled.run_cli()
+    assert not labeled.sends
+    assert not watcher.pending(labeled.project)
+
+
+def test_labeled_resume_and_retired_readback(labeled):
+    from kontor_fleet import supervision, watcher
+
+    assert labeled.run_cli()["status"] == "accepted"
+    results = supervision.sweep(
+        labeled.root,
+        lambda *_: None,
+        lambda: None,
+        watch_grant=lambda *_: labeled.grant,
+    )
+    assert [row["status"] for row in results] == ["accepted"]
+    labeled.agents[-1]["rows"].append(dict(type="assistant_message", text="done"))
+    assert labeled.run_cli()["status"] == "reply_observed"
+    assert not watcher.pending(labeled.project)
+    assert labeled.run_cli()["status"] == "reply_observed"
+    assert len(labeled.agents) == len(labeled.sends) == 1
+
+
+def test_required_watch_scope_rejects_a_reader_without_the_marker(labeled, monkeypatch):
+    from kontor_fleet import dispatch
+
+    labeled.enrollment = False
+    with pytest.raises(ValueError):
+        labeled.run_cli()
+    assert labeled.run_cli(observe=True)["status"] == "ready"
+    read = dispatch._read_state
+
+    def without_marker(*args):
+        state = read(*args)
+        assert state.pop("watch_required") is True
+        return state
+
+    monkeypatch.setattr(dispatch, "_read_state", without_marker)
+    with pytest.raises(ValueError, match="original assignment"):
+        labeled.run_cli(observe=True)
+    assert len(labeled.agents) == 1 and not labeled.sends

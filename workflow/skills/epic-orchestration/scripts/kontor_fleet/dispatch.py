@@ -682,9 +682,9 @@ def _supervise(
         _save(project, goal, state, "checking")
         try:
             authorize()
+            route()
             recheck()
             authorize()
-            route()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
         except Exception:
             _save(project, goal, state, "accepted")
@@ -877,13 +877,16 @@ def dispatch(
     observe=False,
     supervise=False,
     watch_grant=None,
+    require_watch=False,
 ):
     args = (path, host, binding, assignment, placement, unavailable, excluded, check_handoff)
     if not supervise or observe:
+        require(not require_watch or observe, "Watcher enrollment requires supervision.")
         return _dispatch(*args, observe=observe, supervise=supervise)
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     policy = _policy(path, binding, fields["role"])
     if binding not in policy.get("watch_bindings", []):
+        require(not require_watch, "Binding is not enabled for watcher enrollment.")
         return _dispatch(*args, supervise=True)
     project = guidance._config(path)[0]
     goal = fields["goal_id"]
@@ -909,6 +912,7 @@ def dispatch(
                 request.update(parent=parent, parent_proof=supervision.parent_identity(parent))
             except (ValueError, OSError):
                 grant = None
+    require(not require_watch or grant, "Missing watcher grant or verified parent.")
 
     def eligible():
         return grant and registration(path, binding) == grant
@@ -917,7 +921,11 @@ def dispatch(
         require(acquired, "This assignment already has a supervisor.")
         try:
             receipt = _dispatch(
-                *args, supervise=True, watch=request if grant else None, eligible=eligible
+                *args,
+                supervise=True,
+                watch=request if grant else None,
+                eligible=eligible,
+                require_watch=require_watch,
             )
         except KeyboardInterrupt:
             supervision.retire(project, goal)
@@ -947,6 +955,7 @@ def _dispatch(
     orphan=None,
     authorize=lambda: None,
     eligible=lambda: False,
+    require_watch=False,
 ) -> dict:
     """Deliver one assignment or reconcile the original native turn."""
     supervise = supervise and not observe
@@ -1019,7 +1028,30 @@ def _dispatch(
         require(watch and orphan == goal and not owner, "Invalid watcher owner.")
         owner = watch.get("parent")
 
+    def check_inputs():
+        require(
+            _policy(path, binding, role) == settings
+            and direct._sources(path, host)[1:] == (entry, policy, host_data)
+            and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
+            and guidance._fields(placement, set(declared)) == declared
+            and os.environ.get("PASEO_AGENT_ID") == (None if orphan is not None else owner),
+            "Original assignment changed.",
+        )
+
+    def check_watch(db):
+        require(
+            db.execute(
+                "SELECT 1 FROM supervised WHERE goal=? AND request=?",
+                (goal, json.dumps(watch)),
+            ).fetchone(),
+            "Watch registration changed.",
+        )
+
     def guard():
+        if require_watch and state.get("phase") in ("sending", "accepted", "checking", "resuming"):
+            require(eligible(), "Watch authorization changed.")
+            with guidance._history(project, wait=False) as db:
+                check_watch(db)
         if watch and owner:
             require(
                 owner == watch.get("parent")
@@ -1027,6 +1059,8 @@ def _dispatch(
                 "Original parent changed.",
             )
         authorize()
+        if state.get("phase") == "checking":
+            check_inputs()
 
     scope_fields = [
         fields,
@@ -1042,6 +1076,11 @@ def _dispatch(
         sorted(excluded),
     ]
     state = _read_state(project, goal)
+    # Older readers cannot honor required enrollment. Make them refuse this
+    # scope even on rollback while a readiness probe is still outstanding.
+    if state.get("watch_required") or (not state["revision"] and require_watch):
+        scope_fields.append("kontor/required-watch@1")
+        state["watch_required"] = True
     if state.get("phase") == "resuming":
         pending = (state.get("recovery") or {}).get("attempts")
         require(
@@ -1074,6 +1113,19 @@ def _dispatch(
             state["watch_intent"] = guidance._hash(watch)
         if binding in settings.get("native_switch_bindings", []):
             state["switch_intent"] = guidance._hash(settings)
+    # Keep an explicit delegation requirement across retries of an unsent seat.
+    if require_watch:
+        require(
+            watch and state.get("watch_intent") == guidance._hash(watch),
+            "Use the original watcher enrollment.",
+        )
+        if state.get("phase") in ("sending", "accepted", "checking", "resuming"):
+            require(
+                (state.get("recovery") or {}).get("watch") == state["watch_intent"],
+                "Original watch enrollment missing.",
+            )
+    elif state.get("watch_required") and not observe and orphan is None:
+        raise DispatchError("Repeat dispatch with the original watcher.")
     slot = guidance._hash([place["project_id"], place["workspace_id"]])
     require(state.setdefault("slot", slot) == slot, "Checkout reservation changed.")
     attempts = state["attempts"]
@@ -1163,13 +1215,8 @@ def _dispatch(
         )
 
         def check_route():
-            require(
-                _policy(path, binding, role) == settings
-                and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
-                and guidance._fields(placement, set(declared)) == declared,
-                "Original assignment changed.",
-            )
             check_handoff(path, host, route)
+            check_inputs()
 
         target = None
         if switching:
@@ -1272,6 +1319,9 @@ def _dispatch(
             )
         labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
         if placing:
+            if require_watch:
+                require(eligible(), "Watch authorization changed.")
+                guard()
             check_handoff(path, host, route)
             require(_policy(path, binding, role) == settings, "Permission settings changed.")
             _deadline(place)
@@ -1329,11 +1379,14 @@ def _dispatch(
             check_handoff(path, host, fresh)
             _deadline(place)
         enrolled = (state.get("recovery") or {}).get("watch")
-        _save(project, goal, state, "sending", watch=watch if enrolled else None)
+        if not require_watch or enrolled:
+            _save(project, goal, state, "sending", watch=watch if enrolled else None)
         try:
-            guard()
-            require(not enrolled or eligible(), "Watch authorization changed.")
+            require(not require_watch or enrolled, "Cannot enroll this seat for recovery.")
             check_handoff(path, host, fresh)
+            guard()
+            if enrolled and not require_watch:
+                require(eligible(), "Watch authorization changed.")
             _checkout(place)
             expected = {a["agent_id"] for a in attempts}
             seats = _native(goal)
@@ -1348,15 +1401,13 @@ def _dispatch(
                 latest["placement_unchanged"]
                 and _probe(latest, events, check) == "ready"
                 and events[0]["messageId"] == readiness["ready_id"]
-                and guidance._hash(events) == readiness["history"]
-                and os.environ.get("PASEO_AGENT_ID") == owner
-                and _policy(path, binding, role) == settings
-                and direct._sources(path, host)[1:] == (entry, policy, host_data)
-                and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
-                and guidance._fields(placement, set(declared)) == declared,
+                and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
+            check_inputs()
             with guidance._history(project, wait=False) as db:
+                if enrolled:
+                    check_watch(db)
                 require(
                     db.execute(
                         """SELECT 1 FROM dispatch JOIN slots USING(goal)

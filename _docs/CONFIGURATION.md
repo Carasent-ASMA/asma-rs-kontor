@@ -2765,6 +2765,10 @@ responsible for its own allowed bindings and account rights.
 
 An existing watcher can invoke `tick --label LABEL` for a tracked project
 after separate standing authorization, a stopped-job amendment via
-`authorize-recovery`, and readback. Supply the same label to new dispatches
-that should enroll. Local snapshots cannot confer that authority. These
-operations never install jobs or expand the scope of earlier work.
+`authorize-recovery`, and readback. Supply the same label with
+`dispatch --label LABEL` to require enrollment. A missing grant, changed
+owner or failed enrollment holds the assignment before work is sent.
+Retry with the original label and inputs. Use `--observe` for readback.
+Omit the label for foreground supervision on a new assignment. Local
+snapshots cannot confer watcher authority. These operations never install
+jobs or expand the scope of earlier work.
