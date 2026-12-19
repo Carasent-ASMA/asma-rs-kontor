@@ -1268,6 +1268,73 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
             self.assertEqual(len(self.agents), 1)
             self.assertFalse(self.sends)
 
+    def test_checkpoint_after_repaired_assertion_requires_identical_verified_rerun(
+        self,
+    ):
+        command = "python3 -I -B - <<'PY'\nassert example()\nPY\n"
+        detail = dict(type="shell", command=command, cwd="/work", exitCode=0)
+        ok = dict(
+            type="tool_call",
+            name="shell",
+            callId="pass",
+            status="completed",
+            detail=detail,
+        )
+        output = 'Traceback (most recent call last):\n  File "<stdin>", line 1, in <module>\nAssertionError: bad\n'
+        fail = dict(
+            ok,
+            callId="fail",
+            status="failed",
+            error={"message": "Command exited with code 1"},
+            detail=dict(detail, exitCode=1, output=output),
+        )
+        change = dict(type="tool_call", callId="edit", status="completed")
+        for kind in ("checkpoint", "handoff"):
+            marker = "KONTOR_" + kind.upper() + " test-1"
+            fields = dict(goal_id="test-1", brief=marker)
+            end = dict(type="assistant_message", text="\n\n---\n\n" + marker)
+
+            def check(*tools, cwd="/work"):
+                return d.continuation.trigger(fields, "idle", [*tools, end], cwd=cwd)
+
+            self.assertEqual(check(fail, change, ok), kind)
+            self.assertIsNone(check(fail, change))
+            self.assertIsNone(check(ok, change, fail))
+            self.assertIsNone(check(fail, ok, cwd="/other"))
+            self.assertIsNone(check(fail, dict(ok, callId="fail")))
+            self.assertIsNone(check(fail, dict(ok, error="unexpected")))
+            self.assertIsNone(check(fail, dict(ok, error={})))
+            self.assertIsNone(check(dict(fail, error="timeout"), ok))
+            self.assertIsNone(check(fail, change, ok, dict(fail, callId="later")))
+            for delta in (
+                dict(command=command + " "),
+                dict(cwd=""),
+                dict(exitCode=False),
+                dict(exitCode=1),
+            ):
+                self.assertIsNone(check(fail, dict(ok, detail=dict(detail, **delta))))
+            for text in (
+                output + "extra",
+                "AssertionError",
+                output.replace("bad", "denied"),
+                None,
+            ):
+                self.assertIsNone(
+                    check(dict(fail, detail=dict(fail["detail"], output=text)), ok)
+                )
+            for bad in (
+                "",
+                "make",
+                command + "other\nPY",
+                command.rstrip()[:-2],
+                command + "publish",
+            ):
+                with (
+                    patch.dict(detail, command=bad),
+                    patch.dict(fail["detail"], command=bad),
+                ):
+                    self.assertIsNone(check(fail, ok))
+
     def test_missing_file_probe_does_not_block_following_authorized_handoff(self):
         marker = "KONTOR_HANDOFF test-1"
         fields = {"goal_id": "test-1", "brief": marker}

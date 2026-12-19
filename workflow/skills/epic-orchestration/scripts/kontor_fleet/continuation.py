@@ -531,7 +531,60 @@ def _failed_read(row: dict) -> bool:
     )
 
 
-def trigger(fields: dict, status: str, rows: list[dict], *, pool=None) -> str | None:
+def _assertion_check(row: dict, cwd: str | None) -> str | None:
+    """Identify a finished isolated Python check. Never execute timeline text."""
+    detail = row.get("detail")
+    if (
+        row.get("name") != "shell"
+        or not isinstance(detail, dict)
+        or detail.get("type") != "shell"
+        or not isinstance(cwd, str)
+        or not Path(cwd).is_absolute()
+        or detail.get("cwd") != cwd
+        or type(detail.get("exitCode")) is not int
+    ):
+        return None
+    command = detail.get("command")
+    if not isinstance(command, str):
+        return None
+    lines = command.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    if (
+        len(lines) < 3
+        or lines[0] != "python3 -I -B - <<'PY'"
+        or lines[-1] != "PY"
+        or lines.index("PY") != len(lines) - 1
+    ):
+        return None
+    if (
+        row.get("status") == "completed"
+        and detail["exitCode"] == 0
+        and row.get("error") is None
+    ):
+        return command
+    output = detail.get("output")
+    if (
+        row.get("status") == "failed"
+        and detail["exitCode"] == 1
+        and row.get("error") == {"message": "Command exited with code 1"}
+        and isinstance(output, str)
+        and output.startswith("Traceback (most recent call last):\n")
+        and re.search(
+            r'\n  File "<stdin>", line [0-9]+, in <module>\nAssertionError(?:: [^\n]*)?\n?\Z',
+            output,
+        )
+        and not re.search(
+            r"permission|denied|cancel|timed? ?out|interrupt", output, re.I
+        )
+    ):
+        return command
+    return None
+
+
+def trigger(
+    fields: dict, status: str, rows: list[dict], *, pool=None, cwd: str | None = None
+) -> str | None:
     """Only a positively identified failure or an explicitly requested checkpoint."""
     if pool:
         if len(rows) < 2 or not quota_notice(pool, status, rows[-2]):
@@ -539,20 +592,31 @@ def trigger(fields: dict, status: str, rows: list[dict], *, pool=None) -> str | 
         rows = rows[:-1]  # The bridge independently verifies the terminal plugin row.
     if not rows or rows[-1].get("type") != "assistant_message":
         return None
+    # Only a requested stop can use a later completed recheck as evidence.
+    # Work backwards so a pass can resolve just one earlier failed assertion.
+    repairs = not pool and status == "idle" and checkpoint(fields, rows[-1])
+    passes: dict[str, int] = {}
     calls = set()
-    for row in rows:
+    for row in reversed(rows):
         if row.get("type") == "assistant_message":
             continue
         call = row.get("callId")
         if (
             row.get("type") != "tool_call"
-            or ((row.get("status") != "completed" or row.get("error")) and not _failed_read(row))
             or not isinstance(call, str)
             or not call
             or call in calls
         ):
             return None
         calls.add(call)
+        check = _assertion_check(row, cwd) if repairs else None
+        if row.get("status") == "completed" and not row.get("error"):
+            if check:
+                passes[check] = passes.get(check, 0) + 1
+        elif check and passes.get(check):
+            passes[check] -= 1
+        elif not _failed_read(row):
+            return None
     text = rows[-1].get("text")
     if pool:
         return "pool_exhausted"

@@ -493,7 +493,11 @@ def _supervise(
             return receipt
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message")
         reason = continuation.trigger(
-            fields, info["Status"], rows[offset + 1 :], pool=attempt["provider"] if pool else None
+            fields,
+            info["Status"],
+            rows[offset + 1 :],
+            cwd=place["cwd"],
+            pool=attempt["provider"] if pool else None,
         )
         if reason is None:
             return receipt
