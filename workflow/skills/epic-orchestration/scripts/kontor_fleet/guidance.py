@@ -20,6 +20,7 @@ from . import direct
 
 _ASSIGNMENT = {"goal_id", "role", "operation", "risk", "brief"}
 _RESULT = {"assignment_id", "outcome", "executor", "verifier", "evidence_path"}
+_REASSESSMENT = _RESULT | {"original_evidence_path", "original_evidence_hash"}
 _OUTCOMES = {"verified", "failed", "intervention", "inconclusive"}
 _LEVELS = {"minimal", "guided", "structured"}
 _DEFAULTS = {"minimum": "minimal", "revision": "1", "verified_streak": 2}
@@ -102,9 +103,9 @@ def _json(path: Path, limit: int = 128 * 1024) -> tuple[dict, str]:
         raise GuidanceError("Expected a regular file containing one JSON object.") from None
 
 
-def _fields(path: Path, expected: set[str]) -> dict[str, str]:
+def _fields(path: Path, expected: set[str], *variants: set[str]) -> dict[str, str]:
     fields, _ = _json(path)
-    if fields.keys() != expected:
+    if fields.keys() not in (expected, *variants):
         raise GuidanceError("Unexpected or missing guidance fields.")
     return {k: _text(v) for k, v in fields.items()}
 
@@ -149,6 +150,15 @@ def _history(project: str, *, wait: bool = True) -> Iterator[sqlite3.Connection]
             db.execute("""CREATE TABLE IF NOT EXISTS results (
                 sequence INTEGER PRIMARY KEY, assignment_id TEXT UNIQUE, outcome TEXT,
                 evidence_hash TEXT UNIQUE, payload_hash TEXT UNIQUE, request_hash TEXT)""")
+            # Never replace a settlement or change a pin. Legacy pins saw no
+            # reassessments. A separate cutoff distinguishes two pins created
+            # between the same pair of final results.
+            db.execute("""CREATE TABLE IF NOT EXISTS reassessments (
+                sequence INTEGER PRIMARY KEY, assignment_id TEXT UNIQUE NOT NULL,
+                original_evidence_hash TEXT NOT NULL, evidence_hash TEXT UNIQUE NOT NULL,
+                payload_hash TEXT UNIQUE NOT NULL, request_hash TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS pin_reassessments (
+                assignment_id TEXT PRIMARY KEY, cutoff INTEGER NOT NULL)""")
             yield db
     except (OSError, sqlite3.Error):
         raise GuidanceError("Could not safely access the local guidance history.") from None
@@ -206,16 +216,45 @@ def prepare(config_dir: Path, route: dict, assignment: Path) -> dict:
             if pin
             else db.execute("SELECT coalesce(max(sequence),0) FROM results").fetchone()[0]
         )
+        reviewed = (
+            db.execute(
+                "SELECT coalesce(max(cutoff),0) FROM pin_reassessments WHERE assignment_id=?",
+                (identity,),
+            )
+            if pin
+            else db.execute(
+                """SELECT coalesce(max(sequence),0) FROM reassessments
+                   JOIN pins USING (assignment_id) WHERE scope=?""",
+                (scope_id,),
+            )
+        ).fetchone()[0]
+        # Keep the original goal, scope and order. Only the advice for new
+        # assignments sees the revised assessment, once per settled goal.
         rows = db.execute(
             """
-            SELECT profile, goal_id, level, outcome, evidence_hash
-            FROM results JOIN pins USING (assignment_id)
-            WHERE scope=? AND sequence<=? ORDER BY sequence DESC LIMIT 20
+            SELECT profile, goal_id, level, outcome, r.evidence_hash,
+                   a.original_evidence_hash, a.evidence_hash
+            FROM results r JOIN pins USING (assignment_id)
+            LEFT JOIN reassessments a ON a.assignment_id=r.assignment_id AND a.sequence<=?
+            WHERE scope=? AND r.sequence<=? ORDER BY r.sequence DESC LIMIT 20
         """,
-            (scope_id, cutoff),
+            (reviewed, scope_id, cutoff),
         )
-        keys = [field[0] for field in rows.description]
-        history = [dict(zip(keys, row)) for row in reversed(rows.fetchall())]
+        history = []
+        for profile, past, level, outcome, digest, original, revised in reversed(rows.fetchall()):
+            if revised is not None:
+                if digest != original or outcome != "verified":
+                    raise GuidanceError("The reassessed observation changed.")
+                outcome, digest = "failed", revised
+            history.append(
+                dict(
+                    profile=profile,
+                    goal_id=past,
+                    level=level,
+                    outcome=outcome,
+                    evidence_hash=digest,
+                )
+            )
         # Only Rust decides whether a lighter trial would start. On replay
         # its original level preserves the decision even after the trial ends.
         if pin:
@@ -250,12 +289,62 @@ def prepare(config_dir: Path, route: dict, assignment: Path) -> dict:
                 "INSERT INTO pins VALUES (?,?,?,?,?,?,?,?)",
                 (identity, scope_id, goal, _hash(brief), cutoff, *values),
             )
+            if reviewed:
+                db.execute("INSERT INTO pin_reassessments VALUES (?,?)", (identity, reviewed))
         return {**body, "assignment_id": identity}
 
 
+def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: str) -> dict:
+    """Append a counterexample to a verified result. It cannot reopen the goal."""
+    identity = fields["assignment_id"]
+    original = _sha(fields["original_evidence_hash"])
+    path = Path(fields["original_evidence_path"])
+    if fields["outcome"] != "failed" or not path.is_absolute():
+        raise GuidanceError("Only a failed reassessment of a verified result is supported.")
+    prior, prior_digest = _json(path, _MAX_EVIDENCE_BYTES)
+    row = db.execute(
+        """SELECT outcome, evidence_hash FROM results JOIN pins USING (assignment_id)
+           WHERE assignment_id=?""",
+        (identity,),
+    ).fetchone()
+    if (
+        row != ("verified", original)
+        or prior_digest != original
+        or prior.get("assignment_id") != identity
+        or prior.get("outcome") != "verified"
+        or prior.get("executor") != fields["executor"]
+    ):
+        raise GuidanceError("The original verified receipt must match the assignment and executor.")
+    previous = db.execute(
+        "SELECT request_hash, evidence_hash FROM reassessments WHERE assignment_id=?", (identity,)
+    ).fetchone()
+    request = _hash(fields)
+    if previous is not None and previous != (request, digest):
+        raise GuidanceError("The assignment already has a different reassessment.")
+    if previous is None:
+        if db.execute("SELECT 1 FROM results WHERE payload_hash=?", (payload_hash,)).fetchone():
+            raise GuidanceError("Reassessment requires new evidence.")
+        try:
+            db.execute(
+                """INSERT INTO reassessments
+                (assignment_id, original_evidence_hash, evidence_hash, payload_hash, request_hash)
+                VALUES (?,?,?,?,?)""",
+                (identity, original, digest, payload_hash, request),
+            )
+        except sqlite3.IntegrityError:
+            raise GuidanceError("Evidence already recorded for a reassessment.") from None
+    return {
+        "assignment_id": identity,
+        "original_evidence_hash": original,
+        "outcome": "failed",
+        "evidence_hash": digest,
+        "recorded": previous is None,
+    }
+
+
 def record(config_dir: Path, result: Path) -> dict:
-    """Accept one independent JSON receipt per pin. Exact retries are no-ops."""
-    fields = _fields(result, _RESULT)
+    """Settle once or append an adverse reassessment. Exact retries are no-ops."""
+    fields = _fields(result, _RESULT, _REASSESSMENT)
     identity = _sha(fields["assignment_id"])
     outcome = fields["outcome"]
     evidence = Path(fields["evidence_path"])
@@ -267,14 +356,16 @@ def record(config_dir: Path, result: Path) -> dict:
         raise GuidanceError("Expected an independent result and an absolute evidence path.")
     receipt, digest = _json(evidence, _MAX_EVIDENCE_BYTES)
     payload = receipt.pop("evidence", None)
-    if (
-        receipt != {k: v for k, v in fields.items() if k != "evidence_path"}
-        or not isinstance(payload, dict)
-        or not payload
-    ):
+    expected = {
+        k: v for k, v in fields.items() if k not in ("evidence_path", "original_evidence_path")
+    }
+    if receipt != expected or not isinstance(payload, dict) or not payload:
         raise GuidanceError("Evidence does not match the independent result.")
+    payload_hash = _hash(payload)
     project, _ = _config(config_dir)
     with _history(project) as db:
+        if "original_evidence_hash" in fields:
+            return _reassess(db, fields, digest, payload_hash)
         row = db.execute(
             """
             SELECT goal_id, request_hash, evidence_hash FROM pins LEFT JOIN results USING (assignment_id)
@@ -306,12 +397,16 @@ def record(config_dir: Path, result: Path) -> dict:
                 (goal,),
             ).fetchone():
                 raise GuidanceError("This goal already has a final result.")
+            if db.execute(
+                "SELECT 1 FROM reassessments WHERE payload_hash=?", (payload_hash,)
+            ).fetchone():
+                raise GuidanceError("Evidence already recorded for a reassessment.")
             try:
                 db.execute(
                     """INSERT INTO results
                     (assignment_id, outcome, evidence_hash, payload_hash, request_hash)
                     VALUES (?,?,?,?,?)""",
-                    (identity, outcome, digest, _hash(payload), _hash(fields)),
+                    (identity, outcome, digest, payload_hash, _hash(fields)),
                 )
             except sqlite3.IntegrityError:
                 raise GuidanceError("Evidence already recorded for another assignment.") from None

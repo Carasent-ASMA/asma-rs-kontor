@@ -91,6 +91,17 @@ completed observations in the same context are eligible. A trial is
 evidence gathering. It cannot establish that shorter instructions cause
 better performance.
 
+If an independent check disproves a verified result, keep the original
+receipt and use the same result command with `outcome` set to `failed`.
+Add `original_evidence_path` (absolute) and `original_evidence_hash`
+(the receipt's SHA-256) to the result file. The new receipt repeats the
+hash, assignment ID, original executor, verifier and outcome from the
+reassessment and supplies fresh `evidence`. Verify the counterexample and
+the reviewer's independence before recording it. Only one adverse
+reassessment is allowed. New comparable assignments see a failure at the
+original observation's position. Prior pins, settlements and delivery
+authority stay unchanged. Replaying either exact submission is safe.
+
 Optional `guidance` settings in `orchestration/tooling.yml` specify
 `minimum` (minimal, guided or structured), `verified_streak` (2 through 20)
 and `revision` (a string). The defaults are minimal, 2 and "1". Increase
