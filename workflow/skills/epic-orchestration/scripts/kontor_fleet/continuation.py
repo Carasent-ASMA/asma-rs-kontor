@@ -84,6 +84,103 @@ def snapshot(place: dict) -> tuple[str, str]:
 
 # CLI inspect omits the native queue, error and provider session. Use the
 # qualified local CLI's public client. Authentication stays inside Paseo.
+_PROVIDER_READ = r"""
+// Bound to one destination session. Never enumerate, resume, or send provider work.
+// The caller must separately reconcile the native switch marker, message ID,
+// effective settings and first turn on the same Paseo agent.
+export async function readProviderTurn({provider, sid, cwd, model, blocks}) {
+  const {createHash} = await import("node:crypto");
+  const hash = value => createHash("sha256").update(value, "utf8").digest("hex");
+  const valid = text => typeof text === "string" && text.trim().length > 0;
+  const requireMatch = condition => { if (!condition) throw Error(); };
+  try {
+    requireMatch(typeof sid === "string" &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(sid) &&
+      valid(cwd) && cwd.startsWith("/") && valid(model) &&
+      Array.isArray(blocks) && blocks.length > 0 && blocks.every(valid));
+    let first, observedModel, turn;
+    if (provider === "claude") {
+      const {getSessionInfo, getSessionMessages} = await import("@anthropic-ai/claude-agent-sdk");
+      const info = await getSessionInfo(sid, {dir:cwd});
+      requireMatch(info?.sessionId === sid && info.cwd === cwd && !info.archived);
+      const rows = await getSessionMessages(sid, {dir:cwd, limit:32, includeSystemMessages:true});
+      const input = rows[0];
+      const main = r => r.session_id === sid && r.parent_tool_use_id == null && r.parent_agent_id == null;
+      requireMatch(input?.type === "user" && main(input) && input.message?.role === "user");
+      first = input.message.content;
+      turn = input.uuid;
+      // A submitted input alone is insufficient. Require an actual answer or
+      // tool action on that same prompt, not another user or a child session.
+      for (const row of rows.slice(1)) {
+        if (row.type === "system") continue;
+        requireMatch(row.type === "assistant" && main(row) && row.message?.role === "assistant" &&
+          row.message.model === model && Array.isArray(row.message.content));
+        if (row.message.content.some(c => (c.type === "text" && valid(c.text)) ||
+          (c.type === "tool_use" && valid(c.id)))) {
+          observedModel = row.message.model;
+          break;
+        }
+      }
+    } else if (provider === "codex") {
+      const {spawn} = await import("node:child_process");
+      const {createInterface} = await import("node:readline");
+      const server = spawn("codex", ["app-server", "--listen", "stdio://"],
+        {stdio:["pipe","pipe","ignore"]});
+      const lines = createInterface({input:server.stdout, crlfDelay:Infinity});
+      const iterator = lines[Symbol.asyncIterator]();
+      const abort = () => { lines.close(); server.kill(); };
+      server.on("error", () => lines.close());
+      server.stdin.on("error", abort);
+      server.stdout.on("error", abort);
+      const timer = setTimeout(abort, 8000);
+      let id = 0;
+      async function rpc(method, params) {
+        server.stdin.write(JSON.stringify({id:++id, method, params}) + "\n");
+        for (;;) {
+          const {done, value} = await iterator.next();
+          requireMatch(!done);
+          const reply = JSON.parse(value);
+          if (reply.id !== id) continue;
+          requireMatch(!reply.error && reply.result);
+          return reply.result;
+        }
+      }
+      try {
+        await rpc("initialize", {clientInfo:{name:"kontor_verification", version:"1.0.0"}});
+        server.stdin.write(JSON.stringify({method:"initialized"}) + "\n");
+        const {thread} = await rpc("thread/read", {threadId:sid, includeTurns:false});
+        requireMatch(thread?.id === sid && thread.sessionId === sid && thread.cwd === cwd &&
+          !thread.parentThreadId && !thread.forkedFromId && !thread.attachedToThreadId &&
+          thread.model === model && thread.historyMode === "paginated");
+        observedModel = thread.model;
+        const page = await rpc("thread/turns/list",
+          {threadId:sid, limit:1, sortDirection:"asc", itemsView:"full"});
+        const t = page.data?.[0];
+        requireMatch(t?.itemsView === "full" && t.status === "completed" && !t.error &&
+          Array.isArray(t.items) && t.items[0]?.type === "userMessage" &&
+          t.items.filter(i => i.type === "userMessage").length === 1 &&
+          t.items.some(i => i.type === "agentMessage" && valid(i.text)));
+        first = t.items[0].content;
+        turn = t.id;
+      } finally {
+        clearTimeout(timer);
+        server.stdin.end();
+        abort();
+      }
+    }
+    requireMatch(observedModel === model && valid(turn) &&
+      Array.isArray(first) && first.length === blocks.length &&
+      first.every((part, i) => part.type === "text" && part.text === blocks[i] &&
+        (part.text_elements === undefined ||
+         (Array.isArray(part.text_elements) && part.text_elements.length === 0))));
+    return {blocks:hash(JSON.stringify(first.map(c => c.text))), session:hash(sid),
+      turn:hash(turn), model:observedModel, provider};
+  } catch {
+    throw Error("Destination provider evidence unavailable or mismatched.");
+  }
+}
+"""
+
 _READ = r"""
 import {createHostClient} from "@getpaseo/client/node";
 import {resolvePaseoHome, readDaemonInstance, readLocalCredentialForTarget,
@@ -101,6 +198,21 @@ const client = createHostClient(instance.listen, {
 try {
   await client.connect();
   if (client.getLastServerInfoMessage()?.serverId !== instance.serverId) throw Error();
+  const hash = s => createHash("sha256").update(s).digest("hex");
+  if (operation?.step==="parent") {
+    // Validate the parent without entering its session or reading its messages.
+    const parent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
+    const sid = parent?.runtimeInfo?.sessionId;
+    const now = await readDaemonInstance(home);
+    if (!now || !isSameDaemonInstance(instance,now) || parent?.id!==id ||
+        parent.archivedAt || !["idle","running"].includes(parent.status) ||
+        parent.pendingPermissions?.length!==0 || parent.waitingOn!==0 ||
+        !sid || sid!==parent.persistence?.sessionId ||
+        !parent.workspaceId || !parent.cwd || !parent.provider || !parent.model) throw Error();
+    console.log(JSON.stringify({parent:hash(JSON.stringify(
+      [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
+    ))}));
+  } else {
   const page = await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
   const tail = page.entries.at(-1);
   const last = tail?.item;
@@ -118,7 +230,6 @@ try {
       agent.waitingOn!==0 || agent.pendingPermissions?.length!==0 ||
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
-  const hash = s => createHash("sha256").update(s).digest("hex");
   const evidence = {
     session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),
     provider:agent.provider,model:agent.model,mode:agent.currentModeId,
@@ -152,7 +263,9 @@ try {
       fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
     if (!context.attachment || context.summary.truncated || !context.summary.includedItems) throw Error();
     const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
-    const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),sourceSession:proof?prior.sourceSession:hash(sid),
+    const blocks=[context.attachment.text,text];
+    const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),blocks:hash(JSON.stringify(blocks)),
+                    sourceSession:proof?prior.sourceSession:hash(sid),
                     server:hash(instance.serverId),summary:hash(JSON.stringify(context.summary))};
     if (step!=="plan" && Object.keys(intent).some(k=>intent[k]!==prior[k])) throw Error();
     if (proof) {
@@ -167,11 +280,18 @@ try {
           marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
           first!==accepted || input.messageId!==messageId || input.text!==text ||
           first.seqStart<=page.activeSegmentStartSeq) throw Error();
-      evidence.admission={marker:page.activeSegmentStartSeq,first:first.seqStart,
+      // Compare the native provider record, not another rendering of the Paseo timeline.
+      const destination = await readProviderTurn({provider:target.provider,sid,cwd:agent.cwd,
+                                                  model:target.model,blocks});
+      if (destination.blocks!==intent.blocks || destination.session!==hash(sid) ||
+          destination.session===intent.sourceSession || destination.provider!==target.provider ||
+          destination.model!==target.model) throw Error();
+      evidence.admission={marker:page.activeSegmentStartSeq,first:first.seqStart,destination,
                           turn:hash(first.turnId),composed:intent.composed,session:evidence.session};
     } else {
       if (!["plan","switch"].includes(step) || !client.getLastServerInfoMessage()?.features?.providerSwitching ||
-          typeof client.switchAgentProvider!=="function" || agent.status!=="error" ||
+          typeof client.switchAgentProvider!=="function" ||
+          agent.status!==(operation.error===null ? "idle" : "error") ||
           evidence.session!==operation.session || evidence.error!==operation.error ||
           !Number.isFinite(operation.expiry) || Date.now() >= operation.expiry) throw Error();
       evidence.intent=intent;
@@ -183,6 +303,7 @@ try {
     }
   }
   console.log(JSON.stringify(evidence));
+  }
 } finally { await client.close(); }
 """
 
@@ -196,7 +317,11 @@ def _native(attempt, operation=None):
         raw = subprocess.run(
             ["node", "--input-type=module", "-", attempt["agent_id"]],
             cwd=cli,
-            input="const operation=" + json.dumps(operation, allow_nan=False) + ";\n" + _READ,
+            input="const operation="
+            + json.dumps(operation, allow_nan=False)
+            + ";\n"
+            + _PROVIDER_READ
+            + _READ,
             text=True,
             capture_output=True,
             check=True,
@@ -240,13 +365,17 @@ def enroll(place: dict, attempt: dict, last: dict) -> dict | None:
     return None
 
 
-def checkpoint(fields: dict, row: dict) -> bool:
-    marker = "KONTOR_CHECKPOINT " + fields["goal_id"]
+def _requested(fields: dict, row: dict, kind: str) -> bool:
+    marker = kind + " " + fields["goal_id"]
     # Paseo prefixes a segment separator when a tool follows commentary.
     return (
         row.get("text") in (marker, "\n\n---\n\n" + marker)
         and marker in fields["brief"].splitlines()
     )
+
+
+def checkpoint(fields: dict, row: dict) -> bool:
+    return _requested(fields, row, "KONTOR_CHECKPOINT") or _requested(fields, row, "KONTOR_HANDOFF")
 
 
 def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
@@ -269,6 +398,8 @@ def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
             return None
         calls.add(call)
     text = rows[-1].get("text")
+    if status == "idle" and _requested(fields, rows[-1], "KONTOR_HANDOFF"):
+        return "handoff"
     if status == "idle" and checkpoint(fields, rows[-1]):
         return "checkpoint"
     if status != "error" or not isinstance(text, str) or not text.startswith("[System Error] "):
@@ -315,6 +446,8 @@ def native_switch(attempt, place, title, record, step):
     message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
     if hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]:
         raise ValueError("Changed continuation.")
+    if (switch["error"] is None) != (record.get("reason") == "handoff"):
+        raise ValueError("Missing switch cause.")
     operation = dict(
         step=step,
         cwd=place["cwd"],
@@ -342,10 +475,19 @@ def native_switch(attempt, place, title, record, step):
             or proof.get("composed") != switch["intent"]["composed"]
         ):
             raise ValueError("Missing first turn.")
+        destination = direct._mapping(proof.get("destination"))
+        if (
+            destination.get("blocks") != guidance._sha(switch["intent"]["blocks"])
+            or destination.get("model") != switch["target"]["model"]
+            or destination.get("provider") != switch["target"]["provider"]
+            or guidance._sha(destination.get("session")) == switch["intent"]["sourceSession"]
+        ):
+            raise ValueError("Destination provider input mismatch.")
+        guidance._sha(destination.get("turn"))
         guidance._sha(proof.get("session"))
         guidance._sha(proof.get("turn"))
         return proof
     return {
         k: guidance._sha(evidence["intent"][k])
-        for k in ("history", "composed", "sourceSession", "server", "summary")
+        for k in ("history", "composed", "blocks", "sourceSession", "server", "summary")
     }

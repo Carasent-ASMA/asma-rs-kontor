@@ -173,12 +173,16 @@ assignment. Keep required independent review and lifecycle holds.
 
 - `native_switch_bindings` permits the native Paseo provider switch for
   a confirmed balance, quota, rate, retirement or provider refusal after
-  turn admission. Preserve the original role and contributor exclusions.
+  turn admission. A pooled quota requires proof of exhaustion. For a
+  planned transfer, the original brief and the idle turn must each contain
+  the standalone line `KONTOR_HANDOFF <goal_id>`. This cannot authorize a
+  transfer outside the original binding. Preserve the original role and contributor exclusions.
   The resolver excludes the failed native provider, keeps the same agent,
   and requires an eligible model, effort and mode. Never create a successor
   to resolve an ambiguous switch.
-- `watch_bindings` registers top-level supervised assignments with the
-  local recovery ledger. A separately authorized watcher can reconcile
+- `watch_bindings` registers eligible supervised assignments with the
+  local recovery ledger, including delegated work with a verifiable
+  parent. Recheck the original parent session before each takeover. A separately authorized watcher can reconcile
   one scan at a time. An active process holds the assignment lock.
   An exited process releases it. A scan can resume registered work but
   cannot create a placement, impersonate a parent or extend the window.
@@ -189,8 +193,11 @@ qualified runtime's handoff formatter. Truncated history or an unavailable
 formatter holds the switch. Observe the source session, segment marker,
 target configuration and first admitted turn on the same host. A settings
 change alone leaves `switch_unconfirmed`. Wait for late evidence without
-issuing the operation again. The reconstructed digest describes expected
-composition. It does not prove what the remote provider received.
+issuing the operation again. For Claude and Codex, independently read the first
+native user input and model from the destination SDK session. Its ordered
+handoff and continuation blocks must match the reservation. Keep only
+digests and identifiers. SDK readback proves the recorded input, not the
+remote provider's internal processing. Missing evidence holds recovery.
 
 Watchers must retain the original private configuration and input files.
 Do not schedule a new watcher. A notification-only grant provides no

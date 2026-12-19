@@ -135,7 +135,7 @@ class Dispatch(unittest.TestCase):
                 Cwd=str(self.cwd),
                 Name=TITLE,
                 Archived=False,
-                ParentAgentId=None,
+                ParentAgentId=os.environ.get("PASEO_AGENT_ID"),
                 PendingPermissions=[],
                 Status="error" if failed else "idle",
                 Mode=args[args.index("--mode") + 1],
@@ -670,30 +670,56 @@ class ContinuationEvidence(unittest.TestCase):
 
 
 class NativeRecovery(unittest.TestCase):
-    setUp = Dispatch.setUp
     deliver = Dispatch.deliver
     guide = Dispatch.guide
     paseo = Dispatch.paseo
 
+    def setUp(self):
+        Dispatch.setUp(self)
+        self.source, self.destination = "codex", "claude"
+        self.parent_proof = DIGEST
+        self.grant = DIGEST
+        for module, attr, value in (
+            (d.supervision, "registration", lambda *args: self.grant),
+            (d.supervision, "parent_identity", lambda parent: self.parent_proof),
+            (d, "_SWITCH_READBACK_SECONDS", 0),
+        ):
+            mock = patch.object(module, attr, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
     def resolve(self, *args, **kwargs):
         route = Dispatch.resolve(self, *args, **kwargs)
         route.update(
+            policy_hash=d._sha((self.root / "orchestration/fleet.yml").read_text()),
             host_hash=d._sha(self.host.read_text()),
             receipt={"body": {"selected_validity": {"valid_until": self.placement["expires_at"]}}},
         )
         if kwargs["unavailable_accounts"]:
-            self.assertEqual(set(kwargs["unavailable_accounts"]), {"one", "same-provider"})
+            self.assertIn("one", kwargs["unavailable_accounts"])
+            route.update(provider=self.destination)
+        else:
+            route.update(provider=self.source)
         return route
 
-    def start(self):
+    def prepare_config(self):
         self.config = self.root / "orchestration/tooling.yml"
         self.config.write_text(
-            self.config.read_text()
+            self.config.read_text().replace(
+                "local: default, other: auto", "codex: auto-review, claude: auto, other: auto"
+            )
             + "  watch_bindings: [team/example/make]\n  native_switch_bindings: [team/example/make]\n"
         )
         self.host.write_text(
-            "provider_accounts: {one: {native_alias: local}, same-provider: {native_alias: local}}"
+            "provider_accounts: {one: {native_alias: "
+            + self.source
+            + "}, same-provider: {native_alias: "
+            + self.source
+            + "}}"
         )
+
+    def start(self):
+        self.prepare_config()
         Supervised.start(self)
         self.a["rows"][-1]["text"] = "[System Error] Quota exceeded"
         self.project = d.guidance._config(self.root)[0]
@@ -706,7 +732,7 @@ class NativeRecovery(unittest.TestCase):
             step = operation["step"]
             self.calls.append(step)
             intent = dict.fromkeys(
-                ("history", "composed", "sourceSession", "server", "summary"), DIGEST
+                ("history", "composed", "sourceSession", "server", "summary", "blocks"), DIGEST
             )
             if step == "plan":
                 return dict(intent=intent)
@@ -714,7 +740,20 @@ class NativeRecovery(unittest.TestCase):
                 if self.unproven:
                     raise ValueError("No admitted first turn")
                 return dict(
-                    admission=dict(marker=6, first=7, session=DIGEST, turn=DIGEST, composed=DIGEST)
+                    admission=dict(
+                        marker=operation["seq"] + 1,
+                        first=operation["seq"] + 2,
+                        session=DIGEST,
+                        turn=DIGEST,
+                        composed=DIGEST,
+                        destination=dict(
+                            provider=self.destination,
+                            model=operation["target"]["model"],
+                            session=d._sha("destination"),
+                            turn=DIGEST,
+                            blocks=DIGEST,
+                        ),
+                    )
                 )
             state = d._read_state(self.project, GOAL)
             self.assertEqual(state["phase"], "resuming")
@@ -725,14 +764,16 @@ class NativeRecovery(unittest.TestCase):
             self.assertNotIn(PROMPT, operation["text"])
             if not self.failed:
                 self.session = DIGEST
-                self.a["info"].update(Provider="other", Mode="auto", Status="idle")
+                self.a["info"].update(
+                    Provider=self.destination, Mode=operation["target"]["mode"], Status="idle"
+                )
                 self.a["seat"]["status"] = "idle"
                 self.a["rows"].extend(
                     [
                         dict(
                             type="provider_switch",
-                            fromProvider="local",
-                            toProvider="other",
+                            fromProvider=self.source,
+                            toProvider=self.destination,
                             toModel="a/b",
                         ),
                         dict(
@@ -894,3 +935,189 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
             with self.assertRaises(ValueError):
                 self.scan()
         self.assertEqual(self.sends, [PROMPT])
+
+    def test_a_new_permission_cannot_expand_a_recovered_placement(self):
+        self.prepare_config()
+        self.config.write_text(self.config.read_text().split("  watch_bindings:")[0])
+        self.reject = False
+        with patch.object(d, "_probe", side_effect=SystemExit(73)), self.assertRaises(SystemExit):
+            self.deliver(supervise=True)
+        self.start()
+        state = d._read_state(self.project, GOAL)
+        self.assertNotIn("switch_policy", state["recovery"])
+        self.assertNotIn("watch", state["recovery"])
+        self.assertEqual(self.scan(), [])
+        self.assertEqual(self.deliver(supervise=True)["status"], "interrupted")
+        self.assertFalse(self.calls)
+
+    def test_foreground_without_delegation_creates_no_orphan_authority(self):
+        self.grant = None
+        self.start()
+        self.grant = DIGEST
+        self.assertEqual(self.scan(), [])
+        self.assertFalse(self.calls)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_revoked_just_before_call_clears_only_the_unsent_reservation(self):
+        self.start()
+
+        def revoke():
+            if d._read_state(self.project, GOAL)["phase"] == "resuming":
+                raise ValueError("grant withdrawn")
+
+        self.assertEqual(self.scan(revoke)[0]["status"], "held")
+        self.assertEqual(self.calls, ["plan"])
+        state = d._read_state(self.project, GOAL)
+        self.assertEqual(state["phase"], "accepted")
+        self.assertEqual(state["recovery"]["attempts"], [])
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_admitted_child_requires_same_live_parent_and_no_impersonation(self):
+        with patch.dict(os.environ, PASEO_AGENT_ID="parent"):
+            self.start()
+        self.parent_proof = d._sha("changed")
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.parent_proof = DIGEST
+        with patch.dict(self.a["info"], ParentAgentId="foreign"):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertNotIn("PASEO_AGENT_ID", os.environ)
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_unproven_parent_keeps_foreground_but_no_delegation(self):
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", side_effect=ValueError("unavailable")),
+        ):
+            self.start()
+        self.assertEqual(self.scan(), [])
+        self.assertNotIn("watch", d._read_state(self.project, GOAL)["recovery"])
+
+    def test_delayed_destination_proof_is_observed_by_live_owner(self):
+        self.start()
+        self.lost = self.unproven = True
+
+        def settle(_):
+            self.unproven = False
+
+        with (
+            patch.object(d, "_SWITCH_READBACK_SECONDS", 15),
+            patch.object(d.time, "sleep", side_effect=settle) as sleep,
+        ):
+            result = self.deliver(supervise=True)
+        self.assertEqual(result["status"], "reply_observed")
+        sleep.assert_called_once()
+        self.assertEqual(self.calls, ["plan", "switch", "proof", "proof"])
+
+    def test_new_failure_before_next_edit_can_use_a_new_route(self):
+        self.start()
+        self.a["rows"][-1]["text"] = "[System Error] Connection reset by peer"
+
+        def refuse(agent, message):
+            self.a["rows"].extend(
+                [
+                    dict(type="user_message", text=message, messageId="retry"),
+                    dict(type="assistant_message", text="[System Error] Quota exceeded"),
+                ]
+            )
+
+        def session(*args):
+            return self.session, {"task": 5, "retry": 8}.get(args[-1], 12)
+
+        with (
+            patch.object(d, "_send", side_effect=refuse),
+            patch.object(d.continuation, "session", side_effect=session),
+        ):
+            result = self.deliver(supervise=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertEqual(
+            [r["reason"] for r in result["recovery"]["attempts"]], ["transport", "capacity"]
+        )
+        self.assertEqual(self.calls.count("switch"), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_quota_cannot_override_pool_owner_or_skip_eligible_secondary(self):
+        self.start()
+        self.destination = self.source
+        with patch.object(d.direct, "resolve_direct", wraps=self.resolve) as resolve:
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(resolve.call_args.kwargs["unavailable_accounts"], ("one",))
+        self.assertFalse(self.calls)
+
+    def test_ready_pool_or_missing_exhaustion_proof_cannot_trigger_switch(self):
+        self.source, self.destination = "claude", "codex"
+        self.start()
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+
+    def test_provider_outage_and_retirement_are_distinct_from_family_quota(self):
+        (self.root / "orchestration/fleet.yml").write_text(
+            "domains: {codex: {provider: codex, accounts: [one, same-provider]}}"
+        )
+        self.start()
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+        self.a["rows"][-1]["text"] = "[System Error] Model retired"
+        with patch.object(d.direct, "resolve_direct", wraps=self.resolve) as resolve:
+            self.destination = self.source
+            self.assertEqual(self.scan()[0]["status"], "held")
+            self.assertEqual(resolve.call_args.kwargs["unavailable_accounts"], ("one",))
+            self.a["rows"][-1]["text"] = "[System Error] Provider unavailable"
+            self.destination = "claude"
+            self.assertEqual(self.scan()[0]["status"], "reply_observed")
+            self.assertEqual(
+                resolve.call_args.kwargs["unavailable_accounts"], ("one", "same-provider")
+            )
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_pre_task_refusal_does_not_release_a_pooled_route(self):
+        self.source, self.destination = "claude", "codex"
+        self.prepare_config()
+        with self.assertRaisesRegex(ValueError, "pool exhaustion"):
+            self.deliver(supervise=True)
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+    def test_unsupported_destination_never_receives_work(self):
+        self.destination = "other"
+        self.start()
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+
+    def test_requested_handoff_from_codex_to_claude(self):
+        self.assert_handoff()
+
+    def test_requested_handoff_from_claude_to_codex_is_not_a_pool_failure(self):
+        self.source, self.destination = "claude", "codex"
+        self.assert_handoff()
+
+    def test_unrequested_handoff_is_never_taken_as_authority(self):
+        self.start()
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+        self.a["rows"][-1]["text"] = "KONTOR_HANDOFF " + GOAL
+        self.deliver(supervise=True)
+        self.assertFalse(self.calls)
+
+    def assert_handoff(self):
+        marker = "KONTOR_HANDOFF " + GOAL
+        brief = TITLE + "\n" + marker
+        self.assignment.write_text(
+            json.dumps(dict(json.loads(self.assignment.read_text()), brief=brief))
+        )
+        with patch.dict(globals(), PROMPT=brief + "\n\nReturn evidence."):
+            self.start()
+            self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+            self.a["rows"][-1]["text"] = marker
+            self.assertEqual(self.deliver(observe=True)["status"], "checkpoint")
+            self.work = d._sha("")
+            self.assertEqual(self.deliver(supervise=True)["status"], "no_progress")
+            self.assertFalse(self.calls)
+            self.work = "partial"
+            result = self.deliver(supervise=True)
+            self.assertEqual(result["status"], "reply_observed")
+            self.assertEqual(self.calls.count("switch"), 1)
+            (step,) = result["recovery"]["attempts"]
+            self.assertEqual(step["reason"], "handoff")
+            self.assertIsNone(step["switch"]["error"])

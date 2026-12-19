@@ -28,14 +28,26 @@ export function createHostClient(){
   listAgentQueue:async()=>({held:false,items:load().queue}),
   switchAgentProvider:async(id,options)=>{
     const {page,agent}=load();
-    const {summary}=buildProviderSwitchHandoff({rows:page.entries,hasOlder:false,
+    const {summary,attachment}=buildProviderSwitchHandoff({rows:page.entries,hasOlder:false,
         fromProvider:agent.provider,toProvider:options.provider,agentTitle:agent.title,cwd:agent.cwd});
-    fs.writeFileSync("sent.json",JSON.stringify({id,options,summary}),{flag:"wx"});
+    fs.writeFileSync("sent.json",JSON.stringify({id,options,summary,blocks:[attachment.text,options.text]}),{flag:"wx"});
     throw Error("lost acknowledgement");
   }
  };
 }
 """
+SDK = r"""
+import fs from "node:fs";
+const data=()=>JSON.parse(fs.readFileSync("observed.json","utf8"));
+export const getSessionInfo=async()=>({sessionId:data().sid,cwd:"/work"});
+export const getSessionMessages=async()=>[
+  {type:"user",session_id:data().sid,uuid:"native-message",
+   message:{role:"user",content:data().blocks.map(text=>({type:"text",text}))}},
+  {type:"assistant",session_id:data().sid,
+   message:{role:"assistant",model:data().model,content:[{type:"text",text:"done"}]}}
+];
+"""
+
 FILES = """
 export const readDaemonInstance=async()=>({serverId:"host",listen:"127.0.0.1:1"});
 export const resolvePaseoHome=()=>".";
@@ -63,6 +75,10 @@ class NativeHandoff(unittest.TestCase):
                 json.dumps({"type": "module", "exports": {"./" + key: "./fixture.js"}})
             )
             (module / "fixture.js").write_text(source)
+        sdk = cli / "node_modules/@anthropic-ai/claude-agent-sdk"
+        sdk.mkdir(parents=True)
+        (sdk / "package.json").write_text(json.dumps({"type": "module", "exports": "./fixture.js"}))
+        (sdk / "fixture.js").write_text(SDK)
         native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
         formatter = (
             cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
@@ -91,7 +107,7 @@ class NativeHandoff(unittest.TestCase):
             effectiveThinkingOptionId="xhigh",
             status="error",
             lastError="Quota exceeded",
-            cwd="work",
+            cwd="/work",
             workspaceId="workspace",
             pendingPermissions=[],
             waitingOn=0,
@@ -105,7 +121,7 @@ class NativeHandoff(unittest.TestCase):
             )
 
         save()
-        place = dict(cwd="work", workspace_id="workspace")
+        place = dict(cwd="/work", workspace_id="workspace")
         attempt = dict(
             agent_id="id",
             accepted_id="input",
@@ -114,6 +130,19 @@ class NativeHandoff(unittest.TestCase):
             mode="auto-review",
             effort="xhigh",
         )
+        for state in ("idle", "running"):
+            with patch.dict(agent, status=state, lastError=None):
+                save()
+                parent = d.supervision.parent_identity("id")
+                self.assertEqual(len(parent), 64)
+                for change in (dict(pendingPermissions=[{}]), dict(waitingOn=1), dict(persistence={})):
+                    with patch.dict(agent, **change):
+                        save()
+                        with self.assertRaises(ValueError):
+                            d.supervision.parent_identity("id")
+        save()
+        with self.assertRaises(ValueError):
+            d.supervision.parent_identity("id")
         session, _ = d.continuation.session(place, attempt, "error", rows[-1]["item"], "input")
         switch = dict(
             id="reserved",
@@ -152,8 +181,8 @@ class NativeHandoff(unittest.TestCase):
             status="idle",
             currentModeId="auto",
             lastError=None,
-            runtimeInfo={"sessionId": "after"},
-            persistence={"sessionId": "after"},
+            runtimeInfo={"sessionId": "11111111-1111-4111-8111-111111111111"},
+            persistence={"sessionId": "11111111-1111-4111-8111-111111111111"},
         )
         add(
             None,
@@ -163,7 +192,7 @@ class NativeHandoff(unittest.TestCase):
             toProvider="claude",
             toModel="destination",
             fromSessionId="before",
-            toSessionId="after",
+            toSessionId="11111111-1111-4111-8111-111111111111",
             context=sent["summary"],
         )
         page["activeSegmentStartSeq"] = 3
@@ -173,7 +202,26 @@ class NativeHandoff(unittest.TestCase):
         add("next", "user_message", messageId="reserved", text=sent["options"]["text"])
         add("next", "assistant_message", text="Completed")
         save()
+        # A correct marker, visible input and reply do not prove provider acceptance.
+        with self.assertRaises(ValueError):
+            call("proof")
+        observed = dict(
+            sid=agent["runtimeInfo"]["sessionId"], model="destination", blocks=sent["blocks"]
+        )
+        for changes in (
+            dict(model="wrong"),
+            dict(sid="other"),
+            dict(blocks=sent["blocks"][::-1]),
+            dict(blocks=sent["blocks"][1:]),
+        ):
+            with self.subTest(changes=list(changes)):
+                (cli / "observed.json").write_text(json.dumps(dict(observed, **changes)))
+                with self.assertRaises(ValueError):
+                    call("proof")
+        (cli / "observed.json").write_text(json.dumps(observed))
         proof = call("proof")
+        self.assertEqual(proof["destination"]["blocks"], switch["intent"]["blocks"])
+        self.assertNotEqual(proof["turn"], proof["destination"]["turn"])
         self.assertEqual((proof["marker"], proof["first"]), (3, 4))
         self.assertNotEqual(proof["session"], session)
         for target, field, value in [

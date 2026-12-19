@@ -1,4 +1,4 @@
-"""Recover orphaned top-level direct calls on the existing watcher's tick."""
+"""Recover orphaned direct calls on the existing watcher's tick."""
 
 from __future__ import annotations
 
@@ -9,6 +9,19 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import guidance
+
+
+def parent_identity(parent: str) -> str:
+    """Read the native parent session without inheriting its effective identity."""
+    from . import continuation
+
+    proof = continuation._native({"agent_id": parent}, {"step": "parent"})
+    return guidance._sha(proof.get("parent"))
+
+
+def registration(path: Path, binding: str) -> str | None:
+    """The project supplies its watcher authority. Config alone grants none."""
+    return None
 
 
 @contextmanager
@@ -54,7 +67,7 @@ def retire(project, goal):
             db.execute("DELETE FROM supervised WHERE goal=?", (goal,))
 
 
-def sweep(path: Path, check_handoff, check_authority):
+def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
     from . import dispatch
 
@@ -72,8 +85,7 @@ def sweep(path: Path, check_handoff, check_authority):
     for goal, raw in jobs:
         try:
             request = json.loads(raw)
-            if request["config"] != str(path):
-                continue
+            pin = Path(request["config"])
             check_authority()
             with owner(project, goal) as acquired:
                 if not acquired:
@@ -83,6 +95,12 @@ def sweep(path: Path, check_handoff, check_authority):
                         "SELECT 1 FROM supervised WHERE goal=? AND request=?", (goal, raw)
                     ).fetchone():
                         continue
+                    # Keep later work reachable when a slow native read consumes a scan.
+                    if len(jobs) > 1:
+                        db.execute(
+                            "UPDATE supervised SET rowid=(SELECT MAX(rowid)+1 FROM supervised) WHERE goal=?",
+                            (goal,),
+                        )
                     done = db.execute(
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
@@ -103,12 +121,24 @@ def sweep(path: Path, check_handoff, check_authority):
                     results.append({"goal_id": goal, "status": "expired"})
                     continue
 
+                def verify():
+                    check_authority()
+                    grant = (watch_grant or registration)(pin, request["binding"])
+                    if (
+                        not grant
+                        or request["grant"] != grant
+                        or guidance._config(pin)[0] != project
+                    ):
+                        raise ValueError("Watch enrollment changed.")
+
                 def guard(*args):
                     check_handoff(*args)
-                    check_authority()
+                    verify()
+
+                verify()
 
                 receipt = dispatch._dispatch(
-                    path,
+                    pin,
                     Path(request["host"]),
                     request["binding"],
                     Path(request["assignment"]),
@@ -119,7 +149,7 @@ def sweep(path: Path, check_handoff, check_authority):
                     supervise=True,
                     watch=request,
                     orphan=goal,
-                    authorize=check_authority,
+                    authorize=verify,
                 )
                 status = receipt["status"]
                 if status in (
