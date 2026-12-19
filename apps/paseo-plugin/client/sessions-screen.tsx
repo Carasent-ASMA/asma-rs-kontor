@@ -135,7 +135,7 @@ import { RecentFooter, recentEmptyMessage } from "./recent-visits";
 import { MobileQuickChooser } from "./mobile-quick-chooser";
 import { useSessionLifecycle, type SessionRetirementRead } from "./use-session-lifecycle";
 import { SessionRetirementConflict, SessionRetirementDetails, retirementDispositionLabel } from "./session-lifecycle-view";
-import { ArchiveRowFeedback, archiveFeedbackShown, BulkArchiveDialog, BulkArchiveToolbar, useArchiveSelection } from "./bulk-archive";
+import { ArchiveRowFeedback, archiveFeedbackShown, BulkArchiveDialog, BulkArchiveToolbar, useArchiveSelection, useBulkArchiveReview } from "./bulk-archive";
 import type { LeadSource } from "./new-lead-source";
 import { useSessionOperations } from "./session-operations";
 import { SelectionBar, SelectionHeader } from "./session-selection";
@@ -1585,12 +1585,12 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     () => pendingPermissionTotal(rawState.entries),
     [rawState.entries],
   );
-  const pendingQuestionsButton = <PendingQuestionsButton scoped={!!folder} count={pendingQuestionCount} colors={colors} compact={compact}
+  const hasScope = !!folder || projectId !== null || epicKey !== null;
+  const pendingQuestionsButton = <PendingQuestionsButton scoped={hasScope} count={pendingQuestionCount} colors={colors} compact={compact}
     disabled={!hostOnline} onPress={() => { void questions.begin(); }} />;
   // Archives whose fence is still held stay checkable after their rows leave, a later review and a reload.
   const recovery = useArchiveRecovery(host.id, lifecycle, lifecycleChanged);
   const [archivingId, setArchivingId] = useState<string | null>(null);
-  const [bulkOpen, setBulkOpen] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   // The notice's Review archive in whichever tray shows it; closing the sheet returns focus there.
   const reviewArchiveRef = useRef<View | null>(null);
@@ -1601,7 +1601,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const noticesButton = useRef<View | null>(null);
   const noticesHide = useRef<View | null>(null);
   const slimNoticesHide = useRef<View | null>(null);
-  useEffect(() => { setBulkOpen(false); setRecoveryOpen(false); }, [host.id]);
+  useEffect(() => { setRecoveryOpen(false); }, [host.id]);
   const preferences = organization?.state.status === "ready" ? organization.state.values : DEFAULT_ORGANIZATION_SETTINGS;
   const shortcut = view.shortcut ?? null;
   const { layout: sessionLayout, grouping } = sessionPresentation(view, preferences);
@@ -2427,7 +2427,10 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   useLayoutEffect(() => { renderedRef.current = { entries: state.entries, view }; });
   const shown = useMemo(() => resultMode ? results : visibleSessions(filtered), [resultMode, results, filtered]);
   const bulkScopeIds = useMemo(() => shown.filter((entry) => entry.archivedAt === null).map((entry) => entry.id), [shown]);
-  const bulkSelection = useArchiveSelection(viewScope, bulkScopeIds, folder ? inFolder : undefined);
+  const selectionScope = JSON.stringify([host.id, viewScope, folder?.project?.id, projectId, epicKey]);
+  const bulkSelection = useArchiveSelection(selectionScope, bulkScopeIds, hasScope ? scoped : undefined);
+  const bulkReview = useBulkArchiveReview(selectionScope, bulkSelection.selected, lifecycle);
+  const bulkOpen = bulkReview.open;
   const ops = useSessionOperations({ hostId: host.id, online: hostOnline, colors, compact, entries: availability.entries, opened,
     newLead: onNewLead ? (source, revision) => onNewLead({ entry: source, summary: revision }) : "New lead is not offered on this screen; start it from the session switcher.",
     onOpenTakeover: (outcome) => { const result = openTakeoverSuccessor({ outcome, serverId: host.id, navigation }); if (!result.ok) toast.error(result.message); return result; },
@@ -3659,16 +3662,16 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         takeover={{ unavailable: ops.takeover(selectedSeats).unavailable, onPress: ops.takeover(selectedSeats).start }}
         auto={{ unavailable: ops.takeover(selectedSeats).auto, onPress: ops.takeover(selectedSeats).choose }}
         archive={{ unavailable: !canStart ? "Archive waits for the host and any running archive." : bulkOpen ? "The archive review is open." : includeArchived ? "Leave Archived to archive sessions." : null,
-          onPress: () => { if (!canStart || bulkOpen || !bulkSelection.selected.length) return; lifecycle.clear(); setBulkOpen(true); void lifecycle.prepare("archive", "filtered", [...bulkSelection.selected], true); } }} /> : null}
+          onPress: () => { if (canStart) bulkReview.begin(); } }} /> : null}
       {ops.layer}
       {optionMenuLayer}
       {detailsLayer}
       {quickChooserLayer}
-      {bulkOpen ? <BulkArchiveDialog lifecycle={lifecycle} root={rootRef} anchor={bulkReviewRef} rootSize={rootSize} colors={colors} compact={compact}
+      {bulkOpen ? <BulkArchiveDialog lifecycle={bulkReview.lifecycle} root={rootRef} anchor={bulkReviewRef} rootSize={rootSize} colors={colors} compact={compact}
         onClose={(archived) => {
           // Archived sessions leave the frozen selection; a blocked one stays for the batch's follow-ups.
           bulkSelection.remove(archived);
-          bulkReturnFocusRef.current = true; setBulkOpen(false);
+          bulkReturnFocusRef.current = true; bulkReview.close();
         }}
         onFinished={(summary) => toast.show(summary)} /> : null}
       {questions.open ? <SessionQuestionsSheet questions={questions} colors={colors} /> : null}

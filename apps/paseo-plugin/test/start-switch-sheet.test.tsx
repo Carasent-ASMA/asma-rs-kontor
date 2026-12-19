@@ -47,6 +47,7 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   useState: <T,>(initial: T | (() => T)) => model.useState(initial),
   useRef: <T,>(initial: T) => model.useState(() => ({ current: initial }))[0],
   useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => model.useEffect(effect, deps),
+  useLayoutEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => model.useEffect(effect, deps),
   useCallback: <T,>(callback: T) => callback,
   useMemo: <T,>(factory: () => T) => factory(),
   useContext: () => undefined,
@@ -570,6 +571,36 @@ describe("Start or switch sheet", () => {
     (swipe.props.onArchive as () => void)(); await settle(); s.render();
     expect(rpc.preview).toHaveBeenCalledTimes(2); expect(rpc.execute).not.toHaveBeenCalled();
     expect(familyDialog(s.tree)?.props.entry).toMatchObject({ id: "agent-a" });
+  });
+  function linkedFolder() {
+    const root = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS,
+      projectLibrary: { hostId: "host-a", selected: root.id, projects: [root], roots: [], ignored: [] } };
+    const linked = { id: "linked", projectRootPath: root.path, hostId: "host-a" };
+    model.workspaces = [linked];
+    return linked;
+  }
+  it.each([true, false])("retires a parent archive choice when its linked workspace leaves (preview pending %s)", async pending => {
+    const linked = linkedFolder();
+    const rpc = archiveFixture(vi.fn(), parentPreview());
+    let finish!: () => void;
+    const preview = rpc.preview.getMockImplementation()!;
+    if (pending) rpc.preview.mockImplementationOnce(async () => { await new Promise<void>(resolve => { finish = resolve; }); return preview(); });
+    const s = sheet({ sidebar: true, directory: complete([prompted("agent-a", NOW, { cwd: "/external", workspaceId: linked.id })]) });
+    await settle(); s.render();
+    press(archiveItem(s)); await settle(); s.render();
+    const old = familyDialog(s.tree);
+    expect(!!old).toBe(!pending);
+    model.workspaces = []; s.render();
+    expect(familyDialog(s.tree)).toBeUndefined();
+    model.workspaces = [linked]; s.render();
+    if (pending) finish();
+    await settle(); s.render();
+    expect(familyDialog(s.tree)).toBeUndefined();
+    if (old) (old.props.onArchive as (review: unknown) => void)(await preview());
+    s.render();
+    expect(s.tree.some(node => node.type === BulkArchiveDialog)).toBe(false);
+    expect(rpc.execute).not.toHaveBeenCalled();
   });
   it("a deliberate swipe on a session without children takes the existing single archive unchanged", async () => {
     const rpc = archiveFixture(), s = sheet({ compact: true });
@@ -1130,6 +1161,26 @@ describe("Start or switch sheet", () => {
       folderId: project.id, query: "rose", membership: action === "archived" ? "archived" : "sessions",
       status: action === "archived" ? "all" : action === "provider_blocked" ? "provider_blocked" : "activity",
     });
+  });
+
+  it.each([true, false])("revokes an open folder archive review on workspace departure (sidebar %s)", async sidebar => {
+    const linked = linkedFolder();
+    const rpc = archiveFixture();
+    const s = sheet({ sidebar, directory: complete([prompted("agent-a", NOW, { cwd: "/external", workspaceId: linked.id })]) });
+    await settle(); s.render();
+    const row = s.tree.find(node => node.type === DenseSessionRow)!;
+    (row.props.onSelectStart as () => void)(); s.render();
+    const bar = () => s.tree.find(node => node.type === SelectionBar)!.props as Parameters<typeof SelectionBar>[0];
+    expect(bar().count).toBe(1); bar().archive.onPress(); await settle(); s.render();
+    const dialog = () => s.tree.find(node => node.type === BulkArchiveDialog);
+    const old = dialog()!.props as Parameters<typeof BulkArchiveDialog>[0];
+    expect(old.lifecycle.review?.rows.map(row => row.id)).toEqual(["agent-a"]);
+    model.workspaces = []; s.render();
+    expect(dialog()).toBeUndefined();
+    model.workspaces = [linked]; s.render(); await settle(); s.render();
+    expect(dialog()).toBeUndefined(); expect(bar().count).toBe(0);
+    await old.lifecycle.run();
+    expect(rpc.execute).not.toHaveBeenCalled();
   });
 
   it.each([true, false])("includes native project workspaces outside the folder (sidebar %s)", async sidebar => {

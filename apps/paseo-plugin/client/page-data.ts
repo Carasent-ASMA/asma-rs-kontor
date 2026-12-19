@@ -92,7 +92,7 @@ export function nativeSummary(entries: readonly DirectoryEntry[]) {
     errors: entries.filter((entry) => entry.status === "error").length };
 }
 /** The current host's scoped directory, in its native order. Only the project ID establishes membership. */
-export function nativeProjects(entries: readonly DirectoryEntry[], labelsComplete: boolean) {
+export function nativeProjects(entries: readonly DirectoryEntry[]) {
   const groups = new Map<string, DirectoryEntry[]>();
   let unresolved = 0, archived = 0;
   for (const entry of entries) {
@@ -110,7 +110,7 @@ export function nativeProjects(entries: readonly DirectoryEntry[], labelsComplet
     return { projectId, name, sessions: nativeSummary(group),
       initializing: group.filter(entry => entry.status === "initializing").length,
       missingWorkspace: group.filter(entry => !entry.workspaceId?.trim()).length,
-      unlinked: labelsComplete ? group.filter(entry => confirmedEpic(entry) === null).length : null };
+      finished: group.filter(entry => entry.attentionReason === "finished" && hasSessionAttention(entry)).length };
   });
   for (const row of rows) if (names.get(row.name)! > 1) row.name += ` · ${row.projectId}`;
   return { rows, unresolved, archived };

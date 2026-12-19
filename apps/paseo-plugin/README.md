@@ -1877,8 +1877,16 @@ dependency navigation, centre-selected and the wave-list alternate are available
 Graph controls: − / + zoom, 100% Reset, Fit graph, and Fit as wave list. Pinch is not implemented; device, keyboard, text-scale and runtime qualification remains open.
 
 The all-projects Overview starts with session input, an Inbox shortcut, recorded
-decisions and delivery evidence. The epic portfolio opens on request in groups
-of eight. A scoped Overview goes straight to the portfolio.
+decisions and delivery evidence. **Sessions by project** groups the current
+host’s non-archived sessions by Paseo project ID, including linked workspaces
+and sessions without a tracker link. A finished turn means the worker replied.
+Delivery verification is separate. Choose **Sessions** on a project row to
+open its sessions. **Back** restores the expanded list. The epic portfolio
+opens on request in groups of eight and opens automatically in a scoped view.
+
+Searching within a project can hide selected sessions. If a selected session
+leaves that project before archive confirmation, review the remaining selection
+again. Confirmed operations keep their progress and recovery controls.
 
 On a host with a configured Tokenomics root, Overview reads the local PR desk
 through `pr-desk.read` once per minute while mounted. The server accepts no

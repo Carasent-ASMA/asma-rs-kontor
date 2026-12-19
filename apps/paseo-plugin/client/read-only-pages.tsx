@@ -30,6 +30,7 @@ type PageProps = {
   /** What kontor.status observed on this host; unknown when absent. */
   kontord?: string;
   onSource: (id: string) => void; onOpen: (entry: DirectoryEntry) => void; onTab: (tab: Destination) => void;
+  initialProjectLimit?: number; onProjectLimit?: (limit: number) => void;
   onProjectSessions?: (projectId: string) => void;
   onEpicTab: (tab: "Plan" | "Board" | "Graph" | "Sessions", epicKey: string | null, sourceId: string | null) => void;
   onGraph?: () => void; onCopy?: (text: string, what: string) => void; planView?: PlanView; onPlanView?: (view: PlanView) => void;

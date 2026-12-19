@@ -19,13 +19,13 @@ describe("read-only navigation and data truth", () => {
       sessionEntry("blank-id", { projectKey: " " }),
       sessionEntry("archived", { projectKey: "archived", archivedAt: "2026-11-08T08:00:00Z", needsInput: true }),
     ];
-    expect(nativeProjects(entries, true)).toMatchObject({ unresolved: 2, archived: 1, rows: [
-      { projectId: "one", missingWorkspace: 1, unlinked: 3, sessions: { total: 3, running: 1, closed: 1, errors: 1, needsInput: 1, attention: 1 } },
-      { projectId: "two", missingWorkspace: 0, unlinked: 0, sessions: { total: 1, idle: 1 } },
+    expect(nativeProjects(entries)).toMatchObject({ unresolved: 2, archived: 1, rows: [
+      { projectId: "one", missingWorkspace: 1, finished: 0, sessions: { total: 3, running: 1, closed: 1, errors: 1, needsInput: 1, attention: 1 } },
+      { projectId: "two", missingWorkspace: 0, sessions: { total: 1, idle: 1 } },
     ] });
     expect(portfolioRows(entries, [], true).map(row => row.epicKey)).toEqual(["ASMA-1"]);
-    const otherHost = nativeProjects([sessionEntry("other", { projectKey: "one", projectName: null })], false);
-    expect(otherHost.rows).toMatchObject([{ projectId: "one", name: "one", unlinked: null, sessions: { total: 1 } }]);
+    const otherHost = nativeProjects([sessionEntry("other", { projectKey: "one", projectName: null, requiresAttention: true, attentionReason: "finished" })]);
+    expect(otherHost.rows).toMatchObject([{ projectId: "one", name: "one", finished: 1, sessions: { total: 1 } }]);
   });
   it("filters existing attention observations and keeps Unknown decision coverage distinct from captured zero", () => {
     const entries = [sessionEntry("permission", { labels: { epic: "ASMA-1" }, attentionReason: "permission", requiresAttention: false }), sessionEntry("quiet", { labels: { epic: "ASMA-2" } })];

@@ -40,7 +40,7 @@ import { useOrganizationSettings } from "./use-organization-settings";
 import { useSessionDirectory } from "./use-session-directory";
 import { useStartSwitchArchive } from "./start-switch-archive";
 import { ARCHIVE_BATCH_LIMIT } from "../shared/session-lifecycle";
-import { BulkArchiveDialog, useArchiveSelection } from "./bulk-archive";
+import { BulkArchiveDialog, useArchiveSelection, useBulkArchiveReview } from "./bulk-archive";
 import { ArchiveChildrenDialog } from "./archive-children";
 import { SwipeToArchive } from "./swipe-archive";
 import type { LeadSource } from "./new-lead-source";
@@ -350,7 +350,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     if (create.state.status === "ready" && create.state.options.enabled && create.state.options.catalogProjectId?.startsWith(requested.id + ":"))
       startNew(null, requested.quick);
   }, [requested, project?.id, create.state, connected, canOpen]);
-  const archive = useStartSwitchArchive(hostId, directory, hostStatus === "online" && sameHost);
+  const archive = useStartSwitchArchive(hostId, directory, hostStatus === "online" && sameHost, folder);
   const clock = useClock();
   // Native scroll bodies give running marks no viewport observer, so measured row bounds gate their motion
   // the same way Sessions' FlatList viewability does; web keeps each mark's own observer. The host-scrolls
@@ -386,7 +386,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // Selection covers every known match, shown or not, and keeps its exact IDs when the state or search changes.
   const matches = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null).map((entry) => entry.id);
   const [detailsId, setDetailsId] = useState<string | null>(null);
-  const selection = useArchiveSelection(JSON.stringify([hostId, project?.id]), matches, folder ? entries : undefined);
+  const selectionScope = JSON.stringify([hostId, project?.id]);
+  const selection = useArchiveSelection(selectionScope, matches, folder ? entries : undefined);
+  const bulkReview = useBulkArchiveReview(selectionScope, selection.selected, archive.lifecycle);
   const lastProject = useRef(project?.id);
   useEffect(() => {
     if (lastProject.current === project?.id) return;
@@ -394,8 +396,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     cancelDelayedOpen(); setDetailsId(null); setRevealed(false); setQuery("");
     if (creation.current.open && !initialSource) leaveNew();
   }, [project?.id]);
-  // "run": Archive children too confirmed the review, so the dialog archives it on open.
-  const [bulkOpen, setBulkOpen] = useState<false | "review" | "run">(false);
+  // Archive children too already confirmed a branch independently of the multi-selection.
+  const [runFamily, setRunFamily] = useState(false);
+  const bulkOpen = bulkReview.open || runFamily;
   const ops = useSessionOperations({ hostId, online: hostStatus === "online", colors, compact, entries, opened,
     newLead: (source, revision) => startNew({ entry: source, summary: revision }), onOpenTakeover, onTakeoverStart: () => selection.clear() });
   const totals = useUsageTotals(ops.totals, hostId, rows,
@@ -408,8 +411,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     : new Set([...selection.selected, ...matches]).size > ARCHIVE_BATCH_LIMIT ? `More than ${ARCHIVE_BATCH_LIMIT} sessions: narrow the state or search, or select one by one.` : null;
   const select = (entry: DirectoryEntry) => { if (entry.archivedAt === null && !bulkOpen) selection.toggle(entry.id); };
   const archiveSelected = () => {
-    if (archive.disabled || !selection.selected.length) return;
-    archive.lifecycle.clear(); setBulkOpen("review"); void archive.lifecycle.prepare("archive", "filtered", [...selection.selected], true);
+    if (!archive.disabled && !runFamily) bulkReview.begin();
   };
   const chronological = status === "recent" || status === "activity";
   const layout = chronological ? "flat" : presentation.layout;
@@ -606,10 +608,10 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       entry={detailsEntry} colors={colors} clock={clock} opened={opened.get(detailsEntry.id) ?? null} totals={totals.get(detailsEntry.id) ?? null}
       stale={freshness !== "Live"} onClose={() => setDetailsId(null)} /> : null}
     {archive.family ? <ArchiveChildrenDialog entry={archive.family} lifecycle={archive.lifecycle} colors={colors} online={hostStatus === "online"} onClose={archive.closeFamily}
-      onArchive={(review) => { archive.confirmFamily(review); setBulkOpen("run"); }} /> : null}
-    {bulkOpen ? <BulkArchiveDialog lifecycle={archive.lifecycle} colors={colors} compact={compact} autoRun={bulkOpen === "run"} onFinished={(summary) => toast.show(summary)} onClose={(archived) => {
+      onArchive={(review) => { if (archive.confirmFamily(review)) setRunFamily(true); }} /> : null}
+    {bulkOpen ? <BulkArchiveDialog lifecycle={runFamily ? archive.lifecycle : bulkReview.lifecycle} colors={colors} compact={compact} autoRun={runFamily} onFinished={(summary) => toast.show(summary)} onClose={(archived) => {
       // Archived sessions leave the selection; a blocked one stays selected for another review.
-      selection.remove(archived); setBulkOpen(false);
+      selection.remove(archived); bulkReview.close(); setRunFamily(false);
     }} /> : null}
   </>;
   // The outer provider is the conservative fallback for every descendant the per-row gate does not wrap
