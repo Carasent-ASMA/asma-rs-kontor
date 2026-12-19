@@ -110,9 +110,10 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                     continue
                 state = dispatch._read_state(project, goal)
                 recovery = state.get("recovery") or {}
-                if state.get("phase") not in ("sending", "accepted", "resuming") or recovery.get(
-                    "watch"
-                ) != guidance._hash(request):
+                if (
+                    state.get("phase") not in ("sending", "accepted", "checking", "resuming")
+                    or recovery.get("watch") != guidance._hash(request)
+                ):
                     raise ValueError("Changed direct watch.")
                 try:
                     dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})

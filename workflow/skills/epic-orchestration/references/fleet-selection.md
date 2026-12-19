@@ -205,6 +205,13 @@ assignment. Keep required independent review and lifecycle holds.
   An exited process releases it. A scan can resume registered work but
   cannot create a placement, impersonate a parent or extend the window.
 
+An interrupted `checking` phase has no new send intent. Recompute the route
+and verify the current owner, placement, permissions, work and timeline
+before proceeding. The `resuming` phase records a possible send. Keep its
+original intent and wait for matching acceptance evidence. An empty queue
+or a missing acknowledgement cannot authorize another send. This applies
+to earlier records as well.
+
 Before a switch, reserve one message ID and separate digests for the
 original task, continuation and reconstructed provider prompt. Use the
 qualified runtime's handoff formatter. On Paseo 0.21.6 the formatter's

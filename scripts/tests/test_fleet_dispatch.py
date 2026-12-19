@@ -508,7 +508,7 @@ class Supervised(unittest.TestCase):
 
         def change(*args, **kwargs):
             save(*args, **kwargs)
-            if args[3] == "resuming":
+            if args[3] == "checking":
                 self.a["info"]["PendingPermissions"] = ["new decision"]
 
         with patch.object(d, "_save", change), self.assertRaises(ValueError):
@@ -520,6 +520,42 @@ class Supervised(unittest.TestCase):
         self.a["info"]["PendingPermissions"] = []
         self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
         self.assertEqual(len(self.sent), 1)
+
+    def test_owner_exit_during_final_checks_resumes_once(self):
+        self.start()
+        project = d.guidance._config(self.root)[0]
+        save = d._save
+
+        def stop(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] in ("checking", "resuming"):
+                raise SystemExit
+
+        with patch.object(d, "_save", stop), self.assertRaises(SystemExit):
+            self.deliver(supervise=True)
+        self.assertFalse(self.sent)
+        before = d._read_state(project, GOAL)
+        self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
+        self.assertEqual(d._read_state(project, GOAL), before)
+        self.assertEqual(before["phase"], "checking")
+        self.assertEqual(before["recovery"]["attempts"], [])
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_exit_after_send_boundary_never_reissues_an_unknown_message(self):
+        self.start()
+        save = d._save
+
+        def stop(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "resuming":
+                raise SystemExit
+
+        with patch.object(d, "_save", stop), self.assertRaises(SystemExit):
+            self.deliver(supervise=True)
+        self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
+        self.assertFalse(self.sent)
 
     def test_unknown_send_stays_reserved_and_late_reply_settles(self):
         self.start()
@@ -906,6 +942,26 @@ class NativeRecovery(unittest.TestCase):
         self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
         self.assertEqual(self.calls.count("switch"), 1)
 
+    def test_watcher_revalidates_after_preflight_process_exit(self):
+        self.start()
+        save = d._save
+
+        def stop(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] in ("checking", "resuming"):
+                raise SystemExit
+
+        with patch.object(d, "_save", stop), self.assertRaises(SystemExit):
+            self.scan()
+        self.assertEqual(self.calls, ["plan"])
+        self.grant = None
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(self.calls, ["plan"])
+        self.grant = DIGEST
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.scan(), [])
+        self.assertEqual(self.calls, ["plan", "plan", "switch", "proof"])
+
     def test_unacknowledged_switch_never_repeated_on_watcher_restart(self):
         self.start()
         self.failed = True
@@ -1045,7 +1101,7 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.start()
 
         def rename():
-            if d._read_state(self.project, GOAL)["phase"] == "resuming":
+            if d._read_state(self.project, GOAL)["phase"] == "checking":
                 self.project_name = "Moved"
 
         self.assertEqual(self.scan(rename)[0]["status"], "held")
@@ -1061,7 +1117,7 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.start()
 
         def revoke():
-            if d._read_state(self.project, GOAL)["phase"] == "resuming":
+            if d._read_state(self.project, GOAL)["phase"] == "checking":
                 raise ValueError("grant withdrawn")
 
         self.assertEqual(self.scan(revoke)[0]["status"], "held")

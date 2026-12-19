@@ -121,7 +121,7 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
     revision = state["revision"]
     state.update(phase=phase, revision=revision + 1)
     with guidance._history(project) as db:
-        if phase in {"placing", "sending", "resuming"}:
+        if phase in {"placing", "sending", "checking", "resuming"}:
             require(
                 not db.execute(
                     "SELECT 1 FROM pins JOIN results USING(assignment_id) WHERE goal_id=?",
@@ -131,7 +131,7 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
             )
         if phase == "sending" and watch:
             supervision.register(db, goal, watch)
-        if phase == "resuming":
+        if phase in {"checking", "resuming"}:
             require(
                 db.execute("SELECT goal FROM slots WHERE slot=?", (state["slot"],)).fetchone()
                 == (goal,),
@@ -528,8 +528,6 @@ def _supervise(
             message = rows[-2 if pool else -1]["text"]
             route, target = renew(reason, message)
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
-            # Compare with the last accepted input, excluding our unsent reservation.
-            observed = dict(recovery, attempts=list(previous))
 
             def recheck():
                 require(
@@ -547,8 +545,7 @@ def _supervise(
                 require(
                     latest["Status"] == info["Status"]
                     and guidance._hash(events) == before
-                    and _guard_work(place, attempt, latest, events, observed, pool)
-                    == (work, seq),
+                    and _guard_work(place, attempt, latest, events, recovery, pool) == (work, seq),
                     "New evidence appeared. Reconcile again.",
                 )
 
@@ -613,9 +610,10 @@ def _supervise(
                 route()
             except (OSError, TypeError, KeyError, ValueError):
                 return {**receipt, "status": "held", "reason": "native_switch_preflight"}
-        previous.append(record)
+        # The slow, read-only checks must survive process death without making
+        # an unsent proposal look like a lost transport acknowledgement.
         authorize()
-        _save(project, goal, state, "resuming")
+        _save(project, goal, state, "checking")
         try:
             authorize()
             recheck()
@@ -623,11 +621,12 @@ def _supervise(
             route()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
         except Exception:
-            # No native call has started. Release only our own reservation
-            # under the revision fence. A transport error below never does.
-            previous.pop()
             _save(project, goal, state, "accepted")
             raise
+        # Persist the intent immediately before the effect. From this point
+        # an interrupted call is ambiguous and may only be reconciled.
+        previous.append(record)
+        _save(project, goal, state, "resuming")
         pending_until = None
         try:
             if switching:
@@ -956,7 +955,7 @@ def _dispatch(
     if orphan is not None:
         guard()
         require(
-            state.get("phase") in ("sending", "accepted", "resuming")
+            state.get("phase") in ("sending", "accepted", "checking", "resuming")
             and (state.get("recovery") or {}).get("watch") == guidance._hash(watch),
             "No orphaned work.",
         )
@@ -1105,7 +1104,7 @@ def _dispatch(
             attempt = _effective(state)
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
             info, rows = _inspect(place, attempt, labels, title, owner)
-            if state["phase"] in ("sending", "accepted", "resuming"):
+            if state["phase"] in ("sending", "accepted", "checking", "resuming"):
                 return _supervise(
                     project,
                     fields,
