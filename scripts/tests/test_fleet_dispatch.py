@@ -817,6 +817,35 @@ class NativeRecovery(unittest.TestCase):
         self.assertEqual(self.calls, ["plan", "switch", "proof"])
         self.assertEqual(self.scan(), [])
 
+    def test_reconnect_before_reservation_revalidates_and_sends_once(self):
+        self.start()
+        original = d.continuation.native_switch
+        plans = []
+
+        def flaky(*args):
+            if args[-1] == "plan":
+                plans.append(args[-2]["switch"]["id"])
+                if len(plans) == 1:
+                    raise ValueError("provider metadata unavailable")
+            return original(*args)
+
+        with patch.object(d.continuation, "native_switch", flaky):
+            result = self.deliver(supervise=True)
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertEqual(len(plans), 2)
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+        self.assertEqual(result["recovery"]["attempts"][0]["accepted_id"], plans[1])
+
+    def test_failed_plan_rechecks_once_and_never_authorizes_a_send(self):
+        self.start()
+        with patch.object(d.continuation, "native_switch", side_effect=ValueError) as check:
+            self.assertEqual(self.deliver(supervise=True)["status"], "held")
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(self.scan()[0]["status"], "held")
+            self.assertEqual(check.call_count, 3)
+            self.assertTrue(all(c.args[-1] == "plan" for c in check.call_args_list))
+        self.assertFalse(d._read_state(self.project, GOAL)["recovery"]["attempts"])
+
     def test_missing_admission_preserves_switch_until_late_proof(self):
         self.start()
         self.unproven = True

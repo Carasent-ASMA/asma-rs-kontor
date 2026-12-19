@@ -416,6 +416,7 @@ def _supervise(
     recovery = state.get("recovery")
     title = fields["brief"].splitlines()[0]
     pending_until = None
+    rechecked = None
     while True:
         receipt = _observe(project, goal, state, info, rows, check, place, title)
         pool = None
@@ -585,6 +586,20 @@ def _supervise(
                 record["switch"]["intent"] = continuation.native_switch(
                     attempt, place, title, record, "plan"
                 )
+            except (OSError, ValueError):
+                # Planning is read-only. A transient local RPC failure must not
+                # strand the foreground caller. Start again with a fresh native
+                # observation and recheck every fence before reserving. A watcher
+                # already gets its next observation on the following tick.
+                if not single and rechecked != state["revision"] and _remaining(place, attempt) > 0:
+                    rechecked = state["revision"]
+                    authorize()
+                    info, rows = _inspect(place, attempt, labels, title, owner)
+                    continue
+                return {**receipt, "status": "held", "reason": "native_switch_preflight"}
+            except (TypeError, KeyError):
+                return {**receipt, "status": "held", "reason": "native_switch_preflight"}
+            try:
                 require(
                     continuation.snapshot(place) == (recovery["checkout"], work), "Work changed."
                 )
