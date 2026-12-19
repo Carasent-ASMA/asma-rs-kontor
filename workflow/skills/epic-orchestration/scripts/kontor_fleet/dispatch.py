@@ -523,6 +523,8 @@ def _supervise(
             _save(project, goal, state, "accepted")
 
     while True:
+        if not observe and "initiator" in state:
+            authorize()
         receipt = _observe(state, info, rows, check, place, title, accept)
         pool = None
         if (
@@ -749,6 +751,12 @@ def _supervise(
             previous.append(record)
             _save(project, goal, state, "resuming")
             reserved = True
+            if "initiator" in state:
+                # Last gate before release to the native transport.
+                authorize()
+                with guidance._history(project, wait=False) as db:
+                    _check_pending(db, goal, state["slot"], state)
+                require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
         pending_until = None
         outcome = None
@@ -983,6 +991,18 @@ def dispatch(
         return receipt
 
 
+def _check_pending(db, goal, slot, state):
+    require(
+        db.execute(
+            """SELECT 1 FROM dispatch JOIN slots USING(goal)
+               WHERE goal=? AND slot=? AND revision=? AND body=? AND NOT EXISTS
+               (SELECT 1 FROM pins JOIN results USING(assignment_id) WHERE goal_id=?)""",
+            (goal, slot, state["revision"], json.dumps(state, sort_keys=True), goal),
+        ).fetchone(),
+        "Assignment settled or reservation changed.",
+    )
+
+
 def _check_watch(db, goal, watch):
     require(
         db.execute(
@@ -1010,6 +1030,8 @@ def _dispatch(
     authorize=lambda: None,
     eligible=lambda: False,
     require_watch=False,
+    initiator: bytes | None = None,
+    reconcile_only=False,
 ) -> dict:
     """Deliver one assignment or reconcile the original native turn."""
     observe = lease is None
@@ -1126,6 +1148,32 @@ def _dispatch(
         sorted(excluded),
     ]
     state = _read_state(project, goal, observe)
+    # The original caller alone can reconcile a crashed child. An observer
+    # can recompute the scope from the public digest but cannot authorize it.
+    if initiator is not None:
+        require(
+            supervise and not owner and not watch and orphan is None and not require_watch,
+            "Foreground recovery cannot delegate.",
+        )
+        digest = hashlib.sha256(initiator).hexdigest()
+        if reconcile_only:
+            require(
+                state.get("initiator") == digest
+                and state.get("phase") in ("sending", "accepted", "checking", "resuming")
+                and state.get("revision", 0) > 0,
+                "No original work input to reconcile.",
+            )
+        else:
+            require(not state["revision"], "Only a new assignment can be protected.")
+            state["initiator"] = digest
+        authorize()
+    else:
+        require(
+            not reconcile_only and (observe or "initiator" not in state),
+            "Only the live initiating caller can recover this assignment.",
+        )
+    if "initiator" in state:
+        scope_fields.append(["kontor/initiator@1", state["initiator"], place["expires_at"]])
     # Older readers cannot honor required enrollment. Make them refuse this
     # scope even on rollback while a readiness probe is still outstanding.
     if state.get("watch_required") or (not state["revision"] and require_watch):
@@ -1324,6 +1372,8 @@ def _dispatch(
             while (
                 supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt)
             ):
+                if initiator is not None:
+                    authorize()
                 info, rows = _inspect(place, attempt, labels, title, owner)
             status = _probe(info, rows, check)
             if observe:
@@ -1382,9 +1432,17 @@ def _dispatch(
             _deadline(place)
             attempt["placement_expiry"] = place["expires_at"]
             _save(project, goal, state, "placing")
+            if initiator is not None:
+                authorize()
+                with guidance._history(project, wait=False) as db:
+                    _check_pending(db, goal, slot, state)
+                route_window = route["receipt"]["body"]["selected_validity"]
+                _deadline({"expires_at": route_window["valid_until"]})
             _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title, owner)
         while supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt):
+            if initiator is not None:
+                authorize()
             info, rows = _inspect(place, attempt, labels, title, owner)
         outcome = _probe(info, rows, check)
         attempt["agent_id"] = info["Id"]
@@ -1464,18 +1522,12 @@ def _dispatch(
                 if not require_watch:
                     require(eligible(), "Watch authorization changed.")
             check_inputs()
+            if initiator is not None:
+                authorize()
             with guidance._history(project, wait=False) as db:
                 if enrolled:
                     _check_watch(db, goal, watch)
-                require(
-                    db.execute(
-                        """SELECT 1 FROM dispatch JOIN slots USING(goal)
-                           WHERE goal=? AND slot=? AND revision=? AND body=? AND NOT EXISTS
-                           (SELECT 1 FROM pins JOIN results USING(assignment_id) WHERE goal_id=?)""",
-                        (goal, slot, state["revision"], json.dumps(state, sort_keys=True), goal),
-                    ).fetchone(),
-                    "Assignment settled or reservation changed.",
-                )
+                _check_pending(db, goal, slot, state)
             _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
             _deadline(place)
         except Exception:

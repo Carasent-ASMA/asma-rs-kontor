@@ -1,0 +1,152 @@
+"""One local Direct assignment under its original, live foreground caller."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import multiprocessing
+import os
+import signal
+import socket
+import sqlite3
+import stat
+from contextlib import closing
+from pathlib import Path
+
+from . import dispatch, guidance, supervision, watcher
+from .dispatch import require
+from .project import _digest, _read_local
+
+
+def _inputs(project, arguments):
+    pin, host, _, assignment, placement, _, _ = arguments
+    profile = project._profile()
+    require(
+        profile["source"] == "local"
+        and not os.environ.get("PASEO_AGENT_ID")
+        and not os.environ.get("PASEO_HOST"),
+        "Local foreground owner required.",
+    )
+    shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
+    require(
+        pin == project.selected() and _digest(_read_local(project.config, shared)) == pin.name,
+        "Local selection changed.",
+    )
+    place, placement_hash = guidance._json(placement)
+    dispatch._deadline(place)
+    ledger = guidance._state_file(project.identity, create=False)
+    info = ledger.stat()
+    try:
+        (project.state / "STOP").lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("Foreground dispatch stopped.")
+    return dict(
+        profile=profile,
+        assignment=guidance._json(assignment)[1],
+        placement=placement_hash,
+        host=hashlib.sha256(dispatch.direct._sources(pin, host)[-1]).hexdigest(),
+        ledger=ledger,
+        device=info.st_dev,
+        inode=info.st_ino,
+    )
+
+
+def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None):
+    def authorize():
+        require(inputs == _inputs(project, arguments), "Original inputs changed.")
+        held = os.fstat(fd)
+        lock = inputs["ledger"].parent / (guidance._hash(list(lease)) + ".lock")
+        require(
+            stat.S_ISREG(held.st_mode)
+            and held.st_nlink == 1
+            and held.st_uid == os.getuid()
+            and not held.st_mode & 0o077
+            and os.path.samestat(held, lock.lstat()),
+            "Assignment lease changed.",
+        )
+        if parent is not None:
+            require(
+                parent.pid == os.getppid() and parent.is_alive(),
+                "Initiating caller exited.",
+            )
+
+    authorize()
+    return dispatch._dispatch(
+        *arguments,
+        watcher.check_handoff,
+        lease=lease,
+        supervise=True,
+        authorize=authorize,
+        initiator=key,
+        reconcile_only=parent is None,
+    )
+
+
+def _worker(channel, *args):
+    """Receive a duplicate of the held lock only through the private socket."""
+    parent = multiprocessing.parent_process()
+    with channel:
+        ready, fds, _, _ = socket.recv_fds(channel, 1, 1)
+        require(
+            parent is not None and ready == b"+" and len(fds) == 1,
+            "No initiating owner.",
+        )
+        (fd,) = fds
+        try:
+            os.set_inheritable(fd, False)
+            try:
+                result = _deliver(fd, *args, parent=parent)
+            except (
+                ValueError,
+                KeyError,
+                OSError,
+                sqlite3.Error,
+                dispatch.direct.yaml.YAMLError,
+            ):
+                result = {"status": "held", "operation": "dispatch"}
+            channel.sendall(json.dumps(result).encode())
+        finally:
+            os.close(fd)
+
+
+def _protect(fd, *args):
+    # Spawn a fresh interpreter, including on platforms where forking with
+    # loaded native libraries is unsafe. No CLI flag or stored restart token
+    # gives a replacement process authority to keep working.
+    context = multiprocessing.get_context("spawn")
+    control, remote = socket.socketpair()
+    child = context.Process(target=_worker, args=(remote, *args))
+    with control, remote, closing(child):
+        child.start()
+        try:
+            remote.close()
+            socket.send_fds(control, [b"+"], [fd])
+            with control.makefile("rb") as stream:
+                data = stream.read()
+            child.join()
+        finally:
+            if child.is_alive():
+                child.terminate()
+                child.join()
+        if child.exitcode == 0 and data:
+            return json.loads(data)
+        # Explicit cancellation, normal refusal and loss of a response are
+        # never crash evidence. A transport may have outlived this child.
+        require(
+            not data and child.exitcode in (-signal.SIGKILL, -signal.SIGSEGV, -signal.SIGBUS),
+            "Dispatcher stopped without a recoverable crash.",
+        )
+        return dict(_deliver(fd, *args), dispatcher_exit=child.exitcode)
+
+
+def run(project, pin, host, binding, assignment, placement, unavailable, excluded):
+    """Hold the assignment lease through definitive exit and one reconciliation."""
+    fields = guidance._fields(assignment, guidance._ASSIGNMENT)
+    lease = project.identity, fields["goal_id"]
+    arguments = pin, host, binding, assignment, placement, unavailable, excluded
+    with supervision.lease(*lease) as fd:
+        require(fd is not None, "This assignment already has a supervisor.")
+        inputs = _inputs(project, arguments)
+        return _protect(fd, project, arguments, lease, inputs, os.urandom(32))

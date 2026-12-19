@@ -2763,6 +2763,25 @@ worktree. Use `resolve` before `dispatch` and supply the approved host mapping
 with `--host-file` if it lives outside the folder. Each portfolio remains
 responsible for its own allowed bindings and account rights.
 
+For a new local assignment, add `--guard-dispatch` to the standalone
+`dispatch` command to keep its original caller alive while a child runs
+the dispatcher. This mode requires Unix file descriptor passing. It
+cannot be combined with a parent agent, a remote host, `--label`,
+`--observe` or a historical pin. The caller retains the assignment lock.
+If its child dies from SIGKILL, SIGSEGV or SIGBUS after a work reservation,
+the caller reconciles the original session once. The receipt includes
+`dispatcher_exit` when that happens. Only a separately proven interruption
+can trigger a continuation. Silence or a lost receipt never triggers a resend.
+
+Terminate the initiating caller to cancel, or place `STOP` in the private
+project state directory to withhold subsequent guarded effects. A stop
+cannot undo an operation already released. An expired window, changed
+input, cancellation or the loss of the caller grants no successor rights.
+Use a separate `dispatch --observe` invocation with the original files for
+readback. Keep the compatible pack available through settlement. The
+invocation key is never stored, so neither restarting this command nor
+rolling back the pack transfers an outstanding assignment.
+
 An existing watcher can invoke `tick --label LABEL` for a tracked project
 after separate standing authorization, a stopped-job amendment via
 `authorize-recovery`, and readback. Supply the same label with

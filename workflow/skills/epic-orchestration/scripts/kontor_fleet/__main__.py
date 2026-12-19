@@ -45,6 +45,11 @@ def _commands() -> argparse.ArgumentParser:
     run.add_argument("--assignment", type=Path, required=True)
     run.add_argument("--placement", type=Path, required=True)
     run.add_argument("--observe", action="store_true")
+    run.add_argument(
+        "--guard-dispatch",
+        action="store_true",
+        help="Keep the initiating caller alive to recover a crashed local dispatcher.",
+    )
     run.add_argument("--pin", help="Read an earlier admission with --observe only.")
     finish.add_argument("--pin", help="Verify evidence for the original snapshot.")
     run.add_argument("--label", help="Require enrollment with this authorized watcher.")
@@ -53,6 +58,9 @@ def _commands() -> argparse.ArgumentParser:
 
 def run(args: argparse.Namespace):
     observe = getattr(args, "observe", False)
+    guarded = getattr(args, "guard_dispatch", False)
+    if guarded and (observe or args.label is not None or args.pin is not None):
+        raise ValueError("Foreground protection requires a new standalone assignment.")
     project = Project(args.config_dir, create_state=not observe)
     if args.action == "bind":
         if args.branch != "master" and not args.repository:
@@ -102,6 +110,21 @@ def run(args: argparse.Namespace):
             unavailable_accounts=unavailable,
             excluded_vendors=excluded,
         )
+
+    if guarded:
+        from .foreground import run as protect
+
+        result = protect(
+            project,
+            pin,
+            host,
+            args.binding_key,
+            args.assignment,
+            args.placement,
+            unavailable,
+            excluded,
+        )
+        return dict(result, snapshot=pin.name)
 
     def before_effect(selected, machine, route):
         if project.current() != selected or _identity(selected) != project.identity:

@@ -27,6 +27,13 @@ def registration(path: Path, binding: str) -> str | None:
 @contextmanager
 def owner(project: str, goal: str):
     """Process death releases the lease, without PID reuse or time-based takeover."""
+    with lease(project, goal) as fd:
+        yield fd is not None
+
+
+@contextmanager
+def lease(project: str, goal: str):
+    """Keep one open file description until its last foreground holder exits."""
     import fcntl
 
     root = guidance._state_file(project).parent
@@ -44,9 +51,9 @@ def owner(project: str, goal: str):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            yield False
+            yield None
         else:
-            yield True
+            yield fd
     finally:
         os.close(fd)
 
