@@ -1,4 +1,5 @@
-import { isFolderProject, projectForPath, readProjectHost, selectedProject } from "../shared/project-folders";
+import { useSessionFolder } from "./use-session-folder";
+import { isFolderProject, readProjectHost } from "../shared/project-folders";
 import { ProjectChip, ProjectPanel, type ProjectMode } from "./project-panel";
 import { Capacity } from "./ai-capacity";
 import type { TakeoverOutcome } from "../shared/session-lifecycle";
@@ -6,7 +7,7 @@ import { SummaryAttachmentHelp } from "./summary-attachments";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { getPaseoClient, useHosts, useRpc, useWorkspaces, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { getPaseoClient, useHosts, useRpc, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import { readCreateOptions, type CreateOptions, type CreateOutcome, type CreateScope } from "../shared/session-create";
 import { handOffOpen, withdrawHandOff, type HandOffTarget, type OpenSessionResult } from "./session-actions";
@@ -39,7 +40,7 @@ import { useOrganizationSettings } from "./use-organization-settings";
 import { useSessionDirectory } from "./use-session-directory";
 import { useStartSwitchArchive } from "./start-switch-archive";
 import { ARCHIVE_BATCH_LIMIT } from "../shared/session-lifecycle";
-import { BulkArchiveDialog, useArchiveSelection } from "./bulk-archive";
+import { BulkArchiveDialog, useArchiveSelection, useBulkArchiveReview } from "./bulk-archive";
 import { ArchiveChildrenDialog } from "./archive-children";
 import { SwipeToArchive } from "./swipe-archive";
 import type { LeadSource } from "./new-lead-source";
@@ -331,10 +332,11 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   }, [hostId, verifyHost, verifySidebar, hostStatus, check]);
   const hostMismatch = verifySidebar && installation !== hostId;
   const sameHost = !hostMismatch && (!library || library.hostId === hostId);
-  const project = sameHost ? selectedProject(library) : undefined;
+  const folder = useSessionFolder(hostId, sameHost ? library : undefined, library?.selected ?? undefined);
+  const project = folder?.project;
   const [panel, setPanel] = useState<ProjectMode | null>(null);
   const [requested, setRequested] = useState<{ id: string; quick: boolean } | null>(null);
-  const connected = hostStatus === "online" && sameHost && organization.state.status === "ready";
+  const connected = hostStatus === "online" && sameHost && (!folder || !!project) && organization.state.status === "ready";
   const create = useCreateOptions(connected, project ? { projectId: project.id } : initialScope);
   const newSession = (quick: boolean) => {
     if (!project && library?.projects.length) { setPanel(quick ? "chat" : "lead"); return; }
@@ -348,7 +350,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     if (create.state.status === "ready" && create.state.options.enabled && create.state.options.catalogProjectId?.startsWith(requested.id + ":"))
       startNew(null, requested.quick);
   }, [requested, project?.id, create.state, connected, canOpen]);
-  const archive = useStartSwitchArchive(hostId, directory, hostStatus === "online" && sameHost);
+  const archive = useStartSwitchArchive(hostId, directory, hostStatus === "online" && sameHost, folder);
   const clock = useClock();
   // Native scroll bodies give running marks no viewport observer, so measured row bounds gate their motion
   // the same way Sessions' FlatList viewability does; web keeps each mark's own observer. The host-scrolls
@@ -363,19 +365,8 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     // react-native's ScrollView type omits measureInWindow, but every mounted instance carries it.
     pulseGate.measure(pulseBody.current as MeasurableView | null);
   }, [nativeGated, nativeHostScrolls, pulseGate]);
-  // An isolated workspace can live outside every saved folder. Paseo owns its
-  // project root. A more specific shortcut at the session's own path still wins.
-  const workspaces = useWorkspaces({
-    hosts: [hostId],
-    where: w => !!project && !!library && !!w.projectRootPath &&
-      projectForPath(library.projects, w.projectRootPath)?.id === project.id,
-  });
-  const linked = new Set(workspaces.map(w => w.id));
   // Filter display only. Archive preflight still needs every child on the host.
-  const entries = project && library ? archive.directory.entries.filter(entry => {
-    const folder = projectForPath(library.projects, entry.cwd);
-    return folder ? folder.id === project.id : !!entry.workspaceId && linked.has(entry.workspaceId);
-  }) : archive.directory.entries;
+  const entries = folder ? archive.directory.entries.filter(folder.includes) : archive.directory.entries;
   const recentIds = recentRows(entries, recent.record).map((row) => row.entry.id);
   const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));
   const freshness = nativeFreshnessLabel({ hostStatus, status: directory.status, live: directory.live, source: directory.source, inventoryComplete: directory.inventoryComplete });
@@ -395,7 +386,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // Selection covers every known match, shown or not, and keeps its exact IDs when the state or search changes.
   const matches = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, true).rows.filter((entry) => entry.archivedAt === null).map((entry) => entry.id);
   const [detailsId, setDetailsId] = useState<string | null>(null);
-  const selection = useArchiveSelection(JSON.stringify([hostId, project?.id]), matches);
+  const selectionScope = JSON.stringify([hostId, project?.id]);
+  const selection = useArchiveSelection(selectionScope, matches, folder ? entries : undefined);
+  const bulkReview = useBulkArchiveReview(selectionScope, selection.selected, archive.lifecycle);
   const lastProject = useRef(project?.id);
   useEffect(() => {
     if (lastProject.current === project?.id) return;
@@ -403,8 +396,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     cancelDelayedOpen(); setDetailsId(null); setRevealed(false); setQuery("");
     if (creation.current.open && !initialSource) leaveNew();
   }, [project?.id]);
-  // "run": Archive children too confirmed the review, so the dialog archives it on open.
-  const [bulkOpen, setBulkOpen] = useState<false | "review" | "run">(false);
+  // Archive children too already confirmed a branch independently of the multi-selection.
+  const [runFamily, setRunFamily] = useState(false);
+  const bulkOpen = bulkReview.open || runFamily;
   const ops = useSessionOperations({ hostId, online: hostStatus === "online", colors, compact, entries, opened,
     newLead: (source, revision) => startNew({ entry: source, summary: revision }), onOpenTakeover, onTakeoverStart: () => selection.clear() });
   const totals = useUsageTotals(ops.totals, hostId, rows,
@@ -417,8 +411,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     : new Set([...selection.selected, ...matches]).size > ARCHIVE_BATCH_LIMIT ? `More than ${ARCHIVE_BATCH_LIMIT} sessions: narrow the state or search, or select one by one.` : null;
   const select = (entry: DirectoryEntry) => { if (entry.archivedAt === null && !bulkOpen) selection.toggle(entry.id); };
   const archiveSelected = () => {
-    if (archive.disabled || !selection.selected.length) return;
-    archive.lifecycle.clear(); setBulkOpen("review"); void archive.lifecycle.prepare("archive", "filtered", [...selection.selected], true);
+    if (!archive.disabled && !runFamily) bulkReview.begin();
   };
   const chronological = status === "recent" || status === "activity";
   const layout = chronological ? "flat" : presentation.layout;
@@ -432,9 +425,10 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // there the window height stands in. frameHeight guards the unmeasured {0,0} root.
   const boundHeight = frameHeight > 0 ? frameHeight : window.height;
   const dismiss = () => { creation.current.open = false; onClose(); };
-  const showView = (membership: SwitchView["membership"] = "sessions") => onShowView({ status: membership === "archived" ? "all" : status, query: query.trim(), membership });
+  const showView = (membership: SwitchView["membership"] = "sessions", next: StatusFilter = membership === "archived" ? "all" : status, search = query.trim()) =>
+    onShowView({ status: next, query: search, membership, ...(project ? { folderId: project.id } : {}) });
   // Provider blocked is answered by exact-ID refusal reads, which only Kontor's Sessions makes.
-  const choose = (next: StatusFilter) => { cancelDelayedOpen(); if (next === "provider_blocked") { onShowView({ status: next, query: query.trim(), membership: "sessions" }); return; } setStatus(next); setMore(false); setRevealed(false);
+  const choose = (next: StatusFilter) => { cancelDelayedOpen(); if (next === "provider_blocked") { showView("sessions", next); return; } setStatus(next); setMore(false); setRevealed(false);
     // ASMA-8851-D3: closing the grid takes focus to the chosen state, so More keeps no focus ring and focus is not lost with the grid.
     if (more) setTimeout(() => focusControl(chosen.current), 0); };
   const favorite = async (entry: DirectoryEntry) => {
@@ -551,7 +545,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {archive.pendingId ? <Text testID="kontor-switch-archiving" role="status" aria-busy accessibilityState={{ busy: true }} accessibilityLiveRegion="polite" style={muted}>
       {`Archiving ${entries.find((entry) => entry.id === archive.pendingId)?.title ?? "the session"}…`}</Text> : null}
     {archive.notice ? <Text testID="kontor-switch-archive-result" accessibilityRole={archive.notice.error ? "alert" : undefined} role={archive.notice.error ? undefined : "status"} accessibilityLiveRegion="polite" style={{ ...muted, color: archive.notice.error ? colors.statusWarning : colors.foreground }}>{archive.notice.message}</Text> : null}
-    {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => onShowView({ status: "all", query: "", membership: "sessions" })} /> : null}
+    {archive.notice?.review ? <Action small label="Open Sessions to review archive" colors={colors} onPress={() => showView("sessions", "all", "")} /> : null}
     {status === "recent" ? <DeviceNote colors={colors} help={COVERAGE} /> : null}
     {tree ? tree.map((item) => {
       if (item.kind === "empty") return null;
@@ -614,19 +608,20 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       entry={detailsEntry} colors={colors} clock={clock} opened={opened.get(detailsEntry.id) ?? null} totals={totals.get(detailsEntry.id) ?? null}
       stale={freshness !== "Live"} onClose={() => setDetailsId(null)} /> : null}
     {archive.family ? <ArchiveChildrenDialog entry={archive.family} lifecycle={archive.lifecycle} colors={colors} online={hostStatus === "online"} onClose={archive.closeFamily}
-      onArchive={(review) => { archive.confirmFamily(review); setBulkOpen("run"); }} /> : null}
-    {bulkOpen ? <BulkArchiveDialog lifecycle={archive.lifecycle} colors={colors} compact={compact} autoRun={bulkOpen === "run"} onFinished={(summary) => toast.show(summary)} onClose={(archived) => {
+      onArchive={(review) => { if (archive.confirmFamily(review)) setRunFamily(true); }} /> : null}
+    {bulkOpen ? <BulkArchiveDialog lifecycle={runFamily ? archive.lifecycle : bulkReview.lifecycle} colors={colors} compact={compact} autoRun={runFamily} onFinished={(summary) => toast.show(summary)} onClose={(archived) => {
       // Archived sessions leave the selection; a blocked one stays selected for another review.
-      selection.remove(archived); setBulkOpen(false);
+      selection.remove(archived); bulkReview.close(); setRunFamily(false);
     }} /> : null}
   </>;
   // The outer provider is the conservative fallback for every descendant the per-row gate does not wrap
   // (source-picker rows, mode bodies). On the web each mark observes its own viewport; on native an
   // unmeasured descendant is not known visible, so it stays static.
-  if (hostMismatch) {
+  if (hostMismatch || (folder && !project)) {
     return { label: "Kontor host", header: <View style={{ alignItems: "flex-end" }}>{newLead}</View>, footer: null, dismiss, body:
       <View style={{ gap: 8, padding: 10 }}>
         <Text style={{ color: colors.foregroundMuted }}>{pendingHost ? "Checking the Kontor host…" :
+          !hostMismatch ? (sameHost ? "Saved project unavailable on this host." : unavailable) :
           "Kontor can’t verify this sidebar on the active host. Open Kontor and choose the host in the header."}</Text>
         <Action label="Open Kontor" colors={colors} onPress={onOverview} />
         {!pendingHost ? <Action label="Retry" colors={colors} onPress={() => setCheck(n => n + 1)} /> : null}

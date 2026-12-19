@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/react-native";
 import { ARCHIVE_BATCH_LIMIT, archiveSummary, unresolvedArchive, type LifecycleRow } from "../shared/session-lifecycle";
@@ -19,8 +19,12 @@ const progress = (rows: readonly LifecycleRow[]) => { const sent = rows.filter((
  * The exact session IDs chosen on one host. A change of filters never adds or drops one: `hidden` counts the selected
  * sessions the current view no longer shows. Only a shown session can be added; any selected one can be removed.
  */
-export function useArchiveSelection(hostId: string, shown: readonly string[]) {
-  const [selecting, setSelecting] = useState(false), [selected, setSelected] = useState<string[]>([]);
+export function useArchiveSelection(hostId: string, shown: readonly string[], scopeEntries?: readonly { id: string }[]) {
+  const [selecting, setSelecting] = useState(false), [chosen, setSelected] = useState<string[]>([]);
+  // Search and status can hide a chosen row. Leaving the project or epic drops it immediately,
+  // including from the next preview, even if the workspace later returns.
+  const selected = scopeEntries ? chosen.filter(id => scopeEntries.some(entry => entry.id === id)) : chosen;
+  useEffect(() => { if (selected.length !== chosen.length) setSelected(selected); }, [chosen, selected]);
   useEffect(() => { setSelecting(false); setSelected([]); }, [hostId]);
   const toggle = (id: string) => {
     if (!shown.includes(id) && !selected.includes(id)) return;
@@ -32,6 +36,46 @@ export function useArchiveSelection(hostId: string, shown: readonly string[]) {
   return { selecting, selected, hidden: selected.filter((id) => !shown.includes(id)).length, toggle, selectAll, selectShown: () => selectAll(shown),
     remove: (ids: readonly string[]) => setSelected((current) => current.filter((id) => !ids.includes(id))),
     clear: () => { setSelecting(false); setSelected([]); }, start: () => setSelecting(true) };
+}
+
+/** Bind confirmation to the original selection, including while the host preview is pending. Search can
+ * hide these IDs. Explicitly adding a managed child still uses the complete host preflight. */
+export function useBulkArchiveReview(scope: string, selected: readonly string[], lifecycle: Lifecycle) {
+  const [request, setRequest] = useState<{ scope: string; ids: readonly string[] } | null>(null);
+  const departed = request && (request.scope !== scope || request.ids.some(id => !selected.includes(id)));
+  // Once confirmed, the batch owns its progress and any uncertain results, even if a row disappears.
+  const revoked = !!departed && !lifecycle.batch;
+  const open = !!request && !revoked;
+  const current = useRef<{ request: typeof request; review: Lifecycle["review"] } | null>(null);
+  const ownsReview = () => current.current?.request === request && current.current.review === lifecycle.review;
+  useLayoutEffect(() => {
+    if (revoked) setRequest(null);
+    current.current = open && lifecycle.review && !lifecycle.busy && !lifecycle.running ? { request, review: lifecycle.review } : null;
+    return () => { current.current = null; };
+  }, [request, revoked, open, lifecycle.busy, lifecycle.running, lifecycle.review]);
+  const close = () => { current.current = null; setRequest(null); };
+  const begin = () => {
+    if (open || !selected.length || lifecycle.busy || lifecycle.running) return;
+    lifecycle.clear(); setRequest({ scope, ids: selected });
+    void lifecycle.prepare("archive", "filtered", [...selected], true);
+  };
+  // A queued press must still own the exact preview, even after the same IDs return or are reviewed again.
+  const guarded: Lifecycle = {
+    ...lifecycle,
+    run: async () => {
+      if (!ownsReview() || lifecycle.batch) return null;
+      current.current = null;
+      return lifecycle.run();
+    },
+    prepare: async (action, filter, ids) => {
+      if (!request || !ownsReview()) return null;
+      const original = request.ids.filter(id => ids.includes(id));
+      if (request.scope !== scope || original.some(id => !selected.includes(id))) { close(); return null; }
+      current.current = null; lifecycle.clear(); setRequest({ scope, ids: original });
+      return lifecycle.prepare(action, filter, ids, true);
+    },
+  };
+  return { begin, close, open, lifecycle: guarded };
 }
 
 /**

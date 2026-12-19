@@ -79,6 +79,22 @@ describe("DenseSessionRow", () => {
     expect(onPress).not.toHaveBeenCalled();
   });
 
+  it.each(["idle", "closed"] as const)("distinguishes an unread finished turn from a question on %s sessions", status => {
+    const { body, state, tree } = row(undefined, undefined, undefined, { status, requiresAttention: true, attentionReason: "finished" });
+    expect(state.props.accessibilityLabel).toBe("Turn finished: Route review");
+    expect(body.props.accessibilityLabel).toContain("Turn finished");
+    expect(text(byTestId(tree, "session-row-origin"))).toContain("Turn finished");
+  });
+
+  it("never announces a finished turn over a live state, a permission request or a cleared notice", () => {
+    const finished = { requiresAttention: true, attentionReason: "finished" as const };
+    for (const patch of [{ status: "running" as const }, { status: "error" as const }, { needsInput: true }, { requiresAttention: false }]) {
+      const { state, body } = row(undefined, undefined, undefined, { ...finished, ...patch });
+      expect(state.props.accessibilityLabel).not.toContain("Turn finished");
+      expect(body.props.accessibilityLabel).not.toContain("Turn finished");
+    }
+  });
+
   it("shows reported background work on the row note and keeps it spoken", () => {
     const running = row(undefined, undefined, undefined, { backgroundWork: { count: 2, runningCount: 1 } });
     expect(text(byTestId(running.tree, "session-row-note"))).toBe("2 background tasks · 1 running");

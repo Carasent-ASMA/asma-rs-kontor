@@ -26,7 +26,8 @@ export function pendingPermissionTotal(entries: readonly { readonly archivedAt: 
 }
 
 /** The operator-facing action, visible only while the native directory reports pending work. */
-export function PendingQuestionsButton({ count, colors, compact, disabled = false, onPress }: {
+export function PendingQuestionsButton({ count, colors, compact, disabled = false, scoped = false, onPress }: {
+  readonly scoped?: boolean;
   readonly count: number;
   readonly colors: Colors;
   readonly compact: boolean;
@@ -36,8 +37,9 @@ export function PendingQuestionsButton({ count, colors, compact, disabled = fals
   if (count <= 0) {
     return null;
   }
-  return <Action label={`Accept ${count}`} accessibilityLabel={`Accept ${count} pending permission ${count === 1 ? "request" : "requests"}`}
-    help="Reviews every pending request before answering any" icon="Check" small={!compact} colors={colors} disabled={disabled} onPress={onPress} />;
+  const label = scoped ? `Review ${count} on host` : `Accept ${count}`;
+  return <Action label={label} accessibilityLabel={`${scoped ? "Review" : "Accept"} ${count} pending permission ${count === 1 ? "request" : "requests"}${scoped ? " across this host" : ""}`}
+    help="Reviews every pending request on this host before answering any" icon="Check" small={!compact} colors={colors} disabled={disabled} onPress={onPress} />;
 }
 
 type ResultMap = Readonly<Record<string, SessionQuestionResult>>;

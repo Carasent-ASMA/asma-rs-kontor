@@ -4,7 +4,7 @@ import { sourceReadPending, type SourceRead } from "../shared/read-sources";
 import type { WorkCatalogRead } from "../shared/work-catalog";
 import { WorkCatalogStatus } from "./catalog-status";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
-import { confirmedEpic, inboxEntries, recordedDecisions, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
+import { confirmedEpic, inboxEntries, recordedDecisions, nativeProjects, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
 import { inventoryReadLabel } from "./native-freshness";
 import { SourceDetails } from "./source-details";
 import { Action, Copy, Disclosure, type Colors } from "./page-controls";
@@ -19,6 +19,8 @@ type Props = {
   reads: Readonly<Record<string, SourceRead>>; query: string; setQuery: (query: string) => void;
   sourceError?: string | null; catalog?: WorkCatalogRead | null; kontord?: string;
   onSource: (id: string) => void; onEpicTab: (tab: EpicTab, epicKey: string | null, sourceId: string | null) => void;
+  initialProjectLimit?: number; onProjectLimit?: (limit: number) => void;
+  onProjectSessions?: (projectId: string) => void;
 };
 const FILTERS: readonly PortfolioFilter[] = ["all", "active", "review", "decisions", "completed", "delivered"];
 const day = (value: string) => value.split(" / ").map((part) => part.slice(0, 10)).join(" / ");
@@ -52,6 +54,46 @@ function inventoryCue(directory: DirectoryState): string | null {
   if (directory.lastUpdatedAt === null) return directory.source === "unavailable" ? "inventory unavailable" : "inventory not read yet";
   if (directory.inventoryComplete === true) return null;
   return `${directory.inventoryComplete === false ? "partial inventory" : "inventory completeness Unknown"} · read ${readTime(directory.lastUpdatedAt)}`;
+}
+
+/** Session membership on this host is independent of the Jira portfolio and its filters. */
+function ProjectSessions({ entries, directory, epicScoped, colors, compact, onProjectSessions, initialProjectLimit, onProjectLimit }: Props) {
+  const [limit, setLimit] = useState(initialProjectLimit ?? 3);
+  const labels = directory.labelsComplete === true;
+  const { rows, unresolved, archived } = nativeProjects(entries);
+  const source = directory.source === "catalog-snapshot" ? "snapshot" : directory.source === "catalog" ? "catalog" : null;
+  const freshness = directory.status === "error" || directory.source === "unavailable" ? "unavailable"
+    : directory.status === "idle" || directory.status === "loading" ? "reading"
+    : directory.status === "stale" || directory.staleReason || directory.error || (!source && !directory.live) ? "stale" : null;
+  const coverage = inventoryCue(directory);
+  const unknown = coverage || freshness || unresolved || (epicScoped && !labels);
+  const cue = [rows.length ? `${count(rows.length, "project")} observed` : unknown ? "Project count unknown" : "No project sessions in this read",
+    source, freshness, coverage ?? `read ${readTime(directory.lastUpdatedAt!)}`,
+    labels ? null : epicScoped ? "partial scope · labels unavailable" : "labels unavailable",
+    unresolved ? `${unresolved} without project ID` : null, archived ? `${archived} archived excluded` : null];
+  return <View testID="overview-projects" style={{ gap: 5 }}>
+    <View style={{ flexDirection: "row", alignItems: "baseline", flexWrap: "wrap", gap: 6 }}>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>Sessions by project</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18, flexShrink: 1 }}>{cue.filter(Boolean).join(" · ")}</Text>
+    </View>
+    {rows.length ? <View style={{ borderRadius: 10, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
+      {rows.slice(0, limit).map(({ projectId, name, sessions: s, initializing, missingWorkspace, finished }, index) => {
+        const attention = s.attention - finished;
+        const detail = [count(s.total, "session"), s.running && `${s.running} running`, initializing && `${initializing} initializing`,
+          s.needsInput && `${s.needsInput} awaiting input`, attention && `${attention} attention`, s.errors && count(s.errors, "error"),
+          s.idle && `${s.idle} idle`, s.closed && `${s.closed} closed`, finished && `${count(finished, "turn")} finished`,
+          missingWorkspace && `${missingWorkspace} without workspace ID`].filter(Boolean).join(" · ");
+        return <View key={projectId} style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 7, borderTopWidth: index ? 1 : 0, borderColor: colors.border }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{name}</Text>
+            <Copy small muted colors={colors}>{detail}</Copy>
+          </View>
+          {onProjectSessions ? <Action small={!compact} label="Sessions" accessibilityLabel={`Open project sessions for ${name}`} colors={colors} onPress={() => onProjectSessions(projectId)} /> : null}
+        </View>;
+      })}
+    </View> : null}
+    {rows.length > limit ? <Action small={!compact} label={`Show more projects · ${rows.length - limit} remaining`} colors={colors} onPress={() => { setLimit(limit + 12); onProjectLimit?.(limit + 12); }} /> : null}
+  </View>;
 }
 
 /** The prototype portfolio: six summary filters and one compact row per epic, within a readable width. */
@@ -120,14 +162,16 @@ export function OverviewPage(props: Props) {
         <Action small label={`Decisions · ${decisions.open === null ? "Not captured" : decisions.open + (decisions.complete ? "" : "+")}`} accessibilityLabel="Open decisions" colors={colors} onPress={() => props.onTab("Decisions")} />
         <Action small label="Delivery evidence" colors={colors} onPress={() => props.onTab("Delivery")} />
       </View>
-      {props.desk}
+    </> : null}
+    <ProjectSessions {...props} />
+    {!props.scoped ? props.desk : null}
+    {!props.scoped ?
       <Pressable accessibilityRole="button" accessibilityLabel="Epic portfolio" accessibilityState={{ expanded: !!portfolioOpen }}
         aria-expanded={!!portfolioOpen} onPress={() => props.setQuery(portfolioOpen ? "" : "all")}
         style={{ borderTopWidth: 1, borderColor: colors.border, paddingVertical: 12, minHeight: 50, gap: 4 }}>
         <Text style={{ color: colors.foreground, fontSize: 16, fontWeight: "600" }}>{portfolioOpen ? "▾" : "▸"} Epic portfolio</Text>
         <Copy small muted colors={colors}>{labelsComplete ? `${rows.length} epics · ${matching("active")} with running sessions · ${matching("review")} with session alerts` : "Epic attribution incomplete"} · {jiraLabel}</Copy>
-      </Pressable>
-    </> : null}
+      </Pressable> : null}
     {portfolioOpen ? <>
     <View accessibilityLabel="Portfolio filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
       {tiles.map(([key, label, value, help, qualifier]) => <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: filter === key }} aria-pressed={filter === key} accessibilityLabel={`${label}: ${value}. ${help}`} onPress={() => props.setQuery(key === "all" && props.scoped ? "" : key)}

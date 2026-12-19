@@ -135,7 +135,7 @@ import { RecentFooter, recentEmptyMessage } from "./recent-visits";
 import { MobileQuickChooser } from "./mobile-quick-chooser";
 import { useSessionLifecycle, type SessionRetirementRead } from "./use-session-lifecycle";
 import { SessionRetirementConflict, SessionRetirementDetails, retirementDispositionLabel } from "./session-lifecycle-view";
-import { ArchiveRowFeedback, archiveFeedbackShown, BulkArchiveDialog, BulkArchiveToolbar, useArchiveSelection } from "./bulk-archive";
+import { ArchiveRowFeedback, archiveFeedbackShown, BulkArchiveDialog, BulkArchiveToolbar, useArchiveSelection, useBulkArchiveReview } from "./bulk-archive";
 import type { LeadSource } from "./new-lead-source";
 import { useSessionOperations } from "./session-operations";
 import { SelectionBar, SelectionHeader } from "./session-selection";
@@ -1504,6 +1504,7 @@ function Banner({
 }
 
 type SessionsScreenProps = PluginScreenProps & {
+  folder?: import("./use-session-folder").SessionFolder;
   directory?: ReturnType<typeof useSessionDirectory>;
   /** Opens New lead with a source and its saved revision pinned; absent where this screen has no New lead. */
   onNewLead?: (source: LeadSource) => void;
@@ -1532,7 +1533,7 @@ type SessionsScreenProps = PluginScreenProps & {
   planSources?: Readonly<Record<string, readonly string[]>>;
   onEpicTab?: (tab: "Plan" | "Board" | "Graph", epicKey: string, sourceId: string | null) => void;
 };
-export function SessionsScreen({ host, layout, navigation, theme, directory, organization, projectId = null, onIncludeArchived, workspaces, projects, workspaceNote, epicKey = null, viewScope = host.id, scopeLabel = null, onClearScope, planSources, onEpicTab, planMappings, workstreamRegistry, workstreamSources = [], workstreamReads = {}, workstreamNote, responsibility = null, retirement, onNewLead }: SessionsScreenProps) {
+export function SessionsScreen({ host, layout, navigation, theme, directory, organization, folder, projectId = null, onIncludeArchived, workspaces, projects, workspaceNote, epicKey = null, viewScope = host.id, scopeLabel = null, onClearScope, planSources, onEpicTab, planMappings, workstreamRegistry, workstreamSources = [], workstreamReads = {}, workstreamNote, responsibility = null, retirement, onNewLead }: SessionsScreenProps) {
   const colors = theme.colors;
   const compact = layout.compact;
   const [mobileFilterScope, setMobileFilterScope] = useState<string | null>(null);
@@ -1569,7 +1570,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const liveDirectory = useRef(false);
   liveDirectory.current = rawState.status === "ready" && rawState.live && rawState.inventoryComplete === true;
   const availability = useSessionAvailability(host.id, rawState.entries, hostOnline && rawState.status === "ready" && view.status === "attention");
-  const state = useMemo(() => ({ ...rawState, entries: availability.entries.filter((entry) => matchesMembership(entry, view.membership)) }), [rawState, availability.entries, view.membership]);
+  // Keep the complete host inventory for lifecycle, child and archive preflight.
+  const inFolder = useMemo(() => folder ? availability.entries.filter(folder.includes) : availability.entries, [folder, availability.entries]);
+  const state = useMemo(() => ({ ...rawState, entries: inFolder.filter((entry) => matchesMembership(entry, view.membership)) }), [rawState, inFolder, view.membership]);
   const lifecycleChanged = (rows: Parameters<Parameters<typeof useSessionLifecycle>[1]>[0]) => {
     // The settled rows' own dispositions hide or update them at once; only a directory without a complete live
     // stream needs the full walk, which would otherwise rebuild every row for one session's change.
@@ -1582,12 +1585,12 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     () => pendingPermissionTotal(rawState.entries),
     [rawState.entries],
   );
-  const pendingQuestionsButton = <PendingQuestionsButton count={pendingQuestionCount} colors={colors} compact={compact}
+  const hasScope = !!folder || projectId !== null || epicKey !== null;
+  const pendingQuestionsButton = <PendingQuestionsButton scoped={hasScope} count={pendingQuestionCount} colors={colors} compact={compact}
     disabled={!hostOnline} onPress={() => { void questions.begin(); }} />;
   // Archives whose fence is still held stay checkable after their rows leave, a later review and a reload.
   const recovery = useArchiveRecovery(host.id, lifecycle, lifecycleChanged);
   const [archivingId, setArchivingId] = useState<string | null>(null);
-  const [bulkOpen, setBulkOpen] = useState(false);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   // The notice's Review archive in whichever tray shows it; closing the sheet returns focus there.
   const reviewArchiveRef = useRef<View | null>(null);
@@ -1598,7 +1601,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const noticesButton = useRef<View | null>(null);
   const noticesHide = useRef<View | null>(null);
   const slimNoticesHide = useRef<View | null>(null);
-  useEffect(() => { setBulkOpen(false); setRecoveryOpen(false); }, [host.id]);
+  useEffect(() => { setRecoveryOpen(false); }, [host.id]);
   const preferences = organization?.state.status === "ready" ? organization.state.values : DEFAULT_ORGANIZATION_SETTINGS;
   const shortcut = view.shortcut ?? null;
   const { layout: sessionLayout, grouping } = sessionPresentation(view, preferences);
@@ -2192,10 +2195,12 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     () => projectedEntries.filter((entry) => (projectId === null || entry.projectKey === projectId) && (epicKey === null || inEpicScope(entry, mappings, epicKey))),
     [projectedEntries, projectId, epicKey, mappings],
   );
-  const scopedWorkspaces = useMemo(() => workspaces?.filter((workspace) => (projectId === null || workspace.projectKey === projectId)
-    && (epicKey === null || mappings[`workspace:${workspace.id}`]?.epic?.trim().toLocaleLowerCase() === epicKey.trim().toLocaleLowerCase())), [workspaces, projectId, epicKey, mappings]);
-  const scopedProjects = useMemo(() => projects?.filter((project) => (projectId === null || project.id === projectId)
-    && (epicKey === null || scoped.some((entry) => entry.projectKey === project.id))), [projects, projectId, epicKey, scoped]);
+  const scopedWorkspaces = useMemo(() => workspaces?.filter((workspace) => (!folder || folder.workspaces.has(workspace.id))
+    && (projectId === null || workspace.projectKey === projectId)
+    && (epicKey === null || mappings[`workspace:${workspace.id}`]?.epic?.trim().toLocaleLowerCase() === epicKey.trim().toLocaleLowerCase())), [workspaces, folder, projectId, epicKey, mappings]);
+  const scopedProjects = useMemo(() => projects?.filter((project) => (!folder || scopedWorkspaces?.some(w => w.projectKey === project.id) || scoped.some(e => e.projectKey === project.id))
+    && (projectId === null || project.id === projectId)
+    && (epicKey === null || scoped.some((entry) => entry.projectKey === project.id))), [projects, folder, scopedWorkspaces, projectId, epicKey, scoped]);
   const deskScopes = useMemo(() => deriveDeskScopes(scoped, scopedWorkspaces, scopedProjects), [scoped, scopedWorkspaces, scopedProjects]);
   // Retain legacy shortcuts; native ID choices distinguish same-named desks and survive renames.
   const scopeChoices = [...SCOPE_CHOICES.slice(0, -1), ...deskScopes, SCOPE_CHOICES[SCOPE_CHOICES.length - 1]!];
@@ -2246,8 +2251,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     (group) => streams === null && work === "all" && assignment === "any" && scopeKeepsGroup(group, shortcut, mappings), treeEligible), [tree, treeEligible, shortcut, streams, work, assignment, mappings]);
   const linked = useMemo(() => task ? new Set(taskSessions(scoped, task).map(({ entry }) => entry.id)) : null, [scoped, task]);
   // Matches before the state filter, so each state chip counts what choosing it would show.
-  const candidates = useMemo(() => scoped.filter((entry) => eligible(entry) && (linked === null || linked.has(entry.id)) && matchesResultSearch(entry, tokens, mappings)),
-    [scoped, eligible, linked, tokens, mappings]);
+  const candidates = useMemo(() => scoped.filter((entry) => eligible(entry) && (linked === null || linked.has(entry.id))
+    && (folder ? matchesQuery(entry, view.query) : matchesResultSearch(entry, tokens, mappings))),
+    [scoped, eligible, linked, folder, view.query, tokens, mappings]);
   const countFreshness = nativeFreshnessLabel({ hostStatus: hostSummary?.status ?? "offline", status: state.status, live: state.live, source: state.source, inventoryComplete: state.inventoryComplete });
   const assignmentBlocked = assignment !== "any" && assignmentState !== "ready";
   const blockedView = useMemo(() => providerBlockedView({ candidates, reads: NO_REFUSAL_READS, state, includeArchived, freshness: countFreshness,
@@ -2421,13 +2427,16 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   useLayoutEffect(() => { renderedRef.current = { entries: state.entries, view }; });
   const shown = useMemo(() => resultMode ? results : visibleSessions(filtered), [resultMode, results, filtered]);
   const bulkScopeIds = useMemo(() => shown.filter((entry) => entry.archivedAt === null).map((entry) => entry.id), [shown]);
-  const bulkSelection = useArchiveSelection(host.id, bulkScopeIds);
+  const selectionScope = JSON.stringify([host.id, viewScope, folder?.project?.id, projectId, epicKey]);
+  const bulkSelection = useArchiveSelection(selectionScope, bulkScopeIds, hasScope ? scoped : undefined);
+  const bulkReview = useBulkArchiveReview(selectionScope, bulkSelection.selected, lifecycle);
+  const bulkOpen = bulkReview.open;
   const ops = useSessionOperations({ hostId: host.id, online: hostOnline, colors, compact, entries: availability.entries, opened,
     newLead: onNewLead ? (source, revision) => onNewLead({ entry: source, summary: revision }) : "New lead is not offered on this screen; start it from the session switcher.",
     onOpenTakeover: (outcome) => { const result = openTakeoverSuccessor({ outcome, serverId: host.id, navigation }); if (!result.ok) toast.error(result.message); return result; },
     onTakeoverStart: () => bulkSelection.clear() });
   const rowTotals = useUsageTotals(ops.totals, host.id, shown, { coalesceMs: 300 });
-  const selectedSeats = bulkSelection.selected.flatMap((id) => availability.entries.filter((entry) => entry.id === id));
+  const selectedSeats = bulkSelection.selected.flatMap((id) => inFolder.filter((entry) => entry.id === id));
   const allSelected = bulkScopeIds.length > 0 && bulkScopeIds.every((id) => bulkSelection.selected.includes(id));
   const workspaceCount = resultMode ? new Set(shown.map((entry) => entry.workspaceId ?? entry.workspaceName ?? entry.cwd)).size : organizationWorkspaceCount(filtered);
   const resultWorkspaces = new Set(shown.filter(inWorkspace).map((entry) => entry.workspaceId ?? entry.workspaceName)).size;
@@ -3131,7 +3140,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
       </View> : null}
     </View>;
   };
-  const detailsEntry = detailsId === null || detailsWhereRef.current !== detailsWhere ? null : availability.entries.find((entry) => entry.id === detailsId) ?? null;
+  const detailsEntry = detailsId === null || detailsWhereRef.current !== detailsWhere ? null : inFolder.find((entry) => entry.id === detailsId) ?? null;
   const detailsWork = detailsEntry ? sessionWork(detailsEntry) : { task: null, pr: null };
   const detailsLabelsComplete = state.labelsComplete === true;
   const closeDetails = () => {
@@ -3402,7 +3411,9 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const plural = (count: number) => `${count} session${count === 1 ? "" : "s"}`;
   const reasonText = workTally ? [...workTally.reasons].map(([reason, count]) => `${count} ${MATCH_REASONS[reason].toLocaleLowerCase()}`).join(", ") : "";
   // Always reachable outside Filters: the scope, any assignment filter and why it shows what it shows, and the ways back.
-  const scopeMessage = work === "mine" ? "My work: every session on this host" : "All work: every session on this host, with empty workspaces and plan-only choices";
+  const scopeMessage = folder
+    ? work === "mine" ? "My work: sessions in this saved project" : "All work: sessions and linked workspaces in this saved project"
+    : work === "mine" ? "My work: every session on this host" : "All work: every session on this host, with empty workspaces and plan-only choices";
   const assignmentMessage = assignmentState === "any" ? null
     : assignmentState === "unavailable" ? `${assignmentPart} cannot be evaluated on this host: ${responsibility === null ? "the responsibility projection is not read yet." : responsibility.diagnostics.join(" ") || "the responsibility projection is unavailable."}`
     : assignmentState === "expired" ? `${assignmentPart} is not evaluated: the responsibility projection expired ${readTime(projection!.expiresAt, clock.now)}.`
@@ -3481,7 +3492,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
     <Text style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{blockedView.notice}</Text>
     <TextAction testID="sessions-provider-show-error" label="Show Error" accessibilityLabel="Show all error sessions" colors={colors} compact={compact} onPress={() => updateFilter({ status: "error" })} />
   </View> : null;
-  const recentFooter = view.status === "recent" && !peek ? <RecentFooter recent={recent} known={availability.entries} candidates={candidates} shown={results.length}
+  const recentFooter = view.status === "recent" && !peek ? <RecentFooter recent={recent} known={inFolder} candidates={candidates} shown={results.length}
     colors={colors} tall={compact || COARSE_POINTER} onOpen={handleOpen} live={state.live} /> : null;
   // Only a workspace list failure stays below the list; the routine read note is in Filters.
   const workspaceFooter = state.entries.length === 0 || !workspaceNote?.startsWith(WORKSPACE_LIST_ERROR) ? null
@@ -3651,16 +3662,16 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
         takeover={{ unavailable: ops.takeover(selectedSeats).unavailable, onPress: ops.takeover(selectedSeats).start }}
         auto={{ unavailable: ops.takeover(selectedSeats).auto, onPress: ops.takeover(selectedSeats).choose }}
         archive={{ unavailable: !canStart ? "Archive waits for the host and any running archive." : bulkOpen ? "The archive review is open." : includeArchived ? "Leave Archived to archive sessions." : null,
-          onPress: () => { if (!canStart || bulkOpen || !bulkSelection.selected.length) return; lifecycle.clear(); setBulkOpen(true); void lifecycle.prepare("archive", "filtered", [...bulkSelection.selected], true); } }} /> : null}
+          onPress: () => { if (canStart) bulkReview.begin(); } }} /> : null}
       {ops.layer}
       {optionMenuLayer}
       {detailsLayer}
       {quickChooserLayer}
-      {bulkOpen ? <BulkArchiveDialog lifecycle={lifecycle} root={rootRef} anchor={bulkReviewRef} rootSize={rootSize} colors={colors} compact={compact}
+      {bulkOpen ? <BulkArchiveDialog lifecycle={bulkReview.lifecycle} root={rootRef} anchor={bulkReviewRef} rootSize={rootSize} colors={colors} compact={compact}
         onClose={(archived) => {
           // Archived sessions leave the frozen selection; a blocked one stays for the batch's follow-ups.
           bulkSelection.remove(archived);
-          bulkReturnFocusRef.current = true; setBulkOpen(false);
+          bulkReturnFocusRef.current = true; bulkReview.close();
         }}
         onFinished={(summary) => toast.show(summary)} /> : null}
       {questions.open ? <SessionQuestionsSheet questions={questions} colors={colors} /> : null}

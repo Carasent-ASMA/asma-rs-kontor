@@ -84,7 +84,8 @@ export function openHandOff(input: {
   }
   if (target.kind === "view") {
     if (!input.onView) return { ok: false, reason: "navigation", message: "This Kontor screen cannot show the switcher's sessions. Open Sessions and choose the state and search again." };
-    try { input.onView({ status: target.status, query: target.query, membership: target.membership }); }
+    const { kind: _, ...view } = target;
+    try { input.onView(view); }
     catch (error) { return { ok: false, reason: "navigation", message: error instanceof Error ? error.message : String(error) }; }
     return { ok: true };
   }

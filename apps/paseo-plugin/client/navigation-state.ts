@@ -4,7 +4,8 @@ import { sourceEpic, sourceInProject } from "./source-scope";
 
 export const DESTINATIONS = ["Overview", "Sessions", "Plan", "Board", "Graph", "Delivery", "Tokenomics", "Decisions", "AI teams & sessions", "Activity", "Inbox", "Search", "Settings"] as const;
 export type Destination = (typeof DESTINATIONS)[number];
-export type KontorRoute = { tab: Destination; projectId: string | null; epicKey: string | null; sourceId: string | null; originAgentId: string | null; sourceRevision: string | null };
+/** A saved folder belongs to Sessions alone. It is never a native project or a plan binding. */
+export type KontorRoute = { tab: Destination; folderId?: string; projectId: string | null; epicKey: string | null; sourceId: string | null; originAgentId: string | null; sourceRevision: string | null };
 export const INITIAL_ROUTE: KontorRoute = { tab: "Overview", projectId: null, epicKey: null, sourceId: null, originAgentId: null, sourceRevision: null };
 /** Native project and epic/plan selection, independent of the destination view. */
 export type ContextScope = Pick<KontorRoute, "projectId" | "epicKey" | "sourceId" | "sourceRevision" | "originAgentId">;
@@ -35,6 +36,8 @@ export function tabScope(hostId: string, _tab: Destination): ContextScope {
 export function navigate(hostId: string, patch: Partial<KontorRoute>): KontorRoute {
   const state = hostNavigation(hostId);
   const next = { ...state.route, ...patch };
+  if (next.tab !== "Sessions" || (patch.folderId === undefined &&
+      (patch.projectId !== undefined || patch.epicKey !== undefined || patch.sourceId !== undefined))) delete next.folderId;
   if (patch.sourceId !== undefined && patch.sourceId !== state.route.sourceId && patch.sourceRevision === undefined) next.sourceRevision = null;
   if (next.sourceId === null) next.sourceRevision = null;
   if (JSON.stringify(next) !== JSON.stringify(state.route)) {
@@ -69,9 +72,11 @@ export function linkedPlans(associations: Readonly<Record<string, readonly strin
 }
 
 export function routeViewKey(route: KontorRoute): string {
+  if (route.folderId !== undefined) return JSON.stringify([route.tab, "folder", route.folderId]);
   return JSON.stringify([route.tab, route.projectId, route.epicKey, route.sourceId, route.sourceRevision, route.originAgentId]);
 }
 export function sessionScopeKey(hostId: string, route: KontorRoute): string {
+  if (route.folderId !== undefined) return JSON.stringify([hostId, "sessions-folder", route.folderId]);
   return JSON.stringify([hostId, "sessions", route.projectId, route.epicKey]);
 }
 export function readRouteView(hostId: string, route = hostNavigation(hostId).route) {
@@ -124,6 +129,6 @@ export function contextHeading(route: KontorRoute, sources: readonly ReadSourceS
     if (plans.length === 0 && sourceError) return { title: "Plan sources unavailable", key: jira(route.epicKey), plan: null, plans: 0 };
     return { title: plans.length ? `Choose plan · ${plans.length} linked` : jira(route.epicKey) ? "No plan linked" : route.epicKey, key: jira(route.epicKey), plan: null, plans: plans.length };
   }
-  if (route.projectId) return { title: projectName ?? "Project unavailable", key: null, plan: null, plans: 0 };
+  if (route.projectId || route.folderId !== undefined) return { title: projectName ?? "Project unavailable", key: null, plan: null, plans: 0 };
   return { title: "All projects", key: null, plan: null, plans: 0 };
 }

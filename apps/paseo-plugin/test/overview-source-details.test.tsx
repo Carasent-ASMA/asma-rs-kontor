@@ -4,7 +4,7 @@ import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { jiraHistorySchema, type CanonicalGraph, type SourceRead } from "../shared/read-sources";
 const model = vi.hoisted(() => ({ open: false }));
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: () => {}, useState: () => [model.open, (value: boolean) => { model.open = value; }], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory() }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: () => {}, useState: (initial: unknown) => [typeof initial === "number" ? initial : model.open, (value: boolean) => { model.open = value; }], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory() }));
 vi.mock("react-native", () => ({ ActivityIndicator: "ActivityIndicator", ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
 import { SourceDetails } from "../client/source-details";
@@ -66,6 +66,66 @@ const catalogRead = (nativeTruncated: boolean, entriesTruncated = false, options
 const meta = (tree: ReactNode) => String(elements(tree).find((node) => node.props.testID === "overview-meta")!.props.accessibilityLabel);
 const tile = (tree: ReactNode, label: string) => elements(tree).find((node) => node.props.accessibilityRole === "button" && String(node.props.accessibilityLabel).startsWith(`${label}: `))!;
 beforeEach(() => { model.open = false; });
+describe("native projects on Overview", () => {
+  const snapshot = { entries: [sessionEntry("outside", { projectName: "Outside" })], status: "stale" as const, live: false,
+    lastUpdatedAt: 1, error: null, staleReason: "Last known", pages: 1, includeArchived: true, source: "catalog-snapshot" as const,
+    labelsComplete: false, inventoryComplete: false };
+  it.each([true, false])("keeps the exact session scope and opens each same-name project independently (compact=%s)", compact => {
+    const onProjectSessions = vi.fn();
+    const tree = overview({}, { compact, scoped: true, onProjectSessions, directory: snapshot, entries: [
+      sessionEntry("first", { projectKey: "native-a", projectName: "One", workspaceId: null, status: "closed" }),
+      sessionEntry("second", { projectKey: "native-b", projectName: "One", status: "initializing" }),
+      { ...sessionEntry("no-id"), projectKey: null },
+      sessionEntry("old", { projectName: "Former", archivedAt: "2026-11-09T11:00Z" }),
+    ] });
+    const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
+    const shown = text(section);
+    for (const label of ["One · native-a", "One · native-b", "1 closed", "1 initializing", "1 without workspace ID", "1 without project ID", "1 archived", "snapshot", "partial", "labels unavailable"]) expect(shown).toContain(label);
+    expect(shown).not.toMatch(/Outside|Former|unlinked|delivered|completed|https:/i);
+    const actions = elements(section).filter(node => node.props.accessibilityRole === "button");
+    expect(actions).toHaveLength(2);
+    for (const button of actions) (button.props.onPress as () => void)();
+    expect(onProjectSessions.mock.calls).toEqual([["native-a"], ["native-b"]]);
+  });
+  it("keeps missing and unavailable reads distinct from an empty project list", () => {
+    for (const directory of [snapshot, { ...snapshot, status: "error" as const, source: "unavailable" as const, lastUpdatedAt: null }]) {
+      const tree = overview({}, { directory, entries: [], scoped: true, epicScoped: true });
+      const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
+      expect(text(section)).toContain("Project count unknown");
+      expect(text(section)).not.toMatch(/No projects|0 projects|Outside/);
+    }
+    const directory = { ...snapshot, source: "direct" as const, status: "ready" as const, live: true, staleReason: null, inventoryComplete: true };
+    expect(text(overview({}, { directory, entries: [] }))).toContain("No project sessions in this read");
+    expect(text(overview({}, { directory, entries: [{ ...sessionEntry("hidden"), projectKey: null }] }))).toContain("Project count unknown");
+    expect(text(overview({}, { directory, entries: [], epicScoped: true }))).toContain("partial scope · labels unavailable");
+  });
+  it("keeps a compact preview with access to remaining projects regardless of the portfolio filter", () => {
+    const entries = [1, 2, 3, 4].map(id => sessionEntry(String(id), { projectName: `Project ${id}`, projectKey: String(id) }));
+    const onProjectLimit = vi.fn();
+    const tree = overview({}, { entries, query: "completed", compact: true, onProjectLimit });
+    const shown = text(elements(tree).find(node => node.props.testID === "overview-projects")!);
+    expect(shown).toContain("4 projects observed");
+    expect(shown).toContain("Project 3");
+    expect(shown).not.toContain("Project 4");
+    expect(shown).toContain("Show more projects · 1 remaining");
+    const more = elements(tree).find(node => String(node.props.accessibilityLabel).startsWith("Show more projects") && node.props.accessibilityRole === "button")!;
+    (more.props.onPress as () => void)();
+    expect(onProjectLimit).toHaveBeenCalledWith(15);
+    const restored = overview({}, { entries, initialProjectLimit: onProjectLimit.mock.calls[0]![0] });
+    expect(text(restored)).toContain("Project 4");
+    expect(text(restored)).not.toContain("Show more projects");
+  });
+  it("shows tracker-free sessions without creating epic records or requiring a click handler", () => {
+    const tree = overview({}, { entries: [sessionEntry("first", { projectName: "Atlas", requiresAttention: true, attentionReason: "finished", labels: { epic: "EXT-2" } })] });
+    const section = elements(tree).find(node => node.props.testID === "overview-projects")!;
+    expect(text(section)).toContain("Atlas");
+    expect(text(section)).toContain("1 idle");
+    expect(text(section)).toContain("1 turn finished");
+    expect(text(section)).not.toMatch(/attention|Jira|epic/i);
+    expect(elements(section).some(node => node.props.accessibilityRole === "button")).toBe(false);
+    expect(text(tree)).toContain("0 epics");
+  });
+});
 describe("compact Overview source evidence", () => {
   it("presents the six prototype filters, keeps unsupported ones Unknown and stores the choice in the route query", () => {
     const setQuery = vi.fn(); const tree = overview({ plan, jira: read }, { setQuery, scoped: true });
