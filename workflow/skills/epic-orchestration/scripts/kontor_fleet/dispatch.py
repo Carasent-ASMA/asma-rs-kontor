@@ -120,7 +120,9 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
     """A compare-and-set before each effect. Do not hold a transaction over the network."""
     revision = state["revision"]
     state.update(phase=phase, revision=revision + 1)
-    with guidance._history(project) as db:
+    # Never queue a validated continuation behind another writer. On contention
+    # the last durable phase remains checking and the next owner revalidates.
+    with guidance._history(project, wait=phase != "resuming") as db:
         if phase in {"placing", "sending", "checking", "resuming"}:
             require(
                 not db.execute(

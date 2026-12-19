@@ -942,6 +942,29 @@ class NativeRecovery(unittest.TestCase):
         self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
         self.assertEqual(self.calls.count("switch"), 1)
 
+    def test_contended_final_write_requires_fresh_authorization(self):
+        self.start()
+        save = d._save
+
+        def contend(*args, **kwargs):
+            if args[3] == "resuming":
+                with d.guidance._history(self.project):
+                    return save(*args, **kwargs)
+            return save(*args, **kwargs)
+
+        with patch.object(d, "_save", contend):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(self.calls, ["plan"])
+        state = d._read_state(self.project, GOAL)
+        self.assertEqual(state["phase"], "checking")
+        self.assertEqual(state["recovery"]["attempts"], [])
+        self.grant = None
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(self.calls, ["plan"])
+        self.grant = DIGEST
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
     def test_watcher_revalidates_after_preflight_process_exit(self):
         self.start()
         save = d._save

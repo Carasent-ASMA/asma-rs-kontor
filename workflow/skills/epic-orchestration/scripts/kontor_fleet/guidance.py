@@ -139,9 +139,9 @@ def _state_file(project: str) -> Path:
 
 
 @contextmanager
-def _history(project: str) -> Iterator[sqlite3.Connection]:
+def _history(project: str, *, wait: bool = True) -> Iterator[sqlite3.Connection]:
     try:
-        with closing(sqlite3.connect(_state_file(project), timeout=30)) as db, db:
+        with closing(sqlite3.connect(_state_file(project), timeout=30 if wait else 0)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS pins (
                 assignment_id TEXT PRIMARY KEY, scope TEXT, goal_id TEXT, brief_hash TEXT,
