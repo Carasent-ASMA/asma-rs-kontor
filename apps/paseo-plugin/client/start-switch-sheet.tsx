@@ -6,7 +6,7 @@ import { SummaryAttachmentHelp } from "./summary-attachments";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { getPaseoClient, useHosts, useRpc, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { getPaseoClient, useHosts, useRpc, useWorkspaces, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import { readCreateOptions, type CreateOptions, type CreateOutcome, type CreateScope } from "../shared/session-create";
 import { handOffOpen, withdrawHandOff, type HandOffTarget, type OpenSessionResult } from "./session-actions";
@@ -363,8 +363,19 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     // react-native's ScrollView type omits measureInWindow, but every mounted instance carries it.
     pulseGate.measure(pulseBody.current as MeasurableView | null);
   }, [nativeGated, nativeHostScrolls, pulseGate]);
-  // Filtering the view must never hide a child from archive preflight.
-  const entries = project && library ? archive.directory.entries.filter(e => projectForPath(library.projects, e.cwd)?.id === project.id) : archive.directory.entries;
+  // An isolated workspace can live outside every saved folder. Paseo owns its
+  // project root. A more specific shortcut at the session's own path still wins.
+  const workspaces = useWorkspaces({
+    hosts: [hostId],
+    where: w => !!project && !!library && !!w.projectRootPath &&
+      projectForPath(library.projects, w.projectRootPath)?.id === project.id,
+  });
+  const linked = new Set(workspaces.map(w => w.id));
+  // Filter display only. Archive preflight still needs every child on the host.
+  const entries = project && library ? archive.directory.entries.filter(entry => {
+    const folder = projectForPath(library.projects, entry.cwd);
+    return folder ? folder.id === project.id : !!entry.workspaceId && linked.has(entry.workspaceId);
+  }) : archive.directory.entries;
   const recentIds = recentRows(entries, recent.record).map((row) => row.entry.id);
   const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));
   const freshness = nativeFreshnessLabel({ hostStatus, status: directory.status, live: directory.live, source: directory.source, inventoryComplete: directory.inventoryComplete });

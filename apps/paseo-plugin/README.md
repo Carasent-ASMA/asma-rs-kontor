@@ -868,9 +868,12 @@ and only adds folders you confirm. You can ignore suggestions and restore them.
 Removing a shortcut leaves the folder and its Paseo records intact.
 
 The host saves shortcuts and the selection with its organization settings.
-The most specific matching folder scopes the sidebar and Start or switch.
-All projects restores the complete list. Archive checks still use the full
-inventory. Project filters do not isolate credentials. Use separate Paseo
+The sidebar and Start or switch show sessions from the most specific saved
+folder matching their working directory. For sessions outside all saved
+folders, Kontor matches the project root of their Paseo workspace on this
+host. This includes linked worktrees on another volume. A project name
+alone never identifies a workspace. All projects restores the complete list.
+Archive checks still use the full inventory. Project filters do not isolate credentials. Use separate Paseo
 hosts for separate organizations and accounts. Paseo offers a host picker
 in the main plugin screen when multiple installations contribute Kontor.
 A sidebar connected to the wrong installation blocks starts.

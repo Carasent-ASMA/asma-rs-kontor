@@ -13,6 +13,7 @@ const model = vi.hoisted(() => ({
   rpc: {} as Record<string, ReturnType<typeof vi.fn>>,
   operationCallbacks: [] as Array<{ onOpenTakeover?: (outcome: import("../shared/session-lifecycle").TakeoverOutcome) => import("../client/session-actions").OpenSessionResult }>,
   focusControl: vi.fn(), list: vi.fn(),
+  workspaces: [] as { id: string; hostId: string; projectRootPath: string }[],
   platform: "web",
   hosts: [] as { serverId: string; label: string; status: string }[],
   toast: { error: vi.fn(), show: vi.fn() },
@@ -52,7 +53,10 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
   useSyncExternalStore: <T,>(_subscribe: unknown, read: () => T) => read() }));
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, Platform: { get OS() { return model.platform; } }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), ScrollView: "ScrollView", View: "View", Text: "Text",
   Pressable: "Pressable", Image: "Image", PanResponder: { create: () => ({ panHandlers: {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } }));
-vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => model.rpc[contract.name], useHosts: () => model.hosts, useSettings: () => model.settings, getPaseoClient: () => ({ agents: { list: model.list } }) }));
+vi.mock("@getpaseo/plugin/client", () => ({ useRpc: (contract: { name: string }) => model.rpc[contract.name], useHosts: () => model.hosts,
+  useWorkspaces: ({ hosts, where }: { hosts: string[]; where: (workspace: typeof model.workspaces[number]) => boolean }) =>
+    model.workspaces.filter(w => hosts.includes(w.hostId) && where(w)).map(({ id, hostId }) => ({ id, hostId })),
+  useSettings: () => model.settings, getPaseoClient: () => ({ agents: { list: model.list } }) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon", ScrollView: "ScrollView", useToast: () => model.toast,
   Modal: Object.assign(function Modal() { return null; }, { Content: function ModalContent() { return null; } }), copyText: (text: string) => model.copyText(text) }));
 vi.mock("../client/mobile-filters", () => ({ focusControl: model.focusControl }));
@@ -149,6 +153,7 @@ beforeEach(async () => {
   model.slots = []; model.cursor = 0; model.effect = 0; model.deps = []; model.stores = {};
   model.focusControl.mockClear();
   model.list.mockReset().mockResolvedValue({ pageInfo: {} });
+  model.workspaces = [];
   model.platform = "web";
   model.hosts = [{ serverId: "host-a", label: "Host A", status: "online" }];
   model.toast = { error: vi.fn(), show: vi.fn() };
@@ -1109,6 +1114,39 @@ describe("Start or switch sheet", () => {
     await settle(); s.render();
     expect(text(s.tree)).toContain("active host");
     expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("includes native project workspaces outside the folder (sidebar %s)", async sidebar => {
+    const root = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+    const nested = { ...root, id: "folder:" + "b".repeat(64), path: "/work/garden/tools" };
+    const library = { hostId: "host-a", selected: root.id as string | null, projects: [root, nested], roots: [], ignored: [] };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    const workspace = (id: string, projectRootPath: string, hostId = "host-a") => ({ id, projectRootPath, hostId });
+    model.workspaces = [workspace("linked", root.path), workspace("foreign", root.path, "host-b"),
+      workspace("sibling", root.path + "-other"), workspace("tools", nested.path)];
+    const row = (id: string, workspaceId: string | null, cwd = "/external/" + id) =>
+      sessionEntry(id, { workspaceId, cwd, projectName: root.name });
+    const entries = [row("local", null, root.path), row("worker", "linked"), row("second", "linked"),
+      row("elsewhere", "foreign"), row("adjacent", "sibling"), row("tool", "tools"), row("unknown", null),
+      row("explicit", "linked", nested.path + "/other")];
+    const s = sheet({ sidebar, directory: complete(entries) });
+    await settle(); s.render();
+    measure(s, 600); choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree).sort()).toEqual(["local", "second", "worker"]);
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("3 of 3");
+    search(s, "worker");
+    expect(rowIds(s.tree)).toEqual(["worker"]);
+    search(s, "");
+    model.workspaces = model.workspaces.filter(w => w.id !== "linked");
+    s.render();
+    expect(rowIds(s.tree)).toEqual(["local"]);
+    library.selected = nested.id;
+    s.render(); s.render();
+    expect(rowIds(s.tree).sort()).toEqual(["explicit", "tool"]);
+    library.selected = null;
+    s.render(); s.render();
+    expect(rowIds(s.tree)).toHaveLength(entries.length);
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 

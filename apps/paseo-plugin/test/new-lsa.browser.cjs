@@ -29,6 +29,7 @@ export const Host = createContext('fixture-a');
 export const useRpc = contract => { const host = useContext(Host); return input => window.fixture.rpc(contract.name,input,host); };
 export const getPaseoClient = () => { throw new Error('No live host in this fixture'); };
 // The shared Start or switch module also serves the composer popover, which reads these; the sheet never calls them.
+export const useWorkspaces = () => [];
 export const useHosts = () => [];
 // No saved new-lead default is read here, so every lead in this fixture names its model explicitly.
 export const useSettings = () => ({ status: 'loading' });
