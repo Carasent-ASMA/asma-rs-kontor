@@ -10,7 +10,7 @@ import signal
 import socket
 import sqlite3
 import stat
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 from . import dispatch, guidance, supervision, watcher
@@ -33,9 +33,11 @@ def _inputs(project, arguments):
         "Local selection changed.",
     )
     place, placement_hash = guidance._json(placement)
-    dispatch._deadline(place)
+    assignment_hash = guidance._json(assignment)[1]
+    host_hash = hashlib.sha256(dispatch.direct._sources(pin, host)[-1]).hexdigest()
     ledger = guidance._state_file(project.identity, create=False)
     info = ledger.stat()
+    dispatch._deadline(place)
     try:
         (project.state / "STOP").lstat()
     except FileNotFoundError:
@@ -44,9 +46,9 @@ def _inputs(project, arguments):
         raise ValueError("Foreground dispatch stopped.")
     return dict(
         profile=profile,
-        assignment=guidance._json(assignment)[1],
+        assignment=assignment_hash,
         placement=placement_hash,
-        host=hashlib.sha256(dispatch.direct._sources(pin, host)[-1]).hexdigest(),
+        host=host_hash,
         ledger=ledger,
         device=info.st_dev,
         inode=info.st_ino,
@@ -106,7 +108,10 @@ def _worker(channel, *args):
                 dispatch.direct.yaml.YAMLError,
             ):
                 result = {"status": "held", "operation": "dispatch"}
-            channel.sendall(json.dumps(result).encode())
+            # Cancellation can close the receipt channel during a guarded read.
+            # Neither side may treat a lost reply as permission for another send.
+            with suppress(BrokenPipeError, ConnectionResetError):
+                channel.sendall(json.dumps(result).encode())
         finally:
             os.close(fd)
 

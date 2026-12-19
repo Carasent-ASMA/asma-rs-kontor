@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import signal
+import socket
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -292,6 +293,47 @@ def test_stop_after_reservation_precedes_each_effect(local, phase):
     assert len(local.agents) == int(phase != "placing")
     assert local.sends == ([delivery.PROMPT] if continuing else [])
     assert not getattr(local, "sent", [])
+
+
+@pytest.mark.parametrize("phase", ["placing", "sending", "resuming"])
+def test_stop_during_last_ledger_read_withholds_transport(local, phase):
+    check = dispatch._check_pending
+
+    def cancel(db, goal, slot, state):
+        if state["phase"] == phase:
+            (local.project.state / "STOP").touch()
+        check(db, goal, slot, state)
+
+    continuing = phase == "resuming"
+    with owner(local) as request:
+        if continuing:
+            interrupt(local, request)
+        with (
+            patch.object(dispatch, "_check_pending", cancel),
+            patch.object(dispatch.continuation, "enroll", return_value=None),
+            pytest.raises(ValueError, match="stopped"),
+        ):
+            (foreground._deliver if continuing else initial)(*request)
+    assert len(local.agents) == int(phase != "placing")
+    assert local.sends == ([delivery.PROMPT] if continuing else [])
+    assert not getattr(local, "sent", [])
+
+
+def test_caller_cancels_before_worker_returns_receipt(local):
+    control, remote = socket.socketpair()
+    with owner(local) as request, control, remote:
+        socket.send_fds(control, [b"+"], [request[0]])
+        control.close()
+        with (
+            patch.object(multiprocessing, "parent_process", return_value=SimpleNamespace(
+                pid=os.getppid(), is_alive=lambda: False,
+            )),
+            patch.object(dispatch, "_paseo") as native,
+        ):
+            foreground._worker(remote, *request[1:])
+            native.assert_not_called()
+        with supervision.owner(*local.lease) as acquired:
+            assert not acquired
 
 
 def simulated_worker(channel, *args, mode, marker):

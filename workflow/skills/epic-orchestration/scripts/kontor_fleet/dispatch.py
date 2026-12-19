@@ -753,9 +753,9 @@ def _supervise(
             reserved = True
             if "initiator" in state:
                 # Last gate before release to the native transport.
-                authorize()
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, state["slot"], state)
+                authorize()
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
         pending_until = None
@@ -1433,9 +1433,9 @@ def _dispatch(
             attempt["placement_expiry"] = place["expires_at"]
             _save(project, goal, state, "placing")
             if initiator is not None:
-                authorize()
                 with guidance._history(project, wait=False) as db:
                     _check_pending(db, goal, slot, state)
+                authorize()
                 route_window = route["receipt"]["body"]["selected_validity"]
                 _deadline({"expires_at": route_window["valid_until"]})
             _start(path, place, attempt, labels, title, check)
@@ -1522,12 +1522,12 @@ def _dispatch(
                 if not require_watch:
                     require(eligible(), "Watch authorization changed.")
             check_inputs()
-            if initiator is not None:
-                authorize()
             with guidance._history(project, wait=False) as db:
                 if enrolled:
                     _check_watch(db, goal, watch)
                 _check_pending(db, goal, slot, state)
+            if initiator is not None:
+                authorize()
             _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
             _deadline(place)
         except Exception:
