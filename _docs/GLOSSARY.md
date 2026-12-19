@@ -72,10 +72,8 @@ whether a particular operation is automated.
 
 ### Orchestration surface spellings
 
-The surface vocabulary is defined once in the consuming project's
-orchestration configuration — in ASMA,
-`config/orchestration/orchestration.yml`, `orchestration_surface` block — and
-the pack reuses those spellings without redefining divergent ones:
+The pack uses the surface spellings defined in the consuming project's
+`orchestration_surface` configuration.
 
 | Layer | Paseo-direct | Kontor-governed |
 | --- | --- | --- |
@@ -86,10 +84,10 @@ the pack reuses those spellings without redefining divergent ones:
 Legacy spellings — the field values `paseo-direct` and `kontor-governed`, the
 marker `Orchestration: kontor-governed` and the tracker label
 `kontor-governed` — are accepted on read only, during a dual-accept window;
-writers write only the canonical forms above. The window ends only after a
-tracker sweep proves that no epic still carries the legacy label; as of
-2026-12-10, root verified zero such epics in ASMA Jira. That is as-of
-evidence, not a permanent fact. **Paseo-direct** and **Kontor-governed** in
+writers write only the canonical forms above. Before retiring the legacy
+label, verify that no epic in the consuming project's tracker still uses it
+and follow that project's transition rule. A prior sweep alone cannot change
+the selected policy. **Paseo-direct** and **Kontor-governed** in
 prose are surface display names, not written field, marker or label values.
 
 ### The `kontor` value

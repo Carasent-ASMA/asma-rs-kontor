@@ -16,10 +16,8 @@ surfaces use the same roles, gates, evidence and closeout rules.
 | **Paseo-direct** (default) | `orchestration: paseo` | The coordinator uses Paseo, the tracker and the project CLI | The coordinator runs the project's checks and records evidence. |
 | **Kontor-governed** (opt-in) | `orchestration: kontor` | The coordinator works through `kontord` | The daemon evaluates admission and completion against pinned policy for the governed epic. |
 
-The written surface spellings are defined once in the consuming project's
-orchestration configuration — in ASMA, `config/orchestration/orchestration.yml`,
-`orchestration_surface` block — and this pack reuses those spellings without
-redefining divergent ones ([GLOSSARY.md](GLOSSARY.md#orchestration-surface-spellings)).
+Use the consuming project's `orchestration_surface` configuration and the
+[surface vocabulary](GLOSSARY.md#orchestration-surface-spellings).
 New or explicitly amended plans write the plan field `orchestration: paseo` or
 `orchestration: kontor`, the matching plan marker `Orchestration: paseo` or
 `Orchestration: kontor`, and the tracker label: none for Paseo-direct,
@@ -27,10 +25,10 @@ New or explicitly amended plans write the plan field `orchestration: paseo` or
 `paseo-direct` and `kontor-governed`, the legacy marker
 `Orchestration: kontor-governed` and the legacy tracker label
 `kontor-governed` are accepted on read only, during a dual-accept window;
-writers write only the canonical forms above. The window ends only after a
-tracker sweep proves that no epic still carries the legacy label — as of
-2026-12-10, root verified zero such epics in ASMA Jira. That is as-of
-evidence, not a permanent fact.
+writers write only the canonical forms above. Before retiring the legacy
+label, verify that no epic in the consuming project's tracker still uses it
+and follow that project's transition rule. A prior sweep alone cannot change
+the selected policy.
 
 `workflow: kontor | free` is independent of the surface. `workflow: free` keeps
 the safety floor and any named workflow piece, and drops the remaining

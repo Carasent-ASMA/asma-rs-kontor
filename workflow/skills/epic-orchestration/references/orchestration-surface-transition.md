@@ -39,9 +39,9 @@ dated commit, the default orchestration surface is **Paseo-direct**, and
   in the frontmatter or first section. The legacy label `kontor-governed` and
   the legacy marker `Orchestration: kontor-governed` are accepted on read
   only, during a dual-accept window; writers write only the canonical label
-  and marker. The window ends only after a tracker sweep proves that no epic
-  still carries the legacy label — as of 2026-12-10, a tracker sweep verified
-  zero such epics; that is as-of evidence, not a permanent fact.
+  and marker. Before retiring the legacy label, verify that no epic in the
+  consuming project's tracker still uses it and follow that project's
+  transition rule. A prior sweep alone cannot change the selected policy.
   Paseo-direct carries no tracker governance label. Either element alone is a
   request to add the other, not a selection; the word "Kontor" or a feature
   hosted in the Kontor app selects nothing. Everything else, including every
