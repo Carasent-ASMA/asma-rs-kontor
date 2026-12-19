@@ -38,6 +38,7 @@ let cache;
 import { DEFAULT_ORGANIZATION_SETTINGS } from ${client('../shared/organization.ts')};
 export const useSettings = () => new URLSearchParams(location.search).has('quick') ?
   {status:'ready',values:{...DEFAULT_ORGANIZATION_SETTINGS,newLeadDefault:{provider:'active',model:'first',effort:null}}} : { status: 'loading' };
+export const useWorkspaces = () => [];
 export const useHosts = () => useSyncExternalStore(listener=>{window.fixture.hostListeners.add(listener);return()=>window.fixture.hostListeners.delete(listener)},()=>{const status=window.fixture.hostStatus;if(cache?.[0].status!==status)cache=[{serverId:'fixture-a',label:'Fixture host',status}];return cache});
 `);
 fs.writeFileSync(path.join(fixture, 'sdk-native.tsx'), `import React from 'react';

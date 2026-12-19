@@ -6,7 +6,7 @@ import { SummaryAttachmentHelp } from "./summary-attachments";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { getPaseoClient, useHosts, useRpc, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { getPaseoClient, useHosts, useRpc, useWorkspaces, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import { readCreateOptions, type CreateOptions, type CreateOutcome, type CreateScope } from "../shared/session-create";
 import { handOffOpen, withdrawHandOff, type HandOffTarget, type OpenSessionResult } from "./session-actions";
@@ -363,21 +363,32 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     // react-native's ScrollView type omits measureInWindow, but every mounted instance carries it.
     pulseGate.measure(pulseBody.current as MeasurableView | null);
   }, [nativeGated, nativeHostScrolls, pulseGate]);
-  // Filtering the view must never hide a child from archive preflight.
-  const entries = project && library ? archive.directory.entries.filter(e => projectForPath(library.projects, e.cwd)?.id === project.id) : archive.directory.entries;
+  // An isolated workspace can live outside every saved folder. Paseo owns its
+  // project root. A more specific shortcut at the session's own path still wins.
+  const workspaces = useWorkspaces({
+    hosts: [hostId],
+    where: w => !!project && !!library && !!w.projectRootPath &&
+      projectForPath(library.projects, w.projectRootPath)?.id === project.id,
+  });
+  const linked = new Set(workspaces.map(w => w.id));
+  // Filter display only. Archive preflight still needs every child on the host.
+  const entries = project && library ? archive.directory.entries.filter(entry => {
+    const folder = projectForPath(library.projects, entry.cwd);
+    return folder ? folder.id === project.id : !!entry.workspaceId && linked.has(entry.workspaceId);
+  }) : archive.directory.entries;
   const recentIds = recentRows(entries, recent.record).map((row) => row.entry.id);
   const opened = new Map(recent.record.visits.map((visit) => [visit.id, visit.at]));
   const freshness = nativeFreshnessLabel({ hostStatus, status: directory.status, live: directory.live, source: directory.source, inventoryComplete: directory.inventoryComplete });
   const counts = startSwitchCounts({ ...archive.directory, entries }, freshness, { query, recent: recentIds, favorites: preferences.favorites });
   const listed = switchList(entries, status, query, clock.now, recent.record, preferences.favorites, revealed), total = listed.total;
   // Last activity's shown rows hold their places, so a refresh never moves one under the pointer; arrivals and
-  // departures show at once, and a state, search or Show more change re-sorts at once. Every other state keeps the
+  // departures show at once, and a host, project, state, search or Show more change re-sorts at once. Every other state keeps the
   // live order: Recent must move a session the operator just opened to the top at once. The order is read from the
   // last committed draw and stored after commit, so a draw React discards leaves no trace.
   // ponytail: ORDER_HOLD_MS (30 s) is the floor. The hold is judged on the shared clock, which moves once a minute,
   // so a held move lands 30–90 s after the order was taken; add a hold-expiry timer if that ever reads as slow.
   const order = useRef<HeldOrder | null>(null);
-  const held = heldOrder(status === "activity" ? order.current : null, listed.rows.map((entry) => entry.id), JSON.stringify([status, query, revealed]), clock.now);
+  const held = heldOrder(status === "activity" ? order.current : null, listed.rows.map((entry) => entry.id), JSON.stringify([hostId, project?.id, status, query, revealed]), clock.now);
   useEffect(() => { order.current = held; });
   const listedById = new Map(listed.rows.map((entry) => [entry.id, entry]));
   const rows = held.ids.map((id) => listedById.get(id)!);
