@@ -1752,8 +1752,12 @@ dimensions compose with the other filters. Active scopes remain visible above
 the list, can be removed individually, and **Clear scope** removes just these
 dimensions. Empty selections and unavailable keys stay explicit until cleared.
 
-In My work the selector counts the registered and plan-only choices it leaves
-out, without listing them, and offers Show in All work.
+In My work and All work alike the selector offers only these local associations.
+It no longer counts registered or plan-only workstreams it leaves out and has no
+Show in All work: a key the viewer's own Jira may refuse is never named or counted.
+A saved choice the context no longer offers is dropped from the filter, without
+rewriting the saved view. The viewer's own verified Jira workstreams appear only in
+My work's separate private Jira panel.
 
 The workstream association choices list only values resolved from sessions in the
 current scope: session mapping, workspace mapping, `desk` label, `workstream`
@@ -1954,6 +1958,11 @@ The RPC answers one of three modes:
 - `unavailable`: there is no usable answer and no snapshot; the direct readers
   below remain active.
 
+No answer names a plan's workstream. Every entry the RPC sends has
+`workstream: null`, whether it comes from a live read, a v1 or v2 snapshot, or a
+newer plan view a slower read retained. The redaction is in memory: the snapshot
+file keeps what it held, and every other entry field is unchanged.
+
 The shared inventory adapter (`client/shared-inventory.ts`) prefers a ready,
 live, complete direct directory, then a database-backed complete live catalog,
 then the labelled snapshot. A `catalog` answer whose native view source is
@@ -1987,7 +1996,11 @@ The host must have the supported `asma plan export` command. Optionally set
 the validator. Otherwise the installed CLI resolves its normal workspace. The
 documentation file's directory is not assumed to contain the validator. Reads
 are bounded to 2 MiB; each export has a 15-second timeout. Invalid configuration,
-missing files and exporter diagnostics identify the specific source.
+missing files and exporter diagnostics identify the specific source. A malformed
+source catalog, workstream registry or Jira capture is reported by kind and
+position only (for example `DUPLICATE_KEY at line 5`, `not valid JSON` or
+`2 invalid values (invalid_type)`): a parser's message can quote the document
+and so a workstream key. Read the file on the host for the details.
 
 Offline discovery prepares candidates from 1–16 explicitly selected documentation
 checkouts. It reads tracked Markdown under `_docs/`, `plan/` or `plans/`, excluding
@@ -2010,8 +2023,11 @@ A summaries request reads each configured file once after the same pin check and
 parses its frontmatter, without running `asma plan export` and without returning
 Markdown, a graph or records. Every exact `sources.read` parses the same exact
 file bytes. This repairs omitted catalog metadata in both projections without
-editing the catalog. A catalog/frontmatter workstream conflict disables automatic
-association and appears in Source details. The registry is read separately from
+editing the catalog. Catalog and frontmatter workstreams stay on the host: the source
+list, summaries, exact read and plan-association answers carry `workstream: null` in
+every source, read source and plan metadata, so the plan reader's meta line names no
+workstream. The exact Markdown, front matter included, is returned unchanged, and
+plan epics are kept. The registry is read separately from
 `config/orchestration/workstreams.yml` in `KONTOR_PLUGIN_ASMA_WORKSPACE` on each
 catalog refresh. Missing registry configuration is reported; no roster is hard-coded.
 
@@ -2028,8 +2044,10 @@ An explicit server-side reader argument takes precedence, followed by a nonblank
 reports an unavailable registry and does not fall back. The root must be absolute;
 the reader never infers it from cwd or native project names. Invalid/missing files
 and unsupported registry schemas retain diagnostics and empty registration data.
-Registered workstream keys and desk categories remain separate. This file configures
-only registry resolution; it does not change canonical-export execution context.
+Registered workstream keys and desk categories remain separate. Clients receive the
+registry's path, revision, desk categories and diagnostics, never its workstream keys
+or names. This file configures only registry resolution; it does not change
+canonical-export execution context.
 
 Discovery deduplicates copies by repository common directory, relative plan path
 and content revision. Divergent revisions remain separate source choices. Existing
@@ -2039,17 +2057,14 @@ Missing pinned paths remain unavailable until the owner repairs the path with th
 same bytes or explicitly authorizes another revision. Review candidate coverage
 and conflicts before the integrator installs it; the command never writes live config.
 
-Sessions shows global registered keys, declarations in the project/epic context,
-and observed native session classifications as distinct facts. Counts precede
+Sessions shows the associations the current context's sessions and workspaces
+carry and their observed native classifications. Counts precede
 search/state/workstream filters; zero sessions means none linked in the current
 inventory. Registered desk categories are separate from workstreams. Native desk,
 workspace and project identities remain native, including unlabelled sessions.
 
-Each workstream choice names its kind first: **desk category**, **plan only** (a plan
-declares it; no session or workspace is linked) or, for Other work, **no workstream
-link**. Session, workspace and plan counts follow, then **registered** or
-**unregistered** only while the registry is loaded; otherwise the footer says once
-that it is not. Counts follow the association the choice filters by, and the tree
+Each workstream choice names its kind first: **desk category** or, for Other work,
+**no workstream link**. Session and workspace counts follow. Counts follow the association the choice filters by, and the tree
 keeps every session of a native desk project under that desk. So a choice counting
 such sessions says "N shown under DESK • …", and a desk choice says how many more
 sessions its desk holds for other workstreams. Workspace counts cover workspaces
@@ -2058,27 +2073,20 @@ workspaces until workstream choices narrow it, and a desk choice says how many o
 its desk's native workspaces are empty. The shortcut for everything outside
 desks is **Outside desks** (saved views keep the `Other work` scope ID); the **Other
 work** group and choice hold only sessions with no workstream association. Details
-of such a session add a **Linking** line: why no plan links it (no known ASMA epic, no
-configured plan for its epic, plans bound to other projects, plans that do not agree
-on one ready workstream, or explicit plan links that do not resolve), and that
-Settings › Presentation and associations can map it or link a plan. No project or
-session name links a session.
+of such a session add a **Linking** line: Settings › Presentation and associations
+can map it to a workstream; project and session names, plans and Jira captures never
+link it.
 
 Display precedence is: saved session mapping, saved workspace mapping, desk label,
-workstream label, native desk classification — except a registry desk marked
-`match: fallback`, whose `paseo_project` sessions continue — then an applicable
-ready plan declaring the workstream of the session's epic, then that epic's `ws:`
-label in a ready Jira capture. An applicable ready plan and a label that disagree
-link nothing, and Details says the sources disagree. An explicit session-to-plan
-association uses plans alone. These associations drive workstream filters and
-counts. The unfiltered tree keeps each native desk project's sessions under that
-desk; under a workstream filter, sessions group by workstream and epic, one epic
-row across projects. Details names the plans or capture behind a derived
-workstream. Explicit plan project bindings constrain that fallback. Missing, unavailable or conflicting
-plans do not attach arbitrarily. Derived mappings remain in memory and never write
-preferences or native labels. Plan context includes the declaration and exact source
-revision; graphless plans have no task graph or inferred lifecycle. Historical,
-completed and draft plan declarations do not imply active work or live sessions.
+workstream label, then native desk classification; anything else is Other work.
+These associations drive workstream filters and counts. A plan's declared workstream
+and an epic's `ws:` label in a Jira capture no longer link a session: both come from
+the host's reading, not the viewer's own Jira access. The unfiltered tree keeps each
+native desk project's sessions under that desk; under a workstream filter, sessions
+group by workstream and epic, one epic row across projects. Explicit
+session-to-plan links and plan context are unchanged; graphless plans have no task
+graph or inferred lifecycle. Historical, completed and draft plan declarations do not
+imply active work or live sessions.
 
 Keep host-specific candidates and read evidence outside published source.
 
@@ -2208,7 +2216,9 @@ writes only the bounded JSON to stdout. The plugin retains its 2 MiB read cap.
 The projection keeps each selected epic's `ws:<key>` label as `ws`. Select Epic
 keys only: a key that is both a selected entry and another entry's child is
 rejected as ambiguous. A plugin older than this change rejects a projection
-carrying `ws`, so install before repointing the source. This capture is the
+carrying `ws`, so install before repointing the source. The plugin reads `ws` on the
+host only: the projection and identity export it sends a client carry no `ws` and no
+`ws:` labels, because they reflect the host's Jira access, not the viewer's. This capture is the
 resolver's dated epic source; the current identity export below is preferred
 for every key it covers.
 The projection retains the original observation time, source hash and selected
@@ -2326,6 +2336,17 @@ declaration, every workstream relation is unknown, and Assigned to me matches
 only epic and task assignees. `--self-check` runs the offline check on synthetic
 data.
 
+The declaration and the epics' workstreams stay on the host. The
+`responsibility.read` answer carries the realm, people, issues with their
+parents and assignees, and expiry. It never carries the declaration's keys,
+file or digest, nor any issue's workstreams, because a declared or captured
+key may be one the viewer's own Jira refuses. Its revision covers only what it
+sends, and an invalid projection is reported by field position, never by
+value. So on every client, Assigned to me matches only epic and task assignees.
+A session whose only relation is a workstream has unknown assignment, never
+"someone else's". Details says the workstream responsibility stays on the host.
+This is a deliberate limitation; the file itself is read as is.
+
 **Sort** in Filters keeps **Current order** by default (state order, the saved
 arrangement and Role order). **Last changed at**, **Created at** and **Title**
 order the entire filtered Flat list, or the sessions within each Grouped group;
@@ -2333,6 +2354,123 @@ groups keep their identity and order.
 Missing or invalid times sort last, and ties break on session ID. An explicit
 sort ignores the saved session order without rewriting it, and Arrange stays
 off until Current order is chosen again.
+
+### Your own Jira workstreams in My work (private pairing)
+
+My work can show the `ws:` workstreams of **your own** Jira epics in one
+project, read with your own asma-cli Jira settings from a terminal on the same
+computer as the Paseo host. Nothing is read, paired or shown until you choose
+**Connect Jira**. The keys appear only in that panel: they never join the
+workstream choices, counts, search, saved view or history of the session list,
+and they go when you disconnect.
+
+**What it needs.** A terminal session of your own user on the machine that runs
+the Paseo host, where asma-cli's Jira helper works (importable, or under
+`$ASMA_ROOT`) and resolves a project key; and the `kontor-viewer-reader` binary
+from this repository's `kontor-catalog` crate on `PATH` or passed with
+`--reader`. Installing that binary is a separate, held step; without it the
+helper stops before reading anything.
+
+**Steps.**
+
+1. In My work, choose **Connect Jira**. The panel shows a code such as
+   `AB3D-EFGH-JK7M`, valid once for two minutes.
+2. In your own terminal on that computer, run
+   `python3 <Kontor plugin folder>/scripts/connect-my-work.py` (the folder
+   `paseo plugin ls` lists for `kontor`; add `--project-key KEY` to choose
+   another project than asma-cli's). It refuses to run from a pipe or a file.
+3. Check the account, site and project Jira verified, then type the code.
+4. Both sides show a six-digit number. Answer `y` in the terminal only if My
+   work shows the same one. Until then My work knows only the code and that
+   number; the account, site and project reach it after you confirm.
+5. Keep the terminal open. **Disconnect** in My work, closing the panel,
+   switching host, losing the connection or closing the terminal ends the
+   session for both sides; Connect again starts a new, unbound pairing.
+
+**How it is bound.** The plugin listens on `<dir>/<tag>.sock`, where `<dir>` is
+`kontor-my-work-<uid>` under the temporary directory (or `KONTOR_MY_WORK_DIR`),
+created `0700` and refused if it is a link, another user's or shared; the
+socket is `0600`. Node offers no peer-credential check, so that directory is the
+boundary: only your own user on this machine can reach it, and a code sent
+anywhere else does nothing. The plugin and the terminal must agree on the
+temporary directory; set `KONTOR_MY_WORK_DIR` for both when they do not. The
+code is compared in constant time, used once, refused after three wrong tries
+and dropped after two minutes. The credential stays in the terminal helper's
+memory: it starts the reader with an empty environment and answers only the
+reader's fixed reads (cloud id without a credential, `myself`, the configured
+project, and level-one searches of the verified project id) on the configured
+HTTPS site root; anything else, a redirect, or another base URL ends it. Jira's
+text is printed without control characters.
+
+**Private workstream file.** While the pairing is live, the plugin also mirrors
+the sorted workstream keys into a connection-private file at
+`<PASEO_HOME>/plugin-state/kontor/my-work/<scope>/configs/workstreams.yaml`,
+where `<scope>` is a SHA-256 of a random per-connection value with the verified
+site, cloud, account and project. The file is **write-only for the plugin**; it
+contains only the format version, the state (`refreshing` | `ready` | `unavailable`
+| `expired`), the `updatedAt` and `expiresAt` timestamps, and the sorted keys.
+It never contains credentials, account details, project names, counts, or any
+host detail. **The panel never reads this file for permission**; only the live
+pairing decides what My work shows, checking `state` and `expiresAt` in memory.
+The end of the pairing removes the file and its own empty folders; a crash can
+leave an expired copy or a `.workstreams.yaml.*.tmp` beside it—neither carries
+permission and both may be deleted by hand. **A view is valid for 300 seconds
+from the reader's sweep; the panel drops it at the reader's deadline or 300
+seconds after arrival, whichever comes first. There is no polling; press
+Enter in the connected terminal to request a fresh read.**
+
+**Limits.** A view is valid for 300 seconds from the reader's sweep, the
+longest time a revoked permission can still show. The reader stamps each view
+with that deadline twice. One is on the wall clock. The other counts
+milliseconds on the reader's monotonic clock from the start signal it receives
+after you confirm. The plugin counts that second deadline from just before it
+sends its confirmation, which always comes before the start signal, and keeps
+the earlier of the two deadlines. It refuses a view without the monotonic
+deadline, a view whose deadline has passed and a view claiming more than 300
+seconds. Otherwise it expires the view at that earlier deadline on a monotonic
+timer, however late the relay delivered it, and My work and the private file
+show the same deadline. When the plugin observes the wall clock step back by
+more than a second, or its monotonic clock go backward, it refuses every later
+view on that pairing until you connect again. A forward and backward wall clock
+change that the plugin never observes does not end the pairing, and a valid
+view still shows until its original limit. The reader and the plugin must come
+from the same version, because this plugin ends the pairing on a view from an
+older reader. The panel
+also drops a view 300 seconds after it arrived by its own clock, whichever
+comes first, so a device clock that disagrees fails closed. A failed read
+clears the view at once; a `Retry-After` or the reader's own exhausted retry
+delay holds the next read until that deadline, however long. A view is
+delivered whole: the reader's walk stops at 5,000 epics and fails rather than
+return part of a project, so a view holds at most 5,000 keys. Its message may
+be up to 1 MiB once both sides have confirmed; before that, a message over
+64 KiB ends the pairing. The panel lists 24 keys at a time and offers a local
+filter from nine keys on; choosing a key shows its `ws:` label as selectable
+text to copy. Use **Previous** and **Next** to browse all results beyond 24,
+with the full 128-character filter preserved; filtering alone hides
+non-matching keys.
+If Jira refuses the account or project (401 or 403), or the terminal signs in as
+another account than the one confirmed, the reader stops and the pairing ends for
+good: account, site, project and view are cleared, later events are ignored, and
+only a fresh **Connect Jira** pairs again. A rate limit, an outage or an empty
+project keeps the pairing and shows unavailable or no workstreams. None of these
+states names anything Jira did not return for you.
+
+**Verify.** Offline, with synthetic data only:
+
+```bash
+python3 -I apps/paseo-plugin/scripts/connect-my-work.py --self-check
+cargo test -p kontor-catalog --test viewer_workstreams --test viewer_reader --bin kontor-viewer-reader
+cargo test -p kontor-jira --lib --test read_only
+KONTOR_VIEWER_READER=<path to kontor-viewer-reader> \
+  pnpm --filter @carasent/kontor-paseo-plugin exec vitest run \
+  test/my-work-jira.test.ts test/my-work-jira-ui.test.tsx test/my-work-jira-e2e.test.ts
+```
+
+The end-to-end test runs the real helper and reader against a synthetic
+loopback Jira and this plugin's subscription; without `KONTOR_VIEWER_READER`
+it is skipped, which is not a pass. Read back an installed build by connecting
+and checking the panel's account, project and key count against Jira. Live
+qualification against a real Jira account is a separate, held step.
 
 ### Offline qualification without installation
 
@@ -3068,7 +3206,11 @@ by these offline checks.
 
 `test/plan-workstreams.test.ts` reconciles every workstream choice with the tree:
 desk-held sessions are named, each session counts once, and choosing a choice shows
-exactly its count. It also pins choice wording and the unlinked-session plan notes.
+exactly its count. It also pins that choices come only from local labels, mappings
+and native desks, and name no registration or plan.
+`test/read-sources.test.ts` checks the returned shapes of the source list,
+summaries, exact read and plan-association answers: no workstream in any source,
+read source, plan metadata or registry, with the Markdown unchanged.
 `test/session-directory.test.ts` covers a 505-session three-page walk, repeated
 and missing cursors, native upserts/removals, attention, archival scope,
 recognized epic/workstream label search, disconnect staleness, reconnect

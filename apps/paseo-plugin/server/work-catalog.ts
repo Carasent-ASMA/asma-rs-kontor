@@ -21,6 +21,7 @@ import {
   type WorkCatalogRead,
   type WorkCatalogSource,
   type WorkCatalogView,
+  type ClientWorkCatalogView,
 } from "../shared/work-catalog";
 import { DEFAULT_CREDENTIAL_TIER, readConfig, type KontorPluginConfig } from "./config";
 
@@ -57,7 +58,121 @@ class CatalogReadFailure extends Error {
   }
 }
 
+/**
+ * Stable, value-free error reasons for client responses.
+ * Never exposes raw observer/daemon strings or arbitrary exception messages.
+ */
+type NativeErrorReason =
+  | "observer_unavailable"
+  | "observer_incompatible"
+  | "native_mismatched_host"
+  | "native_no_generation"
+  | "native_frame_exceeded"
+  | "native_unknown"
+  | "snapshot_no_native"
+  | "fallback_error";
+
+type CatalogErrorReason =
+  | "observer_unavailable"
+  | "observer_incompatible"
+  | "native_error"
+  | "no_snapshot";
+
+/**
+ * Map a CatalogReadFailure or arbitrary error to a stable catalog error reason.
+ */
+function toCatalogErrorReason(error: unknown): CatalogErrorReason {
+  if (error instanceof CatalogReadFailure) {
+    return error.kind === "unavailable" ? "observer_unavailable" : "observer_incompatible";
+  }
+  return "observer_unavailable";
+}
+
+/**
+ * Map a native error (from observation.native.error or fallback) to a stable native error reason.
+ */
+function toNativeErrorReason(error: string | null, fallbackKind?: FailureKind): NativeErrorReason {
+  if (!error) return "native_unknown";
+  const msg = error.toLowerCase();
+  if (msg.includes("exact server id")) return "native_mismatched_host";
+  if (msg.includes("no complete generation")) return "native_no_generation";
+  if (msg.includes("bounded read")) return "native_frame_exceeded";
+  if (msg.includes("upgrade kontor-mcp") || msg.includes("not_found")) return "observer_incompatible";
+  if (msg.includes("could not be started") || msg.includes("could not reach") || msg.includes("ended without an answer") || msg.includes("did not answer within") || msg.includes("observer failed")) return "observer_unavailable";
+  if (fallbackKind === "incompatible") return "observer_incompatible";
+  if (fallbackKind === "unavailable") return "observer_unavailable";
+  return "native_unknown";
+}
+
+/**
+ * Safe coverage detail for client view.
+ */
+const SAFE_COVERAGE_DETAIL = "[detail redacted]";
+/**
+ * Safe coverage state for client view.
+ */
+const SAFE_COVERAGE_STATE = "unknown";
+/**
+ * Safe conflict message for client view.
+ */
+const SAFE_CONFLICT_MESSAGE = "[conflict detail redacted]";
+/**
+ * Safe source error for client view.
+ */
+const SAFE_SOURCE_ERROR = "Unavailable";
+/**
+ * Safe entry conflict message for client view.
+ */
+const SAFE_ENTRY_CONFLICT = "[entry conflict redacted]";
+/**
+ * Neutral subject for coverage/conflicts.
+ */
+const NEUTRAL_SUBJECT = "catalog";
+/**
+ * Safe conflict kind for source conflicts.
+ */
+const SAFE_CONFLICT_KIND = "catalog_conflict";
+/**
+ * Safe conflict kind for entry conflicts.
+ */
+const SAFE_ENTRY_CONFLICT_KIND = "entry_conflict";
+
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Normalize a UTC timestamp to canonical form with exactly 3 fractional digits.
+ * Examples:
+ *   "2026-10-25T06:14:01Z"         -> "2026-10-25T06:14:01.000Z"
+ *   "2026-10-25T06:14:01.1Z"       -> "2026-10-25T06:14:01.100Z"
+ *   "2026-10-25T06:14:01.12Z"      -> "2026-10-25T06:14:01.120Z"
+ *   "2026-10-25T06:14:01.123Z"     -> "2026-10-25T06:14:01.123Z"
+ *   "2026-10-25T06:14:01.1234Z"    -> "2026-10-25T06:14:01.123Z" (truncated)
+ */
+function normalizeToCanonicalUtc(value: string): string {
+  const match = value.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/);
+  if (!match) return value; // shouldn't happen if regex validated
+  const [, base, frac = ""] = match;
+  const frac3 = (frac + "000").slice(0, 3);
+  return `${base}.${frac3}Z`;
+}
+
+/**
+ * Validate that a string is a strictly valid ISO 8601 UTC timestamp.
+ * Returns the original input string if valid, otherwise null.
+ * Accepts formats like "2026-10-25T06:14:01Z" or "2026-10-25T06:14:01.000Z" or "2026-10-25T06:14:01.1Z" etc.
+ */
+function validateIsoUtcTimestamp(value: string | null | undefined): string | null {
+  if (!value || typeof value !== "string") return null;
+  // Strict ISO 8601 UTC regex: YYYY-MM-DDTHH:mm:ss(.sss)?Z (1-3 fractional digits)
+  const isoUtcRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+  if (!isoUtcRegex.test(value)) return null;
+  const date = new Date(value);
+  if (isNaN(date.getTime())) return null;
+  // Compare canonical forms: both normalized to exactly 3 fractional digits
+  const canonicalInput = normalizeToCanonicalUtc(value);
+  const canonicalDate = date.toISOString(); // always has .000
+  return canonicalInput === canonicalDate ? value : null;
+}
 
 function parse(text: string): unknown {
   try {
@@ -473,7 +588,8 @@ function projectEntry(entry: DaemonEntriesView["entries"][number]): WorkCatalogE
     state: entry.state,
     sourceIds: unique(entry.occurrences.flatMap((occurrence) => occurrence.source_ids)),
     epic: entry.occurrences.find((occurrence) => occurrence.content.epic !== null)?.content.epic ?? null,
-    workstream: entry.occurrences.find((occurrence) => occurrence.content.workstream !== null)?.content.workstream ?? null,
+    // A plan's declared workstream stays on this host, as in the source catalog's answers.
+    workstream: null,
     repositoryIds: unique(entry.occurrences.map((occurrence) => occurrence.repository_id)),
     relativePaths: unique(entry.occurrences.map((occurrence) => occurrence.relative_path)),
     conflicts: entry.conflicts.map((conflict) => ({ kind: conflict.kind, message: conflict.message, observedAt: conflict.observed_at })),
@@ -493,6 +609,31 @@ export function projectWorkCatalog(sources: DaemonSourcesView, entries: DaemonEn
     sources: projectSources(sources),
     entries: [...unique.values()].sort((left, right) => left.logicalPlanId.localeCompare(right.logicalPlanId)),
     entriesTruncated,
+  };
+}
+
+/**
+ * Redacted in memory on the way out: whatever view a read, a v1 or v2 snapshot or a retained plan carries, no entry
+ * names a workstream, and every other field is kept. The snapshot file and its history are not rewritten.
+ * Source coverage details, conflict messages, source errors, and entry conflict messages are replaced with
+ * fixed safe constants to prevent workstream leakage; counts are preserved.
+ * Diagnostic subjects/kinds are replaced with neutral safe values; observedAt timestamps are validated
+ * and only returned when strictly valid ISO UTC, otherwise null for source conflicts and empty string for entry conflicts.
+ */
+export function clientWorkCatalogView(view: WorkCatalogView): ClientWorkCatalogView {
+  return {
+    ...view,
+    sources: view.sources.map((source) => ({
+      ...source,
+      coverage: source.coverage.map((cov) => ({ ...cov, subject: NEUTRAL_SUBJECT, detail: SAFE_COVERAGE_DETAIL, state: SAFE_COVERAGE_STATE })),
+      conflicts: source.conflicts.map((conf) => ({ ...conf, kind: SAFE_CONFLICT_KIND, subject: NEUTRAL_SUBJECT, message: SAFE_CONFLICT_MESSAGE, observedAt: validateIsoUtcTimestamp(conf.observedAt) })),
+      error: source.error !== null ? SAFE_SOURCE_ERROR : null,
+    })),
+    entries: view.entries.map((entry) => ({
+      ...entry,
+      workstream: null,
+      conflicts: entry.conflicts.map((conf) => ({ ...conf, kind: SAFE_ENTRY_CONFLICT_KIND, message: SAFE_ENTRY_CONFLICT, observedAt: validateIsoUtcTimestamp(conf.observedAt) ?? "" })),
+    })),
   };
 }
 
@@ -626,7 +767,11 @@ export async function writeWorkCatalogSnapshot(path: string, input: WorkCatalogS
   }
 }
 
-function nativeRead(input: {
+/**
+ * Build a native read result object directly.
+ * This avoids TypeScript inference issues with the nativeRead function.
+ */
+function makeNativeRead(input: {
   mode: WorkCatalogNativeRead["mode"];
   hostId: string;
   runtimeInstance: string | null;
@@ -669,44 +814,113 @@ export async function loadWorkCatalog(
       savedAt: checkedAt,
     });
     const kept = written !== null && written.sourceAsOf === sourceAsOf;
-    const native = observation.native.view !== null
-      ? nativeRead({ mode: "catalog", hostId: options.hostId, runtimeInstance: observation.native.runtimeInstance, checkedAt, view: observation.native.view, error: observation.native.error, snapshotSavedAt: written?.native === null ? null : written?.savedAt ?? null })
-      : written?.native !== null && written?.native !== undefined
-        ? nativeRead({ mode: "snapshot", hostId: options.hostId, runtimeInstance: written.runtimeInstance, checkedAt, view: written.native, error: observation.native.error, snapshotSavedAt: written.savedAt })
-        : nativeRead({ mode: "unavailable", hostId: options.hostId, runtimeInstance: null, checkedAt, view: null, error: observation.native.error, snapshotSavedAt: null });
+    // Sanitize native error from observation
+    const nativeError = observation.native.error ? toNativeErrorReason(observation.native.error) : null;
+    let native: WorkCatalogNativeRead;
+    if (observation.native.view !== null) {
+      const nativeInput = {
+        mode: "catalog" as const,
+        hostId: options.hostId,
+        runtimeInstance: observation.native.runtimeInstance,
+        checkedAt,
+        view: observation.native.view,
+        error: nativeError,
+        snapshotSavedAt: written?.native === null ? null : written?.savedAt ?? null,
+      };
+      native = makeNativeRead(nativeInput);
+    } else if (written?.native !== null && written?.native !== undefined) {
+      const nativeInput = {
+        mode: "snapshot" as const,
+        hostId: options.hostId,
+        runtimeInstance: written.runtimeInstance,
+        checkedAt,
+        view: written.native,
+        error: nativeError,
+        snapshotSavedAt: written.savedAt,
+      };
+      native = makeNativeRead(nativeInput);
+    } else {
+      const nativeInput = {
+        mode: "unavailable" as const,
+        hostId: options.hostId,
+        runtimeInstance: null,
+        checkedAt,
+        view: null,
+        error: nativeError,
+        snapshotSavedAt: null,
+      };
+      native = makeNativeRead(nativeInput);
+    }
     return {
       mode: "catalog",
       checkedAt,
       sourceAsOf,
-      view,
+      view: clientWorkCatalogView(view),
       error: null,
       snapshot: kept ? { savedAt: written.savedAt, sourceAsOf: written.sourceAsOf } : null,
       native,
     };
   } catch (error) {
     const failure = error instanceof CatalogReadFailure ? error : new CatalogReadFailure("unavailable", error instanceof Error ? error.message : String(error));
+    const catalogErrorReason = toCatalogErrorReason(failure);
     const snapshot = await readWorkCatalogSnapshot(snapshotPath, options.hostId);
     if (snapshot !== null) {
+      // Sanitize native error for snapshot fallback - snapshot.native is a view without error field
+      const fallbackNativeError = snapshot.native !== null ? toNativeErrorReason(failure.message) : "snapshot_no_native";
+      let native: WorkCatalogNativeRead;
+      if (snapshot.native !== null) {
+        const nativeInput: Parameters<typeof makeNativeRead>[0] = {
+          mode: "snapshot" as const,
+          hostId: options.hostId,
+          runtimeInstance: snapshot.runtimeInstance,
+          checkedAt,
+          view: snapshot.native,
+          error: fallbackNativeError,
+          snapshotSavedAt: snapshot.savedAt,
+        };
+        native = makeNativeRead(nativeInput);
+      } else {
+        const nativeInput = {
+          mode: "unavailable" as const,
+          hostId: options.hostId,
+          runtimeInstance: null,
+          checkedAt,
+          view: null,
+          error: fallbackNativeError,
+          snapshotSavedAt: null,
+        };
+        native = makeNativeRead(nativeInput);
+      }
       return {
         mode: "snapshot",
         checkedAt,
         sourceAsOf: snapshot.sourceAsOf,
-        view: snapshot.view,
-        error: failure.message,
+        view: clientWorkCatalogView(snapshot.view),
+        error: catalogErrorReason,
         snapshot: { savedAt: snapshot.savedAt, sourceAsOf: snapshot.sourceAsOf },
-        native: snapshot.native !== null
-          ? nativeRead({ mode: "snapshot", hostId: options.hostId, runtimeInstance: snapshot.runtimeInstance, checkedAt, view: snapshot.native, error: failure.message, snapshotSavedAt: snapshot.savedAt })
-          : nativeRead({ mode: "unavailable", hostId: options.hostId, runtimeInstance: null, checkedAt, view: null, error: `${failure.message} No native snapshot for this host is stored.`, snapshotSavedAt: null }),
+        native,
       };
     }
+    const unavailableNativeError = toNativeErrorReason(failure.message);
     return {
       mode: "unavailable",
       checkedAt,
       sourceAsOf: null,
       view: null,
-      error: failure.message,
+      error: catalogErrorReason,
       snapshot: null,
-      native: nativeRead({ mode: "unavailable", hostId: options.hostId, runtimeInstance: null, checkedAt, view: null, error: failure.message, snapshotSavedAt: null }),
+      native: (() => {
+        const nativeInput = {
+          mode: "unavailable" as const,
+          hostId: options.hostId,
+          runtimeInstance: null,
+          checkedAt,
+          view: null,
+          error: unavailableNativeError,
+          snapshotSavedAt: null,
+        };
+        return makeNativeRead(nativeInput);
+      })(),
     };
   }
 }

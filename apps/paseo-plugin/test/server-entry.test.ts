@@ -106,6 +106,12 @@ describe("server entry floor mode", () => {
     started.cleanup();
   });
 
+  it("registers the My work Jira pairing subscription once", () => {
+    const started = start();
+    expect(started.handlers.filter(name => name.startsWith("my-work."))).toEqual(["my-work.jira"]);
+    started.cleanup();
+  });
+
   it("registers the read-only desk projection once", () => {
     const desk = start();
     expect(desk.handlers.filter(name => name.startsWith("pr-desk."))).toEqual(["pr-desk.read"]);

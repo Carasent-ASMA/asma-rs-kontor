@@ -34,7 +34,7 @@ export const WORKSTREAM_CONFLICT = "Catalog and frontmatter workstreams conflict
 /** The plan front-matter workstream grammar; the capture writes only registered `ws:<key>` labels. */
 export const workstreamKey = z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
 export const jiraIssueSchema = z.object({ key: jiraKey, status: z.string().min(1).max(160), cat: z.enum(["new", "indeterminate", "done"]) }).strict();
-/** `ws` is the epic's Jira `ws:<key>` label as captured; absent when the capture names none. */
+/** `ws` is the epic's Jira `ws:<key>` label as captured, read on the host only; no client payload carries it. */
 export const jiraEpicSchema = jiraIssueSchema.extend({ ws: workstreamKey.optional(), children: z.array(jiraIssueSchema).max(2000) }).strict();
 /** Bounded field projection of the existing historical source, never a live feed. */
 export const jiraHistorySchema = z.object({
@@ -101,6 +101,8 @@ export const workstreamRegistrySchema = z.object({
   desks: z.record(z.string(), z.object({ name: z.string(), match: z.enum(["first", "fallback"]).optional(), paseo_project: z.string().optional() })), diagnostics: z.array(z.string()),
 });
 export type WorkstreamRegistry = z.infer<typeof workstreamRegistrySchema>;
+/** What a client receives of the registry; its workstream keys and names never leave the host. */
+export const clientRegistrySchema = workstreamRegistrySchema.omit({ workstreams: true }).strict();
 export const sourceReadSchema = z.object({
   source: sourceSummarySchema, status: z.enum(["ready", "partial", "unavailable"]),
   revision: z.string().nullable(), readAt: z.string(), modifiedAt: z.string().nullable(),
@@ -109,7 +111,7 @@ export const sourceReadSchema = z.object({
   planMetadata: z.object({ workstream: z.string().nullable(), epic: z.string().nullable(), diagnostics: z.array(z.string()) }).optional(),
 });
 export const listReadSources = defineRpc({ name: "sources.list", input: z.object({}).strict(),
-  output: z.object({ sources: z.array(sourceSummarySchema), diagnostics: z.array(z.string()), registry: workstreamRegistrySchema.optional() }) });
+  output: z.object({ sources: z.array(sourceSummarySchema), diagnostics: z.array(z.string()), registry: clientRegistrySchema.optional() }) });
 export const readSource = defineRpc({ name: "sources.read", input: z.object({ sourceId: z.string().min(1).max(128) }).strict(),
   output: sourceReadSchema });
 /**
@@ -122,7 +124,7 @@ export const sourceSummaryReadSchema = sourceReadSchema.extend({
 export type SourceSummaryRead = z.infer<typeof sourceSummaryReadSchema>;
 export const readSourceSummaries = defineRpc({ name: "sources.summaries", input: z.object({}).strict(),
   output: z.object({ sources: z.array(sourceSummarySchema), diagnostics: z.array(z.string()),
-    registry: workstreamRegistrySchema.optional(), reads: z.record(z.string(), sourceSummaryReadSchema) }) });
+    registry: clientRegistrySchema.optional(), reads: z.record(z.string(), sourceSummaryReadSchema) }) });
 export const readPlanAssociations = defineRpc({ name: "sources.associations", input: z.object({}).strict(),
   output: z.object({ status: z.enum(["ready", "invalid", "unavailable"]), associations: z.record(z.string(), z.array(z.string())),
     sources: z.array(sourceSummarySchema), error: z.string().nullable() }) });

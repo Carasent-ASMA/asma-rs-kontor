@@ -165,7 +165,9 @@ describe("operator registry configuration", () => {
     const handler = server.handle.mock.calls.find(([rpc]) => rpc.name === listReadSources.name)![1];
     const result = await handler({ workspaceRoot: "/caller/path" });
     expect(result.registry.path).toBe(join(workspace, "config/orchestration/workstreams.yml"));
-    expect(Object.keys(result.registry.workstreams)).toEqual(["access"]); expect(result.sources).toEqual([]);
+    // The host read the registry's keys; the client receives its file, revision, desks and diagnostics, never a workstream.
+    expect(result.registry).not.toHaveProperty("workstreams"); expect(JSON.stringify(result)).not.toContain("access"); expect(result.sources).toEqual([]);
+    expect(Object.keys((await readWorkstreamRegistry(workspace)).workstreams)).toEqual(["access"]);
     stop();
   });
 });

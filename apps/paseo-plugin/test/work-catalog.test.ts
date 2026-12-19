@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readConfig } from "../server/config";
+import { readWorkCatalog } from "../shared/work-catalog";
 import {
   loadWorkCatalog,
   observeWorkCatalog,
@@ -228,10 +229,10 @@ describe("the plugin's shared catalog read", () => {
     expect(read.error).toBeNull();
     expect(read.view?.sources.map((value) => value.source)).toEqual(["plan", "jira", "native"]);
     expect(read.view?.sources[0]).toMatchObject({ state: "complete", generation: 4, asOf: AS_OF, pendingVerification: 3 });
-    expect(read.view?.sources[1]?.conflicts[0]).toMatchObject({ kind: "moved_key", subject: "ASMA-1" });
+    expect(read.view?.sources[1]?.conflicts[0]).toMatchObject({ kind: "catalog_conflict", subject: "catalog" });
     expect(read.view?.entries.map((value) => value.logicalPlanId)).toEqual(["plan-a", "plan-b", "plan-c"]);
     expect(read.view?.entries.find((value) => value.logicalPlanId === "plan-a")).toMatchObject({
-      sourceIds: ["source-a"], epic: "ASMA-1", workstream: "kontor", pendingVerification: 1,
+      sourceIds: ["source-a"], epic: "ASMA-1", workstream: null, pendingVerification: 1,
     });
     expect(read.view?.entriesTruncated).toBe(false);
     expect(read.snapshot).toEqual({ savedAt: new Date(Date.parse(AS_OF)).toISOString(), sourceAsOf: AS_OF });
@@ -272,7 +273,7 @@ describe("the plugin's shared catalog read", () => {
     expect(fallback.checkedAt).not.toBe(fallback.sourceAsOf);
     expect(fallback.view).toEqual(live.view);
     expect(fallback.snapshot).toEqual({ savedAt: new Date(Date.parse(AS_OF)).toISOString(), sourceAsOf: AS_OF });
-    expect(fallback.error).toContain("could not be started");
+    expect(fallback.error).toBe("observer_unavailable");
   });
 
   it("reports unavailable, never an empty catalog, when there is no snapshot", async () => {
@@ -283,7 +284,7 @@ describe("the plugin's shared catalog read", () => {
       snapshotPath: join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE),
     });
     expect(read).toMatchObject({ mode: "unavailable", view: null, snapshot: null, sourceAsOf: null });
-    expect(read.error).toContain("could not be started");
+    expect(read.error).toBe("observer_unavailable");
   });
 
   it("treats a missing observer tool as incompatible and keeps the snapshot", async () => {
@@ -300,7 +301,7 @@ describe("the plugin's shared catalog read", () => {
     });
     expect(read.mode).toBe("snapshot");
     expect(read.sourceAsOf).toBe(AS_OF);
-    expect(read.error).toContain("upgrade kontor-mcp");
+    expect(read.error).toBe("observer_incompatible");
   });
 
   it("follows entry cursors, bounded, and sends the continuation unchanged", async () => {
@@ -396,7 +397,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.view?.entries).toHaveLength(3);
     expect(read.native.mode).toBe("unavailable");
-    expect(read.native.error).toContain("bounded read");
+    expect(read.native.error).toBe("native_frame_exceeded");
   }, 30_000);
 
   it("refuses an unterminated observer frame beyond the bounded read", async () => {
@@ -410,7 +411,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.view?.entries).toHaveLength(3);
     expect(read.native.mode).toBe("unavailable");
-    expect(read.native.error).toContain("bounded read");
+    expect(read.native.error).toBe("native_frame_exceeded");
   }, 30_000);
 
   it("leaves every operator-owned source file byte-identical through a fallback", async () => {
@@ -475,7 +476,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.native.mode).toBe("unavailable");
     expect(read.native.view).toBeNull();
-    expect(read.native.error).toContain("exact server id");
+    expect(read.native.error).toBe("native_mismatched_host");
   });
 
   it("pages the native inventory by its generation-bound cursor", async () => {
@@ -535,7 +536,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.view?.entries).toHaveLength(3);
     expect(read.native.mode).toBe("unavailable");
-    expect(read.native.error).toContain("upgrade kontor-mcp");
+    expect(read.native.error).toBe("observer_incompatible");
   });
 
   it("reads a legacy v1 snapshot for the plan view and never invents native rows", async () => {
@@ -558,7 +559,7 @@ describe("the plugin's shared catalog read", () => {
     expect(read.view?.schemaVersion).toBe(1);
     expect(read.native.mode).toBe("unavailable");
     expect(read.native.view).toBeNull();
-    expect(read.native.error).toContain("No native snapshot for this host");
+    expect(read.native.error).toBe("snapshot_no_native");
   });
 
   it("refuses a snapshot written for another host", async () => {
@@ -597,11 +598,183 @@ describe("the plugin's shared catalog read", () => {
     expect(read.mode).toBe("catalog");
     expect(read.native.mode).toBe("snapshot");
     expect(read.native.view?.sessions.map((session) => session.sessionId)).toEqual(["session-a", "session-b"]);
-    expect(read.native.error).toContain("exact server id");
+    expect(read.native.error).toBe("native_mismatched_host");
   });
 
   it("keeps the snapshot path inside the plugin configuration directory", async () => {
     const { paseoHome, configDirectory } = await sandbox();
     expect(workCatalogSnapshotPath(configFor("kontor-mcp", paseoHome))).toBe(join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE));
   });
+});
+
+describe("no structured workstream leaves the host from a stored or retained view", () => {
+  const SENTINEL = "sentinel-hidden-ws";
+  const LATER = "2026-10-25T08:00:00Z";
+  const entry = { logicalPlanId: "plan-a", kind: "plan" as const, title: "Plan A", state: "active" as const, sourceIds: ["source-a"], epic: "ASMA-1",
+    workstream: SENTINEL, repositoryIds: ["repo-1"], relativePaths: ["_docs/plans/a.md"], conflicts: [], pendingVerification: 1, lastSeen: AS_OF };
+  const viewAt = (asOf: string) => ({
+    schemaVersion: 1 as const,
+    sources: (["plan", "jira", "native"] as const).map((name) => ({ source: name, state: "complete" as const, generation: 4, attemptedGeneration: 5, asOf,
+      error: `source error ${SENTINEL}`, retryAt: null,
+      coverage: [{ subject: "collection", state: "complete", detail: `contains ws:${SENTINEL}` }],
+      conflicts: [{ kind: "moved_key", subject: "ASMA-1", message: `ws:${SENTINEL} moved`, observedAt: "2026-10-25T06:14:01Z" }],
+      pendingVerification: 0 })),
+    entries: [entry],
+    entriesTruncated: false,
+  });
+  const missing = (paseoHome: string) => configFor(join(paseoHome, "missing-kontor-mcp"), paseoHome);
+  /** Every other field of the stored entry arrives unchanged; the answer, serialized, has no sentinel. */
+  const redacted = (read: Awaited<ReturnType<typeof loadWorkCatalog>>) => {
+    expect(read.view?.entries).toEqual([{ ...entry, workstream: null }]);
+    expect(JSON.stringify(readWorkCatalog.output.parse(read))).not.toContain(SENTINEL);
+  };
+
+  it.each([1, 2] as const)("sends none from a v%i snapshot, which keeps it as history", async (version) => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    const view = viewAt(AS_OF);
+    await writeFile(path, JSON.stringify(version === 1
+      ? { schema: "kontor/plugin-work-catalog@1", version: 1, savedAt: LATER, sourceAsOf: AS_OF, view }
+      : { schema: "kontor/plugin-work-catalog@2", version: 2, savedAt: LATER, sourceAsOf: AS_OF, hostId: HOST_ID, runtimeInstance: null, nativeAsOf: null, native: null, view }));
+    const before = await readFile(path, "utf8");
+    // Through the shared, cached reader the RPC answers from.
+    const read = await workCatalogReader(() => missing(paseoHome), () => 0)(HOST_ID);
+    expect(read.mode).toBe("snapshot");
+    redacted(read);
+    // Negative control: the sentinel is really there, on disk and in the host-side read, and nothing rewrote it.
+    expect(before).toContain(SENTINEL);
+    expect(await readFile(path, "utf8")).toBe(before);
+    expect((await readWorkCatalogSnapshot(path, HOST_ID))?.view.entries[0]?.workstream).toBe(SENTINEL);
+    expect(() => readWorkCatalog.output.parse({ ...read, view })).toThrow();
+  });
+
+  it("sends none from a retained newer plan view, live or after the observer fails", async () => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    await writeWorkCatalogSnapshot(path, { hostId: HOST_ID, view: viewAt(LATER), native: null, savedAt: LATER });
+    // A live read older than the retained plan keeps that plan in the file; the observer's own entries declare "kontor".
+    const live = await loadWorkCatalog(configFor((await fakeMcp()).command, paseoHome), { hostId: HOST_ID, now: () => Date.parse("2026-10-25T09:00:00Z"), snapshotPath: path });
+    expect(live.mode).toBe("catalog");
+    expect(live.view?.entries.length).toBeGreaterThan(0);
+    expect(live.view?.entries.every((value) => value.workstream === null)).toBe(true);
+    expect(live.view?.entries.find((value) => value.logicalPlanId === "plan-a")).toMatchObject({ epic: "ASMA-1", sourceIds: ["source-a"] });
+    expect((await readWorkCatalogSnapshot(path, HOST_ID))?.view.entries).toEqual([entry]);
+    const fallback = await loadWorkCatalog(missing(paseoHome), { hostId: HOST_ID, now: () => Date.parse("2026-10-25T09:01:00Z"), snapshotPath: path });
+    expect(fallback.mode).toBe("snapshot");
+    expect(fallback.sourceAsOf).toBe(LATER);
+    redacted(fallback);
+    expect(await readFile(path, "utf8")).toContain(SENTINEL);
+  });
+
+  it("sends none from a live catalog read with native inventory", async () => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    await writeWorkCatalogSnapshot(path, { hostId: HOST_ID, view: viewAt(LATER), native: null, savedAt: LATER });
+    // Live read with native view
+    const live = await loadWorkCatalog(configFor((await fakeMcp()).command, paseoHome), { hostId: HOST_ID, now: () => Date.parse("2026-10-25T09:00:00Z"), snapshotPath: path });
+    expect(live.mode).toBe("catalog");
+    expect(live.view?.entries.every((value) => value.workstream === null)).toBe(true);
+    expect(live.native.mode).toBe("catalog");
+    expect(live.native.view).not.toBeNull();
+    // Serialized output must not contain sentinel
+    expect(JSON.stringify(readWorkCatalog.output.parse(live))).not.toContain(SENTINEL);
+    // Snapshot file on disk still has sentinel (history unchanged)
+    expect(await readFile(path, "utf8")).toContain(SENTINEL);
+  });
+
+  it("sends none when observer fails with malformed native frame and falls back to snapshot", async () => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    await writeWorkCatalogSnapshot(path, { hostId: HOST_ID, view: viewAt(LATER), native: null, savedAt: LATER });
+    // Observer returns an oversized native frame (malformed)
+    const huge = nativePage({
+      sessions: [nativeSession("huge", { title: "x".repeat(FRAME_OVER_LIMIT) })],
+    });
+    const fake = await fakeMcp({ nativePages: { first: huge } });
+    const fallback = await loadWorkCatalog(configFor(fake.command, paseoHome), { hostId: HOST_ID, now: () => Date.parse("2026-10-25T09:00:00Z"), snapshotPath: path });
+    expect(fallback.mode).toBe("catalog"); // plan catalog still works
+    expect(fallback.view?.entries.every((value) => value.workstream === null)).toBe(true);
+    expect(fallback.native.mode).toBe("unavailable");
+    expect(fallback.native.error).toBe("native_frame_exceeded");
+    expect(JSON.stringify(readWorkCatalog.output.parse(fallback))).not.toContain(SENTINEL);
+    expect(await readFile(path, "utf8")).toContain(SENTINEL);
+  });
+
+  it("sends none with no snapshot at all and unavailable native", async () => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    // No snapshot file exists
+    const read = await loadWorkCatalog(configFor(join(paseoHome, "missing-kontor-mcp"), paseoHome), { hostId: HOST_ID, now: () => Date.parse(AS_OF), snapshotPath: path });
+    expect(read.mode).toBe("unavailable");
+    expect(read.view).toBeNull();
+    expect(read.native.mode).toBe("unavailable");
+    // Even in unavailable mode, serialized output must be valid and contain no sentinel
+    const parsed = readWorkCatalog.output.parse(read);
+    expect(parsed.mode).toBe("unavailable");
+    expect(JSON.stringify(parsed)).not.toContain(SENTINEL);
+  });
+
+  it("sends none from v1 snapshot when v2 native is unavailable", async () => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    const view = viewAt(AS_OF);
+    await writeFile(path, JSON.stringify({ schema: "kontor/plugin-work-catalog@1", version: 1, savedAt: LATER, sourceAsOf: AS_OF, view }));
+    // Observer fails completely (both sources and native)
+    const fake = await fakeMcp({ refuseSources: true, refuseNative: true });
+    const read = await loadWorkCatalog(configFor(fake.command, paseoHome), { hostId: HOST_ID, now: () => Date.parse("2026-10-25T09:00:00Z"), snapshotPath: path });
+    expect(read.mode).toBe("snapshot");
+    expect(read.view?.entries.every((value) => value.workstream === null)).toBe(true);
+    expect(read.native.mode).toBe("unavailable");
+    expect(JSON.stringify(readWorkCatalog.output.parse(read))).not.toContain(SENTINEL);
+    // v1 snapshot on disk still has sentinel (observer fails completely, no overwrite)
+    expect(await readFile(path, "utf8")).toContain(SENTINEL);
+  });
+
+  it("sends none from v2 snapshot when observer unavailable and native snapshot retained", async () => {
+    const { paseoHome, configDirectory } = await sandbox();
+    const path = join(configDirectory, WORK_CATALOG_SNAPSHOT_FILE);
+    const view = viewAt(AS_OF);
+    // Write v2 snapshot with a minimal valid projected native view
+    const minimalNativeView = {
+      runtimeInstance: RUNTIME,
+      generation: 4,
+      asOf: AS_OF,
+      source: "database" as const,
+      archiveScope: true,
+      truncated: false,
+      projects: [],
+      workspaces: [],
+      sessions: [],
+    };
+    await writeWorkCatalogSnapshot(path, { hostId: HOST_ID, view: viewAt(LATER), native: minimalNativeView, savedAt: LATER });
+    // Observer completely unavailable
+    const fake = await fakeMcp({ refuseSources: true, refuseNative: true });
+    const read = await loadWorkCatalog(configFor(fake.command, paseoHome), { hostId: HOST_ID, now: () => Date.parse("2026-10-25T09:00:00Z"), snapshotPath: path });
+    expect(read.mode).toBe("snapshot");
+    expect(read.view?.entries.every((value) => value.workstream === null)).toBe(true);
+    // Native snapshot is retained from the file (since observer failed)
+    expect(read.native.mode).toBe("snapshot");
+    expect(read.native.view).not.toBeNull();
+    expect(JSON.stringify(readWorkCatalog.output.parse(read))).not.toContain(SENTINEL);
+    // Snapshot on disk still has sentinel
+    expect(await readFile(path, "utf8")).toContain(SENTINEL);
+  });
+
+  it("sends none with no snapshot and observer throwing Error with sentinel", async () => {
+    const { paseoHome } = await sandbox();
+    const read = await loadWorkCatalog(configFor(join(paseoHome, "missing-kontor-mcp"), paseoHome), {
+      hostId: HOST_ID, now: () => Date.parse(AS_OF),
+      observe: async () => { throw new Error(`observer failed ${SENTINEL}`); }
+    });
+    expect(read.mode).toBe("unavailable");
+    expect(read.view).toBeNull();
+    expect(read.native.mode).toBe("unavailable");
+    expect(read.error).toBe("observer_unavailable");
+    expect(read.native.error).toBe("observer_unavailable");
+    // Serialized output must not contain sentinel
+    const parsed = readWorkCatalog.output.parse(read);
+    expect(JSON.stringify(parsed)).not.toContain(SENTINEL);
+  });
+
+
 });
