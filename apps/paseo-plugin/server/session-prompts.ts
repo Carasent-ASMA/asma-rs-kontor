@@ -60,7 +60,7 @@ export type ResolvedPrompts = {
   /** The core-team seat whose fleet binding a launch's route uses; absent keeps the code's own seat selection. */
   fleetSlots: Partial<Record<PersonaKind, string>>;
   messages: { handoffIntro: string; bootstrapNotice: string };
-  /** The model a new lead starts with when the operator saved none; null keeps the code's Codex default. */
+  /** The model a new lead starts with when the operator saved none; null inherits the shipped prompt pack. */
   leadDefault: { provider: string; model: string | null } | null;
   /** Sorted by role code, as projected into the operational domain's role_prompts. */
   governed: GovernedPrompt[];

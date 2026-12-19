@@ -1,9 +1,10 @@
+import { ISSUE_KEY } from "./tracker-key";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 const id = z.string().min(1).max(200);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
-const epic = z.string().regex(/^ASMA-[1-9]\d*$/);
+const epic = z.string().regex(ISSUE_KEY);
 
 export const nativePromotionPlacementSchema = z.object({
   workspaceId: id,

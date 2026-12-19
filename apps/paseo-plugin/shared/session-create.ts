@@ -1,3 +1,4 @@
+import { ISSUE_KEY } from "./tracker-key";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { summaryPinSchema } from "./session-navigator";
@@ -24,7 +25,7 @@ export const PROMPTS_REVISION_LABEL = "persona.revision";
 export const openingTopic = (requestId: string) => `NEW CONVERSATION ${requestId.slice(0, 8).toUpperCase()}`;
 /** Providers whose `systemPrompt` mapping was confirmed on the host; any other gets a bootstrap prompt. */
 export const PERSONA_PROVIDERS: readonly string[] = ["claude", "codex"];
-export const JIRA_KEY_PATTERN = /^ASMA-[1-9]\d*$/;
+export const JIRA_KEY_PATTERN = ISSUE_KEY;
 /** The classes `asma jira search` can filter before its 50-slot cap. */
 export const JIRA_ISSUE_CLASSES = ["epic", "non-epic", "eligible"] as const;
 export type JiraIssueClass = (typeof JIRA_ISSUE_CLASSES)[number];
@@ -153,7 +154,7 @@ export function createChoiceProblem(providers: readonly CreateProvider[], reques
   return null;
 }
 
-/** One ASMA issue as `asma jira search` returns it; the parent is present only for a child issue. */
+/** One project issue as `asma jira search` returns it; the parent is present only for a child issue. */
 export const jiraIssueSchema = z.object({
   id: z.string(), key: z.string(), summary: z.string(), created: z.string(), type: z.string(), epic: z.boolean(),
   status: z.string(), statusCategory: z.string(), open: z.boolean(),
@@ -235,7 +236,7 @@ export const createScopeSchema = z.object({
   workspaceId: id.optional(),
   role: z.enum(CREATE_ROLES).optional(),
   start: z.enum(CREATE_STARTS).optional(),
-  /** The From Jira search: an ASMA key or words; empty lists the newest open issues. */
+  /** The From Jira search: a project key or words; empty lists the newest open issues. */
   issueKey: z.string().max(200).optional(),
   /** The picker's selected Jira class, filtered before the 50-slot cap. */
   issueClass: z.enum(JIRA_ISSUE_CLASSES).optional(),

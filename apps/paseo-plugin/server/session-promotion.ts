@@ -1,3 +1,4 @@
+import { selectedIssue } from "./project-identity";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -163,6 +164,7 @@ export function createPromotionService(client: PromotionClient, root: string, sw
   async function promote(input: PromoteSessionInput): Promise<PromotionOutcome> {
     return sessionSerial(async () => {
       try {
+        if (!selectedIssue(input.epic)) return refused(input, "The epic is outside the selected tracker project.");
         const earlier = await readRecord(root, input.requestId);
         const summaryMatches = !earlier || earlier.branch !== "handoff" || (input.summary !== undefined
           && earlier.summaryRevision === input.summary.revision && earlier.summarySha256 === createHash("sha256").update(input.summary.text).digest("hex"));
@@ -181,7 +183,10 @@ export function createPromotionService(client: PromotionClient, root: string, sw
         if (typeof issue === "string") return refused(input, issue);
         const current = await placement(client, input.agentId);
         if (!current) return refused(input, "The source session could not be read at its exact native placement.");
-        const source = sourceState(current, input.epic, await readPrompts(current.workspace.projectId ?? null));
+        const catalog = await readPrompts(current.workspace.projectId ?? null);
+        if (catalog.projectKey && !input.epic.startsWith(catalog.projectKey + "-"))
+          return refused(input, "The epic and prompt binding belong to different projects.");
+        const source = sourceState(current, input.epic, catalog);
         if (typeof source === "string") return refused(input, source);
         const found: Discovery = await discoverCanonical(client, root, input.epic, input.requestId);
         if (found.kind === "ambiguous" || found.kind === "archived" || found.kind === "inflight") return refused(input, found.message);

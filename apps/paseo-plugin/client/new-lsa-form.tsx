@@ -22,7 +22,7 @@ import { useOrganizationSettings } from "./use-organization-settings";
 import { Choices, Disclosure, featureLabels, featureValue, ModelPicker, useCreateFeatures, type PickedModel } from "./model-picker";
 import { DenseSessionRow } from "./dense-session-row";
 import { useClock } from "./session-time";
-import { CODEX, codexDefault, defaultWord, leadDefault, type LeadModel, type PreferredLead } from "./new-lead-defaults";
+import { SHIPPED_PROVIDER, codexDefault, defaultWord, leadDefault, type LeadModel, type PreferredLead } from "./new-lead-defaults";
 import { LeadSourcePicker, type LeadSource } from "./new-lead-source";
 import { modelAlias, modelVendor, routeLabel } from "./session-usage";
 import { VendorMark } from "./vendor-mark";
@@ -51,8 +51,8 @@ function deskShortName(project: string): string {
 
 /** Why no fallback default can stand in for a model the operator has not chosen. */
 function codexUnknown(providers: readonly CreateProvider[], preferred: PreferredLead): string {
-  const id = preferred?.provider ?? CODEX, codex = providers.find((entry) => entry.id === id);
-  const why = !codex ? `this host lists no ${preferred ? id : "Codex"} provider` : !codex.available ? `${codex.label}: ${(codex.note ?? "not available").replace(/\.$/, "")}`
+  const id = preferred?.provider ?? SHIPPED_PROVIDER, codex = providers.find((entry) => entry.id === id);
+  const why = !codex ? `this host lists no ${preferred ? id : id.charAt(0).toUpperCase() + id.slice(1)} provider` : !codex.available ? `${codex.label}: ${(codex.note ?? "not available").replace(/\.$/, "")}`
     : preferred?.model ? `${codex.label} does not offer ${preferred.model} here` : `${codex.label} flags no default model here`;
   return `${defaultWord(preferred)} unknown: ${why}. Choose a model for this lead.`;
 }

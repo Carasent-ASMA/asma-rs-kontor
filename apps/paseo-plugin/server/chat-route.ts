@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { SHIPPED_LEAD } from "../shared/lead-default";
 import { createChoiceProblem, createProviders, type ChatProfile, type CreateRequest } from "../shared/session-create";
 import type { NewLeadDefault } from "../shared/organization";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
@@ -56,7 +57,7 @@ type RouteResult = { problem: string; profile?: ChatProfile } | {
 export type ChatDefaults = () => Promise<NewLeadDefault | null>;
 
 /** Without a saved operator default, a one-tap chat starts on this provider's own catalog default. */
-export const LEAD_FALLBACK = { provider: "codex", model: null } as const;
+export const LEAD_FALLBACK = SHIPPED_LEAD;
 
 /** Never reassign a provider/account or translate permissions on a one-tap action.
  * An unrelated session's refusal is not a health observation for a new chat.

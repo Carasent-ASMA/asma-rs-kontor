@@ -32,13 +32,13 @@ epic or another skill links here instead of restating them.
    the seat card and report record the selection reference and actual resolved
    provider/model/effort. No fleet or no eligible independent route blocks the
    affected seat. Do not pin a model in a skill, a template or a prompt.
-3. **Contrasting reviewers.** The two reviewers use different vendors. A model
-   from the same vendor as the other reviewer does not satisfy the contrast
-   rule. The selected fleet policy and its `independent_of` bindings decide
-   eligibility before placement.
-4. **Fresh judge.** The judge is a separate seat. It reads both findings only
-   after both are complete, and it never reviews the work itself. A judge that
-   saw one finding before the other was sealed is not fresh.
+3. **Contrasting reviewers.** Enforce every independence requirement in the
+   selected protocol, fleet policy and `independent_of` bindings before
+   placement. In the shipped Independent Review the two reviewers use
+   different vendors. Never relax required contrast to fill a seat.
+4. **Fresh judge.** When the protocol requires a judge, use a separate
+   seat. It reads findings only after all required findings are sealed
+   and never reviews the work itself. Earlier access invalidates freshness.
 5. **No self-review.** Nobody reviews work they produced, directed or can
    change in the same run.
 6. **Calibration and vision.** Apply the selected policy and protocol.
@@ -63,17 +63,18 @@ epic or another skill links here instead of restating them.
    failed required check or an unreadable identity blocks the seat, not the whole
    committee.
 4. **Brief every seat with the same frozen evidence.** The evidence set is
-   identical for both reviewers. The first message carries the exact seat name
+   identical for all reviewers. The first message carries the exact seat name
    alone on the first line, the seat card, and the evidence references.
 5. **Collect independent findings.** Reviewers record findings before seeing
    each other's. Do not aggregate early. A reviewer that cannot establish a
    finding records a question, not a guess. Challenge the result and the protected
    conditions using independent observations. Agreement alone cannot
    establish what reached users.
-6. **Seal and judge.** After both findings are durable, the judge checks each
-   finding against the evidence. The judge keeps only findings with proof and
-   records the aggregation outcome and every dissent. It never fabricates or
-   predicts a finding and never turns a failing conjunction into a pass.
+6. **Seal and judge.** After all required findings are durable, apply the
+   selected aggregation rule. Where a judge is required it checks each
+   finding against the evidence. Keep only findings with proof and record
+   every dissent. Never invent a finding or turn a failing conjunction
+   into a pass.
 7. **Record the verdict.** Persist all findings, evidence references, dissent
    and the typed aggregate verdict. Missing evidence counts against the
    committee. A non-compliant verdict is not waived; route rework or remediation

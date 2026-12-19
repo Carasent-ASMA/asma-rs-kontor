@@ -6,7 +6,8 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
-import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, SCOPE_LABEL_RULE, type PromptReader, SUMMARY_DELIVERY_NOT_VERIFIED, adamLineagePersona, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
+import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, type PromptReader, SUMMARY_DELIVERY_NOT_VERIFIED, adamLineagePersona, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
+import { SCOPE_LABEL_RULE } from "./prompt-expectations";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import { builtinCatalog, resolveSessionPrompts, templateVersion, type PromptCatalog } from "../server/session-prompts";
 import type { SummaryRevision } from "../shared/session-navigator";
@@ -546,8 +547,8 @@ describe("new session create", () => {
     expect(sent.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": title, "create.request": expect.any(String) });
     expect(sent.labels).not.toHaveProperty("ticket");
     expect(sent.config.systemPrompt).toContain("Tracker duty:");
-    expect(sent.config.systemPrompt).toContain("Wall protocol.");
-    expect(sent.config.systemPrompt).toContain("A widen this ticket");
+    expect(sent.config.systemPrompt).not.toContain("Wall protocol.");
+    expect(sent.config.systemPrompt).toContain("A recurring finding calls for a changed diagnosis");
     expect(sent).not.toHaveProperty("prompt");
     expect(s.workspacesCreate).not.toHaveBeenCalled();
   });
@@ -571,9 +572,30 @@ describe("new session create", () => {
     const builtin = builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin;
     const catalogOf = (text: string, problem: string | null = null): PromptCatalog => {
       const current = resolveSessionPrompts(text);
-      return { builtin, current: problem ? null : current, projectKey: "EXM", active: null, problem, known: [builtin, current] };
+      return { builtin, current: problem ? null : current, projectKey: "ASMA", active: null, problem, known: [builtin, current] };
     };
     const marked = (marker: string) => DEFAULT_SESSION_PROMPTS_YAML.replace("for this ticket. Your outputs", `for this ticket (${marker}). Your outputs`);
+
+    it("launches a configured example project and refuses a foreign issue before querying the tracker", async () => {
+      vi.stubEnv("KONTOR_CONFIG_DIR", join(__dirname, "../../../config/examples"));
+      try {
+        const s = await setup({ prompts: async () => ({ ...catalogOf(DEFAULT_SESSION_PROMPTS_YAML), projectKey: "EXM" }) });
+        const launch = (issueKey: string) => s.service.create(request({ start: "from-jira", issueKey, topic: undefined }));
+        expect(await launch("ASMA-100")).toMatchObject({ state: "refused" });
+        expect(s.jira).not.toHaveBeenCalled();
+        s.jira.mockResolvedValue({ issues: [{ ...epic, key: "EXM-100" }], hasMore: false, nextPageToken: null, failure: null });
+        expect(await launch("EXM-100")).toMatchObject({ state: "verified" });
+        expect(s.create).toHaveBeenCalledTimes(1);
+        expect(s.create.mock.calls[0]![0].labels).toMatchObject({ epic: "EXM-100" });
+      } finally { vi.unstubAllEnvs(); }
+    });
+
+    it("refuses a foreign prompt binding even when the tracker returned the issue", async () => {
+      const s = await setup({ prompts: async () => ({ ...catalogOf(DEFAULT_SESSION_PROMPTS_YAML), projectKey: "EXM" }) });
+      const result = await s.service.create(request({ projectId: "prj-tickets", start: "from-jira", issueKey: "ASMA-103" }));
+      expect(result).toMatchObject({ state: "refused", message: expect.stringContaining("different projects") });
+      expect(s.create).not.toHaveBeenCalled();
+    });
 
     it("pins each new session to the revision active for its Paseo project when it is created", async () => {
       let text = marked("first");
@@ -612,16 +634,16 @@ describe("new session create", () => {
     });
 
     it("offers the project's lead default instead of the Codex fallback", async () => {
-      const configured = DEFAULT_SESSION_PROMPTS_YAML.replace("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n  model: opus\n");
+      const configured = DEFAULT_SESSION_PROMPTS_YAML.replace("lead_default: {provider: codex}\n", "lead_default:\n  provider: claude\n  model: opus\n");
       expect(await (await setup({ prompts: async () => catalogOf(configured) })).service.options({ projectId: "prj-adam" }))
         .toMatchObject({ leadDefault: { provider: "claude", model: "opus" } });
-      expect(await (await setup()).service.options({ projectId: "prj-adam" })).toMatchObject({ leadDefault: null });
+      expect(await (await setup()).service.options({ projectId: "prj-adam" })).toMatchObject({ leadDefault: { provider: "codex", model: null } });
     });
 
     it("routes a one-tap chat through the project's lead default and fleet seat, else the Codex fallback and the unique seat", async () => {
-      const configured = DEFAULT_SESSION_PROMPTS_YAML.replace("schema_version: 1\n", "schema_version: 1\nlead_default:\n  provider: claude\n  model: opus\n")
+      const configured = DEFAULT_SESSION_PROMPTS_YAML.replace("lead_default: {provider: codex}\n", "lead_default:\n  provider: claude\n  model: opus\n")
         .replace("  - role: LSA\n    context: desk-chat\n", "  - role: LSA\n    context: desk-chat\n    fleet_slot: pairing\n");
-      for (const [text, fallback, seat] of [[configured, { provider: "claude", model: "opus" }, "function"], [DEFAULT_SESSION_PROMPTS_YAML, undefined, "undefined"]] as const) {
+      for (const [text, fallback, seat] of [[configured, { provider: "claude", model: "opus" }, "function"], [DEFAULT_SESSION_PROMPTS_YAML, { provider: "codex", model: null }, "undefined"]] as const) {
         const s = await setup();
         s.live.push(workspace("wks-adam-adhoc", "prj-adam", "DESK • ADAM", "ADHOC"));
         const select = vi.fn(async (..._args: unknown[]) => ({ model: "opus", effort: "max", validUntil: Date.now() + 60000 }));
@@ -663,7 +685,7 @@ describe("new session create", () => {
     ["From Jira on PR REVIEW", { projectId: "prj-pr", start: "from-jira", issueKey: "ASMA-100" }, {}, "offers ad hoc sessions only"],
     ["an ad-hoc TPM", { role: "TPM" }, {}, "Ad hoc creates an LSA only"],
     ["an unknown key", { start: "from-jira", issueKey: "ASMA-9999" }, {}, "was not found in Jira"],
-    ["a key outside ASMA", { start: "from-jira", issueKey: "OTHER-1" }, {}, "Choose an ASMA issue key"],
+    ["a key outside ASMA", { start: "from-jira", issueKey: "OTHER-1" }, {}, "Choose an issue key from the selected tracker project"],
     ["a closed issue", { start: "from-jira", issueKey: "ASMA-104" }, {}, "is Done"],
     ["an issue under an active epic", { projectId: "prj-tickets", start: "from-jira", issueKey: "ASMA-101" }, {}, "under the active epic ASMA-100"],
     ["the switch off", {}, { switchText: '{"create":"off"}' }, "switched off"],
@@ -711,7 +733,8 @@ describe("new session create", () => {
     expect(sent.config).toEqual({ provider: "opencode/big" });
     expect(sent.prompt).toContain("You are Adam, playing TPM");
     expect(sent.prompt).toContain("Tracker duty:");
-    expect(sent.prompt).toContain("Wall protocol.");
+    expect(sent.prompt).not.toContain("Wall protocol.");
+    expect(sent.prompt).toContain("A recurring finding calls for a changed diagnosis");
     expect(sent.prompt).toContain("bootstrap message, not a task");
     expect(sent.labels!.persona).toMatch(/^kontor-tpm-bound\+bootstrap@[a-f0-9]{12}$/);
   });
@@ -1827,3 +1850,30 @@ it.each(["verified", "stale", "changed", "lost", "unsafe"] as const)("checks qui
   }
   expect(s.create).toHaveBeenCalledTimes(state === "verified" || state === "lost" ? 1 : 0);
 });
+
+it.each(["equivalent", "different chain", "different policy", "different effort", "stale", "new change"] as const)(
+  "reconciles a disappeared fleet model before intent and dispatches at most once (%s)", async (scenario) => {
+    const s = await setup();
+    s.live.push(workspace("wks-adam-adhoc", "prj-adam", "DESK • ADAM", "ADHOC"));
+    const input = request({ topic: undefined, autoTopic: true, quickChat: {}, modeId: "default" });
+    const profile = { bindingKey: "lead", chain: "primary", policyHash: "a".repeat(64) };
+    const initial = { model: "retired", effort: "max", profile, notice: "first route", validUntil: Date.now() + 60_000 };
+    const next = { ...initial, model: "opus", notice: "verified fallback", profile: { ...profile } };
+    if (scenario === "different chain") next.profile.chain = "other";
+    if (scenario === "different policy") next.profile.policyHash = "b".repeat(64);
+    if (scenario === "different effort") next.effort = "high";
+    if (scenario === "stale") next.validUntil = 0;
+    const select = vi.fn().mockResolvedValueOnce(initial).mockResolvedValueOnce(next)
+      .mockResolvedValue(scenario === "new change" ? initial : next);
+    const service = createSessionCreateService(s.client, s.stateRoot, s.switchFile, undefined, undefined, undefined, s.host, async () => null, select);
+    const result = await service.create(input);
+    if (scenario === "equivalent") {
+      expect(result).toMatchObject({ state: "verified", routeNotice: next.notice });
+      expect((await service.record(input.requestId))?.request).toMatchObject({ model: "opus", effort: "max", chatProfile: profile });
+      expect(await service.create(input)).toMatchObject({ state: "verified" });
+      expect(s.create).toHaveBeenCalledTimes(1);
+    } else {
+      expect(result.state).toBe("refused");
+      expect(s.create).not.toHaveBeenCalled();
+    }
+  });

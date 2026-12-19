@@ -1,3 +1,4 @@
+import { selectedIssue } from "./project-identity";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -29,7 +30,7 @@ import { createBackgroundReader } from "./background-reader";
 import { verifiedVendorRoute } from "./vendor-usage";
 import { createPaseoPublicCli, type PaseoPublicCli } from "./paseo-cli";
 import { createCompleteScheduleReader, type CompleteScheduleReader } from "./paseo-host";
-import { CREATE_REQUEST_LABEL, CREATE_SCOPE, JIRA_KEY_PATTERN, PROMPTS_REVISION_LABEL, TITLE_AUTO_LABEL, TITLE_SEPARATOR, deskName, type CreateOutcome } from "../shared/session-create";
+import { CREATE_REQUEST_LABEL, CREATE_SCOPE, PROMPTS_REVISION_LABEL, TITLE_AUTO_LABEL, TITLE_SEPARATOR, deskName, type CreateOutcome } from "../shared/session-create";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import {
   TAKEOVER_LIMIT, RESUME_REMOVED, ARCHIVE_BATCH_LIMIT, KEEP_CHILDREN_UNAVAILABLE, LIFECYCLE_BUDGET_MS, LIFECYCLE_EXECUTE_BUDGET_MS, LIFECYCLE_READ_CONCURRENCY, archiveOrder, lifecycleReviewSchema, lifecycleRowSchema, unresolvedArchive,
@@ -50,6 +51,17 @@ export type LifecycleClient = {
   providers: Pick<PaseoApi["providers"], "snapshot">;
 };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+// Reading a profile has no dispatch effects. Re-observe an interrupted read once.
+// A permission failure, ambiguous selection or invalid document is never a transient observation.
+async function readProfile<T>(read: () => Promise<T>): Promise<T> {
+  try { return await read(); }
+  catch (error) {
+    if (!(error instanceof Error) || !("code" in error) ||
+      !["EINTR", "EAGAIN", "ETIMEDOUT", "ECONNRESET"].includes(String(error.code))) throw error;
+    return read();
+  }
+}
 /** Keep one second of the RPC wall for the durable review save; smaller test budgets keep a quarter. */
 const SAVE_RESERVE_MS = 1_000;
 const budgetDeadline = (budgetMs: number) => Date.now() + Math.max(1, budgetMs - Math.min(SAVE_RESERVE_MS, Math.floor(budgetMs / 4)));
@@ -1244,7 +1256,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
           return answer("refused", `This session's historical ADAM scope labels disagree (${labelEpic} and ${keyed}). Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
         const claimed = labelEpic ?? keyed;
         if (claimed !== null && claimed !== undefined) {
-          if (!JIRA_KEY_PATTERN.test(claimed))
+          if (!selectedIssue(claimed))
             return answer("refused", `This session's historical ADAM epic claim (${claimed}) is not a valid epic key. Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
           if (promotion.state !== "settled" || promotion.record.state !== "promoted" || promotion.record.agentId !== agentId || promotion.record.epic !== claimed)
             return answer("refused", `This session's historical ADAM placement claims epic ${claimed} without an authoritative promoted canonical binding owned by this exact session. Reconcile canonical ownership or start a fresh bound lead; nothing was retired.`);
@@ -1274,10 +1286,14 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       if (record.request.openingChat && !chosenRoute && promotion.state === "none") {
         if (!workspace.projectId || (record.request.projectId && record.request.projectId !== workspace.projectId))
           return answer("refused", "This chat no longer matches its original project.");
-        try { chat = await chatFleet(workspace.projectId); }
-        catch { return answer("choose", "No verified LSA profile matches this project and active revision. Choose a model for this takeover."); }
+        const projectId = workspace.projectId;
+        const pin = reconciledLabels[PROMPTS_REVISION_LABEL];
+        const slot = prompts.known.find(revision => revision.revision === pin)?.fleetSlots["lsa-chat"];
+        try { chat = await readProfile(() => chatFleet(projectId, undefined, undefined, slot)); }
+        catch { return answer("unknown", "The LSA profile could not be verified. Restore its project and fleet binding before resuming takeover."); }
         const previous = record.request.chatProfile;
-        if (previous && !isDeepStrictEqual(previous, chat.profile)) return answer("choose", "The original LSA profile changed. Choose a model.");
+        if (previous && !isDeepStrictEqual(previous, chat.profile))
+          return answer("refused", "The original LSA profile changed. Reconcile its binding before resuming takeover.");
         if (previous || chat.associated) chatBinding = chat.profile.bindingKey;
       }
     }
@@ -1298,14 +1314,12 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       try {
         if (chat && recorded && recorded !== chat.profile.bindingKey) return answer("refused", "The recorded chain conflicts with this chat's LSA binding.");
         recorded ??= chatBinding;
-        const discovery = chat ? { choices: [{ bindingKey: chat.profile.bindingKey, chain: chat.profile.chain }], catalog: chat.catalog } : await deps.operatorFleetDiscovery();
+        const discovery = chat ? { choices: [{ bindingKey: chat.profile.bindingKey, chain: chat.profile.chain }], catalog: chat.catalog } : await readProfile(() => deps.operatorFleetDiscovery());
         choices = discovery.choices;
         fleetCatalog = discovery.catalog;
       } catch (error) {
-        // A chosen profile is pointless to retry, and a recorded binding still proceeds on its own chain. With
-        // neither, a model choice is the remaining takeover route; never infer a chain or reach for another source.
-        if (chosen) return answer("unknown", `The configured profiles could not be read: ${errorText(error)}.`);
-        if (!recorded) return answer("choose", `The configured profiles could not be read: ${errorText(error)}. Choose a model for this takeover from the Take over model menu.`);
+        // Retain any recorded chain. A failed catalog read does not create a model decision.
+        if (chosen || !recorded) return answer("unknown", `The configured profiles could not be read: ${errorText(error)}.`);
       }
       association = { bindingKey: recorded, source: recorded ? "recorded" : null, choices: choices ?? [] };
       if (chosen) {
@@ -1369,7 +1383,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       route = await resolveTakeoverRoute(deps.config, direct, { agentId, bindingKey: association.bindingKey }, health, deps.run);
       if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);
       if (chat && (route.provenance.policyHash !== chat.profile.policyHash || route.provenance.chain !== chat.profile.chain ||
-        route.selected.account !== first.provider)) return answer("refused", "The LSA policy or provider account changed. Choose a model.");
+        route.selected.account !== first.provider)) return answer("refused", "The LSA policy or provider account changed. Reconcile the approved route before takeover.");
       evidence = routeEvidenceDigest(health, sessionRefusal, fleetCatalog.revision);
     }
     if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);

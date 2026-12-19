@@ -3,6 +3,8 @@ import { access, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 
+/** Compatibility for existing ASMA hosts that predate explicit project selection. */
+export const LEGACY_ASMA_PROJECT = { key: "ASMA", organization: "Carasent-ASMA", site: "https://carasent.atlassian.net" };
 export const ASMA_COMMAND_ENV = "KONTOR_PLUGIN_ASMA_COMMAND";
 export const ASMA_WORKSPACE_ENV = "KONTOR_PLUGIN_ASMA_WORKSPACE";
 

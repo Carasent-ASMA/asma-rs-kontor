@@ -1,3 +1,4 @@
+import { selectedIssue } from "./project-identity";
 import { isMap, parseDocument } from "yaml";
 
 export const GRAPH_FENCE = /^ {0,3}(?:`{3,}|~{3,})plan-graph\s*$/m;
@@ -19,7 +20,7 @@ export function planMetadata(content: string) {
     else result.diagnostics.push("Unsupported workstream declaration; plan workstream remains unknown.");
   }
   const epics = ["epic", "jira_epic", "jira"].map((key) => header.get(key)).filter((value) => value !== undefined && value !== null);
-  if (epics.length && epics.every((value) => typeof value === "string" && /^ASMA-[1-9]\d*$/.test(value)) && new Set(epics).size === 1) result.epic = epics[0] as string;
+  if (epics.length && epics.every((value) => typeof value === "string" && selectedIssue(value)) && new Set(epics).size === 1) result.epic = epics[0] as string;
   else if (epics.length) result.diagnostics.push("Invalid or conflicting frontmatter epic bindings; epic remains unknown.");
   return result;
 }

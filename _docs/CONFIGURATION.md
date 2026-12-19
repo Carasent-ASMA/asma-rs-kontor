@@ -802,8 +802,23 @@ the TPM ticket and epic launches, and the handoff and bootstrap messages.
 - **Fleet seat.** The desk-chat variant may name a `fleet_slot`, which must be
   an ad hoc LSA seat of the selected core team. One-tap chats then read that
   seat's fleet binding.
-- **Lead default.** `lead_default: {provider, model?}` replaces the Codex
-  fallback for a new lead. An operator's saved New lead default still wins.
+- **Lead default.** A saved New lead selection takes precedence over the
+  activated `lead_default: {provider, model?}`. With neither, the client and
+  server inherit the same default generated from the shipped prompt pack.
+- **Delivery and recovery.** The shipped `delivery_progress` section applies
+  to the six desk variants and both governed roles. Ticket desk instructions
+  apply only to ticket variants. A private project chat gains no delivery
+  authority. For a custom pack, compare the resolved variants and governed
+  roles before activation. Existing custom sources keep their own sections.
+- **Project identity.** The plugin reads the host's absolute `KONTOR_CONFIG_DIR`
+  and checks `project.key` against `project.tracker.project_key` in
+  `orchestration/orchestration.yml`. The configured tracker origin and forge
+  organization determine verified desk links. A malformed selection blocks
+  project-bound work. Hosts without the variable retain the legacy ASMA
+  adapter until migrated. Profile lookup failures preserve the current owner.
+  An interrupted profile read can be retried before any effect. A new chat
+  can change a vanished fleet model before intent only within the verified
+  binding, account, effort, operating mode and policy revision.
 
 Code still owns several things: which role and context pairs exist, the
 placeholders each launch may use, the persona label grammar, and the

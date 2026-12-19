@@ -1,3 +1,4 @@
+import { selectedIssue } from "./project-identity";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
@@ -41,7 +42,7 @@ export async function discoverPlanSources(checkout: string, exporter?: ExportPla
     const read = await readConfiguredSource(source, exporter);
     const metadata = read.planMetadata ?? planMetadata(read.content ?? "");
     const epic = read.graph?.epic.jira ?? metadata.epic;
-    const eligible = epic !== null && /^ASMA-[1-9]\d*$/.test(epic);
+    const eligible = epic !== null && selectedIssue(epic);
     coverage.push({ path: relative, id, epic, revision: read.revision, tasks: read.graph?.nodes.length ?? null,
       boundTasks: read.graph?.nodes.filter((node) => node.jira !== null).length ?? null,
       status: read.status !== "ready" ? "invalid" : eligible ? "eligible" : "unlinked", diagnostics: read.diagnostics });

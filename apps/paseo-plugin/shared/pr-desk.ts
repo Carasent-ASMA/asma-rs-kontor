@@ -1,3 +1,4 @@
+import { ISSUE_KEY } from "./tracker-key";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
@@ -10,7 +11,9 @@ const event = z.object({
     "Stage updated", "Review budget updated", "Ready mark cleared", "Relevance check", "Review requested", "Review started"]),
 });
 const row = z.object({
-  ref: z.string().regex(/^(?!\.{1,2}#)[\w.-]+#[1-9]\d*$/).max(150), key: z.string().max(32).regex(/^(ASMA-[1-9]\d*)?$/),
+  ref: z.string().regex(/^(?!\.{1,2}#)[\w.-]+#[1-9]\d*$/).max(150), key: z.union([z.literal(""), z.string().max(32).regex(ISSUE_KEY)]),
+  forgeOwner: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/).optional(),
+  trackerSite: z.url({ protocol: /^https$/ }).optional(),
   prVerified: z.boolean(), since: instant.nullable(), events: z.array(event).max(4),
   limit: z.object({ spent: count.nullable(), allowed: count.nullable(), at: instant.nullable() }).nullable(),
   completedAt: instant.nullable(), reviewedAt: instant.nullable(), confirmed: count.nullable(),
