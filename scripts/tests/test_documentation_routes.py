@@ -11,6 +11,13 @@ LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 
 
 class DocumentationRoutes(unittest.TestCase):
+    def test_standalone_checkout_routes_product_ui_to_its_source(self) -> None:
+        entry = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("@AGENTS.md", (ROOT / "CLAUDE.md").read_text(encoding="utf-8").splitlines())
+        source = "workflow/skills/kontor-product-ux/SKILL.md"
+        self.assertIn(source, LINK.findall(entry))
+        self.assertIn("name: kontor-product-ux", (ROOT / source).read_text(encoding="utf-8").splitlines())
+
     def test_single_root_and_local_destinations(self) -> None:
         self.assertFalse((ROOT / "docs").exists())
         index = (DOCS / "index.md").read_text(encoding="utf-8")
