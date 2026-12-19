@@ -6,7 +6,7 @@
 
 This documentation covers implementation-local knowledge for the `asma-rs-kontor` workspace. The public workflow method, vocabulary, principles and Kontor decisions are in [`docs/WORKFLOW.md`](../docs/WORKFLOW.md), [`docs/GLOSSARY.md`](../docs/GLOSSARY.md), [`docs/PRINCIPLES.md`](../docs/PRINCIPLES.md) and [`docs/decisions/`](../docs/decisions/README.md). This router contains audits, contracts and other documents whose scope is the Kontor repository implementation itself.
 
-**Start here for *why*:** [Kontor governing principles](../docs/PRINCIPLES.md) — autonomous delivery, trusted delivery and the fourteen principles every rule in this repository serves. They define thin as a narrow authority boundary, require a rich mission-control projection, prefer reuse over duplication and make human escalation a prepared last resort. The repository-local restatement is [`ARCHITECTURE.md`](../ARCHITECTURE.md).
+Start with the [constitution](../docs/PRINCIPLES.md#constitution) for the eight obligations of trusted autonomous delivery. The [current commitments](../docs/PRINCIPLES.md#current-engineering-and-workflow-commitments) describe how Kontor meets them today. See [Architecture](../ARCHITECTURE.md) for how the implementation supports those commitments.
 
 **Merged is not deployed.** Statuses below say *merged* for source on `master`; qualification and deployment are claimed only where a dated report records them.
 
@@ -119,7 +119,7 @@ Reports are dated, point-in-time records; their bodies are not rewritten. The St
 
 - [`docs/WORKFLOW.md`](../docs/WORKFLOW.md) — from conversation to ticket, epic coordination and delivery checks on both surfaces.
 - [`docs/GLOSSARY.md`](../docs/GLOSSARY.md) — delegation levels, roles, records, evidence and status.
-- [`docs/PRINCIPLES.md`](../docs/PRINCIPLES.md) — autonomous delivery, trusted delivery and the fourteen governing principles.
+- [`docs/PRINCIPLES.md`](../docs/PRINCIPLES.md) — the constitution, the rule layers and current commitments P1–P14.
 - [`docs/SETUP-A-PROJECT.md`](../docs/SETUP-A-PROJECT.md) — setting up a checked workflow on Paseo-direct and qualifying a governed pilot.
 - [`docs/decisions/`](../docs/decisions/README.md) — the reviewed decisions that govern this repository and the workflow pack.
 - [`ARCHITECTURE.md`](../ARCHITECTURE.md) — delegation, machine enforcement, recovery and authority boundaries.
