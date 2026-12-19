@@ -1,6 +1,6 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useMemo: (f: () => unknown) => f(), useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => [initial, () => {}] }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: () => {}, useMemo: (f: () => unknown) => f(), useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => [initial, () => {}] }));
 vi.mock("react-native", () => ({ ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
 import { NativeFreshnessPill } from "../client/native-freshness";

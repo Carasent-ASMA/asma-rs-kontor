@@ -4,7 +4,16 @@ import type { Colors } from "../client/page-controls";
 import { buildOrganizationTree, type OrganizationGroup, type OrganizationInput } from "../client/session-organization";
 import { relateSplitProjects } from "../client/split-project-rows";
 import { sessionEntry } from "./session-fixtures";
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useMemo: (factory: () => unknown) => factory(), useContext: () => null, useRef: (current: unknown) => ({ current }) }));
+import { SessionPulseContext } from "../client/session-state-marker";
+
+vi.mock("react", async (original) => ({
+  ...await original<typeof import("react")>(),
+  useMemo: (factory: () => unknown) => factory(),
+  useContext: (context: unknown) => context === SessionPulseContext ? { live: false, visible: false } : null,
+  useEffect: () => {},
+  useState: (initial: unknown) => [initial, () => {}],
+  useRef: (current: unknown) => ({ current }),
+}));
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, PanResponder: { create: () => ({ panHandlers: {} }) }, Pressable: "Pressable", Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 
