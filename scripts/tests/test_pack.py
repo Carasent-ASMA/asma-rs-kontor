@@ -1153,7 +1153,7 @@ class ConfigRefusalRenderTests(PackCase):
                         "invalid project identity in orchestration.yml",
                     )
 
-    def test_asma_shape_renders_19_skills_and_110_byte_exact_files(self) -> None:
+    def test_asma_shape_renders_19_skills_and_byte_exact_decisions(self) -> None:
         for parser_name, parser in self.parser_modes():
             with self.subTest(parser=parser_name):
                 label = f"{parser_name}-asma"
@@ -1166,8 +1166,19 @@ class ConfigRefusalRenderTests(PackCase):
                 canonical = project / ".github" / "skills"
                 mirror = project / ".agents" / "skills"
                 self.assertEqual(len(pack._skills(canonical)), 19)
+                decisions = {
+                    Path(".pack/docs/decisions") / path.name: path.read_bytes()
+                    for path in (REPO_ROOT / "docs" / "decisions").glob("*.md")
+                }
+                # Preserve the fixed skill and resource baseline. New decisions
+                # must ship in both trees without changing a magic file count.
+                expected_files = 51 + len(decisions)
+                self.assertIn(
+                    Path(".pack/docs/decisions/2026-12-16-21-31-decision-delegation-and-governance.md"),
+                    decisions,
+                )
                 self.assertEqual(
-                    sum(path.is_file() for path in project.rglob("*")), 110
+                    sum(path.is_file() for path in project.rglob("*")), 2 * expected_files
                 )
                 canonical_files = {
                     path.relative_to(canonical): path.read_bytes()
@@ -1179,23 +1190,15 @@ class ConfigRefusalRenderTests(PackCase):
                     for path in mirror.rglob("*")
                     if path.is_file()
                 }
-                self.assertEqual(len(canonical_files), 55)
-                self.assertEqual(len(mirror_files), 55)
-                governance_record = Path(
-                    ".pack/docs/decisions/"
-                    "2026-12-16-21-31-decision-delegation-and-governance.md"
-                )
-                self.assertIn(governance_record, canonical_files)
-                self.assertIn(governance_record, mirror_files)
-                self.assertEqual(
-                    canonical_files[governance_record],
-                    (
-                        REPO_ROOT
-                        / "docs"
-                        / "decisions"
-                        / "2026-12-16-21-31-decision-delegation-and-governance.md"
-                    ).read_bytes(),
-                )
+                self.assertEqual(len(canonical_files), expected_files)
+                for relative, expected in decisions.items():
+                    with self.subTest(resource=str(relative)):
+                        self.assertEqual(canonical_files[relative], expected)
+                for name in PUBLIC_DOCS:
+                    self.assertEqual(
+                        canonical_files[Path(".pack/docs") / name],
+                        (REPO_ROOT / "docs" / name).read_bytes(),
+                    )
                 self.assertEqual(mirror_files, canonical_files)
 
                 template = (
@@ -1206,6 +1209,9 @@ class ConfigRefusalRenderTests(PackCase):
                     template, selected.project, "workflow/templates/AGENTS.md"
                 )
                 self.assertIn("| Holidays | NO |", agents)
+                constitution = Path(".pack/docs/PRINCIPLES.md")
+                self.assertIn(f".agents/skills/{constitution}", agents)
+                self.assertIn(b"## Constitution\n", mirror_files[constitution])
                 self.assertNotIn("| Holidays | false |", agents)
 
     def test_neutral_holiday_country_is_a_string_under_both_parsers(self) -> None:

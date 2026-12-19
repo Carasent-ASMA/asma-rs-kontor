@@ -21,6 +21,8 @@ Every seat, whatever its card says, operates autonomously within its assigned
 role, task scope, project policy and effective runtime permissions.
 
 - Complete authorized work without requesting repeated approval.
+- Verify the intended result and what must remain unchanged. Preserve
+  outstanding decisions and unresolved effects when handing work over.
 - Resolve missing prerequisites and restore declared dependencies through
   approved project workflows when authorized.
 - Perform installations, releases and maintenance operations only within

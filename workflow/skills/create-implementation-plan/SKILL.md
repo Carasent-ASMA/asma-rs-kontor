@@ -8,7 +8,10 @@ description: "Write a durable, executable plan for scoped feature, refactor, des
 Write one plan file that an agent or a human can execute. State outcomes,
 constraints, acceptance evidence and decision owners. Link the governing
 contracts instead of copying them, and mark unverified assumptions. Leave
-routine implementation choices to the executor.
+routine implementation choices to the executor. Include what must remain
+safe in the existing acceptance criteria. For a new restriction, explain
+the risk and when a simpler approach could replace it under the
+[rule change procedure](../../../docs/WORKFLOW.md#changing-a-rule).
 
 ## Rules owned elsewhere
 

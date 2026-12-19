@@ -15,7 +15,9 @@ Kontor workflow pack: the method, vocabulary and checks a project can adopt.
   orchestration surfaces, from kickoff to closeout.
 - [`docs/GLOSSARY.md`](docs/GLOSSARY.md) — the one dictionary for codes, roles,
   records, evidence and status.
-- [`docs/PRINCIPLES.md`](docs/PRINCIPLES.md) — the governing principles P1–P14.
+- [`docs/PRINCIPLES.md`](docs/PRINCIPLES.md) — the constitution and current
+  commitments P1–P14. Use [the rule layers](docs/PRINCIPLES.md#where-a-rule-belongs)
+  to decide where a change belongs.
 - [`docs/decisions/README.md`](docs/decisions/README.md) — where Kontor
   decisions are recorded.
 - [`_docs/index.md`](_docs/index.md) — repository-local plans, references,

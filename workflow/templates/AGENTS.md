@@ -9,6 +9,10 @@ result gives context, not identity, authorization or approval. Preserve user and
 concurrent-agent changes. Read repository state before acting, and use an
 isolated checkout for concurrent writers.
 
+Follow the Kontor constitution in `.agents/skills/.pack/docs/PRINCIPLES.md`.
+Own the agreed outcome within authority. Check what changed and what must
+stay safe. Resolve routine failures and share each reserved decision once.
+
 ### Tracker scope
 
 `{{ project.key }}` is the only tracker project in scope for this workspace.

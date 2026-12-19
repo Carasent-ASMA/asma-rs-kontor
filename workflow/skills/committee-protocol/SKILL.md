@@ -41,9 +41,11 @@ epic or another skill links here instead of restating them.
    saw one finding before the other was sealed is not fresh.
 5. **No self-review.** Nobody reviews work they produced, directed or can
    change in the same run.
-6. **Calibration and vision.** A verdict seat uses only a model marked
-   calibrated for the protocol, and a seat that must see an image or screenshot
-   uses a model marked for vision. The fleet file owns these flags.
+6. **Calibration and vision.** Apply the selected policy and protocol.
+   Require calibration where they mandate it. Do not add a second
+   calibration gate where the approved binding suffices. Require verified
+   vision when the seat must see an image. Unclear eligibility stays pending.
+   Preference order never substitutes for capability or independence.
 
 ## Procedure
 
@@ -58,14 +60,16 @@ epic or another skill links here instead of restating them.
    before creating seats.
 3. **Resolve each seat.** Read the fleet slot binding, the resolved provider,
    model and effort, and the seat's read-only capability. A missing route, a
-   calibration failure or an unreadable identity blocks the seat, not the whole
+   failed required check or an unreadable identity blocks the seat, not the whole
    committee.
 4. **Brief every seat with the same frozen evidence.** The evidence set is
    identical for both reviewers. The first message carries the exact seat name
    alone on the first line, the seat card, and the evidence references.
 5. **Collect independent findings.** Reviewers record findings before seeing
    each other's. Do not aggregate early. A reviewer that cannot establish a
-   finding records a question, not a guess.
+   finding records a question, not a guess. Challenge the result and the protected
+   conditions using independent observations. Agreement alone cannot
+   establish what reached users.
 6. **Seal and judge.** After both findings are durable, the judge checks each
    finding against the evidence. The judge keeps only findings with proof and
    records the aggregation outcome and every dissent. It never fabricates or

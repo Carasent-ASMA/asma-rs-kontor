@@ -19,6 +19,25 @@ documents link to them instead of restating them.
 | **Safety floor** | The rules that hold in every workflow and are never switched off: the tracker stays in the project's configured tracker project; never overwrite another person's work, one writer per branch; no force-push and no ruleset bypass; every check the repository defines must pass; merge only on the configured owner's command, the pull request author's configured merge order, or the owner's explicit configured automatic-merge grant, always through the shared merge gate; no secrets in files; every pull request is reviewed. Secrets stay references and the public tree carries only public material. | optional guardrails |
 | **Workflow piece** | A named procedure used on its own — a review, a committee, a takeover, a handoff, a plan hardening, a decision record. It brings its own rules only while it runs. | workflow stage; mandatory step |
 
+### Trusted autonomous delivery
+
+- **Trust** is justified confidence that Kontor can carry out a particular
+  responsibility competently, within authority, with care for protected
+  interests and an honest account of the result. The evidence applies to
+  a particular operation and environment. Reassess it when those change.
+- **Autonomous delivery** means the Kontor AI team owns the agreed outcome
+  through execution, recovery, verification and authorized delivery without
+  requiring the human team to direct routine steps.
+- **Trusted delivery** means the result and preservation of protected
+  interests can be checked independently against the mandate and the
+  actual effects. Evidence supports only the [stage reached](#the-evidence-ladder).
+- **Trusted autonomous delivery** requires both. Evidence justifies reliance.
+  Delegation defines who may decide. Successful work can inform future
+  delegation, but it never enlarges its own mandate.
+
+See the [constitution](PRINCIPLES.md#constitution) for the obligations and
+the [workflow](WORKFLOW.md#after-the-human-team-says-go) for how to proceed.
+
 ### Delegation levels
 
 A **delegation level** describes the responsibility the human team asks the

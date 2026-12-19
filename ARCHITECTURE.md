@@ -14,8 +14,10 @@
 Kontor is a workflow for **autonomous delivery** and **trusted delivery**.
 The human team sets the outcome, limits and decisions it reserves. The Kontor
 AI team plans, implements, verifies and corrects changes within that authority.
-The [governing principles](docs/PRINCIPLES.md#the-two-values) apply with or
-without a daemon.
+The [constitution](docs/PRINCIPLES.md#constitution) applies on both surfaces.
+Keep stable obligations separate from [changeable design, policy and configuration](docs/PRINCIPLES.md#where-a-rule-belongs).
+A runtime observation establishes what happened. Only an authorized decision
+can change what is allowed.
 
 ## Delegation and enforcement
 
@@ -812,8 +814,8 @@ governing principles are:
   closeout;
 - [Kontor glossary](docs/GLOSSARY.md) — the one dictionary for codes, records,
   evidence and status;
-- [Kontor governing principles](docs/PRINCIPLES.md) — autonomous delivery, trusted
-  delivery and the fourteen principles derived from them;
+- [Kontor governing principles](docs/PRINCIPLES.md) — the constitution and
+  the current engineering and workflow commitments;
 - [Kontor decisions](docs/decisions/README.md) — the reviewed decisions that
   govern this repository and the workflow pack.
 

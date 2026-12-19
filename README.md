@@ -10,7 +10,7 @@ Kontor is a workflow for delivering software with AI agents. **If you can descri
 
 ## What we want to achieve
 
-Our goal is **trusted autonomous delivery** from the first idea through release and ongoing support. It depends on [two equally important principles](docs/PRINCIPLES.md#the-two-values).
+Our goal is **trusted autonomous delivery** from the first idea through release and ongoing support. The [Kontor constitution](docs/PRINCIPLES.md#constitution) sets out the obligations that stay in force as our tools and methods change.
 
 | Autonomous delivery | Trusted delivery |
 | --- | --- |

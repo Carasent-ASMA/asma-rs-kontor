@@ -3,7 +3,8 @@
 This guide is the method. It applies to work delivered in this repository and
 to a project that adopts the Kontor workflow pack. Terms are defined once in
 [`GLOSSARY.md`](GLOSSARY.md); principles are in [`PRINCIPLES.md`](PRINCIPLES.md).
-Kontor decisions are recorded in [`decisions/`](decisions/README.md).
+The [constitution](PRINCIPLES.md#constitution) gives the reasons for the
+current method. [Decisions](decisions/README.md) record changes to it.
 
 The human team decides what to delegate and which decisions to reserve.
 [Delegation levels](GLOSSARY.md#delegation-levels) describe that agreement.
@@ -76,7 +77,9 @@ Two personas deserve their own line:
   On existing work the TPM seat performs the same coordination.
 - **LSA advisor** is started on a fixed hard-question trigger: architecture or a
   decision record, a scope change, a blocking reviewer disagreement, a second
-  rejection, security, tenant data, money, or the coordinator being unsure.
+  rejection, security, tenant data, money, or uncertainty that
+  persists after checking the available facts. A reserved choice goes
+  directly to its owner. An advisor cannot supply missing authority.
   It is not a standing second coordinator.
 
 The coordinator and the advisor are separate identities even when they share a
@@ -102,6 +105,11 @@ unapproved spending, access changes and installation out of that path.
 
 ### After the human team says go
 
+Identify the result, the interests to protect and the limits already in
+force. Reuse the request, existing decisions, tests and receipts. A small
+change may need only a focused check. This guidance adds no intake form,
+approval or meeting.
+
 A clear request to proceed supplies direction within the authority already
 available. Use existing project decisions and defaults. If something
 material is missing, ask one focused question with a recommendation.
@@ -118,6 +126,18 @@ A fresh confirmation of the same decision adds no authority.
   Continue unaffected work and resume when the trigger is verified. If safe
   recovery is exhausted or a decision belongs to the human team, bring the
   evidence, options and recommendation. Keep existing approval gates intact.
+
+Before repeating a consequential operation, check the original intent,
+owner and observed effects across coordinators, sessions and retries.
+Preserve the same budget and counters. A missing reply with uncertain
+delivery calls for reconciliation. A confirmed failure with a safe remedy
+calls for correction. If a decision is already pending, join it. Reuse a
+valid answer until a material change puts the choice outside its scope.
+
+Check both the result and the protected conditions on the intended target.
+For an upgrade, a successful start proves little about whether active work
+survived. Check that the original work continues once. Report the achieved
+[evidence rung](GLOSSARY.md#the-evidence-ladder) and any unresolved gap.
 
 These are the [coordination rules](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/epic-orchestration/references/autonomous-tpm-operation.md#one-coordination-turn).
 Check supervision and recovery support before promising unattended operation.
@@ -462,6 +482,30 @@ A decision record states its status, authority and scope, the context, the
 decision, the consequences and the alternatives considered. A deviation from an
 accepted decision requires an explicitly superseding record. Only public
 decisions and public evidence belong in this repository.
+
+### Changing a rule
+
+Start with the harm a rule prevents and the useful work it obstructs.
+Look for existing protection, a simpler design or an automatic check.
+Keep changing values in their [owning layer](PRINCIPLES.md#where-a-rule-belongs).
+Use the existing review or decision record to say when the rule should
+be revisited. Review on relevant evidence such as a near miss, recurring
+delay, changed capability or newly available proof. Avoid a recurring
+approval for unchanged work.
+
+For consequential changes compare representative outcomes with the current
+method. Exercise a legitimate success, an unsafe case that must be refused
+and recovery where relevant. Include evidence that could disprove the
+claim, even when reviewers agree. Use isolated trials when effects are
+risky. Retire obsolete guidance through its owner and verify adoption.
+A proposed simplification cannot waive a current gate.
+
+When comparing performance, count original goals and incidents separately
+across retries. Include failures and unsettled work, report coverage and
+exclusions, and separate simulations from operating results. Compare
+repeatability, side effects, regressions, recovery, human effort and total
+cost per verified outcome including unsuccessful work. Keep missing evidence
+visible. No aggregate score compensates for an unauthorized effect.
 
 ## 9. Configuration and documentation
 

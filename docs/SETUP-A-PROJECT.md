@@ -228,7 +228,7 @@ as the shape. A minimal router is:
 | --- | --- | --- | --- |
 | [Workflow](WORKFLOW.md) | The Kontor method on both surfaces | Current | Every delivery task |
 | [Glossary](GLOSSARY.md) | The one dictionary | Current | When a term is unclear |
-| [Principles](PRINCIPLES.md) | The governing principles | Current | When a rule needs its reason |
+| [Principles](PRINCIPLES.md) | Constitution and current commitments | Current | When choosing where a rule belongs or checking its purpose |
 | [Plans](plans/index.md) | Active plans | Current | Before an epic |
 | [Decisions](decisions/README.md) | Project decision records | Current | Before an architectural change |
 | [Gap ledger](GAPS.md) | One gap ledger | Current | When recording a gap |

@@ -31,6 +31,14 @@ verify [policy activation](#activated-fleet-policy-asma-8280) and
 [qualification steps](SETUP-A-PROJECT.md#12-qualify-governed-orchestration)
 cover the pilot and the decision to change the default.
 
+Use the [rule layers](PRINCIPLES.md#where-a-rule-belongs) when updating the
+fleet. Keep model names, effort, account order and budget values in the
+selected policy and configuration. A preferred route can become unavailable
+without invalidating the authority of another qualified route for the same
+role. Verify the effective selection for new work, preserve active assignments
+through safe transitions and honor revocations immediately. Verify each
+consumer separately before claiming propagation.
+
 ## The selected config folder (YAML-only)
 
 > **Status:** the folder contract, `host.yml` schema and `project:` block are
