@@ -60,6 +60,12 @@ the consequences of the work.
 
 ## Evidence
 
+On 2026-12-19, in the direct review of the proposed constitutional
+wording, the configured platform owner agreed to the organizational
+framework and to the text of **Organizational integrity**, then requested
+the documentation update. That decision adds obligation 9. It leaves
+every independent gate in force as roles and hierarchy evolve.
+
 At revision `d641ac82e5668e1a5b3833aaf23662489e12332d`, the
 [workflow](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/d641ac82e5668e1a5b3833aaf23662489e12332d/_docs/WORKFLOW.md#35-review-and-gates)
 already separated authorship from review. The
