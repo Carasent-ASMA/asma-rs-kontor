@@ -108,7 +108,7 @@ permission mode by native provider. Without that configuration use the
 project's existing placement procedure. Keep the same ownership, capacity,
 budget, role and checkout checks. Supply all contributor vendor exclusions
 for independent work. This command does not admit work, perform a formal
-review, take over a session or authorize a provider change on active work.
+review, take over a session or grant a provider change by itself.
 
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
@@ -125,8 +125,13 @@ directory with the work order. Never put secrets in the request.
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
 Only an exact capacity refusal on the readiness exchange with no work or
-tool activity can advance to another eligible account. Each failed account
-is excluded for this goal. A retry uses the original files and arguments
+tool activity can advance to another eligible account. Even with all recovery
+lists empty, a readiness refusal on Claude or an account in a multi-account
+domain holds the placement. A refusal from one login cannot prove that
+its pool is exhausted. This also applies to single aliases explicitly
+managed by ZeroSub. Wait for the pool owner and reconcile the existing
+seat. The terminal pool check below applies only after task admission.
+Exclude failed accounts for this goal when advancing. A retry uses the original files and arguments
 with the pinned `--config-dir` before `fleet`. Add `--observe` to check the
 same placement without starting or sending work. On ambiguity reconcile
 the original identity. Never change the goal ID to force a new send.
@@ -163,6 +168,60 @@ continuation was unavailable at admission. A `resume_unconfirmed`
 reservation requires readback of the exact follow-up message. Never
 resend the assignment, infer success from an edited file or continue
 past an unknown tool effect.
+
+### Recovery after a supervisor or provider stops
+
+Optional lists under `direct_delivery` in `orchestration/tooling.yml`
+name existing team bindings. All default to empty. Pin the approved
+configuration when dispatching. A new grant cannot expand an older
+assignment. Keep required independent review and lifecycle holds.
+
+- `native_switch_bindings` permits the native Paseo provider switch for
+  a confirmed balance, quota, rate, retirement or provider refusal after
+  turn admission. A pooled quota requires proof of exhaustion. For a
+  planned transfer, the original brief and the idle turn must each contain
+  the standalone line `KONTOR_HANDOFF <goal_id>`. This cannot authorize a
+  transfer outside the original binding. Preserve the role and contributor
+  exclusions. A balance, quota, rate or retirement failure excludes the
+  failed account. A better-ranked account on the same provider holds the
+  switch. A provider outage, verified pool exhaustion or requested handoff
+  excludes the whole source provider. Keep the same agent and require an
+  eligible model, effort and mode. Never create a successor to resolve an
+  ambiguous switch.
+- `zerosub_exhaustion_bindings` is a subset of `native_switch_bindings`.
+  It permits checking a terminal ZeroSub 1.35.0 exhaustion event against
+  fresh pool state. Require the same assignment, routed account, future
+  resets for every member and an eligible destination subscription. A
+  single limit message, a ready member, a pending move or uncertain
+  continuation cannot release the source. Never change pool settings.
+- `watch_bindings` registers eligible supervised assignments with the
+  local recovery ledger, including delegated work with a verifiable
+  parent. Require an absolute config pin and recheck the original parent
+  session before each takeover. The consuming CLI must supply a separate
+  watcher grant and invoke the sweep on each authorized tick. The
+  registration hook must return only a non-secret digest or reference.
+  Its value is stored in the private ledger. Never supply a credential.
+  With no hook the foreground caller retains supervision. An active process holds the assignment lock.
+  An exited process releases it. A scan can resume registered work but
+  cannot create a placement, impersonate a parent or extend the window.
+
+Before a switch, reserve one message ID and separate digests for the
+original task, continuation and reconstructed provider prompt. Use the
+qualified runtime's handoff formatter. On Paseo 0.21.6 the formatter's
+`HANDOFF_TAIL_LIMIT` is 80 projected entries. Longer or truncated
+history and an unavailable formatter hold the switch. Observe the source session, segment marker,
+target configuration and first admitted turn on the same host. A settings
+change alone leaves `switch_unconfirmed`. Wait for late evidence without
+issuing the operation again. For Claude and Codex, independently read the first
+native user input and model from the destination SDK session. Its ordered
+handoff and continuation blocks must match the reservation. Keep only
+digests and identifiers. SDK readback proves the recorded input, not the
+remote provider's internal processing. Missing evidence holds recovery.
+
+Watchers must retain the original private configuration and input files.
+Do not schedule a new watcher. A notification-only grant provides no
+permission to resume work. The normal independent verification requirement
+applies after either recovery path.
 
 ### Return an independent observation
 

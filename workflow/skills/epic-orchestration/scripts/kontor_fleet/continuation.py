@@ -84,6 +84,103 @@ def snapshot(place: dict) -> tuple[str, str]:
 
 # CLI inspect omits the native queue, error and provider session. Use the
 # qualified local CLI's public client. Authentication stays inside Paseo.
+_PROVIDER_READ = r"""
+// Bound to one destination session. Never enumerate, resume, or send provider work.
+// The caller must separately reconcile the native switch marker, message ID,
+// effective settings and first turn on the same Paseo agent.
+export async function readProviderTurn({provider, sid, cwd, model, blocks}) {
+  const {createHash} = await import("node:crypto");
+  const hash = value => createHash("sha256").update(value, "utf8").digest("hex");
+  const valid = text => typeof text === "string" && text.trim().length > 0;
+  const requireMatch = condition => { if (!condition) throw Error(); };
+  try {
+    requireMatch(typeof sid === "string" &&
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(sid) &&
+      valid(cwd) && cwd.startsWith("/") && valid(model) &&
+      Array.isArray(blocks) && blocks.length > 0 && blocks.every(valid));
+    let first, observedModel, turn;
+    if (provider === "claude") {
+      const {getSessionInfo, getSessionMessages} = await import("@anthropic-ai/claude-agent-sdk");
+      const info = await getSessionInfo(sid, {dir:cwd});
+      requireMatch(info?.sessionId === sid && info.cwd === cwd && !info.archived);
+      const rows = await getSessionMessages(sid, {dir:cwd, limit:32, includeSystemMessages:true});
+      const input = rows[0];
+      const main = r => r.session_id === sid && r.parent_tool_use_id == null && r.parent_agent_id == null;
+      requireMatch(input?.type === "user" && main(input) && input.message?.role === "user");
+      first = input.message.content;
+      turn = input.uuid;
+      // A submitted input alone is insufficient. Require an actual answer or
+      // tool action on that same prompt, not another user or a child session.
+      for (const row of rows.slice(1)) {
+        if (row.type === "system") continue;
+        requireMatch(row.type === "assistant" && main(row) && row.message?.role === "assistant" &&
+          row.message.model === model && Array.isArray(row.message.content));
+        if (row.message.content.some(c => (c.type === "text" && valid(c.text)) ||
+          (c.type === "tool_use" && valid(c.id)))) {
+          observedModel = row.message.model;
+          break;
+        }
+      }
+    } else if (provider === "codex") {
+      const {spawn} = await import("node:child_process");
+      const {createInterface} = await import("node:readline");
+      const server = spawn("codex", ["app-server", "--listen", "stdio://"],
+        {stdio:["pipe","pipe","ignore"]});
+      const lines = createInterface({input:server.stdout, crlfDelay:Infinity});
+      const iterator = lines[Symbol.asyncIterator]();
+      const abort = () => { lines.close(); server.kill(); };
+      server.on("error", () => lines.close());
+      server.stdin.on("error", abort);
+      server.stdout.on("error", abort);
+      const timer = setTimeout(abort, 8000);
+      let id = 0;
+      async function rpc(method, params) {
+        server.stdin.write(JSON.stringify({id:++id, method, params}) + "\n");
+        for (;;) {
+          const {done, value} = await iterator.next();
+          requireMatch(!done);
+          const reply = JSON.parse(value);
+          if (reply.id !== id) continue;
+          requireMatch(!reply.error && reply.result);
+          return reply.result;
+        }
+      }
+      try {
+        await rpc("initialize", {clientInfo:{name:"kontor_verification", version:"1.0.0"} });
+        server.stdin.write(JSON.stringify({method:"initialized"}) + "\n");
+        const {thread} = await rpc("thread/read", {threadId:sid, includeTurns:false});
+        requireMatch(thread?.id === sid && thread.sessionId === sid && thread.cwd === cwd &&
+          !thread.parentThreadId && !thread.forkedFromId && !thread.attachedToThreadId &&
+          thread.model === model && thread.historyMode === "paginated");
+        observedModel = thread.model;
+        const page = await rpc("thread/turns/list",
+          {threadId:sid, limit:1, sortDirection:"asc", itemsView:"full"});
+        const t = page.data?.[0];
+        requireMatch(t?.itemsView === "full" && t.status === "completed" && !t.error &&
+          Array.isArray(t.items) && t.items[0]?.type === "userMessage" &&
+          t.items.filter(i => i.type === "userMessage").length === 1 &&
+          t.items.some(i => i.type === "agentMessage" && valid(i.text)));
+        first = t.items[0].content;
+        turn = t.id;
+      } finally {
+        clearTimeout(timer);
+        server.stdin.end();
+        abort();
+      }
+    }
+    requireMatch(observedModel === model && valid(turn) &&
+      Array.isArray(first) && first.length === blocks.length &&
+      first.every((part, i) => part.type === "text" && part.text === blocks[i] &&
+        (part.text_elements === undefined ||
+         (Array.isArray(part.text_elements) && part.text_elements.length === 0))));
+    return {blocks:hash(JSON.stringify(first.map(c => c.text))), session:hash(sid),
+      turn:hash(turn), model:observedModel, provider};
+  } catch {
+    throw Error("Destination provider evidence unavailable or mismatched.");
+  }
+}
+"""
+
 _READ = r"""
 import {createHostClient} from "@getpaseo/client/node";
 import {resolvePaseoHome, readDaemonInstance, readLocalCredentialForTarget,
@@ -101,9 +198,50 @@ const client = createHostClient(instance.listen, {
 try {
   await client.connect();
   if (client.getLastServerInfoMessage()?.serverId !== instance.serverId) throw Error();
+  const hash = s => createHash("sha256").update(s).digest("hex");
+  // The CLI and SDK may present equivalent plugin fields in different orders.
+  const pluginHash = item => hash(JSON.stringify(item, (_key, value) =>
+    value && typeof value==="object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])) : value));
+  if (operation?.step==="parent") {
+    // Validate the parent without entering its session or reading its messages.
+    const parent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
+    const sid = parent?.runtimeInfo?.sessionId;
+    const now = await readDaemonInstance(home);
+    if (!now || !isSameDaemonInstance(instance,now) || parent?.id!==id ||
+        parent.archivedAt || !["idle","running"].includes(parent.status) ||
+        parent.pendingPermissions?.length!==0 || parent.waitingOn!==0 ||
+        !sid || sid!==parent.persistence?.sessionId ||
+        !parent.workspaceId || !parent.cwd || !parent.provider || !parent.model) throw Error();
+    console.log(JSON.stringify({parent:hash(JSON.stringify(
+      [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
+    ))}));
+  } else {
+  // ZeroSub owns account changes. A terminal refusal and the live family must
+  // agree. Read public metadata only, without triggering a usage refresh.
+  const inspectPool = operation?.pool && operation.step!=="proof";
+  const destination = ["plan","switch"].includes(operation?.step) &&
+      ["claude","codex"].includes(operation?.target?.provider) ? operation.target.provider : null;
+  let pool, reset;
+  if (inspectPool || destination) {
+    const plugins=(await client.listPlugins()).filter(p=>p.id==="zerosub");
+    if (inspectPool || plugins.length) {
+      const plugin=plugins[0], install=plugin?.installation;
+      if (plugins.length!==1 || plugin.enabled!==true || plugin.status!=="running" ||
+          plugin.error || install?.identity?.kind!=="npm" ||
+          install.identity.packageName!=="@kapybara/zerosub" ||
+          install.currentRevision!=="1.35.0") throw Error();
+      pool=await client.invokePluginRpc("zerosub","zerosub.state",{});
+      if (pool?.version!==1 || pool.autoSwitch!==true ||
+          !Array.isArray(pool.accounts) || !pool.accounts.length ||
+          pool.accounts.some(a=>typeof a.id!=="string" || !a.id.trim() || a.id.trim()!==a.id) ||
+          new Set(pool.accounts.map(a=>a.id)).size!==pool.accounts.length) throw Error();
+    }
+  }
   const page = await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
   const tail = page.entries.at(-1);
-  const last = tail?.item;
+  const reply = inspectPool ? page.entries.at(-2) : tail;
+  const last = reply?.item;
   const accepted = page.entries.findLast(e=>e.item.type==="user_message");
   const input = accepted?.item;
   const agent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
@@ -118,8 +256,7 @@ try {
       agent.waitingOn!==0 || agent.pendingPermissions?.length!==0 ||
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
-  const hash = s => createHash("sha256").update(s).digest("hex");
-  console.log(JSON.stringify({
+  const evidence = {
     session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),
     provider:agent.provider,model:agent.model,mode:agent.currentModeId,
     effort:agent.effectiveThinkingOptionId??agent.thinkingOptionId??null,
@@ -128,12 +265,129 @@ try {
     started:typeof accepted.turnId==="string" && !!accepted.turnId.trim() &&
             (!tail.turnId || tail.turnId===accepted.turnId),
     error:agent.lastError?hash(agent.lastError):null
-  }));
+  };
+  if (inspectPool) {
+    const family=agent.provider, item=tail.item, row=item.data;
+    const other=family==="claude" ? "ChatGPT" : "Claude";
+    const suggestion="Or continue on "+other+" in a new agent from the account button.";
+    const at=Date.parse(row.at), stamp=Date.parse(tail.timestamp), time=Date.now();
+    // The plugin writes its row after the turn ends. Some Paseo versions
+    // omit the turn ID on that row. Correlate both chronology and ordering.
+    if (!["codex","claude"].includes(family) || pool.providers?.[family]!==family ||
+        new Date(at).toISOString()!==row.at ||
+        !evidence.started || input.messageId!==operation.priorInput || page.hasOlder ||
+        [accepted,reply,tail].some(e=>e.provider!==family ||
+          (e.turnId!=null && e.turnId!==accepted.turnId)) ||
+        !(accepted.seqEnd<reply.seqStart && reply.seqEnd<tail.seqStart &&
+          Date.parse(accepted.timestamp)<=Date.parse(reply.timestamp) &&
+          Date.parse(reply.timestamp)<=at && at<=stamp && stamp<=time) ||
+        item.type!=="plugin" || item.pluginId!=="zerosub" || item.kind!=="zerosub-switch" ||
+        item.version!==1 || item.id!=="switch-"+at || pluginHash(item)!==operation.pool ||
+        row.family!==family || row.reason!=="exhausted" || row.outcome!=="stayed" ||
+        row.continued!==false || row.continuedIn!==null || row.toProvider!==null ||
+        row.toFamily!==null || "delivery" in row || "allowLimited" in row ||
+        "sameConversation" in row || typeof row.from!=="string" || !row.from || row.from!==row.to ||
+        (row.detail!==null && row.detail!==suggestion)) throw Error();
+    const seats=pool.agents.filter(a=>a.agentId===id), seat=seats[0];
+    const members=pool.accounts.filter(a=>a.family===family);
+    const current=members.find(a=>a.id===seat?.accountId);
+    if (seats.length!==1 || seat.family!==family || seat.allowLimited!==false ||
+        seat.pendingAccountId!==null || seat.waiting!==null || !current ||
+        current.label!==row.from || current.limitedUntil!==row.resetsAt ||
+        members.some(a=>a.status!=="limited" || a.disabled!==false || a.ceilingHit!==false ||
+                     typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
+    reset=Math.min(...members.map(a=>Date.parse(a.limitedUntil)));
+    if (operation.target && !destination) throw Error();
+    // Only a digest leaves this process. A change before effect invalidates
+    // the plan, even if every account is still limited.
+    evidence.pool=hash(JSON.stringify([id,family,seat.accountId,operation.pool,
+      members.map(a=>[a.id,a.limitedUntil]).sort()]));
+  }
+  if (destination && pool) {
+    // ZeroSub routes every new bare-provider session, including a deliberate
+    // handoff. A one-time pick belongs to its owner, even if it is not ready.
+    const members=pool.accounts.filter(a=>a.family===destination);
+    const ready=members.filter(a=>a.status==="ready");
+    if (pool.providers?.[destination]!==destination || !ready.length ||
+        members.some(a=>a.nextAgentUntil!=null) ||
+        ready.some(a=>a.auth!=="subscription" || a.disabled!==false || a.limitedUntil!==null ||
+                    a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null)) throw Error();
+    evidence.pool=hash(JSON.stringify([evidence.pool??null,destination,ready.map(a=>a.id).sort()]));
+  }
+  if (operation && operation.step!=="pool") {
+    const {step, target, source, text, messageId} = operation;
+    const {buildProviderSwitchHandoff, prependHandoffAttachment, renderProviderPromptText} =
+      await import("../server/dist/server/server/agent/provider-switch/handoff-context.js");
+    const proof = step === "proof";
+    const expected = proof ? target : source;
+    const prior = operation.intent;
+    if (page.hasOlder || !evidence.started ||
+        (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) !== 0 ||
+        expected.provider!==agent.provider || expected.model!==agent.model ||
+        expected.mode!==evidence.mode || expected.effort!==evidence.effort ||
+        source.provider===target.provider || agent.workspaceId!==operation.workspace ||
+        agent.cwd!==operation.cwd || agent.title!==operation.title) throw Error();
+    const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
+    const history=page.entries.slice(0,boundary);
+    const cause=history.at(operation.pool ? -2 : -1)?.item;
+    if (boundary<=0 || history.length>80 || history.at(-1).seqEnd!==operation.seq ||
+        history.findLast(e=>e.item.type==="user_message")?.item.messageId!==operation.priorInput ||
+        cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
+        (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
+    const context=buildProviderSwitchHandoff({rows:history,hasOlder:false,
+      fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
+    if (!context.attachment || context.summary.truncated || !context.summary.includedItems) throw Error();
+    const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
+    const blocks=[context.attachment.text,text];
+    const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),blocks:hash(JSON.stringify(blocks)),
+                    sourceSession:proof?prior.sourceSession:hash(sid),
+                    server:hash(instance.serverId),summary:hash(JSON.stringify(context.summary))};
+    // A plugin appearing or disappearing after planning changes eligibility.
+    if (step==="switch" && !!pool!==Object.hasOwn(prior,"pool")) throw Error();
+    if (pool) intent.pool=evidence.pool;
+    if (step!=="plan" && Object.keys(intent).some(k=>intent[k]!==prior[k])) throw Error();
+    if (proof) {
+      const marker=page.entries[boundary].item;
+      const first=page.entries.slice(boundary+1).find(e=>e.item.type==="user_message");
+      if (marker.type!=="provider_switch" || marker.fromProvider!==source.provider ||
+          marker.fromModel!==source.model || marker.toProvider!==target.provider ||
+          marker.toModel!==target.model || !marker.fromSessionId ||
+          hash(marker.fromSessionId)!==intent.sourceSession ||
+          (marker.toSessionId && marker.toSessionId!==sid) ||
+          marker.context?.includedItems!==context.summary.includedItems ||
+          marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
+          first!==accepted || input.messageId!==messageId || input.text!==text ||
+          first.seqStart<=page.activeSegmentStartSeq) throw Error();
+      // Compare the native provider record, not another rendering of the Paseo timeline.
+      const destination = await readProviderTurn({provider:target.provider,sid,cwd:agent.cwd,
+                                                  model:target.model,blocks});
+      if (destination.blocks!==intent.blocks || destination.session!==hash(sid) ||
+          destination.session===intent.sourceSession || destination.provider!==target.provider ||
+          destination.model!==target.model) throw Error();
+      evidence.admission={marker:page.activeSegmentStartSeq,first:first.seqStart,destination,
+                          turn:hash(first.turnId),composed:intent.composed,session:evidence.session};
+    } else {
+      if (!["plan","switch"].includes(step) || !client.getLastServerInfoMessage()?.features?.providerSwitching ||
+          typeof client.switchAgentProvider!=="function" ||
+          agent.status!==(operation.error===null ? "idle" : "error") ||
+          evidence.session!==operation.session || evidence.error!==operation.error ||
+          !Number.isFinite(operation.expiry) || Date.now() >= operation.expiry ||
+          (inspectPool && Date.now() >= reset)) throw Error();
+      evidence.intent=intent;
+      if (step==="switch") {
+        // The request ID is durable. Never queue a switch behind unrelated work.
+        await client.switchAgentProvider(id,{provider:target.provider,model:target.model,modeId:target.mode,
+          thinkingOptionId:target.effort,text,messageId});
+      }
+    }
+  }
+  console.log(JSON.stringify(evidence));
+  }
 } finally { await client.close(); }
 """
 
 
-def session(place: dict, attempt: dict, status: str, last: dict, input_id: str) -> tuple[str, int]:
+def _native(attempt, operation=None):
     base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     cli = base / "paseo/qualified-runtime/current/source/packages/cli"
     if not cli.is_absolute() or os.environ.get("PASEO_HOST"):
@@ -142,7 +396,11 @@ def session(place: dict, attempt: dict, status: str, last: dict, input_id: str) 
         raw = subprocess.run(
             ["node", "--input-type=module", "-", attempt["agent_id"]],
             cwd=cli,
-            input=_READ,
+            input="const operation="
+            + json.dumps(operation, allow_nan=False)
+            + ";\n"
+            + _PROVIDER_READ
+            + _READ,
             text=True,
             capture_output=True,
             check=True,
@@ -150,7 +408,17 @@ def session(place: dict, attempt: dict, status: str, last: dict, input_id: str) 
         )
     except (OSError, subprocess.SubprocessError):
         raise ValueError("Native queue or provider session unavailable.") from None
-    evidence = direct._mapping(json.loads(raw.stdout, object_pairs_hook=direct._unique))
+    return direct._mapping(json.loads(raw.stdout, object_pairs_hook=direct._unique))
+
+
+def session(
+    place: dict, attempt: dict, status: str, last: dict, input_id: str, pool=None
+) -> tuple[str, int]:
+    if pool is None:
+        evidence = _native(attempt)
+    else:
+        evidence = _native(attempt, dict(step="pool", pool=pool, priorInput=input_id))
+        guidance._sha(evidence.get("pool"))
     expected_error = None
     if status == "error":
         error = guidance._text(last.get("text")).removeprefix("[System Error] ")
@@ -182,8 +450,8 @@ def enroll(place: dict, attempt: dict, last: dict) -> dict | None:
     return None
 
 
-def checkpoint(fields: dict, row: dict) -> bool:
-    marker = "KONTOR_CHECKPOINT " + fields["goal_id"]
+def _requested(fields: dict, row: dict, kind: str) -> bool:
+    marker = kind + " " + fields["goal_id"]
     # Paseo prefixes a segment separator when a tool follows commentary.
     return (
         row.get("text") in (marker, "\n\n---\n\n" + marker)
@@ -191,8 +459,84 @@ def checkpoint(fields: dict, row: dict) -> bool:
     )
 
 
-def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
+def checkpoint(fields: dict, row: dict) -> bool:
+    return _requested(fields, row, "KONTOR_CHECKPOINT") or _requested(fields, row, "KONTOR_HANDOFF")
+
+
+def quota_notice(provider, status, row):
+    """A narrow candidate signal, never sufficient authority for a switch."""
+    text = row.get("text")
+    if row.get("type") != "assistant_message" or not isinstance(text, str):
+        return False
+    if status == "error" and text.startswith("[System Error] "):
+        text = text.removeprefix("[System Error] ")
+        if re.fullmatch(
+            r"(?:Quota exceeded|Rate limit exceeded)(?: \(request_id: [\w-]+\))?", text, re.I
+        ):
+            return True
+    elif status != "idle" or provider != "claude":
+        return False
+    if provider == "claude":
+        # A tool boundary can precede Claude's final limit message. Only a
+        # terminal ZeroSub decision can authorize a provider change.
+        text = text.rsplit("\n\n---\n\n", 1)[-1]
+        return bool(
+            re.match(
+                r"^(?:You['’]ve hit your (?:5-hour |session |weekly |usage |Opus |Sonnet |Fable )?limit"
+                r"|You['’]ve reached your (?:Opus|Sonnet|Fable|Haiku)(?: [\w.]{1,10})? limit"
+                r"|Claude AI usage limit reached\|[0-9]{9,})(?=\s*(?:·|\.|$))",
+                text,
+                re.I,
+            )
+        )
+    return provider == "codex" and bool(
+        re.match(
+            r"^(?:You['’]ve hit your usage limit|The usage limit has been reached)\b", text, re.I
+        )
+    )
+
+
+def pool_hash(row):
+    """Correlate the CLI projection to the exact terminal item in the native SDK."""
+    item = json.dumps(
+        row, sort_keys=True, allow_nan=False, ensure_ascii=False, separators=(",", ":")
+    )
+    return hashlib.sha256(item.encode()).hexdigest()
+
+
+def _failed_read(row: dict) -> bool:
+    """Recognize a completed lookup of a missing file, never an arbitrary shell failure."""
+    detail, error = row.get("detail"), row.get("error")
+    if not (
+        row.get("status") == "failed"
+        and isinstance(detail, dict)
+        and detail.get("type") == "shell"
+        and isinstance(error, dict)
+        and error.get("type") == "tool_result"
+        and error.get("tool_use_id") == row.get("callId")
+        and error.get("is_error") is True
+    ):
+        return False
+    command, output = detail.get("command"), error.get("content")
+    if not isinstance(command, str) or not isinstance(output, str):
+        return False
+    lookup = re.fullmatch(
+        r"(?:(?:pwd|git rev-parse --show-toplevel) && )*ls ([a-zA-Z0-9_./][a-zA-Z0-9_./-]*)(?: 2>&1)?",
+        command,
+    )
+    return bool(
+        lookup
+        and output.startswith("Exit code 1\n")
+        and output.rstrip().endswith("\nls: " + lookup[1] + ": No such file or directory")
+    )
+
+
+def trigger(fields: dict, status: str, rows: list[dict], *, pool=None) -> str | None:
     """Only a positively identified failure or an explicitly requested checkpoint."""
+    if pool:
+        if len(rows) < 2 or not quota_notice(pool, status, rows[-2]):
+            return None
+        rows = rows[:-1]  # The bridge independently verifies the terminal plugin row.
     if not rows or rows[-1].get("type") != "assistant_message":
         return None
     calls = set()
@@ -202,8 +546,7 @@ def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
         call = row.get("callId")
         if (
             row.get("type") != "tool_call"
-            or row.get("status") != "completed"
-            or row.get("error")
+            or ((row.get("status") != "completed" or row.get("error")) and not _failed_read(row))
             or not isinstance(call, str)
             or not call
             or call in calls
@@ -211,11 +554,22 @@ def trigger(fields: dict, status: str, rows: list[dict]) -> str | None:
             return None
         calls.add(call)
     text = rows[-1].get("text")
+    if pool:
+        return "pool_exhausted"
+    if status == "idle" and _requested(fields, rows[-1], "KONTOR_HANDOFF"):
+        return "handoff"
     if status == "idle" and checkpoint(fields, rows[-1]):
         return "checkpoint"
     if status != "error" or not isinstance(text, str) or not text.startswith("[System Error] "):
         return None
     error = text.removeprefix("[System Error] ")
+    if re.fullmatch(
+        r"(?:Insufficient Balance|Quota exceeded|Rate limit exceeded|Model retired|Provider unavailable)"
+        r"(?: \(request_id: [a-zA-Z0-9_-]+\))?",
+        error,
+        re.IGNORECASE,
+    ):
+        return "capacity"
     if re.fullmatch(
         r"Codex app-server exited with code [1-9][0-9]* and signal null(?:\nprovider crashed)?",
         error,
@@ -242,3 +596,62 @@ def instruction(receipt: dict, nonce: str) -> str:
         "If already complete, return the evidence only. Respect any stop, permission, "
         "or ownership hold. Otherwise finish the remaining work and verify the outcome."
     )
+
+
+def native_switch(attempt, place, title, record, step):
+    """Plan and prove the native handoff from the same pinned source history."""
+    switch = record["switch"]
+    message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
+    if hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]:
+        raise ValueError("Changed continuation.")
+    pool = switch.get("pool")
+    if record.get("reason") == "pool_exhausted":
+        guidance._sha(pool)
+        if switch["error"] is None and switch["source"]["provider"] != "claude":
+            raise ValueError("Missing pool refusal.")
+    elif pool is not None or (switch["error"] is None) != (record.get("reason") == "handoff"):
+        raise ValueError("Missing switch cause.")
+    operation = dict(
+        step=step,
+        cwd=place["cwd"],
+        workspace=place["workspace_id"],
+        title=title,
+        messageId=switch["id"],
+        text=message,
+        source=switch["source"],
+        target=switch["target"],
+        session=switch["session"],
+        seq=record["seq"],
+        priorInput=switch["prior_input"],
+        error=switch["error"],
+        last=switch["last"],
+        expiry=switch["expiry"],
+        pool=pool,
+        intent=switch.get("intent"),
+    )
+    evidence = _native(attempt, operation)
+    if step == "proof":
+        proof = direct._mapping(evidence.get("admission"))
+        if (
+            type(proof.get("marker")) is not int
+            or type(proof.get("first")) is not int
+            or not record["seq"] < proof["marker"] < proof["first"]
+            or proof.get("composed") != switch["intent"]["composed"]
+        ):
+            raise ValueError("Missing first turn.")
+        destination = direct._mapping(proof.get("destination"))
+        if (
+            destination.get("blocks") != guidance._sha(switch["intent"]["blocks"])
+            or destination.get("model") != switch["target"]["model"]
+            or destination.get("provider") != switch["target"]["provider"]
+            or guidance._sha(destination.get("session")) == switch["intent"]["sourceSession"]
+        ):
+            raise ValueError("Destination provider input mismatch.")
+        guidance._sha(destination.get("turn"))
+        guidance._sha(proof.get("session"))
+        guidance._sha(proof.get("turn"))
+        return proof
+    keys = ("history", "composed", "blocks", "sourceSession", "server", "summary")
+    if pool or "pool" in evidence["intent"]:
+        keys += ("pool",)
+    return {k: guidance._sha(evidence["intent"][k]) for k in keys}
