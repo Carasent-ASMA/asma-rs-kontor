@@ -1652,11 +1652,21 @@ class InventoryRowTests(unittest.TestCase):
         )
         self.assertEqual(disposition_parameter_errors(self.rows, pack_text), [])
 
-        placement = read(PLACEMENT)
-        self.assertIn("<state-root>/supervision.yml", placement)
-        self.assertIn("{{ project.supervision }}", placement)
-        self.assertIn("<state-root>/supervision.yml", read(EPIC))
-        self.assertIn("{{ project.supervision }}", read(EPIC))
+        for source in (
+            EPIC,
+            PLACEMENT,
+            PLACEMENT.with_name("autonomous-tpm-operation.md"),
+            SKILLS / "seat-handoff" / "SKILL.md",
+            SKILLS / "README.md",
+        ):
+            with self.subTest(source=source):
+                text = read(source)
+                self.assertNotIn("<state-root>/supervision.yml", text)
+                self.assertIn("{{ project.supervision }}", text)
+                self.assertIn("<config-dir>/paseo-supervision.yml", text)
+                self.assertRegex(text, r"optional[^.]{0,80}<config-dir>/paseo-supervision\.yml")
+        self.assertIn("fleet dispatch --observe", read(PLACEMENT))
+        self.assertIn("Never resend on silence", read(PLACEMENT))
 
         long_task = read(LONG_TASK)
         self.assertIn("PR-title/squash-subject grammar", long_task)
