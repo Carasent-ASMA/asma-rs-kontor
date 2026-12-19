@@ -10,14 +10,19 @@
 //! the dispatcher applies to a routed call, so a local command cannot be a
 //! looser way in.
 //!
-//! The only handler reads through `kontor-fleet-activation`, the daemon-free
+//! Activated modes read through `kontor-fleet-activation`, the daemon-free
 //! verified reader the daemon's own placement path uses (ASMA-8280 B-1): the
 //! files it trusts, their guards and the order it verifies them in cannot
 //! differ between the two.
 
+use std::io::Read;
 use std::path::Path;
 
-use kontor_fleet::{Eligibility, FleetError, MAX_ROUTE_HEALTH_AGE_SECONDS, RouteHealth};
+use kontor_core::id::ContentHash;
+use kontor_fleet::{
+    Eligibility, FleetError, FleetResolution, FleetSnapshot, MAX_ROUTE_HEALTH_AGE_SECONDS,
+    RouteHealth,
+};
 use kontor_fleet_activation::rule;
 use kontor_mcp::{CallerTier, Envelope, Gate, LocalOperation, ToolSpec};
 
@@ -92,6 +97,21 @@ fn fleet_policy_resolve(
     arguments: &serde_json::Value,
 ) -> ExitClass {
     let present = |name: &str| arguments.get(name).is_some_and(|value| !value.is_null());
+    let direct = present("direct_policy");
+    if direct
+        && (arguments["direct_policy"] != "stdin"
+            || !present("binding_key")
+            || ["allocation", "planning_pair", "named_chain", "pending_role"]
+                .into_iter()
+                .any(present))
+    {
+        return output::emit_local(
+            tool.name,
+            "invalid_request",
+            "direct_policy_mode",
+            "use --direct-policy stdin with one team or advisor --binding-key and optional eligibility only",
+        );
+    }
     if present("named_chain") {
         return named_chain::resolve(tool, arguments);
     }
@@ -145,6 +165,16 @@ fn fleet_policy_resolve(
         }
         return fleet_policy_allocate(tool, state_root, &arguments["allocation"]);
     }
+    single_binding(tool, state_root, arguments, direct)
+}
+
+/// Direct proposals use the same eligibility and observation checks as activated bindings.
+fn single_binding(
+    tool: &'static ToolSpec,
+    state_root: &Path,
+    arguments: &serde_json::Value,
+    direct: bool,
+) -> ExitClass {
     let binding_key = arguments
         .get("binding_key")
         .and_then(serde_json::Value::as_str)
@@ -185,16 +215,35 @@ fn fleet_policy_resolve(
             }
         },
     };
-    let selection = match kontor_fleet_activation::load(state_root)
-        .and_then(|activated| activated.resolve(binding_key))
-    {
-        Ok(resolution) => resolution.select_observed(&eligibility, health.as_ref()),
-        Err(error) => return refuse(tool, &error),
+    let resolution = if direct {
+        match direct_binding(binding_key) {
+            Ok(binding) => binding,
+            Err(rule) => {
+                return output::emit_local(
+                    tool.name,
+                    "invalid_request",
+                    rule,
+                    "supply one pinned fleet policy and a team or advisor key it binds",
+                );
+            }
+        }
+    } else {
+        match kontor_fleet_activation::load(state_root)
+            .and_then(|activated| activated.resolve(binding_key))
+        {
+            Ok(binding) => binding,
+            Err(error) => return refuse(tool, &error),
+        }
     };
-    let Ok(document) = serde_json::to_value(&selection) else {
+    let selection = resolution.select_observed(&eligibility, health.as_ref());
+    let Ok(mut document) = serde_json::to_value(&selection) else {
         output::note("the selection could not be rendered as JSON");
         return ExitClass::Unexpected;
     };
+    if direct {
+        document["proposal_only"] = true.into();
+        document["native_actuation_authorized"] = false.into();
+    }
     answer(
         tool,
         selection.selected.is_some(),
@@ -202,6 +251,38 @@ fn fleet_policy_resolve(
         "selection",
         "no route in the bound chain is eligible under the stated eligibility",
     )
+}
+
+/// Match the exact supplied pin. A pin proves content identity, never approval.
+fn direct_binding(key: &str) -> Result<FleetResolution, &'static str> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        policy_yaml: String,
+        policy_sha256: ContentHash,
+    }
+    // Allow JSON escaping of a full policy. The shared parser enforces its own YAML size bound.
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    if !key.starts_with("team/") && !key.starts_with("advisor/") {
+        return Err("direct_policy_binding");
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "direct_policy_input")?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("direct_policy_input");
+    }
+    let request: Request = serde_json::from_slice(&bytes).map_err(|_| "direct_policy_input")?;
+    FleetSnapshot::published(&request.policy_sha256, &request.policy_yaml)
+        .map_err(|error| match error {
+            FleetError::Invalid { rule } => rule,
+            _ => "direct_policy_document",
+        })?
+        .resolve(key)
+        .ok_or("direct_policy_binding")
 }
 
 /// Joint mode: every slot from one verified snapshot, through the one
