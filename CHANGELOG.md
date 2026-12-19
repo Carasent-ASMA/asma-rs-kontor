@@ -20,6 +20,16 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   desk role card. Desk-chat and ad hoc labels keep the 664a5e72 revisions;
   ticket and epic sessions started under 664a5e72 or earlier are reissued as
   the current default on takeover (ASMA-9561).
+- Every LSA role card (desk chat, ad hoc, ticket, epic and the governed LSA)
+  now treats the operator's own explicit request in that session as sufficient
+  task authority to implement, merge, release and install it, with no
+  delivery-seat handoff or PR review desk. The TPM cards, the project chat and
+  the governed TPM prompt are byte-identical. A session pinned to the ASMA-9561
+  default is recognised only with the exact template that default issued for
+  its kind, and takeover reissues it as the current default. Existing sessions
+  keep their prompt until a supported successor. A folder carrying the
+  unchanged ASMA-9561 default is refreshed by `install.mjs`; a governed project
+  re-runs `project-governed` and republishes its bundle (ASMA-9626).
 - `install.mjs` reloads a `kontor` plugin already configured from its own
   directory and refuses one configured from another directory. It completes
   only when Paseo reports the plugin as running. It refuses symlinked `packs/`,
