@@ -123,11 +123,7 @@ def _profile(root: Path) -> dict[str, str]:
     """Load only a private enrollment created by the machine owner."""
     path = root / "follow.json"
     info = path.lstat()
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
-    ):
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise SelectionError("unsafe master binding")
     value = json.loads(path.read_bytes())
     if (
@@ -135,10 +131,7 @@ def _profile(root: Path) -> dict[str, str]:
         or not {"repo", "origin", "project", "revision", "checked"} <= value.keys()
         or not all(isinstance(v, str) for v in value.values())
         or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value["revision"])
-        or (
-            "realm_id" in value
-            and not {"targets", "state_root", "kontor"} <= value.keys()
-        )
+        or ("realm_id" in value and not {"targets", "state_root", "kontor"} <= value.keys())
     ):
         raise SelectionError("invalid master binding")
     return value
@@ -152,6 +145,7 @@ class Tracker:
     project_key: Callable[[Path], str]
     fleet_path: Callable[[Path], Path]
     branch: str
+    config_path: str = "config"
 
     @property
     def ref(self) -> str:
@@ -160,15 +154,26 @@ class Tracker:
 
     def _tip(self, repo: Path) -> str:
         """Read the commit Git currently tracks as merged upstream."""
-        return (
-            _git(repo, "rev-parse", "--verify", self.ref + "^{commit}").decode().strip()
-        )
+        return _git(repo, "rev-parse", "--verify", self.ref + "^{commit}").decode().strip()
+
+    def tree(self, repo: Path, revision: str) -> str:
+        """Resolve the enrolled project subdirectory, never a Git revision expression."""
+        name = self.config_path
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", revision):
+            raise SelectionError("invalid config revision")
+        if not name or any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part in {".", "..", ".git"}
+            for part in name.split("/")
+        ):
+            raise SelectionError("invalid project configuration path")
+        tree = _git(repo, "rev-parse", "--verify", revision + ":" + name).decode().strip()
+        if _git(repo, "cat-file", "-t", tree).strip() != b"tree":
+            raise SelectionError("project configuration must be a directory")
+        return tree
 
     def _snapshot(self, repo: Path, revision: str, root: Path, project: str) -> Path:
         """Keep validated config trees by content, including all prior versions."""
-        tree = (
-            _git(repo, "rev-parse", "--verify", revision + ":config").decode().strip()
-        )
+        tree = self.tree(repo, revision)
         dest = root / tree
         files = _blobs(repo, tree)
         if not dest.exists():
@@ -182,6 +187,11 @@ class Tracker:
                 if self.project_key(draft) != project:
                     raise SelectionError("upstream project mismatch")
                 draft.rename(dest)
+        self.verify_snapshot(dest, files, project)
+        return dest
+
+    def verify_snapshot(self, dest: Path, files: dict[Path, bytes], project: str) -> None:
+        """Verify a retained tree without fetching, creating or selecting anything."""
         if dest.is_symlink() or not dest.is_dir():
             raise SelectionError("invalid snapshot directory")
         entries = list(dest.rglob("*"))
@@ -193,7 +203,6 @@ class Tracker:
 
         if self.project_key(dest) != project:
             raise SelectionError("upstream project mismatch")
-        return dest
 
     def _root(self) -> Path:
         """Keep the follower next to the machine selector."""
@@ -214,7 +223,10 @@ class Tracker:
         """Publish a whole validated version at one atomic selection boundary."""
         repo = Path(profile["repo"])
         _git(repo, "check-ref-format", "refs/heads/" + self.branch)
-        if profile.get("branch") != self.branch:
+        if (
+            profile.get("branch") != self.branch
+            or profile.get("config_path", "config") != self.config_path
+        ):
             raise SelectionError("enrolled release branch changed")
         if not repo.is_absolute() or repo.resolve(strict=True) != repo:
             raise SelectionError("upstream repository moved")
@@ -292,10 +304,7 @@ class Tracker:
             project = self.project_key(selected)
             for name in json.loads(replicas.get("targets", "[]")):
                 self._check_target(Path(name), root, repo, project)
-            if (
-                "consumer" in replicas
-                and self.project_key(Path(replicas["consumer"])) != project
-            ):
+            if "consumer" in replicas and self.project_key(Path(replicas["consumer"])) != project:
                 raise SelectionError("consumer project mismatch")
             return self._update(
                 root,
@@ -304,6 +313,7 @@ class Tracker:
                     origin=_origin(repo),
                     project=project,
                     branch=self.branch,
+                    config_path=self.config_path,
                     **replicas,
                 ),
                 fetch=True,
@@ -372,10 +382,7 @@ class Tracker:
         root = self._root()
         self._check_root(root)
         with selection_lock(self.selector):
-            if (
-                selected.parent != root
-                or Path(self.selector.read_text().strip()) != selected
-            ):
+            if selected.parent != root or Path(self.selector.read_text().strip()) != selected:
                 raise SelectionError("upstream selection changed before release")
             profile = _profile(root)
             targets = [Path(p) for p in json.loads(profile.get("targets", "[]"))]
@@ -383,10 +390,14 @@ class Tracker:
                 return {"status": "not_enrolled"}
             repo = Path(profile["repo"])
             if (
-                _origin(repo) != profile["origin"]
+                profile.get("branch") != self.branch
+                or profile.get("config_path", "config") != self.config_path
+                or _origin(repo) != profile["origin"]
                 or self._tip(repo) != profile["revision"]
+                or selected.name != self.tree(repo, profile["revision"])
             ):
                 raise SelectionError("upstream changed before release")
+            self.verify_snapshot(selected, _blobs(repo, selected.name), profile["project"])
             for target in targets:
                 self._check_target(target, root, repo, profile["project"])
             digest = str(self.selection_report(selected, True)["policy_hash"])
@@ -399,6 +410,7 @@ class Tracker:
                     expected_revision=profile["revision"],
                     expected_project=profile["project"],
                     branch=self.branch,
+                    config_path=self.config_path,
                 )
                 if "realm_id" in profile:
                     from .replica import replicate

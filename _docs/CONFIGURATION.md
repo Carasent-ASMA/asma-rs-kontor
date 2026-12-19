@@ -2713,3 +2713,56 @@ already persisted in its profile; fleet metadata comes from its immutable pinned
 policy, never current policy. Neither mode widens governed selection. Core
 `ModelRung::validate` still independently denies DeepSeek V4 Pro; moving that
 remaining exclusion into policy is outside this capability checkpoint.
+
+## Independent project roots
+
+Choose an existing parent on the intended volume. Initialize an unused
+destination once with `kontor --tier operator project-init --config-dir "$CONFIG"`.
+Review the generated project identity, logical roots, host mapping and policy
+before use. The example identities and providers are placeholders.
+Keep unrelated projects in separate folders. No shared parent is needed.
+
+The portable project commands run from the trusted pack with Python and
+PyYAML. Select an existing private state location in `XDG_STATE_HOME` if
+the machine does not use the default home state directory. State holds
+the source binding, pins and evidence outside the editable project.
+
+```sh
+cd "$KONTOR/workflow/skills/epic-orchestration/scripts"
+python3 -m kontor_fleet --config-dir "$CONFIG" bind --repository "$REPO"
+python3 -m kontor_fleet --config-dir "$CONFIG" show --sync
+```
+
+A tracked binding uses the approved `master` branch by default. Set
+`--branch` at enrollment for another branch. The configuration can be a
+nested directory in that repository. The tracker reads committed Git
+objects without switching a checkout. Unpublished edits stay local.
+
+For an independent local folder use `bind` alone. To consume a common
+fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.
+Only this YAML document replaces its local counterpart in each effective
+snapshot. Keep the host mapping local. An unavailable source holds new
+work. Restore the original source before retrying. Do not substitute a
+different folder or enrollment for active work.
+
+Use `show` to inspect the selected policy hash. `show --pin DIGEST` verifies
+a retained snapshot. `show --worktree "$OTHER_CONFIG"` inspects another
+checkout of the same project. Both leave the selected configuration alone.
+Use `defaults` to preview changes. On a local installation, run
+`defaults --apply` once to record the initial baseline. Later runs preserve
+local edits and intentional deletions. Resolve conflicting policy changes
+through the project owner. Update tracked sources through their normal
+publication process.
+
+For a project with an existing Paseo name, configure `direct_delivery.paseo_project`
+in `orchestration/tooling.yml` with its exact `id` and `name`. Without it the
+standard epic name applies. Work still requires an exact, dedicated task
+worktree. Use `resolve` before `dispatch` and supply the approved host mapping
+with `--host-file` if it lives outside the folder. Each portfolio remains
+responsible for its own allowed bindings and account rights.
+
+An existing watcher can invoke `tick --label LABEL` for a tracked project
+after separate standing authorization, a stopped-job amendment via
+`authorize-recovery`, and readback. Supply the same label to new dispatches
+that should enroll. Local snapshots cannot confer that authority. These
+operations never install jobs or expand the scope of earlier work.

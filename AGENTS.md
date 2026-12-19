@@ -77,7 +77,8 @@ without a private parent checkout.
 Kontor uses one workflow with two orchestration surfaces:
 
 - **Paseo-direct** is the default: agents coordinate through the plan, the
-  tracker, the project CLI and the runtime, without a daemon.
+  tracker, project commands and the runtime. Optional daemon services keep
+  their own authority checks and do not take ownership of the plan.
 - **Kontor-governed** runs the same workflow through `kontord`, which owns the
   task graph, admission, evidence and tracker projection deterministically.
 

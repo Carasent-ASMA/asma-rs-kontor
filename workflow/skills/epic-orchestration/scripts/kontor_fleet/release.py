@@ -18,6 +18,7 @@ import hashlib
 import json
 import stat
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -87,9 +88,14 @@ def project(selection: bytes | None, folder: Path) -> str:
     return data["project"]["key"]
 
 
-def source_documents(repo: Path, revision: str) -> dict[str, bytes]:
+def source_documents(repo: Path, revision: str, source_dir: str = SOURCE_DIR) -> dict[str, bytes]:
     """Read regular file blobs from one commit's tree."""
-    paths = {f"{SOURCE_DIR}/{name}": name for name in FILES}
+    if any(
+        not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part in {".", "..", ".git"}
+        for part in source_dir.split("/")
+    ):
+        raise ValueError("Invalid project source folder")
+    paths = {f"{source_dir}/{name}": name for name in FILES}
     entries = git(repo, "ls-tree", "-z", revision, "--", *paths)
     documents = {}
     for entry in entries.split(b"\0")[:-1]:
@@ -112,15 +118,15 @@ def plan(
     *,
     merged_source: bool = False,
     expected_project: str | None = None,
+    source_dir: str = SOURCE_DIR,
 ) -> list[tuple[Path, bytes | None, bytes]]:
     """Preflight the source and plan replacements of published bytes."""
-    source = source_documents(repo, revision)
-    tree = repo / SOURCE_DIR
+    source = source_documents(repo, revision, source_dir)
+    tree = repo / source_dir
     source_project = project(source["orchestration.yml"], tree)
     if expected_project is not None and source_project != expected_project:
         raise ValueError(
-            f"expected project {expected_project}, found {source_project}"
-            " in release source"
+            f"expected project {expected_project}, found {source_project} in release source"
         )
     selections = {folder: read(folder, "orchestration.yml") for folder in folders}
     for folder, selection in selections.items():
@@ -135,11 +141,7 @@ def plan(
             raise ValueError(f"unpublished source: {name}")
         history = None
         for folder in folders:
-            old = (
-                selections[folder]
-                if name == "orchestration.yml"
-                else read(folder, name)
-            )
+            old = selections[folder] if name == "orchestration.yml" else read(folder, name)
             if old == wanted:
                 continue
             if old is not None:
@@ -152,15 +154,13 @@ def plan(
                             "--objects",
                             revision,
                             "--",
-                            f"{SOURCE_DIR}/{name}",
+                            f"{source_dir}/{name}",
                         ).splitlines()
                     }
                 blob = subprocess.check_output(
                     ["git", "-C", str(repo), "hash-object", "--stdin"],
                     input=old,
-                    env={
-                        k: v for k, v in os.environ.items() if not k.startswith("GIT_")
-                    },
+                    env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
                 ).strip()
                 if blob not in history:
                     raise ValueError(f"unpublished local change: {folder / name}")
@@ -191,6 +191,7 @@ def reconcile(
     merged_source: bool = False,
     expected_project: str | None = None,
     branch: str = "master",
+    config_path: str = "config",
 ) -> dict[str, object]:
     """Lock writers in path order, preflight every target, then publish or roll back."""
     if merged_source and not expected_revision:
@@ -240,6 +241,7 @@ def reconcile(
             dirs,
             merged_source=merged_source,
             expected_project=expected_project,
+            source_dir=f"{config_path}/orchestration",
         )
         check_release()
         report = {
@@ -282,6 +284,7 @@ def reconcile(
                 dirs,
                 merged_source=merged_source,
                 expected_project=expected_project,
+                source_dir=f"{config_path}/orchestration",
             ):
                 raise ValueError("release verification failed")
             check_release()
@@ -305,17 +308,13 @@ if __name__ == "__main__":
         type=Path,
         help="Resolve the current machine selection on each release",
     )
-    parser.add_argument(
-        "--expected-revision", help="Require this full origin/master commit ID"
-    )
+    parser.add_argument("--expected-revision", help="Require this full origin/master commit ID")
     parser.add_argument(
         "--merged-source",
         action="store_true",
         help="Read the pinned commit without using checkout files",
     )
-    parser.add_argument(
-        "--expected-project", help="Require this project key in source and targets"
-    )
+    parser.add_argument("--expected-project", help="Require this project key in source and targets")
     parser.add_argument("--branch", default="master")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()

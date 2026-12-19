@@ -113,12 +113,12 @@ class Dispatch(unittest.TestCase):
 
     def paseo(self, *args):
         if args[:2] == ("project", "ls"):
-            return [dict(name="ESW • TEST-2", projectId="p")]
+            return [dict(name=getattr(self, "project_name", "ESW • TEST-2"), projectId="p")]
         if args[:2] == ("workspace", "ls"):
             return [
                 dict(
                     name="TSW • TEST-1",
-                    project="ESW • TEST-2",
+                    project=getattr(self, "project_name", "ESW • TEST-2"),
                     workspaceId="w",
                     isolation="worktree",
                     cwd=str(self.cwd),
@@ -181,6 +181,25 @@ class Dispatch(unittest.TestCase):
             lambda *_: None,
             **kw,
         )
+
+    def test_configured_native_project_keeps_workspace_and_task_fences(self):
+        self.project_name = "Local engineering"
+        file = self.root / "orchestration/tooling.yml"
+        original = file.read_text()
+        file.write_text(original + "  paseo_project: {id: p, name: Local engineering}\n")
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(self.sends, [PROMPT])
+        file.write_text(original + "  paseo_project: {id: p, name: Moved}\n")
+        with self.assertRaises(ValueError):
+            self.deliver()
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_configured_native_project_rejects_wrong_id_before_launch(self):
+        file = self.root / "orchestration/tooling.yml"
+        file.write_text(file.read_text() + "  paseo_project: {id: q, name: Local}\n")
+        with self.assertRaises(ValueError):
+            self.deliver()
+        self.assertFalse(self.agents)
 
     def test_fallback_lost_ack_and_verified_replay(self):
         for loss in ["send", "place", None]:
