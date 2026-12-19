@@ -198,12 +198,15 @@ def run_streaming(
 ) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("x") as log:
+        # pnpm accepts multiple casings. An inherited alias can otherwise
+        # disable the check or trigger an implicit install before run/exec.
+        key = "pnpm_config_verify_deps_before_run"
+        env = {k: v for k, v in os.environ.items() if k.lower() != key}
+        env[key] = "error"
         process = subprocess.Popen(
             command,
             cwd=cwd or REPO_ROOT,
-            # The pinned pnpm otherwise runs an implicit install before
-            # run/exec. Surface missing setup without changing the checkout.
-            env={**os.environ, "pnpm_config_verify_deps_before_run": "error"},
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

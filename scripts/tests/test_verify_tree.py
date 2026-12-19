@@ -332,20 +332,26 @@ class BroadSuiteTests(unittest.TestCase):
         key = "pnpm_config_verify_deps_before_run"
         probe = [
             sys.executable, "-I", "-c",
-            f"import os; print(os.environ.get({key!r}))",
+            "import os; print([(k, v) for k, v in os.environ.items() "
+            f"if k.lower() == {key!r}])",
         ]
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for inherited in ("install", "false", "error"):
-                with self.subTest(inherited=inherited), mock.patch.dict(
-                    os.environ, {key: inherited}
-                ):
-                    log = root / f"{inherited}.log"
+            cases = [
+                {key: "install"},
+                {key.upper(): "false"},
+                {key: "error", key.upper(): "true"},
+                {key: "false", "PNPM_CONFIG_verify_deps_before_run": "install"},
+            ]
+            for index, inherited in enumerate(cases):
+                with self.subTest(inherited=inherited), mock.patch.dict(os.environ, inherited):
+                    log = root / f"{index}.log"
                     self.assertEqual(
                         verifier.lanes.run_streaming(probe, log, False, root), 0
                     )
-                    self.assertEqual(log.read_text().strip(), "error")
-                    self.assertEqual(os.environ[key], inherited)
+                    self.assertEqual(log.read_text().strip(), repr([(key, "error")]))
+                    for name, value in inherited.items():
+                        self.assertEqual(os.environ[name], value)
 
     def test_old_broad_recipes_are_refused(self) -> None:
         for argv in [
