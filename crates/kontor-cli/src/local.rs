@@ -5,9 +5,9 @@
 //! the same name, tier and argument schema, and the same generated command —
 //! but it has no `/v1` route. `main` branches on that declared class before it
 //! connects, and this module runs the one handler the row names against
-//! the selected project folder or state root, with no daemon, base URL,
-//! credential or network. The tier is
-//! admitted by the same gate and the arguments are validated by the same rules
+//! standard input, a selected project folder or a state root, with no daemon,
+//! base URL, credential or network. The tier is admitted by the same gate
+//! and the arguments are validated by the same rules
 //! the dispatcher applies to a routed call, so a local command cannot be a
 //! looser way in.
 //!
@@ -32,6 +32,7 @@ use crate::output::{self, ExitClass};
 mod fallback;
 mod git_policy;
 mod git_setup;
+mod guidance;
 mod named_chain;
 mod prestart;
 mod project_init;
@@ -70,6 +71,9 @@ pub(crate) fn run(
         );
     }
     if let Err(denied) = kontor_mcp::validate(tool, arguments) {
+        if operation == LocalOperation::Guidance {
+            return invalid_guidance(tool);
+        }
         return output::emit_local(
             tool.name,
             denied.code(),
@@ -79,11 +83,42 @@ pub(crate) fn run(
     }
     match operation {
         LocalOperation::GitPolicy => git_policy::run(tool, arguments),
+        LocalOperation::Guidance => evaluate_guidance(tool),
         LocalOperation::ProjectInit => project_init::run(tool, arguments),
         LocalOperation::FleetPolicyResolve => match state_root {
             Some(root) => fleet_policy_resolve(tool, root, arguments),
             None => missing_state_root(),
         },
+    }
+}
+
+fn invalid_guidance(tool: &'static ToolSpec) -> ExitClass {
+    output::emit_local(
+        tool.name,
+        "invalid_request",
+        "guidance_request",
+        "use --request stdin and send one valid guidance request of at most 128 KiB",
+    )
+}
+
+/// The registry permits only stdin. Read one extra byte to reject a truncated request.
+fn evaluate_guidance(tool: &'static ToolSpec) -> ExitClass {
+    const LIMIT: u64 = 128 * 1024;
+    let mut bytes = Vec::new();
+    let result = std::io::stdin()
+        .lock()
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes);
+    if result.is_err() || bytes.len() as u64 > LIMIT {
+        return invalid_guidance(tool);
+    }
+    match guidance::evaluate(&bytes) {
+        Ok(body) => output::emit(&Envelope {
+            tool: tool.name.to_owned(),
+            status: 200,
+            body,
+        }),
+        Err(_) => invalid_guidance(tool),
     }
 }
 

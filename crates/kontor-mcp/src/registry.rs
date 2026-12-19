@@ -909,7 +909,7 @@ pub enum Execution {
 /// The closed set of in-process handlers a local operation names.
 ///
 /// Each is implemented once, in the `kontor` CLI, over a daemon-free library:
-/// a local operation works on the selected project or state root,
+/// a local operation works on standard input, a selected project or a state root,
 /// never a second control plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LocalOperation {
@@ -919,14 +919,20 @@ pub enum LocalOperation {
     FleetPolicyResolve,
     /// Inspect a selected project's Git rules without accessing a realm.
     GitPolicy,
+    /// Evaluate one guidance request without reading project or realm state.
+    Guidance,
     /// Initialize an editable project folder from the embedded defaults.
     ProjectInit,
 }
 
 impl LocalOperation {
     /// Every handler, so the parity oracle can prove each is declared once.
-    pub const ALL: &'static [Self] =
-        &[Self::FleetPolicyResolve, Self::GitPolicy, Self::ProjectInit];
+    pub const ALL: &'static [Self] = &[
+        Self::FleetPolicyResolve,
+        Self::GitPolicy,
+        Self::Guidance,
+        Self::ProjectInit,
+    ];
 }
 
 /// One tool: one name, one authority, one operation — a `/v1` route or an
@@ -7127,6 +7133,19 @@ pub static REGISTRY: &[ToolSpec] = &[
         about: "Inspect local Git policy and check branch and commit naming without touching a checkout.",
     },
     ToolSpec {
+        name: "kontor_guidance",
+        tier: CallerTier::Observer,
+        execution: Execution::Local(LocalOperation::Guidance),
+        kind: OpKind::Read,
+        args: &[req(
+            "request",
+            Place::Body,
+            ArgType::Enum(&["stdin"]),
+            "Use stdin to read one JSON request of at most 128 KiB from standard input.",
+        )],
+        about: "Recommend checks proportionate to the work. Grants no authority and changes no state.",
+    },
+    ToolSpec {
         name: "kontor_project_init",
         tier: CallerTier::Operator,
         execution: Execution::Local(LocalOperation::ProjectInit),
@@ -9780,6 +9799,20 @@ mod tests {
             http.len(),
             "two tools target the same operation"
         );
+    }
+
+    #[test]
+    fn guidance_is_an_observer_read_with_only_the_stdin_selector() {
+        let tool = ToolSpec::find("kontor_guidance").expect("the local guidance command");
+        assert_eq!(tool.local(), Some(LocalOperation::Guidance));
+        assert_eq!(tool.kind, OpKind::Read);
+        assert_eq!(tool.tier, CallerTier::Observer);
+        let [request] = tool.args else {
+            panic!("guidance takes exactly one argument");
+        };
+        assert_eq!(request.name, "request");
+        assert!(request.required);
+        assert_eq!(request.ty, ArgType::Enum(&["stdin"]));
     }
 
     /// ASMA-8280 B-1: the execution class partitions the registry. Every

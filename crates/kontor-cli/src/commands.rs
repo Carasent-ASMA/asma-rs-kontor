@@ -224,7 +224,12 @@ mod tests {
             .collect();
         assert_eq!(
             local,
-            ["git-policy", "project-init", "fleet-policy-resolve"]
+            [
+                "git-policy",
+                "guidance",
+                "project-init",
+                "fleet-policy-resolve"
+            ]
         );
         assert!(names.contains("fleet-policy-resolve"));
     }
