@@ -326,9 +326,12 @@ try {
         evidence.effort!==source.effort || !Number.isSafeInteger(seq)) throw Error();
     const entries=page.entries, prior=entries.findIndex(e=>e.seqEnd===seq);
     const earlier=entries.slice(0,prior+1).findLast(e=>e.item.type==="user_message");
-    if (entries.some((e,i)=>!Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
-          e.seqEnd<e.seqStart || (i>0 && entries[i-1].seqEnd>=e.seqStart)) ||
-        prior<0 || entries[prior].item.type!=="assistant_message" ||
+    // A projected tool can span a concurrent tool's start. Only the
+    // causal input and reply boundaries must be strictly ordered.
+    const valid=e=>e && !e.rejected && Number.isSafeInteger(e.seqStart) &&
+      Number.isSafeInteger(e.seqEnd) && e.seqStart<=e.seqEnd;
+    if (![earlier,entries[prior],accepted,tail].every(valid) ||
+        earlier.seqEnd>=entries[prior].seqStart || entries[prior].item.type!=="assistant_message" ||
         hash(entries[prior].item.text)!==operation.last || typeof earlier?.turnId!=="string" ||
         !earlier.turnId.trim() || entries[prior].provider!==agent.provider ||
         (entries[prior].turnId!==earlier.turnId && (entries[prior].turnId!=null || operation.error===null)) ||
@@ -338,7 +341,8 @@ try {
     if (step==="resume-proof") {
       if (entries[prior+1]!==accepted || accepted.provider!==agent.provider ||
           accepted.turnId===earlier.turnId || input.messageId!==messageId || input.text!==text ||
-          accepted.seqStart<=seq || (tail.turnId!==accepted.turnId &&
+          accepted.seqStart<=seq || accepted.seqEnd>=tail.seqStart ||
+          (tail.turnId!==accepted.turnId &&
             (tail.turnId!=null || agent.status!=="error" || !last.text.startsWith("[System Error] "))) ||
           entries.filter(e=>e.item.type==="user_message" && e.item.messageId===messageId).length!==1)
         throw Error();
@@ -428,7 +432,7 @@ try {
           (marker.toSessionId && marker.toSessionId!==sid) ||
           marker.context?.includedItems!==context.summary.includedItems ||
           marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
-          first!==accepted || input.messageId!==messageId || input.text!==text ||
+          first!==accepted || accepted.rejected || input.messageId!==messageId || input.text!==text ||
           first.seqStart<=page.activeSegmentStartSeq) throw Error();
       // Compare the native provider record, not another rendering of the Paseo timeline.
       const destination = await readProviderTurn({provider:target.provider,sid,cwd:agent.cwd,

@@ -219,6 +219,14 @@ class NativeResume(unittest.TestCase):
         self.add("continued", "user_message", messageId=self.resume["id"], text=self.text)
         self.add("continued", "assistant_message", text="Completed")
 
+    def test_overlapping_projected_tools_preserve_input_and_reply_boundaries(self):
+        self.rows[-1].update(seqStart=6, seqEnd=6)
+        self.record["seq"] = 6
+        for start in (2, 3):
+            self.rows.insert(start - 1, dict(seqStart=start, seqEnd=start + 2, item={"type": "tool_call"}))
+        self.call(self.reserve)
+        self.assert_sent_once()
+
     def test_final_read_after_gate_refuses_new_permission_without_sending(self):
         def reserve():
             self.reserve()
@@ -314,6 +322,8 @@ class NativeResume(unittest.TestCase):
             (self.rows[2], dict(provider="other")),
             (self.rows[2], dict(seqStart=2)),
             (self.rows[2], dict(seqStart=20)),
+            (self.rows[2], dict(rejected=True)),
+            (self.rows[0], dict(rejected=True)),
             (self.rows[2], dict(seqEnd=4)),
             (self.rows[3], dict(turnId=None)),
             (self.rows[3], dict(turnId="")),
