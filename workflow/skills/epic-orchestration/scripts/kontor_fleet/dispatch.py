@@ -133,7 +133,16 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
             )
         if phase == "sending" and watch:
             supervision.register(db, goal, watch)
-        if phase in {"checking", "resuming"}:
+        if phase == "placing" and watch:
+            # Undo only the enrollment made by this unissued reservation.
+            require(
+                db.execute(
+                    "DELETE FROM supervised WHERE goal=? AND request=?",
+                    (goal, json.dumps(watch)),
+                ).rowcount == 1,
+                "Supervision reservation changed.",
+            )
+        if phase in {"checking", "resuming"} or (phase == "sending" and "slot" in state):
             require(
                 db.execute("SELECT goal FROM slots WHERE slot=?", (state["slot"],)).fetchone()
                 == (goal,),
@@ -146,7 +155,8 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
                 (SELECT goal_id FROM pins JOIN results USING(assignment_id))""",
                 (state["slot"],),
             )
-            db.execute("INSERT OR IGNORE INTO slots VALUES (?,?)", (state["slot"], goal))
+            if not revision:
+                db.execute("INSERT OR IGNORE INTO slots VALUES (?,?)", (state["slot"], goal))
             require(
                 db.execute("SELECT goal FROM slots WHERE slot=?", (state["slot"],)).fetchone()
                 == (goal,),
@@ -242,7 +252,20 @@ def _inspect(
         "Missing correlated timeline.",
     )
     rows = [direct._mapping(row) for row in timeline["items"]]
-    return info, [row for row in rows if row.get("type") != "reasoning"]
+    rows = [row for row in rows if row.get("type") != "reasoning"]
+    if "unissued" in attempt:
+        # Only the original ready exchange can authorize another preflight.
+        # A replacement readiness refusal cannot justify launching another seat.
+        require(
+            info.get("Status") == "idle"
+            and rows
+            and attempt["unissued"] == {
+                "ready_id": rows[0].get("messageId"),
+                "history": guidance._hash(rows),
+            },
+            "Previously ready seat changed.",
+        )
+    return info, rows
 
 
 def _probe(info: dict, rows: list[dict], check: str) -> str:
@@ -1051,7 +1074,8 @@ def _dispatch(
             state["watch_intent"] = guidance._hash(watch)
         if binding in settings.get("native_switch_bindings", []):
             state["switch_intent"] = guidance._hash(settings)
-    state["slot"] = guidance._hash([place["project_id"], place["workspace_id"]])
+    slot = guidance._hash([place["project_id"], place["workspace_id"]])
+    require(state.setdefault("slot", slot) == slot, "Checkout reservation changed.")
     attempts = state["attempts"]
     labels = dict(
         epic=place["epic"],
@@ -1289,6 +1313,8 @@ def _dispatch(
         _deadline(place)
         attempt["send_expiry"] = place["expires_at"]
         attempt["ready_id"] = rows[0]["messageId"]
+        readiness = dict(ready_id=attempt["ready_id"], history=guidance._hash(rows))
+        attempt.pop("unissued", None)
         if supervise:
             state["recovery"] = continuation.enroll(place, attempt, rows[-1])
             if state["recovery"]:
@@ -1304,6 +1330,53 @@ def _dispatch(
             _deadline(place)
         enrolled = (state.get("recovery") or {}).get("watch")
         _save(project, goal, state, "sending", watch=watch if enrolled else None)
+        try:
+            guard()
+            require(not enrolled or eligible(), "Watch authorization changed.")
+            check_handoff(path, host, fresh)
+            _checkout(place)
+            expected = {a["agent_id"] for a in attempts}
+            seats = _native(goal)
+            require(
+                len(expected) == len(attempts) == len(seats)
+                and {s.get("id") for s in seats} == expected,
+                "Ambiguous placement.",
+            )
+            _vacant(place, role, expected - {info["Id"]}, ready=info["Id"])
+            latest, events = _inspect(place, attempt, labels, title, owner)
+            require(
+                latest["placement_unchanged"]
+                and _probe(latest, events, check) == "ready"
+                and events[0]["messageId"] == readiness["ready_id"]
+                and guidance._hash(events) == readiness["history"]
+                and os.environ.get("PASEO_AGENT_ID") == owner
+                and _policy(path, binding, role) == settings
+                and direct._sources(path, host)[1:] == (entry, policy, host_data)
+                and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
+                and guidance._fields(placement, set(declared)) == declared,
+                "Readiness or placement changed before work input.",
+            )
+            with guidance._history(project, wait=False) as db:
+                require(
+                    db.execute(
+                        """SELECT 1 FROM dispatch JOIN slots USING(goal)
+                           WHERE goal=? AND slot=? AND revision=? AND body=? AND NOT EXISTS
+                           (SELECT 1 FROM pins JOIN results USING(assignment_id) WHERE goal_id=?)""",
+                        (goal, slot, state["revision"], json.dumps(state, sort_keys=True), goal),
+                    ).fetchone(),
+                    "Assignment settled or reservation changed.",
+                )
+            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
+            _deadline(place)
+        except Exception:
+            # No transport call has been made. Keep this exact ready seat.
+            # Death, timeout or ambiguity inside _send never enters this path.
+            state.pop("recovery", None)
+            attempt.pop("send_expiry")
+            attempt.pop("ready_id")
+            attempt["unissued"] = readiness
+            _save(project, goal, state, "placing", watch=watch if enrolled else None)
+            raise
         try:
             _send(info["Id"], guide["prompt"])
         except direct.DirectRouteError:
