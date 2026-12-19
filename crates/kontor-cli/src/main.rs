@@ -31,13 +31,9 @@ async fn run() -> ExitClass {
         return ExitClass::Local;
     };
 
-    let Some(state_root) = matches
+    let state_root = matches
         .get_one::<String>("state_root")
-        .map(std::path::PathBuf::from)
-    else {
-        output::note("--state-root names the realm to act on, and there is no default");
-        return ExitClass::Local;
-    };
+        .map(std::path::Path::new);
     let tier = match matches
         .get_one::<String>("tier")
         .map_or(Ok(CallerTier::Observer), |text| CallerTier::parse(text))
@@ -69,17 +65,20 @@ async fn run() -> ExitClass {
             return output::emit_local(
                 tool.name,
                 "invalid_request",
-                "a local operation reads the state root and calls no daemon, so it takes no --base-url",
+                "a local operation calls no daemon, so it takes no --base-url",
                 "drop --base-url and run it again",
             );
         }
-        return local::run(tool, operation, tier, &state_root, &arguments);
+        return local::run(tool, operation, tier, state_root, &arguments);
     }
+    let Some(state_root) = state_root else {
+        return local::missing_state_root();
+    };
 
     // Everything local resolves before a request exists: a missing credential file
     // or a non-loopback address is this machine's problem, reported as such rather
     // than as a refusal the Realm never issued.
-    let dispatcher = match connect(&state_root, base_url, tier) {
+    let dispatcher = match connect(state_root, base_url, tier) {
         Ok(dispatcher) => dispatcher,
         Err(error) => {
             output::note(&error);

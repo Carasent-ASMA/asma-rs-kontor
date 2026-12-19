@@ -1,11 +1,12 @@
 # Neutral fleet policy example. Copy it into a selected config folder and
 # replace the placeholder accounts, model ids and seat ids with the project's
-# own values. It is schema_version 2, the successor that adds leadership
-# bindings; schema_version 1 documents remain readable by the live fleet file.
+# own values. Leadership bindings use the verified Core Team revision hash.
+# These example capabilities and calibration flags describe synthetic models.
+# Check each real model, its vendor, effort and capabilities before selection.
 #
 # Accounts are aliases only. Never put a credential, a provider home or an
 # email address in this file: a published policy refuses all three, and the
-# account mapping belongs in host.example.yml (host.yml is not committed).
+# account mapping belongs in the installation's Git-ignored host.yml.
 schema_version: 2
 
 # A domain is one failure domain: accounts that go down together.

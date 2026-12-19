@@ -17,6 +17,10 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+# Offline project settings, staged privately and published without replacing a destination.
+tempfile = { workspace = true }
+rustix = { workspace = true }
+serde_yaml_ng = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 # KON-MVP-16: the command surface *is* the MCP tool registry. Depending on it is
@@ -50,5 +54,4 @@ kontor-profiles = { path = "../kontor-profiles", version = "=0.3.0" }
 kontor-runtime = { path = "../kontor-runtime", version = "=0.3.0" }
 kontor-store = { path = "../kontor-store", version = "=0.3.0" }
 reqwest = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true }

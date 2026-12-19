@@ -44,6 +44,13 @@ def clean_env(**overrides: str) -> dict[str, str]:
 
 
 class YamlReaderTests(unittest.TestCase):
+    def test_nested_hold_date_matches_the_text_reader(self) -> None:
+        text = "---\nhold:\n  review_by: 2020-01-01\n---\n"
+        with mock.patch.object(pack, "_pyyaml", None):
+            expected = pack._frontmatter(text)
+        self.assertEqual(json.loads(expected["hold"]), {"review_by": "2020-01-01"})
+        self.assertEqual(pack._frontmatter(text), expected)
+
     def test_an_unindented_sequence_under_a_key_is_read(self) -> None:
         data = pack.load_yaml_text(
             "seats:\n"
@@ -377,12 +384,18 @@ class RenderTests(PackCase):
             "--config-dir", str(config), "render", str(project)
         )
         self.assertNotEqual(render.returncode, 0)
-        self.assertIn("unclosed flow sequence", render.stderr)
+        diagnostic = (
+            "while parsing a flow sequence"
+            if pack._pyyaml is not None
+            else "unclosed flow sequence"
+        )
+        self.assertIn(diagnostic, render.stderr)
+        self.assertEqual(list(project.iterdir()), [])
         checked = self.run_pack(
             "--config-dir", str(config), "check", str(project)
         )
         self.assertNotEqual(checked.returncode, 0)
-        self.assertIn("unclosed flow sequence", checked.stderr)
+        self.assertIn(diagnostic, checked.stderr)
 
     def test_rendering_is_deterministic(self) -> None:
         config = self.config()
@@ -1153,7 +1166,7 @@ class ConfigRefusalRenderTests(PackCase):
                         "invalid project identity in orchestration.yml",
                     )
 
-    def test_asma_shape_renders_19_skills_and_110_byte_exact_files(self) -> None:
+    def test_asma_shape_renders_19_skills_and_120_byte_exact_files(self) -> None:
         for parser_name, parser in self.parser_modes():
             with self.subTest(parser=parser_name):
                 label = f"{parser_name}-asma"
@@ -1167,7 +1180,7 @@ class ConfigRefusalRenderTests(PackCase):
                 mirror = project / ".agents" / "skills"
                 self.assertEqual(len(pack._skills(canonical)), 19)
                 self.assertEqual(
-                    sum(path.is_file() for path in project.rglob("*")), 110
+                    sum(path.is_file() for path in project.rglob("*")), 120
                 )
                 canonical_files = {
                     path.relative_to(canonical): path.read_bytes()
@@ -1179,8 +1192,15 @@ class ConfigRefusalRenderTests(PackCase):
                     for path in mirror.rglob("*")
                     if path.is_file()
                 }
-                self.assertEqual(len(canonical_files), 55)
-                self.assertEqual(len(mirror_files), 55)
+                self.assertEqual(len(canonical_files), 60)
+                self.assertEqual(len(mirror_files), 60)
+                fleet = Path("epic-orchestration/scripts/kontor_fleet")
+                for name in ("__init__", "direct", "release", "replica", "tracking"):
+                    relative = fleet / f"{name}.py"
+                    self.assertEqual(
+                        canonical_files[relative],
+                        (REPO_ROOT / "workflow" / "skills" / relative).read_bytes(),
+                    )
                 governance_record = Path(
                     ".pack/docs/decisions/"
                     "2026-12-16-21-31-decision-delegation-and-governance.md"
@@ -1207,6 +1227,19 @@ class ConfigRefusalRenderTests(PackCase):
                 )
                 self.assertIn("| Holidays | NO |", agents)
                 self.assertNotIn("| Holidays | false |", agents)
+
+    def test_neutral_project_bindings_match_under_both_parsers(self) -> None:
+        for parser_name, parser in self.parser_modes():
+            with self.subTest(parser=parser_name), mock.patch.object(
+                pack, "_pyyaml", parser
+            ):
+                entry = pack.load_yaml(EXAMPLES / "orchestration/orchestration.yml")
+                project = entry["project"]
+                team = pack.load_yaml(EXAMPLES / entry["core_team"])
+                app = pack.load_yaml(EXAMPLES / "forge/github-app.example.yml")
+                self.assertRegex(team["role_catalog"]["content_hash"], r"^[0-9a-f]{64}$")
+                self.assertEqual(app["project_id"], project["project_id"])
+                self.assertEqual(app["repositories"], project["forge"]["repositories"])
 
     def test_neutral_holiday_country_is_a_string_under_both_parsers(self) -> None:
         source = EXAMPLES / "orchestration" / "orchestration.yml"
