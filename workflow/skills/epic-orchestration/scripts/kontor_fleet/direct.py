@@ -193,7 +193,13 @@ def _live_models(alias: str, providers: dict[str, Document]) -> dict[str, Docume
 
 
 def _routes(
-    policy: Document, host: Document, unavailable: set[str], excluded: set[str]
+    policy: Document,
+    host: Document,
+    unavailable: set[str],
+    excluded: set[str],
+    *,
+    config_dir: Path,
+    route_held=None,
 ) -> dict[Route, tuple[str, str]]:
     """Join only same-provider, exact-model host routes to the live catalog."""
     accounts = _mapping(host.get("provider_accounts"))
@@ -226,6 +232,12 @@ def _routes(
             ):
                 continue
             alias = _name(route.get("native_alias"))
+            # A local observer may veto a route. Only the fleet resolver can
+            # admit one, after all of the ordinary capability checks.
+            if route_held is not None and route_held(
+                config_dir=config_dir, account=slot, provider=route["provider"], model_id=identity
+            ) is not False:
+                continue
             if alias not in catalogs:
                 catalogs[alias] = _live_models(alias, providers)
             efforts = _supported(model, route, catalogs[alias].get(identity, {}))
@@ -365,6 +377,7 @@ def resolve_direct(
     *,
     unavailable_accounts: tuple[str, ...] = (),
     excluded_vendors: tuple[str, ...] = (),
+    route_held=None,
 ) -> Document:
     """Propose a live route for a new team/advisor assignment without dispatch."""
     try:
@@ -375,7 +388,9 @@ def resolve_direct(
         excluded = _names(excluded_vendors)
         digest = hashlib.sha256(policy_bytes).hexdigest()
         observed_at = datetime.now(timezone.utc).replace(microsecond=0)
-        routes = _routes(policy, host, unavailable, excluded)
+        routes = _routes(
+            policy, host, unavailable, excluded, config_dir=config_dir, route_held=route_held
+        )
         if not routes:
             raise DirectRouteError(
                 "No configured route has verified native capabilities."
@@ -389,7 +404,16 @@ def resolve_direct(
         age = (datetime.now(timezone.utc) - observed_at).total_seconds()
         if not 0 <= age <= MAX_AGE:
             raise DirectRouteError("Native evidence expired during resolution.")
-        return _proposal(selected, evidence, hashlib.sha256(host_bytes).hexdigest())
+        proposal = _proposal(selected, evidence, hashlib.sha256(host_bytes).hexdigest())
+        if route_held is not None:
+            account = _name(proposal["account"])
+            source = _mapping(_mapping(host["provider_accounts"])[account])
+            if route_held(
+                config_dir=config_dir, account=account, provider=source["provider"],
+                model_id=proposal["model"],
+            ) is not False:
+                raise DirectRouteError("Selected route is on hold.")
+        return proposal
     except DirectRouteError:
         raise
     except (
