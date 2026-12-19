@@ -67,6 +67,12 @@ record before advancing. **Observed** — what a supported runtime/API actually
 persisted or read back; absence of observed proof blocks claims of durable
 transition even when the procedure was followed in chat.
 
+For a Paseo-direct assignment with a pinned guidance ID, the coordinator
+[records one independent observation](../epic-orchestration/references/fleet-selection.md#return-an-independent-observation)
+once the original outcome is known. Keep rework under the original goal.
+A verified handoff alone cannot establish delivery. Missing evidence stays
+visible and cannot earn credit or change a gate.
+
 ## Admission gate-evidence dry-run
 
 Before claiming gate readiness or spending a review round, SWE runs a dry-run

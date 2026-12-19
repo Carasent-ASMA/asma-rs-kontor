@@ -45,6 +45,85 @@ change or a plan with its own pin, use `--config-dir PATH` before `fleet`.
 Keep the machine default intact. Explicitly governed placements and formal
 reviews continue to use their own selected activation and authority.
 
+## Proportional guidance on Paseo-direct
+
+For a new delivery assignment use the selected route **and** a brief. The
+bare command above is for placement inspection. With assignment support,
+the coordinator runs the following before handing work to a seat.
+
+```sh
+{{ project.cli.command }} fleet direct --binding-key KEY --host-file HOST --assignment assignment.json
+```
+
+Supply one JSON object. Keep the first line of `brief` in the required
+handoff format. Include the complete outcome, scope, preserved work,
+acceptance checks and any required role instructions. The coordinator
+chooses the applicable role, stable operation class and risk from the work.
+A new goal gets a unique ID. Reuse it across retries. Treat consequential
+or uncertain work as consequential.
+
+```json
+{
+  "goal_id": "delivery-42",
+  "role": "SWE",
+  "operation": "behavior-test",
+  "risk": "routine",
+  "brief": "SWE • EXM-42 • Verify retry\nAdd a regression test for duplicate delivery. Preserve existing changes. Return evidence."
+}
+```
+
+After placement readback, send `guidance.prompt` intact as the task
+message. Keep the mandatory system instructions, role card, scope,
+independent review and runtime controls in force. Pin the assignment ID,
+profile, level and prompt digest in the existing handoff. Preserve active
+prompts. Check for an earlier effect before repeating delivery.
+`kontor guidance --request stdin` is a local read used by the workflow.
+It evaluates the context, ordered observations and settings without
+starting a worker or authorizing publication.
+
+For a new combination of project, selected provider, model revision,
+effort, binding, fleet, role, operation, risk and settings, routine work
+starts guided. Consequential work receives structured checks. A verified
+streak allows one minimal trial at a time on routine work. A failure or
+intervention calls for structured support until verified recovery. A verified recovery under that support steps
+back to guided. Inconclusive results break the streak. The latest 20
+completed observations in the same context are eligible. A trial is
+evidence gathering. It cannot establish that shorter instructions cause
+better performance.
+
+Optional `guidance` settings in `orchestration/tooling.yml` specify
+`minimum` (minimal, guided or structured), `verified_streak` (2 through 20)
+and `revision` (a string). The defaults are minimal, 2 and "1". Increase
+the revision when an alias changes its underlying model or the project
+changes the instructions materially. The minimum applies to the amount
+of support, never to the permission tier.
+
+### Return an independent observation
+
+The coordinator checks actual executor and verifier identities and
+verifies the work independently before recording a result. Use the config
+directory from the original proposal. Supply a JSON file with
+`assignment_id`, `outcome`, `executor`, `verifier` and `evidence_path`.
+The last field names an absolute path to the verifier's JSON receipt.
+That receipt repeats the first four fields and includes a nonempty
+`evidence` object containing the independent checks and artifact references.
+
+```sh
+{{ project.cli.command }} --config-dir "$PIN" fleet guidance-result --result result.json
+```
+
+Use `verified`, `failed`, `intervention` or `inconclusive` for the original
+goal once its outcome is known. Only one final result counts across all
+models that pursued that goal in the project. Do not count a resource failure before
+work begins as a failed delivery. Preserve unfinished work in the owning
+record. Exact receipt replay is harmless. A conflicting result, changed
+brief for the same pin, reused evidence or same-party verdict is refused.
+Keep the original evidence in its owning store. The local history under
+`$XDG_STATE_HOME/kontor/guidance` (default `~/.local/state/kontor/guidance`)
+retains hashes and selection metadata. This advisory history cannot
+authenticate the parties or replace a formal gate. Roll back by retaining
+the prior pins and using the approved prior workflow for new work.
+
 ## Resolve and verify every operation
 
 - Resolve the declared role's chain from that selected revision. Respect its

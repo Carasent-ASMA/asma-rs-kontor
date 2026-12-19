@@ -7,5 +7,10 @@ git:
   ai_subject_max_length: 72
   hook_subject_max_length: 78
   summary_initial: uppercase_ascii
+# Optional procedural support for new direct assignments.
+guidance:
+  minimum: minimal
+  verified_streak: 2
+  revision: "1"
 launchd:
   namespace: com.example.kontor

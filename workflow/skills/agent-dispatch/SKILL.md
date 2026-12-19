@@ -153,6 +153,12 @@ Existing epics keep their names, seats and placement.
    forbidden effects, instruction/skill paths by reference, and absolute paths
    for the receiving checkout. Use `$HOME` or the host configuration for
    host-specific roots; never paste a personal home path into the skill.
+   For new Paseo-direct assignments on a guidance-capable project, use
+   [proportional guidance](../epic-orchestration/references/fleet-selection.md#proportional-guidance-on-paseo-direct)
+   to compose the complete brief with the selected model. Pass the original
+   goal ID, role, operation and risk. Keep every required instruction and
+   verify the prompt digest. The coordinator owns this selection and records
+   the independently checked outcome. The operator need not choose a level.
 7. **Launch** through the correct supervisor path so native parentage matches the
    intended tree: on existing work, Adam launches the TPM and the TPM launches
    delivery; on new work, Adam launches the workforce directly. Watchdog-created
