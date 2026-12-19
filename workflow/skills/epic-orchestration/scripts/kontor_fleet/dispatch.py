@@ -300,7 +300,15 @@ def _correlate(project, goal, state, rows, receipt, place, title):
             receipt.update(status="history_unconfirmed")
             return None
         switch = record.get("switch")
-        if switch:
+        resume = record.get("resume")
+        if (
+            ("switch" in record and not isinstance(switch, dict))
+            or ("resume" in record and (switch is not None or not isinstance(resume, dict)))
+            or str(record.get("nonce", "")).startswith("resume-") != ("resume" in record)
+        ):
+            receipt.update(status="history_unconfirmed")
+            return None
+        if switch is not None:
             if len(rows) <= index + 1:
                 receipt.update(status="switch_unconfirmed")
                 return None
@@ -325,11 +333,21 @@ def _correlate(project, goal, state, rows, receipt, place, title):
             or not isinstance(identity, str)
             or not identity.strip()
             or identity in seen
+            or (resume is not None and resume.get("id") != identity)
             or _sha(guidance._text(item.get("text"))) != record["prompt_hash"]
             or record.get("accepted_id", identity) != identity
         ):
             receipt.update(status="later_input")
             return None
+        if resume is not None and "accepted_id" not in record:
+            try:
+                if resume.get("session") != state["recovery"]["session"]:
+                    raise ValueError("Changed continuation session.")
+                proof = continuation.native_resume(_effective(state), place, title, record)
+            except (OSError, ValueError, KeyError, TypeError):
+                receipt.update(status="resume_unconfirmed")
+                return None
+            resume["admission"] = proof
         if switch and "accepted_id" not in record:
             try:
                 proof = continuation.native_switch(_effective(state), place, title, record, "proof")
@@ -471,11 +489,10 @@ def _supervise(
         ):
             info, rows = _inspect(place, attempt, labels, title, owner)
             continue
-        # The source can still report its old error after an acknowledgement
-        # is lost. Wait briefly for the destination, without another switch.
+        # Wait briefly for a late input or turn ID. No transport replay.
         if (
             not single
-            and status == "switch_unconfirmed"
+            and status in {"resume_unconfirmed", "switch_unconfirmed"}
             and info.get("PendingPermissions") == []
             and _remaining(place, attempt) > 0
         ):
@@ -532,7 +549,7 @@ def _supervise(
             # A confirmed capacity failure can change provider only under the
             # original binding. Re-read ownership and history after resolution.
             message = rows[-2 if pool else -1]["text"]
-            route, target = renew(reason, message)
+            route, target, valid_until = renew(reason, message)
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
 
             def recheck():
@@ -560,7 +577,8 @@ def _supervise(
             require(_remaining(place, attempt) > 0, "Expired continuation.")
         except (ValueError, OSError):
             return {**receipt, "status": "held", "reason": "continuation_preflight"}
-        nonce = os.urandom(16).hex()
+        # Distinguish new reservations from legacy records even if a field goes missing.
+        nonce = ("" if switching else "resume-") + os.urandom(16).hex()
         message = continuation.instruction(receipt, nonce)
         record = dict(
             nonce=nonce,
@@ -573,23 +591,22 @@ def _supervise(
             seq=seq,
             trigger_hash=guidance._hash(rows[-1]),
         )
+        until = min(place["expires_at"], attempt["send_expiry"], valid_until)
+        deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        error = rows[-2 if pool else -1]["text"]
+        transport = dict(
+            id=str(uuid.uuid4()),
+            prior_input=rows[offset]["messageId"],
+            last=_sha(error),
+            error=None
+            if info["Status"] == "idle"
+            else _sha(error.removeprefix("[System Error] ")),
+            session=recovery["session"],
+            expiry=int(deadline.timestamp() * 1000),
+        )
         if switching:
-            until = min(place["expires_at"], attempt["send_expiry"], target.pop("valid_until"))
-            deadline = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-            error = rows[-2 if pool else -1]["text"]
             source = {k: attempt[k] for k in ("provider", "model", "mode", "effort", "account")}
-            record["switch"] = dict(
-                id=str(uuid.uuid4()),
-                source=source,
-                target=target,
-                prior_input=rows[offset]["messageId"],
-                last=_sha(error),
-                error=None
-                if info["Status"] == "idle"
-                else _sha(error.removeprefix("[System Error] ")),
-                session=recovery["session"],
-                expiry=int(deadline.timestamp() * 1000),
-            )
+            record["switch"] = dict(transport, source=source, target=target)
             if pool:
                 record["switch"]["pool"] = pool
             try:
@@ -616,6 +633,8 @@ def _supervise(
                 route()
             except (OSError, TypeError, KeyError, ValueError):
                 return {**receipt, "status": "held", "reason": "native_switch_preflight"}
+        else:
+            record["resume"] = transport
         # The slow, read-only checks must survive process death without making
         # an unsent proposal look like a lost transport acknowledgement.
         authorize()
@@ -631,16 +650,32 @@ def _supervise(
             raise
         # Persist the intent immediately before the effect. From this point
         # an interrupted call is ambiguous and may only be reconciled.
-        previous.append(record)
-        _save(project, goal, state, "resuming")
+        reserved = False
+
+        def reserve():
+            nonlocal reserved
+            authorize()
+            require(
+                not reserved
+                and datetime.now(timezone.utc) < deadline
+                and continuation.snapshot(place) == (recovery["checkout"], work),
+                "Native continuation preconditions changed.",
+            )
+            previous.append(record)
+            _save(project, goal, state, "resuming")
+            reserved = True
+
         pending_until = None
         try:
             if switching:
+                reserve()
                 continuation.native_switch(attempt, place, title, record, "switch")
             else:
-                _send(attempt["agent_id"], message)
+                continuation.native_resume(attempt, place, title, record, reserve=reserve)
         except (OSError, ValueError, KeyError, TypeError):
-            pass  # The original reservation remains authoritative even after transport failure.
+            if not reserved:
+                raise  # No issue permission was given. The next scan starts over.
+            # Reconcile the original reservation even after transport failure.
         attempt = _effective(state)
         info, rows = _inspect(place, attempt, labels, title, owner)
         if single:
@@ -1096,10 +1131,8 @@ def _dispatch(
                 "No eligible alternative provider.",
             )
             target = {k: route[k] for k in ("account", "provider", "model", "effort")}
-            target.update(
-                mode=mode, valid_until=route["receipt"]["body"]["selected_validity"]["valid_until"]
-            )
-        return check_route, target
+            target["mode"] = mode
+        return check_route, target, route["receipt"]["body"]["selected_validity"]["valid_until"]
 
     while True:
         failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))

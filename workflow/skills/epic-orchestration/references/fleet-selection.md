@@ -212,6 +212,15 @@ original intent and wait for matching acceptance evidence. An empty queue
 or a missing acknowledgement cannot authorize another send. This applies
 to earlier records as well.
 
+For a new same-provider continuation the qualified local client checks
+the original session, prior turn, checkout, permissions and queue before
+the supervisor reserves one message ID. If the supervisor dies before
+this reservation, the client cannot send. After reservation, require the
+same ID and text on a distinct started turn in the original session.
+Queue acceptance alone cannot settle the work. A late reply can settle
+a reserved message only through matching readback. Never assign a new
+ID to a historical send.
+
 Before a switch, reserve one message ID and separate digests for the
 original task, continuation and reconstructed provider prompt. Use the
 qualified runtime's handoff formatter. On Paseo 0.21.6 the formatter's
