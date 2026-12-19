@@ -1412,6 +1412,59 @@ fn formal() -> AllocationConstraints {
     )
 }
 
+#[test]
+fn a_formal_route_must_name_both_parts_of_its_position() {
+    let mut slots = shaped_committee();
+    slots[2].candidates[0] = candidate("zero-step", 0, Some("deepseek"));
+    slots[2].candidates[1] = candidate("zero-sub-step", 1, Some("deepseek"));
+    slots[2].candidates[1].sub_step = 0;
+    let diversity = AllocationDiversity::DistinctVendorPerReviewer;
+    let allocation = formal().allocate_with_positions(diversity, &slots, |slot, index| {
+        (slot == 2 && index < 2).then_some(Ok(()))
+    });
+    let judge = &allocation.slots[2];
+    assert_eq!(
+        judge.considered[0].excluded,
+        Some(AllocationExclusion::RungUnknown)
+    );
+    assert_eq!(
+        judge.considered[1].excluded,
+        Some(AllocationExclusion::RungUnknown)
+    );
+    assert_eq!(judge.selected_index, Some(2));
+    assert_eq!(allocate(diversity, &slots).slots[2].selected_index, Some(0));
+}
+
+#[test]
+fn formal_funding_hold_cannot_be_overridden_by_an_occurrence_claim() {
+    let mut slots = shaped_committee();
+    slots[2].candidates.truncate(3);
+    let candidate = &mut slots[2].candidates[2];
+    candidate.rung.model.0 = "OpEnRoUtEr/vendor/model".into();
+    let diversity = AllocationDiversity::DistinctVendorPerReviewer;
+    for (model, reason) in [
+        (
+            "OpEnRoUtEr/vendor/model",
+            AllocationExclusion::PaidOpenRouter,
+        ),
+        (
+            "OPENROUTER/vendor/model:FREE",
+            AllocationExclusion::PaidOpenRouter,
+        ),
+        (
+            "OpenRouter/vendor/model:free",
+            AllocationExclusion::ExhaustionUnproven,
+        ),
+    ] {
+        slots[2].candidates[2].rung.model.0 = model.into();
+        let allocation = formal().allocate_with_positions(diversity, &slots, |_, _| Some(Ok(())));
+        assert!(allocation.chosen().is_none());
+        assert_eq!(allocation.slots[2].considered[2].excluded, Some(reason));
+        assert!(allocate(diversity, &slots).is_complete());
+    }
+    slots[2].candidates[2].rung.model.0 = "ordinary/vendor/model:free".into();
+    assert!(allocate_constrained(diversity, &slots, &formal()).is_complete());
+}
 fn anthropic_seats(allocation: &JointAllocation) -> usize {
     allocation
         .slots

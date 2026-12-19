@@ -51,6 +51,10 @@ impl Realm {
     /// Like [`Self::aligned`], under the fleet policy `policy` writes for a
     /// roster hash; inside, `policy` is that builder.
     fn aligned_with(policy: impl Fn(&str) -> String) -> Self {
+        Self::aligned_policy(policy, false)
+    }
+
+    fn aligned_policy(policy: impl Fn(&str) -> String, formal: bool) -> Self {
         let root = tempfile::tempdir().expect("state root");
         let catalog = kontor_profiles::bundled_operational_domain()
             .expect("the bundled domain")
@@ -78,7 +82,7 @@ impl Realm {
         .hash()
         .to_string();
         let fleet = policy(&roster);
-        let bundle = resolve_bundle(
+        let mut bundle = resolve_bundle(
             &BundleSources {
                 orchestration: &orchestration,
                 fleet: &fleet,
@@ -90,7 +94,26 @@ impl Realm {
         .expect("the bundle resolves");
         assert_eq!(bundle.roster.hash().as_str(), roster);
         let source = FleetSource::at(root.path());
-        let published = source.publish_bundle(&bundle).expect("published");
+        let published = if formal {
+            let presets = kontor_profiles::seeds::bundled_consultation_presets().unwrap();
+            let sources = std::collections::BTreeMap::from([(
+                "committee-presets.yml".to_owned(),
+                ContentHash::of(b"selected synthetic preset source"),
+            )]);
+            bundle.manifest.sources.extend(sources.clone());
+            let definition = kontor_fleet_activation::commit_formal_review(
+                &mut bundle.manifest,
+                &bundle.policy,
+                &presets,
+                &sources,
+            )
+            .unwrap()
+            .unwrap();
+            source.publish_bundle_with_formal_review(&bundle, Some(&definition))
+        } else {
+            source.publish_bundle(&bundle)
+        }
+        .expect("published");
         source
             .activate_bundle(&published.bundle_hash, &ActivationFence::default())
             .expect("activated");
@@ -450,6 +473,197 @@ fn a_joint_allocation_is_one_snapshot_through_the_shared_allocator() {
     );
 }
 
+#[test]
+fn local_formal_allocation_proposes_the_activated_deep_occurrences() {
+    let template = kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID;
+    for (second_case, expected) in [
+        (
+            false,
+            [
+                ("openai", 1, 1, 1),
+                ("anthropic", 1, 1, 1),
+                ("deepseek", 3, 1, 2),
+            ],
+        ),
+        (
+            true,
+            [
+                ("openai", 1, 1, 1),
+                ("deepseek", 4, 1, 3),
+                ("zhipu", 1, 1, 1),
+            ],
+        ),
+    ] {
+        let build = |_: &str| {
+            let (reviewer_b, judge, unavailable) = if second_case {
+                (
+                    "[ [sol@xhigh], [opus@xhigh], [grok@xhigh], [deepseek] ]",
+                    "[[glm]]",
+                    "[claude, cursor]",
+                )
+            } else {
+                (
+                    "[[opus@xhigh]]",
+                    "[ [opus@xhigh], [grok@xhigh], [deepseek] ]",
+                    "[cursor]",
+                )
+            };
+            format!(
+                "schema_version: 2
+domains:
+  codex: {{provider: codex, accounts: [codex-b, codex-a]}}
+  claude: {{provider: claude, accounts: [claude-b]}}
+  cursor: {{provider: cursor, accounts: [cursor]}}
+  deepseek: {{provider: opencode, accounts: [opencode-b]}}
+  zhipu: {{provider: opencode, accounts: [opencode-a]}}
+models:
+  sol: {{domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [xhigh]}}
+  opus: {{domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [xhigh]}}
+  grok: {{domain: cursor, id: grok-4.7, vendor: xai, efforts: [xhigh]}}
+  deepseek: {{domain: deepseek, id: deepseek/deepseek-flash, vendor: deepseek}}
+  glm: {{domain: zhipu, id: z-ai/glm-5.3-flash, vendor: zhipu}}
+unavailable: {{domains: {unavailable}}}
+chains:
+  review-a: [[sol@xhigh]]
+  review-b: {reviewer_b}
+  judge: {judge}
+bindings:
+  committee/{template}/reviewer-a: review-a
+  committee/{template}/reviewer-b: review-b
+  committee/{template}/judge: judge
+"
+            )
+        };
+        let realm = Realm::aligned_policy(build, true);
+        let legacy = Realm::aligned_policy(build, false);
+        let request = serde_json::json!({
+            "diversity":"distinct_vendor_per_reviewer",
+            "slots":[
+                {"slot_id":"reviewer-a","role":"reviewer","binding_key":format!("committee/{template}/reviewer-a")},
+                {"slot_id":"reviewer-b","role":"reviewer","binding_key":format!("committee/{template}/reviewer-b")},
+                {"slot_id":"judge","role":"judge","binding_key":format!("committee/{template}/judge")}
+            ],
+        });
+        let (exit, envelope) = allocate(realm.path(), &request, &[]);
+        assert_eq!(exit, 0, "{envelope}");
+        let body = &envelope["body"];
+        for (index, (vendor, step, sub_step, rank)) in expected.into_iter().enumerate() {
+            let slot = &body["slots"][index];
+            assert_eq!(slot["selected"]["vendor"], vendor);
+            assert_eq!(slot["selected"]["step"], step);
+            assert_eq!(slot["selected"]["sub_step"], sub_step);
+            assert_eq!(slot["formal_review_position"]["rank"], rank);
+            let occurrence = if second_case && index == 1 {
+                5
+            } else if !second_case && index == 2 {
+                3
+            } else {
+                1
+            };
+            assert_eq!(slot["formal_review_position"]["occurrence"], occurrence);
+            assert_eq!(slot["formal_review_position"]["declared_sub_step"], 1);
+            assert_eq!(
+                slot["formal_review_position"]["issuer"],
+                body["provenance"]["source_bundle_hash"]
+            );
+            assert_eq!(
+                slot["formal_review_position"]["binding_key"],
+                slot["binding_key"]
+            );
+        }
+        let (exit, legacy_body) = allocate(legacy.path(), &request, &[]);
+        assert_eq!(exit, 3, "{legacy_body}");
+        assert_eq!(legacy_body["status"], 409);
+        let deep = if second_case { 1 } else { 2 };
+        let mut reordered = request.clone();
+        reordered["slots"].as_array_mut().unwrap().swap(0, deep);
+        assert_eq!(allocate(realm.path(), &reordered, &[]).0, 3);
+        let mut swapped_keys = request.clone();
+        swapped_keys["slots"][deep]["binding_key"] = request["slots"][0]["binding_key"].clone();
+        swapped_keys["slots"][0]["binding_key"] = request["slots"][deep]["binding_key"].clone();
+        let (exit, refused) = allocate(realm.path(), &swapped_keys, &[]);
+        assert_eq!(exit, 3, "{refused}");
+        assert_eq!(refused["status"], 409);
+    }
+}
+
+#[test]
+fn local_formal_review_refuses_paid_and_holds_the_whole_free_tail() {
+    let template = kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID;
+    for (tail, refused_reason) in [
+        ("", None),
+        ("    - [fallback]\n", Some("exhaustion_unproven")),
+        ("    - [paid]\n", Some("paid_open_router")),
+    ] {
+        let realm = Realm::aligned_policy(
+            |_| {
+                format!(
+                    "schema_version: 2
+domains:
+  codex: {{provider: codex, accounts: [codex-b]}}
+  claude: {{provider: claude, accounts: [claude-b]}}
+  router: {{provider: opencode, accounts: [opencode-a]}}
+models:
+  sol: {{domain: codex, id: gpt-5.6-sol, vendor: openai, efforts: [xhigh]}}
+  opus: {{domain: claude, id: claude-opus-5, vendor: anthropic, efforts: [xhigh]}}
+  fallback: {{domain: router, id: OpenRouter/example/review:free, vendor: deepseek}}
+  paid: {{domain: router, id: OpEnRoUtEr/example/review, vendor: deepseek}}
+chains:
+  reviewer-a: [[sol@xhigh]]
+  reviewer-b: [[opus@xhigh]]
+  judge:
+    - [sol@xhigh]
+{tail}bindings:
+  committee/{template}/reviewer-a: reviewer-a
+  committee/{template}/reviewer-b: reviewer-b
+  committee/{template}/judge: judge
+"
+                )
+            },
+            true,
+        );
+        let mut request = serde_json::json!({
+            "diversity": "distinct_vendor_per_reviewer",
+            "slots": [
+                {"slot_id":"reviewer-a","role":"reviewer","binding_key":format!("committee/{template}/reviewer-a")},
+                {"slot_id":"reviewer-b","role":"reviewer","binding_key":format!("committee/{template}/reviewer-b")},
+                {"slot_id":"judge","role":"judge","binding_key":format!("committee/{template}/judge")},
+            ],
+        });
+        let (exit, document) = allocate(realm.path(), &request, &[]);
+        assert_eq!(exit, 0, "{document}");
+        for slot in document["body"]["slots"].as_array().unwrap() {
+            assert_eq!(slot["selected"]["step"], 1);
+        }
+        request["slots"][2]["unavailable_accounts"] = serde_json::json!(["codex-b"]);
+        let (exit, document) = allocate(realm.path(), &request, &[]);
+        assert_eq!(exit, 3, "{document}");
+        assert_eq!(document["status"], 409);
+        let judge = &document["body"]["allocation"]["slots"][2];
+        assert!(judge["selected"].is_null());
+        if let Some(reason) = refused_reason {
+            assert_eq!(judge["considered"][1]["excluded"], reason);
+        } else {
+            assert_eq!(judge["considered"].as_array().unwrap().len(), 1);
+        }
+        for slot in 0..3 {
+            let mut claimed = request.clone();
+            claimed["slots"][slot]["fallback_evidence"] = serde_json::json!({
+                "schema_version": 1, "unavailable": true, "coverage": "exhausted",
+            });
+            let (exit, refusal) = allocate(realm.path(), &claimed, &[]);
+            assert_eq!(exit, 2, "{refusal}");
+            assert_eq!(refusal["code"], "invalid_request");
+            assert!(
+                refusal["rule"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fallback_evidence")
+            );
+            assert_eq!(refusal["dispatched"], false);
+        }
+    }
+}
 #[test]
 fn a_joint_request_names_one_mode_and_the_declared_shape() {
     let realm = Realm::aligned();

@@ -417,6 +417,63 @@ struct FrozenCommitteeRoute {
     fleet_provenance: Option<kontor_runtime::FleetLaunchProvenance>,
 }
 
+type ReviewPosition = kontor_fleet_activation::FormalReviewPosition;
+
+struct FormalConstraintPolicy {
+    issuer: ContentHash,
+    policy: ContentHash,
+}
+
+struct FrozenCommitteeAdmission {
+    route: FrozenCommitteeRoute,
+    position: Option<ReviewPosition>,
+    filtered_rank: usize,
+    policy: Option<FormalConstraintPolicy>,
+}
+
+type FormalReplacementTarget<'a> = (
+    &'a StoredConsultationSeat,
+    &'a [kontor_fleet::AllocationCandidate],
+    &'a kontor_fleet::Eligibility,
+    &'a [Option<ReviewPosition>],
+);
+
+fn review_role(role: CommitteeRole) -> kontor_fleet::AllocationRole {
+    match role {
+        CommitteeRole::Reviewer => kontor_fleet::AllocationRole::Reviewer,
+        CommitteeRole::Judge => kontor_fleet::AllocationRole::Judge,
+    }
+}
+
+fn review_position_for_admission(
+    review: Option<&kontor_fleet_activation::FormalReview>,
+    slot: &kontor_core::consultation::CommitteeSlotSpec,
+    candidate: &FrozenCommitteeRoute,
+) -> Option<ReviewPosition> {
+    let position = review?.position(
+        slot.id.as_str(),
+        review_role(slot.role),
+        usize::try_from(candidate.rank).ok()?,
+    )?;
+    (candidate.source == "fleet_configuration"
+        && candidate.profile_hash == position.policy_hash
+        && candidate.model_rung == position.candidate.rung)
+        .then_some(position)
+}
+
+fn launch_matches_review_position(
+    launch: &kontor_core::launch_route::StoredLaunchRoute,
+    position: &ReviewPosition,
+) -> bool {
+    launch.canonical_rung() == position.candidate.rung
+        && launch.frozen().is_some_and(|route| {
+            route.slot == position.candidate.rung.provider.0
+                && route.policy_hash == position.policy_hash
+                && route.canonical_model == position.candidate.rung.model.0
+                && route.canonical_effort == position.candidate.rung.effort
+                && Some(route.canonical_vendor.as_str()) == position.candidate.vendor.as_deref()
+        })
+}
 fn consultation_route_provenance(
     source: &str,
     evidence_hash: ContentHash,
@@ -16407,7 +16464,7 @@ impl Services {
         template: &CommitteeTemplateSpec,
         request: &InvokeConsultationRequest,
         now: Timestamp,
-    ) -> Result<Vec<FrozenCommitteeRoute>, ApiError> {
+    ) -> Result<Vec<FrozenCommitteeAdmission>, ApiError> {
         let state = self.state()?;
         let runtime_kind = self.node_runtime_kind()?;
         let adapter = state.runtimes().get(&runtime_kind).ok_or_else(|| {
@@ -16424,7 +16481,17 @@ impl Services {
         let source_bundle_hash = placement
             .as_ref()
             .and_then(|placement| placement.source_bundle_hash.clone());
-        let fleet = placement.map(|placement| placement.policy);
+        let review = placement
+            .as_ref()
+            .and_then(|placement| placement.formal_review.as_ref())
+            .filter(|review| {
+                template_revision.profile_id == kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID
+                    && template_revision.version == template.version
+                    && review.matches(template, &template_revision.definition_hash)
+            });
+        let fleet = placement
+            .as_ref()
+            .map(|placement| Arc::clone(&placement.policy));
         let quota_states = self.admission_quota_states(project_id)?;
         let accounts = self.eligible_accounts(project_id)?;
         let quota = QuotaOutlook {
@@ -16526,7 +16593,45 @@ impl Services {
                     .as_ref()
                     .map(|(_, resolution)| resolution.clone()),
             );
+            let approved =
+                review.and_then(|review| review.binding(slot.id.as_str(), review_role(slot.role)));
             let mut effective = match fleet_routes {
+                Some((fleet, resolution)) if approved.is_some() => {
+                    let original = approved.expect("this slot has an approved binding");
+                    if original.provenance != resolution.provenance {
+                        return Err(self.deny(
+                            ApiErrorCode::PlacementBlocked,
+                            "formal review binding moved",
+                        ));
+                    }
+                    resolution
+                        .routes
+                        .iter()
+                        .map(|route| {
+                            let rank = original
+                                .routes
+                                .iter()
+                                .position(|item| item == route)
+                                .ok_or_else(|| {
+                                    self.deny(
+                                        ApiErrorCode::PlacementBlocked,
+                                        "formal review host route lost its original occurrence",
+                                    )
+                                })?;
+                            Ok(FrozenCommitteeRoute {
+                                launch_route: None,
+                                model_rung: route.rung.clone(),
+                                source: "fleet_configuration",
+                                rank: u32::try_from(rank + 1)
+                                    .expect("a fleet chain has at most 64 routes"),
+                                profile_hash: fleet.hash().clone(),
+                                headroom_basis_account_id: None,
+                                eligibility: None,
+                                fleet_provenance: None,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, ApiError>>()?
+                }
                 Some((fleet, resolution)) => {
                     let rungs: Vec<ModelRung> = resolution
                         .routes
@@ -16602,6 +16707,11 @@ impl Services {
                     route.frozen(),
                 ) {
                     Ok(()) => {
+                        if let Some(position) = review_position_for_admission(review, slot, &frozen)
+                            && !launch_matches_review_position(&route, &position)
+                        {
+                            continue;
+                        }
                         frozen.launch_route = Some(route);
                         supported.push(frozen);
                     }
@@ -16627,8 +16737,28 @@ impl Services {
             eligibilities.push(eligibility);
             evidence.push(slot_evidence);
         }
-        let allocation =
-            allocate_committee(template, &candidates, &eligibilities, fleet.as_deref());
+        let positions: Vec<Vec<_>> = template
+            .slots
+            .iter()
+            .zip(&candidates)
+            .map(|(slot, candidates)| {
+                candidates
+                    .iter()
+                    .map(|candidate| review_position_for_admission(review, slot, candidate))
+                    .collect()
+            })
+            .collect();
+        let allocation = if review.is_some() {
+            allocate_committee_with_positions(
+                template,
+                &candidates,
+                &eligibilities,
+                fleet.as_deref(),
+                &positions,
+            )
+        } else {
+            allocate_committee(template, &candidates, &eligibilities, fleet.as_deref())
+        };
         let Some(chosen) = allocation.chosen() else {
             return Err(self.deny(
                 ApiErrorCode::PlacementBlocked,
@@ -16649,13 +16779,26 @@ impl Services {
             .map(|(slot, index)| {
                 let mut frozen = candidates[slot][index].clone();
                 frozen.headroom_basis_account_id = evidence[slot][index].admissible;
+                let policy =
+                    source_bundle_hash
+                        .as_ref()
+                        .zip(fleet.as_ref())
+                        .map(|(bundle, policy)| FormalConstraintPolicy {
+                            issuer: bundle.clone(),
+                            policy: policy.hash().clone(),
+                        });
                 frozen.eligibility = fleet_routed[slot]
                     .as_ref()
                     .map(|_| eligibilities[slot].clone());
                 // Only a route the policy's own chain supplied carries fleet
                 // provenance; its rank is its position in that chain.
-                frozen.fleet_provenance = fleet_routed[slot]
-                    .as_ref()
+                let position = positions[slot][index].clone();
+                let resolution = if let Some(position) = position.as_ref() {
+                    review.and_then(|review| review.binding(&position.slot_id, position.role))
+                } else {
+                    fleet_routed[slot].as_ref()
+                };
+                frozen.fleet_provenance = resolution
                     .filter(|_| frozen.source == "fleet_configuration")
                     .and_then(|resolution| {
                         let position = usize::try_from(frozen.rank).ok()?.checked_sub(1)?;
@@ -16667,7 +16810,12 @@ impl Services {
                             frozen.eligibility.as_ref(),
                         ))
                     });
-                frozen
+                FrozenCommitteeAdmission {
+                    route: frozen,
+                    position,
+                    filtered_rank: index + 1,
+                    policy,
+                }
             })
             .collect())
     }
@@ -17446,11 +17594,18 @@ impl Services {
             request,
             now,
         )?;
-        let admission_routes: Vec<_> = template
+        let seat_ids: Vec<_> = template
+            .slots
+            .iter()
+            .map(|_| SeatBindingId::generate())
+            .collect();
+        let admission_routes = template
             .slots
             .iter()
             .zip(&frozen_model_rungs)
-            .map(|(slot, frozen)| {
+            .zip(&seat_ids)
+            .map(|((slot, admission), seat_id)| {
+                let frozen = &admission.route;
                 let mut route = serde_json::json!({
                     "role_slot_id": slot.id.as_str(),
                     "model_route": runtime_model_route_dto(&frozen.model_rung),
@@ -17470,9 +17625,40 @@ impl Services {
                 if let Some(provenance) = &frozen.fleet_provenance {
                     route["fleet_provenance"] = serde_json::json!(provenance);
                 }
-                route
+                if template_revision.profile_id == kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID
+                    && let Some(policy) = &admission.policy
+                {
+                    route["formal_constraint_policy"] = serde_json::json!({
+                        "issuer": policy.issuer,
+                        "policy": policy.policy,
+                    });
+                }
+                if let Some(position) = &admission.position {
+                    let launch = frozen.launch_route.as_ref().ok_or_else(|| {
+                        self.deny(
+                            ApiErrorCode::PlacementBlocked,
+                            "host_route_snapshot_missing",
+                        )
+                    })?;
+                    route["formal_review_position"] = self.formal_review_receipt(
+                        position,
+                        launch,
+                        serde_json::json!({
+                            "operation": "invoke_committee_run",
+                            "input": intent.hash(),
+                            "run": run_id.to_string(),
+                            "seat": seat_id.to_string(),
+                            "revision": AggregateRevision::INITIAL.get(),
+                            "generation": 1,
+                            "filtered_rank": admission.filtered_rank,
+                            "headroom_basis_account_id": route["headroom_basis_account_id"],
+                            "ordered_profile_hash": frozen.profile_hash,
+                        }),
+                    )?;
+                }
+                Ok(route)
             })
-            .collect();
+            .collect::<Result<Vec<_>, ApiError>>()?;
         let context = self.intent(&serde_json::json!({
             "schema_version": 1,
             "realm_id": state.realm_id().to_string(),
@@ -17547,7 +17733,10 @@ impl Services {
             .unwrap_or(now);
         let mut stored_seats = Vec::with_capacity(template.slots.len());
         let mut bindings = Vec::with_capacity(template.slots.len());
-        for (slot, frozen) in template.slots.iter().zip(frozen_model_rungs) {
+        for ((slot, admission), seat_binding_id) in
+            template.slots.iter().zip(frozen_model_rungs).zip(seat_ids)
+        {
+            let frozen = admission.route;
             let code = domain_context
                 .domain
                 .delivery
@@ -17558,7 +17747,6 @@ impl Services {
                         "the seeded delivery binding does not map a Committee logical role",
                     )
                 })?;
-            let seat_binding_id = SeatBindingId::generate();
             stored_seats.push(StoredConsultationSeat {
                 run_id: run.id,
                 role_slot_id: slot.id.clone(),
@@ -17731,17 +17919,418 @@ impl Services {
         ))
     }
 
+    fn formal_review_receipt(
+        &self,
+        position: &ReviewPosition,
+        launch: &kontor_core::launch_route::StoredLaunchRoute,
+        subject: serde_json::Value,
+    ) -> Result<serde_json::Value, ApiError> {
+        if !launch_matches_review_position(launch, position) || position.eligibility().is_err() {
+            return Err(self.deny(
+                ApiErrorCode::PlacementBlocked,
+                "formal review route is unproved",
+            ));
+        }
+        Ok(serde_json::json!({
+            "position": position,
+            "subject": subject,
+            "launch_hash": self.intent(&serde_json::json!(launch))?.hash(),
+        }))
+    }
+
+    fn formal_recovery_ordered_profile_hash(
+        profile: &serde_json::Value,
+        subject: &serde_json::Value,
+        position: &ReviewPosition,
+        run: &StoredConsultationRun,
+        proves_unique_position: impl FnOnce() -> bool,
+    ) -> Option<ContentHash> {
+        let (field, ordered) = match (
+            subject["operation"].as_str()?,
+            profile.get("ordered_rungs"),
+            profile.get("ordered_routes"),
+        ) {
+            ("recover_consultation_seat", Some(rungs), None) => ("ordered_rungs", rungs),
+            ("reroute_unmaterialized_consultation_seat", None, Some(routes)) => {
+                ("ordered_routes", routes)
+            }
+            _ => return None,
+        };
+        let selected = &position.candidate.rung;
+        let mut occurrences = 0;
+        for entry in ordered.as_array()? {
+            let matches = if field == "ordered_routes" {
+                let route: RuntimeModelRouteRequest = serde_json::from_value(entry.clone()).ok()?;
+                frozen_runtime_route_matches(&route, selected)
+            } else {
+                let rung: ModelRung = serde_json::from_value(entry.clone()).ok()?;
+                &rung == selected
+            };
+            occurrences += usize::from(matches);
+        }
+        if occurrences == 0 {
+            return None;
+        }
+        if occurrences > 1 {
+            let provenance = &profile["fleet_provenance"];
+            if field != "ordered_rungs"
+                || profile["consultation_route_source"] != "fleet_configuration"
+                || provenance["source_bundle_hash"].as_str() != Some(position.issuer.as_str())
+                || provenance["policy_hash"].as_str() != Some(position.policy_hash.as_str())
+                || provenance["binding_key"] != position.binding_key
+                || provenance["chain"] != position.chain
+                || provenance["step"] != position.candidate.step
+                || provenance["sub_step"] != position.candidate.sub_step
+                || provenance["vendor"].as_str() != position.candidate.vendor.as_deref()
+            {
+                return None;
+            }
+
+            let ConsultationRunId::Committee(committee_run) = run.id else {
+                return None;
+            };
+            let predecessor = ExternalId::parse(subject["predecessor_native_id"].as_str()?).ok()?;
+            let derived_intent = CanonicalDocument::from_value(&serde_json::json!({
+                "schema_version": 1,
+                "operation": "recover_consultation_seat",
+                "project": run.project_id.to_string(),
+                "committee_run": committee_run.to_string(),
+                "seat_binding_id": subject["seat"].as_str()?,
+                "expected_native_id": predecessor.as_str(),
+                "reason": "provider_unavailable",
+                "recovery_profile": [],
+            }))
+            .ok()?;
+            // Account expansion can project the same rung more than once. The
+            // verified binding identifies the declared occurrence independently.
+            if subject["input"].as_str() != Some(derived_intent.hash().as_str())
+                || !proves_unique_position()
+            {
+                return None;
+            }
+        }
+
+        // Bind the list kind and hash the original sequence, including repeats.
+        let document = CanonicalDocument::from_value(&serde_json::json!({
+            "schema_version": 1,
+            (field): ordered,
+        }))
+        .ok()?;
+        Some(document.hash().clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recovery_formal_review_receipt(
+        &self,
+        value: &mut serde_json::Value,
+        position: &ReviewPosition,
+        launch: &kontor_core::launch_route::StoredLaunchRoute,
+        run: &StoredConsultationRun,
+        seat: &StoredConsultationSeat,
+        intent: &CanonicalDocument,
+        operation: &str,
+    ) -> Result<(), ApiError> {
+        let generation = seat.occupancy_generation.checked_add(1).ok_or_else(|| {
+            self.deny(
+                ApiErrorCode::StaleBinding,
+                "the recovery generation cannot be represented",
+            )
+        })?;
+        let mut subject = serde_json::json!({
+            "operation": operation,
+            "input": intent.hash(),
+            "run": run.id.as_text(),
+            "seat": seat.seat_binding_id.to_string(),
+            "revision": run.revision.get(),
+            "generation": generation,
+            "predecessor_native_id": seat.native_identity.as_ref().map(|native| native.native_id.as_str()),
+        });
+        let ordered_hash =
+            Self::formal_recovery_ordered_profile_hash(value, &subject, position, run, || {
+                let Some(role) = seat.committee_role.map(review_role) else {
+                    return false;
+                };
+                let Ok((_, template)) = self.committee_template(run) else {
+                    return false;
+                };
+                let Ok(bundle) = self.fleet.verify_bundle(&position.issuer) else {
+                    return false;
+                };
+                bundle
+                    .formal_review
+                    .as_ref()
+                    .filter(|review| review.matches(&template, &run.definition_hash))
+                    .and_then(|review| {
+                        review.unique_position(
+                            seat.role_slot_id.as_str(),
+                            role,
+                            &position.candidate.rung,
+                        )
+                    })
+                    .as_ref()
+                    == Some(position)
+            })
+            .ok_or_else(|| {
+                self.deny(
+                    ApiErrorCode::PlacementBlocked,
+                    "formal review occurrence proof is stale or incomplete",
+                )
+            })?;
+        subject["ordered_profile_hash"] = serde_json::json!(ordered_hash);
+        value["formal_review_position"] = self.formal_review_receipt(position, launch, subject)?;
+        Ok(())
+    }
+
+    fn read_formal_review_receipt(
+        &self,
+        value: &serde_json::Value,
+        run: &StoredConsultationRun,
+        template: &CommitteeTemplateSpec,
+        seat: &StoredConsultationSeat,
+        launch: &kontor_core::launch_route::StoredLaunchRoute,
+        generation: u64,
+    ) -> Result<Option<ReviewPosition>, ApiError> {
+        let Some(receipt) = value.get("formal_review_position") else {
+            return Ok(None);
+        };
+        let refuse = || {
+            self.deny(
+                ApiErrorCode::PlacementBlocked,
+                "formal review occurrence proof is stale or incomplete",
+            )
+        };
+        let position: ReviewPosition =
+            serde_json::from_value(receipt["position"].clone()).map_err(|_| refuse())?;
+        let role = seat.committee_role.map(review_role).ok_or_else(&refuse)?;
+        let subject = &receipt["subject"];
+        if position.slot_id != seat.role_slot_id.as_str()
+            || position.role != role
+            || position.definition_hash != run.definition_hash
+            || subject["run"].as_str() != Some(run.id.as_text().as_ref())
+            || subject["seat"].as_str() != Some(seat.seat_binding_id.to_string().as_str())
+            || subject["generation"].as_u64() != Some(generation)
+            || !subject["revision"]
+                .as_u64()
+                .is_some_and(|revision| revision > 0 && revision <= run.revision.get())
+            || subject["input"]
+                .as_str()
+                .and_then(|hash| ContentHash::parse(hash).ok())
+                .is_none()
+            || receipt["launch_hash"].as_str()
+                != Some(self.intent(&serde_json::json!(launch))?.hash().as_str())
+            || !launch_matches_review_position(launch, &position)
+            || position.eligibility().is_err()
+        {
+            return Err(refuse());
+        }
+        let verified = self
+            .fleet
+            .verify_bundle(&position.issuer)
+            .map_err(|_| refuse())?;
+        let review = verified
+            .formal_review
+            .as_ref()
+            .filter(|review| review.matches(template, &run.definition_hash))
+            .ok_or_else(&refuse)?;
+        if review
+            .position(seat.role_slot_id.as_str(), role, position.rank)
+            .as_ref()
+            != Some(&position)
+        {
+            return Err(refuse());
+        }
+        match subject["operation"].as_str() {
+            Some("invoke_committee_run") => {
+                if generation != 1
+                    || subject["revision"] != serde_json::json!(AggregateRevision::INITIAL.get())
+                    || subject["input"].as_str() != Some(run.invoke_intent_hash.as_str())
+                    || subject["ordered_profile_hash"] != value["profile_hash"]
+                    || !subject["filtered_rank"]
+                        .as_u64()
+                        .is_some_and(|rank| rank > 0)
+                    || subject["headroom_basis_account_id"] != value["headroom_basis_account_id"]
+                    || subject["headroom_basis_account_id"]
+                        .as_str()
+                        .and_then(|account| AccountProfileId::parse(account).ok())
+                        .is_none()
+                    || value["source"] != "fleet_configuration"
+                    || value["profile_hash"].as_str() != Some(position.policy_hash.as_str())
+                    || value["rank"] != serde_json::json!(position.rank)
+                    || value["model_route"]
+                        != serde_json::json!(runtime_model_route_dto(&position.candidate.rung))
+                    || value["fleet_provenance"]["source_bundle_hash"].as_str()
+                        != Some(position.issuer.as_str())
+                    || value["fleet_provenance"]["policy_hash"].as_str()
+                        != Some(position.policy_hash.as_str())
+                    || value["fleet_provenance"]["binding_key"] != position.binding_key
+                    || value["fleet_provenance"]["chain"] != position.chain
+                    || value["fleet_provenance"]["step"] != position.candidate.step
+                    || value["fleet_provenance"]["sub_step"] != position.candidate.sub_step
+                    || value["fleet_provenance"]["vendor"].as_str()
+                        != position.candidate.vendor.as_deref()
+                {
+                    return Err(refuse());
+                }
+            }
+            Some("recover_consultation_seat" | "reroute_unmaterialized_consultation_seat") => {
+                let ordered_hash = Self::formal_recovery_ordered_profile_hash(
+                    value,
+                    subject,
+                    &position,
+                    run,
+                    || {
+                        review
+                            .unique_position(
+                                seat.role_slot_id.as_str(),
+                                role,
+                                &position.candidate.rung,
+                            )
+                            .as_ref()
+                            == Some(&position)
+                    },
+                )
+                .ok_or_else(&refuse)?;
+                if generation <= 1
+                    || subject["ordered_profile_hash"].as_str() != Some(ordered_hash.as_str())
+                    || value["constraint_policy_hash"].as_str()
+                        != Some(position.policy_hash.as_str())
+                    || value["constraint_candidate"] != serde_json::json!(position.candidate)
+                {
+                    return Err(refuse());
+                }
+            }
+            _ => return Err(refuse()),
+        }
+        Ok(Some(position))
+    }
+
+    fn frozen_formal_review_position(
+        &self,
+        run: &StoredConsultationRun,
+        template: &CommitteeTemplateSpec,
+        seat: &StoredConsultationSeat,
+        profile: Option<&CanonicalDocument>,
+    ) -> Result<Option<ReviewPosition>, ApiError> {
+        if let Some(profile) = profile {
+            let value: serde_json::Value = profile
+                .deserialize()
+                .map_err(|error| self.refuse_domain(&error))?;
+            let Some(receipt) = value.get("formal_review_position") else {
+                return Ok(None);
+            };
+            self.committee_seat_route_provenance(run, seat)?;
+            let refuse = || {
+                self.deny(
+                    ApiErrorCode::PlacementBlocked,
+                    "formal review recovery does not name its own installed lineage",
+                )
+            };
+            let subject = &receipt["subject"];
+            let input = subject["input"]
+                .as_str()
+                .and_then(|hash| ContentHash::parse(hash).ok())
+                .ok_or_else(&refuse)?;
+            let installed = match subject["operation"].as_str() {
+                Some("reroute_unmaterialized_consultation_seat") => self
+                    .state()?
+                    .with_store(|store| {
+                        store.get_consultation_materialization_reroute_by_intent(
+                            run.project_id,
+                            &input,
+                        )
+                    })
+                    .map_err(|error| self.refuse(&error))?
+                    .is_some_and(|lineage| {
+                        lineage.run_id == run.id
+                            && lineage.seat_binding_id == seat.seat_binding_id
+                            && lineage.role_slot_id == seat.role_slot_id
+                            && lineage.successor_occupancy_generation == seat.occupancy_generation
+                            && lineage.successor_model_rung == seat.model_rung
+                            && lineage.recovery_profile_hash == *profile.hash()
+                            && subject["revision"]
+                                == serde_json::json!(lineage.predecessor_run_revision.get())
+                    }),
+                Some("recover_consultation_seat") => {
+                    let predecessor = subject["predecessor_native_id"]
+                        .as_str()
+                        .and_then(|id| ExternalId::parse(id).ok())
+                        .ok_or_else(&refuse)?;
+                    self.state()?
+                        .with_store(|store| {
+                            store.get_consultation_recovery_attempt(
+                                run.project_id,
+                                run.id,
+                                &seat.role_slot_id,
+                                &predecessor,
+                            )
+                        })
+                        .map_err(|error| self.refuse(&error))?
+                        .is_some_and(|attempt| {
+                            attempt.state == "installed"
+                                && attempt.seat_binding_id == seat.seat_binding_id
+                                && attempt.successor_occupancy_generation
+                                    == seat.occupancy_generation
+                                && attempt.selected_model_rung == seat.model_rung
+                                && attempt.recovery_profile_hash == *profile.hash()
+                                && attempt.request_intent_hash == input
+                                && subject["revision"]
+                                    == serde_json::json!(attempt.predecessor_run_revision.get())
+                        })
+                }
+                _ => false,
+            };
+            if !installed {
+                return Err(refuse());
+            }
+            return self.read_formal_review_receipt(
+                &value,
+                run,
+                template,
+                seat,
+                &seat.model_rung,
+                seat.occupancy_generation,
+            );
+        }
+        let Some(routes) = run.context["admission"]["routes"].as_array() else {
+            return Ok(None);
+        };
+        let mut entries = routes
+            .iter()
+            .filter(|route| route["role_slot_id"].as_str() == Some(seat.role_slot_id.as_str()));
+        let Some(entry) = entries.next() else {
+            return Ok(None);
+        };
+        if entries.next().is_some() {
+            return Err(self.deny(
+                ApiErrorCode::PlacementBlocked,
+                "formal review admission is ambiguous",
+            ));
+        }
+        if seat.occupancy_generation != 1 {
+            if entry.get("formal_review_position").is_some() {
+                return Err(self.deny(
+                    ApiErrorCode::PlacementBlocked,
+                    "formal review generation is missing its own receipt",
+                ));
+            }
+            return Ok(None);
+        }
+        self.read_formal_review_receipt(
+            entry,
+            run,
+            template,
+            seat,
+            &seat.model_rung,
+            seat.occupancy_generation,
+        )
+    }
     /// Evaluate one formal Committee snapshot. Unaffected seats, including a
     /// deferred Judge, have exactly one candidate; only the target may vary.
     fn formal_committee_placement(
         &self,
         run: &StoredConsultationRun,
         template: &CommitteeTemplateSpec,
-        target: Option<(
-            &StoredConsultationSeat,
-            &[kontor_fleet::AllocationCandidate],
-            &kontor_fleet::Eligibility,
-        )>,
+        target: Option<FormalReplacementTarget<'_>>,
         fleet: Option<&crate::fleet::FleetSnapshot>,
         allow_same_route_pending_finding: bool,
     ) -> Result<kontor_fleet::JointAllocation, ApiError> {
@@ -17749,7 +18338,7 @@ impl Services {
             &run.profile_id,
             template.slots.iter().map(|slot| slot.id.as_str()),
         );
-        let (revision, snapshot) = self
+        let (revision, context_hash, snapshot) = self
             .state()?
             .with_store(|store| -> Result<_, RepositoryError> {
                 let current = store.get_consultation_run(run.project_id, run.id)?.ok_or(
@@ -17766,10 +18355,10 @@ impl Services {
                         Ok((seat, profile))
                     })
                     .collect::<Result<Vec<_>, RepositoryError>>()?;
-                Ok((current.revision, snapshot))
+                Ok((current.revision, current.context_hash, snapshot))
             })
             .map_err(|error| self.refuse(&error))?;
-        if revision != run.revision {
+        if revision != run.revision || context_hash != run.context_hash {
             return Err(self
                 .deny(
                     ApiErrorCode::RevisionConflict,
@@ -17777,7 +18366,46 @@ impl Services {
                 )
                 .with_revision(Some(revision)));
         }
+        // Old template-only entries can recover the common policy from the
+        // run's own fleet-routed admissions. Replacement authority is separate.
+        let admitted_hashes: BTreeSet<_> = run.context["admission"]["routes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["source"] == "fleet_configuration")
+            .filter_map(|entry| entry["fleet_provenance"]["policy_hash"].as_str())
+            .collect();
+        let admission_policy = if admitted_hashes.len() == 1 {
+            let hash = ContentHash::parse(admitted_hashes.first().expect("one admission policy"))
+                .map_err(|error| self.refuse_domain(&error))?;
+            fleet
+                .filter(|policy| policy.hash() == &hash)
+                .is_none()
+                .then(|| self.fleet.verify_published(&hash))
+                .transpose()
+                .map_err(|error| self.refuse_fleet_policy(&error))?
+        } else {
+            None
+        };
+        let peer_fleet = admission_policy.as_ref().or_else(|| {
+            if let Some(hash) = admitted_hashes
+                .first()
+                .filter(|_| admitted_hashes.len() == 1)
+            {
+                fleet.filter(|policy| policy.hash().as_str() == *hash)
+            } else if admitted_hashes.is_empty()
+                && target.is_none()
+                && snapshot.iter().all(|(_, profile)| profile.is_none())
+            {
+                // Compatibility for historical, wholly unbound admissions.
+                fleet
+            } else {
+                None
+            }
+        });
         let mut slots = Vec::new();
+        let mut positions = Vec::new();
+        let mut target_seen = target.is_none();
         for slot in &template.slots {
             let (seat, profile) = snapshot
                 .iter()
@@ -17788,14 +18416,25 @@ impl Services {
                         "the formal Committee snapshot is missing a frozen seat",
                     )
                 })?;
+            if seat.committee_role != Some(slot.role) {
+                return Err(self.deny(
+                    ApiErrorCode::StaleBinding,
+                    "the frozen formal review role differs from its slot",
+                ));
+            }
             let is_target = target
                 .as_ref()
-                .is_some_and(|(target, _, _)| target.seat_binding_id == seat.seat_binding_id);
+                .is_some_and(|(target, _, _, _)| target.seat_binding_id == seat.seat_binding_id);
             let same_route_pending_finding = allow_same_route_pending_finding
-                && profile
-                    .as_ref()
-                    .and_then(|(profile, _)| recovery_profile_value_candidate(profile))
-                    .is_some_and(|candidate| candidate.rung == seat.model_rung.canonical_rung());
+                && profile.as_ref().is_some_and(|(profile, _)| {
+                    profile
+                        .deserialize::<serde_json::Value>()
+                        .ok()
+                        .is_some_and(|value| value.get("formal_review_position").is_none())
+                        && recovery_profile_value_candidate(profile).is_some_and(|candidate| {
+                            candidate.rung == seat.model_rung.canonical_rung()
+                        })
+                });
             if profile
                 .as_ref()
                 .is_some_and(|(_, state)| state != "installed")
@@ -17807,21 +18446,38 @@ impl Services {
                     "the formal Committee has an unresolved peer recovery reservation",
                 ));
             }
-            let (candidates, eligibility) =
-                if let Some((_, candidates, eligibility)) = target.filter(|_| is_target) {
-                    (candidates.to_vec(), eligibility.clone())
+            let (candidates, eligibility, verified) =
+                if let Some((target, candidates, eligibility, verified)) =
+                    target.filter(|_| is_target)
+                {
+                    if target.occupancy_generation != seat.occupancy_generation
+                        || target.model_rung != seat.model_rung
+                        || target.committee_role != seat.committee_role
+                    {
+                        return Err(self.deny(
+                            ApiErrorCode::StaleBinding,
+                            "the formal review recovery seat moved",
+                        ));
+                    }
+                    target_seen = true;
+                    (candidates.to_vec(), eligibility.clone(), verified.to_vec())
                 } else {
+                    let profile = profile.as_ref().map(|(profile, _)| profile);
+                    let position =
+                        self.frozen_formal_review_position(run, template, seat, profile)?;
+                    let candidate = match &position {
+                        Some(position) => position.candidate.clone(),
+                        None => self.frozen_formal_committee_candidate(
+                            run, template, seat, profile, peer_fleet,
+                        )?,
+                    };
                     (
-                        vec![self.frozen_formal_committee_candidate(
-                            run,
-                            template,
-                            seat,
-                            profile.as_ref().map(|(profile, _)| profile),
-                            fleet,
-                        )?],
+                        vec![candidate],
                         kontor_fleet::Eligibility::default(),
+                        vec![position],
                     )
                 };
+            positions.push(verified);
             slots.push(kontor_fleet::AllocationSlot {
                 slot_id: slot.id.as_str().to_owned(),
                 role: if slot.role == CommitteeRole::Reviewer {
@@ -17841,7 +18497,16 @@ impl Services {
                 kontor_fleet::AllocationDiversity::None
             }
         };
-        let allocation = kontor_fleet::allocate_constrained(diversity, &slots, &constraints);
+        if !target_seen {
+            return Err(self.deny(
+                ApiErrorCode::StaleBinding,
+                "the formal review recovery seat is missing",
+            ));
+        }
+        let allocation = constraints.allocate_with_positions(diversity, &slots, |slot, index| {
+            let position = positions[slot].get(index)?.as_ref()?;
+            (position.candidate == slots[slot].candidates[index]).then(|| position.eligibility())
+        });
         if !allocation.is_complete() {
             return Err(self.deny(ApiErrorCode::PlacementBlocked, match allocation.blocked {
                 Some(kontor_fleet::AllocationFailure::VendorCapExceeded) => "no currently admissible whole-Committee allocation keeps the formal Independent Review to one Claude seat",
@@ -17961,6 +18626,40 @@ impl Services {
                 Some(provenance.vendor),
             )
         } else {
+            let pinned = self.frozen_consultation_catalog(run, seat)?;
+            let committed = if let Some(commitment) =
+                admission.and_then(|entry| entry.get("formal_constraint_policy"))
+            {
+                let issuer = commitment["issuer"]
+                    .as_str()
+                    .and_then(|hash| ContentHash::parse(hash).ok())
+                    .ok_or_else(|| {
+                        self.deny(
+                            ApiErrorCode::PlacementBlocked,
+                            "the frozen formal constraint issuer is unreadable",
+                        )
+                    })?;
+                let verified = self.fleet.verify_bundle(&issuer).map_err(|_| {
+                    self.deny(
+                        ApiErrorCode::PlacementBlocked,
+                        "the frozen formal constraint bundle failed readback",
+                    )
+                })?;
+                if commitment["policy"].as_str() != Some(verified.policy.hash().as_str())
+                    || pinned
+                        .as_ref()
+                        .is_some_and(|policy| policy.hash() != verified.policy.hash())
+                {
+                    return Err(self.deny(
+                        ApiErrorCode::PlacementBlocked,
+                        "the frozen formal constraint policy differs",
+                    ));
+                }
+                Some(verified.policy)
+            } else {
+                None
+            };
+            let fleet = committed.as_ref().or(pinned.as_ref()).or(fleet);
             let rank = match admission {
                 Some(route)
                     if matches!(
@@ -19489,6 +20188,16 @@ fn allocate_committee(
     eligibility: &[kontor_fleet::Eligibility],
     fleet: Option<&crate::fleet::FleetSnapshot>,
 ) -> kontor_fleet::JointAllocation {
+    allocate_committee_with_positions(template, candidates, eligibility, fleet, &[])
+}
+
+fn allocate_committee_with_positions(
+    template: &CommitteeTemplateSpec,
+    candidates: &[Vec<FrozenCommitteeRoute>],
+    eligibility: &[kontor_fleet::Eligibility],
+    fleet: Option<&crate::fleet::FleetSnapshot>,
+    positions: &[Vec<Option<ReviewPosition>>],
+) -> kontor_fleet::JointAllocation {
     let diversity = match template.diversity {
         kontor_core::consultation::DiversityRule::DistinctProviderPerSlot => {
             kontor_fleet::AllocationDiversity::DistinctVendorPerReviewer
@@ -19508,23 +20217,35 @@ fn allocate_committee(
         .iter()
         .zip(candidates)
         .zip(eligibility)
-        .map(
-            |((slot, candidates), eligibility)| kontor_fleet::AllocationSlot {
+        .enumerate()
+        .map(|(index, ((slot, candidates), eligibility))| {
+            let mut projected = if constraints.is_empty() {
+                generic_committee_candidates(candidates, fleet)
+            } else {
+                formal_committee_candidates(&template_id, slot.id.as_str(), candidates, fleet)
+            };
+            if let Some(verified) = positions.get(index) {
+                for (candidate, position) in projected.iter_mut().zip(verified) {
+                    if let Some(position) = position {
+                        *candidate = position.candidate.clone();
+                    }
+                }
+            }
+            kontor_fleet::AllocationSlot {
                 slot_id: slot.id.as_str().to_owned(),
-                role: match slot.role {
-                    CommitteeRole::Reviewer => kontor_fleet::AllocationRole::Reviewer,
-                    CommitteeRole::Judge => kontor_fleet::AllocationRole::Judge,
-                },
+                role: review_role(slot.role),
                 eligibility: eligibility.clone(),
-                candidates: if constraints.is_empty() {
-                    generic_committee_candidates(candidates, fleet)
-                } else {
-                    formal_committee_candidates(&template_id, slot.id.as_str(), candidates, fleet)
-                },
-            },
-        )
+                candidates: projected,
+            }
+        })
         .collect();
-    kontor_fleet::allocate_constrained(diversity, &slots, &constraints)
+    constraints.allocate_with_positions(diversity, &slots, |slot, index| {
+        positions
+            .get(slot)?
+            .get(index)?
+            .as_ref()
+            .map(ReviewPosition::eligibility)
+    })
 }
 
 /// A generic Committee slot's candidates: each route's rank is its step, the
@@ -19588,7 +20309,10 @@ fn formal_committee_candidates(
             let ordinal = u16::try_from(route.rank).ok().filter(|rank| *rank > 0);
             let chained = bound
                 .as_ref()
-                .filter(|_| route.source == "fleet_configuration")
+                .filter(|resolution| {
+                    route.source == "fleet_configuration"
+                        && route.profile_hash == resolution.provenance.policy_hash
+                })
                 .zip(ordinal)
                 .and_then(|(resolution, rank)| resolution.routes.get(usize::from(rank) - 1))
                 .filter(|chained| chained.rung == route.model_rung);
@@ -19642,17 +20366,23 @@ fn formal_committee_replacement_candidates(
         .iter()
         .enumerate()
         .map(|(index, rung)| {
-            let chained = bound
-                .as_ref()
-                .and_then(|bound| bound.routes.iter().find(|route| &route.rung == rung));
+            let chained = bound.as_ref().and_then(|resolution| {
+                let mut matching = resolution.routes.iter().filter(|route| &route.rung == rung);
+                let route = matching.next()?;
+                matching.next().is_none().then_some(route)
+            });
             let (step, sub_step) = match chained {
                 Some(route) => (route.step, route.sub_step),
                 None if bound.is_none() => (u16::try_from(index + 1).unwrap_or(0), 1),
                 None => (0, 0),
             };
-            let vendor = fleet
-                .and_then(|fleet| fleet.vendor_of(rung))
-                .map(ToOwned::to_owned);
+            let vendor = if bound.is_some() {
+                chained.map(|route| route.vendor.clone())
+            } else {
+                fleet
+                    .and_then(|fleet| fleet.vendor_of(rung))
+                    .map(ToOwned::to_owned)
+            };
             kontor_fleet::AllocationCandidate {
                 rung: rung.clone(),
                 step,
@@ -19664,6 +20394,27 @@ fn formal_committee_replacement_candidates(
         .collect()
 }
 
+fn formal_replacement_positions(
+    review: Option<&kontor_fleet_activation::FormalReview>,
+    seat: &StoredConsultationSeat,
+    candidates: &[kontor_fleet::AllocationCandidate],
+    launches: &[(ModelRung, kontor_core::launch_route::StoredLaunchRoute)],
+) -> Vec<Option<ReviewPosition>> {
+    candidates
+        .iter()
+        .map(|candidate| {
+            let position = review?.unique_position(
+                seat.role_slot_id.as_str(),
+                review_role(seat.committee_role?),
+                &candidate.rung,
+            )?;
+            let launch = launches.iter().find(|(rung, _)| rung == &candidate.rung)?;
+            (position.candidate == *candidate
+                && launch_matches_review_position(&launch.1, &position))
+            .then_some(position)
+        })
+        .collect()
+}
 /// The source that may recognize a route. Recognition never supplies placement authority.
 #[derive(Clone, Copy)]
 pub(crate) enum CatalogAuthority<'a> {
@@ -29905,8 +30656,12 @@ impl ApplicationOperations for Services {
         request: &FleetBundlePreviewRequest,
     ) -> Result<FleetBundlePreviewDto, ApiError> {
         let state = self.state()?;
-        let (resolved, bundle_hash, preview_hash) =
-            self.resolve_fleet_bundle(&request.orchestration, &request.fleet, &request.core_team)?;
+        let (resolved, bundle_hash, preview_hash, _) = self.resolve_fleet_bundle_context(
+            &request.orchestration,
+            &request.fleet,
+            &request.core_team,
+            true,
+        )?;
         Ok(FleetBundlePreviewDto {
             realm_id: state.realm_id(),
             manifest: fleet_bundle_manifest_dto(&bundle_hash, &resolved.manifest),
@@ -29923,8 +30678,13 @@ impl ApplicationOperations for Services {
         // Resolved again from the exact bytes that will be written, then held
         // to the preview: the preview hash only proves the caller saw these
         // bytes resolve against this catalog.
-        let (resolved, bundle_hash, preview_hash) =
-            self.resolve_fleet_bundle(&request.orchestration, &request.fleet, &request.core_team)?;
+        let (resolved, bundle_hash, preview_hash, formal_review) = self
+            .resolve_fleet_bundle_context(
+                &request.orchestration,
+                &request.fleet,
+                &request.core_team,
+                true,
+            )?;
         if preview_hash != request.preview_hash {
             return Err(self.deny(
                 ApiErrorCode::InvalidRequest,
@@ -29940,7 +30700,7 @@ impl ApplicationOperations for Services {
         self.bind_realm_operation(key, PUBLISH_FLEET_BUNDLE, &fingerprint)?;
         let published = self
             .fleet
-            .publish_bundle(&resolved)
+            .publish_bundle_with_formal_review(&resolved, formal_review.as_ref())
             .map_err(|error| self.refuse_fleet_policy(&error))?;
         Ok(FleetBundlePublishedDto {
             realm_id: state.realm_id(),
@@ -34321,6 +35081,7 @@ impl ApplicationOperations for Services {
         })?;
         // One snapshot for the whole recovery: an edit between the candidate
         // list and the provenance would record a policy the file never held.
+        let mut replacement_review = None;
         let (source_bundle_hash, fleet) = if let Some(attempt) = &pending_attempt {
             let value = &attempt.recovery_profile;
             let launch = self.frozen_fleet_provenance(Some(value))?;
@@ -34363,6 +35124,10 @@ impl ApplicationOperations for Services {
             let placement = self
                 .fleet_placement()
                 .map_err(|error| self.refuse_domain(&error))?;
+            replacement_review = placement
+                .as_ref()
+                .and_then(|placement| placement.formal_review.clone())
+                .filter(|review| review.matches(&template, &run.definition_hash));
             (
                 placement
                     .as_ref()
@@ -34387,6 +35152,7 @@ impl ApplicationOperations for Services {
         let mut chosen_route: Option<kontor_runtime::FleetLaunchProvenance> = None;
         let formal = run.profile_id == kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID;
         let mut constraint_candidate = None;
+        let mut selected_position = None;
         let mut candidate_launch_routes = Vec::new();
         let (desired_rung, recovery_profile, pending_attempt) = if let Some(attempt) =
             pending_attempt
@@ -34464,15 +35230,10 @@ impl ApplicationOperations for Services {
                             !occupied_families.contains(provider_family(&rung.provider.0))
                         });
                     }
-                    rungs.retain(|rung| {
-                        model_route_is_catalogued(
-                            rung,
-                            CatalogAuthority::PinnedFleet(fleet.as_deref()),
-                        )
-                    });
                     rungs
                 }
             };
+            let declared_rungs = effective_rungs.clone();
             let effective_rungs =
                 if request.reason == ConsultationSeatRecoveryReasonDto::CredentialPropagation {
                     candidate_launch_routes.push((
@@ -34483,6 +35244,12 @@ impl ApplicationOperations for Services {
                 } else {
                     let mut supported = Vec::new();
                     for rung in effective_rungs {
+                        if !model_route_is_catalogued(
+                            &rung,
+                            CatalogAuthority::PinnedFleet(fleet.as_deref()),
+                        ) {
+                            continue;
+                        }
                         let route = match self.freeze_launch_route(
                             adapter.as_ref(),
                             &rung,
@@ -34522,65 +35289,93 @@ impl ApplicationOperations for Services {
                     },
                     BTreeSet::new(),
                 );
-                let proposals =
-                    if request.reason == ConsultationSeatRecoveryReasonDto::CredentialPropagation {
-                        let profile = state
-                            .with_store(|store| {
-                                store.get_consultation_generation_profile(project_id, &predecessor)
-                            })
-                            .map_err(|error| self.refuse(&error))?;
-                        vec![self.frozen_formal_committee_candidate(
+                let mut inherited = None;
+                let proposals = if request.reason
+                    == ConsultationSeatRecoveryReasonDto::CredentialPropagation
+                {
+                    let profile = state
+                        .with_store(|store| {
+                            store.get_consultation_generation_profile(project_id, &predecessor)
+                        })
+                        .map_err(|error| self.refuse(&error))?;
+                    let profile = profile.as_ref().map(|(profile, _)| profile);
+                    inherited =
+                        self.frozen_formal_review_position(&run, &template, &predecessor, profile)?;
+                    vec![match &inherited {
+                        Some(position) => position.candidate.clone(),
+                        None => self.frozen_formal_committee_candidate(
                             &run,
                             &template,
                             &predecessor,
-                            profile.as_ref().map(|(profile, _)| profile),
+                            profile,
                             fleet.as_deref(),
-                        )?]
+                        )?,
+                    }]
+                } else {
+                    if request.recovery_profile.is_empty() && fleet_routes.is_none() {
+                        let frozen = committee_route_candidates(
+                            &slot.models.rungs,
+                            "template",
+                            &run.definition_hash,
+                            &accounts,
+                        )
+                        .map_err(|error| self.refuse_domain(&error))?;
+                        formal_committee_candidates(
+                            &run.profile_id,
+                            slot.id.as_str(),
+                            &frozen,
+                            fleet.as_deref(),
+                        )
+                        .into_iter()
+                        .filter(|candidate| effective_rungs.contains(&candidate.rung))
+                        .collect()
                     } else {
-                        if request.recovery_profile.is_empty() && fleet_routes.is_none() {
-                            let frozen = committee_route_candidates(
-                                &slot.models.rungs,
-                                "template",
-                                &run.definition_hash,
-                                &accounts,
-                            )
-                            .map_err(|error| self.refuse_domain(&error))?;
-                            formal_committee_candidates(
-                                &run.profile_id,
-                                slot.id.as_str(),
-                                &frozen,
-                                fleet.as_deref(),
-                            )
-                            .into_iter()
-                            .filter(|candidate| effective_rungs.contains(&candidate.rung))
-                            .collect()
-                        } else {
-                            formal_committee_replacement_candidates(
-                                &run.profile_id,
-                                slot.id.as_str(),
-                                &effective_rungs,
-                                fleet.as_deref(),
-                            )
-                        }
-                    };
+                        formal_committee_replacement_candidates(
+                            &run.profile_id,
+                            slot.id.as_str(),
+                            &declared_rungs,
+                            fleet.as_deref(),
+                        )
+                        .into_iter()
+                        .filter(|candidate| effective_rungs.contains(&candidate.rung))
+                        .collect()
+                    }
+                };
+                let verified = if inherited.is_some() {
+                    vec![inherited]
+                } else {
+                    formal_replacement_positions(
+                        replacement_review.as_ref(),
+                        &predecessor,
+                        &proposals,
+                        &candidate_launch_routes,
+                    )
+                };
                 let allocation = self.formal_committee_placement(
                     &run,
                     &template,
-                    Some((&predecessor, &proposals, &eligibility)),
+                    Some((&predecessor, &proposals, &eligibility, &verified)),
                     fleet.as_deref(),
                     false,
                 )?;
-                let selected = allocation
+                let index = allocation
                     .slots
                     .iter()
                     .find(|selected| selected.slot_id == slot.id.as_str())
-                    .and_then(|slot| slot.selected.clone())
+                    .and_then(|slot| slot.selected_index)
                     .expect("a complete allocation selected the target");
+                let selected = &proposals[index];
+                selected_position = verified[index].clone();
                 chosen_route = fleet_routes.as_ref().and_then(|(_, resolution)| {
                     resolution
                         .routes
                         .iter()
-                        .find(|route| route.rung == selected.rung)
+                        .find(|route| {
+                            route.rung == selected.rung
+                                && route.step == selected.step
+                                && route.sub_step == selected.sub_step
+                                && Some(route.vendor.as_str()) == selected.vendor.as_deref()
+                        })
                         .map(|route| {
                             fleet_launch_provenance(
                                 &resolution.provenance,
@@ -34592,7 +35387,7 @@ impl ApplicationOperations for Services {
                 });
                 chosen_under = Some(eligibility);
                 constraint_candidate = Some(selected.clone());
-                selected.rung
+                selected.rung.clone()
             } else if request.reason == ConsultationSeatRecoveryReasonDto::CredentialPropagation {
                 predecessor.model_rung.canonical_rung()
             } else {
@@ -34658,7 +35453,7 @@ impl ApplicationOperations for Services {
             };
             let mut recovery_profile = serde_json::json!({
                 "schema_version": 1,
-                "ordered_rungs": effective_rungs,
+                "ordered_rungs": if formal { &declared_rungs } else { &effective_rungs },
             });
             if let Some(candidate) = &constraint_candidate {
                 recovery_profile["constraint_candidate"] = serde_json::json!(candidate);
@@ -34679,6 +35474,28 @@ impl ApplicationOperations for Services {
                     serde_json::json!("fleet_configuration");
             }
             freeze_recovery_permission_policy(&mut recovery_profile, fleet.as_deref());
+            if let Some(position) = &selected_position {
+                let launch = candidate_launch_routes
+                    .iter()
+                    .find(|(rung, _)| rung == &desired_rung)
+                    .ok_or_else(|| {
+                        self.deny(
+                            ApiErrorCode::PlacementBlocked,
+                            "host_route_snapshot_missing",
+                        )
+                    })?;
+                recovery_profile["constraint_policy_hash"] =
+                    serde_json::json!(position.policy_hash);
+                self.recovery_formal_review_receipt(
+                    &mut recovery_profile,
+                    position,
+                    &launch.1,
+                    &run,
+                    &predecessor,
+                    &intent,
+                    "recover_consultation_seat",
+                )?;
+            }
             let recovery_profile = self.intent(&recovery_profile)?;
             (desired_rung, recovery_profile, None)
         };
@@ -34690,7 +35507,7 @@ impl ApplicationOperations for Services {
                 "provider recovery did not resolve to a different governed route",
             ));
         }
-        if formal && pending_attempt.is_some() {
+        if formal && let Some(attempt) = &pending_attempt {
             let candidate = recovery_profile_value_candidate(&recovery_profile)
                 .filter(|candidate| candidate.rung == desired_rung)
                 .ok_or_else(|| {
@@ -34699,6 +35516,39 @@ impl ApplicationOperations for Services {
                         "the pending formal recovery has no authoritative constraint candidate",
                     )
                 })?;
+            if attempt.recovery_profile_hash != *recovery_profile.hash()
+                || attempt.seat_binding_id != predecessor.seat_binding_id
+                || (attempt.successor_occupancy_generation != predecessor.occupancy_generation
+                    && attempt.predecessor_occupancy_generation != predecessor.occupancy_generation)
+            {
+                return Err(self.deny(
+                    ApiErrorCode::StaleBinding,
+                    "the pending formal recovery fence moved",
+                ));
+            }
+            let position = self.read_formal_review_receipt(
+                &attempt.recovery_profile,
+                &run,
+                &template,
+                &predecessor,
+                &attempt.selected_model_rung,
+                attempt.successor_occupancy_generation,
+            )?;
+            if position.is_some() {
+                let subject = &attempt.recovery_profile["formal_review_position"]["subject"];
+                if subject["input"].as_str() != Some(attempt.request_intent_hash.as_str())
+                    || subject["revision"]
+                        != serde_json::json!(attempt.predecessor_run_revision.get())
+                    || subject["predecessor_native_id"].as_str()
+                        != Some(attempt.predecessor_native_id.as_str())
+                    || subject["operation"] != "recover_consultation_seat"
+                {
+                    return Err(self.deny(
+                        ApiErrorCode::StaleBinding,
+                        "the pending formal recovery proof belongs to another intent",
+                    ));
+                }
+            }
             self.formal_committee_placement(
                 &run,
                 &template,
@@ -34706,6 +35556,7 @@ impl ApplicationOperations for Services {
                     &predecessor,
                     &[candidate],
                     &kontor_fleet::Eligibility::default(),
+                    &[position],
                 )),
                 fleet.as_deref(),
                 false,
@@ -35023,6 +35874,9 @@ impl ApplicationOperations for Services {
         let source_bundle_hash = placement
             .as_ref()
             .and_then(|source| source.source_bundle_hash.clone());
+        let replacement_review = placement
+            .as_ref()
+            .and_then(|source| source.formal_review.clone());
         let fleet = placement.map(|source| source.policy);
         let frozen_policy = self.frozen_consultation_catalog(&run, &seat)?;
         let expected_rung = parse_catalogued_model_route(
@@ -35146,6 +36000,13 @@ impl ApplicationOperations for Services {
                 return Err(self.deny(ApiErrorCode::InvalidRequest,
                     "a materialization recovery profile must name exact catalogued governed aliases"));
             }
+            proposal_rungs.push(rung.clone());
+            if formal
+                && kontor_fleet::AllocationConstraints::formal_model_exclusion(&rung.model.0)
+                    .is_some()
+            {
+                continue;
+            }
             let recovery_provenance =
                 self.qualify_consultation_permissions(recovery_provenance.clone(), &rung)?;
             let launch_route = match self.freeze_launch_route(
@@ -35167,7 +36028,6 @@ impl ApplicationOperations for Services {
                 )
                 .map_err(|error| ApiError::from_runtime(state.realm_id(), &error))?;
             candidate_launch_routes.push((rung.clone(), launch_route));
-            proposal_rungs.push(rung.clone());
             let violates_diversity = !formal
                 && template.diversity
                     == kontor_core::consultation::DiversityRule::DistinctProviderPerSlot
@@ -35241,6 +36101,14 @@ impl ApplicationOperations for Services {
                 fleet.as_deref(),
             );
             proposals.retain(|candidate| candidates.contains(&candidate.rung));
+            let verified = formal_replacement_positions(
+                replacement_review
+                    .as_ref()
+                    .filter(|review| review.matches(&template, &run.definition_hash)),
+                &seat,
+                &proposals,
+                &candidate_launch_routes,
+            );
             let (eligibility, _) = quota_eligibility(
                 adapter.as_ref(),
                 &candidates,
@@ -35258,21 +36126,42 @@ impl ApplicationOperations for Services {
             let allocation = self.formal_committee_placement(
                 &run,
                 &template,
-                Some((&seat, &proposals, &eligibility)),
+                Some((&seat, &proposals, &eligibility, &verified)),
                 fleet.as_deref(),
                 false,
             )?;
-            let candidate = allocation
+            let index = allocation
                 .slots
                 .iter()
                 .find(|slot| slot.slot_id == seat.role_slot_id.as_str())
-                .and_then(|slot| slot.selected.clone())
+                .and_then(|slot| slot.selected_index)
                 .expect("a complete allocation selected the target");
+            let candidate = &proposals[index];
             recovery_profile_value["constraint_candidate"] = serde_json::json!(candidate);
             recovery_profile_value["constraint_policy_hash"] =
                 serde_json::json!(fleet.as_ref().map(|fleet| fleet.hash()));
+            if let Some(position) = &verified[index] {
+                let launch = candidate_launch_routes
+                    .iter()
+                    .find(|(rung, _)| rung == &candidate.rung)
+                    .ok_or_else(|| {
+                        self.deny(
+                            ApiErrorCode::PlacementBlocked,
+                            "host_route_snapshot_missing",
+                        )
+                    })?;
+                self.recovery_formal_review_receipt(
+                    &mut recovery_profile_value,
+                    position,
+                    &launch.1,
+                    &run,
+                    &seat,
+                    &intent,
+                    "reroute_unmaterialized_consultation_seat",
+                )?;
+            }
             recovery_profile_document = self.intent(&recovery_profile_value)?;
-            candidate.rung
+            candidate.rung.clone()
         } else {
             resolve_recovery_placement(
                 adapter.as_ref(),
@@ -35659,6 +36548,12 @@ impl ApplicationOperations for Services {
         }
         let (_, template) = self.committee_template(&run)?;
         let settlement = self.reconstruct_committee_settlement(&run, run.round)?;
+        if run.profile_id == kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID {
+            let fleet = self
+                .fleet_policy()
+                .map_err(|error| self.refuse_domain(&error))?;
+            self.formal_committee_placement(&run, &template, None, fleet.as_deref(), false)?;
+        }
         let outcome = settlement.outcome;
         let result = &settlement.result;
         let result_document = &settlement.result_document;
@@ -47201,6 +48096,7 @@ impl Services {
     /// The preview hash binds the bundle's identity — which is the three
     /// sources' exact hashes, the policy, the roster and the catalog pin — and
     /// the selected catalog revision.
+    #[cfg(test)]
     fn resolve_fleet_bundle(
         &self,
         orchestration: &str,
@@ -47211,6 +48107,26 @@ impl Services {
             crate::orchestration::ResolvedBundle,
             ContentHash,
             ContentHash,
+        ),
+        ApiError,
+    > {
+        let (bundle, hash, preview, _) =
+            self.resolve_fleet_bundle_context(orchestration, fleet, core_team, false)?;
+        Ok((bundle, hash, preview))
+    }
+
+    fn resolve_fleet_bundle_context(
+        &self,
+        orchestration: &str,
+        fleet: &str,
+        core_team: &str,
+        commit_review: bool,
+    ) -> Result<
+        (
+            crate::orchestration::ResolvedBundle,
+            ContentHash,
+            ContentHash,
+            Option<CanonicalDocument>,
         ),
         ApiError,
     > {
@@ -47227,12 +48143,37 @@ impl Services {
             self.purpose_source()?,
         )
         .map_err(|error| self.refuse_fleet_policy(&error))?;
+        let mut formal_review = None;
         if let Some(pack) = self
             .selected_config
             .as_ref()
             .and_then(|folder| folder.realm_pack.as_ref())
         {
-            resolved.manifest.sources.extend(pack.sources.clone());
+            for (name, hash) in &pack.sources {
+                if name == kontor_fleet_activation::FORMAL_REVIEW_SOURCE
+                    || resolved
+                        .manifest
+                        .sources
+                        .get(name)
+                        .is_some_and(|existing| existing != hash)
+                {
+                    return Err(
+                        self.refuse_fleet_policy(&crate::fleet::FleetError::Invalid {
+                            rule: "realm_pack_source_collision",
+                        }),
+                    );
+                }
+                resolved.manifest.sources.insert(name.clone(), hash.clone());
+            }
+            if commit_review {
+                formal_review = kontor_fleet_activation::commit_formal_review(
+                    &mut resolved.manifest,
+                    &resolved.policy,
+                    &pack.presets,
+                    &pack.sources,
+                )
+                .map_err(|error| self.refuse_fleet_policy(&error))?;
+            }
             resolved.manifest.operational_domain =
                 Some(kontor_fleet_activation::OperationalDomainPin {
                     source: pack.domain_source.clone(),
@@ -47296,7 +48237,12 @@ impl Services {
                 "content_hash": resolved.manifest.role_catalog.content_hash.as_str(),
             },
         }))?;
-        Ok((resolved, manifest.hash().clone(), preview_hash))
+        Ok((
+            resolved,
+            manifest.hash().clone(),
+            preview_hash,
+            formal_review,
+        ))
     }
 
     /// The preview hash one fleet policy's publication must name.
@@ -54099,6 +55045,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_bare_replacement_does_not_identify_either_of_two_occurrences() {
+        let yaml = format!(
+            "schema_version: 2
+domains:
+  one: {{provider: cursor, accounts: [cursor-secondary], model_prefix: example/}}
+  two: {{provider: cursor, accounts: [cursor-secondary], model_prefix: example/r}}
+models:
+  one: {{domain: one, id: example/review, vendor: first}}
+  two: {{domain: two, id: example/review, vendor: second}}
+chains:
+  review:
+    - [one]
+    - [two]
+bindings:
+  {FORMAL_KEY}/reviewer-a: review
+"
+        );
+        let fleet = policy_snapshot(&yaml);
+        let chain = fleet.resolve(&format!("{FORMAL_KEY}/reviewer-a")).unwrap();
+        assert_eq!(chain.routes.len(), 2);
+        let first = &chain.routes[0];
+        let second = &chain.routes[1];
+        assert_eq!(first.rung, second.rung);
+        assert_eq!(
+            (first.step, first.sub_step, first.vendor.as_str()),
+            (1, 1, "first")
+        );
+        assert_eq!(
+            (second.step, second.sub_step, second.vendor.as_str()),
+            (2, 1, "second")
+        );
+        let candidates = super::formal_committee_replacement_candidates(
+            kontor_fleet::INDEPENDENT_REVIEW_TEMPLATE_ID,
+            "reviewer-a",
+            std::slice::from_ref(&first.rung),
+            Some(&fleet),
+        );
+        assert_eq!((candidates[0].step, candidates[0].sub_step), (0, 0));
+    }
+
+    #[test]
+    fn formal_admission_cannot_claim_a_chain_position_with_another_profile_hash() {
+        let fleet = policy_snapshot(&shaped_formal_policy());
+        let template = formal_committee_template();
+        let eligibility = vec![kontor_fleet::Eligibility::default(); 3];
+        let mut candidates: Vec<_> = ["reviewer-a", "reviewer-b", "judge"]
+            .into_iter()
+            .map(|slot| bound_routes(&fleet, slot))
+            .collect();
+        assert!(
+            allocate_committee(&template, &candidates, &eligibility, Some(&fleet)).is_complete()
+        );
+        for route in &mut candidates[0] {
+            route.profile_hash = ContentHash::of(b"another policy");
+        }
+        let allocation = allocate_committee(&template, &candidates, &eligibility, Some(&fleet));
+        assert_eq!(
+            allocation.blocked,
+            Some(kontor_fleet::AllocationFailure::NoEligibleCandidate)
+        );
+        assert!(allocation.slots[0].considered.iter().all(|route| {
+            route.excluded == Some(kontor_fleet::AllocationExclusion::RungUnknown)
+        }));
+    }
     const FORMAL_KEY: &str = "committee/01991c00-0000-7000-8000-000000000001";
 
     /// The formal Committee's three chains as the 95037ece policy writes them,
