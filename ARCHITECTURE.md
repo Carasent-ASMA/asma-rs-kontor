@@ -11,7 +11,7 @@
 
 ## Purpose
 
-Kontor is a workflow for **autonomous delivery** and **trusted delivery**.
+Kontor is an organizational framework for **trusted autonomous delivery**.
 The human team sets the outcome, limits and decisions it reserves. The Kontor
 AI team plans, implements, verifies and corrects changes within that authority.
 The [constitution](_docs/PRINCIPLES.md#constitution) applies on both surfaces.
@@ -322,11 +322,19 @@ session content through the daemon so runtime credentials never reach clients.
 
 ### Persistent seats and workspaces
 
+The [Kontor AI team](_docs/GLOSSARY.md#roles-seats-and-personas) is an
+enduring part of Kontor. Its hierarchy organizes scopes of work. A
+coordinator can assign a review within its mandate. That position gives
+it no power to decide the reviewer's findings or waive a failed gate.
+
 A pinned Team Definition JSON revision declares stable role-slot IDs,
 capabilities, hierarchy and native naming. One non-terminal native session
 may occupy a `(team_run_id, role_slot_id)` at a time. Admission is claimed
 atomically before the first native effect; replay and concurrent launch are
-refused. A replacement must cite and close the prior binding.
+refused. A replacement must cite and close the prior binding. A new
+definition can change the roster or hierarchy for future runs. An
+existing run keeps its revision until an authorized upgrade explicitly
+adopts another.
 
 For Paseo, one Jira epic maps to one project. Inside it: one **ECP** (Epic
 Control Plane) workspace holding the epic's persistent `LSA` and `TPM` seats;

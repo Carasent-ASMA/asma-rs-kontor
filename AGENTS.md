@@ -1,9 +1,10 @@
 # Kontor repository instructions
 
-Kontor is the workflow for durable, policy-governed work across AI-agent
-runtimes. `kontord` is its optional local-first control plane: daemon, store,
-API, MCP server, CLI and console. This repository is also the source of the
-Kontor workflow pack: the method, vocabulary and checks a project can adopt.
+Kontor is an organizational framework for trusted autonomous delivery.
+Its workflow spans AI-agent runtimes. The optional local-first control
+plane, `kontord`, includes the daemon, store, API, MCP server, CLI and
+console. This repository publishes the method, vocabulary and checks
+that projects can adopt through the Kontor workflow pack.
 
 ## Find the relevant guidance
 
@@ -73,7 +74,7 @@ without a private parent checkout.
 
 ## The workflow in brief
 
-Kontor is one workflow with two orchestration surfaces:
+Kontor uses one workflow with two orchestration surfaces:
 
 - **Paseo-direct** is the default: agents coordinate through the plan, the
   tracker, the project CLI and the runtime, without a daemon.

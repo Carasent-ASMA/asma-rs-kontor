@@ -2,7 +2,7 @@
 
 **Autonomous delivery. Trusted delivery.**
 
-Kontor is a workflow for delivering software with AI agents. **If you can describe what you want, you can start using Kontor.** The human team sets direction and supervises. The Kontor AI team handles the details within the limits you set.
+Kontor is an organizational framework for trusted autonomous delivery with AI agents. **If you can describe what you want, you can start using Kontor.** The human team sets the goal and the limits. The Kontor AI team takes responsibility for delivery within them.
 
 [Explore six conversations](_docs/operations/2026-12-16-21-29-runbook-adopt-kontor.md) · [Prepare Kontor for work](_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md) · [Try the interface](apps/kontor-prototype/README.md#run) · [Workflow](_docs/WORKFLOW.md) · [Architecture](ARCHITECTURE.md)
 
@@ -10,7 +10,7 @@ Kontor is a workflow for delivering software with AI agents. **If you can descri
 
 ## What we want to achieve
 
-Our goal is **trusted autonomous delivery** from the first idea through release and ongoing support. The [Kontor constitution](_docs/PRINCIPLES.md#constitution) sets out the obligations that stay in force as our tools and methods change.
+The Kontor AI team stays responsible from the first idea through release and ongoing support. As models improve, the [roles and hierarchy](_docs/WORKFLOW.md#2-roles-and-personas) can change. The [Kontor constitution](_docs/PRINCIPLES.md#constitution) protects the ability to challenge a decision even when one agent could do all the work.
 
 | Autonomous delivery | Trusted delivery |
 | --- | --- |

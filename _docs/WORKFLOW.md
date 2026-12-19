@@ -37,8 +37,8 @@ combination.
 
 ## 1. Words before rules
 
-- **Kontor** is the workflow: roles, seats, skills, naming, handoffs, reviews,
-  gates and completion rules.
+- **Kontor** is the [organizational framework](GLOSSARY.md#workflow-and-surfaces)
+  for trusted autonomous delivery. Its workflow applies on both surfaces.
 - **`kontord`** is the optional deterministic control plane: daemon, store,
   `/v1` API, MCP server, CLI and console.
 - **Paseo-direct** runs the workflow without a daemon. `kontord` unavailability
@@ -48,12 +48,24 @@ combination.
   and the tracker epic carries the `orchestration-kontor` label (legacy
   spellings accepted on read only, as above).
 
-In prose, write **Kontor** for the method, **Kontor-governed** for the surface,
-and **`kontord`** for the daemon. The shared value `kontor` appears in two plan
-fields; it is not a synonym for the daemon. See the glossary note on the
-[`kontor` value](GLOSSARY.md#the-kontor-value).
+In workflow instructions, write **Kontor** for the method,
+**Kontor-governed** for the surface and **`kontord`** for the daemon.
+The glossary explains the [two uses of `kontor` in a plan](GLOSSARY.md#the-kontor-value).
 
 ## 2. Roles and personas
+
+The [constitution](PRINCIPLES.md#constitution) protects organizational
+integrity as the [structure evolves](decisions/2026-12-19-14-03-decision-organizational-integrity.md#DEC-01).
+Keep three questions separate when arranging work.
+
+- **Authority.** Who may make each decision, and which choices has the human team reserved?
+- **Responsibility.** Who owns the outcome, including unresolved work across handoffs?
+- **Coordination.** Who brings the work together and arranges independent checks?
+
+One agent can investigate a question. A basic ticket can pair an
+implementer with independent QA. An epic can coordinate many such
+tickets. A simpler arrangement still has to meet every applicable
+[review requirement](#35-review-and-gates).
 
 Role codes are canonical. A persona is a label on a role slot, never a
 different source of authority.
@@ -349,6 +361,13 @@ properties:
 3. **Sealed findings.** Where a profile requires multiple reviewers, they record
    findings before seeing each other's; its judge aggregates by the declared
    rule after every required independent result is available.
+
+Give reviewers the original goal, constraints, exact revision and evidence.
+Preserve relevant facts, including failures. Leave each reviewer free to
+challenge the author's assumptions. For example, if a change promises to
+keep the last forecast visible offline, QA can restart an older phone
+without a connection, even if the author demonstrated a successful
+reconnect.
 
 PR merge acceptance follows the [PR-review profile](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/pr-review/SKILL.md):
 Simple/Medium use one independent reviewer; Complex uses two reviewers and a
