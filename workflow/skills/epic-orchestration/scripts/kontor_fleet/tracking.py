@@ -1,0 +1,423 @@
+"""Follow approved project configuration without moving an active checkout."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+
+class SelectionError(ValueError):
+    """The declared source or its installation could not be verified."""
+
+
+class FetchError(SelectionError):
+    """An upstream refresh could not be confirmed."""
+
+
+@contextmanager
+def selection_lock(selector: Path) -> Iterator[None]:
+    """Serialize explicit binding and automatic pointer changes."""
+    import fcntl
+
+    parent = selector.parent
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_selection(target: Path, path: Path) -> None:
+    """Persist one already validated absolute explicit selection."""
+
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        temporary = Path(staging) / target.name
+        temporary.write_text(f"{path}\n", encoding="utf-8")
+        temporary.chmod(0o600)
+        os.replace(temporary, target)
+
+
+_MAX_AGE = 300
+
+
+def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
+    """Use the enrolled repository even inside another Git operation."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    try:
+        return subprocess.run(
+            ["git", "--no-replace-objects", "-C", repo, *args],
+            input=data,
+            capture_output=True,
+            env=env,
+            check=True,
+            timeout=35,
+        ).stdout
+    except subprocess.SubprocessError as exc:
+        error = FetchError if args[0] == "fetch" else SelectionError
+        raise error(f"project {args[0]} failed in {repo}") from exc
+
+
+def _origin(repo: Path) -> str:
+    """Pin the effective remote without storing connection strings."""
+    url = _git(repo, "remote", "get-url", "origin").strip()
+    return hashlib.sha256(url).hexdigest()
+
+
+def _blobs(repo: Path, tree: str) -> dict[Path, bytes]:
+    """Read only regular files, by object ID. Never run checkout filters."""
+    entries = _git(repo, "ls-tree", "-rz", tree).split(b"\0")[:-1]
+    files: dict[Path, bytes] = {}
+    for entry in entries:
+        header, name = entry.split(b"\t", 1)
+        mode, kind, oid = header.split()
+        path = Path(name.decode())
+        if (
+            mode != b"100644"
+            or kind != b"blob"
+            or path.is_absolute()
+            or ".." in path.parts
+            or path in files
+            or path.name == "host.yml"
+        ):
+            raise SelectionError("unsupported entry in master config")
+        files[path] = oid
+    if not files:
+        raise SelectionError("empty master config")
+    batch = b"".join(oid + b"\n" for oid in files.values())
+    raw = _git(repo, "cat-file", "--batch", data=batch)
+    for path, oid in files.items():
+        header, raw = raw.split(b"\n", 1)
+        found, kind, size = header.split()
+        length = int(size)
+        if found != oid or kind != b"blob" or raw[length : length + 1] != b"\n":
+            raise SelectionError("invalid master config blob")
+        files[path], raw = raw[:length], raw[length + 1 :]
+    return files
+
+
+def _save(path: Path, value: dict[str, object]) -> None:
+    """Replace a private local record after all validation succeeds."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        draft = Path(tmp) / path.name
+        draft.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        draft.chmod(0o600)
+        os.replace(draft, path)
+
+
+def _profile(root: Path) -> dict[str, str]:
+    """Load only a private enrollment created by the machine owner."""
+    path = root / "follow.json"
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise SelectionError("unsafe master binding")
+    value = json.loads(path.read_bytes())
+    if (
+        not isinstance(value, dict)
+        or not {"repo", "origin", "project", "revision", "checked"} <= value.keys()
+        or not all(isinstance(v, str) for v in value.values())
+        or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value["revision"])
+        or (
+            "realm_id" in value
+            and not {"targets", "state_root", "kontor"} <= value.keys()
+        )
+    ):
+        raise SelectionError("invalid master binding")
+    return value
+
+
+@dataclass(frozen=True)
+class Tracker:
+    """Track an approved branch. Applications supply their project validation."""
+
+    selector: Path
+    project_key: Callable[[Path], str]
+    fleet_path: Callable[[Path], Path]
+    branch: str
+
+    @property
+    def ref(self) -> str:
+        """The locally fetched approved branch."""
+        return "refs/remotes/origin/" + self.branch
+
+    def _tip(self, repo: Path) -> str:
+        """Read the commit Git currently tracks as merged upstream."""
+        return (
+            _git(repo, "rev-parse", "--verify", self.ref + "^{commit}").decode().strip()
+        )
+
+    def _snapshot(self, repo: Path, revision: str, root: Path, project: str) -> Path:
+        """Keep validated config trees by content, including all prior versions."""
+        tree = (
+            _git(repo, "rev-parse", "--verify", revision + ":config").decode().strip()
+        )
+        dest = root / tree
+        files = _blobs(repo, tree)
+        if not dest.exists():
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                draft = Path(tmp) / "config"
+                for name, data in files.items():
+                    file = draft / name
+                    file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    file.write_bytes(data)
+                    file.chmod(0o400)
+                if self.project_key(draft) != project:
+                    raise SelectionError("upstream project mismatch")
+                draft.rename(dest)
+        if dest.is_symlink() or not dest.is_dir():
+            raise SelectionError("invalid snapshot directory")
+        entries = list(dest.rglob("*"))
+        if any(f.is_symlink() or not (f.is_dir() or f.is_file()) for f in entries):
+            raise SelectionError("unsafe upstream snapshot")
+        observed = {f.relative_to(dest): f.read_bytes() for f in entries if f.is_file()}
+        if observed != files:
+            raise SelectionError(f"modified upstream snapshot preserved at {dest}")
+
+        if self.project_key(dest) != project:
+            raise SelectionError("upstream project mismatch")
+        return dest
+
+    def _root(self) -> Path:
+        """Keep the follower next to the machine selector."""
+        return self.selector.parent.resolve() / "releases"
+
+    def _check_root(self, root: Path) -> None:
+        """Refuse unsafe state locations, including linked directories."""
+        info = root.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or self.selector.is_symlink()
+        ):
+            raise SelectionError("unsafe upstream installation")
+
+    def _update(self, root: Path, profile: dict[str, str], *, fetch: bool) -> Path:
+        """Publish a whole validated version at one atomic selection boundary."""
+        repo = Path(profile["repo"])
+        _git(repo, "check-ref-format", "refs/heads/" + self.branch)
+        if profile.get("branch") != self.branch:
+            raise SelectionError("enrolled release branch changed")
+        if not repo.is_absolute() or repo.resolve(strict=True) != repo:
+            raise SelectionError("upstream repository moved")
+        if _origin(repo) != profile["origin"]:
+            raise SelectionError("upstream origin changed")
+        if not fetch and self._tip(repo) != profile.get("revision"):
+            fetch = True
+        if fetch:
+            _git(
+                repo,
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-write-fetch-head",
+                "origin",
+                "refs/heads/" + self.branch + ":" + self.ref,
+            )
+        tip = self._tip(repo)
+        before = profile.get("revision")
+        if before and before != tip:
+            _git(repo, "merge-base", "--is-ancestor", before, tip)
+        dest = self._snapshot(repo, tip, root, profile["project"])
+        if self._tip(repo) != tip or _origin(repo) != profile["origin"]:
+            raise SelectionError("upstream moved during selection")
+        if fetch:
+            profile["checked"] = str(time.time())
+        profile["revision"] = tip
+        if fetch:
+            _save(root / "follow.json", dict(profile))
+        selection = self.selector
+        if not selection.exists() or selection.read_text().strip() != str(dest):
+            write_selection(self.selector, dest)
+        return dest
+
+    def _check_target(self, target: Path, root: Path, repo: Path, project: str) -> None:
+        """Only independent installation folders may be updated in place."""
+        if (
+            target.resolve(strict=True) != target
+            or target.is_relative_to(root)
+            or target.is_relative_to(repo)
+            or self.project_key(target) != project
+        ):
+            raise SelectionError("invalid replica target")
+        for parent in (target, *target.parents):
+            if (parent / ".git").exists():
+                if _git(target, "ls-files", "--", "orchestration"):
+                    raise SelectionError("tracked checkout cannot be a fleet replica")
+                break
+
+    def consumer_fleet_dir(self, config_dir: Path) -> Path:
+        """A registered installation consumes fleet files from the same snapshot."""
+        root = self._root()
+        if not (root / "follow.json").is_file():
+            return config_dir
+        self._check_root(root)
+        profile = _profile(root)
+        if profile.get("consumer") != str(config_dir.resolve()):
+            return config_dir
+        saved = Path(self.selector.read_text().strip())
+        if saved.parent != root:
+            raise SelectionError("enrolled consumer lost upstream selection")
+        selected = self.refresh(saved)
+        if self.project_key(selected) != self.project_key(config_dir):
+            raise SelectionError("consumer project mismatch")
+        return selected
+
+    def follow(self, repo: Path, selected: Path, **replicas: str) -> Path:
+        """Enroll one owner-selected project. No worktree is switched or pulled."""
+        repo = repo.resolve(strict=True)
+        root = self._root()
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._check_root(root)
+        with selection_lock(self.selector):
+            project = self.project_key(selected)
+            for name in json.loads(replicas.get("targets", "[]")):
+                self._check_target(Path(name), root, repo, project)
+            if (
+                "consumer" in replicas
+                and self.project_key(Path(replicas["consumer"])) != project
+            ):
+                raise SelectionError("consumer project mismatch")
+            return self._update(
+                root,
+                dict(
+                    repo=str(repo),
+                    origin=_origin(repo),
+                    project=project,
+                    branch=self.branch,
+                    **replicas,
+                ),
+                fetch=True,
+            )
+
+    def refresh(self, selected: Path, *, force: bool = False) -> Path:
+        """Only automatic selections follow upstream. A local selection stays local."""
+        root = self._root()
+        if selected.parent != root:
+            return selected
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", selected.name):
+            raise SelectionError("invalid upstream snapshot name")
+        self._check_root(root)
+        with selection_lock(self.selector):
+            saved = Path(self.selector.read_text().strip())
+            if saved.parent != root or not re.fullmatch(
+                r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved.name
+            ):
+                raise SelectionError("machine selection changed")
+            profile = _profile(root)
+            age = time.time() - float(profile["checked"])
+            fetch = force or not 0 <= age < _MAX_AGE
+            try:
+                return self._update(root, profile, fetch=fetch)
+            except FetchError:
+                if force:
+                    raise
+                # A read during a network outage may retain the last verified pin.
+                # New assignments and explicit sync require fresh upstream evidence.
+                previous = self._snapshot(
+                    Path(profile["repo"]), profile["revision"], root, profile["project"]
+                )
+                if previous != saved:
+                    raise
+                _save(
+                    root / "refresh-held.json",
+                    {"revision": profile["revision"], "observed": time.time()},
+                )
+                return previous
+
+    def selection_report(self, selected: Path, automatic: bool) -> dict[str, object]:
+        """Expose the effective selection without copying any host secrets."""
+
+        fleet = self.fleet_path(selected)
+        result: dict[str, object] = {
+            "config_dir": str(selected),
+            "policy_hash": hashlib.sha256(fleet.read_bytes()).hexdigest(),
+            "source": "saved" if automatic else "override",
+        }
+        if automatic and selected.parent == self._root():
+            profile = _profile(self._root())
+            if Path(self.selector.read_text().strip()) != selected:
+                raise SelectionError("selection advanced during handoff")
+            result.update(
+                source="origin/" + self.branch,
+                revision=profile["revision"],
+                checked=float(profile["checked"]),
+            )
+        return result
+
+    def sync_replicas(self, selected: Path) -> dict[str, object]:
+        """Propagate only the five enrolled fleet files at the release boundary."""
+        import yaml
+        from .release import reconcile
+
+        root = self._root()
+        self._check_root(root)
+        with selection_lock(self.selector):
+            if (
+                selected.parent != root
+                or Path(self.selector.read_text().strip()) != selected
+            ):
+                raise SelectionError("upstream selection changed before release")
+            profile = _profile(root)
+            targets = [Path(p) for p in json.loads(profile.get("targets", "[]"))]
+            if not targets:
+                return {"status": "not_enrolled"}
+            repo = Path(profile["repo"])
+            if (
+                _origin(repo) != profile["origin"]
+                or self._tip(repo) != profile["revision"]
+            ):
+                raise SelectionError("upstream changed before release")
+            for target in targets:
+                self._check_target(target, root, repo, profile["project"])
+            digest = str(self.selection_report(selected, True)["policy_hash"])
+            try:
+                result = reconcile(
+                    repo,
+                    targets,
+                    True,
+                    merged_source=True,
+                    expected_revision=profile["revision"],
+                    expected_project=profile["project"],
+                    branch=self.branch,
+                )
+                if "realm_id" in profile:
+                    from .replica import replicate
+
+                    result["realm"] = replicate(
+                        targets[0],
+                        Path(profile["state_root"]),
+                        profile["realm_id"],
+                        digest,
+                        authorized=True,
+                        kontor=Path(profile["kontor"]),
+                        receipt_dir=root / "receipts",
+                    )
+            except (
+                OSError,
+                ValueError,
+                subprocess.SubprocessError,
+                yaml.YAMLError,
+            ) as exc:
+                result = {"status": "held", "reason": str(exc)}
+            _save(root / "last-release.json", dict(result))
+            return result

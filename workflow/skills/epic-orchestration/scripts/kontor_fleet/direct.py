@@ -1,0 +1,401 @@
+"""Propose one new Paseo-direct assignment using the selected project's fleet.
+
+Kontor owns binding resolution, chain order and eligibility. Paseo supplies live
+catalog evidence only. No launch, permission, quota or spend grant is inferred.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PureWindowsPath
+from typing import cast
+
+import yaml
+
+Document = dict[str, object]
+Route = tuple[str, str, str | None]
+MAX_AGE = 60
+
+
+class DirectRouteError(ValueError):
+    """A verified direct placement proposal could not be made."""
+
+
+@dataclass(frozen=True)
+class _Evidence:
+    """One catalog read, bound to the exact assignment and policy."""
+
+    binding: str
+    digest: str
+    observed_at: datetime
+    routes: dict[Route, tuple[str, str]]
+    unavailable: set[str]
+    excluded: set[str]
+
+    def validity(self) -> dict[str, str]:
+        """Kontor timestamps are canonical UTC with second precision."""
+        return {
+            "observed_at": self.observed_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "valid_until": (self.observed_at + timedelta(seconds=MAX_AGE)).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+        }
+
+
+def _mapping(value: object) -> Document:
+    if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
+        raise DirectRouteError("Expected a named route or configuration mapping.")
+    return cast(Document, value)
+
+
+def _name(value: object) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.:-]*", value
+    ):
+        raise DirectRouteError("Invalid route identifier.")
+    return value
+
+
+def _names(value: object) -> set[str]:
+    if not isinstance(value, (list, tuple)):
+        raise DirectRouteError("Missing route identifiers.")
+    names = {_name(item) for item in value}
+    if len(names) != len(value):
+        raise DirectRouteError("Ambiguous route identifiers.")
+    return names
+
+
+def _unique(pairs: list[tuple[str, object]]) -> Document:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise DirectRouteError("CLI returned duplicate fields.")
+    return result
+
+
+def _query(command: list[str], payload: Document | None = None) -> object:
+    """Never expose arbitrary process output, including stderr on failures."""
+    try:
+        result = subprocess.run(
+            command,
+            input=json.dumps(payload) if payload else None,
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+            timeout=15,
+        )
+        document: object = json.loads(result.stdout, object_pairs_hook=_unique)
+        if result.returncode == 0:
+            return document
+        if payload and isinstance(document, dict) and document.get("status") == 409:
+            return document
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    raise DirectRouteError(f"{command[0]} did not return a successful JSON response.")
+
+
+def _index(value: object, key: str) -> dict[str, Document]:
+    if not isinstance(value, list):
+        raise DirectRouteError("Expected a native catalog list.")
+    index: dict[str, Document] = {}
+    for item in value:
+        row = _mapping(item)
+        name = row.get(key)
+        if not isinstance(name, str) or not name.strip() or name in index:
+            raise DirectRouteError("Missing or ambiguous native catalog identity.")
+        index[name] = row
+    return index
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """Reject conflicting mapping entries before selecting any route."""
+
+    def construct_mapping(
+        self, node: yaml.nodes.MappingNode, deep: bool = False
+    ) -> dict[object, object]:
+        keys: set[object] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if key in keys:
+                raise DirectRouteError("Duplicate configuration key.")
+            keys.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _reference(root: Path, value: object) -> Path:
+    """Resolve existing YAML files relative to the explicitly selected folder."""
+    if not isinstance(value, str) or not value.strip():
+        raise DirectRouteError("Missing project YAML reference.")
+    relative = Path(value)
+    if (
+        relative.is_absolute()
+        or PureWindowsPath(value).drive
+        or "\\" in value
+        or ".." in relative.parts
+        or relative.suffix not in {".yml", ".yaml"}
+    ):
+        raise DirectRouteError("Expected a project-relative YAML reference.")
+    resolved = (root / relative).resolve(strict=True)
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        raise DirectRouteError("Expected a contained project YAML file.")
+    return resolved
+
+
+def _sources(config_dir: Path, host_file: Path) -> tuple[Path, bytes, bytes, bytes]:
+    """Re-read the project selector and both documents for every proposal."""
+    root = config_dir.resolve(strict=True)
+    entry = _reference(root, "orchestration/orchestration.yml").read_bytes()
+    selector = _mapping(yaml.load(entry, Loader=_UniqueKeyLoader))
+    project = _mapping(selector.get("project"))
+    reference = selector.get("fleet")
+    if selector.get("schema_version") != 1 or project.get("fleet") != reference:
+        raise DirectRouteError("Project and bundle fleet references must agree.")
+    policy = _reference(root, reference)
+    if host_file.is_symlink() or not host_file.is_file():
+        raise DirectRouteError("Select a regular host configuration file.")
+    return policy, entry, policy.read_bytes(), host_file.read_bytes()
+
+
+def _supported(model: Document, host: Document, row: Document) -> set[str | None]:
+    """Intersect declared, host and native efforts, including no-effort models."""
+    if not row or not isinstance(row.get("thinkingOptionIds"), list):
+        return set()
+    options = _names(row["thinkingOptionIds"])
+    declared = _names(model.get("efforts", []))
+    if (
+        not declared
+        and not options
+        and row.get("thinkingOptions") == "none"
+        and "defaultThinkingOptionId" in row
+        and row["defaultThinkingOptionId"] is None
+    ):
+        return {None}
+    if "efforts" in host:
+        options &= _names(host["efforts"])
+    return set(declared & options)
+
+
+def _live_models(alias: str, providers: dict[str, Document]) -> dict[str, Document]:
+    provider = providers.get(alias, {})
+    if provider.get("status") != "available" or provider.get("enabled") != "Enabled":
+        return {}
+    try:
+        return _index(_query(["paseo", "provider", "models", alias, "--json"]), "id")
+    except DirectRouteError:
+        # An unreadable catalog disqualifies this native account for this proposal.
+        return {}
+
+
+def _routes(
+    policy: Document, host: Document, unavailable: set[str], excluded: set[str]
+) -> dict[Route, tuple[str, str]]:
+    """Join only same-provider, exact-model host routes to the live catalog."""
+    accounts = _mapping(host.get("provider_accounts"))
+    routes = _mapping(host.get("routes"))
+    domains = _mapping(policy.get("domains"))
+    models = _mapping(policy.get("models"))
+    disabled = _mapping(policy.get("unavailable", {}))
+    unavailable.update(_names(disabled.get("accounts", [])))
+    disabled_domains = _names(disabled.get("domains", []))
+    providers = _index(_query(["paseo", "provider", "ls", "--json"]), "provider")
+    catalogs: dict[str, dict[str, Document]] = {}
+    observed: dict[Route, tuple[str, str]] = {}
+    for symbol, raw in models.items():
+        model = _mapping(raw)
+        domain = _name(model.get("domain"))
+        definition = _mapping(domains.get(domain))
+        vendor = _name(model.get("vendor"))
+        if vendor in excluded or domain in disabled_domains:
+            continue
+        eligible = _names(definition.get("accounts")) & _names(routes.get(domain, []))
+        for slot in sorted(eligible - unavailable):
+            route = _mapping(accounts.get(slot))
+            identity = _mapping(route.get("serves")).get(symbol)
+            if (
+                not isinstance(identity, str)
+                or not identity
+                or identity != model.get("id")
+                or route.get("provider") != _name(definition.get("provider"))
+                or route.get("qualification") is not None
+            ):
+                continue
+            alias = _name(route.get("native_alias"))
+            if alias not in catalogs:
+                catalogs[alias] = _live_models(alias, providers)
+            efforts = _supported(model, route, catalogs[alias].get(identity, {}))
+            for effort in sorted(efforts, key=str):
+                key = slot, identity, effort
+                if key in observed:
+                    raise DirectRouteError("Ambiguous host model binding.")
+                observed[key] = alias, vendor
+    for item in domains.values():
+        unavailable.update(
+            _names(_mapping(item).get("accounts")) - {key[0] for key in observed}
+        )
+    return observed
+
+
+def _health(evidence: _Evidence) -> Document:
+    """Supply fresh capability observations without claiming a permission mode."""
+    stamp = evidence.validity()["observed_at"]
+    observations = [
+        {
+            "account": account,
+            "model": model,
+            **({"effort": effort} if effort is not None else {}),
+            "state": "available",
+            "observed_at": stamp,
+            "revision": f"{account}@{stamp}",
+        }
+        for account, model, effort in evidence.routes
+    ]
+    return {
+        "as_of": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "max_age_seconds": MAX_AGE,
+        "observations": observations,
+    }
+
+
+def _resolve(config_dir: Path, policy: bytes, evidence: _Evidence) -> Document:
+    """Only positively observed routes may be selected, even within one account."""
+    result = _mapping(
+        _query(
+            [
+                "kontor",
+                "--state-root",
+                str(config_dir.resolve()),
+                "--tier",
+                "operator",
+                "fleet-policy-resolve",
+                "--direct-policy",
+                "stdin",
+                "--binding-key",
+                evidence.binding,
+                "--unavailable-accounts",
+                json.dumps(sorted(evidence.unavailable)),
+                "--excluded-vendors",
+                json.dumps(sorted(evidence.excluded)),
+                "--route-health",
+                json.dumps(_health(evidence)),
+            ],
+            {"policy_yaml": policy.decode("utf-8"), "policy_sha256": evidence.digest},
+        )
+    )
+    if result.get("status") == 409:
+        raise DirectRouteError("No eligible route remains for the requested binding.")
+    if result.get("status") != 200:
+        raise DirectRouteError("Kontor refused the direct route proposal.")
+    body = _mapping(result.get("body"))
+    provenance = _mapping(body.get("provenance"))
+    if (
+        body.get("proposal_only") is not True
+        or body.get("native_actuation_authorized") is not False
+        or provenance.get("policy_hash") != evidence.digest
+        or provenance.get("binding_key") != evidence.binding
+        or body.get("selected_validity") != evidence.validity()
+    ):
+        raise DirectRouteError("Kontor returned an unverified direct proposal.")
+    return _mapping(body.get("selected"))
+
+
+def _proposal(selected: Document, evidence: _Evidence, host_hash: str) -> Document:
+    """Emit only allowlisted fields from the verified route and its receipt."""
+    rung = _mapping(selected.get("rung"))
+    account, model, effort = rung.get("provider"), rung.get("model"), rung.get("effort")
+    if (
+        not isinstance(account, str)
+        or not isinstance(model, str)
+        or (effort is not None and not isinstance(effort, str))
+    ):
+        raise DirectRouteError("Kontor returned an invalid selected route.")
+    match = evidence.routes.get((account, model, effort))
+    if (
+        not match
+        or account in evidence.unavailable
+        or selected.get("vendor", match[1]) != match[1]
+    ):
+        raise DirectRouteError("Selected route has no matching native evidence.")
+    alias, vendor = match
+    flags = {"proposal_only": True, "native_actuation_authorized": False}
+    provenance = {"binding_key": evidence.binding, "policy_hash": evidence.digest}
+    clean = {"provider": account, "model": model, "effort": effort}
+    body = {
+        **flags,
+        "provenance": provenance,
+        "selected": {"rung": clean, "vendor": vendor},
+        "selected_validity": evidence.validity(),
+    }
+    return {
+        **flags,
+        **provenance,
+        "host_hash": host_hash,
+        "account": account,
+        "provider": alias,
+        "model": model,
+        "effort": effort,
+        "unavailable_accounts": sorted(evidence.unavailable),
+        "excluded_vendors": sorted(evidence.excluded),
+        "receipt": {"status": 200, "body": body},
+    }
+
+
+def _documents(
+    policy_bytes: bytes, host_bytes: bytes, binding_key: str
+) -> tuple[Document, Document]:
+    policy = _mapping(yaml.load(policy_bytes, Loader=_UniqueKeyLoader))
+    host = _mapping(yaml.load(host_bytes, Loader=_UniqueKeyLoader))
+    if policy.get("schema_version") != 2 or host.get("schema_version") != 1:
+        raise DirectRouteError("Expected a schema 2 fleet and a schema 1 host.")
+    bindings = _mapping(policy.get("bindings"))
+    if not binding_key.startswith(("team/", "advisor/")) or binding_key not in bindings:
+        raise DirectRouteError("Select an existing team or advisor binding.")
+    return policy, host
+
+
+def resolve_direct(
+    config_dir: Path,
+    host_file: Path,
+    binding_key: str,
+    *,
+    unavailable_accounts: tuple[str, ...] = (),
+    excluded_vendors: tuple[str, ...] = (),
+) -> Document:
+    """Propose a live route for a new team/advisor assignment without dispatch."""
+    try:
+        source = _sources(config_dir, host_file)
+        _, _, policy_bytes, host_bytes = source
+        policy, host = _documents(policy_bytes, host_bytes, binding_key)
+        unavailable = _names(unavailable_accounts)
+        excluded = _names(excluded_vendors)
+        digest = hashlib.sha256(policy_bytes).hexdigest()
+        observed_at = datetime.now(timezone.utc).replace(microsecond=0)
+        routes = _routes(policy, host, unavailable, excluded)
+        if not routes:
+            raise DirectRouteError(
+                "No configured route has verified native capabilities."
+            )
+        evidence = _Evidence(
+            binding_key, digest, observed_at, routes, unavailable, excluded
+        )
+        selected = _resolve(config_dir, policy_bytes, evidence)
+        if _sources(config_dir, host_file) != source:
+            raise DirectRouteError("Selected fleet or host changed during resolution.")
+        age = (datetime.now(timezone.utc) - observed_at).total_seconds()
+        if not 0 <= age <= MAX_AGE:
+            raise DirectRouteError("Native evidence expired during resolution.")
+        return _proposal(selected, evidence, hashlib.sha256(host_bytes).hexdigest())
+    except DirectRouteError:
+        raise
+    except (
+        OSError,
+        yaml.YAMLError,
+        TypeError,
+        ValueError,
+    ):
+        raise DirectRouteError(
+            "Cannot verify the selected fleet or host configuration."
+        ) from None

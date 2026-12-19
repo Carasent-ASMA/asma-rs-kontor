@@ -27,6 +27,24 @@ owns provider, account route, model, effort, chain order and eligibility.
    for an unresolved choice reserved to them. Never invent a roster or chain
    from the runtime's model catalog to get past this requirement.
 
+## New Paseo-direct assignments
+
+When the project CLI supports master tracking, start each new team or advisor
+assignment with the saved project selection. Run
+`{{ project.cli.command }} fleet direct --binding-key KEY --host-file HOST`
+using the enrolled host mapping. Supply observed unavailable accounts and
+required vendor exclusions. The command refreshes the approved project
+revision and returns a proposal. Check its source, binding, validity window
+and any replica holds. A proposal grants no launch or review authority.
+
+Record the returned config directory and policy hash. Pass that directory
+as `KONTOR_CONFIG_DIR` to the assigned worker. Verify the native route before
+sending work. Keep the pin for continuations. A new independent assignment
+starts outside its predecessor's temporary environment. For work on a policy
+change or a plan with its own pin, use `--config-dir PATH` before `fleet`.
+Keep the machine default intact. Explicitly governed placements and formal
+reviews continue to use their own selected activation and authority.
+
 ## Resolve and verify every operation
 
 - Resolve the declared role's chain from that selected revision. Respect its
