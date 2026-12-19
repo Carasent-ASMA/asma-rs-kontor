@@ -310,13 +310,22 @@ class Dispatch(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "contributor"):
             d.dispatch(
-                self.root, self.host, BINDING, self.assignment, self.place, (), (), lambda *_: None
+                self.root,
+                self.host,
+                BINDING,
+                self.assignment,
+                self.place,
+                (),
+                (),
+                lambda *_: None,
             )
         self.assertFalse(self.agents)
 
     def test_existing_untagged_worker_blocks_new_placement(self):
         with patch.object(
-            d, "_rows", return_value=[dict(workspaceId="w", status="running", labels={})]
+            d,
+            "_rows",
+            return_value=[dict(workspaceId="w", status="running", labels={})],
         ):
             with self.assertRaisesRegex(ValueError, "existing seat"):
                 d._vacant(self.placement, "DEV", set())
@@ -328,7 +337,14 @@ class Dispatch(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "authority changed"):
             d.dispatch(
-                self.root, self.host, BINDING, self.assignment, self.place, (), ("excluded",), check
+                self.root,
+                self.host,
+                BINDING,
+                self.assignment,
+                self.place,
+                (),
+                ("excluded",),
+                check,
             )
         self.assertFalse(self.sends)
         self.assertEqual(len(self.agents), 1)
@@ -367,7 +383,9 @@ class ReadBudget(unittest.TestCase):
             with (
                 self.subTest(action=action),
                 patch.object(
-                    d.direct, "_query", side_effect=[d.direct.DirectRouteError("timeout"), []]
+                    d.direct,
+                    "_query",
+                    side_effect=[d.direct.DirectRouteError("timeout"), []],
                 ) as query,
             ):
                 if action in {"run", "send"}:
@@ -377,3 +395,275 @@ class ReadBudget(unittest.TestCase):
                 else:
                     self.assertEqual(d._paseo(action), [])
                     self.assertEqual(query.call_args.kwargs["timeout"], d.direct.MAX_AGE)
+
+
+class Supervised(unittest.TestCase):
+    """A separate process can reconcile the same remaining work after acceptance."""
+
+    setUp = Dispatch.setUp
+    deliver = Dispatch.deliver
+    resolve = Dispatch.resolve
+    guide = Dispatch.guide
+    paseo = Dispatch.paseo
+
+    def start(self):
+        self.reject = False
+        self.work = d._sha("")
+        self.session = "session"
+        self.pending = False
+        self.failure = "Connection reset by peer"
+        for key, fn in (
+            ("snapshot", lambda *args: ("checkout", self.work)),
+            (
+                "session",
+                lambda *args: (
+                    None if self.pending else self.session,
+                    2 if args[-1] == "probe" else 5 if args[-1] == "task" else 8,
+                ),
+            ),
+        ):
+            mock = patch.object(d.continuation, key, fn)
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.sent = []
+        self.drop = False
+
+        def send(identity, message):
+            if not self.sends:
+                return original(identity, message)
+            self.sent.append(message)
+            if self.drop == "before":
+                raise d.direct.DirectRouteError("ambiguous")
+            self.a["rows"].append(
+                dict(
+                    type="user_message",
+                    text=message,
+                    messageId="continue-" + str(len(self.sent)),
+                )
+            )
+            self.work = "fixed"
+            self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+            self.a["rows"].append(dict(type="assistant_message", text="Done.", messageId="reply"))
+            if self.drop:
+                raise d.direct.DirectRouteError("lost")
+
+        original = d._send
+        mock = patch.object(d, "_send", send)
+        mock.start()
+        self.addCleanup(mock.stop)
+        result = self.deliver(supervise=True)
+        self.assertEqual(result["status"], "accepted")
+        self.a = self.agents[-1]
+        self.work = "partial"
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "error"
+        self.a["rows"].extend(
+            [
+                dict(type="tool_call", name="Edit", status="completed", callId="write"),
+                dict(
+                    type="assistant_message",
+                    text="[System Error] " + self.failure,
+                ),
+            ]
+        )
+
+    def test_accepted_interruption_resumes_once_then_proves_new_work(self):
+        self.start()
+        self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
+        self.assertEqual(self.sent, [])
+        self.drop = "after"
+        r = self.deliver(supervise=True)
+        self.assertEqual((r["status"], r["message_id"]), ("reply_observed", "task"))
+        self.assertEqual(r["reply_hash"], d._sha("Done."))
+        self.assertTrue(r["worktree_changed"])
+        self.assertEqual(r["recovery"]["attempts"][0]["accepted_id"], "continue-1")
+        self.assertEqual(self.deliver(supervise=True), r)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn(PROMPT, self.sent[0])
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(len(self.agents), 1)
+
+    def test_unknown_send_stays_reserved_and_late_reply_settles(self):
+        self.start()
+        self.drop = "before"
+        for _ in range(2):
+            self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
+        self.assertEqual(len(self.sent), 1)
+        self.a["rows"].append(dict(type="user_message", text=self.sent[0], messageId="late"))
+        self.a["rows"].append(dict(type="assistant_message", text="ok", messageId="final"))
+        self.a["info"]["Status"] = "idle"
+        self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_repeated_interruption_without_progress_stops(self):
+        self.start()
+        self.deliver(supervise=True)
+        self.a["rows"].pop()
+        self.a["rows"].append(
+            dict(
+                type="assistant_message",
+                text="[System Error] " + self.failure,
+                messageId="failure2",
+            )
+        )
+        self.work = "partial"
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "error"
+        self.assertEqual(self.deliver(supervise=True)["status"], "no_progress")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_stop_permissions_live_tools_other_owner_and_changed_evidence_hold(self):
+        self.start()
+        for key, value in [("Status", "idle"), ("PendingPermissions", [{"id": "p"}])]:
+            with patch.dict(self.a["info"], {key: value}):
+                self.deliver(supervise=True)
+        for row, key, value in [
+            (-1, "text", "[System Error] Canceled"),
+            (-1, "text", "incomplete"),
+            (-2, "status", "running"),
+            (-2, "status", "failed"),
+        ]:
+            with patch.dict(self.a["rows"][row], {key: value}):
+                self.deliver(supervise=True)
+        self.pending = True
+        self.deliver(supervise=True)
+        self.pending = False
+        self.session = "different"
+        self.deliver(supervise=True)
+        self.session = "session"
+        self.a["rows"].insert(3, dict(type="user_message", text="pause", messageId="human"))
+        self.assertEqual(self.deliver(supervise=True)["status"], "later_input")
+        self.assertFalse(self.sent)
+
+    def test_expired_or_downgraded_assignment_never_continues(self):
+        self.start()
+        self.assertEqual(self.deliver()["status"], "interrupted")
+        self.place.write_text(json.dumps(dict(self.placement, expires_at="2001-01-01T00:00:00Z")))
+        self.assertEqual(self.deliver(supervise=True)["status"], "interrupted")
+        self.assertFalse(self.sent)
+
+    def test_delayed_native_readback_waits_without_a_second_send(self):
+        self.start()
+        self.drop = "before"
+        self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "running"
+
+        def advance(*_):
+            self.a["rows"].extend(
+                [
+                    dict(type="user_message", text=self.sent[0], messageId="late"),
+                    dict(type="assistant_message", text="done"),
+                ]
+            )
+            self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+            return True
+
+        with patch.object(d, "_wait_turn", side_effect=advance) as wait:
+            self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+            wait.assert_called_once()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_reserved_checkout_cannot_move_or_acquire_a_second_sender(self):
+        self.start()
+        project = d.guidance._config(self.root)[0]
+        stale = d._read_state(project, GOAL)
+        with patch.object(d.continuation, "snapshot", return_value=("new", "partial")):
+            self.assertEqual(self.deliver(supervise=True)["status"], "held")
+        self.assertFalse(self.sent)
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        with self.assertRaisesRegex(d.DispatchError, "Another coordinator"):
+            d._save(project, GOAL, stale, "resuming")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_exact_requested_checkpoint_requires_new_work(self):
+        marker = "KONTOR_CHECKPOINT " + GOAL
+        brief = TITLE + "\n" + marker
+        self.assignment.write_text(
+            json.dumps(dict(json.loads(self.assignment.read_text()), brief=brief))
+        )
+        with patch.dict(globals(), PROMPT=brief + "\n\nReturn evidence."):
+            self.start()
+            self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+            self.a["rows"][-1]["text"] = marker
+            self.assertEqual(self.deliver(observe=True)["status"], "checkpoint")
+            self.work = d._sha("")
+            self.assertEqual(self.deliver(supervise=True)["status"], "no_progress")
+            self.assertFalse(self.sent)
+            self.a["rows"][-1]["text"] = "Stop.\n\n---\n\n" + marker
+            self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+            self.assertFalse(self.sent)
+            self.a["rows"][-1]["text"] = "\n\n---\n\n" + marker
+            self.work = "progress"
+            self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+            self.assertEqual(len(self.sent), 1)
+
+
+class ContinuationEvidence(unittest.TestCase):
+    def test_real_git_snapshot_changes_and_refuses_foreign_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder).resolve()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", repo, *args]).decode().strip()
+
+            git("init", "-q", "-b", "test")
+            git(
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-qm",
+                "Base",
+            )
+            place = dict(cwd=str(repo), commit=git("rev-parse", "HEAD"))
+            anchor, empty = d.continuation.snapshot(place)
+            self.assertEqual(empty, d._sha(""))
+            source = repo / "work.py"
+            source.write_text("one")
+            first = d.continuation.snapshot(place)
+            source.write_text("two")
+            second = d.continuation.snapshot(place)
+            self.assertEqual(first[0], anchor)
+            self.assertNotEqual(first, second)
+            git("add", "--", "work.py")
+            self.assertNotEqual(second, d.continuation.snapshot(place))
+            self.assertEqual(source.read_text(), "two")
+            with self.assertRaises(ValueError):
+                d.continuation.snapshot(dict(place, commit="a" * 40))
+
+    def test_crash_requires_started_input_and_corroborated_session(self):
+        place = dict(workspace_id="w", cwd="/tmp/repo")
+        attempt = dict(provider="codex", model="m", mode="auto", effort="xhigh")
+        crash = "Codex app-server exited with code 17 and signal null\nprovider crashed"
+        row = dict(type="assistant_message", text="[System Error] " + crash)
+        self.assertEqual(d.continuation.trigger({}, "error", [row]), "provider_exit")
+        evidence = dict(
+            **place,
+            **attempt,
+            session=d._sha("sess"),
+            input="msg",
+            started=True,
+            status="error",
+            seq=12,
+            error=d._sha(crash),
+            last=d._sha(row["text"]),
+        )
+        with patch.dict(os.environ, PASEO_HOST=""), patch.object(subprocess, "run") as run:
+
+            def session(**changes):
+                run.return_value.stdout = json.dumps(dict(evidence, **changes))
+                return d.continuation.session(
+                    place, dict(attempt, agent_id="id"), "error", row, "msg"
+                )
+
+            self.assertEqual(session(), (evidence["session"], 12))
+            for change in (
+                dict(started=False),
+                dict(error=None),
+                dict(input="later"),
+                dict(status="idle"),
+                dict(mode="read"),
+            ):
+                with self.assertRaises(ValueError):
+                    session(**change)

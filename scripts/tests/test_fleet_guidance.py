@@ -342,3 +342,17 @@ class GuidanceTests(unittest.TestCase):
         db.chmod(0o644)
         with self.assertRaises(guidance.GuidanceError):
             self.prepare("other")
+
+    def test_do_not_release_slot_while_continuation_is_unsettled(self):
+        pin = self.prepare("paused")
+        project = guidance._config(self.root)[0]
+        with guidance._history(project) as db:
+            db.execute("CREATE TABLE dispatch (goal TEXT PRIMARY KEY, body TEXT)")
+            db.execute(
+                "INSERT INTO dispatch VALUES ('paused', ?)", (json.dumps(dict(phase="resuming")),)
+            )
+        with self.assertRaisesRegex(guidance.GuidanceError, "reserved continuation"):
+            self.record(pin)
+        with guidance._history(project) as db:
+            db.execute("UPDATE dispatch SET body=?", (json.dumps(dict(phase="accepted")),))
+        self.assertTrue(self.record(pin)["recorded"])

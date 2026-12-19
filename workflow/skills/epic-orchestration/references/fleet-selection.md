@@ -140,6 +140,30 @@ renew the placement deadline. `interrupted`, `uncertain` and
 occupied until its outcome is recorded. Use the normal seat lifecycle for
 an existing occupant. No message or process status proves completion.
 
+Supervised dispatch (the project default) waits on the native turn until
+the original deadline. After a caller restart, repeat the command with
+the original inputs. It checks the existing reservation and timeline
+before considering a continuation. Use `--no-supervise` for an
+asynchronous handoff and `--observe` for readback alone. Older or
+unsupervised placements lack the initial session and checkout evidence
+and cannot acquire it retroactively.
+
+A confirmed transient disconnect or provider process exit can continue
+on the original seat. For a deliberate two-stage task, include the
+standalone line `KONTOR_CHECKPOINT GOAL_ID` with the actual goal ID in
+the brief and request that exact reply after saving partial work. A
+`checkpoint` is unfinished. One such continuation requires changed
+files. Repeated worktree evidence stops recovery with `no_progress`.
+
+The qualified local Paseo client must confirm the same provider
+session, started turn, empty queue and absence of pending permissions.
+The original route must still be eligible and the checkout, timeline
+and ownership must reconcile. A null recovery record means automatic
+continuation was unavailable at admission. A `resume_unconfirmed`
+reservation requires readback of the exact follow-up message. Never
+resend the assignment, infer success from an edited file or continue
+past an unknown tool effect.
+
 ### Return an independent observation
 
 The coordinator checks actual executor and verifier identities and
