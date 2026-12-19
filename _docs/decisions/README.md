@@ -1,4 +1,6 @@
-# Kontor decisions
+<a id="kontor-decisions"></a>
+
+# Kontor decision records and documentation index
 
 This directory records the decisions that govern the public Kontor repository
 and the Kontor workflow pack. It is not the decision log for a project that
