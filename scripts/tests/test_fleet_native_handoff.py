@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -17,21 +18,33 @@ from kontor_fleet import dispatch as d  # noqa: E402
 # discovery modules are fixtures. Only the installed pure handoff formatter is shared.
 CLIENT = r"""
 import fs from "node:fs";
-import {buildProviderSwitchHandoff} from "../../../formatter.js";
 const load=()=>JSON.parse(fs.readFileSync("page.json","utf8"));
 export function createHostClient(){
  return {
   connect:async()=>{},close:async()=>{},
-  getLastServerInfoMessage:()=>({serverId:"host",features:{providerSwitching:true}}),
+  getLastServerInfoMessage:()=>({serverId:load().host??"host",features:{
+    providerSwitching:true,agentMessageProvenance:true,agentMessageQueue:true
+  }}),
   fetchAgentTimeline:async()=>load().page,
   fetchAgent:async()=>({agent:load().agent}),
-  listAgentQueue:async()=>({held:false,items:load().queue}),
+  listAgentQueue:async()=>{
+    const {queue,held}=load();
+    fs.writeFileSync("queue-read","");
+    return {held:held??false,items:queue};
+  },
   listPlugins:async()=>load().plugin?[load().plugin]:[],
   invokePluginRpc:async(id,method,input)=>{
     if(id!=="zerosub" || method!=="zerosub.state" || JSON.stringify(input)!=="{}") throw Error();
     return load().pool;
   },
+  sendAgentMessage:async(id,text,options)=>{
+    const reserved=fs.existsSync("reserved");
+    fs.appendFileSync("requests",JSON.stringify({id,text,options,reserved})+"\n");
+    if(load().loseAck) throw Error("lost acknowledgement");
+    return {deliveryStatus:"queued",messageId:options.messageId,activeTurnBehavior:"queue"};
+  },
   switchAgentProvider:async(id,options)=>{
+    const {buildProviderSwitchHandoff}=await import("../../../formatter.js");
     const {page,agent}=load();
     const {summary,attachment}=buildProviderSwitchHandoff({rows:page.entries,hasOlder:false,
         fromProvider:agent.provider,toProvider:options.provider,agentTitle:agent.title,cwd:agent.cwd});
@@ -59,6 +72,24 @@ export const resolvePaseoHome=()=>".";
 export const readLocalCredentialForTarget=()=>undefined;
 export const isSameDaemonInstance=()=>true;
 """
+
+
+def fake_cli(test):
+    folder = tempfile.TemporaryDirectory()
+    test.addCleanup(folder.cleanup)
+    root = Path(folder.name).resolve()
+    env = patch.dict(os.environ, XDG_DATA_HOME=str(root), PASEO_HOST="")
+    env.start()
+    test.addCleanup(env.stop)
+    cli = root / "paseo/qualified-runtime/current/source/packages/cli"
+    for name, key, source in [("client", "node", CLIENT), ("server", "daemon-files", FILES)]:
+        module = cli / "node_modules/@getpaseo" / name
+        module.mkdir(parents=True)
+        (module / "package.json").write_text(
+            json.dumps({"type": "module", "exports": {"./" + key: "./fixture.js"}})
+        )
+        (module / "fixture.js").write_text(source)
+    return cli
 
 
 class QuotaNotices(unittest.TestCase):
@@ -95,6 +126,235 @@ class QuotaNotices(unittest.TestCase):
                 )
 
 
+@unittest.skipUnless(shutil.which("node"), "needs Node for the qualified client bridge")
+class NativeResume(unittest.TestCase):
+    def setUp(self):
+        self.cli = fake_cli(self)
+        os.environ.pop("PASEO_AGENT_ID", None)
+        self.place = dict(cwd="/work", workspace_id="workspace")
+        self.attempt = dict(
+            agent_id="agent",
+            accepted_id="original",
+            provider="codex",
+            model="source",
+            mode="auto-review",
+            effort="xhigh",
+        )
+        self.agent = dict(
+            id="agent",
+            title="Task",
+            provider="codex",
+            model="source",
+            status="idle",
+            currentModeId="auto-review",
+            effectiveThinkingOptionId="xhigh",
+            cwd="/work",
+            workspaceId="workspace",
+            pendingPermissions=[],
+            waitingOn=0,
+            persistence=dict(sessionId="session"),
+            runtimeInfo=dict(sessionId="session"),
+        )
+        self.rows = []
+        self.page = dict(
+            agentId="agent", epoch="generation", activeSegmentStartSeq=0, entries=self.rows
+        )
+        self.host = dict(agent=self.agent, page=self.page, queue=[])
+        self.add("started", "user_message", messageId="original", text="Finish the draft")
+        marker = "KONTOR_CHECKPOINT draft"
+        self.add("started", "assistant_message", text=marker)
+        self.session = d.guidance._hash(["host", "agent", "session", "generation", 0])
+        self.resume = dict(
+            id="62b5b1e1-ad2a-4479-98c8-999cb2eef45a",
+            session=self.session,
+            prior_input="original",
+            last=d._sha(marker),
+            error=None,
+            expiry=4102444800000,
+        )
+        self.text = d.continuation.instruction({"message_id": "original"}, "nonce")
+        self.record = dict(
+            resume=self.resume,
+            nonce="nonce",
+            seq=2,
+            prompt_hash=d._sha(self.text),
+            reason="checkpoint",
+        )
+        self.requests = self.cli / "requests"
+        self.reserved = self.cli / "reserved"
+
+    def add(self, turn, kind, **item):
+        seq = len(self.rows) + 1
+        self.rows.append(
+            dict(
+                provider="codex",
+                seqStart=seq,
+                seqEnd=seq,
+                turnId=turn,
+                item=dict(type=kind, **item),
+            )
+        )
+
+    def call(self, reserve=None):
+        (self.cli / "page.json").write_text(json.dumps(self.host))
+        return d.continuation.native_resume(
+            self.attempt, self.place, "Task", self.record, reserve=reserve
+        )
+
+    def reserve(self):
+        self.assertTrue((self.cli / "queue-read").exists())
+        self.assertFalse(self.requests.exists())
+        self.reserved.touch(exist_ok=False)
+
+    def assert_sent_once(self):
+        options = dict(messageId=self.resume["id"], activeTurnBehavior="queue")
+        if parent := os.environ.get("PASEO_AGENT_ID"):
+            options["sourceAgentId"] = parent
+        self.assertEqual(
+            [json.loads(line) for line in self.requests.read_text().splitlines()],
+            [dict(id="agent", text=self.text, options=options, reserved=True)],
+        )
+
+    def accepted(self):
+        self.add("continued", "user_message", messageId=self.resume["id"], text=self.text)
+        self.add("continued", "assistant_message", text="Completed")
+
+    def test_overlapping_projected_tools_preserve_input_and_reply_boundaries(self):
+        self.rows[-1].update(seqStart=6, seqEnd=6)
+        self.record["seq"] = 6
+        for start in (2, 3):
+            self.rows.insert(start - 1, dict(seqStart=start, seqEnd=start + 2, item={"type": "tool_call"}))
+        self.call(self.reserve)
+        self.assert_sent_once()
+
+    def test_final_read_after_gate_refuses_new_permission_without_sending(self):
+        def reserve():
+            self.reserve()
+            self.agent["pendingPermissions"] = [{"id": "new"}]
+            (self.cli / "page.json").write_text(json.dumps(self.host))
+
+        self.assertEqual(self.call(reserve), {"withheld": True})
+        self.assertTrue(self.reserved.exists())
+        self.assertFalse(self.requests.exists())
+
+    def test_lost_ack_reconciles_the_same_reserved_turn_after_expiry(self):
+        self.host["loseAck"] = True
+        self.assertEqual(self.call(self.reserve), {})
+        self.assert_sent_once()
+        with self.assertRaises(ValueError):
+            self.call()
+        self.resume["expiry"] = 1
+        self.accepted()
+        for _ in range(2):
+            self.assertEqual(
+                self.call(), dict(first=3, turn=d._sha("continued"), session=self.session)
+            )
+        self.assert_sent_once()
+
+    def test_transport_failure_uses_the_real_parent_and_preserves_the_input(self):
+        error = "Connection reset by peer"
+        self.agent.update(status="error", lastError=error)
+        last = "[System Error] " + error
+        self.rows[-1].update(turnId=None, item=dict(type="assistant_message", text=last))
+        self.resume.update(last=d._sha(last), error=d._sha(error))
+        self.record.update(reason="transport")
+        with patch.dict(self.agent, lastError="different failure"):
+            with self.assertRaises(ValueError):
+                self.call(self.reserve)
+            self.assertFalse(self.reserved.exists())
+            self.assertFalse(self.requests.exists())
+        with patch.dict(os.environ, PASEO_AGENT_ID="parent"):
+            self.assertEqual(self.call(self.reserve), {})
+            self.assert_sent_once()
+
+    def test_declined_reservation_sends_nothing(self):
+        def decline():
+            self.reserve()
+            raise ValueError("assignment changed")
+
+        with self.assertRaises(ValueError):
+            self.call(decline)
+        self.assertTrue(self.reserved.exists())
+        self.assertFalse(self.requests.exists())
+
+    def test_invalid_preflight_neither_reserves_nor_sends(self):
+        for target, change in (
+            (self.host, dict(queue=[dict(id="queued")])),
+            (self.host, dict(held=True)),
+            (self.host, dict(host="replaced")),
+            (self.page, dict(activeSegmentStartSeq=1)),
+            (self.page, dict(epoch="replaced")),
+            (self.page, dict(hasOlder=True)),
+            (self.agent, dict(title="Another task")),
+            (self.agent, dict(status="running")),
+            (self.agent, dict(pendingPermissions=[dict(id="permission")])),
+            (self.agent, dict(backgroundWork=dict(runningCount=1))),
+            (self.agent, dict(nextTurnPending=True)),
+            (self.agent, dict(activeTurn=dict(turnId="busy"))),
+            (self.agent, dict(runtimeInfo=dict(sessionId="changed"))),
+            (self.agent, dict(provider="claude")),
+            (self.resume, dict(expiry=1)),
+            (self.resume, dict(id="invalid")),
+            (self.resume, dict(prior_input="other")),
+            (self.record, dict(prompt_hash=d._sha("foreign"))),
+            (self.rows[0], dict(turnId=None)),
+            (self.rows[0], dict(provider="other")),
+            (self.rows[1], dict(turnId=None)),
+            (self.rows[1], dict(turnId="unrelated")),
+            (self.rows[1], dict(provider="other")),
+        ):
+            with self.subTest(change=change), patch.dict(target, change):
+                with self.assertRaises(ValueError):
+                    self.call(self.reserve)
+                self.assertFalse(self.reserved.exists())
+                self.assertFalse(self.requests.exists())
+        self.add("human", "user_message", messageId="stop", text="stop")
+        self.add("human", "assistant_message", text="Stopped")
+        with self.assertRaises(ValueError):
+            self.call(self.reserve)
+        self.assertFalse(self.reserved.exists())
+        self.assertFalse(self.requests.exists())
+
+    def test_unrelated_or_rejected_input_cannot_prove_a_continuation(self):
+        self.accepted()
+        for target, change in (
+            (self.rows[2], dict(turnId=None)),
+            (self.rows[2], dict(provider="other")),
+            (self.rows[2], dict(seqStart=2)),
+            (self.rows[2], dict(seqStart=20)),
+            (self.rows[2], dict(rejected=True)),
+            (self.rows[0], dict(rejected=True)),
+            (self.rows[2], dict(seqEnd=4)),
+            (self.rows[3], dict(turnId=None)),
+            (self.rows[3], dict(turnId="")),
+            (self.rows[2]["item"], dict(messageId="foreign")),
+            (self.rows[2]["item"], dict(text="different continuation")),
+            (self.rows[1]["item"], dict(text="different checkpoint")),
+            (self.rows[1], dict(turnId=None)),
+            (self.rows[1], dict(turnId="unrelated")),
+            (self.rows[1], dict(provider="other")),
+            (self.rows[3], dict(provider="other")),
+            (self.rows[3], dict(turnId="foreign")),
+            (self.rows[0]["item"], dict(messageId="other")),
+            (self.page, dict(gap=True)),
+            (self.page, dict(agentId="other")),
+            (self.page, dict(activeSegmentStartSeq=3)),
+            (self.host, dict(queue=[dict(id=self.resume["id"])])),
+            (self.resume, dict(session=d._sha("other"))),
+            (self.record, dict(seq=1)),
+        ):
+            with self.subTest(change=change), patch.dict(target, change):
+                with self.assertRaises(ValueError):
+                    self.call()
+        with patch.dict(self.rows[2], turnId="started"), patch.dict(self.rows[3], turnId="started"):
+            with self.assertRaises(ValueError):
+                self.call()
+        self.accepted()
+        with self.assertRaises(ValueError):
+            self.call()
+        self.assertFalse(self.requests.exists())
+
+
 @unittest.skipUnless(
     os.environ.get("PASEO_HANDOFF_FORMATTER"), "needs the qualified Paseo formatter"
 )
@@ -106,20 +366,7 @@ class NativeHandoff(unittest.TestCase):
         self.exercise(True)
 
     def exercise(self, pooled):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        root = Path(folder.name).resolve()
-        env = patch.dict(os.environ, XDG_DATA_HOME=str(root), PASEO_HOST="")
-        env.start()
-        self.addCleanup(env.stop)
-        cli = root / "paseo/qualified-runtime/current/source/packages/cli"
-        for name, key, source in [("client", "node", CLIENT), ("server", "daemon-files", FILES)]:
-            module = cli / "node_modules/@getpaseo" / name
-            module.mkdir(parents=True)
-            (module / "package.json").write_text(
-                json.dumps({"type": "module", "exports": {"./" + key: "./fixture.js"}})
-            )
-            (module / "fixture.js").write_text(source)
+        cli = fake_cli(self)
         sdk = cli / "node_modules/@anthropic-ai/claude-agent-sdk"
         sdk.mkdir(parents=True)
         (sdk / "package.json").write_text(json.dumps({"type": "module", "exports": "./fixture.js"}))

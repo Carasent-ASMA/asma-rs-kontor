@@ -100,6 +100,7 @@ class Dispatch(unittest.TestCase):
             effort="high",
             policy_hash=DIGEST,
             host_hash=d._sha("host"),
+            receipt={"body": {"selected_validity": {"valid_until": self.placement["expires_at"]}}},
         )
 
     def guide(self, path, route, assignment):
@@ -428,7 +429,7 @@ class Supervised(unittest.TestCase):
     def start(self):
         self.reject = False
         self.work = d._sha("")
-        self.session = "session"
+        self.session = d._sha("session")
         self.pending = False
         self.failure = "Connection reset by peer"
         for key, fn in (
@@ -447,9 +448,20 @@ class Supervised(unittest.TestCase):
         self.sent = []
         self.drop = False
 
-        def send(identity, message):
-            if not self.sends:
-                return original(identity, message)
+        grace = patch.object(d, "_SWITCH_READBACK_SECONDS", 0)
+        grace.start()
+        self.addCleanup(grace.stop)
+
+        def send(attempt, place, title, record, *, reserve=None):
+            if reserve is None:
+                return dict(first=record["seq"] + 1, turn=DIGEST, session=self.session)
+            reserve()
+            self.reserved_id = record["resume"]["id"]
+            self.assertEqual(
+                d._read_state(d.guidance._config(self.root)[0], GOAL)["recovery"]["attempts"][-1],
+                record,
+            )
+            message = d.continuation.instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
             self.sent.append(message)
             if self.drop == "before":
                 raise d.direct.DirectRouteError("ambiguous")
@@ -457,7 +469,7 @@ class Supervised(unittest.TestCase):
                 dict(
                     type="user_message",
                     text=message,
-                    messageId="continue-" + str(len(self.sent)),
+                    messageId=self.reserved_id,
                 )
             )
             self.work = "fixed"
@@ -466,8 +478,7 @@ class Supervised(unittest.TestCase):
             if self.drop:
                 raise d.direct.DirectRouteError("lost")
 
-        original = d._send
-        mock = patch.object(d, "_send", send)
+        mock = patch.object(d.continuation, "native_resume", send)
         mock.start()
         self.addCleanup(mock.stop)
         result = self.deliver(supervise=True)
@@ -494,7 +505,7 @@ class Supervised(unittest.TestCase):
         self.assertEqual((r["status"], r["message_id"]), ("reply_observed", "task"))
         self.assertEqual(r["reply_hash"], d._sha("Done."))
         self.assertTrue(r["worktree_changed"])
-        self.assertEqual(r["recovery"]["attempts"][0]["accepted_id"], "continue-1")
+        self.assertEqual(r["recovery"]["attempts"][0]["accepted_id"], self.reserved_id)
         self.assertEqual(self.deliver(supervise=True), r)
         self.assertEqual(len(self.sent), 1)
         self.assertNotIn(PROMPT, self.sent[0])
@@ -573,7 +584,7 @@ class Supervised(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
         self.assertEqual(len(self.sent), 1)
-        self.a["rows"].append(dict(type="user_message", text=self.sent[0], messageId="late"))
+        self.a["rows"].append(dict(type="user_message", text=self.sent[0], messageId=self.reserved_id))
         self.a["rows"].append(dict(type="assistant_message", text="ok", messageId="final"))
         self.a["info"]["Status"] = "idle"
         self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
@@ -613,7 +624,7 @@ class Supervised(unittest.TestCase):
         self.pending = False
         self.session = "different"
         self.deliver(supervise=True)
-        self.session = "session"
+        self.session = d._sha("session")
         self.a["rows"].insert(3, dict(type="user_message", text="pause", messageId="human"))
         self.assertEqual(self.deliver(supervise=True)["status"], "later_input")
         self.assertFalse(self.sent)
@@ -634,7 +645,7 @@ class Supervised(unittest.TestCase):
         def advance(*_):
             self.a["rows"].extend(
                 [
-                    dict(type="user_message", text=self.sent[0], messageId="late"),
+                    dict(type="user_message", text=self.sent[0], messageId=self.reserved_id),
                     dict(type="assistant_message", text="done"),
                 ]
             )
@@ -644,6 +655,73 @@ class Supervised(unittest.TestCase):
         with patch.object(d, "_wait_turn", side_effect=advance) as wait:
             self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
             wait.assert_called_once()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_matching_text_with_unreserved_id_or_missing_native_turn_never_settles(self):
+        self.start()
+        self.drop = "before"
+        self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
+        item = dict(type="user_message", text=self.sent[0], messageId="foreign")
+        self.a["rows"].extend([item, dict(type="assistant_message", text="ok")])
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+        self.assertEqual(self.deliver(supervise=True)["status"], "later_input")
+        item["messageId"] = self.reserved_id
+        with patch.object(d.continuation, "native_resume", side_effect=ValueError("no turn")):
+            self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
+        self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_after_acceptance_a_replaced_native_turn_cannot_verify_the_reply(self):
+        self.start()
+        result = self.deliver(supervise=True)
+        record = result["recovery"]["attempts"][0]
+        changed = dict(record["resume"]["admission"], turn=d._sha("other"))
+        with patch.object(d.continuation, "native_resume", return_value=changed):
+            self.assertEqual(self.deliver(observe=True)["status"], "resume_unconfirmed")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.deliver(observe=True), result)
+
+    def test_explicit_pre_call_refusal_is_not_an_ambiguous_issue(self):
+        self.start()
+
+        def refuse(*args, reserve):
+            reserve()
+            return {"withheld": True}
+
+        with patch.object(d.continuation, "native_resume", side_effect=refuse):
+            result = self.deliver(supervise=True)
+        self.assertEqual(result["reason"], "changed_before_send")
+        self.assertEqual(result["recovery"]["attempts"], [])
+        self.assertFalse(self.sent)
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_client_failure_before_native_gate_allows_recheck_without_reservation(self):
+        self.start()
+        with patch.object(d.continuation, "native_resume", side_effect=ValueError("offline")):
+            with self.assertRaises(ValueError):
+                self.deliver(supervise=True)
+        state = d._read_state(d.guidance._config(self.root)[0], GOAL)
+        self.assertEqual((state["phase"], state["recovery"]["attempts"]), ("checking", []))
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_legacy_reservation_still_correlates_by_unique_prompt(self):
+        self.start()
+        self.drop = "before"
+        result = self.deliver(supervise=True)
+        previous = result["recovery"]["attempts"][-1]
+        previous.pop("resume")
+        previous["nonce"] = "0" * 32
+        text = d.continuation.instruction(result, previous["nonce"])
+        previous["prompt_hash"] = d._sha(text)
+        d._save(d.guidance._config(self.root)[0], GOAL, result, "resuming")
+        self.a["rows"].extend([
+            dict(type="user_message", text=text, messageId="original"),
+            dict(type="assistant_message", text="done"),
+        ])
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
         self.assertEqual(len(self.sent), 1)
 
     def test_reserved_checkout_cannot_move_or_acquire_a_second_sender(self):
@@ -1203,19 +1281,24 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.start()
         self.a["rows"][-1]["text"] = "[System Error] Connection reset by peer"
 
-        def refuse(agent, message):
+        def refuse(attempt, place, title, record, *, reserve=None):
+            if reserve is None:
+                return dict(first=record["seq"] + 1, turn=DIGEST, session=self.session)
+            reserve()
+            message = d.continuation.instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
+            self.retry = record["resume"]["id"]
             self.a["rows"].extend(
                 [
-                    dict(type="user_message", text=message, messageId="retry"),
+                    dict(type="user_message", text=message, messageId=self.retry),
                     dict(type="assistant_message", text="[System Error] Quota exceeded"),
                 ]
             )
 
         def session(*args):
-            return self.session, {"task": 5, "retry": 8}.get(args[-1], 12)
+            return self.session, {"task": 5, getattr(self, "retry", None): 8}.get(args[-1], 12)
 
         with (
-            patch.object(d, "_send", side_effect=refuse),
+            patch.object(d.continuation, "native_resume", side_effect=refuse),
             patch.object(d.continuation, "session", side_effect=session),
         ):
             result = self.deliver(supervise=True)

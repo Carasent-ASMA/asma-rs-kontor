@@ -6,8 +6,10 @@ import hashlib
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
+import uuid
 from pathlib import Path
 
 from . import direct, guidance
@@ -314,7 +316,81 @@ try {
                     a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null)) throw Error();
     evidence.pool=hash(JSON.stringify([evidence.pool??null,destination,ready.map(a=>a.id).sort()]));
   }
-  if (operation && operation.step!=="pool") {
+  if (operation?.step==="resume" || operation?.step==="resume-proof") {
+    const {step,source,text,messageId,seq,priorInput} = operation;
+    if (page.hasOlder || !evidence.started || evidence.session!==operation.session ||
+        (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0)!==0 ||
+        agent.workspaceId!==operation.workspace || agent.cwd!==operation.cwd ||
+        agent.title!==operation.title || evidence.provider!==source.provider ||
+        evidence.model!==source.model || evidence.mode!==source.mode ||
+        evidence.effort!==source.effort || !Number.isSafeInteger(seq)) throw Error();
+    const entries=page.entries, prior=entries.findIndex(e=>e.seqEnd===seq);
+    const earlier=entries.slice(0,prior+1).findLast(e=>e.item.type==="user_message");
+    // A projected tool can span a concurrent tool's start. Only the
+    // causal input and reply boundaries must be strictly ordered.
+    const valid=e=>e && !e.rejected && Number.isSafeInteger(e.seqStart) &&
+      Number.isSafeInteger(e.seqEnd) && e.seqStart<=e.seqEnd;
+    if (![earlier,entries[prior],accepted,tail].every(valid) ||
+        earlier.seqEnd>=entries[prior].seqStart || entries[prior].item.type!=="assistant_message" ||
+        hash(entries[prior].item.text)!==operation.last || typeof earlier?.turnId!=="string" ||
+        !earlier.turnId.trim() || entries[prior].provider!==agent.provider ||
+        (entries[prior].turnId!==earlier.turnId && (entries[prior].turnId!=null || operation.error===null)) ||
+        tail.provider!==agent.provider ||
+        earlier.item.messageId!==priorInput || earlier.provider!==agent.provider ||
+        earlier.item.messageId===messageId) throw Error();
+    if (step==="resume-proof") {
+      if (entries[prior+1]!==accepted || accepted.provider!==agent.provider ||
+          accepted.turnId===earlier.turnId || input.messageId!==messageId || input.text!==text ||
+          accepted.seqStart<=seq || accepted.seqEnd>=tail.seqStart ||
+          (tail.turnId!==accepted.turnId &&
+            (tail.turnId!=null || agent.status!=="error" || !last.text.startsWith("[System Error] "))) ||
+          entries.filter(e=>e.item.type==="user_message" && e.item.messageId===messageId).length!==1)
+        throw Error();
+      evidence.admission={first:accepted.seqStart,turn:hash(accepted.turnId),session:evidence.session};
+    } else {
+      if (earlier!==accepted || entries[prior]!==tail || evidence.error!==operation.error ||
+          evidence.status!==(operation.error===null?"idle":"error") ||
+          !Number.isFinite(operation.expiry) || Date.now()>=operation.expiry ||
+          typeof client.sendAgentMessage!=="function") throw Error();
+      // The caller commits the exact intent before admitting this single call.
+      // EOF on the private socket means the supervisor disappeared. Do nothing.
+      const fs=await import("node:fs"), response=Buffer.alloc(1);
+      if (fs.writeSync(operation.gate,"?")!==1 || fs.readSync(operation.gate,response)!==1 ||
+          response.toString()!=="!") throw Error();
+      // Authorization, file checks and a durable commit took time. Refuse any
+      // intervening work. Only this pre-call branch can prove non-delivery.
+      let ready=false;
+      try {
+        const [fresh,seat,inbox,daemon]=await Promise.all([
+          client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000}),
+          client.fetchAgent({agentId:id,timeout:5000}),
+          client.listAgentQueue(id,{timeout:5000}),readDaemonInstance(home)
+        ]);
+        const current=seat?.agent;
+        ready=daemon && isSameDaemonInstance(instance,daemon) && fresh.agentId===id &&
+          !fresh.error && !fresh.reset && !fresh.gap && !fresh.staleCursor &&
+          !fresh.hasNewer && !fresh.hasOlder && fresh.epoch===page.epoch &&
+          fresh.activeSegmentStartSeq===page.activeSegmentStartSeq &&
+          JSON.stringify(fresh.entries)===JSON.stringify(entries) &&
+          current?.id===id && !current.archivedAt && !current.activeTurn &&
+          !current.nextTurnPending && current.waitingOn===0 && current.pendingPermissions?.length===0 &&
+          current.runtimeInfo?.sessionId===sid && current.persistence?.sessionId===sid &&
+          current.provider===source.provider && current.model===source.model &&
+          current.currentModeId===source.mode && current.workspaceId===operation.workspace &&
+          current.cwd===operation.cwd && current.title===operation.title &&
+          (current.effectiveThinkingOptionId??current.thinkingOptionId??null)===source.effort &&
+          current.status===evidence.status && (current.lastError?hash(current.lastError):null)===evidence.error &&
+          (current.backgroundWork?.runningCount ?? current.backgroundWork?.count ?? 0)===0 &&
+          inbox.held===false && inbox.items?.length===0;
+      } catch { /* no send on an inconclusive final read */ }
+      if (!ready || Date.now()>=operation.expiry) {
+        fs.writeSync(operation.gate,"-");
+        throw Error();
+      }
+      const sourceAgentId=process.env.PASEO_AGENT_ID?.trim() || undefined;
+      await client.sendAgentMessage(id,text,{messageId,activeTurnBehavior:"queue",sourceAgentId});
+    }
+  } else if (operation && operation.step!=="pool") {
     const {step, target, source, text, messageId} = operation;
     const {buildProviderSwitchHandoff, prependHandoffAttachment, renderProviderPromptText} =
       await import("../server/dist/server/server/agent/provider-switch/handoff-context.js");
@@ -356,7 +432,7 @@ try {
           (marker.toSessionId && marker.toSessionId!==sid) ||
           marker.context?.includedItems!==context.summary.includedItems ||
           marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
-          first!==accepted || input.messageId!==messageId || input.text!==text ||
+          first!==accepted || accepted.rejected || input.messageId!==messageId || input.text!==text ||
           first.seqStart<=page.activeSegmentStartSeq) throw Error();
       // Compare the native provider record, not another rendering of the Paseo timeline.
       const destination = await readProviderTurn({provider:target.provider,sid,cwd:agent.cwd,
@@ -387,20 +463,51 @@ try {
 """
 
 
-def _native(attempt, operation=None):
+def _issue(cli, command, operation, reserve):
+    """Let the qualified client finish read-only checks before committing intent."""
+    control, gate = socket.socketpair()
+    with control, gate:
+        control.settimeout(25)
+        with subprocess.Popen(
+            command, cwd=cli, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, pass_fds=(gate.fileno(),),
+        ) as child:
+            try:
+                script = _script({**operation, "gate": gate.fileno()})
+                gate.close()
+                with child.stdin:
+                    child.stdin.write(script.encode())
+                if control.recv(1) != b"?":
+                    raise ValueError("Native continuation unavailable.")
+                reserve()
+                control.sendall(b"!")
+                child.wait(timeout=25)
+                if control.recv(1) == b"-":
+                    return {"withheld": True}
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    # The queue acknowledgement alone does not establish acceptance.
+    return {}
+
+
+def _script(operation):
+    return "const operation=" + json.dumps(operation, allow_nan=False) + ";\n" + _PROVIDER_READ + _READ
+
+
+def _native(attempt, operation=None, *, reserve=None):
     base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     cli = base / "paseo/qualified-runtime/current/source/packages/cli"
     if not cli.is_absolute() or os.environ.get("PASEO_HOST"):
         raise ValueError("Expected a local qualified runtime.")
+    command = ["node", "--input-type=module", "-", attempt["agent_id"]]
     try:
+        if reserve is not None:
+            return _issue(cli, command, operation, reserve)
         raw = subprocess.run(
-            ["node", "--input-type=module", "-", attempt["agent_id"]],
+            command,
             cwd=cli,
-            input="const operation="
-            + json.dumps(operation, allow_nan=False)
-            + ";\n"
-            + _PROVIDER_READ
-            + _READ,
+            input=_script(operation),
             text=True,
             capture_output=True,
             check=True,
@@ -660,6 +767,46 @@ def instruction(receipt: dict, nonce: str) -> str:
         "If already complete, return the evidence only. Respect any stop, permission, "
         "or ownership hold. Otherwise finish the remaining work and verify the outcome."
     )
+
+
+def native_resume(attempt, place, title, record, *, reserve=None):
+    """Send once through the SDK or prove the reserved input on the same turn history."""
+    resume = record["resume"]
+    message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
+    message_id = resume["id"]
+    if (
+        not isinstance(message_id, str)
+        or str(uuid.UUID(message_id, version=4)) != message_id
+        or hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]
+        or (resume["error"] is None) != (record["reason"] == "checkpoint")
+    ):
+        raise ValueError("Changed continuation intent.")
+    operation = dict(
+        step="resume" if reserve else "resume-proof",
+        cwd=place["cwd"],
+        workspace=place["workspace_id"],
+        title=title,
+        messageId=message_id,
+        text=message,
+        source={k: attempt[k] for k in ("provider", "model", "mode", "effort")},
+        session=guidance._sha(resume["session"]),
+        seq=record["seq"],
+        priorInput=resume["prior_input"],
+        error=resume["error"],
+        last=guidance._sha(resume["last"]),
+        expiry=resume["expiry"],
+    )
+    if reserve:
+        return _native(attempt, operation, reserve=reserve)
+    proof = direct._mapping(_native(attempt, operation).get("admission"))
+    if (
+        type(proof.get("first")) is not int
+        or proof["first"] <= record["seq"]
+        or proof.get("session") != resume["session"]
+    ):
+        raise ValueError("Missing continuation turn.")
+    guidance._sha(proof.get("turn"))
+    return proof
 
 
 def native_switch(attempt, place, title, record, step):
