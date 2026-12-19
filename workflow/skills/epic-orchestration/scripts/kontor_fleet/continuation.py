@@ -146,7 +146,7 @@ export async function readProviderTurn({provider, sid, cwd, model, blocks}) {
         }
       }
       try {
-        await rpc("initialize", {clientInfo:{name:"kontor_verification", version:"1.0.0"}});
+        await rpc("initialize", {clientInfo:{name:"kontor_verification", version:"1.0.0"} });
         server.stdin.write(JSON.stringify({method:"initialized"}) + "\n");
         const {thread} = await rpc("thread/read", {threadId:sid, includeTurns:false});
         requireMatch(thread?.id === sid && thread.sessionId === sid && thread.cwd === cwd &&
