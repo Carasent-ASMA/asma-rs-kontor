@@ -1,0 +1,130 @@
+"""Exercise the portable workflow against an unrelated project and branch."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+sys.path.insert(
+    0,
+    str(
+        Path(__file__).resolve().parents[2]
+        / "workflow/skills/epic-orchestration/scripts"
+    ),
+)
+from kontor_fleet import tracking  # noqa: E402
+from kontor_fleet.release import FILES  # noqa: E402
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.check_output(
+        [
+            "git",
+            "-C",
+            repo,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        text=True,
+    ).strip()
+
+
+def _project(config: Path) -> str:
+    return yaml.safe_load((config / "orchestration/orchestration.yml").read_bytes())[
+        "project"
+    ]["key"]
+
+
+def _policy(config: Path) -> Path:
+    return config / "orchestration/fleet.yml"
+
+
+@pytest.fixture
+def world(tmp_path: Path) -> tuple[tracking.Tracker, Path, Path, Path]:
+    upstream, repo = tmp_path / "upstream", tmp_path / "project"
+    config = upstream / "config"
+    (config / "orchestration").mkdir(parents=True)
+    for name in FILES:
+        (config / "orchestration" / name).write_text("version: 1\n")
+    (config / "orchestration/orchestration.yml").write_text(
+        "schema_version: 1\nproject: {key: TOOL}\nfleet: orchestration/fleet.yml\n"
+        "core_team: orchestration/teams/core-team.yml\n"
+    )
+    _git(upstream, "init", "-q", "-b", "main")
+    _git(upstream, "add", "config")
+    _git(upstream, "commit", "-qm", "first policy")
+    _git(tmp_path, "clone", "-q", str(upstream), str(repo))
+    tracker = tracking.Tracker(
+        tmp_path / "settings/selector", _project, _policy, "main"
+    )
+    pin = tracker.follow(repo, repo / "config")
+    return tracker, upstream, repo, pin
+
+
+def test_roll_forward_and_continuation(world):
+    tracker, upstream, repo, pin = world
+    _policy(upstream / "config").write_text("version: 2\n")
+    _git(upstream, "commit", "-qam", "second policy")
+    _policy(repo / "config").write_text("unmerged: true\n")
+    latest = tracker.refresh(pin, force=True)
+    assert _policy(latest).read_text() == "version: 2\n"
+    assert _policy(pin).read_text() == "version: 1\n"
+    assert _policy(repo / "config").read_text() == "unmerged: true\n"
+    assert tracker.selection_report(pin, False)["source"] == "override"
+    assert tracker.selection_report(latest, True)["source"] == "origin/main"
+    assert tracker.selector.read_text().strip() == str(latest)
+
+
+def test_offline_preserves_verified_pin_and_requires_fresh_assignment(world):
+    tracker, upstream, repo, pin = world
+    upstream.rename(upstream.parent / "away")
+    with pytest.raises(tracking.FetchError):
+        tracker.refresh(pin, force=True)
+    assert tracker.refresh(pin) == pin
+    assert tracker.selector.read_text().strip() == str(pin)
+    (upstream.parent / "away").rename(upstream)
+    assert tracker.refresh(pin, force=True) == pin
+
+
+def test_altered_snapshot_and_tracked_target_are_preserved(world):
+    tracker, upstream, repo, pin = world
+    sibling = repo.parent / "other"
+    _git(repo, "worktree", "add", "-q", "--detach", str(sibling), "HEAD")
+    with pytest.raises(tracking.SelectionError, match="tracked checkout"):
+        tracker.follow(
+            repo,
+            repo / "config",
+            targets=tracking.json.dumps([str(sibling / "config")]),
+        )
+    with pytest.raises(tracking.SelectionError, match="invalid replica"):
+        tracker.follow(repo, repo / "config", targets=tracking.json.dumps([str(pin)]))
+    _policy(pin).chmod(0o600)
+    _policy(pin).write_text("local: true\n")
+    with pytest.raises(tracking.SelectionError, match="modified"):
+        tracker.refresh(pin)
+    assert _policy(pin).read_text() == "local: true\n"
+
+
+def test_local_tracking_ref_cannot_supply_unpublished_changes(world):
+    tracker, upstream, repo, pin = world
+    _policy(repo / "config").write_text("local: true\n")
+    _git(repo, "commit", "-qam", "unpublished")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    assert tracker.refresh(pin) == pin
+    assert _policy(pin).read_text() == "version: 1\n"
+
+
+def test_selection_does_not_follow_a_foreign_git_environment(world, monkeypatch):
+    tracker, upstream, repo, pin = world
+    monkeypatch.setenv("GIT_DIR", str(repo.parent / "missing"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo.parent / "elsewhere"))
+    assert tracker.refresh(pin, force=True) == pin
