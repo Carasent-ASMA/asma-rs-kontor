@@ -1150,6 +1150,23 @@ describe("Start or switch sheet", () => {
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
+  it("orders Last activity afresh when leaving a project with a linked workspace", async () => {
+    const root = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+    const library = { hostId: "host-a", selected: root.id as string | null, projects: [root], roots: [], ignored: [] };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: library };
+    model.workspaces = [{ id: "linked", projectRootPath: root.path, hostId: "host-a" }];
+    const s = sheet({ sidebar: true, directory: complete([
+      prompted("older", NOW - 120_000, { cwd: "/work/other" }),
+      prompted("newer", NOW - 60_000, { cwd: "/external/worktree", workspaceId: "linked" }),
+    ]) });
+    await settle(); s.render();
+    measure(s, 600); choose(s, "kontor-switch-state-activity");
+    expect(rowIds(s.tree)).toEqual(["newer"]);
+    library.selected = null;
+    s.render(); s.render();
+    expect(rowIds(s.tree)).toEqual(["newer", "older"]);
+  });
+
   it("never substitutes the first desk for an explicit project and refuses stale host preferences", async () => {
     const folder = { id: "folder:" + "b".repeat(64), name: "Build", path: "/work/build", icon: "House", color: "#75bb8b" };
     const library = { hostId: "host-a", selected: folder.id, projects: [folder], roots: [], ignored: [] };
