@@ -13,10 +13,11 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import direct, guidance
+from . import continuation, direct, guidance
 
 
 class DispatchError(ValueError):
@@ -114,13 +115,19 @@ def _save(project: str, goal: str, state: dict, phase: str) -> None:
     revision = state["revision"]
     state.update(phase=phase, revision=revision + 1)
     with guidance._history(project) as db:
-        if phase in {"placing", "sending"}:
+        if phase in {"placing", "sending", "resuming"}:
             require(
                 not db.execute(
                     "SELECT 1 FROM pins JOIN results USING(assignment_id) WHERE goal_id=?",
                     (goal,),
                 ).fetchone(),
                 "This goal already has a result.",
+            )
+        if phase == "resuming":
+            require(
+                db.execute("SELECT goal FROM slots WHERE slot=?", (state["slot"],)).fetchone()
+                == (goal,),
+                "Checkout ownership changed.",
             )
         if "slot" in state and phase == "placing":
             db.execute("CREATE TABLE IF NOT EXISTS slots (slot TEXT PRIMARY KEY, goal TEXT)")
@@ -153,12 +160,19 @@ def _native(goal: str) -> list[dict]:
     return _rows("ls", "-a", "-g", "--label", "operation=" + goal)
 
 
-def _vacant(place: dict, role: str, failed: set[str], ready: str | None = None) -> None:
+def _vacant(
+    place: dict,
+    role: str,
+    failed: set[str],
+    ready: str | None = None,
+    *,
+    expected: str = "idle",
+) -> None:
     seats = _rows("ls", "-g", "--background")
     for seat in seats:
         if seat.get("workspaceId") != place["workspace_id"] or seat.get("status") == "closed":
             continue
-        if ready and seat.get("id") == ready and seat.get("status") == "idle":
+        if ready and seat.get("id") == ready and seat.get("status") == expected:
             continue
         if seat.get("id") in failed and seat.get("status") in {"failed", "error"}:
             continue
@@ -242,6 +256,183 @@ def _probe(info: dict, rows: list[dict], check: str) -> str:
     raise DispatchError("No verified capacity refusal. Reconcile this seat.")
 
 
+def _correlate(project, goal, state, rows, receipt):
+    """Only our reserved continuation may explain another native work input."""
+    resumes = (state.get("recovery") or {}).get("attempts", [])
+    cursor = 3
+    seen = {rows[0]["messageId"], rows[2]["messageId"]}
+    for record in resumes:
+        index = record["offset"]
+        if index < cursor or len(rows) < index or guidance._hash(rows[:index]) != record["before"]:
+            receipt.update(status="history_unconfirmed")
+            return None
+        if index == len(rows):
+            receipt.update(status="resume_unconfirmed")
+            return None
+        item = rows[index]
+        identity = item.get("messageId")
+        if (
+            item.get("type") != "user_message"
+            or not isinstance(identity, str)
+            or not identity.strip()
+            or identity in seen
+            or _sha(guidance._text(item.get("text"))) != record["prompt_hash"]
+            or record.get("accepted_id", identity) != identity
+        ):
+            receipt.update(status="later_input")
+            return None
+        if "accepted_id" not in record:
+            require(
+                state["phase"] == "resuming" and record is resumes[-1],
+                "Invalid continuation reservation.",
+            )
+            record["accepted_id"] = identity
+            _save(project, goal, state, "accepted")
+            receipt.update(state)
+        seen.add(identity)
+        cursor = index + 1
+    if any(row.get("type") == "user_message" for row in rows[cursor:]):
+        receipt.update(status="later_input")
+        return None
+    return rows[cursor:]
+
+
+def _remaining(place, attempt):
+    until = min(place["expires_at"], attempt.get("send_expiry", place["expires_at"]))
+    expiry = datetime.strptime(until, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return int((expiry - datetime.now(timezone.utc)).total_seconds())
+
+
+def _wait_turn(info, place, attempt):
+    """Wait on the native turn only. No inference or scheduler registration."""
+    seconds = min(10, _remaining(place, attempt))
+    if seconds <= 0:
+        return False
+    start = time.monotonic()
+    try:
+        _paseo("wait", info["Id"], "--timeout", str(seconds))
+    except direct.DirectRouteError:
+        pass  # Recheck actual state even on a lost completion notification.
+    if time.monotonic() - start < 0.2:
+        time.sleep(0.2)
+    return True
+
+
+def _guard_work(place, attempt, info, rows, recovery):
+    if not info["placement_unchanged"]:
+        raise DispatchError("Seat changed or permission pending.")
+    anchor, work = continuation.snapshot(place)
+    require(anchor == recovery["checkout"], "Checkout identity changed.")
+    last_input = (
+        recovery["attempts"][-1]["accepted_id"] if recovery["attempts"] else attempt["accepted_id"]
+    )
+    session, seq = continuation.session(place, attempt, info["Status"], rows[-1], last_input)
+    require(
+        session == recovery["session"] and seq > (recovery["attempts"] or [recovery])[-1]["seq"],
+        "Session or queue changed.",
+    )
+    return work, seq
+
+
+def _supervise(project, fields, place, state, labels, check, info, rows, enabled, renew):
+    """Follow the existing input and resume proven interruptions, never an unknown effect."""
+    attempt = state["attempts"][-1]
+    goal = fields["goal_id"]
+    recovery = state.get("recovery")
+    title = fields["brief"].splitlines()[0]
+    while True:
+        receipt = _observe(project, goal, state, info, rows, check)
+        if receipt["status"] == "reply_observed" and continuation.checkpoint(fields, rows[-1]):
+            receipt.update(status="checkpoint")
+        status = receipt["status"]
+        if status == "reply_observed" and recovery and recovery["attempts"]:
+            try:
+                work, _ = _guard_work(place, attempt, info, rows, recovery)
+                receipt["worktree_changed"] = work != recovery["attempts"][-1]["work"]
+            except (OSError, ValueError):
+                receipt.update(status="held", reason="continuation_readback")
+        if not enabled:
+            return receipt
+        if (
+            status in {"accepted", "uncertain", "resume_unconfirmed"}
+            and info["placement_unchanged"]
+            and info.get("Status") == "running"
+            and _wait_turn(info, place, attempt)
+        ):
+            info, rows = _inspect(place, attempt, labels, title)
+            continue
+        if (
+            status not in ("interrupted", "checkpoint")
+            or not recovery
+            or _remaining(place, attempt) <= 0
+        ):
+            return receipt
+        offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message")
+        reason = continuation.trigger(fields, info["Status"], rows[offset + 1 :])
+        if reason is None:
+            return receipt
+        if reason == "provider_exit" and attempt["provider"] != "codex":
+            return receipt
+        previous = recovery["attempts"]
+        try:
+            before = guidance._hash(rows)
+            work, seq = _guard_work(place, attempt, info, rows, recovery)
+            if any(r["work"] == work for r in previous) or (
+                reason == "checkpoint"
+                and (
+                    work == recovery["initial"]
+                    or any(r["reason"] == "checkpoint" for r in previous)
+                )
+            ):
+                return {**receipt, "status": "no_progress"}
+            # Renew eligibility without selecting a replacement. Re-read the
+            # owner and full history after the potentially slow catalog call.
+            route = renew()
+            failed = {a["agent_id"] for a in state["attempts"][:-1]}
+            require(
+                {s["id"] for s in _native(goal)} == failed | {attempt["agent_id"]},
+                "Ambiguous operation.",
+            )
+            _vacant(
+                place,
+                fields["role"],
+                failed,
+                ready=attempt["agent_id"],
+                expected=info["Status"],
+            )
+            latest, events = _inspect(place, attempt, labels, title)
+            require(
+                latest["Status"] == info["Status"]
+                and guidance._hash(events) == before
+                and _guard_work(place, attempt, latest, events, recovery) == (work, seq),
+                "New evidence appeared. Reconcile again.",
+            )
+            route()
+            require(_remaining(place, attempt) > 0, "Expired continuation.")
+        except (ValueError, OSError):
+            return {**receipt, "status": "held", "reason": "continuation_preflight"}
+        nonce = os.urandom(16).hex()
+        message = continuation.instruction(receipt, nonce)
+        previous.append(
+            dict(
+                nonce=nonce,
+                reason=reason,
+                work=work,
+                before=before,
+                offset=len(rows),
+                prompt_hash=_sha(message),
+                seq=seq,
+                trigger_hash=guidance._hash(rows[-1]),
+            )
+        )
+        _save(project, goal, state, "resuming")
+        try:
+            _send(attempt["agent_id"], message)
+        except direct.DirectRouteError:
+            pass
+        info, rows = _inspect(place, attempt, labels, title)
+
+
 def _observe(
     project: str, goal: str, state: dict, info: dict, rows: list[dict], check: str
 ) -> dict:
@@ -270,9 +461,13 @@ def _observe(
         receipt.update(state, status="accepted", message_id=message_id)
         if not info["placement_unchanged"]:
             receipt.update(status="held")
-        elif len(sends) > 2:
-            receipt.update(status="later_input")
-        elif info.get("Status") == "idle" and rows[-1].get("type") == "assistant_message":
+        elif _correlate(project, goal, state, rows, receipt) is None:
+            return receipt
+        elif (
+            info.get("Status") == "idle"
+            and rows[-1].get("type") == "assistant_message"
+            and not guidance._text(rows[-1].get("text")).startswith("[System Error] ")
+        ):
             receipt.update(
                 status="reply_observed",
                 reply_hash=_sha(guidance._text(rows[-1].get("text"))),
@@ -357,8 +552,10 @@ def dispatch(
     check_handoff,
     *,
     observe: bool = False,
+    supervise: bool = False,
 ) -> dict:
-    """Act only for a new role assignment. Replays read the original native turn."""
+    """Deliver one assignment or reconcile the original native turn."""
+    supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     place = guidance._fields(
         placement,
@@ -396,7 +593,10 @@ def dispatch(
         raise DispatchError("Invalid fleet policy.") from None
     rules = direct._mapping(definition.get("rules", {}))
     if binding in direct._mapping(rules.get("independent_of", {})):
-        require(direct._names(excluded), "Exclude all contributor vendors for independent work.")
+        require(
+            direct._names(excluded),
+            "Exclude all contributor vendors for independent work.",
+        )
     policy_hash = hashlib.sha256(policy).hexdigest()
     host_hash = hashlib.sha256(host_data).hexdigest()
     owner = os.environ.get("PASEO_AGENT_ID")
@@ -433,6 +633,33 @@ def dispatch(
         operation=goal,
         fleet=policy_hash,
     )
+
+    def renew():
+        route = direct.resolve_direct(
+            path,
+            host,
+            binding,
+            unavailable_accounts=unavailable + failed,
+            excluded_vendors=excluded,
+        )
+        require(
+            route["policy_hash"] == policy_hash
+            and route["host_hash"] == host_hash
+            and all(route[k] == attempt[k] for k in ("account", "model", "effort", "provider")),
+            "Original route is unavailable.",
+        )
+
+        def check_route():
+            require(
+                _settings(path, binding, role) == modes
+                and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
+                and guidance._fields(placement, set(place)) == place,
+                "Original assignment changed.",
+            )
+            check_handoff(path, host, route)
+
+        return check_route
+
     while True:
         failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
         placing = state.get("phase") in (None, "capacity")
@@ -451,8 +678,23 @@ def dispatch(
             attempt = attempts[-1]
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
             info, rows = _inspect(place, attempt, labels, title)
-            if state["phase"] in ("sending", "accepted"):
-                return _observe(project, goal, state, info, rows, check)
+            if state["phase"] in ("sending", "accepted", "resuming"):
+                return _supervise(
+                    project,
+                    fields,
+                    place,
+                    state,
+                    labels,
+                    check,
+                    info,
+                    rows,
+                    supervise,
+                    renew,
+                )
+            while (
+                supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt)
+            ):
+                info, rows = _inspect(place, attempt, labels, title)
             status = _probe(info, rows, check)
             if observe:
                 return {**state, "status": status}
@@ -509,6 +751,8 @@ def dispatch(
             _save(project, goal, state, "placing")
             _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title)
+        while supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt):
+            info, rows = _inspect(place, attempt, labels, title)
         outcome = _probe(info, rows, check)
         attempt["agent_id"] = info["Id"]
         if outcome == "capacity":
@@ -526,17 +770,30 @@ def dispatch(
             unavailable_accounts=unavailable + failed,
             excluded_vendors=excluded,
         )
-        for key in ("account", "provider", "model", "effort", "policy_hash", "host_hash"):
+        for key in (
+            "account",
+            "provider",
+            "model",
+            "effort",
+            "policy_hash",
+            "host_hash",
+        ):
             require(route[key] == fresh[key], "Placement changed before delivery.")
         check_handoff(path, host, fresh)
         require(_settings(path, binding, role) == modes, "Permission settings changed.")
         _deadline(place)
         attempt["send_expiry"] = place["expires_at"]
         attempt["ready_id"] = rows[0]["messageId"]
+        if supervise:
+            state["recovery"] = continuation.enroll(place, attempt, rows[-1])
+            check_handoff(path, host, fresh)
+            _deadline(place)
         _save(project, goal, state, "sending")
         try:
             _send(info["Id"], guide["prompt"])
         except direct.DirectRouteError:
             pass  # The send may already have reached this agent.
         info, rows = _inspect(place, attempt, labels, title)
-        return _observe(project, goal, state, info, rows, check)
+        return _supervise(
+            project, fields, place, state, labels, check, info, rows, supervise, renew
+        )

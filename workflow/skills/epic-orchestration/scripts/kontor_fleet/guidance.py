@@ -288,6 +288,14 @@ def record(config_dir: Path, result: Path) -> dict:
         if previous is not None and row[1:] != (_hash(fields), digest):
             raise GuidanceError("The assignment already has a different result.")
         if previous is None:
+            # A continuation may have reached the worker before its reply
+            # reached us. Keep the slot until the exact input is reconciled.
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+            ).fetchone():
+                job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+                if job and json.loads(job[0]).get("phase") == "resuming":
+                    raise GuidanceError("Reconcile the reserved continuation before settlement.")
             # One final observation per stable goal, including a fallback
             # routed to another model, role, or policy in this project.
             if db.execute(
