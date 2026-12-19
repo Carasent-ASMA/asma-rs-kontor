@@ -377,6 +377,24 @@ def test_concurrent_result_during_input_validation_blocks_release(local, phase):
     assert pending and not local.sends and len(local.agents) == int(phase == "sending")
 
 
+def test_prompt_preparation_precedes_native_readiness_check(local):
+    write = Path.write_text
+
+    def permission(file, *args, **kwargs):
+        if file.name == "prompt":
+            local.agents[-1]["info"]["PendingPermissions"] = [{"id": "permission"}]
+        return write(file, *args, **kwargs)
+
+    with (
+        owner(local) as request,
+        patch.object(dispatch.continuation, "enroll", return_value=None),
+        patch.object(Path, "write_text", permission),
+        pytest.raises(ValueError),
+    ):
+        initial(*request)
+    assert len(local.agents) == 1 and not local.sends
+
+
 def test_initiator_exits_before_transferring_lease():
     control, remote = socket.socketpair()
     control.close()

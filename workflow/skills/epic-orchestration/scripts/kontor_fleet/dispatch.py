@@ -739,6 +739,20 @@ def _supervise(
         # an interrupted call is ambiguous and may only be reconciled.
         reserved = False
 
+        def withdraw():
+            # Only a proven pre-call refusal may remove an intent. Compare
+            # the full reservation, revision, slot and lease in one transaction.
+            with guidance._history(project, wait=False) as db:
+                _check_pending(db, goal, state["slot"], state)
+                authorize(lease_only=True)
+                require(previous[-1] is record, "Continuation changed.")
+                previous.pop()
+                state.update(phase="accepted", revision=state["revision"] + 1)
+                db.execute(
+                    "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
+                    (state["revision"], json.dumps(state, sort_keys=True), goal),
+                )
+
         def reserve():
             nonlocal reserved
             authorize()
@@ -750,26 +764,19 @@ def _supervise(
             )
             previous.append(record)
             _save(project, goal, state, "resuming")
+
+            def confirm():
+                _release_guarded(project, goal, state, authorize)
+                require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
+
             if "initiator" in state:
                 try:
-                    with guidance._history(project, wait=False) as db:
-                        _check_pending(db, goal, state["slot"], state)
-                    _release_guarded(project, goal, state, authorize)
-                    require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
+                    confirm()
                 except Exception:
-                    # We have not released the client gate or invoked a switch.
-                    # Withdraw only this unissued reservation while still owning it.
-                    with guidance._history(project, wait=False) as db:
-                        _check_pending(db, goal, state["slot"], state)
-                        authorize(lease_only=True)
-                        require(previous[-1] is record, "Continuation changed.")
-                        previous.pop()
-                        state.update(phase="accepted", revision=state["revision"] + 1)
-                        db.execute(
-                            "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
-                            (state["revision"], json.dumps(state, sort_keys=True), goal),
-                        )
+                    withdraw()
                     raise
+                reserved = True
+                return confirm  # Recheck cancellation after the final native read.
             reserved = True
 
         pending_until = None
@@ -792,8 +799,11 @@ def _supervise(
             # The qualified client explicitly refused before invoking
             # transport. EOF, timeout or missing input never reach here.
             require(reserved and previous[-1] is record, "Unexpected native refusal.")
-            previous.pop()
-            _save(project, goal, state, "accepted")
+            if "initiator" in state:
+                withdraw()
+            else:
+                previous.pop()
+                _save(project, goal, state, "accepted")
             return {**state, "status": "held", "reason": "changed_before_send"}
         attempt = _effective(state)
         info, rows = _inspect(place, attempt, labels, title, owner)
@@ -1531,22 +1541,6 @@ def _dispatch(
 
         def release():
             nonlocal issued
-            if enrolled:
-                guard()
-                if not require_watch:
-                    require(eligible(), "Watch authorization changed.")
-            check_inputs()
-            with guidance._history(project, wait=False) as db:
-                if enrolled:
-                    _check_watch(db, goal, watch)
-                _check_pending(db, goal, slot, state)
-            if initiator is not None:
-                _release_guarded(project, goal, state, authorize)
-            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
-            _deadline(place)
-            issued = True
-
-        try:
             require(not require_watch or enrolled, "Cannot enroll this seat for recovery.")
             check_handoff(path, host, fresh)
             guard()
@@ -1569,6 +1563,22 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
+            if enrolled:
+                guard()
+                if not require_watch:
+                    require(eligible(), "Watch authorization changed.")
+            check_inputs()
+            with guidance._history(project, wait=False) as db:
+                if enrolled:
+                    _check_watch(db, goal, watch)
+                _check_pending(db, goal, slot, state)
+            if initiator is not None:
+                _release_guarded(project, goal, state, authorize)
+            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
+            _deadline(place)
+            issued = True
+
+        try:
             try:
                 _send(info["Id"], guide["prompt"], release)
             except direct.DirectRouteError:

@@ -219,6 +219,13 @@ try {
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
   } else {
+  const fs=await import("node:fs");
+  function gate(signal) {
+    const response=Buffer.alloc(1);
+    if (fs.writeSync(operation.gate,signal)!==1 || fs.readSync(operation.gate,response)!==1 ||
+        response.toString()!=="!") throw Error();
+  }
+  async function inspect() {
   // ZeroSub owns account changes. A terminal refusal and the live family must
   // agree. Read public metadata only, without triggering a usage refresh.
   const inspectPool = operation?.pool && operation.step!=="proof";
@@ -354,9 +361,7 @@ try {
           typeof client.sendAgentMessage!=="function") throw Error();
       // The caller commits the exact intent before admitting this single call.
       // EOF on the private socket means the supervisor disappeared. Do nothing.
-      const fs=await import("node:fs"), response=Buffer.alloc(1);
-      if (fs.writeSync(operation.gate,"?")!==1 || fs.readSync(operation.gate,response)!==1 ||
-          response.toString()!=="!") throw Error();
+      gate("?");
       // Authorization, file checks and a durable commit took time. Refuse any
       // intervening work. Only this pre-call branch can prove non-delivery.
       let ready=false;
@@ -383,6 +388,7 @@ try {
           (current.backgroundWork?.runningCount ?? current.backgroundWork?.count ?? 0)===0 &&
           inbox.held===false && inbox.items?.length===0;
       } catch { /* no send on an inconclusive final read */ }
+      if (ready) gate("+");
       if (!ready || Date.now()>=operation.expiry) {
         fs.writeSync(operation.gate,"-");
         throw Error();
@@ -451,23 +457,33 @@ try {
           (inspectPool && Date.now() >= reset)) throw Error();
       evidence.intent=intent;
       if (step==="switch") {
-        // The foreground caller must still own the work after handoff preparation.
-        if (operation.gate!==undefined) {
-          const fs=await import("node:fs"), response=Buffer.alloc(1);
-          if (fs.writeSync(operation.gate,"?")!==1 || fs.readSync(operation.gate,response)!==1 ||
-              response.toString()!=="!") throw Error();
+        // Return the validated call without invoking it during either read.
+        return async () => {
           if (Date.now()>=operation.expiry || (inspectPool && Date.now()>=reset)) {
-            fs.writeSync(operation.gate,"-");
+            if (operation.gate!==undefined) fs.writeSync(operation.gate,"-");
             throw Error();
           }
-        }
-        // The request ID is durable. Never queue a switch behind unrelated work.
-        await client.switchAgentProvider(id,{provider:target.provider,model:target.model,modeId:target.mode,
-          thinkingOptionId:target.effort,text,messageId});
+          await client.switchAgentProvider(id,{provider:target.provider,model:target.model,
+            modeId:target.mode,thinkingOptionId:target.effort,text,messageId});
+          return evidence;
+        };
       }
     }
   }
   console.log(JSON.stringify(evidence));
+  }
+  let invoke = await inspect();
+  if (invoke) {
+    if (operation.gate!==undefined) {
+      gate("?");
+      // Revalidate the same switch intent including queue, permissions, session,
+      // provider pool and handoff. A lost reply after invocation is ambiguous.
+      try { invoke = await inspect(); }
+      catch { fs.writeSync(operation.gate,"-"); throw Error(); }
+      gate("+");
+    }
+    console.log(JSON.stringify(await invoke()));
+  }
   }
 } finally { await client.close(); }
 """
@@ -489,10 +505,20 @@ def _issue(cli, command, operation, reserve):
                     child.stdin.write(script.encode())
                 if control.recv(1) != b"?":
                     raise ValueError("Native continuation unavailable.")
-                reserve()
+                confirm = reserve()
                 control.sendall(b"!")
+                reply = control.recv(1)
+                if reply == b"+":
+                    if confirm is not None:
+                        try:
+                            confirm()
+                        except (ValueError, KeyError, OSError):
+                            # No release byte. The client cannot have called Paseo.
+                            return {"withheld": True}
+                    control.sendall(b"!")
+                    reply = control.recv(1)
                 child.wait(timeout=25)
-                if control.recv(1) == b"-":
+                if reply == b"-":
                     return {"withheld": True}
             finally:
                 if child.poll() is None:
