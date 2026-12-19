@@ -81,6 +81,8 @@ may supersede an earlier one; it never edits the earlier decision in place.
 Add one row per accepted, superseded or rejected decision. Proposed decisions
 may be listed as proposed, but they do not govern until accepted.
 
+[Review evidence](2026-12-19-13-44-decision-review-evidence.md) proposes replacing fixed round counts for explicitly opted-in PRs. Existing grants remain binding.
+
 | Id | Decision | Status | Authority | Supersedes |
 | --- | --- | --- | --- | --- |
 | [2026-11-05-20-34-decision-proportional-pr-review#DEC-01](2026-11-05-20-34-decision-proportional-pr-review.md#DEC-01) | Proportional PR review and bounded corrections | Accepted | Configured platform owner | none |

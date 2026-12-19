@@ -81,6 +81,7 @@ other two.
 | [`tracker-linked-creation`](tracker-linked-creation/SKILL.md) | Create, link or reconcile a tracker epic and its tasks under the content contracts. |
 | [`long-task-commit-checkpoints`](long-task-commit-checkpoints/SKILL.md) | Branch, checkpoint, publish and land a long or multi-phase job. |
 | [`kontor-communication`](kontor-communication/SKILL.md) | Write comments, notices, reviews, fix requests, status messages and handoffs. |
+| [`kontor-product-ux`](kontor-product-ux/SKILL.md) | Design or review the Kontor product interface. |
 | [`pr-review`](pr-review/SKILL.md) | Review, re-review, fix and merge a pull request through the PR review desk. |
 | [`committee-protocol`](committee-protocol/SKILL.md) | Run a formal committee with read-only seats, contrasting reviewers and a fresh judge. |
 | [`seat-cards`](seat-cards/SKILL.md) | Brief a role from its card, map role code, fleet slot, seed role and seat label, and apply the release installation boundary. |

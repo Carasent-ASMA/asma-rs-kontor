@@ -22,7 +22,7 @@ import { readPinnedSummary, summaryStateRoot } from "./session-summaries";
 import { readProviderCatalog } from "./provider-catalog";
 import type { HostConfigDeps } from "./opencode-config";
 import { readFloor } from "./floor";
-import { DEFAULT_SESSION_PROMPTS_YAML } from "./session-prompts-default";
+import { DEFAULT_SESSION_PROMPTS_YAML, RETIRED_TEMPLATES } from "./session-prompts-default";
 import { KINDS, PERSONA_KINDS, SESSION_PROMPTS_STATE, builtinCatalog, loadPromptCatalog, sha256, templateVersion,
   type PersonaKind, type PromptCatalog, type ResolvedPrompts } from "./session-prompts";
 import {
@@ -113,21 +113,9 @@ const LEGACY_REVISIONS: Partial<Record<PersonaKind, readonly string[]>> = {
   "lsa-bound": ["45f06ec082fe", "64700cb1a9f8", "810bab78621d", "a7fb22855cd9", "221f330876c5"],
   "tpm-bound": ["98c59773a1f2", "496bf80c8f76", "85b625734f46", "c7fe2396c1ac", "f2dd71d1af35"],
 };
-/**
- * Retired compiled-in defaults by full revision (PREVIOUS_DEFAULT_REVISIONS), each with the exact template hash it
- * issued per reissuable kind. A session pinned to one of them is recognised only for that exact kind and hash.
- * session-prompts.test.ts fails when sync-default retires a default that has no row here.
- */
-export const RETIRED_DEFAULT_TEMPLATES: ReadonlyMap<string, Readonly<Partial<Record<PersonaKind, string>>>> = new Map([
-  // The default before progress-aware delivery. Match both the exact pin and the issued persona.
-  ["6b3886478ecb1abcfa0be0f1fcfe6bfe2e0ff07e8c5349531a5837553e6c1503", {
-    "lsa-chat": "4e635481f228", "lsa-ad-hoc": "ae8e19ad03a8", "lsa-ticket": "7276aec7015e",
-    "lsa-bound": "dca53f0709ba", "tpm-ticket": "181edbefdd3c", "tpm-bound": "afe0edef79e2",
-  }],
-  // ASMA-9561 (dc5bfd1d).
-  ["a6512f562c64fd19453e2a6599d97027ba867a0b12065c1c57915434223bf332", { "lsa-chat": "7b53a381ef0b", "lsa-ad-hoc": "02a97a78d109",
-    "lsa-ticket": "14af94c4d850", "lsa-bound": "ef62c1f8b151", "tpm-ticket": "181edbefdd3c", "tpm-bound": "afe0edef79e2" }],
-]);
+/** Exact retired revision, persona and template bindings retained by sync-default. */
+export const RETIRED_DEFAULT_TEMPLATES: ReadonlyMap<string, Readonly<Partial<Record<PersonaKind, string>>>> =
+  new Map(Object.entries(RETIRED_TEMPLATES));
 /** A project chat grants no desk authority and is never issued again by takeover. */
 const REISSUABLE = KINDS.filter((kind) => kind !== "lsa-project");
 const PERSONA_LABEL = /^(kontor-[a-z-]+?)(\+bootstrap)?@([0-9a-f]{12})$/;

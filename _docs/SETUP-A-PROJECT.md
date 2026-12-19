@@ -451,6 +451,7 @@ code-discovery skills beside them. The catalog is
 | Advisor (LSA) | `decision-records`, `create-implementation-plan`, `document-organization` |
 | Delivery (SWE) | `long-task-commit-checkpoints`, the project's code-discovery and module skills |
 | Reviewers and judge | `pr-review`, `seat-cards`, `committee-protocol` |
+| Contributors changing Kontor product UI only | `kontor-product-ux` |
 | Everyone | `docs-navigation`, `experience-memory`, `ubiquitous-language`; `mutation-testing` when the plan requires it |
 
 Each repeated rule has one owner. Link to the owning skill instead of copying

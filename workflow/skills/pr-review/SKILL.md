@@ -19,8 +19,9 @@ with `schema_version`, `poll_start_budget`, `active_pr_policy`,
 `ready_silence_days`, `draft_silence_days`, `fix_round_limit` and
 `revise_round_limit`. The policy
 owns the per-poll start budget, the active-PR policy, both silence windows and
-both legacy round limits. The lifetime budgets below count full reviews,
-correction attempts and delta verifications separately from fix-PR revisions.
+both legacy round limits. Read the admission policy recorded for this PR.
+Track full reviews, corrections and delta verifications separately. The
+legacy fix-PR revision limits apply only to that earlier workflow.
 
 The desk history root is `{{ project.pr_desk.history_root }}`, relative to
 `host.paths.data_root`. Resolve the learning log from exactly one root, in this
@@ -257,22 +258,43 @@ verification. Review seats remain read-only.
   repeat an uncertain publication.
 - Independently verify the appended delta, affected behavior and every
   unresolved finding. Reuse initial evidence only while its head/base,
-  criteria and policy remain applicable. An incomplete fix may take the next
-  bounded attempt. Never reapply a fix the author rejected, changed or reverted.
-- Enforce the project's separate durable limits for full reviews, correction
-  attempts and delta verifications per PR. Check the remaining allowance
-  before dispatch. Pushes, comments, callbacks, tier changes, replacement
-  seats and retries never reset these counters. When progress stops or the
-  relevant allowance runs out, hand off once to the LSA or configured owner
-  with evidence, remaining blockers and the resumption condition.
-  Exhaustion never supplies approval or hides a blocker; it does not prevent
-  an already qualified clean merge.
+  criteria and policy remain applicable. Preserve author changes, refusals
+  and reversions. Apply [review admission](#review-admission) before spending
+  another review, correction or delta check.
 - Final outcomes are `verified`, `rejected`, `duplicate`, `pre-existing` or
   `deferred`, each with a reason. `verified` names `fixed_sha` at the accepted
   head; `duplicate` names the surviving stable ID in `duplicate_of`.
   Confirmed actionable findings cannot be deferred into a passing PR.
   A pre-existing issue worsened or newly exposed by this change is in scope.
   No process proves the absence of all bugs.
+
+## Review admission
+
+Read the PR's recorded policy and current authority before dispatch.
+Preserve counts, controls and operation identities across handoffs, restarts,
+new commits and seat changes. Reconcile uncertain effects first. A hold
+preserves prior work and never supplies clearance to merge.
+
+- **Evidence.** For a PR explicitly admitted under `evidence`, reevaluate
+  changed work relevant to open findings, an affected base or new feedback.
+  A new commit ID alone proves nothing. An authorized lost-round replacement
+  must identify the original absent operation. A repeat repair needs the
+  latest correction receipt, independent failure evidence and a different
+  remedy. Keep the independent verifier and recheck the actual outcome.
+- **Legacy.** Honor the recorded separate limits and any scoped resumption.
+  Preserve older grants when the host adopts a new policy. Reconcile absent
+  or inconsistent evidence before applying any change in authority.
+
+When work stalls, record the missing evidence and what would allow progress.
+Investigate and resume within the existing grant. Escalate once only for a
+decision reserved to the owner. A count by itself makes no such decision
+on the evidence policy. Actual resource limits, STOP and author protections
+remain binding. An already qualified clean merge retains its existing gates.
+
+The [shared evidence evaluator](scripts/review_evidence.py) handles finding
+identity, reuse of a verified delta, comparison of Git changes and repair
+history. Invoke the installed copy from the trusted workflow. The host owns
+checkout selection, effect reconciliation, authorization, dispatch and storage.
 
 ## Author PR comments after the review
 
@@ -322,8 +344,8 @@ verification. Review seats remain read-only.
   follow-up, once. Silence supplies neither correction consent nor merge
   authority. A qualified PR merges under its existing grant without waiting
   for a silence deadline. Outside the grant, the desk only reports.
-- Author activity resets the silence clock, never the lifetime review or
-  correction budgets. A desk round alone does not reset the silence clock.
+- Author activity resets the silence clock only. A desk round alone leaves
+  that clock unchanged. Keep the recorded spending across both events.
 - **Vacation pauses:** the author's busy status, and an author comment whose
   line matches `away until <date>` (any line, ignoring case, ISO or
   `dd.mm.yyyy`), pause that PR's clocks; paused time never counts and the board

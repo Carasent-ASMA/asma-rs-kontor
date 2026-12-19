@@ -30,7 +30,7 @@ async function main(argv) {
   const [command, ...rest] = positionals;
   if (!command || rest.length) return { code: 2, document: { ok: false, problem: USAGE } };
   const prompts = await import(pathToFileURL(join(here, "../server/session-prompts.ts")).href);
-  const { DEFAULT_SESSION_PROMPTS_YAML: builtin, PREVIOUS_DEFAULT_REVISIONS: previous } = await import(pathToFileURL(join(here, "../server/session-prompts-default.ts")).href);
+  const { DEFAULT_SESSION_PROMPTS_YAML: builtin, PREVIOUS_DEFAULT_REVISIONS: previous, RETIRED_TEMPLATES: history } = await import(pathToFileURL(join(here, "../server/session-prompts-default.ts")).href);
   const selected = values["config-dir"] ?? process.env.KONTOR_CONFIG_DIR;
   // A relative selection resolves once, against this invocation's directory, and is recorded absolute.
   const configDir = selected ? resolve(process.cwd(), selected) : undefined;
@@ -53,8 +53,16 @@ async function main(argv) {
         "// Generated from config/examples/packs/session-prompts.yml by scripts/session-prompts.mjs sync-default.\n"
         + `export const SHIPPED_LEAD: { provider: string; model: string | null } = ${JSON.stringify(leadDefault)};\n`);
       // The default being replaced stays recognisable, so an unchanged copy of it is refreshed rather than kept as custom.
-      const earlier = source === builtin ? previous : [...new Set([...previous, prompts.sha256(builtin)])];
-      writeFileSync(join(here, "../server/session-prompts-default.ts"), defaultModule(source, earlier));
+      const retired = { ...history };
+      if (source !== builtin) {
+        const { templates } = prompts.resolveSessionPrompts(builtin);
+        retired[prompts.sha256(builtin)] = Object.fromEntries(
+          prompts.KINDS.filter((kind) => kind !== "lsa-project" && templates[kind] !== null)
+            .map((kind) => [kind, prompts.sha256(templates[kind]).slice(0, 12)]),
+        );
+        delete retired[prompts.sha256(source)];
+      }
+      writeFileSync(join(here, "../server/session-prompts-default.ts"), defaultModule(source, retired));
       return { revision: prompts.sha256(source) };
     },
   }[command];
@@ -67,12 +75,13 @@ async function main(argv) {
   }
 }
 
-export function defaultModule(source, previous = []) {
+export function defaultModule(source, retired = {}) {
   return "// Generated from config/examples/packs/session-prompts.yml by `node scripts/session-prompts.mjs sync-default`.\n"
     + "// Do not edit: change the example and regenerate. test/session-prompts.test.ts fails when they differ.\n"
     + `export const DEFAULT_SESSION_PROMPTS_YAML = ${JSON.stringify(source)};\n`
     + "// Earlier shipped defaults by sha256: install.mjs refreshes an unchanged copy of one instead of keeping it as custom.\n"
-    + `export const PREVIOUS_DEFAULT_REVISIONS: readonly string[] = ${JSON.stringify(previous)};\n`;
+    + "export const RETIRED_TEMPLATES = " + JSON.stringify(retired, null, 2) + " as const;\n"
+    + "export const PREVIOUS_DEFAULT_REVISIONS: readonly string[] = Object.keys(RETIRED_TEMPLATES);\n";
 }
 
 // Run only as the invoked entry, compared by real path: Node runs the main module from its real path, so a
