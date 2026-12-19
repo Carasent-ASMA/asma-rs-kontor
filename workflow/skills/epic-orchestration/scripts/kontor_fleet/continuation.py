@@ -759,7 +759,13 @@ def trigger(
         calls.add(call)
         check = _assertion_check(row, cwd) if repairs else None
         if row.get("status") == "completed" and not row.get("error"):
-            later_success = True
+            detail = row.get("detail")
+            if repairs and row.get("name") == "shell" and isinstance(detail, dict):
+                if "exitCode" in detail:
+                    if type(detail["exitCode"]) is not int or detail["exitCode"] != 0:
+                        return None
+                    if detail.get("type") == "shell" and detail.get("cwd") == cwd:
+                        later_success = True
             if check:
                 passes[check] = passes.get(check, 0) + 1
         elif check and passes.get(check):

@@ -1544,7 +1544,10 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
             type="tool_call", name="shell", callId="read", status="failed",
             detail=detail, error={"message": "Command exited with code 1"},
         )
-        write = dict(type="tool_call", name="shell", callId="write", status="completed")
+        write = dict(
+            type="tool_call", name="shell", callId="write", status="completed",
+            detail=dict(type="shell", cwd="/mnt/data/src", exitCode=0),
+        )
         reply = dict(type="assistant_message", text=field)
 
         def check(*rows, status="idle"):
@@ -1554,6 +1557,11 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.assertIsNone(check(probe, write, reply, status="error"))
         self.assertIsNone(check(probe, reply))
         self.assertIsNone(check(write, probe, reply))
+        for bad in (1, False, None, "0"):
+            with patch.dict(write["detail"], exitCode=bad):
+                self.assertIsNone(check(probe, write, reply))
+        with patch.dict(write["detail"], cwd="/elsewhere"):
+            self.assertIsNone(check(probe, write, reply))
         self.assertIsNone(check(probe, write, probe, reply))
         for change in (
             dict(command=cmd + "; publish"),
