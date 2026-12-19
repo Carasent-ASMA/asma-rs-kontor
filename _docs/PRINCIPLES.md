@@ -58,6 +58,12 @@ Preserve the obligations. Keep questioning the methods.
 | Operational policy | The [workflow](WORKFLOW.md), selected roles, gates, recovery bounds and acceptable risk | When the applicable owner changes the method under those contracts |
 | Runtime configuration | Selected versions, routes, resources and limits | As conditions change through authorized selection, activation and readback |
 
+Kontor owns reusable delivery capabilities and their defaults. Each project
+owns its independently selected configuration. Share a resource only within
+its declared scope. A common implementation or shared fleet never confers
+another project's authority. Prefer a configurable shared operation before
+adding a project adapter. Keep adapters limited to genuinely local contracts.
+
 Keep each rule in its owning layer. Instructions point to that source.
 A new model can justify retesting a procedure. It cannot approve a change
 of authority. If a rule conflicts with an obligation, preserve the active

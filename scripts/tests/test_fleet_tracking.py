@@ -128,3 +128,34 @@ def test_selection_does_not_follow_a_foreign_git_environment(world, monkeypatch)
     monkeypatch.setenv("GIT_DIR", str(repo.parent / "missing"))
     monkeypatch.setenv("GIT_WORK_TREE", str(repo.parent / "elsewhere"))
     assert tracker.refresh(pin, force=True) == pin
+
+
+@pytest.mark.parametrize("name", ["config", "separate/configs"])
+def test_replica_release_uses_enrolled_directory(world, tmp_path, name):
+    import json
+    import shutil
+
+    tracker, upstream, repo, first = world
+    if name != "config":
+        target = upstream / name
+        target.parent.mkdir()
+        _git(upstream, "mv", "config", name)
+        _git(upstream, "commit", "-qm", "move")
+        _git(repo, "pull", "--ff-only")
+    replica = tmp_path / "installation"
+    shutil.copytree(first, replica)
+    tracker = tracking.Tracker(
+        tmp_path / "fresh" / "selector", _project, _policy, "main", name
+    )
+    tracker.follow(repo, repo / name, targets=json.dumps([str(replica)]))
+    _policy(upstream / name).write_text("version: 2\n")
+    _git(upstream, "commit", "-qam", "upgraded policy")
+    latest = tracker.refresh(Path(tracker.selector.read_text().strip()), force=True)
+    wrong = "config" if name != "config" else "separate/configs"
+    wrong_tracker = tracking.Tracker(tracker.selector, _project, _policy, "main", wrong)
+    with pytest.raises(tracking.SelectionError, match="upstream changed"):
+        wrong_tracker.sync_replicas(latest)
+    assert _policy(replica).read_bytes() == _policy(first).read_bytes()
+    tracker.sync_replicas(latest)
+    assert _policy(replica).read_bytes() == _policy(latest).read_bytes()
+    assert tracker.sync_replicas(latest)["changes"] == []

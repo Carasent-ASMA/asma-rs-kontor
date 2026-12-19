@@ -30,7 +30,8 @@ sentence comes verbatim from the authoritative plan.
 
 Select the surface in the plan. Never switch silently.
 
-- Direct uses project commands and the selected config without a daemon.
+- Direct keeps coordination in Paseo. Use project commands and the selected
+  config. Authorized Kontor services can assist without taking over the plan.
 - Governed adds deterministic daemon enforcement to the same workflow
   only with both tracker label and plan marker.
 - Free keeps the safety floor and requested workflow pieces.

@@ -41,8 +41,9 @@ combination.
   for trusted autonomous delivery. Its workflow applies on both surfaces.
 - **`kontord`** is the optional deterministic control plane: daemon, store,
   `/v1` API, MCP server, CLI and console.
-- **Paseo-direct** runs the workflow without a daemon. `kontord` unavailability
-  never blocks it.
+- **Paseo-direct** keeps coordination in Paseo. It works without a daemon
+  and can use authorized `kontord` services. A missing service holds only
+  operations that require it. Never bypass their authority checks.
 - **Kontor-governed** runs the workflow through `kontord`. An epic is governed
   only when the plan states `orchestration: kontor` and `Orchestration: kontor`
   and the tracker epic carries the `orchestration-kontor` label (legacy
@@ -56,6 +57,8 @@ The glossary explains the [two uses of `kontor` in a plan](GLOSSARY.md#the-konto
 
 The [constitution](PRINCIPLES.md#constitution) protects organizational
 integrity as the [structure evolves](decisions/2026-12-19-14-03-decision-organizational-integrity.md#DEC-01).
+The [project configuration proposal](decisions/2026-12-19-19-42-decision-project-configuration.md#DEC-01)
+describes the division of responsibility between a project and reusable services.
 Keep three questions separate when arranging work.
 
 - **Authority.** Who may make each decision, and which choices has the human team reserved?

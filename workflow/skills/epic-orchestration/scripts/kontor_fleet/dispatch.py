@@ -57,7 +57,7 @@ def _sha(text: str) -> str:
 
 
 def _workspace(place: dict) -> None:
-    project = "ESW • " + place["epic"]
+    project = place.get("project_name", "ESW • " + place["epic"])
     space = "TSW • " + place["task"]
     projects = [r["projectId"] for r in _rows("project", "ls") if r.get("name") == project]
     require(projects == [place["project_id"]], "Project identity changed.")
@@ -883,6 +883,20 @@ def _dispatch(
     project, _ = guidance._config(path)
     settings = _policy(path, binding, role)
     modes = settings["modes"]
+    if "paseo_project" in settings:
+        native = direct._mapping(settings["paseo_project"])
+        name = native.get("name")
+        require(
+            set(native) == {"id", "name"}
+            and native["id"] == place["project_id"]
+            and isinstance(name, str)
+            and bool(name.strip())
+            and name == name.strip()
+            and name.isprintable(),
+            "Placement must match the configured Paseo project.",
+        )
+        # Included in the reserved scope, then rechecked against native inventory.
+        place["project_name"] = name
     if watch:
         require(
             watch.get("goal_id") == goal and binding in settings.get("watch_bindings", []),

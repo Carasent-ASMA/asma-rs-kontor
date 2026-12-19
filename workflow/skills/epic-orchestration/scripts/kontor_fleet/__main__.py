@@ -1,0 +1,137 @@
+"""Project operations on the standalone Kontor workflow pack."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+from pathlib import Path
+
+from . import direct, dispatch, guidance, watcher
+from .project import Project, _identity
+
+
+def _commands() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__)
+    parser.add_argument("--config-dir", required=True, type=Path)
+    commands = parser.add_subparsers(dest="action", required=True)
+    bind = commands.add_parser("bind", help="Enroll a project without changing its files.")
+    sources = bind.add_mutually_exclusive_group()
+    sources.add_argument("--repository", type=Path, help="Follow the approved Git branch.")
+    sources.add_argument("--shared-fleet", type=Path, help="Use a shared local fleet file.")
+    bind.add_argument("--branch", default="master")
+    show = commands.add_parser("show", help="Report the effective pin without exposing settings.")
+    choice = show.add_mutually_exclusive_group()
+    choice.add_argument("--sync", action="store_true")
+    choice.add_argument("--pin", help="Inspect a historical snapshot without activating it.")
+    choice.add_argument("--worktree", type=Path, help="Check a same-project config override.")
+    upgrade = commands.add_parser("defaults", help="Preview or apply compatible default updates.")
+    upgrade.add_argument("--apply", action="store_true")
+    tick = commands.add_parser("tick", help="Observe enrolled orphans from an existing watcher.")
+    tick.add_argument("--label", required=True)
+    authorize = commands.add_parser("authorize-recovery", help="Amend an existing stopped watcher.")
+    authorize.add_argument("--label", required=True)
+    authorize.add_argument("--standing-sha256", required=True)
+    authorize.add_argument("--binding-key", required=True, action="append")
+    finish = commands.add_parser("result", help="Record independent guidance evidence.")
+    finish.add_argument("--result", type=Path, required=True)
+    route = commands.add_parser("resolve", help="Select an eligible route without sending.")
+    run = commands.add_parser("dispatch", help="Dispatch or observe one supervised direct task.")
+    for p in (route, run):
+        p.add_argument("--binding-key", required=True)
+        p.add_argument("--host-file", type=Path)
+        p.add_argument("--unavailable-account", action="append", default=[])
+        p.add_argument("--excluded-vendor", action="append", default=[])
+    run.add_argument("--assignment", type=Path, required=True)
+    run.add_argument("--placement", type=Path, required=True)
+    run.add_argument("--observe", action="store_true")
+    run.add_argument("--pin", help="Read an earlier admission with --observe only.")
+    finish.add_argument("--pin", help="Verify evidence for the original snapshot.")
+    run.add_argument("--label", help="Existing independently authorized watcher.")
+    return parser
+
+
+def run(args: argparse.Namespace):
+    project = Project(args.config_dir)
+    if args.action == "bind":
+        if args.branch != "master" and not args.repository:
+            raise ValueError("Branch requires a repository.")
+        pin = project.bind(repo=args.repository, branch=args.branch, shared=args.shared_fleet)
+        return project.report(pin)
+    if args.action == "show":
+        if args.worktree:
+            other = Project(args.worktree)
+            if other.identity != project.identity:
+                raise ValueError("Wrong project.")
+            return dict(project.report(other.config), source="worktree", snapshot=None)
+        pin = project.retained(args.pin) if args.pin else project.current(force=args.sync)
+        return project.report(pin)
+    if args.action == "defaults":
+        from .defaults import update
+
+        source = project._profile()
+        if args.apply and source["source"] != "local":
+            raise ValueError("Update tracked defaults through a reviewed source change.")
+        return update(project.config, project.state / "defaults.json", apply=args.apply)
+    owner = None
+    if getattr(args, "label", None):
+        owner = watcher.Watcher(project.tracker(), watcher.LaunchAgent(args.label))
+    if args.action == "tick":
+        return owner.tick()
+    if getattr(args, "pin", None):
+        if args.action != "result" and not args.observe:
+            raise ValueError("A historical snapshot cannot grant a new dispatch.")
+        pin = project.retained(args.pin)
+    else:
+        pin = project.current(force=not getattr(args, "observe", False))
+    if args.action == "authorize-recovery":
+        return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
+    if args.action == "result":
+        return guidance.record(pin, args.result)
+    host = args.host_file or project.config / "host.yml"
+    unavailable = tuple(args.unavailable_account)
+    excluded = tuple(args.excluded_vendor)
+    if args.action == "resolve":
+        return direct.resolve_direct(
+            pin,
+            host,
+            args.binding_key,
+            unavailable_accounts=unavailable,
+            excluded_vendors=excluded,
+        )
+
+    def before_effect(selected, machine, route):
+        if project.current() != selected or _identity(selected) != project.identity:
+            raise ValueError("Selection moved before delivery.")
+        watcher.check_handoff(selected, machine, route)
+
+    receipt = dispatch.dispatch(
+        pin,
+        host,
+        args.binding_key,
+        args.assignment,
+        args.placement,
+        unavailable,
+        excluded,
+        before_effect,
+        observe=args.observe,
+        supervise=not args.observe,
+        watch_grant=owner.registration if owner else None,
+    )
+    return dict(receipt, snapshot=pin.name)
+
+
+def main() -> int:
+    args = _commands().parse_args()
+    try:
+        result = run(args)
+    except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError):
+        print(json.dumps({"status": "held", "operation": args.action}))
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    rows = result if isinstance(result, list) else [result]
+    return int(any(isinstance(row, dict) and row.get("status") == "held" for row in rows))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
