@@ -2187,14 +2187,50 @@ describe("PR506 review rework", () => {
       "persona.revision": builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision });
     const config = h.effects.create[0]!.config as { systemPrompt?: string };
     expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
-    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
-    expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
+    // ASMA-9626: an upgraded LSA successor carries operator-requested delivery, never the removed delivery-seat bans.
+    expect(config.systemPrompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to personally implement, merge, release and install what it asks, including the relevant prerequisite recovery and issue work.");
+    expect(config.systemPrompt).toContain("Before acting, confirm the request is the operator's own message in this session.");
     expect(config.systemPrompt).toContain("No release grant authorizes scheduler changes.");
-    expect(config.systemPrompt).toContain("No package installs, hook installs or scheduler writes.");
-    expect(config.systemPrompt).toContain("never restore or install packages personally.");
+    expect(config.systemPrompt).toContain("No hook installs or scheduler writes.");
+    expect(config.systemPrompt).toContain("never under a release grant.");
     expect(config.systemPrompt).toContain("Suspend only the affected operation or scope and continue unrelated work within existing authorization.");
+    expect(config.systemPrompt).not.toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(config.systemPrompt).not.toContain("never restore or install packages personally.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(h.agents.get(predecessor.id)!.archivedAt).not.toBeNull();
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+
+  // ASMA-9626: a bound LSA the ASMA-9561 host started carries that retired default's full revision as its pin.
+  const RETIRED_DEFAULT = "a6512f562c64fd19453e2a6599d97027ba867a0b12065c1c57915434223bf332";
+  it.each([
+    ["the exact retired template", "kontor-lsa-bound@ef62c1f8b151", true],
+    ["the exact retired bootstrap template", "kontor-lsa-bound+bootstrap@ef62c1f8b151", true],
+    ["the new template", personaVersion("lsa-bound", true), false],
+    ["an older unrelated template", "kontor-lsa-bound@45f06ec082fe", false],
+    ["another kind's retired template", "kontor-lsa-bound@14af94c4d850", false],
+  ] as const)("takes over a retired-default pinned bound LSA only with %s", async (_name, persona, accepted) => {
+    const requestId = "0f1e2d3c-4b5a-4968-8776-655443322113", title = "LSA • ASMA-100 • Route review";
+    const predecessor = agent("agent-1", { title, labels: { role: "LSA", epic: "ASMA-100", "title.auto": title, persona, "persona.revision": RETIRED_DEFAULT, "create.request": requestId } });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: "LSA" }, targetProvider: "claude" });
+    h.deps.create = { ...h.deps.create, record: async () => ({
+      request: { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: predecessor.labels!, provider: predecessor.provider, model: predecessor.model!, effort: "high", modeId: "default", at: "2026-12-18T08:00:00Z" },
+      outcome: { requestId, state: "verified", title, agentId: predecessor.id, workspaceId: predecessor.workspaceId!, message: "Verified", differences: [], persona: "supported", checkedAt: "2026-12-18T08:00:00Z" },
+    }) };
+    const review = await h.ready();
+    if (!accepted) {
+      expect(review).toMatchObject({ state: "refused", message: expect.stringContaining("not a revision this project can reissue") });
+      expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+      return;
+    }
+    expect(review.state, review.message).toBe("ready");
+    expect(await h.apply(review)).toMatchObject({ state: "succeeded" });
+    const successor = [...h.agents.values()].find((entry) => entry.id !== predecessor.id)!;
+    // Only the retired hashes are kept, so the successor is issued, and pinned, as the current compiled-in default.
+    expect(successor.labels).toMatchObject({ persona: personaVersion("lsa-bound", true), "persona.revision": builtinCatalog(DEFAULT_SESSION_PROMPTS_YAML).builtin.revision });
+    const config = h.effects.create[0]!.config as { systemPrompt?: string };
+    expect(config.systemPrompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to personally implement, merge, release and install what it asks, including the relevant prerequisite recovery and issue work.");
+    expect(config.systemPrompt).not.toContain("Coordinate authorized releases through the assigned delivery SWE.");
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
 
@@ -3405,7 +3441,8 @@ describe("created and promoted lead refresh under supported takeover", () => {
     expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
     const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
     expect(config.systemPrompt).toContain("and the orchestration label its owning workflow prescribes for that launch");
-    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(config.systemPrompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to personally implement, merge, release and install what it asks, including the relevant prerequisite recovery and issue work.");
+    expect(config.systemPrompt).not.toContain("Coordinate authorized releases through the assigned delivery SWE.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect(config.systemPrompt).toContain(`Your Paseo title is "${originalTitle}"`);
     if (variation === "operator-title" || variation === "operator-unprefixed-title") {
@@ -3430,9 +3467,10 @@ describe("created and promoted lead refresh under supported takeover", () => {
     const successor = [...h.agents.values()].find((entry) => entry.id !== sourceId)!;
     expect(successor.labels).toMatchObject({ role: "LSA", epic: "ASMA-100", "title.auto": originalTitle, persona: personaVersion("lsa-chat", true) });
     const config = h.effects.create.at(-1)!.config as { systemPrompt?: string };
-    expect(config.systemPrompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
-    expect(config.systemPrompt).toContain("Lead status gives no installation authority.");
-    expect(config.systemPrompt).toContain("never restore or install packages personally.");
+    expect(config.systemPrompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to personally implement, merge, release and install what it asks, including the relevant prerequisite recovery and issue work.");
+    expect(config.systemPrompt).toContain("lead status alone gives no installation authority.");
+    expect(config.systemPrompt).not.toContain("Lead status gives no installation authority.");
+    expect(config.systemPrompt).not.toContain("never restore or install packages personally.");
     expect(config.systemPrompt).not.toContain("Never write a kontor.* label or an orchestration label.");
     expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
   });
@@ -3827,9 +3865,10 @@ describe("created and promoted lead refresh under supported takeover", () => {
       "takeover.predecessor": prior.id, ...(bound ? { epic: "ASMA-100", "title.auto": keyedTitle } : {}) });
     if (!bound) expect(next.labels).not.toHaveProperty("epic");
     const prompt = (first.h.effects.create.at(-1)!.config as { systemPrompt?: string }).systemPrompt!;
-    expect(prompt).toContain("Coordinate authorized releases through the assigned delivery SWE.");
+    expect(prompt).toContain("The operator's own explicit request in this session is sufficient task authority for you to personally implement, merge, release and install what it asks, including the relevant prerequisite recovery and issue work.");
     expect(prompt).toContain("No release grant authorizes scheduler changes.");
-    expect(prompt).toContain("never restore or install packages personally.");
+    expect(prompt).toContain("restore declared dependencies only in isolation through the project's approved setup workflow, never under a release grant.");
+    expect(prompt).not.toContain("never restore or install packages personally.");
     expect(prompt).toContain("Preserve mandatory ticket-level stops.");
     if (bound) {
       expect(await discoverCanonical(first.h.client as never, first.h.createRoot, "ASMA-100")).toMatchObject({ kind: "one", agent: { id: next.id } });

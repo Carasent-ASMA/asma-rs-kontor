@@ -112,16 +112,25 @@ export function installedPrompts(): PromptReader {
   return (paseoProject) => loadPromptCatalog(root, DEFAULT_SESSION_PROMPTS_YAML, paseoProject);
 }
 
-// Compiled revisions issued before the prompts became configuration (664a5e72 with ASMA-9560, 068d3869, ASMA-9552,
-// ASMA-9520 and the pre-ASMA-9520 revisions). Only their hashes are kept: a takeover reissues them as the compiled-in
-// default. The 664a5e72 lsa-chat and lsa-adhoc templates equal the shipped default; they are listed so that a later
-// default keeps them reissuable.
+// Unpinned compiled revisions issued before the prompts became configuration (664a5e72 with ASMA-9560, 068d3869,
+// ASMA-9552, ASMA-9520 and the pre-ASMA-9520 revisions). Only their hashes are kept: a takeover reissues them as the
+// compiled-in default. Every session issued since configuration carries a pin; see RETIRED_DEFAULT_TEMPLATES.
 const LEGACY_REVISIONS: Partial<Record<PersonaKind, readonly string[]>> = {
   "lsa-chat": ["7b53a381ef0b", "1a470872b7c7", "c7a9c7547e38", "1c0e8f6e6ee6", "6eec3c52d7f6"],
   "lsa-ad-hoc": ["02a97a78d109", "d2c11a8d1fc4", "108802271652", "6897453290bd", "af322735f939"],
   "lsa-bound": ["45f06ec082fe", "64700cb1a9f8", "810bab78621d", "a7fb22855cd9", "221f330876c5"],
   "tpm-bound": ["98c59773a1f2", "496bf80c8f76", "85b625734f46", "c7fe2396c1ac", "f2dd71d1af35"],
 };
+/**
+ * Retired compiled-in defaults by full revision (PREVIOUS_DEFAULT_REVISIONS), each with the exact template hash it
+ * issued per reissuable kind. A session pinned to one of them is recognised only for that exact kind and hash.
+ * session-prompts.test.ts fails when sync-default retires a default that has no row here.
+ */
+export const RETIRED_DEFAULT_TEMPLATES: ReadonlyMap<string, Readonly<Partial<Record<PersonaKind, string>>>> = new Map([
+  // ASMA-9561 (dc5bfd1d).
+  ["a6512f562c64fd19453e2a6599d97027ba867a0b12065c1c57915434223bf332", { "lsa-chat": "7b53a381ef0b", "lsa-ad-hoc": "02a97a78d109",
+    "lsa-ticket": "14af94c4d850", "lsa-bound": "ef62c1f8b151", "tpm-ticket": "181edbefdd3c", "tpm-bound": "afe0edef79e2" }],
+]);
 /** A project chat grants no desk authority and is never issued again by takeover. */
 const REISSUABLE = KINDS.filter((kind) => kind !== "lsa-project");
 const PERSONA_LABEL = /^(kontor-[a-z-]+?)(\+bootstrap)?@([0-9a-f]{12})$/;
@@ -134,7 +143,9 @@ export function personaVersion(kind: PersonaKind, supported: boolean): string {
  * The kind of one exact persona label and the revision that issued it; null `issued` is a compiled legacy revision.
  * A session issued from configuration carries the exact revision (`pin`, its persona.revision label), because two
  * revisions may share a template and differ only in their bootstrap messages. An unpinned label predates
- * configuration, so only the compiled-in default or a compiled legacy revision can have issued it.
+ * configuration, so only the compiled-in default or a compiled legacy revision can have issued it. A pin naming a
+ * retired compiled-in default that no project retains matches only the exact template hash that default issued for
+ * the label's kind (RETIRED_DEFAULT_TEMPLATES); every other pairing refuses.
  */
 function issuedPersona(label: string, pin: string | undefined, catalog: PromptCatalog): { kind: PersonaKind; previous: boolean; issued: ResolvedPrompts | null } | null {
   const match = PERSONA_LABEL.exec(label);
@@ -143,7 +154,10 @@ function issuedPersona(label: string, pin: string | undefined, catalog: PromptCa
   const issues = (entry: ResolvedPrompts) => entry.templates[kind] !== null && sha256(entry.templates[kind]!).slice(0, 12) === match[3];
   if (pin !== undefined) {
     const pinned = catalog.known.find((entry) => entry.revision === pin);
-    return pinned && issues(pinned) ? { kind, previous: false, issued: pinned } : null;
+    if (pinned) return issues(pinned) ? { kind, previous: false, issued: pinned } : null;
+    if (RETIRED_DEFAULT_TEMPLATES.get(pin)?.[kind] !== match[3]) return null;
+    // Its text is not kept: an unchanged template is the current one, a changed one upgrades to the default.
+    return issues(catalog.builtin) ? { kind, previous: false, issued: catalog.builtin } : { kind, previous: true, issued: null };
   }
   if (issues(catalog.builtin)) return { kind, previous: false, issued: catalog.builtin };
   return LEGACY_REVISIONS[kind]?.includes(match[3]!) ? { kind, previous: true, issued: null } : null;
@@ -161,7 +175,7 @@ export function effectivePersonaVersion(label: string, catalog: PromptCatalog = 
 }
 /**
  * Exact lsa-ad-hoc revisions that could have issued a verified chained ADAM successor under an earlier or
- * current host. The 664a5e72 host issued 02a97a78d109, the 068d3869 host issued d2c11a8d1fc4, the prior
+ * current host. The 664a5e72 and ASMA-9561 hosts issued 02a97a78d109, the 068d3869 host issued d2c11a8d1fc4, the prior
  * ASMA-9552 host issued 108802271652 and the prior ASMA-9520 host issued 6897453290bd (all supported and
  * bootstrap); pre-ASMA-9520 af322735f939 predates the chain rule and is deliberately not accepted. Current
  * revisions, compiled or activated for this project, stay eligible.

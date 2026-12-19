@@ -234,6 +234,26 @@ describe("ADHOC LSA conditional promotion", () => {
     expect(s.run).not.toHaveBeenCalled();
   });
 
+  // ASMA-9626: an ADHOC chat the ASMA-9561 host started carries that retired default's full revision as its pin.
+  const RETIRED_DEFAULT = "a6512f562c64fd19453e2a6599d97027ba867a0b12065c1c57915434223bf332";
+  it.each(["kontor-lsa-chat@7b53a381ef0b", "kontor-lsa-adhoc@02a97a78d109", "kontor-lsa-adhoc+bootstrap@02a97a78d109"])(
+    "recognises %s under the retired-default pin as a legacy ADHOC persona, with no effect", async (persona) => {
+      const source = agent("agent-adhoc", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona, [PROMPTS_REVISION_LABEL]: RETIRED_DEFAULT } });
+      const s = await setup({ source });
+      expect(await s.service.promote({ requestId: randomUUID(), agentId: source.id, epic: "ASMA-100" }))
+        .toMatchObject({ state: "refused", message: expect.stringContaining("legacy fixed ADHOC persona") });
+      expect([s.send.mock.calls.length, s.run.mock.calls.length, existsSync(join(s.root, "promotion-v1"))]).toEqual([0, 0, false]);
+    });
+
+  it.each([PERSONA_VERSION, "kontor-lsa-adhoc@d2c11a8d1fc4", "kontor-lsa-chat@02a97a78d109", "kontor-lsa-adhoc@14af94c4d850"])(
+    "refuses %s under the retired-default pin as a pin this project never issued for it", async (persona) => {
+      const source = agent("agent-adhoc", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona, [PROMPTS_REVISION_LABEL]: RETIRED_DEFAULT } });
+      const s = await setup({ source });
+      expect(await s.service.promote({ requestId: randomUUID(), agentId: source.id, epic: "ASMA-100" }))
+        .toMatchObject({ state: "refused", message: expect.stringContaining("persona.revision pin is not a revision this project issued") });
+      expect([s.send.mock.calls.length, s.run.mock.calls.length, existsSync(join(s.root, "promotion-v1"))]).toEqual([0, 0, false]);
+    });
+
   it("refuses a legacy fixed ADHOC persona with an explicit same-ID refresh gap", async () => {
     const legacy = agent("agent-legacy", { labels: { role: "LSA", [TITLE_AUTO_LABEL]: sourceTitle, persona: "kontor-lsa-adhoc@79da7ff9c079" } });
     const s = await setup({ source: legacy });
