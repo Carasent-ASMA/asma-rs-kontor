@@ -21,6 +21,9 @@ documents link to them instead of restating them.
 
 ### Trusted autonomous delivery
 
+- **Mandate** means the agreed outcome, delegated decisions, protected
+  interests and limits. It covers reasonable steps needed to deliver the
+  outcome within those limits, including steps nobody anticipated.
 - **Trust** is justified confidence that Kontor can carry out a particular
   responsibility competently, within authority, with care for protected
   interests and an honest account of the result. The evidence applies to
@@ -32,8 +35,8 @@ documents link to them instead of restating them.
   interests can be checked independently against the mandate and the
   actual effects. Evidence supports only the [stage reached](#the-evidence-ladder).
 - **Trusted autonomous delivery** requires both. Evidence justifies reliance.
-  Delegation defines who may decide. Successful work can inform future
-  delegation, but it never enlarges its own mandate.
+  Delegation defines who may decide. Evidence can satisfy conditions the
+  owner set in advance. Success alone grants no new authority.
 
 See the [constitution](PRINCIPLES.md#constitution) for the obligations and
 the [workflow](WORKFLOW.md#after-the-human-team-says-go) for how to proceed.

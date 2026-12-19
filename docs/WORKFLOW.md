@@ -110,10 +110,18 @@ force. Reuse the request, existing decisions, tests and receipts. A small
 change may need only a focused check. This guidance adds no intake form,
 approval or meeting.
 
-A clear request to proceed supplies direction within the authority already
-available. Use existing project decisions and defaults. If something
-material is missing, ask one focused question with a recommendation.
-A fresh confirmation of the same decision adds no authority.
+A clear request delegates the choice of reasonable means within the
+[mandate](GLOSSARY.md#trusted-autonomous-delivery). Judge an unforeseen
+step by its effects. Use existing grants, decisions and defaults. When a
+grant depends on evidence, verify its conditions and proceed once they
+hold. A fresh confirmation of the same decision adds no authority.
+
+For example, a failing build can justify diagnosing the cause, restoring
+a declared dependency in the authorized checkout and rerunning the build.
+If the owner has authorized deployment to staging after specified checks,
+verify them and deploy. A successful staging run alone cannot authorize a
+production release. If that choice is reserved, prepare the release, keep
+other work moving and ask once with a recommendation.
 
 - **Continue.** Admit ready work within capacity. Move through implementation,
   testing, correction, independent review and the authorized delivery steps.
