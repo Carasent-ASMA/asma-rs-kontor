@@ -16,8 +16,14 @@ const topic = "test one-click chat";
 const next = "LSA • ADHOC • TEST ONE-CLICK CHAT";
 const handoff = "Keep existing permissions. Decide how to report stale PRs.";
 const selection = { projectId: "adam", provider: "codex", model: "test", effort: null, modeId: null };
-const message = (text: string, age = 1000, turnId = "turn") => ({
+type EntrySeed = { timestamp: string; turnId?: string; item: AgentTimelineItem; provider?: string };
+const message = (text: string, age = 1000, turnId = "turn"): EntrySeed => ({
   timestamp: new Date(Date.now() - age).toISOString(), turnId, item: { type: "user_message", text } as AgentTimelineItem,
+});
+const switchRow = (fromProvider: string, toProvider = fromProvider, age = 3000): EntrySeed => ({
+  timestamp: new Date(Date.now() - age).toISOString(), provider: toProvider,
+  item: { type: "provider_switch", fromProvider, toProvider,
+    context: { includedItems: 1, truncated: false, charCount: 10, budgetChars: 100 } } as AgentTimelineItem,
 });
 const tool = (seq: number, name = "read"): AgentTimelineItem => ({
   type: "tool_call", callId: String(seq), name, detail: { type: "plain_text" }, status: "completed", error: null,
@@ -42,13 +48,14 @@ async function setup(title = placeholder, provider = "codex") {
     activeTurn: { turnId: "turn", startedAt: new Date(Date.now() - 1000).toISOString() } as { turnId: string; startedAt: string } | null };
   const snapshot = () => structuredClone({ ...agent, ...native });
   const refresh = vi.fn(async () => ({ agent: snapshot() }));
-  const entries = [message("Bootstrap", 4000, "boot"), message("hi Adam", 3000, "hello"),
+  const entries: EntrySeed[] = [message("Bootstrap", 4000, "boot"), message("hi Adam", 3000, "hello"),
     message("Lest check if one click LSA", 2000, "clarify"), message("Does New chat open with my defaults?")];
   function page(limit = 200) {
-    const rows = entries.map((entry, i) => ({ ...entry, provider, seqStart: i + 1, seqEnd: i + 1,
+    const rows = entries.map((entry, i) => ({ ...entry, provider: entry.provider ?? provider, seqStart: i + 1, seqEnd: i + 1,
       sourceSeqRanges: [{ startSeq: i + 1, endSeq: i + 1 }], collapsed: [] }));
+    const activeSegmentStartSeq = rows.findLast(row => row.item.type === "provider_switch")?.seqStart ?? 0;
     return { agentId: id, agent: snapshot(), projection: "projected", epoch: "epoch", direction: "tail",
-      endCursor: { epoch: "epoch", seq: rows.length }, activeSegmentStartSeq: 0, retirements: [],
+      endCursor: { epoch: "epoch", seq: rows.length }, activeSegmentStartSeq, retirements: [],
       window: { minSeq: 1, maxSeq: rows.length, nextSeq: rows.length + 1 }, entries: rows.slice(-limit),
       hasOlder: rows.length > limit, hasNewer: false, gap: false, reset: false, staleCursor: false, error: null };
   }
@@ -108,12 +115,18 @@ describe("opening topics", () => {
   it("names an opening chat after its provider changes in place", async () => {
     const s = await setup(placeholder, "opencode");
     s.record.request.provider = "codex";
+    s.entries.splice(0, s.entries.length,
+      switchRow("codex", "opencode", 3000),
+      message("Plan a garden", 2000, "turn"),
+      { ...message("", 0), item: tool(3) });
     const result = await s.propose();
     expect(result.text).toContain("Title confirmed");
     expect(s.agent.title).toBe(next);
     expect(s.agent.labels["title.auto"]).toBe(next);
     expect(s.update).toHaveBeenCalledOnce();
     await s.fire();
+    expect(s.update).toHaveBeenCalledOnce();
+    expect((await readdir(join(s.root, "topics"))).sort()).toEqual([requestId + ".confirmed", requestId + ".named"]);
     expect(await confirmedTitleRequest(s.root, s.record as never, s.agent as never)).toMatchObject({ title: next });
   });
 
@@ -321,6 +334,67 @@ describe("opening evidence at tool invocation", () => {
     expect(tool.input.safeParse({ topic, turnId: "turn", timestamp: now }).success).toBe(false);
   });
 
+  it.each(["greeting", "bootstrap", "meaningful"])("refuses a switch after an earlier %s user even with the same provider", async kind => {
+    const s = await opening();
+    const earlier = kind === "greeting" ? message("hi Adam", 4000, "hello")
+      : kind === "bootstrap" ? message("Bootstrap", 4000, "boot") : message("Earlier ask", 4000, "prior");
+    s.entries.splice(0, s.entries.length, earlier, switchRow("codex", "codex", 3000), message("Plan a garden", 1000, "turn"));
+    s.native.activeTurn!.startedAt = s.entries.at(-1)!.timestamp;
+    await s.propose();
+    await s.fire();
+    expect(s.update).not.toHaveBeenCalled();
+  });
+
+  it("accepts missing no-switch segment metadata", async () => {
+    const s = await opening();
+    s.refetch.mockImplementation(async ({ limit }) => {
+      const page = s.page(limit);
+      delete (page as { activeSegmentStartSeq?: number }).activeSegmentStartSeq;
+      return page;
+    });
+    const result = await s.propose();
+    expect(result.text).toContain("Title confirmed");
+    expect(s.update).toHaveBeenCalledOnce();
+    await s.fire();
+  });
+
+  it("accepts a hidden pre-message switch marker before the first user", async () => {
+    const s = await opening();
+    s.refetch.mockImplementation(async () => {
+      const page = s.page();
+      const user = page.entries[0]!;
+      user.seqStart = user.seqEnd = 2;
+      user.sourceSeqRanges = [{ startSeq: 2, endSeq: 2 }];
+      page.activeSegmentStartSeq = 1;
+      page.window = { minSeq: 1, maxSeq: 2, nextSeq: 3 };
+      page.endCursor = { epoch: "epoch", seq: 2 };
+      return page;
+    });
+    const result = await s.propose();
+    expect(result.text).toContain("Title confirmed");
+    expect(s.update).toHaveBeenCalledOnce();
+    await s.fire();
+  });
+
+  it("refuses a rename when a switch intervenes before apply on a one-row tail", async () => {
+    for (const starting of [0, 1]) {
+      const s = await opening();
+      const current = message("Plan a garden", 2000, "turn");
+      if (starting) s.entries.splice(0, s.entries.length, switchRow("codex", "codex", 3000), current, { ...message("", 0), item: tool(3) });
+      else s.entries.splice(0, s.entries.length, current, { ...message("", 0), item: tool(2) });
+      s.native.activeTurn!.startedAt = current.timestamp;
+      s.refetch.mockImplementationOnce(async () => s.page()).mockImplementationOnce(async ({ limit }) => {
+        const before = s.entries.length;
+        s.entries.push(switchRow("codex", "codex", 1000), { ...message("", 0), item: tool(before + 2) });
+        return s.page(limit);
+      });
+      const result = await s.propose();
+      expect(result.text).not.toContain("Title confirmed");
+      await s.fire();
+      expect(s.update).not.toHaveBeenCalled();
+    }
+  });
+
   it.each(["failed", "canceled", "null turn", "wrong turn", "new turn", "newer completed", "gap", "rewound", "abort", "tool abort", "ended", "dispose",
     "creation", "workspace", "session", "changed message", "cwd", "provider", "request label", "title label", "manual", "archived", "promotion"])("does not spend a rename on %s", async problem => {
     const s = await opening();
@@ -488,6 +562,76 @@ describe("separate objective", () => {
     await s.fire();
     expect(s.append).toHaveBeenCalledOnce();
     expect(s.update).not.toHaveBeenCalled();
+  });
+
+  async function switchedOffer() {
+    const s = await setup(placeholder, "opencode");
+    s.record.request.provider = "codex";
+    s.entries.splice(0, s.entries.length, switchRow("codex", "opencode", 3000), message("Plan a garden", 2000, "turn"));
+    return s;
+  }
+
+  it("offers a separate topic after a provider switch before the first user row", async () => {
+    const s = await switchedOffer();
+    const reply = await s.propose({ topic: "Review stale PRs", handoff });
+    expect(reply.text).toContain("Proposal received");
+    await s.fire();
+    expect(s.append).toHaveBeenCalledOnce();
+    expect(s.append).toHaveBeenCalledWith(expect.objectContaining({ kind: topicKind, data: expect.objectContaining({ topic: "REVIEW STALE PRS", handoff }) }));
+    expect(s.update).not.toHaveBeenCalled();
+  });
+
+  it("offers without segment metadata when there was no switch", async () => {
+    const s = await setup();
+    s.refetch.mockImplementation(async ({ limit }) => {
+      const page = s.page(limit);
+      delete (page as { activeSegmentStartSeq?: number }).activeSegmentStartSeq;
+      return page;
+    });
+    await s.propose({ topic: "Review stale PRs", handoff });
+    await s.fire();
+    expect(s.append).toHaveBeenCalledOnce();
+  });
+
+  it.each([0, 1])("withholds an offer when a switch intervenes before completion (%i)", async starting => {
+    const s = starting ? await switchedOffer() : await setup();
+    if (!starting) s.entries.splice(0, s.entries.length, message("Plan a garden", 2000, "turn"));
+    const reply = await s.propose({ topic: "Review stale PRs", handoff });
+    expect(reply.text).toContain("Proposal received");
+    s.refetch.mockImplementationOnce(async ({ limit }) => {
+      const before = s.entries.length, provider = starting ? "opencode" : "codex";
+      s.entries.push(switchRow(provider, provider, 1000), { ...message("", 0), item: tool(before + 2) });
+      return s.page(limit);
+    });
+    await s.fire();
+    expect(s.append).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a late switch after an earlier user", (s: Awaited<ReturnType<typeof setup>>) => {
+      s.entries.splice(0, s.entries.length,
+        message("hello", 4000, "hello"), switchRow("opencode", "opencode", 3000), message("Plan a garden", 2000, "turn"));
+    }],
+    ["a user row from another provider", (s: Awaited<ReturnType<typeof setup>>) => {
+      s.entries.splice(0, s.entries.length,
+        switchRow("codex", "opencode", 3000),
+        { ...message("Old provider question", 2500, "prior"), provider: "codex" },
+        message("Plan a garden", 2000, "turn"));
+    }],
+    ["a switched truncated history", (s: Awaited<ReturnType<typeof setup>>) => {
+      s.entries.splice(0, s.entries.length,
+        switchRow("codex", "opencode", 3000),
+        message("Plan a garden", 2000, "turn"),
+        ...Array.from({ length: 220 }, (_, index) => ({ ...message("", 1000), item: tool(index + 3) })));
+    }],
+  ])("withholds an offer on %s", async (_, prepare) => {
+    const s = await setup(placeholder, "opencode");
+    s.record.request.provider = "codex";
+    prepare(s);
+    const reply = await s.propose({ topic: "Review stale PRs", handoff });
+    expect(reply.text).not.toContain("Proposal received");
+    await s.fire();
+    expect(s.append).not.toHaveBeenCalled();
   });
 
   async function offered() {
