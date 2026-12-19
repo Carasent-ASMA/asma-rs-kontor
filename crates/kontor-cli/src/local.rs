@@ -83,6 +83,7 @@ pub(crate) fn run(
     }
     match operation {
         LocalOperation::GitPolicy => git_policy::run(tool, arguments),
+        LocalOperation::GitWorktreeAdd => git_policy::worktree_add(tool, arguments),
         LocalOperation::Guidance => evaluate_guidance(tool),
         LocalOperation::ProjectInit => project_init::run(tool, arguments),
         LocalOperation::FleetPolicyResolve => match state_root {

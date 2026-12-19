@@ -33,6 +33,8 @@ struct Module {
 
 #[derive(Serialize)]
 struct Checkout {
+    #[serde(skip)]
+    url: String,
     checkout_name: String,
     path: String,
     base_branch: String,
@@ -115,6 +117,7 @@ fn catalog(
         result.insert(
             alias.to_owned(),
             Checkout {
+                url: module.url,
                 checkout_name: checkout.to_owned(),
                 path: module.path,
                 base_branch: branch,
@@ -128,7 +131,7 @@ pub(super) fn extend(
     args: &Value,
     rules: &ProjectBranchRules,
     mut body: Value,
-) -> Result<Value, &'static str> {
+) -> Result<(Value, Option<String>), &'static str> {
     if let Some(path) = args["publication_policy"].as_str() {
         let ci: Value = serde_json::from_slice(&input(path)?).map_err(|_| "invalid CI policy")?;
         if ci["schema_version"] != 1
@@ -140,6 +143,7 @@ pub(super) fn extend(
         }
         body["publication_policy_matches"] = true.into();
     }
+    let mut selected_url = None;
     if let Some(path) = args["catalog"].as_str() {
         let modules = catalog(
             path,
@@ -147,6 +151,10 @@ pub(super) fn extend(
             body["repository_root_alias"].as_str(),
         )?;
         body["modules"] = json!(modules);
+        selected_url = args["module"]
+            .as_str()
+            .and_then(|n| modules.get(n))
+            .map(|m| m.url.clone());
     }
     if ["ticket", "summary", "branch_type", "module"]
         .iter()
@@ -154,7 +162,7 @@ pub(super) fn extend(
     {
         body["preview"] = preview(args, rules, &body)?;
     }
-    Ok(body)
+    Ok((body, selected_url))
 }
 
 fn preview(args: &Value, rules: &ProjectBranchRules, body: &Value) -> Result<Value, &'static str> {

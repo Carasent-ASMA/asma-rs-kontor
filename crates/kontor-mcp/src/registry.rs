@@ -919,6 +919,8 @@ pub enum LocalOperation {
     FleetPolicyResolve,
     /// Inspect a selected project's Git rules without accessing a realm.
     GitPolicy,
+    /// Create an isolated checkout at the configured destination and pinned base.
+    GitWorktreeAdd,
     /// Evaluate one guidance request without reading project or realm state.
     Guidance,
     /// Initialize an editable project folder from the embedded defaults.
@@ -930,6 +932,7 @@ impl LocalOperation {
     pub const ALL: &'static [Self] = &[
         Self::FleetPolicyResolve,
         Self::GitPolicy,
+        Self::GitWorktreeAdd,
         Self::Guidance,
         Self::ProjectInit,
     ];
@@ -7133,6 +7136,69 @@ pub static REGISTRY: &[ToolSpec] = &[
         about: "Inspect local Git policy and check branch and commit naming without touching a checkout.",
     },
     ToolSpec {
+        name: "kontor_git_worktree_add",
+        tier: CallerTier::Operator,
+        execution: Execution::Local(LocalOperation::GitWorktreeAdd),
+        kind: OpKind::Write,
+        args: &[
+            req(
+                "config_dir",
+                Place::Body,
+                ArgType::Text,
+                "Selected project configuration directory.",
+            ),
+            req(
+                "project_root",
+                Place::Body,
+                ArgType::Text,
+                "Root of the project checkout.",
+            ),
+            req(
+                "base_commit",
+                Place::Body,
+                ArgType::Text,
+                "Full commit ID required at the configured base.",
+            ),
+            req(
+                "ticket",
+                Place::Body,
+                ArgType::Text,
+                "Confirmed tracker key.",
+            ),
+            req(
+                "branch_type",
+                Place::Body,
+                ArgType::Text,
+                "Configured branch type.",
+            ),
+            req(
+                "summary",
+                Place::Body,
+                ArgType::Text,
+                "Single-line summary for the new branch.",
+            ),
+            opt(
+                "catalog",
+                Place::Body,
+                ArgType::Text,
+                "Repository catalog used by this project.",
+            ),
+            opt(
+                "module",
+                Place::Body,
+                ArgType::Text,
+                "Catalog alias for a module checkout. Defaults to the project root.",
+            ),
+            opt(
+                "publication_policy",
+                Place::Body,
+                ArgType::Text,
+                "Check CI publication policy against the selected Git rules.",
+            ),
+        ],
+        about: "Create an isolated Git worktree at the project's configured path from a pinned base. Never publish, overwrite or reset.",
+    },
+    ToolSpec {
         name: "kontor_guidance",
         tier: CallerTier::Observer,
         execution: Execution::Local(LocalOperation::Guidance),
@@ -9937,6 +10003,22 @@ mod tests {
         for tool in REGISTRY {
             let keys = tool.args_in(Place::Header).count();
             match tool.kind {
+                OpKind::Write if tool.local() == Some(LocalOperation::GitWorktreeAdd) => {
+                    // The checkout path derived from project policy and the pinned
+                    // request identify this local operation. It never uses HTTP.
+                    assert_eq!(keys, 0);
+                    assert_eq!(tool.tier, CallerTier::Operator);
+                    for key in [
+                        "config_dir",
+                        "project_root",
+                        "ticket",
+                        "base_commit",
+                        "branch_type",
+                        "summary",
+                    ] {
+                        assert!(tool.args.iter().any(|arg| arg.name == key && arg.required));
+                    }
+                }
                 OpKind::Write if tool.local() == Some(LocalOperation::ProjectInit) => {
                     // A local create-once directory has no HTTP header. Its required
                     // destination identifies the same operation on every retry.

@@ -98,6 +98,48 @@ the revision when an alias changes its underlying model or the project
 changes the instructions materially. The minimum applies to the amount
 of support, never to the permission tier.
 
+### Dispatch a new routine assignment
+
+The placement owner can use the project's installed dispatch command for
+an admitted, vacant team slot in an isolated task workspace. The
+`direct_delivery.roles` map in `orchestration/tooling.yml` pairs enabled
+fleet bindings with their exact roles. Its `modes` map selects a supported
+permission mode by native provider. Without that configuration use the
+project's existing placement procedure. Keep the same ownership, capacity,
+budget, role and checkout checks. Supply all contributor vendor exclusions
+for independent work. This command does not admit work, perform a formal
+review, take over a session or authorize a provider change on active work.
+
+```sh
+{{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
+  --assignment assignment.json --placement placement.json
+```
+
+Use the same brief and unique goal ID as above. The placement file contains
+`project_id`, `workspace_id`, absolute physical `cwd`, clean checkout
+`commit`, confirmed `epic` and `task`, and the authorized UTC `expires_at`
+in YYYY-MM-DDTHH:MM:SSZ format. Pass `--excluded-vendor` and
+`--unavailable-account` once per exclusion. Save the selected config
+directory with the work order. Never put secrets in the request.
+
+The command checks the binding, records intent, asks for readiness and
+verifies the native session before sending the original guided task.
+Only an exact capacity refusal on the readiness exchange with no work or
+tool activity can advance to another eligible account. Each failed account
+is excluded for this goal. A retry uses the original files and arguments
+with the pinned `--config-dir` before `fleet`. Add `--observe` to check the
+same placement without starting or sending work. On ambiguity reconcile
+the original identity. Never change the goal ID to force a new send.
+
+`accepted` identifies one observed native input. `reply_observed` records
+a response for independent verification. `held`, `later_input` and
+`history_unconfirmed` preserve earlier acceptance while the owner checks
+current permissions or intervening work. Only the authorized owner may
+renew the placement deadline. `interrupted`, `uncertain` and
+`capacity` retain the obligation. A previously reserved checkout remains
+occupied until its outcome is recorded. Use the normal seat lifecycle for
+an existing occupant. No message or process status proves completion.
+
 ### Return an independent observation
 
 The coordinator checks actual executor and verifier identities and

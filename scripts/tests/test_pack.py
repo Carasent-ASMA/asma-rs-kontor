@@ -1187,7 +1187,7 @@ class ConfigRefusalRenderTests(PackCase):
                 fleet = Path("epic-orchestration/scripts/kontor_fleet")
                 fleet_files = {
                     fleet / name: (REPO_ROOT / "workflow/skills" / fleet / name).read_bytes()
-                    for name in ("__init__.py", "direct.py", "guidance.py", "release.py", "replica.py", "tracking.py")
+                    for name in ("__init__.py", "direct.py", "dispatch.py", "guidance.py", "release.py", "replica.py", "tracking.py")
                 }
                 expected_files = 51 + len(decisions) + len(fleet_files)
                 self.assertIn(

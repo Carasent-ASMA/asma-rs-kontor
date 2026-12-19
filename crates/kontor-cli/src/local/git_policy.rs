@@ -16,6 +16,9 @@ use serde_yaml_ng::Value as Yaml;
 use crate::output::{self, ExitClass};
 
 mod commit;
+mod worktree;
+
+pub(super) use worktree::worktree_add;
 
 /// Read only the selected entry, without any host, credential or realm state.
 fn entry(root: &Path) -> Result<Yaml, &'static str> {
@@ -181,7 +184,14 @@ fn check_runs(project: &Yaml) -> Result<Vec<&str>, &'static str> {
     Ok(result)
 }
 
-fn inspect(arguments: &Value) -> Result<Value, &'static str> {
+/// The public preview omits the raw catalog URL and project settings.
+struct Selection {
+    body: Value,
+    project: Yaml,
+    module_url: Option<String>,
+}
+
+fn inspect(arguments: &Value) -> Result<Selection, &'static str> {
     let directory = arguments["config_dir"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -246,17 +256,21 @@ fn inspect(arguments: &Value) -> Result<Value, &'static str> {
         "commit_key": commit.as_ref().map(TrackerKey::as_str),
         "publication_authority": false,
     });
-    let body = super::git_setup::extend(arguments, &rules, body)?;
+    let (body, module_url) = super::git_setup::extend(arguments, &rules, body)?;
     if let Some(preview) = body["preview"]["commit_subject"].as_str() {
         subject_key(preview, &rules.project_key, git.as_ref())?;
     }
-    Ok(body)
+    Ok(Selection {
+        body,
+        project: project.clone(),
+        module_url,
+    })
 }
 
 /// Return a policy snapshot or a local refusal, never raw YAML or proposed text.
 pub(super) fn run(tool: &'static ToolSpec, arguments: &Value) -> ExitClass {
     match inspect(arguments) {
-        Ok(body) => output::emit(&Envelope {
+        Ok(Selection { body, .. }) => output::emit(&Envelope {
             tool: tool.name.to_owned(),
             status: 200,
             body,

@@ -756,6 +756,36 @@ edit only the owning YAML, show a redacted diff, run the checks above and
 secret store and leave generated files, historical snapshots and unrelated
 settings alone.
 
+#### Create an isolated Git worktree
+
+After the owning workflow confirms the ticket and assigns the checkout,
+an operator can create the previewed branch and worktree locally. Supply a
+trusted project root and the exact approved starting commit. The command
+checks the local remote-tracking ref and does no fetch. Verify freshness
+with the project's usual source update procedure first.
+
+```sh
+kontor --tier operator git-worktree-add --config-dir "$CONFIG" \
+  --project-root "$PROJECT" --base-commit "$APPROVED_COMMIT" \
+  --ticket EXM-1 --branch-type feat --summary 'Example work'
+```
+
+For a module, include the same `--module` and `--catalog` used in the
+preview. Pass `--publication-policy` when checking the project CI contract.
+Both the project and module must be GitHub checkouts with matching `origin`
+identities listed in `project.forge.repositories`. The selected repository's
+`refs/remotes/origin/<base>` must point at the full SHA-1. Keep Git hooks
+and filters in mind when selecting trusted checkouts. This operation does
+not confirm the ticket, grant ownership or authorize publication.
+
+The command records a private `.kontor-<digest>` intent beside the new
+worktree before running Git. It reports `created` after checking the
+registered path, Git common directory, branch and commit. A verified retry
+reports `existing` and leaves uncommitted work intact. An unrelated path,
+existing branch or incomplete write is never reset or taken over. On
+`delivery_unconfirmed`, inspect the existing work, Git registration and
+hook result before taking further action. Preserve the intent as evidence.
+
 ### 7.4 JSON-to-YAML migration and credential references
 
 Authored configuration is YAML only. Where a runtime or external tool requires
