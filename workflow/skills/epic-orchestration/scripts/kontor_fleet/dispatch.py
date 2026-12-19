@@ -1055,6 +1055,7 @@ def _dispatch(
         )
 
         def check_route():
+            _workspace(place)
             require(
                 _policy(path, binding, role) == settings
                 and guidance._fields(assignment, guidance._ASSIGNMENT) == fields

@@ -1018,6 +1018,25 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.assertFalse(self.calls)
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_native_project_rename_after_reservation_stops_the_switch(self):
+        self.project_name = "Local engineering"
+        config = self.root / "orchestration/tooling.yml"
+        config.write_text(config.read_text() + "  paseo_project: {id: p, name: Local engineering}\n")
+        self.start()
+
+        def rename():
+            if d._read_state(self.project, GOAL)["phase"] == "resuming":
+                self.project_name = "Moved"
+
+        self.assertEqual(self.scan(rename)[0]["status"], "held")
+        self.assertEqual(self.calls, ["plan"])
+        state = d._read_state(self.project, GOAL)
+        self.assertEqual(state["phase"], "accepted")
+        self.assertEqual(state["recovery"]["attempts"], [])
+        self.project_name = "Local engineering"
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
     def test_revoked_just_before_call_clears_only_the_unsent_reservation(self):
         self.start()
 
