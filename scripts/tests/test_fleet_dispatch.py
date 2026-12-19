@@ -381,6 +381,118 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(len(self.agents), 1)
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_after_reservation_every_work_input_requires_same_ready_seat(self):
+        save = d._save
+        project = d.guidance._config(self.root)[0]
+        for fallback in (False, True):
+            for field in (
+                "PendingPermissions",
+                "Model",
+                "Provider",
+                "Mode",
+                "Thinking",
+                "Status",
+                "ParentAgentId",
+                "message",
+                "history",
+                "occupant",
+                "host",
+                "role",
+            ):
+                with self.subTest(fallback=fallback, field=field):
+                    self.reject = fallback
+                    self.agents.clear()
+                    self.sends.clear()
+                    self.host.write_text("host")
+                    os.environ["XDG_STATE_HOME"] = str(self.root / (field + str(fallback)))
+
+                    def change(*args, **kw):
+                        save(*args, **kw)
+                        if args[3] != "sending":
+                            return
+                        current = self.agents[-1]
+                        if field == "history":
+                            current["rows"].append(
+                                dict(type="user_message", text="stop", messageId="other")
+                            )
+                        elif field == "message":
+                            current["rows"][0]["messageId"] = "other"
+                        elif field == "host":
+                            self.host.write_text("different")
+                        elif field == "role":
+                            current["seat"]["labels"]["role"] = "OTHER"
+                        elif field == "occupant":
+                            self.agents.append(
+                                dict(seat=dict(workspaceId="w", status="running", labels={}))
+                            )
+                        else:
+                            current["info"][field] = (
+                                ["pending"] if field == "PendingPermissions" else "changed"
+                            )
+
+                    with patch.object(d, "_save", change), self.assertRaises(ValueError):
+                        self.deliver()
+                    self.assertEqual(self.sends, [])
+                    saved = d._read_state(project, GOAL)
+                    self.assertEqual(saved["phase"], "placing")
+                    attempt = saved["attempts"][-1]
+                    self.assertEqual(attempt["unissued"]["ready_id"], "probe")
+                    if field == "message":
+                        with self.assertRaises(ValueError):
+                            self.deliver()
+                        self.agents[-1]["rows"][0]["messageId"] = "probe"
+                        result = self.deliver()
+                        self.assertEqual(result["status"], "accepted")
+                        self.assertEqual(result["attempts"][-1]["agent_id"], attempt["agent_id"])
+                        self.assertEqual(len(self.agents), 1 + fallback)
+                        self.assertEqual(self.sends, [PROMPT])
+
+    def test_competing_revision_after_work_reservation_cannot_send(self):
+        self.reject = False
+        save = d._save
+
+        def advance(project, goal, state, phase, **kw):
+            save(project, goal, state, phase, **kw)
+            if phase == "sending":
+                save(project, goal, d._read_state(project, goal), "sending")
+
+        with patch.object(d, "_save", advance), self.assertRaises(ValueError):
+            self.deliver()
+        self.assertFalse(self.sends)
+        self.assertEqual(self.deliver()["status"], "uncertain")
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+    def test_pre_call_stop_withdraws_only_the_unissued_watch(self):
+        self.reject = False
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        save = d._save
+
+        def stop(*args, **kw):
+            save(*args, **kw)
+            if args[3] == "sending":
+                self.agents[-1]["info"]["PendingPermissions"] = ["pending"]
+
+        def work():
+            return self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+
+        with patch.object(d.continuation, "enroll", side_effect=lambda *_: dict(attempts=[])):
+            with patch.object(d, "_save", stop), self.assertRaises(ValueError):
+                work()
+            with d.guidance._history(project) as db:
+                self.assertEqual(db.execute("SELECT goal FROM supervised").fetchall(), [])
+            self.assertFalse(self.sends)
+            self.agents[-1]["info"]["PendingPermissions"] = []
+            received = work()
+            self.assertEqual(received["status"], "accepted")
+            self.assertNotIn("unissued", received["attempts"][-1])
+            with d.guidance._history(project) as db:
+                self.assertEqual(db.execute("SELECT goal FROM supervised").fetchall(), [(GOAL,)])
+            self.assertEqual(self.sends, [PROMPT])
+            self.assertEqual(len(self.agents), 1)
+
     def test_final_catalog_change_keeps_the_reserved_seat_unsent(self):
         self.reject = False
         old = self.resolve(
@@ -1417,6 +1529,55 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
                     patch.dict(fail["detail"], command=bad),
                 ):
                     self.assertIsNone(check(fail, ok))
+
+    def test_checkpoint_after_a_missing_shell_read(self):
+        field = "KONTOR_CHECKPOINT work-1"
+        scope = dict(goal_id="work-1", brief=field)
+        cmd = "ls -ld . /mnt/data && ls -ld report.py && cat report.py"
+        prefix = (
+            "drwx------@ 54 owner  staff  1728 Dec 19 21:38 .\n"
+            "drwxrwxr-x@ 9 root  wheel   288 Dec 17 23:55 /mnt/data\n"
+        )
+        missing = "ls: report.py: No such file or directory\n"
+        detail = dict(type="shell", command=cmd, cwd="/mnt/data/src", output=prefix + missing, exitCode=1)
+        probe = dict(
+            type="tool_call", name="shell", callId="read", status="failed",
+            detail=detail, error={"message": "Command exited with code 1"},
+        )
+        write = dict(type="tool_call", name="shell", callId="write", status="completed")
+        reply = dict(type="assistant_message", text=field)
+
+        def check(*rows, status="idle"):
+            return d.continuation.trigger(scope, status, list(rows), cwd="/mnt/data/src")
+
+        self.assertEqual(check(probe, write, reply), "checkpoint")
+        self.assertIsNone(check(probe, write, reply, status="error"))
+        self.assertIsNone(check(probe, reply))
+        self.assertIsNone(check(write, probe, reply))
+        self.assertIsNone(check(probe, write, probe, reply))
+        for change in (
+            dict(command=cmd + "; publish"),
+            dict(command=cmd + "\n"),
+            dict(command=cmd.replace("cat report.py", "cat other.py")),
+            dict(command=cmd.replace("/mnt/data", "/mnt/other")),
+            dict(command=cmd.replace("report.py", "../outside")),
+            dict(command=cmd.replace("report.py", "$(command)")),
+            dict(command=cmd.replace("ls -ld .", "touch .")),
+            dict(output=missing),
+            dict(output=prefix + missing + "denied\n"),
+            dict(output="interrupted\n" + prefix + missing),
+            dict(output=prefix + missing.replace("report", "other")),
+            dict(output=prefix.replace("/mnt/data", "/mnt/other") + missing),
+            dict(output=prefix + "ls: report.py: Permission denied\n"),
+            dict(cwd="/other"), dict(exitCode=True), dict(exitCode=2), dict(type="other"),
+        ):
+            with self.subTest(change=change), patch.dict(detail, change):
+                self.assertIsNone(check(probe, write, reply))
+        with patch.dict(detail, command="ls -ld report.py", output=missing):
+            self.assertEqual(check(probe, write, reply), "checkpoint")
+        for change in (dict(name="other"), dict(error=None), dict(status="running")):
+            self.assertIsNone(check({**probe, **change}, write, reply))
+        self.assertIsNone(check(probe, write, dict(reply, text="[System Error] Quota exceeded"), status="error"))
 
     def test_missing_file_probe_does_not_block_following_authorized_handoff(self):
         marker = "KONTOR_HANDOFF test-1"

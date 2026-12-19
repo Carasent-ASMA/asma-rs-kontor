@@ -638,6 +638,46 @@ def _failed_read(row: dict) -> bool:
     )
 
 
+def _missing_shell_read(row: dict, cwd: str | None) -> bool:
+    """Check a failed native file probe without running any command from the timeline."""
+    detail = row.get("detail")
+    if (
+        row.get("status") != "failed"
+        or row.get("name") != "shell"
+        or row.get("error") != {"message": "Command exited with code 1"}
+        or not isinstance(detail, dict)
+        or detail.get("type") != "shell"
+        or type(detail.get("exitCode")) is not int
+        or detail["exitCode"] != 1
+        or not isinstance(cwd, str)
+        or not Path(cwd).is_absolute()
+        or detail.get("cwd") != cwd
+    ):
+        return False
+    command, output = detail.get("command"), detail.get("output")
+    if not isinstance(command, str) or not isinstance(output, str):
+        return False
+    # An optional directory check must have succeeded for both the checkout
+    # and its ancestor. The final cat is unreachable when the lookup fails.
+    probe = re.fullmatch(
+        r"(?:ls -ld \. (?P<root>/[A-Za-z0-9_/-]+) && )?"
+        r"ls -ld (?P<file>[A-Za-z0-9_][A-Za-z0-9_.-]*)(?: && cat (?P=file))?",
+        command,
+    )
+    if not probe:
+        return False
+    missing = f"ls: {probe['file']}: No such file or directory\n"
+    root = probe["root"]
+    if not root:
+        return output == missing
+    if root not in map(str, Path(cwd).parents):
+        return False
+    listing = r"d[rwxstST-]{9}[@+]? +\d+ +[\w.-]+ +[\w.-]+ +\d+ +[A-Za-z]{3} +\d{1,2} +(?:\d\d:\d\d|\d{4}) "
+    return bool(re.fullmatch(
+        listing + r"\.\n" + listing + re.escape(root) + "\n" + re.escape(missing), output
+    ))
+
+
 def _assertion_check(row: dict, cwd: str | None) -> str | None:
     """Identify a finished isolated Python check. Never execute timeline text."""
     detail = row.get("detail")
@@ -704,6 +744,7 @@ def trigger(
     repairs = not pool and status == "idle" and checkpoint(fields, rows[-1])
     passes: dict[str, int] = {}
     calls = set()
+    later_success = False
     for row in reversed(rows):
         if row.get("type") == "assistant_message":
             continue
@@ -718,11 +759,14 @@ def trigger(
         calls.add(call)
         check = _assertion_check(row, cwd) if repairs else None
         if row.get("status") == "completed" and not row.get("error"):
+            later_success = True
             if check:
                 passes[check] = passes.get(check, 0) + 1
         elif check and passes.get(check):
             passes[check] -= 1
-        elif not _failed_read(row):
+        elif not _failed_read(row) and not (
+            repairs and later_success and _missing_shell_read(row, cwd)
+        ):
             return None
     text = rows[-1].get("text")
     if pool:
