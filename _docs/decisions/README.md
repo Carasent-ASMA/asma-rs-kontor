@@ -83,8 +83,6 @@ may supersede an earlier one; it never edits the earlier decision in place.
 Add one row per accepted, superseded or rejected decision. Proposed decisions
 may be listed as proposed, but they do not govern until accepted.
 
-[Review evidence](2026-12-19-13-44-decision-review-evidence.md) proposes replacing fixed round counts for explicitly opted-in PRs. Existing grants remain binding.
-
 | Id | Decision | Status | Authority | Supersedes |
 | --- | --- | --- | --- | --- |
 | [2026-11-05-20-34-decision-proportional-pr-review#DEC-01](2026-11-05-20-34-decision-proportional-pr-review.md#DEC-01) | Proportional PR review and bounded corrections | Accepted | Configured platform owner | none |
@@ -92,4 +90,5 @@ may be listed as proposed, but they do not govern until accepted.
 | [2026-12-16-21-31-decision-delegation-and-governance#DEC-01](2026-12-16-21-31-decision-delegation-and-governance.md#DEC-01) | Describe delegation separately from governance | Accepted | Configured platform owner | none |
 | [2026-12-19-10-42-decision-trusted-autonomous-delivery#DEC-01](2026-12-19-10-42-decision-trusted-autonomous-delivery.md#DEC-01) | Preserve the obligations as delivery methods evolve | Accepted | Configured platform owner | none |
 | [2026-12-19-12-27-decision-proportional-guidance#DEC-01](2026-12-19-12-27-decision-proportional-guidance.md#DEC-01) | Proportional guidance by verified performance | Accepted | Configured platform owner | none |
+| [Review evidence](2026-12-19-13-44-decision-review-evidence.md) | Use evidence in place of fixed round counts for explicitly opted-in PRs. Existing grants remain binding. | Proposed | Configured platform owner | none while proposed |
 | [2026-12-19-14-03-decision-organizational-integrity#DEC-01](2026-12-19-14-03-decision-organizational-integrity.md#DEC-01) | Preserve the Kontor AI team as roles and hierarchy evolve | Accepted | Configured platform owner | none |
