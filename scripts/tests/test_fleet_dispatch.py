@@ -635,6 +635,59 @@ class RecoveredBalance(unittest.TestCase):
                             )
                         self.assertFalse(self.sends)
 
+    def test_new_hold_during_native_inspection_preserves_ready_seat(self):
+        self.reject = False
+        inspect = d._inspect
+
+        def delay(*args, **kw):
+            result = inspect(*args, **kw)
+            if d._read_state(self.project, GOAL)["phase"] == "sending":
+                self.hold = True
+            return result
+
+        with patch.object(d, "_inspect", delay), self.assertRaisesRegex(ValueError, "on hold"):
+            self.deliver()
+        self.assertTrue(self.hold)
+        self.assertFalse(self.sends)
+        self.assertEqual(d._read_state(self.project, GOAL)["phase"], "placing")
+        self.hold = False
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(len(self.agents), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_veto_revision_must_be_readable_and_current_at_send(self):
+        self.first()
+        self.increase()
+        inspect = d._inspect
+        version = DIGEST
+
+        def veto(**_):
+            return False
+
+        def deliver():
+            return Dispatch.deliver(self, route_held=veto, latest_capacity=self.latest)
+
+        veto.revision = lambda: version
+
+        def delay(*args, **kw):
+            nonlocal version
+            result = inspect(*args, **kw)
+            if d._read_state(self.project, GOAL)["phase"] == "sending":
+                version = "a" * 64
+            return result
+
+        with patch.object(d, "_inspect", delay), self.assertRaisesRegex(ValueError, "hold"):
+            deliver()
+        self.assertFalse(self.sends)
+        for version in [None, False, "", "v1", "0" * 65]:
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "hold"):
+                deliver()
+        self.assertFalse(self.sends)
+        version = "b" * 64
+        self.assertEqual(deliver()["status"], "accepted")
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(len(self.agents), 2)
+
     def test_ready_reservation_requires_its_original_veto_on_restart(self):
         self.reject = False
         save = d._save
@@ -1552,6 +1605,36 @@ class NativeRecovery(unittest.TestCase):
         self.assertEqual(self.calls, ["plan"])
         self.grant = DIGEST
         self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_switch_withdrawn_when_hold_changes_during_inspection(self):
+        held = False
+
+        def veto(**_):
+            return held
+
+        def sweep():
+            result = d.supervision.sweep(self.root, lambda *_: None, lambda: None, route_held=veto)
+            return result[0]["status"]
+
+        with patch.object(self, "deliver", partial(self.deliver, require_watch=True, route_held=veto)):
+            self.start()
+        inspect = d._inspect
+
+        def delay(*args, **kw):
+            nonlocal held
+            result = inspect(*args, **kw)
+            if d._read_state(self.project, GOAL)["phase"] == "checking":
+                held = True
+            return result
+
+        with patch.object(d, "_inspect", delay):
+            self.assertEqual(sweep(), "held")
+        self.assertTrue(held)
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        held = False
+        self.assertEqual(sweep(), "reply_observed")
         self.assertEqual(self.calls.count("switch"), 1)
 
     def test_required_watch_and_route_veto_both_survive_restart(self):

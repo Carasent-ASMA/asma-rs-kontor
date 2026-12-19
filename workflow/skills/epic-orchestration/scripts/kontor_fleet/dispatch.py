@@ -754,7 +754,7 @@ def _supervise(
         _save(project, goal, state, "checking")
         try:
             authorize()
-            route()
+            confirm_hold = route()
             recheck()
             authorize()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
@@ -767,13 +767,13 @@ def _supervise(
 
         def reserve():
             nonlocal reserved
-            authorize()
             require(
-                not reserved
-                and datetime.now(timezone.utc) < deadline
-                and continuation.snapshot(place) == (recovery["checkout"], work),
+                not reserved and continuation.snapshot(place) == (recovery["checkout"], work),
                 "Native continuation preconditions changed.",
             )
+            confirm_hold()
+            authorize()
+            require(datetime.now(timezone.utc) < deadline, "Expired continuation.")
             previous.append(record)
             _save(project, goal, state, "resuming")
             reserved = True
@@ -1259,11 +1259,40 @@ def _dispatch(
         )
 
     def check_hold(route):
-        if route_held is not None:
+        """Reconfirm the veto after native reads without a second catalog lookup."""
+        if route_held is None:
+            return lambda: None
+        fields = route_fields(route)
+
+        def verify():
             require(
-                route_held(config_dir=path, **route_fields(route)) is False,
+                route_held(config_dir=path, **fields) is False,
                 "Selected route is on hold.",
             )
+
+        revision = getattr(route_held, "revision", None)
+        if revision is None:
+            verify()
+            return verify
+
+        def sample():
+            require(callable(revision), "Missing route hold observer.")
+            value = revision()
+            require(
+                type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value),
+                "Invalid route hold revision.",
+            )
+            return value
+
+        # Capture before the veto, never after it. A change during either
+        # observation invalidates the proposal, even if the route was clear.
+        before = sample()
+        verify()
+
+        def confirm():
+            require(sample() == before, "Route hold state changed.")
+
+        return confirm
 
     def balance(route):
         if (
@@ -1353,13 +1382,13 @@ def _dispatch(
         # reads. They may yield while the session or reservation changes.
         proof = None
         check_handoff(path, host, route)
+        confirm_hold = check_hold(route)
         if current.get("restored") or ("capacity_pin" in current and not ready):
             proof = balance(route)
             require(
                 _same_capacity(current["capacity_pin"], proof),
                 "Capacity evidence changed.",
             )
-        check_hold(route)
         if enrolled:
             guard()
             if not require_watch:
@@ -1374,6 +1403,7 @@ def _dispatch(
                 and guidance._hash(events) == readiness["history"],
                 "Readiness or placement changed before work input.",
             )
+        confirm_hold()
         guard()
         if enrolled and not require_watch:
             require(eligible(), "Watch authorization changed.")
@@ -1465,8 +1495,9 @@ def _dispatch(
 
         def check_route():
             check_handoff(path, host, route)
-            check_hold(route)
+            confirm_hold = check_hold(route)
             check_inputs()
+            return confirm_hold
 
         target = None
         if switching:
