@@ -49,7 +49,7 @@ fn flag_name(argument: &str) -> String {
 pub(crate) fn build() -> Command {
     let root = Command::new("kontor")
         .version(env!("CARGO_PKG_VERSION"))
-        .about("Operate one Kontor realm over its loopback contract.")
+        .about("Set up a Kontor project or operate one realm.")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .arg(
@@ -58,7 +58,7 @@ pub(crate) fn build() -> Command {
                 .value_name("PATH")
                 // Global rather than required: clap refuses to make a global
                 // argument required, and a per-subcommand copy would be 29 copies.
-                // `main` refuses the call when it is absent, before connecting.
+                // Only operations on a realm require this path.
                 .global(true)
                 .help("The realm's state root: the directory holding its credential file."),
         )
@@ -222,7 +222,10 @@ mod tests {
             .filter(|tool| tool.local().is_some())
             .map(|tool| command_name(tool.name))
             .collect();
-        assert_eq!(local, ["fleet-policy-resolve"]);
+        assert_eq!(
+            local,
+            ["git-policy", "project-init", "fleet-policy-resolve"]
+        );
         assert!(names.contains("fleet-policy-resolve"));
     }
 

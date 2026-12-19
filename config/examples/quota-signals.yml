@@ -1,8 +1,8 @@
 # Neutral quota-signals example. It shows the document shape and the fields a
 # deployment must supply; the markers below are deliberately fake and match no
-# real vendor message. Copy it into the selected config folder (or a Realm's
-# state root, while the old layout is still read) and replace every marker with
-# the vendor wording captured from that deployment.
+# real vendor message. Keep quota-signals.yml in the selected config folder.
+# Replace each marker with verified provider wording for the relevant account.
+# Configured startup refuses a second copy under the realm state root.
 #
 # A signal is applied only to the account alias it names. Order matters: the
 # first signal whose markers all appear wins, so a more specific vendor wording

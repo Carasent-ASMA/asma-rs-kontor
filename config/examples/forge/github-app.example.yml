@@ -4,7 +4,9 @@ schema_version: 1
 app_id: 123456
 installation_id: 654321
 private_key_path: /absolute/path/outside/every/repository/github-app.pem
-project_id: 00000000-0000-0000-0000-000000000000
+# Use the same internal ProjectId as project.project_id. To enable the App,
+# add check_name below to project.check_runs and configure forge/github-app.yml.
+project_id: '00000000-0000-7000-8000-000000000001'
 repositories: [example-org/example-project]
 check_name: publication-identity
 poll_seconds: 60

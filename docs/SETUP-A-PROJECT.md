@@ -83,7 +83,7 @@ document. A project repeats the same commands in its own checkout.
 The sections below are the reference. Execute them in this order:
 
 1. **Choose the layout.** Create the project tree and choose an absolute config
-   path (§1). Leave a new destination absent for the copy in §7.1.
+   path (§1). Leave a new destination absent for initialization in §7.1.
 2. **Select and fill the config.** Follow §7.1 for a new or existing folder,
    fill the `project:` values (§7.3) and prepare the local `host.yml` (§6).
    Preserve existing operator settings. Fill the project block before rendering.
@@ -486,67 +486,49 @@ role, keep the premium "hard decision" chain off the default route, and keep
 vendor independence for reviewers. Accounts, costs, provider aliases and
 credential values are class X; they never enter this public repository.
 
-The fleet is activated policy: preview, publish and activate; an active run
-keeps its resolved-route snapshot. `host.yml` is bootstrap input, never
-preview/publish/activated policy: it is read before the daemon starts, a change
-requires a restart for new placements, and it never enters the activation
-path. A host route change never requires a fleet edit. `project.runtime.matrix`
-is the allowlist of provider/harness pairs; a route outside it is refused
-before placement. See [`CONFIGURATION.md` §Bootstrap and activated
+For new Paseo-direct assignments, resolve the approved fleet in the selected
+folder and record its hash. Keep the recorded revision for active work. On the
+governed surface, preview, publish and activate the fleet. The daemon reads
+`host.yml` at startup. Restart it after host edits for new placements. A host
+route change within the approved policy needs no fleet edit. The
+`project.runtime.matrix` allowlist controls provider and harness pairs.
+A route outside it is refused before placement. See [`CONFIGURATION.md` §Bootstrap and activated
 settings](CONFIGURATION.md#bootstrap-and-activated-settings).
 
 ## 7. Parameters, selection and migration (§8.7)
 
 ### 7.1 Select the folder explicitly
 
-Select one folder for the project/user installation. **If it already exists,
-skip the copy.** Review its settings in place, including any operator decision
-about supervision. Never overlay a sample on a selected folder.
-
-For an unused destination, verify the pin and extract only committed examples,
-including `.gitignore`. The copy process sets umask `022` to prevent group and
-other writes. Stop on errors and leave any partial copy unselected.
+Use one dedicated, editable folder per project and user. For a new folder,
+choose an absent destination under an existing writable directory. Use the
+physical path without symlinks. With the approved Kontor CLI, preview first,
+then create the folder.
 
 ```sh
-python3 - "$PACK" "$PACK_REVISION" "$CONFIG" <<'PY'
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
-from zipfile import ZipFile
-
-pack, pin, destination = sys.argv[1:]
-git = ["git", "-C", pack]
-head = subprocess.check_output([*git, "rev-parse", "--verify", "HEAD^{commit}"], text=True).strip()
-if head != pin:
-    raise SystemExit("The pack checkout does not match the approved revision")
-
-with tempfile.TemporaryDirectory() as tmp:
-    archive = Path(tmp) / "examples.zip"
-    subprocess.run(
-        [*git, "archive", "--format=zip", f"--output={archive}", pin, "config/examples"],
-        check=True,
-    )
-    os.umask(0o022)
-    with ZipFile(archive) as source:
-        source.extractall(tmp)
-    shutil.copytree(
-        Path(tmp) / "config/examples", destination,
-        ignore=shutil.ignore_patterns("paseo-supervision.yml", "attention.yml", "attention.env"),
-    )
-PY
+kontor --tier operator project-init --config-dir "$CONFIG" --preview true
+kontor --tier operator project-init --config-dir "$CONFIG"
 ```
 
-Replace the placeholders before use. Leave the optional alert samples aside
-until the operator configures alerts. The shipped `paseo-supervision.yml`
-**enables** the schema 2 watchdog with up to five concurrent successions.
-For a fresh opt-out, leave that file absent or supply a reviewed policy with
-`watchdog.enabled: false` before startup. Both choices leave the succession
-supervisor off.
-Review any opt-in separately under [Seat supervision](CONFIGURATION.md#seat-supervision).
-The TPM cadence in `project.supervision` is independent.
+The preview writes nothing. For a fresh destination, expect
+`body.status` to change from `would_create` to `created`. The starter writes
+the embedded examples and an editable, Git-ignored `host.yml` based on
+`host.example.yml`. It omits `paseo-supervision.yml`, `attention.yml` and
+`attention.env`. The optional watchdog sample enables up to five concurrent
+successions. Review [seat supervision](CONFIGURATION.md#seat-supervision)
+before enabling it. The TPM cadence is independent.
+
+**Existing installations** keep their current folder. A repeat on a complete
+starter reports `existing` and lists default and edited files in `body.files`
+with their hashes. The starter refuses partial, unrecognized or unsafe trees
+without overlaying them. A customized project may legitimately contain extra
+files. Inspect it in place and use the migration checks in §7.3. For a
+source-only installation, the [pinned archive procedure](../_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md#1-select-one-configuration-folder)
+also prepares a fresh destination.
+
+**Before first use**, replace the [example values](../config/examples/README.md#replace-before-use).
+Initialization leaves the folder unselected. It creates no credentials or
+live routes, starts no services and grants no authority. Pass the edited
+folder explicitly to each consumer and record its resolved path (§7.2).
 
 The flag wins over the environment variable:
 
@@ -699,6 +681,61 @@ The entry file selects the fleet and team pack. Preserve an existing
 `host.yml`. For a new machine file, start from `host.example.yml` and replace
 every path, binary, endpoint, route and alias. Keep `host.yml` git-ignored
 and store only credential references there.
+
+#### Check an existing project before switching CLIs
+
+Run the read-only checks against the same selected folder as the old CLI.
+Replace the sample values with a confirmed project ticket and repository.
+Validate existing names separately from previewing a new branch, commit
+subject, base branch and worktree.
+
+```sh
+kontor git-policy --config-dir "$CONFIG"
+kontor git-policy --config-dir "$CONFIG" --branch fix/EXM-42-retry --commit-subject 'EXM-42 Retry a failed check'
+kontor git-policy --config-dir "$CONFIG" --ticket EXM-1 --branch-type feat --summary 'Example work' --module example-project
+```
+
+Omit `--module` to use the configured root alias. For projects with a module
+catalog or a CI publication policy, pass either or both file paths explicitly.
+They can live outside the config tree.
+
+```sh
+kontor git-policy --config-dir "$CONFIG" --catalog "$CATALOG" --publication-policy "$CI_POLICY"
+```
+
+Check the returned module aliases, paths and base branches. Include
+`--catalog "$CATALOG"` when previewing a module from that catalog. The CI
+comparison checks the project key, default branch and ordered branch types.
+These commands do not contact the tracker, create a worktree or authorize
+publication. Compare the results with the current setup before switching.
+
+- **Identity and naming.** Match `project.key`, `project.tracker.project_key`,
+  the tracker specification, key pattern and public ticket names. Preserve
+  the project's role codes, seat labels and workspace naming conventions.
+  Internal catalog and realm IDs stay separate from tracker keys.
+- **Git.** Compare the base and protected branches, allowed types, branch and
+  commit templates, and optional `display_order`. The branch template lists
+  the types in declared order. Display order may only permute them. Check a
+  valid pair and verify that a mismatched ticket or protected branch fails.
+- **Repositories and checks.** Verify the forge organization, repositories,
+  catalog root, module mappings, actual Git common directories and base refs.
+  Match `resource_roots`, `host.yml` checkout sources, `worktree_layout` and
+  `consultation_layout` to existing paths. Keep required check names exact.
+  The optional GitHub App needs a separate `publication-identity` entry in
+  `project.check_runs` alongside the branch-title check.
+- **Project adapter.** Keep the existing tracker and forge bindings, project
+  CLI command and verbs, checkout discovery, desk command, permission grants
+  and publication checks until their replacements pass the same checks.
+  Verify both fleet references, roster and role bindings, native aliases,
+  model IDs, efforts and reviewer independence against the selected snapshot.
+  Preserve active pins and retain the previous selection for rollback.
+
+When asking the Kontor AI team to edit settings, name the selected folder,
+the intended outcome and the allowed targets. Have it inspect current values,
+edit only the owning YAML, show a redacted diff, run the checks above and
+`pack.py check`, then verify the next assignment. Keep credentials in the
+secret store and leave generated files, historical snapshots and unrelated
+settings alone.
 
 ### 7.4 JSON-to-YAML migration and credential references
 
@@ -1045,7 +1082,7 @@ reproduced; the row carries forward until it closes. Status is `open`,
 | G-03 | `workflow` | minor | `pack.load_config` accepts an unquoted `holiday_countries: [NO]` as `[False]` under PyYAML 6.0.3 and the fallback without refusing it, and `pack._render_text` then renders `workflow/templates/AGENTS.md` as `\| Holidays \| false \|`. Both inputs pass the normal pack check. At observation, WP-09 had not decided whether to close or carry G-03. | At checked revision `01b13da6`, `config/examples/orchestration/orchestration.yml:106` and `tests/fixtures/config/asma-orchestration.yml:68` use `['NO']`. `ConfigRefusalRenderTests.test_neutral_holiday_country_is_a_string_under_both_parsers` (`scripts/tests/test_pack.py:1194-1203`) parses the neutral source and asserts `['NO']` with a string element under both parser modes when PyYAML is installed. LSA independently used input `config/examples/orchestration/orchestration.yml`, template `workflow/templates/AGENTS.md`, and `pack._render_text` with the parsed `project` mapping under PyYAML 6.0.3 and the fallback (`pack._pyyaml = None`): the rendered output contained `\| Holidays \| NO \|`; the unquoted control parsed as `[False]` and rendered `\| Holidays \| false \|`. At that point there was no fresh-project render or WP-09 decision, so neither closure alternative was met. On 2026-12-13, LSA tested the 0.3.0 release candidate in four fresh EXM projects using the 23-file export from §7.1. With both PyYAML 6.0.3 and the fallback, `pack.load_config` read the quoted example as `['NO']` and the unquoted control as `[False]`. Rendering the entry separately with `pack._render_text` (§3) produced `\| Holidays \| NO \|` and `\| Holidays \| false \|` respectively. All four passed `pack check`. Each had 19 skills and 13 resources, with 54 files mirrored byte for byte. Closed at the released rung on 2026-12-13 by the first alternative. v0.3.0 (`48a9959d`) quotes `['NO']` in `config/examples/orchestration/orchestration.yml:106` and `tests/fixtures/config/asma-orchestration.yml:68`, and its pack sources match the tested candidate, so the four fresh renders above apply. `pack.load_config` still reads an unquoted `[NO]` as `[False]` without refusing it; projects must quote country codes. | `fd792117` | WP-09 (fresh-project proof) | The neutral example quotes country codes and a fresh render shows `NO`, or WP-09 closes or carries it with fresh-project evidence. | closed |
 | G-04 | `workflow` | minor | The pack ships the documentation router but no task/path procedure-router template. | `workflow/templates/` has `index-router.md` only for documentation routing. WP-09 must check the planned procedure template against both a task and a path on a fresh project. | `fd792117` | WP-09 (fresh-project proof) | The pack ships the task/path router template, or WP-09 closes or carries it with fresh-project evidence. | open |
 | G-05 | `tool` | advisory | `pack.py check` validates the project block, paths, skills, links, routers, holds and graphs; it does not validate fleet-route semantics, tracker field maps or `host.yml` routes. | `pack.py check` has no fleet-route, tracker-field-map or `host.yml` route validator. Check fleet and host routing through WP-08 activation and bootstrap, then exercise route and tracker mapping refusals through the WP-10 desk and CLI. | `fd792117` | WP-08 (activation) / WP-10 (direct desk and CLI readers) | The activation path and the direct readers validate those files at their named rung, or WP-08/WP-10 close or carry the scope with evidence. | open |
-| G-06 | `workflow` | major | Shipped instructions can direct operators to rejected state-root files or confuse a tracker specification with a connector binding. Follow §7.1 and the [startup sources](CONFIGURATION.md#daemon-startup). | In `workflow/skills/`, see `epic-orchestration/SKILL.md:209–210`, its `references/paseo-direct-native-placement.md:208` and `references/autonomous-tpm-operation.md:15`, `seat-handoff/SKILL.md:162` and `README.md` (WP03-INV-02). In `config/examples/`, see `attention.yml:1`, `quota-signals.yml:3–4` and the connection label in `tracker/jira.yml:1–2`. | `6ce50f8c` | WP-03 (pack skills) and WP-02 (examples) | Source skills, invariant and sample comments agree with the selected-folder reader, and a regression checks regenerated skills and sample guidance against the startup paths and connector/spec distinction. | open |
+| G-06 | `workflow` | major | Shipped instructions can direct operators to rejected state-root files or confuse a tracker specification with a connector binding. Follow §7.1 and the [startup sources](CONFIGURATION.md#daemon-startup). | In `workflow/skills/`, see `epic-orchestration/SKILL.md:209–210`, its `references/paseo-direct-native-placement.md:208` and `references/autonomous-tpm-operation.md:15`, `seat-handoff/SKILL.md:162` and `README.md` (WP03-INV-02). The example comments in `attention.yml`, `quota-signals.yml` and `tracker/jira.yml` now distinguish selected settings from state and connector bindings. Regenerated skills still need checking. | `6ce50f8c` | WP-03 (pack skills) and WP-02 (examples) | Source skills, invariant and sample comments agree with the selected-folder reader, and a regression checks regenerated skills and sample guidance against the startup paths and connector/spec distinction. | open |
 
 For G-03, see the YAML 1.1 country-code warning under
 [§7.3, Fill the project block](#73-fill-the-project-block).
