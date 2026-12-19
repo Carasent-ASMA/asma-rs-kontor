@@ -7079,6 +7079,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 "Pre-start mode, opt-in, with binding_key: the value stdin reads one pending role intent (at most 128 KiB of JSON, carrying its own positive route evidence) from standard input and answers a proposal that never authorizes a start. Refuses allocation, planning_pair and route_health.",
             ),
             opt(
+                "direct_policy",
+                Place::Body,
+                ArgType::Text,
+                "With a single team or advisor binding only: stdin reads one JSON object (policy_yaml and its lowercase policy_sha256, at most 2 MiB total). Proposes a route under the stated eligibility without reading or changing any activation. Grants no launch or verdict authority.",
+            ),
+            opt(
                 "named_chain",
                 Place::Body,
                 ArgType::Text,
@@ -7115,7 +7121,7 @@ pub static REGISTRY: &[ToolSpec] = &[
                 "planning_pair@1 mode: place both members of one planning pair on distinct actual vendors through the shared allocator, each under its own eligibility. Placement evidence only, never a gate. Exactly one of binding_key, allocation and planning_pair.",
             ),
         ],
-        about: "Resolve one binding, allocate one Committee jointly, or place one planning_pair@1 pair, against the activated fleet policy in --state-root, with no daemon: the policy's choice under the stated eligibility and its provenance. Refuses anything unverifiable; never reads fleet.yml.",
+        about: "Resolve one binding, allocate one Committee jointly, or place one planning_pair@1 pair against the activated fleet policy in --state-root without a daemon. Explicit --direct-policy stdin instead proposes a single route from pinned input. No fallback to fleet.yml.",
     },
     ToolSpec {
         name: "kontor_provider_marker_preview",
