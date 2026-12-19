@@ -592,7 +592,17 @@ class Supervised(unittest.TestCase):
             d._save(project, GOAL, stale, "resuming")
         self.assertEqual(len(self.sent), 1)
 
+    def test_configured_project_resumes_original_checkpoint(self):
+        self.project_name = "Local engineering"
+        config = self.root / "orchestration/tooling.yml"
+        config.write_text(config.read_text() + "  paseo_project: {id: p, name: Local engineering}\n")
+        self.assert_checkpoint()
+        self.assertEqual(json.loads(self.place.read_text()), self.placement)
+
     def test_exact_requested_checkpoint_requires_new_work(self):
+        self.assert_checkpoint()
+
+    def assert_checkpoint(self):
         marker = "KONTOR_CHECKPOINT " + GOAL
         brief = TITLE + "\n" + marker
         self.assignment.write_text(
@@ -1298,6 +1308,13 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.start()
         self.assertEqual(self.scan()[0]["status"], "held")
         self.assertFalse(self.calls)
+
+    def test_configured_project_resumes_native_handoff(self):
+        self.project_name = "Local engineering"
+        config = self.root / "orchestration/tooling.yml"
+        config.write_text(config.read_text() + "  paseo_project: {id: p, name: Local engineering}\n")
+        self.assert_handoff()
+        self.assertEqual(json.loads(self.place.read_text()), self.placement)
 
     def test_requested_handoff_from_codex_to_claude(self):
         self.assert_handoff()

@@ -853,10 +853,11 @@ def _dispatch(
     """Deliver one assignment or reconcile the original native turn."""
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
-    place = guidance._fields(
+    declared = guidance._fields(
         placement,
         {"project_id", "workspace_id", "cwd", "commit", "epic", "task", "expires_at"},
     )
+    place = declared
     goal, role = fields["goal_id"], fields["role"]
     for token in (
         role,
@@ -896,7 +897,7 @@ def _dispatch(
             "Placement must match the configured Paseo project.",
         )
         # Included in the reserved scope, then rechecked against native inventory.
-        place["project_name"] = name
+        place = dict(declared, project_name=name)
     if watch:
         require(
             watch.get("goal_id") == goal and binding in settings.get("watch_bindings", []),
@@ -1057,7 +1058,7 @@ def _dispatch(
             require(
                 _policy(path, binding, role) == settings
                 and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
-                and guidance._fields(placement, set(place)) == place,
+                and guidance._fields(placement, set(declared)) == declared,
                 "Original assignment changed.",
             )
             check_handoff(path, host, route)
