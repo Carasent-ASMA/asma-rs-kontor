@@ -142,7 +142,20 @@ domain holds the placement. A refusal from one login cannot prove that
 its pool is exhausted. This also applies to single aliases explicitly
 managed by ZeroSub. Wait for the pool owner and reconcile the existing
 seat. The terminal pool check below applies only after task admission.
-Exclude failed accounts for this goal when advancing. A retry uses the original files and arguments
+Exclude failed accounts for this goal when advancing. For a work-free
+insufficient-balance refusal, a trusted project collector can restore
+one singleton route to the ordinary fleet order. The original observation
+must identify the same project, policy, host, account, provider, model,
+pool, source, currency and reserve. Require a verified increase first
+observed after the refusal, linked to its original generation, and a
+current reading no older than 60 seconds. Each increase permits at most
+one new readiness attempt. Recheck every refused seat, the original
+checkout, permissions and active holds before placement and delivery.
+Preserve explicit exclusions and all previous attempts. A catalog change,
+elapsed time or a fresh reading of the same balance cannot release a
+refusal. This never relaunches work after an uncertain or accepted send.
+
+A retry uses the original files and arguments
 with the pinned `--config-dir` before `fleet`. Add `--observe` to check the
 same placement without starting or sending work. On ambiguity reconcile
 the original identity. Never change the goal ID to force a new send.

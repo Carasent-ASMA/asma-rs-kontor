@@ -297,6 +297,24 @@ with supervision.owner(sys.argv[2], sys.argv[3]) as held:
     assert interrupted.work == "corrected"
 
 
+def test_watcher_rechecks_consumer_veto_before_switch(installed, interrupted):
+    job, pin = installed
+    calls = []
+
+    def held(**fields):
+        calls.append(fields)
+        return True
+
+    assert job.tick(route_held=held) == [dict(goal_id=delivery.GOAL, status="held")]
+    assert calls == [dict(config_dir=pin, account="two", provider="claude", model_id="a/b")]
+    assert interrupted.calls == []
+    assert watcher.pending(interrupted.project)
+    assert job.tick(route_held=lambda **_: False) == [
+        dict(goal_id=delivery.GOAL, status="reply_observed")
+    ]
+    assert interrupted.calls == ["plan", "switch", "proof"]
+
+
 def test_new_generation_never_adopts_historical_assignments(installed, interrupted):
     job, _ = installed
     proof = job.standing()

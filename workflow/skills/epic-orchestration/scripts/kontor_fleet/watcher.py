@@ -334,7 +334,7 @@ class Watcher:
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError, KeyError):
             return None
 
-    def recover(self, pin: Path, digest: str) -> list[dict]:
+    def recover(self, pin: Path, digest: str, *, route_held=None) -> list[dict]:
         """Bind a sweep to the selected project and recheck authority before each effect."""
 
         def authorized() -> dict:
@@ -351,9 +351,10 @@ class Watcher:
             check_handoff,
             authorized,
             watch_grant=partial(self.registration, retained=True),
+            route_held=route_held,
         )
 
-    def tick(self, *, dry_run: bool = False) -> list[dict]:
+    def tick(self, *, dry_run: bool = False, route_held=None) -> list[dict]:
         """Run once from the existing scheduler. Idle means no Git or provider calls."""
         if dry_run:
             return []
@@ -363,4 +364,4 @@ class Watcher:
         grant, digest = self.read_grant()
         if not pending(grant["project"]):
             return []
-        return self.recover(self._selected(), digest)
+        return self.recover(self._selected(), digest, route_held=route_held)

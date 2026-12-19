@@ -67,7 +67,7 @@ def retire(project, goal):
             db.execute("DELETE FROM supervised WHERE goal=?", (goal,))
 
 
-def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
+def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, route_held=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
     from . import dispatch
 
@@ -151,6 +151,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                     watch=request,
                     orphan=goal,
                     authorize=verify,
+                    route_held=route_held,
                 )
                 status = receipt["status"]
                 if status in (
