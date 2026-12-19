@@ -292,9 +292,9 @@ Steps:
    Wait for the recorded correction writer to finish its batch; unfinished
    author work stays draft. Review the latest eligible head, not each partial
    push. Superseded rounds keep their spent budget; do not refund or reset it.
-   Three full reviews, two correction attempts and two delta verifications
-   bound the PR. No-progress or exhaustion gets one useful handoff, not more
-   teams, hidden findings or a false pass.
+   Check the project's separate full review, correction and delta verification
+   budgets. When progress stops or the applicable allowance runs out, hand off
+   once to the designated owner with evidence. Keep unresolved findings open.
 7. Post the consolidated review through post-review with --blocking yes|no and
    optional --comments-file containing {"path":...,"line":...,"body":...}
    entries. Post once per head, include all finding dispositions and link
