@@ -528,24 +528,31 @@ def _supervise(
             message = rows[-2 if pool else -1]["text"]
             route, target = renew(reason, message)
             failed = {a["agent_id"] for a in state["attempts"][:-1]}
-            require(
-                {s["id"] for s in _native(goal)} == failed | {attempt["agent_id"]},
-                "Ambiguous operation.",
-            )
-            _vacant(
-                place,
-                fields["role"],
-                failed,
-                ready=attempt["agent_id"],
-                expected=info["Status"],
-            )
-            latest, events = _inspect(place, attempt, labels, title, owner)
-            require(
-                latest["Status"] == info["Status"]
-                and guidance._hash(events) == before
-                and _guard_work(place, attempt, latest, events, recovery, pool) == (work, seq),
-                "New evidence appeared. Reconcile again.",
-            )
+            # Compare with the last accepted input, excluding our unsent reservation.
+            observed = dict(recovery, attempts=list(previous))
+
+            def recheck():
+                require(
+                    {s["id"] for s in _native(goal)} == failed | {attempt["agent_id"]},
+                    "Ambiguous operation.",
+                )
+                _vacant(
+                    place,
+                    fields["role"],
+                    failed,
+                    ready=attempt["agent_id"],
+                    expected=info["Status"],
+                )
+                latest, events = _inspect(place, attempt, labels, title, owner)
+                require(
+                    latest["Status"] == info["Status"]
+                    and guidance._hash(events) == before
+                    and _guard_work(place, attempt, latest, events, observed, pool)
+                    == (work, seq),
+                    "New evidence appeared. Reconcile again.",
+                )
+
+            recheck()
             route()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
         except (ValueError, OSError):
@@ -610,6 +617,8 @@ def _supervise(
         authorize()
         _save(project, goal, state, "resuming")
         try:
+            authorize()
+            recheck()
             authorize()
             route()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
@@ -1055,7 +1064,6 @@ def _dispatch(
         )
 
         def check_route():
-            _workspace(place)
             require(
                 _policy(path, binding, role) == settings
                 and guidance._fields(assignment, guidance._ASSIGNMENT) == fields

@@ -501,6 +501,26 @@ class Supervised(unittest.TestCase):
         self.assertEqual(self.sends, [PROMPT])
         self.assertEqual(len(self.agents), 1)
 
+    def test_new_evidence_after_reservation_holds_before_same_session_send(self):
+        self.start()
+        project = d.guidance._config(self.root)[0]
+        save = d._save
+
+        def change(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "resuming":
+                self.a["info"]["PendingPermissions"] = ["new decision"]
+
+        with patch.object(d, "_save", change), self.assertRaises(ValueError):
+            self.deliver(supervise=True)
+        self.assertFalse(self.sent)
+        state = d._read_state(project, GOAL)
+        self.assertEqual(state["phase"], "accepted")
+        self.assertEqual(state["recovery"]["attempts"], [])
+        self.a["info"]["PendingPermissions"] = []
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+
     def test_unknown_send_stays_reserved_and_late_reply_settles(self):
         self.start()
         self.drop = "before"
