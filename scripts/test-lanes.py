@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -197,9 +198,15 @@ def run_streaming(
 ) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("x") as log:
+        # pnpm accepts multiple casings. An inherited alias can otherwise
+        # disable the check or trigger an implicit install before run/exec.
+        key = "pnpm_config_verify_deps_before_run"
+        env = {k: v for k, v in os.environ.items() if k.lower() != key}
+        env[key] = "error"
         process = subprocess.Popen(
             command,
             cwd=cwd or REPO_ROOT,
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
