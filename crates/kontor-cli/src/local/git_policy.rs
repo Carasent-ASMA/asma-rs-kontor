@@ -15,11 +15,10 @@ use serde_yaml_ng::Value as Yaml;
 
 use crate::output::{self, ExitClass};
 
+mod commit;
+
 /// Read only the selected entry, without any host, credential or realm state.
-fn entry(directory: &str) -> Result<Yaml, &'static str> {
-    let root = Path::new(directory)
-        .canonicalize()
-        .map_err(|_| "invalid config_dir")?;
+fn entry(root: &Path) -> Result<Yaml, &'static str> {
     let path = root
         .join("orchestration/orchestration.yml")
         .canonicalize()
@@ -82,17 +81,36 @@ fn rules(project: &Yaml) -> Result<(ProjectBranchRules, Vec<BranchType>), &'stat
     Ok((rules, display_order))
 }
 
-fn subject_key(subject: &str, project: &str) -> Result<TrackerKey, &'static str> {
-    let key = title_key(subject).ok_or("pr_title_key_missing")?;
-    if subject.chars().any(char::is_control)
-        || subject
-            .split_once(' ')
-            .is_none_or(|(_, rest)| rest.starts_with(char::is_whitespace))
-    {
+fn subject_key(
+    subject: &str,
+    project: &str,
+    settings: Option<&commit::Settings>,
+) -> Result<Option<TrackerKey>, &'static str> {
+    if subject.chars().any(char::is_control) {
         return Err("invalid commit_subject");
     }
-    if key.as_str().split_once('-').map(|(prefix, _)| prefix) != Some(project) {
+    let (head, summary) = subject.split_once(' ').ok_or("invalid commit_subject")?;
+    let key = if let Some(prefix) = head.strip_suffix(':') {
+        settings
+            .ok_or("pr_title_key_missing")?
+            .conventional(prefix)?;
+        // A conventional summary starts after ": ", even when it begins
+        // with a ticket. Its initial is the ticket's first letter.
+        title_key(summary)
+    } else {
+        Some(title_key(subject).ok_or("pr_title_key_missing")?)
+    };
+    if summary.is_empty() || summary.starts_with(char::is_whitespace) {
+        return Err("invalid commit_subject");
+    }
+    if key
+        .as_ref()
+        .is_some_and(|key| key.as_str().split_once('-').map(|(prefix, _)| prefix) != Some(project))
+    {
         return Err("commit_subject_project_mismatch");
+    }
+    if let Some(settings) = settings {
+        settings.check(subject, summary)?;
     }
     Ok(key)
 }
@@ -168,7 +186,11 @@ fn inspect(arguments: &Value) -> Result<Value, &'static str> {
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or("missing config_dir")?;
-    let config = entry(directory)?;
+    let directory = Path::new(directory)
+        .canonicalize()
+        .map_err(|_| "invalid config_dir")?;
+    let config = entry(&directory)?;
+    let git = commit::load(&directory)?;
     let project = &config["project"];
     let (rules, display_order) = rules(project)?;
     let base = project["forge"]["base_branch"]
@@ -196,17 +218,17 @@ fn inspect(arguments: &Value) -> Result<Value, &'static str> {
             Ok(branch)
         })
         .transpose()?;
-    let commit = arguments["commit_subject"]
-        .as_str()
-        .map(|text| subject_key(text, &rules.project_key))
-        .transpose()?;
+    let subject = arguments["commit_subject"].as_str();
+    let commit = subject
+        .map(|text| subject_key(text, &rules.project_key, git.as_ref()))
+        .transpose()?
+        .flatten();
     let branch_key = branch.as_ref().and_then(BranchName::key);
-    if let (Some(left), Some(right)) = (branch_key, commit.as_ref())
-        && left != right
-    {
+    if subject.is_some() && branch_key.is_some() && branch_key != commit.as_ref() {
         return Err("pr_title_key_mismatch");
     }
     let body = json!({
+        "git": git,
         "project_key": rules.project_key,
         "key_prefix": format!("{}-", rules.project_key),
         "repository_root_alias": alias,
@@ -224,7 +246,11 @@ fn inspect(arguments: &Value) -> Result<Value, &'static str> {
         "commit_key": commit.as_ref().map(TrackerKey::as_str),
         "publication_authority": false,
     });
-    super::git_setup::extend(arguments, &rules, body)
+    let body = super::git_setup::extend(arguments, &rules, body)?;
+    if let Some(preview) = body["preview"]["commit_subject"].as_str() {
+        subject_key(preview, &rules.project_key, git.as_ref())?;
+    }
+    Ok(body)
 }
 
 /// Return a policy snapshot or a local refusal, never raw YAML or proposed text.
