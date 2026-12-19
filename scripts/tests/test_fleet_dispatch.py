@@ -429,7 +429,7 @@ class Supervised(unittest.TestCase):
     def start(self):
         self.reject = False
         self.work = d._sha("")
-        self.session = "session"
+        self.session = d._sha("session")
         self.pending = False
         self.failure = "Connection reset by peer"
         for key, fn in (
@@ -624,7 +624,7 @@ class Supervised(unittest.TestCase):
         self.pending = False
         self.session = "different"
         self.deliver(supervise=True)
-        self.session = "session"
+        self.session = d._sha("session")
         self.a["rows"].insert(3, dict(type="user_message", text="pause", messageId="human"))
         self.assertEqual(self.deliver(supervise=True)["status"], "later_input")
         self.assertFalse(self.sent)
@@ -669,6 +669,31 @@ class Supervised(unittest.TestCase):
         with patch.object(d.continuation, "native_resume", side_effect=ValueError("no turn")):
             self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
         self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_after_acceptance_a_replaced_native_turn_cannot_verify_the_reply(self):
+        self.start()
+        result = self.deliver(supervise=True)
+        record = result["recovery"]["attempts"][0]
+        changed = dict(record["resume"]["admission"], turn=d._sha("other"))
+        with patch.object(d.continuation, "native_resume", return_value=changed):
+            self.assertEqual(self.deliver(observe=True)["status"], "resume_unconfirmed")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.deliver(observe=True), result)
+
+    def test_explicit_pre_call_refusal_is_not_an_ambiguous_issue(self):
+        self.start()
+
+        def refuse(*args, reserve):
+            reserve()
+            return {"withheld": True}
+
+        with patch.object(d.continuation, "native_resume", side_effect=refuse):
+            result = self.deliver(supervise=True)
+        self.assertEqual(result["reason"], "changed_before_send")
+        self.assertEqual(result["recovery"]["attempts"], [])
+        self.assertFalse(self.sent)
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
         self.assertEqual(len(self.sent), 1)
 
     def test_client_failure_before_native_gate_allows_recheck_without_reservation(self):

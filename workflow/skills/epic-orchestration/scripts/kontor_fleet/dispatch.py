@@ -339,15 +339,33 @@ def _correlate(project, goal, state, rows, receipt, place, title):
         ):
             receipt.update(status="later_input")
             return None
-        if resume is not None and "accepted_id" not in record:
+        if resume is not None:
             try:
-                if resume.get("session") != state["recovery"]["session"]:
+                if (
+                    not re.fullmatch(r"resume-[a-f0-9]{32}", record["nonce"])
+                    or resume["prior_input"] != rows[cursor - 1]["messageId"]
+                    or (record is resumes[-1] and resume["session"] != state["recovery"]["session"])
+                ):
                     raise ValueError("Changed continuation session.")
-                proof = continuation.native_resume(_effective(state), place, title, record)
+                if "accepted_id" in record:
+                    proof = direct._mapping(resume["admission"])
+                    guidance._sha(proof["turn"])
+                    if (
+                        proof["session"] != guidance._sha(resume["session"])
+                        or type(proof["first"]) is not int
+                        or proof["first"] <= record["seq"]
+                    ):
+                        raise ValueError("Invalid continuation admission.")
+                # Recheck the active segment even after an earlier observation
+                # accepted it. An older segment has its own sealed admission.
+                if record is resumes[-1]:
+                    proof = continuation.native_resume(_effective(state), place, title, record)
+                    if "accepted_id" in record and proof != resume["admission"]:
+                        raise ValueError("Changed native turn.")
+                    resume["admission"] = proof
             except (OSError, ValueError, KeyError, TypeError):
                 receipt.update(status="resume_unconfirmed")
                 return None
-            resume["admission"] = proof
         if switch and "accepted_id" not in record:
             try:
                 proof = continuation.native_switch(_effective(state), place, title, record, "proof")
@@ -666,16 +684,24 @@ def _supervise(
             reserved = True
 
         pending_until = None
+        outcome = None
         try:
             if switching:
                 reserve()
                 continuation.native_switch(attempt, place, title, record, "switch")
             else:
-                continuation.native_resume(attempt, place, title, record, reserve=reserve)
+                outcome = continuation.native_resume(attempt, place, title, record, reserve=reserve)
         except (OSError, ValueError, KeyError, TypeError):
             if not reserved:
                 raise  # No issue permission was given. The next scan starts over.
             # Reconcile the original reservation even after transport failure.
+        if outcome == {"withheld": True}:
+            # The qualified client explicitly refused before invoking
+            # transport. EOF, timeout or missing input never reach here.
+            require(reserved and previous[-1] is record, "Unexpected native refusal.")
+            previous.pop()
+            _save(project, goal, state, "accepted")
+            return {**state, "status": "held", "reason": "changed_before_send"}
         attempt = _effective(state)
         info, rows = _inspect(place, attempt, labels, title, owner)
         if single:

@@ -219,6 +219,16 @@ class NativeResume(unittest.TestCase):
         self.add("continued", "user_message", messageId=self.resume["id"], text=self.text)
         self.add("continued", "assistant_message", text="Completed")
 
+    def test_final_read_after_gate_refuses_new_permission_without_sending(self):
+        def reserve():
+            self.reserve()
+            self.agent["pendingPermissions"] = [{"id": "new"}]
+            (self.cli / "page.json").write_text(json.dumps(self.host))
+
+        self.assertEqual(self.call(reserve), {"withheld": True})
+        self.assertTrue(self.reserved.exists())
+        self.assertFalse(self.requests.exists())
+
     def test_lost_ack_reconciles_the_same_reserved_turn_after_expiry(self):
         self.host["loseAck"] = True
         self.assertEqual(self.call(self.reserve), {})
@@ -303,6 +313,10 @@ class NativeResume(unittest.TestCase):
             (self.rows[2], dict(turnId=None)),
             (self.rows[2], dict(provider="other")),
             (self.rows[2], dict(seqStart=2)),
+            (self.rows[2], dict(seqStart=20)),
+            (self.rows[2], dict(seqEnd=4)),
+            (self.rows[3], dict(turnId=None)),
+            (self.rows[3], dict(turnId="")),
             (self.rows[2]["item"], dict(messageId="foreign")),
             (self.rows[2]["item"], dict(text="different continuation")),
             (self.rows[1]["item"], dict(text="different checkpoint")),

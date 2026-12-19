@@ -326,7 +326,9 @@ try {
         evidence.effort!==source.effort || !Number.isSafeInteger(seq)) throw Error();
     const entries=page.entries, prior=entries.findIndex(e=>e.seqEnd===seq);
     const earlier=entries.slice(0,prior+1).findLast(e=>e.item.type==="user_message");
-    if (prior<0 || entries[prior].item.type!=="assistant_message" ||
+    if (entries.some((e,i)=>!Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
+          e.seqEnd<e.seqStart || (i>0 && entries[i-1].seqEnd>=e.seqStart)) ||
+        prior<0 || entries[prior].item.type!=="assistant_message" ||
         hash(entries[prior].item.text)!==operation.last || typeof earlier?.turnId!=="string" ||
         !earlier.turnId.trim() || entries[prior].provider!==agent.provider ||
         (entries[prior].turnId!==earlier.turnId && (entries[prior].turnId!=null || operation.error===null)) ||
@@ -336,7 +338,8 @@ try {
     if (step==="resume-proof") {
       if (entries[prior+1]!==accepted || accepted.provider!==agent.provider ||
           accepted.turnId===earlier.turnId || input.messageId!==messageId || input.text!==text ||
-          !Number.isSafeInteger(accepted.seqStart) || accepted.seqStart<=seq ||
+          accepted.seqStart<=seq || (tail.turnId!==accepted.turnId &&
+            (tail.turnId!=null || agent.status!=="error" || !last.text.startsWith("[System Error] "))) ||
           entries.filter(e=>e.item.type==="user_message" && e.item.messageId===messageId).length!==1)
         throw Error();
       evidence.admission={first:accepted.seqStart,turn:hash(accepted.turnId),session:evidence.session};
@@ -349,7 +352,37 @@ try {
       // EOF on the private socket means the supervisor disappeared. Do nothing.
       const fs=await import("node:fs"), response=Buffer.alloc(1);
       if (fs.writeSync(operation.gate,"?")!==1 || fs.readSync(operation.gate,response)!==1 ||
-          response.toString()!=="!" || Date.now()>=operation.expiry) throw Error();
+          response.toString()!=="!") throw Error();
+      // Authorization, file checks and a durable commit took time. Refuse any
+      // intervening work. Only this pre-call branch can prove non-delivery.
+      let ready=false;
+      try {
+        const [fresh,seat,inbox,daemon]=await Promise.all([
+          client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000}),
+          client.fetchAgent({agentId:id,timeout:5000}),
+          client.listAgentQueue(id,{timeout:5000}),readDaemonInstance(home)
+        ]);
+        const current=seat?.agent;
+        ready=daemon && isSameDaemonInstance(instance,daemon) && fresh.agentId===id &&
+          !fresh.error && !fresh.reset && !fresh.gap && !fresh.staleCursor &&
+          !fresh.hasNewer && !fresh.hasOlder && fresh.epoch===page.epoch &&
+          fresh.activeSegmentStartSeq===page.activeSegmentStartSeq &&
+          JSON.stringify(fresh.entries)===JSON.stringify(entries) &&
+          current?.id===id && !current.archivedAt && !current.activeTurn &&
+          !current.nextTurnPending && current.waitingOn===0 && current.pendingPermissions?.length===0 &&
+          current.runtimeInfo?.sessionId===sid && current.persistence?.sessionId===sid &&
+          current.provider===source.provider && current.model===source.model &&
+          current.currentModeId===source.mode && current.workspaceId===operation.workspace &&
+          current.cwd===operation.cwd && current.title===operation.title &&
+          (current.effectiveThinkingOptionId??current.thinkingOptionId??null)===source.effort &&
+          current.status===evidence.status && (current.lastError?hash(current.lastError):null)===evidence.error &&
+          (current.backgroundWork?.runningCount ?? current.backgroundWork?.count ?? 0)===0 &&
+          inbox.held===false && inbox.items?.length===0;
+      } catch { /* no send on an inconclusive final read */ }
+      if (!ready || Date.now()>=operation.expiry) {
+        fs.writeSync(operation.gate,"-");
+        throw Error();
+      }
       const sourceAgentId=process.env.PASEO_AGENT_ID?.trim() || undefined;
       await client.sendAgentMessage(id,text,{messageId,activeTurnBehavior:"queue",sourceAgentId});
     }
@@ -445,6 +478,8 @@ def _issue(cli, command, operation, reserve):
                 reserve()
                 control.sendall(b"!")
                 child.wait(timeout=25)
+                if control.recv(1) == b"-":
+                    return {"withheld": True}
             finally:
                 if child.poll() is None:
                     child.kill()
