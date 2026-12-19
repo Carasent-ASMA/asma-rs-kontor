@@ -153,7 +153,7 @@ the host keeps only the optional `host.paths.pr_desk` override.
 The pack is public. It contains no private repository path, person, account,
 cost, credential, host path or tracker key. A skill may describe a project
 decision in neutral words and link to this repository's public
-[`docs/WORKFLOW.md`](../../docs/WORKFLOW.md),
-[`docs/GLOSSARY.md`](../../docs/GLOSSARY.md),
-[`docs/PRINCIPLES.md`](../../docs/PRINCIPLES.md) and
-[`docs/decisions/`](../../docs/decisions/README.md).
+[Workflow](../../_docs/WORKFLOW.md),
+[Glossary](../../_docs/GLOSSARY.md),
+[Principles](../../_docs/PRINCIPLES.md) and
+[Decisions](../../_docs/decisions/README.md).

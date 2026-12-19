@@ -84,8 +84,8 @@ runtime's enforced permission, identity and target checks still apply.
 For each blocked attempt, record the issue, revision or digest, intended target,
 step, reason, observed effects, evidence reference, owner, lift condition and
 review date in the owning issue or plan. Use the existing hold and gap process.
-Record it through the [hold](../../../docs/WORKFLOW.md#5-holds) and
-[gap ledger](../../../docs/WORKFLOW.md#6-the-gap-ledger) rules. Redact secrets.
+Record it through the [hold](../../../_docs/WORKFLOW.md#5-holds) and
+[gap ledger](../../../_docs/WORKFLOW.md#6-the-gap-ledger) rules. Redact secrets.
 A seat with no tracker write passes the redacted record to the owning
 authorized writer and claims persistence only after readback. If the writer is
 unavailable, report the unsaved record and do not claim persistence.

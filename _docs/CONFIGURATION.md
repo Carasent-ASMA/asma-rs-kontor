@@ -166,7 +166,7 @@ its own base and validation:
 one project can span several repositories. ASMA, for example, declares
 `modules: Carasent-ASMA/asma-modules` and
 `kontor: Carasent-ASMA/asma-rs-kontor`, then writes
-`documentation_roots: [modules/_docs, kontor/docs]`. A path whose root is not
+`documentation_roots: [modules/_docs, kontor/_docs]`. A path whose root is not
 declared, whose root is not one of the project's forge repositories, or that is
 absolute or contains `..` is refused by name rather than guessed.
 
@@ -960,7 +960,7 @@ ASMA's values, exercised by the schema test:
 | `project.pr_desk.settings`, `project.pr_desk.history_root` | `orchestration/pr-desk.yml`, `pr-review` |
 | `host.paths.pr_desk` | ASMA's `host.yml` sets it to the current desk folder (host data, not committed), so the learning log stays there |
 | `orchestration/pr-desk.yml` policy | `poll_start_budget: 3`, `active_pr_policy: unlimited`, `ready_silence_days: 3`, `draft_silence_days: 15`, `fix_round_limit: 2`, `revise_round_limit: 2` |
-| `documentation_roots` | `modules/_docs`, `kontor/docs` |
+| `documentation_roots` | `modules/_docs`, `kontor/_docs` |
 | `check_runs` | `asma/publication-branch-title`, `asma/publication-identity` |
 | `capacity` | `max_delivery_seats: 2` (owner-set, per team run), `max_parallel_tasks: 7` (Paseo-direct placement ceiling), `start_admission: 4` (placement start) |
 | `time_zone`, `holiday_countries`, `currency` | `Europe/Oslo`, `['NO']`, `NOK` |
@@ -977,7 +977,7 @@ recorded as such instead of being migrated.
 | --- | --- | --- | --- | --- |
 | `config/examples/orchestration/fleet.yml` | neutral example; tests | Keep neutral schema-version-2 example. The runtime/parser tests use `tests/fixtures/config/fleet.yml`. | None; no real account is named. | WP-02 (fixed) |
 | `config/examples/quota-signals.yml` | neutral example; tests | Keep neutral example. The parser tests use `tests/fixtures/config/quota-signals.yml`. | None; example markers match no live vendor copy. | WP-02 (fixed) |
-| `docs/CONFIGURATION.md` GitHub App example | documentation | Placeholders only. | None. | WP-02 (fixed) |
+| `_docs/CONFIGURATION.md` GitHub App example | documentation | Placeholders only. | None. | WP-02 (fixed) |
 | `<state-root>/jira.json` | Legacy connector binding | Selected `tracker/connectors.yml` | Compare migrated bindings and keychain aliases. Keep the tracker specification at `project.tracker.spec` separate. | WP-08, WP-10 |
 | `<state-root>/config/github-app.json` | human-edited; daemon publication gateway | YAML `forge/github-app.yml` plus a credential/PEM reference. | Same backup/equivalence migration; keep the PEM outside the repository. Native JSON is a generated projection with provenance. | WP-08 |
 | `<state-root>/memory-cognee.json` | human-edited; daemon experience transport | YAML `orchestration/memory.yml`. | Same migration; disabled stays the default. | WP-08 |
@@ -1077,7 +1077,7 @@ the operator. This document adds no tool authority.
 | Original row | Disposition |
 | --- | --- |
 | `config/examples/orchestration/fleet.yml`, `quota-signals.yml` carried owner aliases, dated switch-offs and real account wording | Neutral examples hold placeholder accounts and fake markers; the test fixtures' narrative comments are stripped. Tests use `tests/fixtures/config/` and pass without the owner's fleet. |
-| `docs/CONFIGURATION.md` GitHub App example carried a real project UUID, a home path and Carasent repositories | The example uses placeholders only. |
+| `_docs/CONFIGURATION.md` GitHub App example carried a real project UUID, a home path and Carasent repositories | The example uses placeholders only. |
 | ASMA `config/orchestration/fleet.yml` carried the owner's four provider aliases | `host.yml` owns the host-local account mapping; the fleet policy names domains and account slots. The schema is defined here; WP-08/WP-10 migrate the ASMA reader and file. |
 
 ## Where configuration lives

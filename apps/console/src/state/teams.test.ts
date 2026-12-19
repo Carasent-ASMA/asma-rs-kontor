@@ -1097,7 +1097,7 @@ describe('the fixtures', () => {
     // that same repeat is `pooled_provider_repeat`, blocking, so the honest
     // invariant is structural: an unreachable rung is not a deviation to
     // display, it is a rung that never runs. The policy document still needs the
-    // same correction — `docs/QUOTA-FALLBACK-PLAN.md`, "Open question".
+    // same correction — `_docs/QUOTA-FALLBACK-PLAN.md`, "Open question".
     for (const draft of SEED_TEAMS) {
       for (const slot of draft.slots) {
         const chain = slot.capabilities.chain

@@ -283,7 +283,7 @@ impl Bundle {
     ) -> io::Result<Self> {
         let run_id = derive_run_id(commit, fixtures);
         let ephemeral = repo_root.join("target/kontor-pilot").join(&run_id);
-        let retained = repo_root.join("docs/evidence").join(TICKET).join(&run_id);
+        let retained = repo_root.join("_docs/evidence").join(TICKET).join(&run_id);
         for root in [&ephemeral, &retained] {
             if root.exists() {
                 fs::remove_dir_all(root)?;

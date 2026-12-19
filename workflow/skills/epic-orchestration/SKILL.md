@@ -25,7 +25,7 @@ Resolve the surface first with the
 [transition rule](references/orchestration-surface-transition.md#orchestration-surface-transition-rule).
 This skill applies to `workflow: kontor` plans; a `workflow: free` plan follows
 only the safety floor plus the pieces it asks for
-([workflow field](../../../docs/WORKFLOW.md#1-words-before-rules)).
+([workflow field](../../../_docs/WORKFLOW.md#1-words-before-rules)).
 The short `orchestration` field
 ([plan field](../../../workflow/templates/plan.md)) never replaces the paired
 governance marker.
@@ -108,7 +108,7 @@ may give the operator combined LSA/TPM/lead responsibility.
 Applies to new work.
 
 - Own the agreed outcome through authorized delivery and verification.
-  [Recover within the mandate](../../../docs/WORKFLOW.md#after-the-human-team-says-go).
+  [Recover within the mandate](../../../_docs/WORKFLOW.md#after-the-human-team-says-go).
   Check the original effect, available remedies and remaining budget.
   A routine correction, handoff or eligible fallback needs no new approval.
 - Keep one decision with the original operation in the owning plan or issue.

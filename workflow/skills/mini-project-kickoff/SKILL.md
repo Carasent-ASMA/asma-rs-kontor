@@ -15,7 +15,7 @@ is Kontor-governed only when it is explicitly marked. The
 [transition rule](../epic-orchestration/references/orchestration-surface-transition.md#orchestration-surface-transition-rule)
 owns the full rule. Kickoff records the plan's `orchestration` and `workflow`
 values ([plan field](../../templates/plan.md),
-[workflow field](../../../docs/WORKFLOW.md#1-words-before-rules)).
+[workflow field](../../../_docs/WORKFLOW.md#1-words-before-rules)).
 
 <a id="4a-persist-and-verify-the-kickoff-hold"></a>
 Kontor-governed epic: load [references/kontor-governed.md](references/kontor-governed.md).

@@ -33,7 +33,7 @@ project:
   decision_authorities:
     platform: Platform Owner
     architecture: Architecture Review
-    decision_records_root: project/docs/decisions/
+    decision_records_root: project/_docs/decisions/
 
   tracker:
     kind: jira
@@ -89,10 +89,10 @@ project:
     role: Platform Owner
     policy: independent-review-then-owner
 
-  documentation_roots: [project/docs]
-  gap_ledger: project/docs/GAPS.md
+  documentation_roots: [project/_docs]
+  gap_ledger: project/_docs/GAPS.md
   attention_channel: 'attention:platform-owner'
-  glossary: project/docs/GLOSSARY.md
+  glossary: project/_docs/GLOSSARY.md
   worktree_layout: '.worktrees/<key-slug>/<module>'
   consultation_layout: 'consultations/<key-slug>/<node>'
   check_runs: [publication-branch-title]

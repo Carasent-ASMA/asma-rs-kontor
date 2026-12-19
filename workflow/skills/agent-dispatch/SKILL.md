@@ -10,8 +10,8 @@ Turns a bounded short request into one correctly placed, briefed occupant for a
 the selected workflow; it does not resolve model chains, publish YAML, route
 through the task/path router, or substitute for [epic-orchestration](../epic-orchestration/SKILL.md) admission.
 
-Vocabulary: [Kontor glossary](../../../docs/GLOSSARY.md#roles-seats-and-personas).
-Contract: [the workflow guide](../../../docs/WORKFLOW.md#3-kickoff-to-closeout).
+Vocabulary: [Kontor glossary](../../../_docs/GLOSSARY.md#roles-seats-and-personas).
+Contract: [the workflow guide](../../../_docs/WORKFLOW.md#3-kickoff-to-closeout).
 
 ## When to use
 

@@ -68,4 +68,4 @@ and the applicable grants.
 - [Standalone task record and epic plan references](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/tracker-linked-creation/SKILL.md#task-content-contract)
 - [Ticket placement, staffing and escalation](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/workflow/skills/epic-orchestration/references/tickets-desk.md)
 - [Fleet policy resolution shared across both paths](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/ARCHITECTURE.md#deterministic-scheduling-and-policy)
-- [Current qualification and rollout requirements](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points)
+- [Current qualification and rollout requirements](https://github.com/Carasent-ASMA/asma-rs-kontor/blob/master/_docs/SETUP-A-PROJECT.md#13-known-gaps-and-stop-points)

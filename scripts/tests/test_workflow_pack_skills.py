@@ -1381,7 +1381,26 @@ class KontorCommunicationTests(unittest.TestCase):
             self.assertNotIn(raw, example)
 
 
+def without_public_guide_links(text: str) -> str:
+    """Exclude only pack-relative links to known public guides."""
+    return re.sub(
+        r"\]\((?:\.\./){2,4}_docs/(?:workflow\.md|glossary\.md|"
+        r"principles\.md|decisions/readme\.md)(?=[#)])",
+        "](",
+        text,
+    )
+
+
 class NeutralityTests(unittest.TestCase):
+    def test_only_known_relative_public_guides_are_exempt(self) -> None:
+        self.assertNotIn("_docs/", without_public_guide_links(
+            "[guide](../../../_docs/workflow.md#delivery)"
+        ))
+        for private in ("project/_docs/workflow.md", "../../../_docs/plans/x.md",
+                        "../../../_docs/workflow.md.bak", "/_docs/workflow.md"):
+            self.assertIn("_docs/", without_public_guide_links(f"[link]({private})"))
+
+
     def test_marked_example_blocks_are_closed(self) -> None:
         for path in SKILLS.rglob("*.md"):
             text = read(path)
@@ -1401,6 +1420,7 @@ class NeutralityTests(unittest.TestCase):
     def test_no_private_value_leaks_outside_a_marked_example(self) -> None:
         for path in SKILLS.rglob("*.md"):
             text = strip_examples(read(path)).lower()
+            text = without_public_guide_links(text)
             with self.subTest(path=str(path.relative_to(SKILLS))):
                 for value in NEVER_PUBLIC:
                     self.assertNotIn(value.lower(), text, f"{value} in {path}")
@@ -1475,7 +1495,7 @@ class MilestoneScopedLaunchTests(unittest.TestCase):
     def test_the_decision_names_the_scope_equality_refusal(self) -> None:
         record = read(
             REPO_ROOT
-            / "docs"
+            / "_docs"
             / "decisions"
             / "2026-11-14-07-20-decision-milestone-scoped-launch-check.md"
         )
@@ -2590,7 +2610,7 @@ class ReleaseInstallationPolicyTests(unittest.TestCase):
                 )
 
     def test_release_policy_docs_carry_no_affirmative_scheduler_grant(self) -> None:
-        docs = read(REPO_ROOT / "docs" / "WORKFLOW.md")
+        docs = read(REPO_ROOT / "_docs" / "WORKFLOW.md")
         flat = normalized(docs)
         self.assertIn("No release grant authorizes scheduler changes.", flat)
         self.assertIn(normalized(SCHEDULER_SEPARATION), flat)
@@ -2599,7 +2619,7 @@ class ReleaseInstallationPolicyTests(unittest.TestCase):
         self.assertEqual(workflow_release_errors(docs, self.seat_cards), [])
 
     def test_a_seeded_workflow_docs_weakening_is_detected(self) -> None:
-        docs = read(REPO_ROOT / "docs" / "WORKFLOW.md")
+        docs = read(REPO_ROOT / "_docs" / "WORKFLOW.md")
         for label, old, new in (
             ("allow any seat", "Installation is denied by default.", "Installation is allowed for any seat."),
             (

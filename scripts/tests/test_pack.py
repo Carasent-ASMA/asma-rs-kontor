@@ -164,11 +164,11 @@ class PackCase(unittest.TestCase):
         return project
 
     def public_docs(self, project: Path) -> None:
-        docs = project / "docs"
+        docs = project / "_docs"
         docs.mkdir()
         for name in PUBLIC_DOCS:
-            shutil.copy(REPO_ROOT / "docs" / name, docs / name)
-        shutil.copytree(REPO_ROOT / "docs" / "decisions", docs / "decisions")
+            shutil.copy(REPO_ROOT / "_docs" / name, docs / name)
+        shutil.copytree(REPO_ROOT / "_docs" / "decisions", docs / "decisions")
 
     def router(self, project: Path, extra: list[tuple[str, str]] | None = None) -> None:
         rows = [
@@ -178,8 +178,8 @@ class PackCase(unittest.TestCase):
             ("Decisions", "decisions/README.md"),
             *(extra or []),
         ]
-        rows += [(path.stem, str(path.relative_to(REPO_ROOT / "docs")))
-                 for path in sorted((REPO_ROOT / "docs" / "decisions").glob("*.md"))
+        rows += [(path.stem, str(path.relative_to(REPO_ROOT / "_docs")))
+                 for path in sorted((REPO_ROOT / "_docs" / "decisions").glob("*.md"))
                  if path.name != "README.md"]
         lines = [
             "# Project documentation index",
@@ -191,7 +191,7 @@ class PackCase(unittest.TestCase):
             f"| [{title}]({path}) | {title} | Current | When needed |"
             for title, path in rows
         ]
-        (project / "docs" / "index.md").write_text(
+        (project / "_docs" / "index.md").write_text(
             "\n".join(lines) + "\n", encoding="utf-8"
         )
 
@@ -280,8 +280,8 @@ class RenderTests(PackCase):
             skill.read_bytes(),
         )
         for resource in (
-            "docs/WORKFLOW.md",
-            "docs/GLOSSARY.md",
+            "_docs/WORKFLOW.md",
+            "_docs/GLOSSARY.md",
             "workflow/templates/plan.md",
             "config/examples/paseo-supervision.yml",
         ):
@@ -377,12 +377,16 @@ class RenderTests(PackCase):
             "--config-dir", str(config), "render", str(project)
         )
         self.assertNotEqual(render.returncode, 0)
-        self.assertIn("unclosed flow sequence", render.stderr)
+        diagnostic = (
+            "expected ',' or ']'" if pack._pyyaml is not None
+            else "unclosed flow sequence"
+        )
+        self.assertIn(diagnostic, render.stderr)
         checked = self.run_pack(
             "--config-dir", str(config), "check", str(project)
         )
         self.assertNotEqual(checked.returncode, 0)
-        self.assertIn("unclosed flow sequence", checked.stderr)
+        self.assertIn(diagnostic, checked.stderr)
 
     def test_rendering_is_deterministic(self) -> None:
         config = self.config()
@@ -1167,14 +1171,14 @@ class ConfigRefusalRenderTests(PackCase):
                 mirror = project / ".agents" / "skills"
                 self.assertEqual(len(pack._skills(canonical)), 19)
                 decisions = {
-                    Path(".pack/docs/decisions") / path.name: path.read_bytes()
-                    for path in (REPO_ROOT / "docs" / "decisions").glob("*.md")
+                    Path(".pack/_docs/decisions") / path.name: path.read_bytes()
+                    for path in (REPO_ROOT / "_docs" / "decisions").glob("*.md")
                 }
                 # Preserve the fixed skill and resource baseline. New decisions
                 # must ship in both trees without changing a magic file count.
                 expected_files = 51 + len(decisions)
                 self.assertIn(
-                    Path(".pack/docs/decisions/2026-12-16-21-31-decision-delegation-and-governance.md"),
+                    Path(".pack/_docs/decisions/2026-12-16-21-31-decision-delegation-and-governance.md"),
                     decisions,
                 )
                 self.assertEqual(
@@ -1196,8 +1200,8 @@ class ConfigRefusalRenderTests(PackCase):
                         self.assertEqual(canonical_files[relative], expected)
                 for name in PUBLIC_DOCS:
                     self.assertEqual(
-                        canonical_files[Path(".pack/docs") / name],
-                        (REPO_ROOT / "docs" / name).read_bytes(),
+                        canonical_files[Path(".pack/_docs") / name],
+                        (REPO_ROOT / "_docs" / name).read_bytes(),
                     )
                 self.assertEqual(mirror_files, canonical_files)
 
@@ -1209,7 +1213,7 @@ class ConfigRefusalRenderTests(PackCase):
                     template, selected.project, "workflow/templates/AGENTS.md"
                 )
                 self.assertIn("| Holidays | NO |", agents)
-                constitution = Path(".pack/docs/PRINCIPLES.md")
+                constitution = Path(".pack/_docs/PRINCIPLES.md")
                 self.assertIn(f".agents/skills/{constitution}", agents)
                 self.assertIn(b"## Constitution\n", mirror_files[constitution])
                 self.assertNotIn("| Holidays | false |", agents)
@@ -1230,7 +1234,7 @@ class ConfigSelectionTests(PackCase):
     def test_an_absent_selection_is_refused_by_name(self) -> None:
         caller = self.tmp / "caller"
         shutil.copytree(EXAMPLES, caller)
-        (caller / "project" / "docs").mkdir(parents=True)
+        (caller / "project" / "_docs").mkdir(parents=True)
         result = self.run_pack("check", "project", cwd=caller)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--config-dir", result.stderr)
@@ -1286,7 +1290,7 @@ class CheckTests(PackCase):
     def test_check_passes_on_an_empty_project(self) -> None:
         config = self.config()
         project = self.tmp / "project"
-        (project / "docs").mkdir(parents=True)
+        (project / "_docs").mkdir(parents=True)
         result = self.run_pack(
             "--config-dir", str(config), "check", str(project)
         )
@@ -1312,7 +1316,7 @@ class CheckTests(PackCase):
             encoding="utf-8",
         )
         project = self.tmp / "project"
-        (project / "docs").mkdir(parents=True)
+        (project / "_docs").mkdir(parents=True)
         result = self.run_pack(
             "--config-dir", str(config), "check", str(project)
         )
@@ -1339,12 +1343,12 @@ class CheckTests(PackCase):
         project = self.project(config)
         self.write_doc(
             project,
-            "docs/guide.md",
+            "_docs/guide.md",
             '# Guide\n\n<a id="manual-anchor"></a>\n',
         )
         self.write_doc(
             project,
-            "docs/other.md",
+            "_docs/other.md",
             "# Other\n\n[guide](guide.md#manual-anchor)\n",
         )
         self.router(
@@ -1361,7 +1365,7 @@ class CheckTests(PackCase):
         project = self.project(config)
         self.write_doc(
             project,
-            "docs/guide.md",
+            "_docs/guide.md",
             "# Guide\n\nSee [workflow](WORKFLOW.md#not-a-heading).\n",
         )
         self.router(project, [("Guide", "guide.md")])
@@ -1375,7 +1379,7 @@ class CheckTests(PackCase):
     def test_an_unrouted_document_fails_check(self) -> None:
         config = self.config()
         project = self.project(config)
-        self.write_doc(project, "docs/extra.md", "# Extra\n")
+        self.write_doc(project, "_docs/extra.md", "# Extra\n")
         result = self.run_pack(
             "--config-dir", str(config), "check", str(project)
         )
@@ -1423,13 +1427,13 @@ class CheckTests(PackCase):
         text = orchestration.read_text(encoding="utf-8")
         orchestration.write_text(
             text.replace(
-                "  documentation_roots: [project/docs]",
-                "  documentation_roots: [project/docs, ../outside]",
+                "  documentation_roots: [project/_docs]",
+                "  documentation_roots: [project/_docs, ../outside]",
             ),
             encoding="utf-8",
         )
         project = self.project(config)
-        self.write_doc(project, "docs/extra.md", "# Extra\n")
+        self.write_doc(project, "_docs/extra.md", "# Extra\n")
         result = self.run_pack(
             "--config-dir", str(config), "check", str(project)
         )
@@ -1444,8 +1448,8 @@ class CheckTests(PackCase):
         text = orchestration.read_text(encoding="utf-8")
         orchestration.write_text(
             text.replace(
-                "  documentation_roots: [project/docs]",
-                "  documentation_roots: [unknown/docs]",
+                "  documentation_roots: [project/_docs]",
+                "  documentation_roots: [unknown/_docs]",
             ),
             encoding="utf-8",
         )
@@ -1486,7 +1490,7 @@ class CheckTests(PackCase):
         )
         self.assertEqual(result.returncode, 1)
         self.assertIn(
-            "documentation_roots path does not exist: project/docs",
+            "documentation_roots path does not exist: project/_docs",
             result.stderr,
         )
 
@@ -1514,10 +1518,10 @@ class CheckTests(PackCase):
     def test_nested_routers_are_allowed(self) -> None:
         config = self.config()
         project = self.project(config)
-        self.write_doc(project, "docs/sub/guide.md", "# Guide\n")
+        self.write_doc(project, "_docs/sub/guide.md", "# Guide\n")
         self.write_doc(
             project,
-            "docs/sub/index.md",
+            "_docs/sub/index.md",
             "# Sub documentation index\n\n"
             "| Document | Summary | Status | When to load |\n"
             "| --- | --- | --- | --- |\n"
@@ -1532,16 +1536,16 @@ class CheckTests(PackCase):
     def test_a_nested_router_must_route_its_documents(self) -> None:
         config = self.config()
         project = self.project(config)
-        self.write_doc(project, "docs/sub/guide.md", "# Guide\n")
+        self.write_doc(project, "_docs/sub/guide.md", "# Guide\n")
         self.write_doc(
             project,
-            "docs/sub/index.md",
+            "_docs/sub/index.md",
             "# Sub documentation index\n\n"
             "| Document | Summary | Status | When to load |\n"
             "| --- | --- | --- | --- |\n"
             "| [Other](other.md) | Other | Current | Always |\n",
         )
-        self.write_doc(project, "docs/sub/other.md", "# Other\n")
+        self.write_doc(project, "_docs/sub/other.md", "# Other\n")
         self.router(project, [("Sub index", "sub/index.md")])
         result = self.run_pack(
             "--config-dir", str(config), "check", str(project)
@@ -1556,7 +1560,7 @@ class CheckTests(PackCase):
         escaped = "\\" + "/" + "Users" + "\\" + "/" + "jdoe"
         self.write_doc(
             project,
-            "docs/notes.md",
+            "_docs/notes.md",
             '# Notes\n\n{"path": "' + escaped + '"}\n',
         )
         self.router(project, [("Notes", "notes.md")])
@@ -1571,7 +1575,7 @@ class CheckTests(PackCase):
         project = self.project(config)
         self.write_doc(
             project,
-            "docs/evidence/EXM-1/receipts/run.md",
+            "_docs/evidence/EXM-1/receipts/run.md",
             "# Run receipt\n\nresult: synthetic\n",
         )
         self.router(
@@ -1584,7 +1588,7 @@ class CheckTests(PackCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("run_receipt", result.stderr)
         self.assertIn(
-            "project/docs/evidence/EXM-1/receipts/run.md",
+            "project/_docs/evidence/EXM-1/receipts/run.md",
             result.stderr,
         )
 
@@ -1601,37 +1605,37 @@ class CheckTests(PackCase):
             "      - example-org/one\n      - example-org/two\n",
         )
         text = text.replace(
-            "decision_records_root: project/docs/decisions/",
-            "decision_records_root: one/docs/decisions/",
+            "decision_records_root: project/_docs/decisions/",
+            "decision_records_root: one/_docs/decisions/",
         )
         text = text.replace(
-            "  documentation_roots: [project/docs]",
-            "  documentation_roots: [one/docs, two/docs]",
+            "  documentation_roots: [project/_docs]",
+            "  documentation_roots: [one/_docs, two/_docs]",
         )
         text = text.replace(
-            "  gap_ledger: project/docs/GAPS.md",
-            "  gap_ledger: one/docs/GAPS.md",
+            "  gap_ledger: project/_docs/GAPS.md",
+            "  gap_ledger: one/_docs/GAPS.md",
         )
         text = text.replace(
-            "  glossary: project/docs/GLOSSARY.md",
-            "  glossary: one/docs/GLOSSARY.md",
+            "  glossary: project/_docs/GLOSSARY.md",
+            "  glossary: one/_docs/GLOSSARY.md",
         )
         orchestration.write_text(text, encoding="utf-8")
 
         one = self.tmp / "one"
         two = self.tmp / "two"
         candidate = self.tmp / "candidate"
-        (one / "docs").mkdir(parents=True)
-        (two / "docs").mkdir(parents=True)
+        (one / "_docs").mkdir(parents=True)
+        (two / "_docs").mkdir(parents=True)
         candidate.mkdir()
-        (two / "docs" / "index.md").write_text(
+        (two / "_docs" / "index.md").write_text(
             "# Docs\n\n"
             "| Document | Summary | Status | When to load |\n"
             "| --- | --- | --- | --- |\n"
             "| [Guide](guide.md) | Guide | Current | Always |\n",
             encoding="utf-8",
         )
-        (two / "docs" / "guide.md").write_text(
+        (two / "_docs" / "guide.md").write_text(
             "# Guide\n\n[missing](missing.md)\n", encoding="utf-8"
         )
 
@@ -1654,12 +1658,12 @@ class CheckTests(PackCase):
             f"two={two}",
         )
         self.assertEqual(checked.returncode, 1)
-        self.assertIn("two/docs/guide.md", checked.stderr)
+        self.assertIn("two/_docs/guide.md", checked.stderr)
         self.assertIn("broken link", checked.stderr)
-        self.assertNotIn("candidate/docs", checked.stderr)
+        self.assertNotIn("candidate/_docs", checked.stderr)
 
-        (one / "docs" / "plans").mkdir()
-        (one / "docs" / "plans" / "plan-one.md").write_text(
+        (one / "_docs" / "plans").mkdir()
+        (one / "_docs" / "plans" / "plan-one.md").write_text(
             "# Plan one\n", encoding="utf-8"
         )
         sibling_plan = self.run_pack(
@@ -1696,12 +1700,12 @@ class CheckTests(PackCase):
         )
         self.assertEqual(strict_plan.returncode, 1)
         self.assertIn(
-            "one/docs/plans/plan-one.md: current plan requires",
+            "one/_docs/plans/plan-one.md: current plan requires",
             strict_plan.stderr,
         )
         self.assertNotIn(str(one), strict_plan.stderr)
 
-        held = one / "docs" / "plans" / "plan-held.md"
+        held = one / "_docs" / "plans" / "plan-held.md"
         held.write_text(
             "---\n"
             "status: On Hold\n"
@@ -1710,7 +1714,7 @@ class CheckTests(PackCase):
             "  reason: waiting_on_dependency\n"
             "  owner: Platform Owner\n"
             "  lifts_when: the dependency closes\n"
-            "  review_by: 2020-01-01\n"
+            "  review_by: '2020-01-01'\n"
             "---\n\n"
             "# Held plan\n",
             encoding="utf-8",
@@ -1732,12 +1736,12 @@ class CheckTests(PackCase):
         )
         self.assertEqual(held_result.returncode, 1)
         self.assertIn(
-            "one/docs/plans/plan-held.md: expired hold",
+            "one/_docs/plans/plan-held.md: expired hold",
             held_result.stderr,
         )
         self.assertNotIn(str(one), held_result.stderr)
 
-        (two / "docs" / "README.md").write_text(
+        (two / "_docs" / "README.md").write_text(
             "# Second documentation index\n", encoding="utf-8"
         )
         ambiguous_routers = self.run_pack(
@@ -1756,7 +1760,7 @@ class CheckTests(PackCase):
         )
         self.assertEqual(ambiguous_routers.returncode, 1)
         self.assertIn(
-            "more than one documentation router in two/docs",
+            "more than one documentation router in two/_docs",
             ambiguous_routers.stderr,
         )
         self.assertNotIn(str(two), ambiguous_routers.stderr)
@@ -1801,7 +1805,7 @@ class CheckTests(PackCase):
             path = project / base / "skills" / "epic-orchestration" / "SKILL.md"
             path.write_text(
                 path.read_text(encoding="utf-8")
-                + "\n[outside](../../../docs/WORKFLOW.md)\n",
+                + "\n[outside](../../../_docs/WORKFLOW.md)\n",
                 encoding="utf-8",
             )
         result = self.run_pack(
@@ -1828,7 +1832,7 @@ class CheckTests(PackCase):
             / ".agents"
             / "skills"
             / ".pack"
-            / "docs"
+            / "_docs"
             / "WORKFLOW.md"
         )
         target.write_text("changed\n", encoding="utf-8")
@@ -1859,7 +1863,7 @@ class CheckTests(PackCase):
         project = self.project(config)
         self.write_doc(
             project,
-            "docs/plans/plan-no-graph.md",
+            "_docs/plans/plan-no-graph.md",
             "---\nstatus: Draft\norchestration: paseo\n---\n\n"
             "# No graph\n\n## 2. Implementation Steps\n\n"
             "| Task | Tracker key | Description | Closure condition | "
@@ -1890,7 +1894,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(),
-            relative="docs/plans/plan-changed.md",
+            relative="_docs/plans/plan-changed.md",
         )
         self.router(project, [("Changed plan", "plans/plan-changed.md")])
         subprocess.run(["git", "init"], cwd=project, check=True,
@@ -1945,8 +1949,8 @@ class CheckTests(PackCase):
     def test_plan_graphs_changed_skips_unchanged_graph_less_plans(self) -> None:
         config = self.config()
         project = self.project(config)
-        unchanged = self.tmp / "project" / "docs" / "plans" / "plan-stable.md"
-        changed = self.tmp / "project" / "docs" / "plans" / "plan-moved.md"
+        unchanged = self.tmp / "project" / "_docs" / "plans" / "plan-stable.md"
+        changed = self.tmp / "project" / "_docs" / "plans" / "plan-moved.md"
         graph_less = (
             "---\nstatus: Draft\norchestration: paseo\n---\n\n"
             "# Plan\n"
@@ -2021,11 +2025,11 @@ class CheckTests(PackCase):
     def test_no_routed_once_and_no_public_lint_are_explicit_opt_outs(self) -> None:
         config = self.config()
         project = self.project(config)
-        self.write_doc(project, "docs/extra.md", "# Extra\n")
+        self.write_doc(project, "_docs/extra.md", "# Extra\n")
         escaped = "\\" + "/" + "Users" + "\\" + "/" + "jdoe"
         self.write_doc(
             project,
-            "docs/notes.md",
+            "_docs/notes.md",
             '# Notes\n\n[broken](missing.md)\n\n'
             '{"path": "' + escaped + '"}\n',
         )
@@ -2064,7 +2068,7 @@ class CheckTests(PackCase):
         project = self.project(config)
         self.write_doc(
             project,
-            "docs/plans/plan-legacy.md",
+            "_docs/plans/plan-legacy.md",
             "---\n"
             "> **Date:** 2026-07-13 13:45\n"
             "---\n\n"
@@ -2096,7 +2100,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(status="On Hold", hold=hold),
-            relative="docs/plans/plan-held.md",
+            relative="_docs/plans/plan-held.md",
         )
         self.router(project, [("Held plan", "plans/plan-held.md")])
         result = self.run_pack(
@@ -2120,7 +2124,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(status="On Hold", hold=hold),
-            relative="docs/plans/plan-held.md",
+            relative="_docs/plans/plan-held.md",
         )
         self.router(project, [("Held plan", "plans/plan-held.md")])
         result = self.run_pack(
@@ -2143,7 +2147,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(status="On Hold", hold=hold),
-            relative="docs/plans/plan-held.md",
+            relative="_docs/plans/plan-held.md",
         )
         self.router(project, [("Held plan", "plans/plan-held.md")])
         result = self.run_pack(
@@ -2225,7 +2229,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(),
-            relative="docs/plans/plan-wrong-key.md",
+            relative="_docs/plans/plan-wrong-key.md",
         )
         text = plan.read_text(encoding="utf-8")
         plan.write_text(
@@ -2262,7 +2266,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(tracker="KTR_1", epic="KTR_100"),
-            relative="docs/plans/plan-custom-key.md",
+            relative="_docs/plans/plan-custom-key.md",
         )
         self.router(project, [("Custom key", "plans/plan-custom-key.md")])
         result = self.run_pack(
@@ -2277,7 +2281,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(),
-            relative="docs/plans/plan-example.md",
+            relative="_docs/plans/plan-example.md",
         )
         self.router(project, [("Example plan", "plans/plan-example.md")])
         marker = self.tmp / "validator-ran.txt"
@@ -2304,7 +2308,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(),
-            relative="docs/plans/plan-example.md",
+            relative="_docs/plans/plan-example.md",
         )
         self.router(project, [("Example plan", "plans/plan-example.md")])
         result = self.run_pack(
@@ -2323,7 +2327,7 @@ class CheckTests(PackCase):
             project,
             config,
             plan=self.plan_text(),
-            relative="docs/plans/plan-example.md",
+            relative="_docs/plans/plan-example.md",
         )
         self.router(project, [("Example plan", "plans/plan-example.md")])
         marker = self.tmp / "neutral-validator-ran.txt"
@@ -2348,7 +2352,7 @@ class CheckTests(PackCase):
         project = self.project(config)
         self.write_doc(
             project,
-            "docs/plans/plan-no-graph.md",
+            "_docs/plans/plan-no-graph.md",
             "---\nstatus: Draft\norchestration: paseo\n---\n\n"
             "# No graph\n\n## 2. Implementation Steps\n\n"
             "| Task | Tracker key | Description | Closure condition | "

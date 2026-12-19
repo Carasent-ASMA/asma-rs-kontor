@@ -3,7 +3,7 @@
 > Status: ASMA-8452 (ASMA-8449), merged in PR #297 (`b3db4adf`, 2026-10-11);
 > merged is not deployed, see the [router](../index.md). It describes what the
 > desk Adam contract supports at `0971674d` and what it refuses. Naming rules are in
-> [`docs/NATIVE_NAMING.md`](../../docs/NATIVE_NAMING.md#desk-adams-asma-8452).
+> [`docs/NATIVE_NAMING.md`](../../_docs/NATIVE_NAMING.md#desk-adams-asma-8452).
 > Desks themselves are described in
 > [Durable desks in kontord](2026-10-10-23-55-reference-kontord-durable-desks.md).
 

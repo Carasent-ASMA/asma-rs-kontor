@@ -6,7 +6,7 @@
 > is not deployed: see the [router](../index.md). Describes what the desk
 > contract supports at `0971674d`, how a desk-capable Team Definition is
 > selected, and how to roll that selection back. Naming rules are in
-> [`docs/NATIVE_NAMING.md`](../../docs/NATIVE_NAMING.md#durable-desks-asma-8450).
+> [`docs/NATIVE_NAMING.md`](../../_docs/NATIVE_NAMING.md#durable-desks-asma-8450).
 
 ## What a desk is
 

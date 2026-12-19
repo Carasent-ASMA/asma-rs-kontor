@@ -2705,7 +2705,7 @@ installs only the plugin. Until `install.mjs` binds a Paseo project, that
 project's new sessions use the compiled-in default. `session-prompts.mjs status`
 shows what each Paseo project uses. Editing, preview, activation, rollback and
 governed projection are described in
-[Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
+[Session prompts](../../_docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
 
 **Rolling back to the 664a5e72 plugin.** That plugin does not read the
 session-prompts state, so the state can stay in place. It ignores the
@@ -2730,7 +2730,7 @@ or reissue differently on this plugin, or complete a verified handoff, before
 rolling back. Once this plugin has written a promotion record, no handoff makes
 the downgrade safe: recovery is forward only, by reinstalling this plugin. To
 undo a prompt change, use the session-prompts rollback on this plugin, described
-in [Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml);
+in [Session prompts](../../_docs/CONFIGURATION.md#session-prompts-packssession-promptsyml);
 it is separate from a plugin downgrade.
 
 Uninstall stops the plugin and returns Paseo to its previous behaviour:

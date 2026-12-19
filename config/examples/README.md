@@ -2,15 +2,15 @@
 
 This is a project-neutral example with placeholders. Its optional watchdog
 sample **enables succession**. For a new installation use the pinned pack's
-[setup copy step](../../docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly).
+[setup copy step](../../_docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly).
 It takes only committed files and excludes the watchdog and alert samples.
 Never copy over an existing selection. Preserve the operator's settings,
 replace placeholders in the new folder and pass its absolute path to every
 consumer.
 
-Links beginning with `../../docs/` apply in the pack checkout only. When
-reading a copied README, open `docs/SETUP-A-PROJECT.md` §7.1 and
-`docs/CONFIGURATION.md` in the pinned pack checkout.
+Links beginning with `../../_docs/` apply in the pack checkout only. When
+reading a copied README, open `_docs/SETUP-A-PROJECT.md` §7.1 and
+`_docs/CONFIGURATION.md` in the pinned pack checkout.
 
 ## Selection
 
@@ -108,7 +108,7 @@ Paths are classified, not resolved uniformly:
 Kontor Paseo plugin issues to new LSA and TPM sessions. Its `governed` entries
 match `role_prompts` in `packs/operational-domain.yml`. The plugin activates
 the file per project, and edits have no effect until then. See
-[Session prompts](../../docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
+[Session prompts](../../_docs/CONFIGURATION.md#session-prompts-packssession-promptsyml).
 
 ## Bootstrap and activated settings
 
@@ -220,4 +220,4 @@ edit changes only new placements; an active run keeps its snapshot and fails
 closed rather than being remapped.
 
 The schema and the migration contract are in
-[`docs/CONFIGURATION.md`](../../docs/CONFIGURATION.md#the-selected-config-folder-yaml-only).
+[`_docs/CONFIGURATION.md`](../../_docs/CONFIGURATION.md#the-selected-config-folder-yaml-only).

@@ -61,6 +61,6 @@ for (const [name, viewport] of [
     await code.click()
     await expect(page.getByRole('tooltip').filter({ hasText: 'Epic Session Workspace' })).toBeVisible()
     await code.click()
-    await page.screenshot({ path: `../../evidence/ASMA-7878-PROJECT-${name.toUpperCase()}.png`, fullPage: true })
+    await page.screenshot({ path: `../../_docs/evidence/ASMA-7878-PROJECT-${name.toUpperCase()}.png`, fullPage: true })
   })
 }

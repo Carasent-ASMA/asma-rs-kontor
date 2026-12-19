@@ -239,7 +239,7 @@ the root is absolute, holds an initialized realm at this build's schema, and its
 failed one is rolled back, and an outcome saying the rollback could not be
 proven must be reconciled before the next start. The document format, keychain
 address and refusals are in
-[Configuration](docs/CONFIGURATION.md#jira-connector-and-credentials).
+[Configuration](_docs/CONFIGURATION.md#jira-connector-and-credentials).
 
 ## Logs
 
@@ -266,11 +266,11 @@ the aggregate back afterwards. Examples are
 `kontor_desk_seats_reconcile`. The owning documents:
 
 - seat supervision, quota succession and `kontor_seat_recover`:
-  [Configuration](docs/CONFIGURATION.md#seat-supervision);
+  [Configuration](_docs/CONFIGURATION.md#seat-supervision);
 - consultation and planning-pair seat recovery:
-  [Consultation lifecycle](docs/CONSULTATION_LIFECYCLE.md);
+  [Consultation lifecycle](_docs/CONSULTATION_LIFECYCLE.md);
 - legacy-import code correction:
-  [Native naming](docs/NATIVE_NAMING.md#legacy-import-code-correction);
+  [Native naming](_docs/NATIVE_NAMING.md#legacy-import-code-correction);
 - durable desks, desk seats, desk Adams and PR reviews, including their
   binary-rollback notes:
   [durable desks](_docs/reference/2026-10-10-23-55-reference-kontord-durable-desks.md),

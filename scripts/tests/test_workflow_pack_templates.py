@@ -345,7 +345,7 @@ class NeutralExampleTests(unittest.TestCase):
         self.assertNotIn("chatgpt.com/codex", text)
 
     def test_the_github_app_docs_example_uses_placeholders(self) -> None:
-        text = read(REPO_ROOT / "docs" / "CONFIGURATION.md")
+        text = read(REPO_ROOT / "_docs" / "CONFIGURATION.md")
         self.assertIn("app_id: 123456", text)
         self.assertIn("installation_id: 654321", text)
         self.assertIn("project_id: <kontor-project-id>", text)

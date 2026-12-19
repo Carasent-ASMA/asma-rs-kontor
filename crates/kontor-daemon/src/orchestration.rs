@@ -77,7 +77,7 @@ pub struct OrchestrationSource {
 }
 
 /// The optional `orchestration_surface` block: each orchestration surface's
-/// plan and tracker spellings (`docs/GLOSSARY.md`). The bundle reader checks
+/// plan and tracker spellings (`_docs/GLOSSARY.md`). The bundle reader checks
 /// its shape, exactly as the Paseo plugin does, and nothing reads it: it
 /// selects no role, binding, permission, route or activation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

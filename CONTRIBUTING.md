@@ -19,10 +19,10 @@ policy, commands, runtime adapters, session content, accounts, integrations or
 security. The invariants in that document are acceptance criteria, not style
 preferences.
 
-The delivery method is [Workflow](docs/WORKFLOW.md), the vocabulary is
-[Glossary](docs/GLOSSARY.md), and the governing principles are
-[Principles](docs/PRINCIPLES.md). Kontor decisions are recorded in
-[`docs/decisions/`](docs/decisions/README.md).
+The delivery method is [Workflow](_docs/WORKFLOW.md), the vocabulary is
+[Glossary](_docs/GLOSSARY.md), and the governing principles are
+[Principles](_docs/PRINCIPLES.md). Kontor decisions are recorded in
+[`_docs/decisions/`](_docs/decisions/README.md).
 
 ### Product availability
 
@@ -59,7 +59,7 @@ inspection. The setting exists because parallel worktrees each keep a
   (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `perf`, `build`, `ci`,
   `releases`); the only keyless form is a hotpatch line
   `releases/v<major>.<minor>.<patch>`.
-  [Native naming](docs/NATIVE_NAMING.md) describes the same grammar Kontor
+  [Native naming](_docs/NATIVE_NAMING.md) describes the same grammar Kontor
   derives for task worktrees (ASMA-8101). Enable the local preflight once per
   clone with `git config core.hooksPath .githooks`; `.githooks/pre-push`
   refuses an agent push of a non-canonical branch or of the configured base
@@ -287,7 +287,7 @@ opened by `dependabot[bot]` is accepted as `bot_branch_exempt`, and the base and
 head-sha checks still run. It proves shape and key equality only, not the Jira
 binding. Agent and ASMA CLI publications are also attested against
 Kontor's confirmed Jira binding; see
-[Native naming](docs/NATIVE_NAMING.md#publication-attestation).
+[Native naming](_docs/NATIVE_NAMING.md#publication-attestation).
 
 A pull request should include:
 

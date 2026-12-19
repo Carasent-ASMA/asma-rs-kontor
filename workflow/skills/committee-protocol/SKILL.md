@@ -10,8 +10,8 @@ declared aggregation rule. It is used when a single review or advisor is not
 enough: a final close-out gate, root-cause analysis, competing plans, a
 reviewer disagreement or advisor uncertainty.
 
-Vocabulary: [Kontor glossary](../../../docs/GLOSSARY.md#roles-seats-and-personas).
-Gate rules: [the workflow guide](../../../docs/WORKFLOW.md#35-review-and-gates).
+Vocabulary: [Kontor glossary](../../../_docs/GLOSSARY.md#roles-seats-and-personas).
+Gate rules: [the workflow guide](../../../_docs/WORKFLOW.md#35-review-and-gates).
 Workspace placement stays with the placement owner in
 [`epic-orchestration`](../epic-orchestration/references/paseo-direct-native-placement.md#committee-sessions-final-gates-root-cause-hard-problems).
 

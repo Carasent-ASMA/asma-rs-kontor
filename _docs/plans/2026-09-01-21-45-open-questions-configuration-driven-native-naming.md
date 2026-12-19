@@ -10,7 +10,7 @@ Status: closed — all four questions disposed by the user's explicit naming agr
 
 This ledger attaches to
 [`2026-09-01-21-45-plan-configuration-driven-native-naming-live-migration.md`](2026-09-01-21-45-plan-configuration-driven-native-naming-live-migration.md)
-and the approved contract in [`../../docs/NATIVE_NAMING.md`](../../docs/NATIVE_NAMING.md).
+and the approved contract in [`../../docs/NATIVE_NAMING.md`](../../_docs/NATIVE_NAMING.md).
 The user's ASMA-8062 naming agreement closes every question below. Its decisions
 are supported by the approved contract's single-authority, fail-closed,
 identity-preserving and historical-evidence rules.

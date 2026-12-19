@@ -5,7 +5,7 @@
 > **Scope:** ASMA-8541, under ASMA-8539
 > **Summary:** A two-line Paseo host correction clears the collapsed-sidebar title. The installed app is unchanged.
 
-The prepared [source patch and regression test](../../docs/upstream/paseo-v0.12.0-header.patch) target Paseo `v0.12.0`, commit `cafe4b01c8522ff39560241c5deb01427dc8dc5b`. Applying this artifact to Kontor does not change the installed Paseo renderer. A host build containing the correction and packaged macOS verification remain necessary.
+The prepared [source patch and regression test](../../_docs/upstream/paseo-v0.12.0-header.patch) target Paseo `v0.12.0`, commit `cafe4b01c8522ff39560241c5deb01427dc8dc5b`. Applying this artifact to Kontor does not change the installed Paseo renderer. A host build containing the correction and packaged macOS verification remain necessary.
 
 ## Ownership and correction
 

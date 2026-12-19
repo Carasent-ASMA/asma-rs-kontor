@@ -5,20 +5,27 @@ runtimes. `kontord` is its optional local-first control plane: daemon, store,
 API, MCP server, CLI and console. This repository is also the source of the
 Kontor workflow pack: the method, vocabulary and checks a project can adopt.
 
-## Read first
+## Find the relevant guidance
+
+Use the [documentation index](_docs/index.md) to select the relevant
+section and check its status. Open historical records only for the
+specific event under investigation. Keep authored guides, decisions,
+plans and evidence under `_docs/`. The pack renders its own subset.
+
+## Entry points by task
 
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — setup, branch and pull-request rules,
   and the local gates.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — authority boundaries, consistency
   model, completion machinery and extension rules.
-- [`docs/WORKFLOW.md`](docs/WORKFLOW.md) — the delivery method on both
+- [`_docs/WORKFLOW.md`](_docs/WORKFLOW.md) — the delivery method on both
   orchestration surfaces, from kickoff to closeout.
-- [`docs/GLOSSARY.md`](docs/GLOSSARY.md) — the one dictionary for codes, roles,
+- [`_docs/GLOSSARY.md`](_docs/GLOSSARY.md) — the one dictionary for codes, roles,
   records, evidence and status.
-- [`docs/PRINCIPLES.md`](docs/PRINCIPLES.md) — the constitution and current
-  commitments P1–P14. Use [the rule layers](docs/PRINCIPLES.md#where-a-rule-belongs)
+- [`_docs/PRINCIPLES.md`](_docs/PRINCIPLES.md) — the constitution and current
+  commitments P1–P14. Use [the rule layers](_docs/PRINCIPLES.md#where-a-rule-belongs)
   to decide where a change belongs.
-- [`docs/decisions/README.md`](docs/decisions/README.md) — where Kontor
+- [`_docs/decisions/README.md`](_docs/decisions/README.md) — where Kontor
   decisions are recorded.
 - [`_docs/index.md`](_docs/index.md) — repository-local plans, references,
   reports and runbooks.
@@ -32,7 +39,7 @@ they already own. The kernel executes versioned workflow data; it does not
 branch on a project, role, topology or work type.
 
 The product principles are in [`ARCHITECTURE.md`](ARCHITECTURE.md) and
-[`docs/PRINCIPLES.md`](docs/PRINCIPLES.md). The public repository is readable
+[`_docs/PRINCIPLES.md`](_docs/PRINCIPLES.md). The public repository is readable
 without a private parent checkout.
 
 ## Non-negotiable boundaries
@@ -68,7 +75,7 @@ Kontor is one workflow with two orchestration surfaces:
 
 Both surfaces use the same roles, phases, gates, holds, evidence ladder and
 closeout rules. The full procedure, including the four hold fields and the gap
-ledger, is in [`docs/WORKFLOW.md`](docs/WORKFLOW.md).
+ledger, is in [`_docs/WORKFLOW.md`](_docs/WORKFLOW.md).
 
 A task is not done because a seat says so, a pull request is merged, or a graph
 is green. State the evidence rung you are claiming: implemented, merged,
@@ -117,7 +124,7 @@ Every fact has one home:
 - a **live fact** is read live, or written "as of" a time and a command;
 - **history** is a dated report.
 
-Kontor decisions go to [`docs/decisions/`](docs/decisions/README.md).
+Kontor decisions go to [`_docs/decisions/`](_docs/decisions/README.md).
 Repository-local design decisions remain in [`_docs/architecture/`](_docs/architecture/).
 A consuming project's product decisions stay in that project's own decision
 records; do not copy them here. Only public decisions belong in this repository.

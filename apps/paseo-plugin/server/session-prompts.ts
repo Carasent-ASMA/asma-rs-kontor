@@ -289,7 +289,7 @@ async function yamlFile(path: string, what: string, limit = MAX_SOURCE_BYTES): P
 
 /**
  * The optional `orchestration_surface` block: each orchestration surface's plan and tracker spellings
- * (docs/GLOSSARY.md). Its shape is checked exactly as kontord's bundle reader checks it, and nothing reads it: it selects
+ * (_docs/GLOSSARY.md). Its shape is checked exactly as kontord's bundle reader checks it, and nothing reads it: it selects
  * no project, prompt, role, permission, route or activation.
  */
 function surfaceSpellings(value: unknown): void {

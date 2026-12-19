@@ -80,7 +80,7 @@ git add src/widgets/users-overview/__tests__/...
 #   -> test(users-overview): Cover CSV export empty and filtered cases
 
 # phase 5 — docs, and move the tracker issue
-git add docs/...
+git add <changed-document-paths>
 {{ project.cli.command }} git commit --auto --push
 # move the exact tracker task through the selected orchestration surface in Step 1
 #   -> docs(users-overview): Document CSV export usage
