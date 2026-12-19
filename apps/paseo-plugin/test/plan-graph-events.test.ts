@@ -46,7 +46,7 @@ const hooks = vi.hoisted(() => {
     },
   };
 });
-vi.mock("react", async (importOriginal) => ({ ...await importOriginal<typeof import("react")>(), useContext: () => null, ...hooks }));
+vi.mock("react", async (importOriginal) => ({ ...await importOriginal<typeof import("react")>(), useContext: () => null, useEffect: hooks.useLayoutEffect, ...hooks }));
 vi.mock("react-native", () => ({ ActivityIndicator: "ActivityIndicator", View: "View", Text: "Text", Pressable: "Pressable" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ ScrollView: "ScrollView", Icon: "Icon" }));
 

@@ -1,14 +1,15 @@
 import { isValidElement, type ReactElement, type ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SourceRead } from "../shared/read-sources";
 const model = vi.hoisted(() => ({ open: false }));
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useMemo: (factory: () => unknown) => factory(), useRef: (current: unknown) => ({ current }), useEffect: () => {}, useState: (initial: unknown) => [typeof initial === "boolean" && model.open ? true : initial, () => {}] }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useEffect: () => {}, useLayoutEffect: () => {}, useMemo: (factory: () => unknown) => factory(), useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => [typeof initial === "boolean" && model.open ? true : initial, () => {}] }));
 vi.mock("react-native", () => ({ ActivityIndicator: "ActivityIndicator", ScrollView: "ScrollView", Pressable: "Pressable", Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ TextInput: "TextInput", Icon: "Icon" }));
 import { ReadOnlyPage } from "../client/read-only-pages";
 import { emptyDirectoryState } from "../client/session-directory";
 import { readTime } from "../client/page-data";
 import { sessionEntry } from "./session-fixtures";
+afterEach(() => { model.open = false; });
 type Props = Parameters<typeof ReadOnlyPage>[0];
 type Tab = "Delivery" | "Decisions";
 type Element = ReactElement<Record<string, unknown>>;

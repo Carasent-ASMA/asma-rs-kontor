@@ -296,8 +296,21 @@ function toolContext(host: Host, agent: PluginHookAgent, signal: AbortSignal, in
 
 /** The host's own abort check: only the signal's AbortError counts as a host abort. */
 function hostAbortCheck(signal: AbortSignal): AgentToolResult | null {
+  if (
+    !("throwIfAborted" in signal) ||
+    typeof signal.throwIfAborted !== "function" ||
+    !("reason" in signal)
+  ) {
+    throw new Error("The host AbortSignal must provide throwIfAborted() and reason");
+  }
+
   let error: unknown = null;
-  try { signal.throwIfAborted(); } catch (thrown) { error = thrown; }
+  try {
+    signal.throwIfAborted();
+  } catch (thrown) {
+    error = thrown;
+  }
+
   if (error === null) return null;
   expect(error, "only the host's own abort is treated as an abort").toBe(signal.reason);
   expect((error as Error).name).toBe("AbortError");
