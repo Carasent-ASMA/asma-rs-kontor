@@ -11,10 +11,12 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -108,7 +110,42 @@ def _deadline(place: dict) -> None:
     require(datetime.now(timezone.utc) < expiry, "Placement window expired.")
 
 
-def _read_state(project: str, goal: str) -> dict:
+def _read_state(project: str, goal: str, observe: bool = False) -> dict:
+    if observe:
+        # No writer transaction, schema bootstrap or migration on passive reads.
+        try:
+            path = guidance._state_file(guidance._sha(project), create=False)
+            # Let SQLite own every ledger descriptor and honor the live writer's locks.
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+                require(
+                    db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+                    ).fetchone(),
+                    "No pending effect to observe.",
+                )
+                rows = db.execute(
+                    "SELECT revision, body FROM dispatch WHERE goal=?", (goal,)
+                ).fetchmany(2)
+        except FileNotFoundError:
+            raise DispatchError("No pending effect to observe.") from None
+        except (OSError, sqlite3.Error):
+            raise DispatchError("Cannot read the existing assignment ledger.") from None
+        require(len(rows) == 1 and isinstance(rows[0][1], str), "No unique pending assignment.")
+        revision, body = rows[0]
+        state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+        require(
+            type(revision) is int
+            and revision > 0
+            and type(state.get("revision")) is int
+            and state["revision"] == revision
+            and state.get("phase")
+            in ("placing", "capacity", "sending", "accepted", "checking", "resuming")
+            and isinstance(state.get("attempts"), list)
+            and state["attempts"]
+            and all(isinstance(item, dict) for item in state["attempts"]),
+            "Unknown assignment reservation.",
+        )
+        return state
     with guidance._history(project) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS dispatch (
             goal TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL)""")
@@ -312,7 +349,7 @@ def _effective(state):
     return original
 
 
-def _correlate(project, goal, state, rows, receipt, place, title):
+def _correlate(state, rows, receipt, place, title, accept):
     """Only our reserved continuation may explain another native work input."""
     resumes = (state.get("recovery") or {}).get("attempts", [])
     cursor = 3
@@ -403,7 +440,7 @@ def _correlate(project, goal, state, rows, receipt, place, title):
                 "Invalid continuation reservation.",
             )
             record["accepted_id"] = identity
-            _save(project, goal, state, "accepted")
+            accept()
             receipt.update(state)
         seen.add(identity)
         cursor = index + 1
@@ -468,6 +505,7 @@ def _supervise(
     renew,
     *,
     owner,
+    observe=False,
     single=False,
     authorize=lambda: None,
 ):
@@ -478,8 +516,14 @@ def _supervise(
     title = fields["brief"].splitlines()[0]
     pending_until = None
     rechecked = None
+
+    def accept():
+        # An observer may correlate new evidence in its private readback only.
+        if not observe:
+            _save(project, goal, state, "accepted")
+
     while True:
-        receipt = _observe(project, goal, state, info, rows, check, place, title)
+        receipt = _observe(state, info, rows, check, place, title, accept)
         pool = None
         if (
             recovery
@@ -731,16 +775,7 @@ def _supervise(
             enabled = False
 
 
-def _observe(
-    project: str,
-    goal: str,
-    state: dict,
-    info: dict,
-    rows: list[dict],
-    check: str,
-    place=None,
-    title=None,
-) -> dict:
+def _observe(state, info, rows, check, place, title, accept) -> dict:
     """Accepted is not completed. Never infer non-delivery from a missing callback."""
     attempt = state["attempts"][-1]
     sends = [item for item in rows if item.get("type") == "user_message"]
@@ -761,7 +796,7 @@ def _observe(
         message_id = sends[1]["messageId"]
         if "accepted_id" not in attempt:
             attempt["accepted_id"] = message_id
-            _save(project, goal, state, "accepted")
+            accept()
         require(attempt["accepted_id"] == message_id, "Accepted message identity changed.")
         receipt.update(state, status="accepted", message_id=message_id)
         if not info["placement_unchanged"]:
@@ -771,7 +806,7 @@ def _observe(
             receipt.update(
                 status="switch_unconfirmed" if pending and "switch" in pending[-1] else "held"
             )
-        elif _correlate(project, goal, state, rows, receipt, place, title) is None:
+        elif _correlate(state, rows, receipt, place, title, accept) is None:
             return receipt
         elif (
             info.get("Status") == "idle"
@@ -880,48 +915,52 @@ def dispatch(
     require_watch=False,
 ):
     args = (path, host, binding, assignment, placement, unavailable, excluded, check_handoff)
-    if not supervise or observe:
-        require(not require_watch or observe, "Watcher enrollment requires supervision.")
-        return _dispatch(*args, observe=observe, supervise=supervise)
+    if observe:
+        return _dispatch(*args, lease=None)
+    require(not require_watch or supervise, "Watcher enrollment requires supervision.")
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
-    policy = _policy(path, binding, fields["role"])
-    if binding not in policy.get("watch_bindings", []):
-        require(not require_watch, "Binding is not enabled for watcher enrollment.")
-        return _dispatch(*args, supervise=True)
     project = guidance._config(path)[0]
     goal = fields["goal_id"]
-    registration = watch_grant or supervision.registration
-    request = dict(
-        goal_id=goal,
-        config=str(path),
-        host=str(host.absolute()),
-        assignment=str(assignment.absolute()),
-        placement=str(placement.absolute()),
-        binding=binding,
-        unavailable=list(unavailable),
-        excluded=list(excluded),
-    )
-    # A foreground owner can work without delegating its authority. A parent
-    # that cannot be positively identified never enrolls a child.
-    parent = os.environ.get("PASEO_AGENT_ID")
-    grant = registration(path, binding)
-    if grant:
-        request["grant"] = grant
-        if parent:
-            try:
-                request.update(parent=parent, parent_proof=supervision.parent_identity(parent))
-            except (ValueError, OSError):
-                grant = None
-    require(not require_watch or grant, "Missing watcher grant or verified parent.")
-
-    def eligible():
-        return grant and registration(path, binding) == grant
-
+    lease = (project, goal)
     with supervision.owner(project, goal) as acquired:
         require(acquired, "This assignment already has a supervisor.")
+        if not supervise or binding not in _policy(path, binding, fields["role"]).get(
+            "watch_bindings", []
+        ):
+            require(not require_watch, "Binding is not enabled for watcher enrollment.")
+            return _dispatch(*args, lease=lease, supervise=supervise)
+
+        registration = watch_grant or supervision.registration
+        request = dict(
+            goal_id=goal,
+            config=str(path),
+            host=str(host.absolute()),
+            assignment=str(assignment.absolute()),
+            placement=str(placement.absolute()),
+            binding=binding,
+            unavailable=list(unavailable),
+            excluded=list(excluded),
+        )
+        # A foreground owner can work without delegating its authority. A parent
+        # that cannot be positively identified never enrolls a child.
+        parent = os.environ.get("PASEO_AGENT_ID")
+        grant = registration(path, binding)
+        if grant:
+            request["grant"] = grant
+            if parent:
+                try:
+                    request.update(parent=parent, parent_proof=supervision.parent_identity(parent))
+                except (ValueError, OSError):
+                    grant = None
+        require(not require_watch or grant, "Missing watcher grant or verified parent.")
+
+        def eligible():
+            return grant and registration(path, binding) == grant
+
         try:
             receipt = _dispatch(
                 *args,
+                lease=lease,
                 supervise=True,
                 watch=request if grant else None,
                 eligible=eligible,
@@ -964,7 +1003,7 @@ def _dispatch(
     excluded: tuple[str, ...],
     check_handoff,
     *,
-    observe: bool = False,
+    lease: tuple[str, str] | None,
     supervise: bool = False,
     watch=None,
     orphan=None,
@@ -973,6 +1012,7 @@ def _dispatch(
     require_watch=False,
 ) -> dict:
     """Deliver one assignment or reconcile the original native turn."""
+    observe = lease is None
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     declared = guidance._fields(
@@ -1004,6 +1044,7 @@ def _dispatch(
         title + "\nPlacement check only. No tools or task effects. Reply READY and end this turn."
     )
     project, _ = guidance._config(path)
+    require(observe or lease == (project, goal), "Assignment owner changed.")
     settings = _policy(path, binding, role)
     modes = settings["modes"]
     if "paseo_project" in settings:
@@ -1045,7 +1086,8 @@ def _dispatch(
 
     def check_inputs():
         require(
-            _policy(path, binding, role) == settings
+            guidance._config(path)[0] == project
+            and _policy(path, binding, role) == settings
             and direct._sources(path, host)[1:] == (entry, policy, host_data)
             and guidance._fields(assignment, guidance._ASSIGNMENT) == fields
             and guidance._fields(placement, set(declared)) == declared
@@ -1083,12 +1125,17 @@ def _dispatch(
         sorted(unavailable),
         sorted(excluded),
     ]
-    state = _read_state(project, goal)
+    state = _read_state(project, goal, observe)
     # Older readers cannot honor required enrollment. Make them refuse this
     # scope even on rollback while a readiness probe is still outstanding.
     if state.get("watch_required") or (not state["revision"] and require_watch):
         scope_fields.append("kontor/required-watch@1")
         state["watch_required"] = True
+    # An older reader must not act on a fresh reservation without the lease.
+    # Keep existing scope digests intact for retries and passive reconciliation.
+    if not state["revision"] or state.get("owner_required") is True:
+        scope_fields.append("kontor/assignment-owner@1")
+        state["owner_required"] = True
     if state.get("phase") == "resuming":
         pending = (state.get("recovery") or {}).get("attempts")
         require(
@@ -1271,6 +1318,7 @@ def _dispatch(
                     renew,
                     single=orphan is not None,
                     owner=owner,
+                    observe=observe,
                     authorize=guard,
                 )
             while (
@@ -1330,7 +1378,7 @@ def _dispatch(
             check_handoff(path, host, route)
             if require_watch:
                 guard()
-            require(_policy(path, binding, role) == settings, "Permission settings changed.")
+            check_inputs()
             _deadline(place)
             attempt["placement_expiry"] = place["expires_at"]
             _save(project, goal, state, "placing")

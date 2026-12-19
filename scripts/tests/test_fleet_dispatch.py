@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -183,6 +185,118 @@ class Dispatch(unittest.TestCase):
             **kw,
         )
 
+    def test_unwatched_placement_respects_existing_owner_in_both_modes(self):
+        project = d.guidance._config(self.root)[0]
+        self.reject = False
+        with d.supervision.owner(project, GOAL) as acquired:
+            self.assertTrue(acquired)
+            for supervised in (False, True):
+                with self.subTest(supervised=supervised), self.assertRaisesRegex(
+                    ValueError, "already has a supervisor"
+                ):
+                    self.deliver(supervise=supervised)
+            self.assertEqual(self.agents, [])
+            self.assertEqual(d._read_state(project, GOAL)["revision"], 0)
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_changed_goal_cannot_borrow_another_lease(self):
+        owner = d.supervision.owner
+
+        def move(project, goal):
+            fields = json.loads(self.assignment.read_bytes())
+            self.assignment.write_text(json.dumps(dict(fields, goal_id="other-goal")))
+            return owner(project, goal)
+
+        with patch.object(d.supervision, "owner", move), self.assertRaises(ValueError):
+            self.deliver()
+        self.assertEqual(self.agents, [])
+
+    def test_changed_project_cannot_borrow_another_lease(self):
+        owner = d.supervision.owner
+        config = self.root / "orchestration/orchestration.yml"
+
+        def move(project, goal):
+            config.write_text(config.read_text().replace("key: TEST", "key: OTHER"))
+            return owner(project, goal)
+
+        with patch.object(d.supervision, "owner", move), self.assertRaisesRegex(
+            ValueError, "owner changed"
+        ):
+            self.deliver(supervise=True)
+        self.assertFalse(self.agents)
+
+    def test_fresh_scope_holds_an_older_reader_at_readiness(self):
+        self.reject = False
+        self.wrong = True
+        with self.assertRaisesRegex(ValueError, "timeline"):
+            self.deliver()
+        self.wrong = False
+        read = d._read_state
+
+        def without_marker(*args):
+            state = read(*args)
+            self.assertIs(state.pop("owner_required"), True)
+            return state
+
+        with patch.object(d, "_read_state", without_marker), self.assertRaisesRegex(
+            ValueError, "original assignment"
+        ):
+            self.deliver()
+        self.assertFalse(self.sends)
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_legacy_reservation_reconciles_without_new_authority(self):
+        self.reject = False
+        self.lose = "before"
+        self.assertEqual(self.deliver()["status"], "uncertain")
+        project = d.guidance._config(self.root)[0]
+        state = d._read_state(project, GOAL)
+        # Reconstruct the historical unlabelled scope from the original pin.
+        fields = [
+            json.loads(self.assignment.read_bytes()),
+            {k: v for k, v in self.placement.items() if k != "expires_at"},
+            None,
+            BINDING,
+            str(self.root),
+            {"local": "default", "other": "auto"},
+            DIGEST,
+            d._sha("host"),
+            d._sha((self.root / "orchestration/orchestration.yml").read_text()),
+            [],
+            ["excluded"],
+        ]
+        self.assertEqual(state["scope"], d.guidance._hash(fields + ["kontor/assignment-owner@1"]))
+        state.pop("owner_required")
+        state["scope"] = d.guidance._hash(fields)
+        d._save(project, GOAL, state, "sending")
+        self.agents[0]["rows"].append(dict(type="user_message", text=PROMPT, messageId="task"))
+        self.assertEqual(self.deliver(observe=True)["status"], "accepted")
+        self.assertEqual(d._read_state(project, GOAL), state)
+        receipt = self.deliver(supervise=True)
+        self.assertEqual((receipt["phase"], receipt["scope"]), ("accepted", state["scope"]))
+        self.assertNotIn("owner_required", receipt)
+        self.assertNotIn("recovery", receipt)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_passive_initial_acceptance_leaves_reservation_for_owner(self):
+        self.reject = False
+        self.lose = "before"
+        self.assertEqual(self.deliver()["status"], "uncertain")
+        self.agents[0]["rows"].append(dict(type="user_message", text=PROMPT, messageId="task"))
+        project = d.guidance._config(self.root)[0]
+        state = d._read_state(project, GOAL)
+        self.assertEqual(state["phase"], "sending")
+        with d.supervision.owner(project, GOAL) as locked:
+            self.assertTrue(locked)
+            receipt = self.deliver(observe=True)
+            self.assertEqual(receipt["status"], "accepted")
+            self.assertEqual(receipt["message_id"], "task")
+            self.assertEqual(d._read_state(project, GOAL), state)
+        self.assertEqual(self.deliver()["phase"], "accepted")
+        self.assertEqual(self.sends, [PROMPT])
+
     def test_configured_native_project_keeps_workspace_and_task_fences(self):
         self.project_name = "Local engineering"
         file = self.root / "orchestration/tooling.yml"
@@ -275,10 +389,114 @@ class Dispatch(unittest.TestCase):
     def test_observation_and_expiry_never_launch(self):
         with self.assertRaisesRegex(ValueError, "pending"):
             self.deliver(observe=True)
+        self.assertFalse((self.root / "kontor").exists())
         self.place.write_text(json.dumps(dict(self.placement, expires_at="2024-01-01T00:00:00Z")))
         with self.assertRaisesRegex(ValueError, "expired"):
             self.deliver()
         self.assertFalse(self.agents)
+
+    def test_passive_read_uses_only_select_without_schema_updates(self):
+        self.reject = False
+        self.assertEqual(self.deliver()["status"], "accepted")
+        ledger = d.guidance._state_file(d.guidance._config(self.root)[0])
+        trace = []
+        connect = sqlite3.connect
+
+        def reader(url, **kw):
+            self.assertEqual(url, ledger.as_uri() + "?mode=ro")
+            self.assertTrue(kw["uri"])
+            db = connect(url, **kw)
+            db.set_trace_callback(trace.append)
+            return db
+
+        for old in (False, True):
+            if old:
+                with closing(connect(ledger)) as db:
+                    db.execute("DROP TABLE reassessments")
+                    db.execute("DROP TABLE pin_reassessments")
+            before = ledger.read_bytes()
+            trace.clear()
+            with patch.object(sqlite3, "connect", reader):
+                self.assertEqual(self.deliver(observe=True)["status"], "accepted")
+            self.assertTrue(trace and all(stmt.startswith("SELECT ") for stmt in trace))
+            self.assertEqual(ledger.read_bytes(), before)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_passive_read_sees_committed_state_during_write_and_holds_on_exclusive_lock(self):
+        self.reject = False
+        self.deliver()
+        ledger = d.guidance._state_file(d.guidance._config(self.root)[0])
+        with closing(sqlite3.connect(ledger)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM dispatch")
+            self.assertEqual(self.deliver(observe=True)["status"], "accepted")
+            db.rollback()
+            db.execute("BEGIN EXCLUSIVE")
+            with self.assertRaises(ValueError):
+                self.deliver(observe=True)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_passive_read_honors_committed_wal_changes(self):
+        self.reject = False
+        self.deliver()
+        ledger = d.guidance._state_file(d.guidance._config(self.root)[0])
+        with closing(sqlite3.connect(ledger)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("DELETE FROM dispatch")
+            db.commit()
+            with self.assertRaises(ValueError):
+                self.deliver(observe=True)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_passive_read_never_initializes_an_unknown_store(self):
+        ledger = d.guidance._state_file(d.guidance._config(self.root)[0])
+        with closing(sqlite3.connect(ledger)) as db:
+            db.execute("CREATE TABLE unrelated (value TEXT)")
+        for mode in ("unknown", "broken"):
+            if mode == "broken":
+                ledger.write_bytes(b"unexpected data")
+            before = {path: path.read_bytes() for path in ledger.parent.iterdir()}
+            with self.assertRaises(ValueError):
+                self.deliver(observe=True)
+            self.assertEqual({path: path.read_bytes() for path in ledger.parent.iterdir()}, before)
+        self.assertFalse(self.agents)
+
+    def test_passive_read_holds_unknown_reservations_before_contact(self):
+        self.reject = False
+        self.deliver()
+        ledger = d.guidance._state_file(d.guidance._config(self.root)[0])
+        with closing(sqlite3.connect(ledger)) as db:
+            body = json.loads(db.execute("SELECT body FROM dispatch").fetchone()[0])
+            for change in ({"phase": "other"}, {"revision": 0}, {"attempts": []}):
+                db.execute("UPDATE dispatch SET body=?", (json.dumps(dict(body, **change)),))
+                db.commit()
+                with patch.object(d, "_paseo") as contact, self.assertRaises(ValueError):
+                    self.deliver(observe=True)
+                contact.assert_not_called()
+
+    def test_passive_read_refuses_unsafe_store_paths(self):
+        self.reject = False
+        self.deliver()
+        ledger = d.guidance._state_file(d.guidance._config(self.root)[0])
+        for path in (ledger, ledger.parent, ledger.parent.parent):
+            original = path.with_name("original")
+            path.rename(original)
+            path.symlink_to(original)
+            try:
+                with self.assertRaises(ValueError):
+                    self.deliver(observe=True)
+            finally:
+                path.unlink()
+                original.rename(path)
+        alias = ledger.with_name("alias")
+        alias.hardlink_to(ledger)
+        with self.assertRaises(ValueError):
+            self.deliver(observe=True)
+        alias.unlink()
+        ledger.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.deliver(observe=True)
+        self.assertEqual(self.sends, [PROMPT])
 
     def test_concurrent_reservations_are_not_replayed(self):
         a = d._read_state("project", GOAL)
@@ -608,6 +826,20 @@ class Supervised(unittest.TestCase):
             ]
         )
 
+    def test_foreground_recovery_never_races_an_unwatched_owner(self):
+        self.start()
+        project = d.guidance._config(self.root)[0]
+        state = d._read_state(project, GOAL)
+        with d.supervision.owner(project, GOAL) as locked:
+            self.assertTrue(locked)
+            with self.assertRaisesRegex(ValueError, "already has a supervisor"):
+                self.deliver(supervise=True)
+            self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
+            self.assertEqual(d._read_state(project, GOAL), state)
+            self.assertEqual(self.sent, [])
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
+
     def test_accepted_interruption_resumes_once_then_proves_new_work(self):
         self.start()
         self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
@@ -780,7 +1012,15 @@ class Supervised(unittest.TestCase):
         item["messageId"] = self.reserved_id
         with patch.object(d.continuation, "native_resume", side_effect=ValueError("no turn")):
             self.assertEqual(self.deliver(supervise=True)["status"], "resume_unconfirmed")
-        self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
+        project = d.guidance._config(self.root)[0]
+        state = d._read_state(project, GOAL)
+        with d.supervision.owner(project, GOAL) as acquired:
+            self.assertTrue(acquired)
+            proof = self.deliver(observe=True, supervise=True)
+            self.assertEqual(proof["status"], "reply_observed")
+            self.assertEqual(proof["recovery"]["attempts"][-1]["accepted_id"], self.reserved_id)
+            self.assertEqual(d._read_state(project, GOAL), state)
+        self.assertEqual(self.deliver(supervise=True)["phase"], "accepted")
         self.assertEqual(len(self.sent), 1)
 
     def test_after_acceptance_a_replaced_native_turn_cannot_verify_the_reply(self):
@@ -1140,6 +1380,20 @@ class NativeRecovery(unittest.TestCase):
             self.assertEqual(r["phase"], "resuming")
         self.unproven = False
         self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_passive_switch_proof_cannot_race_the_recovery_owner(self):
+        self.start()
+        self.unproven = True
+        self.assertEqual(self.deliver(supervise=True)["status"], "switch_unconfirmed")
+        self.unproven = False
+        state = d._read_state(self.project, GOAL)
+        with d.supervision.owner(self.project, GOAL) as locked:
+            self.assertTrue(locked)
+            self.assertEqual(self.deliver(observe=True)["status"], "reply_observed")
+            self.assertEqual(d._read_state(self.project, GOAL), state)
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(d._read_state(self.project, GOAL)["phase"], "accepted")
         self.assertEqual(self.calls.count("switch"), 1)
 
     def test_contended_final_write_requires_fresh_authorization(self):

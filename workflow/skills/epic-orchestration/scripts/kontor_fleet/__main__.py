@@ -52,7 +52,8 @@ def _commands() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace):
-    project = Project(args.config_dir)
+    observe = getattr(args, "observe", False)
+    project = Project(args.config_dir, create_state=not observe)
     if args.action == "bind":
         if args.branch != "master" and not args.repository:
             raise ValueError("Branch requires a repository.")
@@ -74,7 +75,7 @@ def run(args: argparse.Namespace):
             raise ValueError("Update tracked defaults through a reviewed source change.")
         return update(project.config, project.state / "defaults.json", apply=args.apply)
     owner = None
-    if getattr(args, "label", None) is not None and not getattr(args, "observe", False):
+    if getattr(args, "label", None) is not None and not observe:
         owner = watcher.Watcher(project.tracker(), watcher.LaunchAgent(args.label))
     if args.action == "tick":
         return owner.tick()
@@ -82,8 +83,10 @@ def run(args: argparse.Namespace):
         if args.action != "result" and not args.observe:
             raise ValueError("A historical snapshot cannot grant a new dispatch.")
         pin = project.retained(args.pin)
+    elif observe:
+        pin = project.selected()
     else:
-        pin = project.current(force=not getattr(args, "observe", False))
+        pin = project.current(force=True)
     if args.action == "authorize-recovery":
         return owner.authorize(pin, args.standing_sha256, tuple(args.binding_key))
     if args.action == "result":
