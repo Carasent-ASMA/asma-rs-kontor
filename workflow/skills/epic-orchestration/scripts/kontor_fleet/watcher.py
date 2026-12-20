@@ -257,6 +257,9 @@ def check_handoff(pin: Path, host: Path, route: dict) -> None:
     """Verify the pinned proposal immediately before an effect. Never refresh it."""
     try:
         _, _, fleet, host_data = direct._sources(pin, host)
+        binding = route.get("binding_key")
+        if isinstance(binding, str) and binding.startswith("leadership/"):
+            direct._leadership_root(pin, binding, hashlib.sha256(fleet).hexdigest())
         window = route["receipt"]["body"]["selected_validity"]
         start, end = (
             datetime.strptime(window[key], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -275,13 +278,9 @@ def check_handoff(pin: Path, host: Path, route: dict) -> None:
 
 def _settings(pin: Path) -> dict:
     try:
-        policy = direct.yaml.load(
-            direct._reference(pin, "orchestration/tooling.yml").read_bytes(),
-            Loader=direct._UniqueKeyLoader,
-        )
+        return direct._delivery(pin)
     except direct.yaml.YAMLError:
         raise ValueError("Invalid direct delivery policy.") from None
-    return direct._mapping(direct._mapping(policy).get("direct_delivery"))
 
 
 def _eligible(pin: Path, binding: str) -> tuple[str, frozenset[str], frozenset[tuple[str, str]]]:

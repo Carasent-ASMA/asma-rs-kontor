@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -93,7 +94,7 @@ def _query(
         document: object = json.loads(result.stdout, object_pairs_hook=_unique)
         if result.returncode == 0:
             return document
-        if payload and isinstance(document, dict) and document.get("status") == 409:
+        if (payload or "fleet-policy-resolve" in command) and isinstance(document, dict) and document.get("status") == 409:
             return document
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
@@ -262,19 +263,86 @@ def _health(evidence: _Evidence) -> Document:
     }
 
 
+def _fleet_bytes(root: Path) -> bytes:
+    entry = _reference(root, "orchestration/orchestration.yml")
+    doc = _mapping(yaml.load(entry.read_bytes(), Loader=_UniqueKeyLoader))
+    if doc.get("schema_version") != 1 or _mapping(doc.get("project")).get("fleet") != doc.get("fleet"):
+        raise DirectRouteError("Project and bundle fleet references must agree.")
+    return _reference(root, doc.get("fleet")).read_bytes()
+
+
+def _single(binding: str) -> bool:
+    return bool(re.fullmatch(r"(?:team/[^/]+/[^/]+|advisor/[^/]+|leadership/[0-9a-f]{64}/[^/]+)", binding))
+
+
+def _delivery(root: Path) -> Document:
+    config = _reference(root, "orchestration/tooling.yml")
+    doc = _mapping(yaml.load(config.read_bytes(), Loader=_UniqueKeyLoader))
+    settings = _mapping(doc.get("direct_delivery"))
+    if "recovery_scope" not in settings:
+        return settings
+    keys = ("watch_bindings", "native_switch_bindings", "zerosub_exhaustion_bindings")
+    if settings["recovery_scope"] != "fleet" or any(k in settings for k in keys):
+        raise DirectRouteError("Use fleet recovery or explicit recovery lists, never both.")
+    policy = _mapping(yaml.load(_fleet_bytes(root), Loader=_UniqueKeyLoader))
+    if policy.get("schema_version") != 2:
+        raise DirectRouteError("Fleet recovery needs a schema 2 policy.")
+    # Only independently placeable roles. Committee membership is a joint decision.
+    bindings = sorted(key for key in _mapping(policy.get("bindings")) if _single(key))
+    roles = dict(_mapping(settings.get("roles", {})))
+    slots = _mapping(settings.get("slot_roles", {}))
+    if not set(roles) <= set(bindings):
+        raise DirectRouteError("Direct role is absent from the selected fleet.")
+    for key in bindings:
+        slot = _name(key.rsplit("/", 1)[1])
+        roles.setdefault(key, slots.get(slot, slot.upper()))
+        _name(roles[key])
+    return dict(settings, roles=roles, **{key: bindings for key in keys})
+
+
+def _leadership_root(root: Path, binding: str, digest: str) -> Path:
+    """Only the local activated bundle resolver can prove a leadership seat."""
+    settings = _delivery(root)
+    realm = _name(settings.get("activation_realm"))
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    if not base.is_absolute() or not _single(binding) or not binding.startswith("leadership/"):
+        raise DirectRouteError("Invalid leadership selection.")
+    folder = base / "kontor" / realm
+    activation = _mapping(json.loads((folder / "fleet-activation.json").read_bytes(),
+                                     object_pairs_hook=_unique))
+    _, roster, slot = binding.split("/")
+    if (activation.get("schema_version") != 2 or activation.get("policy_hash") != digest
+            or activation.get("core_team_revision_hash") != roster):
+        raise DirectRouteError("Leadership requires the selected activated fleet and roster.")
+    data = (folder / "core-team-history" / (roster + ".json")).read_bytes()
+    if hashlib.sha256(data).hexdigest() != roster:
+        raise DirectRouteError("Leadership roster changed.")
+    value = _mapping(_mapping(json.loads(data, object_pairs_hook=_unique)).get("value"))
+    seats = value.get("seats")
+    if not isinstance(seats, list):
+        raise DirectRouteError("Invalid leadership roster.")
+    matches = [_mapping(_mapping(seat).get("role")).get("role_code")
+               for seat in seats if _mapping(seat).get("role_slot_id") == slot]
+    if len(matches) != 1 or _name(matches[0]) != _mapping(settings.get("roles")).get(binding):
+        raise DirectRouteError("Leadership role does not match the pinned seat.")
+    return folder
+
+
 def _resolve(config_dir: Path, policy: bytes, evidence: _Evidence) -> Document:
     """Only positively observed routes may be selected, even within one account."""
+    leadership = evidence.binding.startswith("leadership/")
+    root = (_leadership_root(config_dir, evidence.binding, evidence.digest)
+            if leadership else config_dir.resolve())
     result = _mapping(
         _query(
             [
                 "kontor",
                 "--state-root",
-                str(config_dir.resolve()),
+                str(root),
                 "--tier",
                 "operator",
                 "fleet-policy-resolve",
-                "--direct-policy",
-                "stdin",
+                *([] if leadership else ["--direct-policy", "stdin"]),
                 "--binding-key",
                 evidence.binding,
                 "--unavailable-accounts",
@@ -284,7 +352,7 @@ def _resolve(config_dir: Path, policy: bytes, evidence: _Evidence) -> Document:
                 "--route-health",
                 json.dumps(_health(evidence)),
             ],
-            {"policy_yaml": policy.decode("utf-8"), "policy_sha256": evidence.digest},
+            None if leadership else {"policy_yaml": policy.decode("utf-8"), "policy_sha256": evidence.digest},
         )
     )
     if result.get("status") == 409:
@@ -293,9 +361,12 @@ def _resolve(config_dir: Path, policy: bytes, evidence: _Evidence) -> Document:
         raise DirectRouteError("Kontor refused the direct route proposal.")
     body = _mapping(result.get("body"))
     provenance = _mapping(body.get("provenance"))
+    if leadership:
+        if _leadership_root(config_dir, evidence.binding, evidence.digest) != root:
+            raise DirectRouteError("Activation changed during resolution.")
     if (
-        body.get("proposal_only") is not True
-        or body.get("native_actuation_authorized") is not False
+        body.get("proposal_only", leadership) is not True
+        or body.get("native_actuation_authorized", not leadership) is not False
         or provenance.get("policy_hash") != evidence.digest
         or provenance.get("binding_key") != evidence.binding
         or body.get("selected_validity") != evidence.validity()
@@ -353,8 +424,10 @@ def _documents(
     if policy.get("schema_version") != 2 or host.get("schema_version") != 1:
         raise DirectRouteError("Expected a schema 2 fleet and a schema 1 host.")
     bindings = _mapping(policy.get("bindings"))
-    if not binding_key.startswith(("team/", "advisor/")) or binding_key not in bindings:
-        raise DirectRouteError("Select an existing team or advisor binding.")
+    if binding_key.startswith("committee/"):
+        raise DirectRouteError("Committee recovery requires joint allocation, not a single assignment.")
+    if not _single(binding_key) or binding_key not in bindings:
+        raise DirectRouteError("Select an existing team, advisor or leadership binding.")
     return policy, host
 
 
@@ -366,7 +439,7 @@ def resolve_direct(
     unavailable_accounts: tuple[str, ...] = (),
     excluded_vendors: tuple[str, ...] = (),
 ) -> Document:
-    """Propose a live route for a new team/advisor assignment without dispatch."""
+    """Propose a live route for a new single-seat assignment without dispatch."""
     try:
         source = _sources(config_dir, host_file)
         _, _, policy_bytes, host_bytes = source

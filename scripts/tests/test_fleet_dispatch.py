@@ -1348,6 +1348,32 @@ class NativeRecovery(unittest.TestCase):
     def scan(self, authority=lambda: None):
         return d.supervision.sweep(self.root, lambda *_: None, authority)
 
+    def test_fleet_recovery_reaches_opencode_once_after_provider_outage(self):
+        self.destination = "opencode"
+        (self.root / "orchestration/fleet.yml").write_text(
+            "schema_version: 2\nbindings: {team/example/make: configured}\n"
+        )
+
+        def configure():
+            self.config = self.root / "orchestration/tooling.yml"
+            self.config.write_text(
+                "direct_delivery:\n  recovery_scope: fleet\n  slot_roles: {make: DEV}\n"
+                "  modes: {codex: auto-review, opencode: build, claude: auto}\n"
+            )
+            self.host.write_text(
+                "provider_accounts: {one: {native_alias: codex}, two: {native_alias: opencode}}"
+            )
+
+        self.prepare_config = configure
+        self.start()
+        self.a["rows"][-1]["text"] = "[System Error] Provider unavailable"
+        self.lost = True
+        receipt = self.deliver(supervise=True)
+        self.assertEqual(receipt["status"], "reply_observed")
+        self.assertEqual(receipt["recovery"]["attempts"][0]["switch"]["target"]["provider"], "opencode")
+        self.assertEqual(self.deliver(supervise=True), receipt)
+        self.assertEqual(self.calls, ["plan", "switch", "proof"])
+
     def test_lost_switch_ack_preserves_original_and_credits_only_admitted_destination(self):
         self.start()
         self.lost = True

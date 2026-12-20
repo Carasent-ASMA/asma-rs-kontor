@@ -24,7 +24,7 @@ from pathlib import Path
 from . import continuation, direct, guidance, notice, reply, supervision
 
 # Only these native adapters provide independent first-turn payload evidence.
-_SWITCH_DESTINATIONS = {"codex", "claude"}
+_POOL_PROVIDERS = frozenset({"codex", "claude"})
 _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
 
@@ -956,7 +956,7 @@ def _supervise(
         if (
             recovery
             and recovery.get("zerosub")
-            and attempt["provider"] in _SWITCH_DESTINATIONS
+            and attempt["provider"] in _POOL_PROVIDERS
             and receipt["status"] in ("accepted", "interrupted", "reply_candidate")
         ):
             offset = next(
@@ -1462,15 +1462,16 @@ def _start(path: Path, place: dict, attempt: dict, labels: dict, title: str, che
 
 
 def _policy(path: Path, binding: str, role: str) -> dict:
-    config = direct._reference(path, "orchestration/tooling.yml")
     try:
-        doc = direct._mapping(direct.yaml.load(config.read_bytes(), Loader=direct._UniqueKeyLoader))
-        settings = direct._mapping(doc.get("direct_delivery"))
+        settings = direct._delivery(path)
         require(
-            binding.startswith("team/")
+            direct._single(binding)
+            and (binding.startswith("team/") or settings.get("recovery_scope") == "fleet")
             and direct._mapping(settings.get("roles")).get(binding) == role,
-            "This team slot is not enabled for direct delivery.",
+            "This role is not enabled for direct delivery.",
         )
+        if binding.startswith("leadership/"):
+            direct._leadership_root(path, binding, hashlib.sha256(direct._fleet_bytes(path)).hexdigest())
         for key in ("watch_bindings", "native_switch_bindings", "zerosub_exhaustion_bindings"):
             allowed = settings.get(key, [])
             require(
@@ -1961,7 +1962,7 @@ def _dispatch(
         require(
             not _pooled(attempt, definition)
             and not (
-                attempt["provider"] in _SWITCH_DESTINATIONS
+                attempt["provider"] in _POOL_PROVIDERS
                 and binding in settings.get("zerosub_exhaustion_bindings", [])
             ),
             "Account pool exhaustion unproven.",
@@ -1999,11 +2000,14 @@ def _dispatch(
                     not _pooled(active, definition, usage=not (outage or retired))
                     and not (
                         recovery.get("zerosub")
-                        and active["provider"] in _SWITCH_DESTINATIONS
+                        and active["provider"] in _POOL_PROVIDERS
                         and not (outage or retired)
                     ),
                     "Account pool exhaustion unproven.",
                 )
+            destinations = _POOL_PROVIDERS
+            if settings.get("recovery_scope") == "fleet" and "opencode" in modes:
+                destinations = destinations | {"opencode"}
             for key, value in accounts.items():
                 alias = direct._mapping(value).get("native_alias")
                 if alias == active["provider"]:
@@ -2011,7 +2015,7 @@ def _dispatch(
                     # failure cannot bypass a better-ranked eligible account.
                     if reason in ("handoff", "pool_exhausted") or outage:
                         rejected.add(key)
-                elif alias not in _SWITCH_DESTINATIONS:
+                elif alias not in destinations:
                     rejected.add(key)
         route = direct.resolve_direct(
             path,
@@ -2039,7 +2043,7 @@ def _dispatch(
         if switching:
             mode = modes.get(route["provider"])
             require(
-                route["provider"] in _SWITCH_DESTINATIONS
+                route["provider"] in destinations
                 and route["provider"] != active["provider"]
                 and mode in {"auto", "auto-review", "build", "default"},
                 "No eligible alternative provider.",

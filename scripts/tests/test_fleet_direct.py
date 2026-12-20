@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts"))
 from kontor_fleet.direct import DirectRouteError, Document, resolve_direct  # noqa: E402
@@ -115,20 +116,23 @@ class Catalog:
         assert command[:6] == [
             "kontor",
             "--state-root",
-            str(self.folder),
+            str(getattr(self, "activation", self.folder)),
             "--tier",
             "operator",
             "fleet-policy-resolve",
         ]
         self.options = dict(zip(command[6::2], command[7::2], strict=True))
-        assert self.options["--direct-policy"] == "stdin"
-        assert "private-marker" not in str((command, kwargs))
         raw = self.policy.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
-        assert json.loads(cast(str, kwargs["input"])) == {
-            "policy_yaml": raw.decode(),
-            "policy_sha256": digest,
-        }
+        if hasattr(self, "activation"):
+            assert "--direct-policy" not in self.options and kwargs["input"] is None
+        else:
+            assert self.options["--direct-policy"] == "stdin"
+            assert "private-marker" not in str((command, kwargs))
+            assert json.loads(cast(str, kwargs["input"])) == {
+                "policy_yaml": raw.decode(),
+                "policy_sha256": digest,
+            }
         if self.mutate:
             self.mutate.write_bytes(self.mutate.read_bytes() + b"\n")
         health = json.loads(self.options["--route-health"])
@@ -150,8 +154,9 @@ class Catalog:
                     "policy_hash": digest,
                     "binding_key": self.options["--binding-key"],
                 },
-                "proposal_only": True,
-                "native_actuation_authorized": False,
+                **({} if hasattr(self, "activation") else {
+                    "proposal_only": True, "native_actuation_authorized": False,
+                }),
                 **self.override,
             },
         }
@@ -359,3 +364,68 @@ def test_changing_project_selector_blocks_handoff(catalog: Catalog) -> None:
     catalog.mutate = catalog.selector
     with pytest.raises(DirectRouteError, match="changed"):
         resolve_direct(catalog.folder, catalog.host, KEY)
+
+def test_fleet_scope_and_activated_leadership(catalog, monkeypatch):
+    from kontor_fleet import dispatch, watcher
+
+    root = catalog.folder
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    catalog.activation = root / "kontor/demo"
+    history = catalog.activation / "core-team-history"
+    history.mkdir(parents=True)
+    seat = {"role_slot_id": "owner", "role": {"role_code": "LEAD"}}
+    roster = json.dumps({"value": {"seats": [seat]}}).encode()
+    digest = hashlib.sha256(roster).hexdigest()
+    frozen = history / f"{digest}.json"
+    frozen.write_bytes(roster)
+    binding = f"leadership/{digest}/owner"
+    policy = yaml.safe_load(catalog.policy.read_bytes())
+    policy["bindings"].update({binding: "work", "team/new/design": "work",
+                               "committee/joint/judge": "work"})
+    catalog.policy.write_text(yaml.safe_dump(policy))
+    current = catalog.activation / "fleet-activation.json"
+    activation = {"schema_version": 2, "core_team_revision_hash": digest,
+                  "policy_hash": hashlib.sha256(catalog.policy.read_bytes()).hexdigest()}
+    current.write_text(json.dumps(activation))
+    settings = {"recovery_scope": "fleet", "activation_realm": "demo",
+                "slot_roles": {"owner": "LEAD"}, "modes": {"codex": "auto-review"}}
+    config = catalog.selector.with_name("tooling.yml")
+
+    def configure(**changes):
+        config.write_text(yaml.safe_dump({"direct_delivery": {**settings, **changes}}))
+
+    configure()
+    for key, role in [(binding, "LEAD"), ("team/new/design", "DESIGN"),
+                      ("advisor/difficult", "DIFFICULT")]:
+        code, rights, _ = watcher._eligible(root, key)
+        assert code == role
+        assert rights == {"native_switch_bindings", "zerosub_exhaustion_bindings"}
+    for key in ["committee/joint/judge", "team/absent/design", "leadership/owner"]:
+        with pytest.raises(ValueError):
+            dispatch._policy(root, key, "LEAD")
+    with pytest.raises(DirectRouteError, match="joint"):
+        resolve_direct(root, catalog.host, "committee/joint/judge")
+    result = resolve_direct(root, catalog.host, binding)
+    assert result["binding_key"] == binding and result["proposal_only"]
+    assert result["native_actuation_authorized"] is False
+    watcher.check_handoff(root, catalog.host, result)
+    for change in [{"policy_hash": "b" * 64}, {"core_team_revision_hash": "c" * 64}]:
+        current.write_text(json.dumps({**activation, **change}))
+        with pytest.raises(ValueError):
+            watcher.check_handoff(root, catalog.host, result)
+        with pytest.raises(ValueError):
+            resolve_direct(root, catalog.host, binding)
+    current.write_text(json.dumps(activation))
+    for change in [{"slot_roles": {"owner": "OTHER"}}, {"watch_bindings": []},
+                   {"activation_realm": "../escape"}, {"recovery_scope": "all"}]:
+        configure(**change)
+        with pytest.raises(ValueError):
+            watcher._eligible(root, binding)
+    configure()
+    catalog.override["native_actuation_authorized"] = True
+    with pytest.raises(DirectRouteError):
+        resolve_direct(root, catalog.host, binding)
+    catalog.override.clear()
+    catalog.mutate = frozen
+    with pytest.raises(DirectRouteError):
+        resolve_direct(root, catalog.host, binding)
