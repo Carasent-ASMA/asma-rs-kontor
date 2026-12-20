@@ -43,7 +43,7 @@ def publish(world, role="DEV", switch=True, native=None):
 
 
 @pytest.fixture
-def installed(world, tmp_path, monkeypatch):
+def installed(world, tmp_path, monkeypatch, request):
     pin = publish(world)
     home = tmp_path.resolve()
     monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
@@ -76,6 +76,16 @@ def installed(world, tmp_path, monkeypatch):
         )
     )
     adapter = watcher.LaunchAgent(LABEL, worker=worker.name, holder="lead")
+    if getattr(request, "param", None) == "local":
+        import shutil
+
+        from kontor_fleet.project import Project
+        from test_fleet_project import configure
+
+        root = configure(home / "configs", "LOCAL")
+        shutil.copyfile(pin / "orchestration/tooling.yml", root / "orchestration/tooling.yml")
+        project = Project(root)
+        return watcher.Watcher(project, adapter), project.bind()
     return watcher.Watcher(world[0], adapter, schema="example/supervision@1"), pin
 
 
@@ -253,6 +263,7 @@ def interrupted(installed):
         client.doCleanups()
 
 
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
 def test_independent_owner_death_serializes_recovery(installed, interrupted):
     job, _ = installed
     program = """
@@ -297,6 +308,40 @@ with supervision.owner(sys.argv[2], sys.argv[3]) as held:
     assert interrupted.work == "corrected"
 
 
+@pytest.mark.parametrize("installed", ["local"], indirect=True)
+def test_closing_admission_preserves_interrupted_work(installed, interrupted):
+    import yaml
+
+    job, original = installed
+    token = job.registration(original, BINDING)
+    assert token is not None
+    policy = job.tracker.config / "orchestration/orchestration.yml"
+    rules = yaml.safe_load(policy.read_bytes())
+    rules["project"]["capacity"] = {
+        "max_delivery_seats": 1,
+        "max_parallel_tasks": 1,
+        "start_admission": 0,
+    }
+    policy.write_text(yaml.safe_dump(rules))
+    assert job.registration(original, BINDING, retained=True) is None
+    assert interrupted.calls == []
+
+    closed = job.tracker.current()
+    assert closed != original
+    assert job.registration(closed, BINDING) is None
+    assert job.registration(closed, BINDING, retained=True) == token
+    assert job.registration(original, BINDING, retained=True) == token
+    assert job.tick() == [dict(goal_id=delivery.GOAL, status="reply_observed")]
+    assert job.tick() == []
+    assert interrupted.calls == ["plan", "switch", "proof"]
+    assert interrupted.sends == [delivery.PROMPT]
+    assert len(interrupted.agents) == 1
+    assert interrupted.work == "corrected"
+    # Observing a reply does not make the watcher its own deciding reviewer.
+    assert watcher.pending(interrupted.project)
+
+
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
 def test_new_generation_never_adopts_historical_assignments(installed, interrupted):
     job, _ = installed
     proof = job.standing()
@@ -308,6 +353,7 @@ def test_new_generation_never_adopts_historical_assignments(installed, interrupt
     assert interrupted.calls == []
 
 
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
 def test_stop_during_native_planning_holds_before_switch(installed, interrupted):
     job, _ = installed
     stop = job.standing().folder / "DISABLED"

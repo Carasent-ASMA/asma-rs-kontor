@@ -17,6 +17,7 @@ from functools import partial
 from pathlib import Path
 
 from . import direct, dispatch, guidance, supervision, tracking
+from .project import Project
 
 _AMENDMENT = "DIRECT-SUPERVISION.json"
 _SCHEMA = "kontor/direct-supervision@1"
@@ -181,7 +182,7 @@ def _eligible(pin: Path, binding: str) -> tuple[str, frozenset[str], frozenset[t
 class Watcher:
     """Supervise only prospective registrations under one existing delegation."""
 
-    tracker: tracking.Tracker
+    tracker: tracking.Tracker | Project
     standing: Callable[[], Standing]
     schema: str = _SCHEMA
     review_target: Callable | None = None
@@ -206,8 +207,10 @@ class Watcher:
         _owned(self.tracker.selector, private=True)
         return Path(self.tracker.selector.read_text().strip())
 
-    def _source(self, pin: Path, *, retained: bool = False) -> dict:
+    def _git_origin(self, pin: Path, *, retained: bool) -> str:
         """Verify original Git content without fetching or restoring missing files."""
+        if not isinstance(self.tracker, tracking.Tracker):
+            raise ValueError("Expected a tracked project.")
         root = self.tracker._root()
         self.tracker._check_root(root)
         selected = self._selected()
@@ -227,6 +230,14 @@ class Watcher:
         ):
             raise ValueError("Watcher requires the published project selection.")
         self.tracker.verify_snapshot(pin, tracking._blobs(repo, pin.name), profile["project"])
+        return profile["origin"]
+
+    def _source(self, pin: Path, *, retained: bool = False) -> dict:
+        if isinstance(self.tracker, Project):
+            _owned(self.tracker.record, private=True)
+            origin = self.tracker.local_watch_origin(pin, retained=retained)
+        else:
+            origin = self._git_origin(pin, retained=retained)
         native = _settings(pin).get("paseo_project")
         if native is not None:
             native = direct._mapping(native)
@@ -237,7 +248,7 @@ class Watcher:
         return {
             "native_project": guidance._hash(native) if native is not None else None,
             "selector": str(self.tracker.selector),
-            "origin": profile["origin"],
+            "origin": origin,
             "project": guidance._config(pin)[0],
         }
 
@@ -255,11 +266,15 @@ class Watcher:
             raise ValueError("Expected a stopped watcher, exact standing digest and bindings.")
         for binding in bindings:
             _eligible(pin, binding)
+        source = self._source(pin)
+        if isinstance(self.tracker, Project):
+            self.tracker.check_admission(pin)
+            source["local_snapshot"] = pin.name
+        else:
+            source.update(branch=self.tracker.branch, config_path=self.tracker.config_path)
         grant = dict(
-            self._source(pin),
+            source,
             schema=guidance._text(self.schema),
-            branch=self.tracker.branch,
-            config_path=self.tracker.config_path,
             status="active",
             standing_sha256=proof.digest,
             owner=proof.owner,
@@ -269,7 +284,11 @@ class Watcher:
         data = (json.dumps(grant, indent=2, sort_keys=True) + "\n").encode()
         amendment = proof.folder / _AMENDMENT
         _owned(stop)
-        if self._standing() != proof or self._selected() != pin:
+        if (
+            self._standing() != proof
+            or self._selected() != pin
+            or any(grant[k] != v for k, v in self._source(pin).items())
+        ):
             raise ValueError("Watcher authority changed before enrollment.")
         fd = os.open(amendment, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as output:
@@ -283,17 +302,23 @@ class Watcher:
         amendment = proof.folder / _AMENDMENT
         _owned(amendment, private=True)
         grant, token = guidance._json(amendment)
-        # The original project adapter had one fixed release source. Only an
-        # explicitly selected legacy schema may read grants predating these fields.
-        legacy = self.schema != _SCHEMA and "branch" not in grant and "config_path" not in grant
-        if (
-            os.path.lexists(proof.folder / "DISABLED")
-            or grant.get("schema") != self.schema
-            or (
+        if isinstance(self.tracker, Project):
+            self.tracker.check_watch_state()
+            guidance._sha(grant.get("local_snapshot"))
+            if "branch" in grant or "config_path" in grant:
+                raise ValueError("Expected a local delegation.")
+        else:
+            # Only the explicitly selected legacy project adapter predates these fields.
+            legacy = self.schema != _SCHEMA and "branch" not in grant and "config_path" not in grant
+            if "local_snapshot" in grant or (
                 not legacy
                 and (grant.get("branch"), grant.get("config_path"))
                 != (self.tracker.branch, self.tracker.config_path)
-            )
+            ):
+                raise ValueError("Expected a tracked delegation.")
+        if (
+            os.path.lexists(proof.folder / "DISABLED")
+            or grant.get("schema") != self.schema
             or grant.get("standing_sha256") != proof.digest
             or grant.get("status") != "active"
             or grant.get("owner") != proof.owner
@@ -320,6 +345,14 @@ class Watcher:
             if any(grant.get(k) != v for k, v in source.items()):
                 return None
             role, permissions, modes = _eligible(pin, binding)
+            if isinstance(self.tracker, Project):
+                if not retained:
+                    self.tracker.check_admission(pin)
+                approved = self.tracker.retained(grant["local_snapshot"])
+                if approved != pin:
+                    original_role, allowed, providers = _eligible(approved, binding)
+                    if role != original_role or not permissions <= allowed or not modes <= providers:
+                        return None
             current = self._selected()
             if current != pin:
                 if not retained or self._source(current) != source:
@@ -331,6 +364,8 @@ class Watcher:
                     or not modes <= current_modes
                 ):
                     return None
+            if isinstance(self.tracker, Project) and self._source(pin, retained=retained) != source:
+                return None
             return token if self.read_grant()[1] == token and self._selected() == current else None
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError, KeyError):
             return None

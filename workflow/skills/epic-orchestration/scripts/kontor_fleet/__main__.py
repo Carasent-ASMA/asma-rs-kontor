@@ -84,7 +84,12 @@ def run(args: argparse.Namespace):
             raise ValueError(
                 "Recording a guarded receipt is a separate local operation."
             )
-    project = Project(args.config_dir, create_state=not observe and acceptance is None)
+    project = Project(
+        args.config_dir,
+        create_state=(
+            not observe and acceptance is None and args.action not in ("tick", "authorize-recovery")
+        ),
+    )
     if args.action == "bind":
         if args.branch != "master" and not args.repository:
             raise ValueError("Branch requires a repository.")
@@ -107,14 +112,17 @@ def run(args: argparse.Namespace):
         return update(project.config, project.state / "defaults.json", apply=args.apply)
     owner = None
     if getattr(args, "label", None) is not None and not observe:
-        owner = watcher.Watcher(project.tracker(), watcher.LaunchAgent(args.label))
+        source = project if project._profile()["source"] == "local" else project.tracker()
+        owner = watcher.Watcher(source, watcher.LaunchAgent(args.label))
     if args.action == "tick":
         return owner.tick()
     if getattr(args, "pin", None):
         if args.action != "result" and not observe and acceptance is None:
             raise ValueError("A historical snapshot cannot grant a new dispatch.")
         pin = project.retained(args.pin)
-    elif observe or acceptance is not None:
+    elif observe or acceptance is not None or (
+        args.action == "authorize-recovery" and project._profile()["source"] == "local"
+    ):
         pin = project.selected()
     else:
         pin = project.current(force=True)
