@@ -308,6 +308,38 @@ with supervision.owner(sys.argv[2], sys.argv[3]) as held:
     assert interrupted.work == "corrected"
 
 
+@pytest.mark.parametrize("installed", ["local"], indirect=True)
+def test_closing_admission_preserves_interrupted_work(installed, interrupted):
+    import yaml
+
+    job, original = installed
+    token = job.registration(original, BINDING)
+    assert token is not None
+    policy = job.tracker.config / "orchestration/orchestration.yml"
+    rules = yaml.safe_load(policy.read_bytes())
+    rules["project"]["capacity"] = {
+        "max_delivery_seats": 1,
+        "max_parallel_tasks": 1,
+        "start_admission": 0,
+    }
+    policy.write_text(yaml.safe_dump(rules))
+    assert job.registration(original, BINDING, retained=True) is None
+    assert interrupted.calls == []
+
+    closed = job.tracker.current()
+    assert closed != original
+    assert job.registration(closed, BINDING) is None
+    assert job.registration(original, BINDING, retained=True) == token
+    assert job.tick() == [dict(goal_id=delivery.GOAL, status="reply_observed")]
+    assert job.tick() == []
+    assert interrupted.calls == ["plan", "switch", "proof"]
+    assert interrupted.sends == [delivery.PROMPT]
+    assert len(interrupted.agents) == 1
+    assert interrupted.work == "corrected"
+    # Observing a reply does not make the watcher its own deciding reviewer.
+    assert watcher.pending(interrupted.project)
+
+
 @pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
 def test_new_generation_never_adopts_historical_assignments(installed, interrupted):
     job, _ = installed
