@@ -921,6 +921,8 @@ pub enum LocalOperation {
     GitPolicy,
     /// Create an isolated checkout at the configured destination and pinned base.
     GitWorktreeAdd,
+    /// Prepare a pinned base merge in an assigned task checkout, without committing.
+    GitTaskIntegrate,
     /// Evaluate one guidance request without reading project or realm state.
     Guidance,
     /// Initialize an editable project folder from the embedded defaults.
@@ -933,6 +935,7 @@ impl LocalOperation {
         Self::FleetPolicyResolve,
         Self::GitPolicy,
         Self::GitWorktreeAdd,
+        Self::GitTaskIntegrate,
         Self::Guidance,
         Self::ProjectInit,
     ];
@@ -7199,6 +7202,82 @@ pub static REGISTRY: &[ToolSpec] = &[
         about: "Create an isolated Git worktree at the project's configured path from a pinned base. Never publish, overwrite or reset.",
     },
     ToolSpec {
+        name: "kontor_git_task_integrate",
+        tier: CallerTier::Operator,
+        execution: Execution::Local(LocalOperation::GitTaskIntegrate),
+        kind: OpKind::Write,
+        args: &[
+            req(
+                "config_dir",
+                Place::Body,
+                ArgType::Text,
+                "Selected project configuration directory.",
+            ),
+            req(
+                "project_root",
+                Place::Body,
+                ArgType::Text,
+                "Root of the project checkout.",
+            ),
+            req("ticket", Place::Body, ArgType::Text, "Confirmed task key."),
+            req(
+                "target_branch",
+                Place::Body,
+                ArgType::Text,
+                "Exact assigned task branch.",
+            ),
+            req(
+                "expected_head",
+                Place::Body,
+                ArgType::Text,
+                "Full task and upstream commit ID.",
+            ),
+            req(
+                "base_branch",
+                Place::Body,
+                ArgType::Text,
+                "Confirmed pull request target branch.",
+            ),
+            req(
+                "base_commit",
+                Place::Body,
+                ArgType::Text,
+                "Full configured base commit ID.",
+            ),
+            req(
+                "mode",
+                Place::Body,
+                ArgType::Enum(&["check", "prepare"]),
+                "Check inputs or leave a pending merge.",
+            ),
+            opt(
+                "key_slug",
+                Place::Body,
+                ArgType::Text,
+                "Existing placement under the task key.",
+            ),
+            opt(
+                "catalog",
+                Place::Body,
+                ArgType::Text,
+                "Selected repository catalog.",
+            ),
+            opt(
+                "module",
+                Place::Body,
+                ArgType::Text,
+                "Catalog alias for a module checkout.",
+            ),
+            opt(
+                "publication_policy",
+                Place::Body,
+                ArgType::Text,
+                "Check the selected CI policy.",
+            ),
+        ],
+        about: "Check or prepare the exact base merge for a project using this operation. Never commit, publish or reset.",
+    },
+    ToolSpec {
         name: "kontor_guidance",
         tier: CallerTier::Observer,
         execution: Execution::Local(LocalOperation::Guidance),
@@ -10015,6 +10094,22 @@ mod tests {
                         "base_commit",
                         "branch_type",
                         "summary",
+                    ] {
+                        assert!(tool.args.iter().any(|arg| arg.name == key && arg.required));
+                    }
+                }
+                OpKind::Write if tool.local() == Some(LocalOperation::GitTaskIntegrate) => {
+                    assert_eq!(keys, 0);
+                    assert_eq!(tool.tier, CallerTier::Operator);
+                    for key in [
+                        "config_dir",
+                        "project_root",
+                        "ticket",
+                        "target_branch",
+                        "expected_head",
+                        "base_branch",
+                        "base_commit",
+                        "mode",
                     ] {
                         assert!(tool.args.iter().any(|arg| arg.name == key && arg.required));
                     }

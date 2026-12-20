@@ -227,6 +227,7 @@ mod tests {
             [
                 "git-policy",
                 "git-worktree-add",
+                "git-task-integrate",
                 "guidance",
                 "project-init",
                 "fleet-policy-resolve"

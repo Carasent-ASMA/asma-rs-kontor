@@ -387,6 +387,56 @@ class Tracker:
             )
         return result
 
+    def published_source(
+        self,
+        selected: Path,
+        *,
+        verify_project: Callable[[Path, str], None] | None = None,
+    ) -> tuple[Path, str]:
+        """Verify the already selected release under selection_lock, without a fetch."""
+        root = self._root()
+        self._check_root(root)
+        profile = self.bound_profile(root)
+        repo, revision = Path(profile["repo"]), profile["revision"]
+        selector = self.selector.lstat()
+        # A read may keep an old snapshot after a fetch failure. A fresh
+        # operation must meet the normal automatic selection age limit.
+        if (
+            not 0 <= time.time() - float(profile["checked"]) < _MAX_AGE
+            or not stat.S_ISREG(selector.st_mode)
+            or selector.st_uid != os.getuid()
+            or selector.st_mode & 0o077
+            or selected.parent != root
+            or self.selector.read_text().strip() != str(selected)
+            or profile.get("branch") != self.branch
+            or profile.get("config_path", "config") != self.config_path
+            or not repo.is_absolute()
+            or repo.resolve(strict=True) != repo
+            or _origin(repo) != profile["origin"]
+            or self._tip(repo) != revision
+            or selected.name != self.tree(repo, revision)
+        ):
+            raise SelectionError("Expected the current published project snapshot.")
+        self.verify_snapshot(selected, _blobs(repo, selected.name), profile["project"])
+        if verify_project is not None:
+            verify_project(repo, revision)
+        # Snapshot verification reads every policy file. Recheck the live
+        # selection after that work, evaluating its freshness last.
+        self._check_root(root)
+        latest = self.selector.lstat()
+        if (
+            self.bound_profile(root) != profile
+            or _origin(repo) != profile["origin"]
+            or self._tip(repo) != revision
+            or not os.path.samestat(latest, selector)
+            or latest.st_mode != selector.st_mode
+            or latest.st_uid != selector.st_uid
+            or self.selector.read_text().strip() != str(selected)
+            or not 0 <= time.time() - float(profile["checked"]) < _MAX_AGE
+        ):
+            raise SelectionError("Published selection changed during verification.")
+        return repo, revision
+
     def sync_replicas(self, selected: Path) -> dict[str, object]:
         """Propagate only the five enrolled fleet files at the release boundary."""
         import yaml

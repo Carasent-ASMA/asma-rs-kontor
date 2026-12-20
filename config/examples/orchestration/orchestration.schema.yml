@@ -54,6 +54,8 @@ project:
       required: [matrix]
     cli:
       required: [command, verbs]
+      optional: [operations]
+      rule: External project commands may delegate only git-task-integrate to kontor with their git verb and checkout admission intact
     pr_desk:
       required: [command, settings, history_root]
     merge_authority:

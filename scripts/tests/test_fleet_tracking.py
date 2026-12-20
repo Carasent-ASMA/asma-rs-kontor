@@ -159,3 +159,51 @@ def test_replica_release_uses_enrolled_directory(world, tmp_path, name):
     tracker.sync_replicas(latest)
     assert _policy(replica).read_bytes() == _policy(latest).read_bytes()
     assert tracker.sync_replicas(latest)["changes"] == []
+
+
+def test_published_source_rejects_a_worktree_an_old_tip_or_local_changes(
+    world, monkeypatch
+):
+    """Bind local Git to the configured, verified project without refreshing."""
+    tracker, upstream, repo, pin = world
+    revision = _git(repo, "rev-parse", "origin/main")
+    assert tracker.published_source(pin) == (repo.resolve(), revision)
+    now = tracking.time.time()
+    with monkeypatch.context() as clock:
+        clock.setattr(tracking.time, "time", lambda: now + tracking._MAX_AGE + 1)
+        with pytest.raises(tracking.SelectionError):
+            tracker.published_source(pin)
+    with pytest.raises(tracking.SelectionError):
+        tracker.published_source(repo / "config")
+    _git(upstream, "commit", "--allow-empty", "-m", "advance")
+    _git(repo, "fetch", "origin", "main")
+    with pytest.raises(tracking.SelectionError):
+        tracker.published_source(pin)
+    fresh = tracker.refresh(pin, force=True)
+    _policy(fresh).chmod(0o600)
+    _policy(fresh).write_text("edited: true\n")
+    with pytest.raises(tracking.SelectionError, match="modified"):
+        tracker.published_source(fresh)
+
+
+@pytest.mark.parametrize("change", ["expired", "selector", "permissions", "tip"])
+def test_snapshot_verification_rechecks_source_at_return(world, monkeypatch, change):
+    tracker, _, repo, selected = world
+    verify = tracking.Tracker.verify_snapshot
+
+    def delayed(self, *args):
+        verify(self, *args)
+        if change == "expired":
+            now = tracking.time.time()
+            monkeypatch.setattr(tracking.time, "time", lambda: now + tracking._MAX_AGE)
+        elif change == "selector":
+            tracking.write_selection(tracker.selector, repo / "config")
+        elif change == "permissions":
+            tracker.selector.chmod(0o644)
+        else:
+            _git(repo, "commit", "--allow-empty", "-m", "new project tip")
+            _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    monkeypatch.setattr(tracking.Tracker, "verify_snapshot", delayed)
+    with pytest.raises(tracking.SelectionError, match="changed during verification"):
+        tracker.published_source(selected)

@@ -18,7 +18,7 @@ use crate::output::{self, ExitClass};
 mod commit;
 mod worktree;
 
-pub(super) use worktree::worktree_add;
+pub(super) use worktree::{task::integrate, worktree_add};
 
 /// Read only the selected entry, without any host, credential or realm state.
 fn entry(root: &Path) -> Result<Yaml, &'static str> {

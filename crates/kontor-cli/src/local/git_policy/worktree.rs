@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use super::{Selection, inspect};
 use crate::output::{self, ExitClass};
 
+pub(in crate::local) mod task;
+
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn git(root: &Path) -> Command {
@@ -97,6 +99,7 @@ fn verify_root(root: &Path, alias: &str, selection: &Selection) -> Result<String
     )
 }
 
+#[derive(PartialEq)]
 struct Plan {
     project: PathBuf,
     source: PathBuf,
@@ -109,7 +112,10 @@ struct Plan {
 
 impl Plan {
     fn load(args: &Value) -> Result<Self> {
-        let selected = inspect(args)?;
+        Self::from_selection(args, &inspect(args)?)
+    }
+
+    fn from_selection(args: &Value, selected: &Selection) -> Result<Self> {
         let policy = &selected.body;
         let preview = &policy["preview"];
         let pin = args["base_commit"].as_str().ok_or("missing_base_commit")?;
@@ -125,7 +131,7 @@ impl Plan {
             .as_str()
             .ok_or("missing_root_alias")?;
         let module = preview["module"].as_str().ok_or("missing_module")?;
-        let common = verify_root(&project, root, &selected)?;
+        let common = verify_root(&project, root, selected)?;
         let relative = preview["worktree"].as_str().ok_or("missing_worktree")?;
         if relative.split('/').any(|p| p.eq_ignore_ascii_case(".git")) {
             return Err("protected_git_directory");
@@ -142,7 +148,7 @@ impl Plan {
                     .as_str()
                     .ok_or("unknown_module")?,
             );
-            let module_common = verify_root(&source, module, &selected)?;
+            let module_common = verify_root(&source, module, selected)?;
             if module_common == common {
                 return Err("module_is_project_checkout");
             }
@@ -168,7 +174,7 @@ impl Plan {
         })
     }
 
-    fn fresh(&self) -> Result<()> {
+    fn untracked_target(&self, include_head: bool) -> Result<()> {
         // A missing tracked file may be an intentional deletion. Never turn
         // it (or one of its ancestors) into a new directory.
         let relative = self
@@ -184,12 +190,34 @@ impl Plan {
             &self.project,
             &["--literal-pathspecs", "ls-files", "-z", "--", first],
         )?;
+        let committed = if include_head {
+            read(
+                &self.project,
+                &[
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "-rz",
+                    "--name-only",
+                    "HEAD",
+                    "--",
+                    first,
+                ],
+            )?
+        } else {
+            String::new()
+        };
         if tracked
             .split_terminator('\0')
+            .chain(committed.split_terminator('\0'))
             .any(|p| relative.starts_with(p) || Path::new(p).starts_with(relative))
         {
             return Err("tracked_worktree_target");
         }
+        Ok(())
+    }
+
+    fn fresh(&self) -> Result<()> {
+        self.untracked_target(false)?;
         if read(
             &self.source,
             &["show-ref", "--verify", "--hash", &self.base],
@@ -250,16 +278,18 @@ impl Plan {
 
 // Anchor every component to its open parent. Never traverse a link, another
 // checkout or a Git administrative directory while reserving a destination.
-fn parent_dir(plan: &Plan) -> Result<File> {
+fn parent_dir(plan: &Plan, create: bool) -> Result<File> {
     let path = plan.target.parent().ok_or("invalid_worktree_parent")?;
     let mut parent = File::open(&plan.project).map_err(|_| "missing_project_root")?;
     for part in path
         .strip_prefix(&plan.project)
         .map_err(|_| "invalid_worktree_parent")?
     {
-        match mkdirat(&parent, part, Mode::RWXU) {
-            Ok(()) | Err(Errno::EXIST) => (),
-            Err(_) => return Err("worktree_parent_unwritable"),
+        if create {
+            match mkdirat(&parent, part, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(_) => return Err("worktree_parent_unwritable"),
+            }
         }
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         parent = openat(&parent, part, flags, Mode::empty())
@@ -300,7 +330,7 @@ fn worktree(plan: &Plan) -> Result<Value> {
     if !present {
         plan.fresh()?;
     }
-    let parent = parent_dir(plan)?;
+    let parent = parent_dir(plan, !present)?;
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let state = |meta: &fs::Metadata| format!("pending\nverified {} {}\n", meta.dev(), meta.ino());
     if present {
