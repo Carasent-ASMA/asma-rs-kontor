@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from unittest.mock import patch
 
 sys.path.insert(
@@ -44,6 +45,7 @@ export function createHostClient(){
     return {deliveryStatus:"queued",messageId:options.messageId,activeTurnBehavior:"queue"};
   },
   switchAgentProvider:async(id,options)=>{
+    fs.appendFileSync("switch-calls",".");
     const {buildProviderSwitchHandoff}=await import("../../../formatter.js");
     const {page,agent}=load();
     const {summary,attachment}=buildProviderSwitchHandoff({rows:page.entries,hasOlder:false,
@@ -58,12 +60,15 @@ SDK = r"""
 import fs from "node:fs";
 const data=()=>JSON.parse(fs.readFileSync("observed.json","utf8"));
 export const getSessionInfo=async()=>({sessionId:data().sid,cwd:"/work"});
-export const getSessionMessages=async()=>[
-  {type:"user",session_id:data().sid,uuid:"native-message",
-   message:{role:"user",content:data().blocks.map(text=>({type:"text",text}))}},
-  {type:"assistant",session_id:data().sid,
-   message:{role:"assistant",model:data().model,content:[{type:"text",text:"done"}]}}
-];
+export const getSessionMessages=async()=>{
+ fs.appendFileSync("provider-reads",".");
+ return [
+   {type:"user",session_id:data().sid,uuid:"native-message",
+    message:{role:"user",content:data().blocks.map(text=>({type:"text",text}))}},
+   {type:"assistant",session_id:data().sid,
+    message:{role:"assistant",model:data().model,content:[{type:"text",text:"done"}]}}
+ ].slice(0,data().inputOnly ? 1 : 2);
+};
 """
 
 FILES = """
@@ -778,3 +783,103 @@ class NativeHandoff(unittest.TestCase):
                 save()
                 with self.assertRaises(ValueError):
                     call("proof")
+        if not pooled:
+            self.check_running_switch(cli, place, attempt, record, page, agent, observed)
+            self.assertEqual((cli / "switch-calls").read_text(), ".")
+            self.assertFalse((cli / "requests").exists())
+
+    def check_running_switch(self, cli, place, attempt, record, page, agent, observed):
+        # Only a second running snapshot after the SDK read can arm the witness.
+        stream = """
+          subscribeAgentTimeline(id, callback) {
+            this.callback=callback;
+            return {subscriptionId:"sub", ready:Promise.resolve(), release:async()=>{}};
+          },
+          async fetchAgentTimeline() {
+            const doc=load();
+            if (!this.callback || this.done) return doc.page;
+            if (fs.readFileSync("provider-reads","utf8")) {
+              this.done=true;
+              if (doc.drift) doc.running.agent.workspaceId="changed";
+              if (doc.bound) doc.running.agent.runtimeInfo.sessionId=doc.agent.persistence.sessionId;
+              if (doc.early) this.callback(doc.early);
+              setImmediate(()=>doc.events.forEach(this.callback));
+            }
+            return doc.running;
+          },
+        """
+        client = cli / "node_modules/@getpaseo/client/fixture.js"
+        client.write_text(CLIENT.replace("fetchAgentTimeline:async()=>load().page,", stream))
+        reads = cli / "provider-reads"
+        labels = dict(operation="task")
+        agent.update(labels=labels)
+        agent["runtimeInfo"].update(provider="claude", model="destination")
+        agent["persistence"].update(provider="claude")
+        page.update(agent=agent, projection="projected", direction="tail", error=None,
+                    hasOlder=False, hasNewer=False, gap=False, reset=False, staleCursor=False)
+        rows = page["entries"]
+        metrics = [dict(label="Model", value="destination")]
+        rows[-2].update(provider="claude")
+        rows[-1].update(provider="claude", turnMetrics=metrics)
+        rows[-1]["item"]["messageId"] = "result"
+        seq = rows[-1]["seqEnd"]
+        rows[-1].update(seqStart=seq + 1, seqEnd=seq + 1)
+        rows.insert(-1, dict(seqStart=seq, seqEnd=seq, provider="claude", turnId="next",
+                             item=dict(type="tool_call", callId="edit", name="Edit", status="completed")))
+        running = deepcopy(page)
+        running["entries"].pop()
+        live = running["agent"]
+        live.update(status="running", activeTurn=dict(turnId="next"))
+        live["runtimeInfo"].pop("sessionId")
+        event = dict(type="agent_stream", payload=dict(
+            agentId="id", subscriptionId="sub", timestamp="2030-01-01T00:00:00Z",
+            event=dict(type="turn_completed", provider="claude", turnId="next", metrics=metrics)))
+        state = dict(recovery=dict(attempts=[record], session=record["switch"]["session"]))
+        target = {**attempt, **record["switch"]["target"]}
+        marker = running["entries"][record["seq"]]["item"]
+        thread = deepcopy(event)
+        thread["payload"]["event"] = dict(
+            type="thread_started", provider="claude", sessionId=observed["sid"]
+        )
+        for case, subject, change in (
+            ("verified", live, {}),
+            ("slow transcript", observed, dict(inputOnly=True)),
+            ("input alone", observed, dict(inputOnly=True)),
+            ("wrong input", observed, dict(inputOnly=True, blocks=observed["blocks"][::-1])),
+            ("rotation before arming", thread["payload"]["event"], dict(sessionId="other")),
+            ("rotation while armed", thread["payload"]["event"], dict(sessionId="other")),
+            ("wrong thread provider", thread["payload"]["event"], dict(provider="codex")),
+            ("wrong subscription", thread["payload"], dict(subscriptionId="other")),
+            ("foreign activity", running["entries"][-1], dict(turnId="other")),
+            ("changed history", running["entries"][0]["item"], dict(text="other")),
+            ("stale marker", marker, dict(toSessionId="other")),
+            ("wrong workspace", live, dict(workspaceId="other")),
+            ("reordered blocks", observed, dict(blocks=observed["blocks"][::-1])),
+            ("changed after SDK", live, {}),
+            ("missing idle ID", agent["runtimeInfo"], dict(sessionId=None)),
+        ):
+            with self.subTest(case=case), patch.dict(subject, change):
+                reads.write_text("")
+                (cli / "observed.json").write_text(json.dumps(observed))
+                (cli / "page.json").write_text(json.dumps(dict(
+                    page=page, running=running, agent=agent,
+                    bound=case in ("slow transcript", "wrong input"),
+                    early=thread if case == "rotation before arming" else None,
+                    events=[event] if case == "rotation before arming" else [thread, event],
+                    queue=[], drift=case == "changed after SDK")))
+                history = [row["item"] for row in running["entries"]]
+                terminal = d.reply.wait(state, target, labels, history, 2, place=place, title="Task")
+                self.assertLessEqual(len(reads.read_text()), 1)
+                if case == "slow transcript":
+                    self.assertTrue(terminal)
+                    self.assertNotIn("destination", terminal)
+                    self.assertEqual(terminal["pendingTurn"], d._sha("native-message"))
+                    self.assertEqual(reads.read_text(), ".")
+                elif case == "verified":
+                    self.assertTrue(terminal)
+                    self.assertEqual(reads.read_text(), ".")
+                    admission = d.continuation.native_switch(target, place, "Task", record, "proof")
+                    self.assertEqual(terminal["destination"], admission["destination"])
+                    self.assertEqual(reads.read_text(), "..")
+                else:
+                    self.assertFalse(terminal)

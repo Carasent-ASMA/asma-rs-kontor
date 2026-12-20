@@ -762,7 +762,8 @@ def _supervise(
                 # issuing watcher can spend the extended observation window.
                 window = reply.SWITCH_WAIT if "switch" in recovery["attempts"][-1] else 10
                 terminal = reply.wait(
-                    state, attempt, labels, rows, min(window, _remaining(place, attempt))
+                    state, attempt, labels, rows, min(window, _remaining(place, attempt)),
+                    place=place, title=title,
                 )
                 if terminal and _remaining(place, attempt) > 0:
                     authorize()
