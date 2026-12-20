@@ -40,12 +40,12 @@ def require(ok: object, reason: str) -> None:
 def _paseo(*args: str) -> object:
     command = ["paseo", *args, "--json"]
     try:
-        return direct._query(command)
+        return direct._query(command, timeout=continuation.read_timeout(15))
     except direct.DirectRouteError:
         # Re-read a transiently unavailable native view. Never replay an effect.
         if args[0] not in {"project", "workspace", "ls", "inspect", "logs"}:
             raise
-        return direct._query(command, timeout=direct.MAX_AGE)
+        return direct._query(command, timeout=continuation.read_timeout(direct.MAX_AGE))
 
 
 def _rows(*args: str) -> list[dict]:
@@ -600,11 +600,27 @@ def _supervise(
     rechecked = None
     terminal = None
     just_issued = False
+    stopped = None
 
     def accept():
         # An observer may correlate new evidence in its private readback only.
         if not observe:
             _save(project, goal, state, "accepted")
+
+    def recheck():
+        # The original input is already accepted. No new input or placement
+        # can inherit its live completion, even if a later read looks normal.
+        nonlocal stopped
+        authorize(observing=True)
+        current, events = _inspect(place, attempt, labels, title, owner)
+        seen = _observe(state, current, events, check, place, title, accept)
+        authorize(observing=True)
+        if current.get("Status") == "running" and seen["status"] == "accepted":
+            return "running"
+        if seen["status"] == "reply_candidate":
+            return "idle"
+        stopped = current, events
+        return "stop"
 
     while True:
         if not observe and "initiator" in state:
@@ -781,14 +797,33 @@ def _supervise(
         ):
             # A passive scan never waits or subscribes. A foreground owner can
             # reattach only while the exact reserved turn is still running.
-            if recovery and not terminal and not observe:
-                terminal = reply.wait(state, attempt, labels, rows, _remaining(place, attempt))
-            if terminal is None and not _wait_turn(info, place, attempt):
-                return receipt
+            enrolled = (
+                not observe and status == "accepted" and recovery
+                and recovery.get("watch") and not recovery["attempts"]
+            )
+            if enrolled:
+                if _remaining(place, attempt) <= 0:
+                    return receipt
+                authorize(observing=True)
+                terminal = reply.wait(
+                    state, attempt, labels, rows, _remaining(place, attempt), recheck=recheck
+                )
+                authorize(observing=True)
+                if stopped:
+                    # Reconcile the actual interruption or conflicting input.
+                    info, rows = stopped
+                    stopped = terminal = None
+                    continue
+            else:
+                if recovery and not terminal and not observe:
+                    terminal = reply.wait(state, attempt, labels, rows, _remaining(place, attempt))
+                if terminal is None and not _wait_turn(info, place, attempt):
+                    return receipt
             if terminal and _remaining(place, attempt) <= 0:
                 return {**receipt, "status": "history_unconfirmed"}
             info, rows = _inspect(place, attempt, labels, title, owner)
-            if terminal and info.get("Status") == "running":
+            if (terminal or enrolled) and info.get("Status") == "running":
+                # A failed stream cannot start a blind wait or another subscription.
                 return {**receipt, "status": "history_unconfirmed"}
             continue
         # Wait briefly for a late input or turn ID. No transport replay.
@@ -1417,7 +1452,7 @@ def _dispatch(
             "Original assignment changed.",
         )
 
-    def guard(*, lease_only=False):
+    def guard(*, lease_only=False, observing=False):
         if lease_only:
             require(initiator is not None, "Missing initiating owner.")
             return authorize(lease_only=True)
@@ -1428,7 +1463,7 @@ def _dispatch(
                 "Original parent changed.",
             )
         check_owner = authorize()
-        if require_watch or orphan is not None or checkpoint_watch:
+        if require_watch or orphan is not None or checkpoint_watch or observing:
             if orphan is None:
                 require(eligible(), "Watch authorization changed.")
                 require(
@@ -1438,7 +1473,9 @@ def _dispatch(
             if state.get("phase") in ("sending", "accepted", "checking", "resuming"):
                 with guidance._history(project, wait=False) as db:
                     _check_watch(db, goal, watch)
-        if state.get("phase") in ("checking", "resuming"):
+                    if observing:
+                        _check_pending(db, goal, slot, state)
+        if observing or state.get("phase") in ("checking", "resuming"):
             check_inputs()
         return check_owner
 

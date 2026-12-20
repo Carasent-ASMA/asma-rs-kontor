@@ -192,8 +192,13 @@ A foreground wait on a running, reserved input can observe its native
 `turn_completed` event. It must match the active agent, provider, session
 and turn. The event's previously absent metrics must appear on the exact
 final assistant row. An idle status, an attached footer or a generic
-`send` completion alone is insufficient. A restarted foreground owner can
-reattach while that turn is running. A watcher that just issued the
+`send` completion alone is insufficient. For an enrolled original input,
+keep one foreground subscription open during the periodic assignment
+checks. Each check shares a deadline across the placement reads and
+their retries. Recheck authority, the reservation and the input before
+retaining evidence. A lost stream requires immediate readback. Preserve
+an uncertain input without sending again. A restarted foreground owner
+can reattach while that turn is running. A watcher that just issued the
 continuation may also listen once for that reserved input. The window
 is at most ten seconds for a resume and thirty for a provider switch,
 within the existing deadline. A destination may bind its session ID

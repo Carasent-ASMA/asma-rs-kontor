@@ -336,7 +336,8 @@ def witnessed(enrolled, request, monkeypatch):
         provider=client.source,
     )
 
-    def finish(*args):
+    def finish(*args, recheck):
+        assert callable(recheck)
         a["rows"].append(dict(type="assistant_message", messageId="checkpoint", text=marker))
         a["info"]["Status"] = a["seat"]["status"] = "idle"
         return dict(client.page, event=d._sha("event"))

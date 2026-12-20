@@ -11,12 +11,26 @@ import stat
 import subprocess
 import time
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 
 from . import direct, guidance
 
 # Only the issuing watcher can observe a fresh provider for this long.
 SWITCH_WAIT = 30
+FOREGROUND_RECHECK = 10
+_inspection_until = ContextVar("inspection_until", default=None)
+
+
+def read_timeout(seconds):
+    """Share the remaining observation budget across native reads and retries."""
+    until = _inspection_until.get()
+    if until is None:
+        return seconds
+    left = until - time.monotonic()
+    if left <= 0:
+        raise ValueError("Foreground inspection expired.")
+    return min(seconds, left)
 
 
 def snapshot(place: dict) -> tuple[str, str]:
@@ -199,6 +213,14 @@ import {resolvePaseoHome, readDaemonInstance, readLocalCredentialForTarget,
         isSameDaemonInstance} from "@getpaseo/server/daemon-files";
 import {createHash} from "node:crypto";
 const id = process.argv[2], home = resolvePaseoHome();
+if (operation?.observer !== undefined) {
+  // A read-only foreground listener cannot outlive the supervising process.
+  if (operation.step!=="terminal" || operation.switching || operation.handoff) throw Error();
+  const {Socket}=await import("node:net");
+  const owner=new Socket({fd:operation.observer,readable:true,writable:false});
+  owner.once("end",()=>process.exit(1));
+  owner.resume().unref();
+}
 const instance = await readDaemonInstance(home);
 if (!instance?.serverId || !/^(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost):\d+$/.test(instance.listen))
   throw Error();
@@ -428,7 +450,8 @@ try {
       // binds a session. Keep one subscription. Only missing information may
       // settle, never a conflicting identity or an event before arming.
       const start=Date.now();
-      if (!Number.isSafeInteger(deadline) || deadline-start>(switching?switchWaitMs:10000)) throw Error();
+      if (!Number.isSafeInteger(deadline) || (operation.observer===undefined &&
+          deadline-start>(switching?switchWaitMs:10000))) throw Error();
       let anchor,destination,pendingTurn,prefix,readThrough=0;
       function snapshot(page,running) {
         const a=page.agent, user=page.entries.findLast(r=>r.item.type==="user_message");
@@ -503,7 +526,7 @@ try {
       const ms=deadline-Date.now();
       if (ms<=0 || invalid) throw Error();
       armed=true;
-      timer=setTimeout(resolve,ms);
+      timer=setTimeout(resolve,Math.min(ms,2147483647));
       await finished;
       if (invalid) throw Error();
       if (!outcome) {
@@ -1106,12 +1129,66 @@ def _script(operation):
     return header + f"const switchWaitMs={SWITCH_WAIT * 1000};\n" + _PROVIDER_READ + _READ
 
 
-def _native(attempt, operation=None, *, reserve=None):
+def _client(attempt):
     base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     cli = base / "paseo/qualified-runtime/current/source/packages/cli"
     if not cli.is_absolute() or os.environ.get("PASEO_HOST"):
         raise ValueError("Expected a local qualified runtime.")
-    command = ["node", "--input-type=module", "-", attempt["agent_id"]]
+    return cli, ["node", "--input-type=module", "-", attempt["agent_id"]]
+
+
+def foreground(attempt, operation, recheck):
+    """Keep one read-only stream through the owner's periodic assignment checks."""
+    cli, command = _client(attempt)
+    owner, listener = socket.socketpair()
+    with owner, listener:
+        script = _script(dict(operation, observer=listener.fileno())).encode()
+        until = time.monotonic() + max(0, operation["deadline"] / 1000 - time.time())
+        with subprocess.Popen(
+            command, cwd=cli, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, pass_fds=(listener.fileno(),),
+        ) as child:
+            listener.close()
+            try:
+                finishing = False
+                while True:
+                    left = until - time.monotonic()
+                    if left <= 0:
+                        return {}
+                    try:
+                        raw, _ = child.communicate(
+                            script, timeout=min(left, 5 if finishing else FOREGROUND_RECHECK)
+                        )
+                    except subprocess.TimeoutExpired:
+                        if finishing or time.monotonic() >= until:
+                            return {}
+                        script = None  # communicate resumes its existing pipes
+                        # An idle CLI snapshot can race a valid live completion.
+                        # Allow final readback only, never another subscription.
+                        cutoff = min(until, time.monotonic() + FOREGROUND_RECHECK)
+                        token = _inspection_until.set(cutoff)
+                        try:
+                            status = recheck()
+                        finally:
+                            _inspection_until.reset(token)
+                        if time.monotonic() >= cutoff or status not in ("running", "idle"):
+                            return None
+                        finishing = status == "idle"
+                        continue
+                    if child.returncode or time.monotonic() >= until:
+                        return None
+                    try:
+                        result = direct._mapping(json.loads(raw, object_pairs_hook=direct._unique))
+                    except ValueError:
+                        return None
+                    return {} if result == {"waiting": True} else result
+            finally:
+                if child.poll() is None:
+                    child.kill()
+
+
+def _native(attempt, operation=None, *, reserve=None):
+    cli, command = _client(attempt)
     try:
         if reserve is not None:
             return _issue(cli, command, operation, reserve)
@@ -1127,7 +1204,7 @@ def _native(attempt, operation=None, *, reserve=None):
             text=True,
             capture_output=True,
             check=True,
-            timeout=timeout,
+            timeout=read_timeout(timeout),
         )
     except (OSError, subprocess.SubprocessError):
         raise ValueError("Native queue or provider session unavailable.") from None
