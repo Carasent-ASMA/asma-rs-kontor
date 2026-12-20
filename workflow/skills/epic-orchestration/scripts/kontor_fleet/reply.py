@@ -163,6 +163,47 @@ class _ReviewResult:
     text: str | None = None
 
 
+def _rechecked_tools(rows, cwd):
+    """Bind a repaired shell failure to a distinct later pass in this turn."""
+    start = max(i for i, row in enumerate(rows) if row["type"] == "user_message")
+    calls = [row for row in rows[start + 1 :] if row["type"] == "tool_call"]
+    if not any(row.get("status") == "failed" for row in calls):
+        return None
+    seen = set()
+    passes = {}
+    for row in reversed(calls):
+        identity = _id(row["callId"])
+        if identity in seen:
+            raise ValueError("Repeated tool identity.")
+        seen.add(identity)
+        detail = row.get("detail")
+        shell = (
+            row.get("name") == "shell" and isinstance(detail, dict)
+            and detail.get("type") == "shell" and detail.get("cwd") == cwd
+            and Path(cwd).is_absolute() and type(detail.get("exitCode")) is int
+            and isinstance(detail.get("command"), str) and detail["command"].strip()
+            and "…[truncated " not in detail["command"]
+        )
+        if row.get("status") == "completed" and row.get("error") is None:
+            if row.get("name") == "shell" and (
+                not isinstance(detail, dict) or type(detail.get("exitCode")) is not int
+                or detail["exitCode"] != 0
+            ):
+                raise ValueError("Contradictory shell result.")
+            if shell:
+                command = detail["command"]
+                passes[command] = passes.get(command, 0) + 1
+        elif (
+            shell and row.get("status") == "failed" and detail["exitCode"] == 1
+            and row.get("error") == {"message": "Command exited with code 1"}
+            and passes.get(detail["command"])
+        ):
+            passes[detail["command"]] -= 1
+        else:
+            raise ValueError("Unresolved tool failure.")
+    return continuation.pool_hash(calls)
+
+
 def proof(
     state,
     attempt,
@@ -172,6 +213,7 @@ def proof(
     rows,
     *,
     terminal=None,
+    guarded_final=False,
     review_probe=None,
     read_result: _ReviewResult | _QueueReceipt | None = None,
     following=None,
@@ -221,6 +263,17 @@ def proof(
             raise ValueError("Missing continuation identity.")
         admission = transport["admission"]
     operation = dict(step="reply", labels=labels, inputs=inputs, ready=recovery["seq"])
+    if (
+        guarded_final and terminal and "initiator" in state and not saved and not recovery.get("watch")
+        and not state.get("review_required") and not state.get("review_binding")
+        and not any("switch" in step for step in previous)
+    ):
+        trace = _rechecked_tools(rows, place["cwd"])
+        if trace:
+            # Resumed turns also check the anchor in dispatch._guard_work.
+            if not previous and continuation.snapshot(place)[0] != recovery["checkout"]:
+                raise ValueError("Checkout changed during a recheck.")
+            operation["rechecked"] = trace
     if review_probe is not None:
         operation["through"] = saved["through"]
     if not terminal and (not saved or "terminal_commit_sha256" in saved):

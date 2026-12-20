@@ -353,6 +353,138 @@ class NativeReply(unittest.TestCase):
             self.assertEqual(self.finish()["status"], "history_unconfirmed")
             self.assert_unresolved()
 
+    def guarded_calls(self, command="python3 -I -B check.py"):
+        state = self.state()
+        state["initiator"] = fixture.DIGEST
+        state["recovery"].pop("watch", None)
+        state["recovery"]["initial"] = "initial"
+        attempt = state["attempts"][-1]
+        attempt["accepted_id"] = "task"
+        shell = dict(type="shell", cwd=self.owner.placement["cwd"], command=command)
+        failed = dict(
+            type="tool_call", name="shell", callId="first", status="failed",
+            detail=dict(shell, exitCode=1, output="AssertionError"),
+            error={"message": "Command exited with code 1"},
+        )
+        passed = dict(
+            type="tool_call", name="shell", callId="second", status="completed",
+            detail=dict(shell, exitCode=0, output="OK"),
+        )
+        return state, attempt, self.a["seat"]["labels"], self.owner.placement, failed, passed
+
+    def test_guarded_recheck_requires_the_same_finished_command_on_both_surfaces(self):
+        state, attempt, labels, place, failed, passed = self.guarded_calls()
+        shell = passed["detail"]
+
+        def observe(*tools, mutate=lambda doc: None, live=True, anchor="anchor"):
+            self.write(*tools, answer(), alter=mutate)
+            rows = self.a["rows"]
+            event = reply.wait(state, attempt, labels, rows, 3) if live else None
+            if live:
+                self.assertTrue(event)
+            with patch.object(d.continuation, "snapshot", return_value=(anchor, "changed")):
+                return reply.proof(
+                    state, attempt, place, fixture.TITLE, labels, rows,
+                    terminal=event, guarded_final=True,
+                )
+
+        observed = observe(failed, READ, passed, dict(passed, callId="third"))
+        self.assertIn("terminal_event_sha256", observed)
+        self.assertNotIn("check.py", json.dumps(observed))
+        for calls in (
+            (failed,), (passed, failed), (failed, dict(failed, callId="again"), passed),
+            (failed, dict(passed, callId="first")), (dict(failed, status="pending"), passed),
+            (dict(failed, error={"message": "Interrupted"}), passed),
+            (failed, dict(passed, error={"message": "Denied"})),
+            (failed, dict(passed, detail=dict(shell, exitCode=False))),
+            (failed, dict(passed, detail=dict(shell, exitCode=0, cwd="/other"))),
+            (failed, dict(passed, detail=dict(shell, exitCode=0, command="other"))),
+            (failed, passed, dict(passed, callId="third", detail=dict(shell, exitCode=1))),
+        ):
+            with self.subTest(calls=calls), self.assertRaises(ValueError):
+                observe(*calls)
+        with self.assertRaises(ValueError):
+            observe(failed, passed, live=False)
+        with self.assertRaisesRegex(ValueError, "Checkout changed"):
+            observe(failed, passed, anchor="other")
+
+        def mismatch(doc):
+            doc["page"]["entries"][4]["item"]["detail"]["command"] = "different"
+
+        def overlap(doc):
+            entries = doc["page"]["entries"]
+            entries[3]["seqEnd"] = 6
+            entries[3]["sourceSeqRanges"].append(dict(startSeq=6, endSeq=6))
+            entries[5].update(seqStart=7, seqEnd=7, sourceSeqRanges=[dict(startSeq=7, endSeq=7)])
+            doc["page"]["window"].update(maxSeq=7, nextSeq=8)
+
+        for change in (mismatch, overlap):
+            with self.subTest(case=change.__name__), self.assertRaises(ValueError):
+                observe(failed, passed, mutate=change)
+        with patch.dict(state, review_required=True, review_input="task"), self.assertRaises(ValueError):
+            observe(failed, passed)
+        del state["initiator"]
+        with self.assertRaises(ValueError):
+            observe(failed, passed)
+        self.assert_unresolved()
+
+    def test_repaired_probe_cannot_authorize_a_checkpoint_or_handoff(self):
+        state, attempt, labels, place, failed, passed = self.guarded_calls(
+            "python3 -I -B - <<'PY'\nassert ok\nPY"
+        )
+        failed["detail"]["output"] = (
+            'Traceback (most recent call last):\n  File "<stdin>", line 1, in <module>\nAssertionError\n'
+        )
+        for marker in ("KONTOR_CHECKPOINT", "KONTOR_HANDOFF"):
+            message = f"{marker} {self.goal}"
+            fields = dict(goal_id=self.goal, brief=fixture.TITLE + "\n" + message)
+            self.write(failed, passed, answer(message))
+            rows = self.a["rows"]
+            event = reply.wait(state, attempt, labels, rows, 3)
+            self.assertTrue(event)
+            self.assertTrue(d.continuation.trigger(fields, "idle", rows[3:], cwd=place["cwd"]))
+            with (
+                patch.object(d, "_guard_work", return_value=("changed", 6)),
+                patch.object(d.continuation, "snapshot", return_value=("anchor", "changed")),
+            ):
+                result = d._supervise(
+                    self.project, fields, place, state, labels, rows[0]["text"],
+                    dict(self.a["info"], Status="idle", placement_unchanged=True), rows,
+                    True, lambda *_: self.fail("renewed"), lambda *_: self.fail("retained"),
+                    owner=None, authorize=lambda **_: None, terminal=event,
+                )
+            self.assertEqual(result["status"], "history_unconfirmed")
+        self.assert_unresolved()
+
+    def test_recheck_cannot_cross_the_admitted_input(self):
+        state, attempt, labels, place, failed, passed = self.guarded_calls("make check")
+        later = dict(type="user_message", text="Continue", messageId="follow")
+
+        def admit(doc):
+            for row in doc["page"]["entries"][5:]:
+                row["turnId"] = "later-turn"
+
+        admission = dict(first=6, turn=d._sha("later-turn"), session=state["recovery"]["session"])
+        state["recovery"]["attempts"] = [
+            dict(accepted_id="follow", seq=5, prompt_hash=d._sha("Continue"),
+                 resume=dict(id="follow", admission=admission))
+        ]
+
+        def observe(before, *after):
+            self.write(before, answer("earlier", "old"), later, *after, answer(), alter=admit)
+            rows = self.a["rows"]
+            event = reply.wait(state, attempt, labels, rows, 3)
+            self.assertTrue(event)
+            return reply.proof(
+                state, attempt, place, fixture.TITLE, labels, rows,
+                terminal=event, guarded_final=True,
+            )
+
+        self.assertEqual(observe(READ, failed, passed)["input_id"], "follow")
+        with self.assertRaises(ValueError):
+            observe(passed, failed)
+        self.assert_unresolved()
+
     def test_exact_admitted_continuation_only(self):
         for kind in ("resume", "switch"):
             with self.subTest(kind=kind):
