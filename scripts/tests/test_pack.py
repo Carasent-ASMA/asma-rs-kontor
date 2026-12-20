@@ -1189,7 +1189,8 @@ class ConfigRefusalRenderTests(PackCase):
                     fleet / name: (REPO_ROOT / "workflow/skills" / fleet / name).read_bytes()
                     for name in (
                         "__init__.py", "__main__.py", "continuation.py", "defaults.py",
-                        "direct.py", "dispatch.py", "guidance.py", "project.py", "release.py",
+                        "direct.py", "dispatch.py", "foreground.py", "guidance.py", "project.py",
+                        "release.py",
                         "replica.py", "supervision.py", "tracking.py", "watcher.py",
                     )
                 }

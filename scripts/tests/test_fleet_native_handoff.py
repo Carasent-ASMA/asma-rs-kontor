@@ -237,6 +237,13 @@ class NativeResume(unittest.TestCase):
         self.assertTrue(self.reserved.exists())
         self.assertFalse(self.requests.exists())
 
+    def test_caller_loss_during_final_native_read_withholds_resume(self):
+        def confirm():
+            raise ValueError("Caller gone")
+
+        self.assertEqual(self.call(lambda: confirm), {"withheld": True})
+        self.assertFalse(self.requests.exists())
+
     def test_lost_ack_reconciles_the_same_reserved_turn_after_expiry(self):
         self.host["loseAck"] = True
         self.assertEqual(self.call(self.reserve), {})
@@ -672,8 +679,40 @@ class NativeHandoff(unittest.TestCase):
             call("switch")
         self.assertFalse((cli / "sent.json").exists())
         save()
-        with self.assertRaises(ValueError):
-            call("switch")
+
+        def veto():
+            raise ValueError("Caller stopped before switch")
+
+        def new_work():
+            save(["other work"])
+
+        def recovered():
+            with patch.dict(pool["accounts"][-1], status="ready", limitedUntil=None):
+                save()
+
+        def replaced():
+            with patch.dict(pool["accounts"][0], id="replacement"):
+                save()
+
+        for change in ([new_work, recovered, replaced] if pooled else [new_work]):
+            result = d.continuation.native_switch(
+                attempt, place, "Task", record, "switch", reserve=change
+            )
+            self.assertEqual(result, {"withheld": True})
+            self.assertFalse((cli / "sent.json").exists())
+            save()
+        with self.assertRaisesRegex(ValueError, "Caller stopped"):
+            d.continuation.native_switch(attempt, place, "Task", record, "switch", reserve=veto)
+        self.assertFalse((cli / "sent.json").exists())
+        if pooled:
+            with self.assertRaises(ValueError):
+                call("switch")
+        else:
+            gates = []
+            d.continuation.native_switch(
+                attempt, place, "Task", record, "switch", reserve=lambda: gates.append(True)
+            )
+            self.assertEqual(gates, [True])
         sent = json.loads((cli / "sent.json").read_text())
         self.assertEqual(sent["options"]["messageId"], "reserved")
         agent.update(

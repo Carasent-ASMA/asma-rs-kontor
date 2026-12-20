@@ -146,7 +146,7 @@ Exclude failed accounts for this goal when advancing. A retry uses the
 original files and arguments with the pinned `--config-dir` before `fleet`.
 Every dispatch that can start, send or resume work holds the same
 project and goal lock as a watcher, including an asynchronous handoff
-without enrollment. Process exit releases the lock. If another caller
+without enrollment. The last holder exiting releases the lock. If another caller
 holds it, use `--observe` for passive readback. It can report newly
 confirmed acceptance or continuation evidence while leaving the durable
 reservation and watch unchanged. It reads the existing ledger without
@@ -154,6 +154,14 @@ creating or migrating it. The standalone command checks the recorded
 selector without refreshing it. Use `--observe --pin DIGEST` for an
 earlier snapshot. Missing state holds observation until the original
 owner reconciles it. Only the owner records the transition.
+
+The standalone local command can protect a fresh foreground assignment
+with `dispatch --guard-dispatch`. The original initiating caller keeps
+the lock and can reconcile an existing work reservation after confirmed
+dispatcher death. Preserve the original inputs and expiry. A later
+invocation may observe the result but cannot resume that caller's work.
+This mode neither enrolls a watcher nor transfers authority to another
+owner. Keep verification separate from the dispatch receipt.
 
 Observation opens the SQLite ledger in read-only mode and respects
 active writer locks. The workflow uses SQLite's default journal mode.
