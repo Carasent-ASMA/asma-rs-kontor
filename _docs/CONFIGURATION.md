@@ -2773,6 +2773,13 @@ the caller reconciles the original session once. The receipt includes
 `dispatcher_exit` when that happens. Only a separately proven interruption
 can trigger a continuation. Silence or a lost receipt never triggers a resend.
 
+The caller keeps one read-only subscription for the original turn or a
+reserved same-session resume. It can witness completion during dispatcher
+checks and after a dispatcher crash. The caller keeps this event in memory
+and verifies it against a fresh native read under the same reservation.
+If the caller exits or the event was already missed, keep the assignment
+pending. A saved message alone cannot establish completion.
+
 Terminate the initiating caller to cancel, or place `STOP` in the private
 project state directory to withhold subsequent guarded effects. A stop
 cannot undo an operation already released. An expired window, changed

@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import signal
 import socket
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -22,7 +23,7 @@ from kontor_fleet import dispatch, foreground, guidance, supervision, watcher
 
 
 @pytest.fixture
-def local(monkeypatch):
+def local(monkeypatch, request):
     client = delivery.Supervised()
     client.setUp()
     try:
@@ -32,6 +33,10 @@ def local(monkeypatch):
         (config / "orchestration/tooling.yml").write_bytes(
             (client.root / "orchestration/tooling.yml").read_bytes()
         )
+        if hasattr(request, "param"):
+            client.project_name = request.param
+            with (config / "orchestration/tooling.yml").open("a") as f:
+                f.write(f"  paseo_project: {{id: p, name: {request.param}}}\n")
         client.project = projects.Project(config)
         client.root = client.project.bind()
         client.lease = client.project.identity, delivery.GOAL
@@ -81,6 +86,114 @@ def interrupt(client, request):
     # Use the same accepted task, partial edit and error timeline as the ordinary supervisor.
     with patch.object(client, "deliver", lambda **_: initial(*request)):
         client.start()
+
+
+def settle_assignment(local):
+    with guidance._history(local.lease[0], wait=False) as db:
+        db.execute(
+            "INSERT INTO pins VALUES ('pin', 'test', ?, '', 0, '', '', '')", (local.lease[1],)
+        )
+        db.execute("INSERT INTO results VALUES (1,'pin','intervention','a','b','c')")
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["original", "resume"])
+@pytest.mark.parametrize("event", ["completed", "lost", "stop", "settled"])
+def test_guarded_turn_keeps_one_listener_through_owner_checks(local, resumed, event):
+    # The SDK transport is simulated. Keep the real wait, lease and reservation checks.
+    wait = dispatch.reply.wait
+    witness = {"event": delivery.DIGEST}
+
+    def listen(attempt, operation, recheck):
+        assert operation["input"] == (local.reserved_id if resumed else "task")
+        assert recheck() == "running"
+        if event == "lost":
+            return None
+        agent = local.agents[-1]
+        agent["rows"].append(dict(type="assistant_message", text="Done.", messageId="reply"))
+        agent["info"]["Status"] = agent["seat"]["status"] = "idle"
+        assert recheck() == "idle"
+        return witness
+
+    def prove(*args, terminal):
+        assert terminal == witness
+        if event == "stop":
+            (local.project.state / "STOP").touch()
+        if event == "settled":
+            settle_assignment(local)
+        return dict(result_sha256=dispatch._sha("Done."), terminal_event_sha256=terminal["event"])
+
+    with owner(local) as request:
+        if resumed:
+            interrupt(local, request)
+        module, name = (
+            (dispatch.continuation, "native_resume") if resumed else (dispatch, "_send")
+        )
+        issue = getattr(module, name)
+
+        def begin(*args, **kwargs):
+            result = issue(*args, **kwargs)
+            if resumed and not kwargs.get("reserve"):
+                if local.agents[-1]["info"]["Status"] == "running":
+                    raise ValueError("Native resume proof requires an idle turn.")
+                return result  # Read back the same native admission.
+            agent = local.agents[-1]
+            if resumed:
+                # Defer the fixture's immediate answer until the assignment check.
+                assert agent["rows"].pop()["messageId"] == "reply"
+            agent["info"]["Status"] = agent["seat"]["status"] = "running"
+            return result
+
+        enrollment = dict(session=delivery.DIGEST, seq=2, attempts=[], checkout="checkout")
+        with (
+            patch.object(module, name, begin),
+            patch.object(dispatch.continuation, "enroll", return_value=enrollment),
+            patch.object(dispatch.reply, "wait", wait),
+            patch.object(dispatch.reply, "proof", side_effect=prove) as proof,
+            patch.object(dispatch.continuation, "foreground", side_effect=listen) as listener,
+            patch.object(dispatch.continuation, "_native", side_effect=AssertionError("detached")),
+            patch.object(dispatch, "_wait_turn", side_effect=AssertionError("blind wait")),
+        ):
+            run = foreground._deliver if resumed else initial
+            if event in ("stop", "settled"):
+                with pytest.raises(ValueError, match="stopped|settled"):
+                    run(*request)
+            else:
+                result = run(*request)
+                expected = "history_unconfirmed" if event == "lost" else "reply_observed"
+                assert result["status"] == expected
+            listener.assert_called_once()
+            assert proof.call_count == int(event != "lost")
+    assert local.sends == [delivery.PROMPT] and len(getattr(local, "sent", [])) == int(resumed)
+    assert not watcher.pending(local.project.identity)
+
+
+@pytest.mark.parametrize("change", ["stop", "settled", "inputs"])
+def test_recheck_guarded_reservation_after_native_resume_proof(local, change):
+    with owner(local) as request:
+        interrupt(local, request)
+        issue = dispatch.continuation.native_resume
+        pending = []
+
+        def admit(*args, **kwargs):
+            proof = issue(*args, **kwargs)
+            if not kwargs.get("reserve"):
+                pending.append(dispatch._read_state(*local.lease))
+                if change == "stop":
+                    (local.project.state / "STOP").touch()
+                elif change == "settled":
+                    settle_assignment(local)
+                else:
+                    local.assignment.write_bytes(local.assignment.read_bytes() + b"\n")
+            return proof
+
+        with (
+            patch.object(dispatch.continuation, "native_resume", admit),
+            pytest.raises(ValueError, match="stopped|settled|inputs changed"),
+        ):
+            foreground._deliver(*request)
+        before, = pending
+        assert before["phase"] == "resuming" and dispatch._read_state(*local.lease) == before
+        assert len(local.sent) == 1
 
 
 def test_only_original_key_may_reconcile_and_observer_cannot_write(local):
@@ -360,10 +473,7 @@ def test_concurrent_result_during_input_validation_blocks_release(local, phase):
 
     def settle(*args):
         if pending:
-            with guidance._history(local.lease[0], wait=False) as db:
-                db.execute("INSERT INTO pins VALUES ('pin', 'test', ?, '', 0, '', '', '')",
-                           (local.lease[1],))
-                db.execute("INSERT INTO results VALUES (1,'pin','intervention','a','b','c')")
+            settle_assignment(local)
         return inputs(*args)
 
     with (
@@ -431,6 +541,29 @@ def simulated_worker(channel, *args, mode, marker):
         with supervision.owner(*lease) as acquired:
             assert not acquired
         marker.write_text(str(os.getpid()))
+        if mode.startswith("observe-"):
+            def recheck():
+                if mode == "observe-stall":
+                    os.kill(os.getpid(), signal.SIGSTOP)
+                if mode == "observe-cancel":
+                    raise ValueError("Stopped during inspection.")
+                if mode == "observe-crash":
+                    os.kill(os.getpid(), signal.SIGKILL)
+                if mode == "observe-veto":
+                    return "stop"
+                return "idle"
+
+            state = dispatch._read_state(*lease, observe=True)
+            attempt = state["attempts"][-1]
+            request = dict(
+                operation=lease[1], attempt=attempt["nonce"],
+            )
+            event = dispatch.continuation.foreground(
+                attempt, dict(labels=request, deadline=int((time.time() + 30) * 1000)), recheck
+            )
+            if mode == "observe-veto":
+                os.kill(os.getpid(), signal.SIGKILL)
+            return dict(status="observed", event=event)
         if mode == "held":
             raise ValueError("ordinary refusal")
         if mode == "lost":
@@ -491,6 +624,67 @@ def test_spawned_worker_and_original_owner_reconcile_only_a_definitive_crash(
     assert len(local.sent) == int(mode == "crash")
     with supervision.owner(*local.lease) as acquired:
         assert acquired
+
+
+@pytest.mark.parametrize("mode", ["live", "cancel", "crash", "stall", "veto"])
+@pytest.mark.parametrize("local", ["Local engineering"], indirect=True)
+def test_caller_keeps_native_listener_across_dispatcher_exit(local, mode):
+    marker = local.cwd / "child"
+    witness = dict(event=delivery.DIGEST)
+    native = dispatch.continuation
+
+    def listen(attempt, operation, recheck):
+        assert operation["step"] == "terminal" and operation["input"] == "task"
+        assert attempt["agent_id"] == local.a["info"]["Id"]
+        token = native._inspection_until.set(time.monotonic() + (0.4 if mode == "stall" else 4))
+        try:
+            status = recheck()
+            if mode == "crash":
+                assert status == "running"
+                local.a["info"]["Status"] = local.a["seat"]["status"] = "idle"
+                local.a["rows"].append(dict(type="assistant_message", text="Done.", messageId="reply"))
+                assert recheck() == "idle"
+            else:
+                assert status == ("stop" if mode in ("cancel", "veto") else "idle")
+                if status == "stop":
+                    return None
+        finally:
+            native._inspection_until.reset(token)
+        return witness
+
+    with owner(local) as request:
+        interrupt(local, request)
+        local.a["rows"].pop()
+        local.a["info"]["Status"] = local.a["seat"]["status"] = "running"
+        worker = partial(simulated_worker, mode="observe-" + mode, marker=marker)
+        with (
+            patch.object(foreground, "_worker", worker),
+            patch.object(native, "foreground", side_effect=listen) as listener,
+            patch.object(dispatch.reply, "proof", return_value=dict(result_sha256=delivery.DIGEST)) as proof,
+        ):
+            if mode == "stall":
+                with pytest.raises(TimeoutError):
+                    foreground._protect(*request)
+            elif mode == "veto":
+                with patch.object(foreground, "_deliver") as retry, pytest.raises(
+                    ValueError, match="recoverable crash"
+                ):
+                    foreground._protect(*request)
+                retry.assert_not_called()
+            else:
+                result = foreground._protect(*request)
+                if mode == "crash":
+                    assert result["dispatcher_exit"] == -signal.SIGKILL
+                    assert result["status"] == "reply_observed"
+                    assert proof.call_args.kwargs["terminal"] == witness
+                elif mode == "cancel":
+                    assert result["status"] == "held"
+                else:
+                    assert result == dict(status="observed", event=witness)
+            listener.assert_called_once()
+            assert proof.call_count == int(mode == "crash")
+        assert not any(p.pid == int(marker.read_text()) for p in multiprocessing.active_children())
+    assert local.sends == [delivery.PROMPT] and not local.sent
 
 
 def acceptance_args(local, message, *extra):

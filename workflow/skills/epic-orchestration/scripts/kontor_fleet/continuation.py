@@ -20,6 +20,7 @@ from . import direct, guidance
 SWITCH_WAIT = 30
 FOREGROUND_RECHECK = 10
 _inspection_until = ContextVar("inspection_until", default=None)
+_caller_listener = ContextVar("caller_listener", default=None)
 
 
 def read_timeout(seconds):
@@ -1139,6 +1140,9 @@ def _client(attempt):
 
 def foreground(attempt, operation, recheck):
     """Keep one read-only stream through the owner's periodic assignment checks."""
+    caller = _caller_listener.get()
+    if caller is not None:
+        return caller(operation, recheck)
     cli, command = _client(attempt)
     owner, listener = socket.socketpair()
     with owner, listener:

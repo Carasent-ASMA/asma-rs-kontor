@@ -65,7 +65,7 @@ def wait(state, attempt, labels, rows, seconds, place=None, title=None, *, reche
         )
         if switching and attempt["provider"] == "claude" and place and title:
             operation["handoff"] = continuation.switch_request(attempt, place, title, active, "proof")
-        if recheck is None or previous or not state["recovery"].get("watch"):
+        if recheck is None:
             witness = continuation._native(attempt, operation)
             return {} if witness == {"waiting": True} else witness
     except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration):
