@@ -35,6 +35,12 @@ The original routing remains QA/AUD/gates → designated merge → designated
 release/installation/readback. P1 is published for that route as a draft;
 the remaining phases are not silently bundled into its acceptance.
 
+**P6 (R26-EXT-01) caller checks.** Authenticate the caller and verify their
+authority for each requested operation (ASMA-8530). Prove that a missing or
+wrong caller produces no effects even when the destination is correct.
+Keep Q-05/DEP-006 open until accepted evidence for the exact revision covers
+each route, its caller and guard checks, idempotency and authoritative readback.
+
 ## P1 library interface and coverage
 
 [`composition_snapshot.rs`](../../crates/kontor-daemon/src/composition_snapshot.rs)
