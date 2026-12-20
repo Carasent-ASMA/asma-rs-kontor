@@ -14,13 +14,13 @@ class Scope:
         self.folder = self.project.state / "checkpoints" / self.epic
 
     def profile(self, pin: Path):
-        values = direct._mapping(_yaml(_regular(pin / ENTRY))["project"])
-        tracker = direct._mapping(values["tracker"])
-        key = values["key"]
-        if not key or tracker["project_key"] != key:
+        values = direct._mapping(_yaml(_regular(pin / ENTRY)).get("project"))
+        tracker = direct._mapping(values.get("tracker"))
+        key = values.get("key")
+        if not key or tracker.get("project_key") != key:
             raise ValueError("Inconsistent tracker project.")
         try:
-            pattern = re.compile(tracker["key_pattern"])
+            pattern = re.compile(tracker.get("key_pattern"))
         except (re.error, TypeError) as exc:
             raise ValueError("Invalid tracker key pattern.") from exc
 
@@ -30,7 +30,7 @@ class Scope:
                 raise ValueError("Tracker key outside the selected project.")
 
         check(self.epic)
-        profile = direct._reference(pin, values["supervision"])
+        profile = direct._reference(pin, values.get("supervision"))
         version = _yaml(_regular(profile)).get("schema_version")
         if type(version) is not int or version != 1:
             raise ValueError("Unsupported supervision profile.")
@@ -42,12 +42,17 @@ class Scope:
         self.project._profile()
         if request.command == "init":
             if not self.folder.exists():
-                self.profile(self.project.selected())
+                # Check only the enrolled key here. A malformed old profile
+                # must not prevent selection of its corrected successor.
+                pin = self.project.selected()
+                values = direct._mapping(_yaml(_regular(pin / ENTRY)).get("project"))
+                if self.epic.partition("-")[0] != values.get("key"):
+                    raise ValueError("Tracker key outside the selected project.")
             self.folder.parent.mkdir(mode=0o700, exist_ok=True)
         _private(self.folder.parent)
 
     def select(self, request):
-        pin = self.project.current(force=True)
+        pin = self.project.current(force=True, validate=self.profile)
         profile, _ = self.profile(pin)
         request.profile = str(profile)
         request.profile_sha256 = owner.digest(_regular(profile))

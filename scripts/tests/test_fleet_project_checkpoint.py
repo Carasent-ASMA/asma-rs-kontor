@@ -104,6 +104,98 @@ def test_settlement_retry_and_config_change_keep_prior_profile_until_rebind(pair
     assert current["checkpoint"]["data"]["summary"] == "keep existing work"
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "tracker",
+        "project_key",
+        "key_pattern",
+        "bad_pattern",
+        "supervision",
+        "missing_file",
+        "empty",
+        "list",
+        "yaml",
+        "version",
+    ],
+)
+def test_bad_profile_neither_moves_selection_nor_prevents_a_corrected_retry(pair, case):
+    p, _, call = pair
+    first = call(p, "SAMPLE-4", "init")
+    pin = p.selected()
+    entry = p.config / "orchestration/orchestration.yml"
+    before = entry.read_bytes()
+    profile = p.config / "rules/owner.yml"
+    doc = yaml.safe_load(before)
+    if case in {"tracker", "supervision"}:
+        del doc["project"][case]
+    elif case in {"project_key", "key_pattern"}:
+        del doc["project"]["tracker"][case]
+    elif case == "bad_pattern":
+        doc["project"]["tracker"]["key_pattern"] = "["
+    elif case == "missing_file":
+        profile.unlink()
+    else:
+        profile.write_text(
+            {"empty": "", "list": "[]", "yaml": "broken: [", "version": "schema_version: true"}[
+                case
+            ]
+        )
+    entry.write_text(yaml.safe_dump(doc))
+    response = call(p, "SAMPLE-5", "init", ok=False)
+    assert response["ok"] is False and response["code"] and response["error"]
+    assert response["refusal_logged"] is False
+    assert not (p.state / "checkpoints/SAMPLE-5/checkpoint.json").exists()
+    assert p.selected() == pin
+    assert call(p, "SAMPLE-4")["digest"] == first["digest"]
+    entry.write_bytes(before)
+    profile.write_text("schema_version: 1\nprofile_id: corrected\n")
+    call(p, "SAMPLE-5", "init")
+    assert p.selected() != pin
+    assert call(p, "SAMPLE-4")["digest"] == first["digest"]
+
+
+def test_shared_fleet_changes_keep_active_profiles_and_correct_bad_selection(pair):
+    from kontor_fleet.project import _fleet
+
+    a, _, call = pair
+    base = a.config.parents[1]
+    shared = base / "shared.yml"
+    shared.write_bytes(_fleet(a.config).read_bytes())
+    projects = [Project(settings(base / key, key)) for key in ("LEFT", "RIGHT")]
+    for p in projects:
+        p.bind(shared=shared)
+        call(p, p.config.name + "-1", "init")
+    prior = [p.selected() for p in projects]
+    shared.write_bytes(shared.read_bytes() + b"# fleet update\n")
+    for p, pin in zip(projects, prior, strict=True):
+        call(p, p.config.name + "-2", "init")
+        assert p.selected() != pin
+        assert _fleet(p.selected()).read_bytes() == shared.read_bytes()
+        original = call(p, p.config.name + "-1")["checkpoint"]
+        assert original["bindings"]["profile"] == str(pin / "rules/owner.yml")
+    left, right = projects
+    steady = right.selected()
+    owner = left.config / "rules/owner.yml"
+    owner.write_text("[]")
+    left.current()  # Another consumer only validated its own fleet requirements.
+    owner.write_text("schema_version: 1\nprofile_id: repaired\n")
+    call(left, "LEFT-3", "init")
+    assert right.selected() == steady
+
+
+def test_pruned_retained_profile_never_substitutes_the_latest_one(pair):
+    p, _, call = pair
+    call(p, "SAMPLE-4", "init")
+    original = p.selected()
+    (p.config / "rules/owner.yml").write_text("schema_version: 1\nprofile_id: next\n")
+    current = call(p, "SAMPLE-5", "init")
+    original.rename(original.with_name("offline"))
+    result = call(p, "SAMPLE-4", ok=False)
+    assert result["ok"] is False and result["code"] and not result["refusal_logged"]
+    assert call(p, "SAMPLE-5")["digest"] == current["digest"]
+
+
 def test_project_and_tracker_must_agree_and_profile_stays_pinned(pair):
     a, b, call = pair
     selected = a.selected()
@@ -272,6 +364,12 @@ def test_tracked_master_updates_new_epics_while_old_ones_stay_pinned(pair, tmp_p
     first = call(p, "ORG-10", "init")
     local = p.config / "rules/owner.yml"
     local.write_text("schema_version: 1\nprofile_id: unpublished\n")
+    (config / "rules/owner.yml").write_text("schema_version: false\n")
+    git(repo, "commit", "-qam", "malformed upstream profile")
+    bad = call(p, "ORG-11", "init", ok=False)
+    assert bad["ok"] is False and bad["code"] and not bad["refusal_logged"]
+    assert p.selected() == before
+    assert call(p, "ORG-10")["digest"] == first["digest"]
     (config / "rules/owner.yml").write_text("schema_version: 1\nprofile_id: approved\n")
     git(repo, "commit", "-qam", "change owner")
     second = call(p, "ORG-11", "init")
