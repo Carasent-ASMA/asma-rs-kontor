@@ -6,8 +6,17 @@ use std::process::{Command, Stdio};
 
 #[path = "task/lfs.rs"]
 mod lfs;
+#[path = "task/stops.rs"]
+mod stops;
 
 const WRITER: &str = "  cli: {command: kontor, verbs: [git-task-integrate]}\n";
+
+// Keep test Git discovery independent of any relative launcher path.
+// The explicit negative cases exercise relative and empty entries separately.
+fn fixture_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap();
+    std::env::join_paths(std::env::split_paths(&path).filter(|dir| dir.is_absolute())).unwrap()
+}
 
 struct Case {
     p: Project,
@@ -95,6 +104,7 @@ impl Case {
         }
         cmd.current_dir(&self.p.root)
             .env("HOME", &self.p.root)
+            .env("PATH", fixture_path())
             .env_remove("KONTOR_STATE_ROOT")
             .args([
                 "--tier",
@@ -283,7 +293,7 @@ fn stale_or_symbolic_pins_and_detached_or_duplicate_owners_are_refused() {
     git(&c.p.target, &["symbolic-ref", "--delete", base]);
     git(&c.p.target, &["update-ref", base, &c.base]);
     git(&c.p.target, &["branch", "--unset-upstream"]);
-    c.run(2);
+    assert_eq!(c.run(2)["rule"], "ambiguous_task_upstream");
     git(
         &c.p.target,
         &["branch", &format!("--set-upstream-to=origin/{BRANCH}")],
@@ -303,7 +313,7 @@ fn stale_or_symbolic_pins_and_detached_or_duplicate_owners_are_refused() {
     );
     assert_eq!(c.run(2)["rule"], "ambiguous_checkout_owner");
     git(&c.p.target, &["switch", "--detach"]);
-    c.run(2);
+    assert_eq!(c.run(2)["rule"], "git_read_refused");
     assert!(!c.intent().exists());
 }
 
@@ -354,7 +364,9 @@ fn exact_branch_head_and_named_base_must_match_existing_assignment() {
     let invoke = |from: &str, to: &str| {
         let original = c.command("operator", "prepare");
         let mut cmd = Command::new(original.get_program());
-        cmd.current_dir(&c.p.root).env("HOME", &c.p.root);
+        cmd.current_dir(&c.p.root)
+            .env("HOME", &c.p.root)
+            .env("PATH", fixture_path());
         for (name, value) in original.get_envs() {
             if value.is_none() {
                 cmd.env_remove(name);
@@ -374,9 +386,22 @@ fn exact_branch_head_and_named_base_must_match_existing_assignment() {
         invoke("stable/v2", "trunk")["rule"],
         "task_base_branch_mismatch"
     );
-    invoke(&c.head, &c.base);
-    invoke(BRANCH, "stable/v2");
-    invoke(BRANCH, "fix/ICE-9-other");
+    assert_eq!(
+        invoke(&c.head, &c.base)["rule"],
+        "worktree_readback_mismatch"
+    );
+    assert_eq!(
+        invoke(BRANCH, "stable/v2")["rule"]
+            .as_str()
+            .unwrap()
+            .split(':')
+            .next(),
+        Some("branch_type_unknown")
+    );
+    assert_eq!(
+        invoke(BRANCH, "fix/ICE-9-other")["rule"],
+        "worktree_readback_mismatch"
+    );
     assert_eq!(
         result(
             c.command("operator", "prepare")
@@ -401,7 +426,7 @@ fn interrupted(c: &Case, script: &str, exit: i32) -> serde_json::Value {
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
-    let path = std::env::var_os("PATH").unwrap();
+    let path = fixture_path();
     result(
         c.command("operator", "prepare")
             .env("REAL_PATH", path)
@@ -423,12 +448,8 @@ fn moving_base_and_writer_revocation_after_intent_stop_before_merge() {
     ] {
         let c = Case::new(false, false);
         let hook = format!(r#"if test "$2" = merge-base && test -f "$INTENT"; then {change}; fi"#);
-        assert_eq!(
-            interrupted(&c, &hook, 2)["rule"],
-            "integration_inputs_changed"
-        );
-        assert!(!c.git_dir().join("MERGE_HEAD").exists());
-        assert_eq!(fs::read_to_string(c.intent()).unwrap().lines().count(), 1);
+        let response = interrupted(&c, &hook, 2);
+        assert_not_started(&c, &response, "integration_inputs_changed");
     }
 }
 
@@ -459,6 +480,7 @@ fn delegated_mode_rejects_a_caller_flag_unlocked_or_wrong_directory() {
         let mut cmd = Command::new(request.get_program());
         cmd.current_dir(&c.p.target)
             .env("HOME", &c.p.root)
+            .env("PATH", fixture_path())
             .stdin(input);
         for (name, value) in request.get_envs() {
             if value.is_none() {
@@ -557,4 +579,173 @@ fn task_contents_cannot_select_the_writer_through_a_link() {
     std::os::unix::fs::symlink(&moved, &entry).unwrap();
     assert_eq!(c.run(2)["rule"], "settings_inside_task");
     assert!(!c.intent().exists());
+}
+
+fn assert_not_started(c: &Case, response: &serde_json::Value, rule: &str) {
+    assert_eq!(response["status"], 400, "{response}");
+    let body = &response["body"];
+    assert_eq!(body["code"], "invalid_request");
+    assert_eq!(body["rule"], rule);
+    assert_eq!(body["result"], "not_started");
+    assert_eq!(body["intent_recorded"], true);
+    let log = fs::read_to_string(c.intent()).unwrap();
+    let records: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["result"], "pending");
+    assert_eq!(records[1], *body);
+    for key in [
+        "head_commit",
+        "base_commit",
+        "branch",
+        "destination",
+        "config_dir",
+        "project",
+        "repository_alias",
+    ] {
+        assert_eq!(records[0][key], records[1][key]);
+    }
+    assert!(!c.git_dir().join("MERGE_HEAD").exists());
+    assert_eq!(git(&c.p.target, &["rev-parse", "HEAD"]), c.head);
+}
+
+#[test]
+fn missing_projection_capability_leaves_no_intent() {
+    let c = Case::new(false, false);
+    let hook = r#"if test "$2" = merge-tree; then exit 129; fi"#;
+    assert_eq!(interrupted(&c, hook, 2)["rule"], "projection_unavailable");
+    assert!(!c.intent().exists());
+    assert!(!c.git_dir().join("MERGE_HEAD").exists());
+    assert_eq!(c.run(0)["body"]["result"], "prepared");
+}
+
+#[test]
+fn projection_refusal_can_be_reconciled_by_owner_without_replaying_unknown_work() {
+    let c = Case::new(false, false);
+    let hook = r#"if test "$2" = merge-tree && test "$5" != --stdin; then exit 1; fi"#;
+    assert_not_started(&c, &interrupted(&c, hook, 2), "projection_unavailable");
+    assert_eq!(c.run(2)["rule"], "inspect_existing_integration_intent");
+    let archive = c.git_dir().join("reconciled-attempt");
+    let owner = fs::File::open(c.git_dir()).unwrap();
+    owner.try_lock().unwrap();
+    fs::rename(c.intent(), &archive).unwrap();
+    assert_eq!(c.run(2)["rule"], "task_checkout_busy");
+    drop(owner);
+    assert_eq!(c.run(0)["body"]["result"], "prepared");
+    assert_eq!(fs::read_to_string(archive).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn changed_or_replaced_intent_prevents_dispatch_and_preserves_other_writes() {
+    for change in [
+        r#"mv "$INTENT" "$INTENT.old"; echo other > "$INTENT""#,
+        r#"echo other > "$INTENT""#,
+    ] {
+        let c = Case::new(false, false);
+        let hook =
+            format!(r#"if test "$2" = merge-tree && test "$5" != --stdin; then {change}; fi"#);
+        let out = interrupted(&c, &hook, 4);
+        assert_eq!(out["body"]["code"], "delivery_unconfirmed");
+        assert_eq!(out["body"]["rule"], "integration_intent_changed");
+        assert_eq!(fs::read(c.intent()).unwrap(), b"other\n");
+        assert!(!c.git_dir().join("MERGE_HEAD").exists());
+        assert_eq!(c.run(2)["rule"], "inspect_existing_integration_intent");
+    }
+}
+
+#[test]
+fn incomplete_intent_can_never_authorize_a_merge() {
+    let c = Case::new(false, false);
+    let request = c.command("operator", "prepare");
+    let mut cmd = Command::new("sh");
+    cmd.current_dir(&c.p.root)
+        .args(["-c", r#"umask 0777; exec "$@""#, "fixture"])
+        .arg(request.get_program())
+        .args(request.get_args());
+    for (key, value) in request.get_envs() {
+        if let Some(value) = value {
+            cmd.env(key, value);
+        } else {
+            cmd.env_remove(key);
+        }
+    }
+    let out = result(cmd.output().unwrap(), 4);
+    assert_eq!(out["body"]["code"], "delivery_unconfirmed");
+    assert_eq!(out["body"]["rule"], "integration_intent_not_saved");
+    assert_eq!(fs::metadata(c.intent()).unwrap().len(), 0);
+    assert!(!c.git_dir().join("MERGE_HEAD").exists());
+    assert_eq!(c.run(2)["rule"], "inspect_existing_integration_intent");
+}
+
+#[test]
+fn receipt_cannot_overwrite_another_owner_after_merge() {
+    let c = Case::new(false, false);
+    let hook = r#"if test "$2" = merge; then git "$@" || exit 1; mv "$INTENT" "$INTENT.old"; echo owner > "$INTENT"; exit 0; fi"#;
+    let out = interrupted(&c, hook, 4);
+    assert_eq!(out["body"]["code"], "delivery_unconfirmed");
+    assert_eq!(out["body"]["rule"], "integration_receipt_not_saved");
+    assert_eq!(fs::read(c.intent()).unwrap(), b"owner\n");
+    assert_eq!(git(&c.p.target, &["rev-parse", "MERGE_HEAD"]), c.base);
+    assert_eq!(c.run(2)["rule"], "existing_git_operation");
+}
+
+#[test]
+fn no_relative_git_lookup_in_task_content() {
+    let c = Case::new(false, false);
+    for path in [".:/usr/bin", "/usr/bin:", "bin:/usr/bin"] {
+        let out = result(
+            c.command("operator", "prepare")
+                .env("PATH", path)
+                .output()
+                .unwrap(),
+            2,
+        );
+        assert_eq!(out["rule"], "relative_git_search_path");
+        assert!(!c.intent().exists());
+    }
+}
+
+#[test]
+fn builtin_union_cannot_hide_a_conflict_even_without_filter_bindings() {
+    for attributes in [
+        "* merge=union\n",
+        "[attr]join merge=union\ntracked join\n",
+        "* merge=custom\n",
+    ] {
+        let c = Case::with_attributes(false, true, Some(attributes));
+        for mode in ["check", "prepare"] {
+            let refused = result(c.command("operator", mode).output().unwrap(), 2);
+            assert_eq!(refused["rule"], "unsupported_merge_attribute");
+            assert!(!c.intent().exists());
+            assert!(!c.git_dir().join("MERGE_HEAD").exists());
+            assert_eq!(fs::read(c.p.target.join("tracked")).unwrap(), b"task\n");
+        }
+    }
+    let c = Case::with_attributes(false, true, Some("* merge=text\n"));
+    assert_eq!(c.run(4)["body"]["result"], "conflicts");
+}
+
+#[test]
+fn incoming_or_external_union_is_ineligible_without_a_driver() {
+    for external in [false, true] {
+        let mut c = Case::new(false, true);
+        let rule = "tracked merge=union\n";
+        if external {
+            fs::write(c.p.root.join(".git/info/attributes"), rule).unwrap();
+        } else {
+            fs::write(c.p.root.join(".gitattributes"), rule).unwrap();
+            git(&c.p.root, &["add", "--", ".gitattributes"]);
+            git(&c.p.root, &["commit", "-m", "incoming policy"]);
+            c.base = git(&c.p.root, &["rev-parse", "HEAD"]);
+            git(
+                &c.p.root,
+                &["update-ref", "refs/remotes/origin/stable/v2", &c.base],
+            );
+        }
+        assert_eq!(c.run(2)["rule"], "unsupported_merge_attribute");
+        assert!(!c.intent().exists());
+        assert!(!c.git_dir().join("MERGE_HEAD").exists());
+    }
 }

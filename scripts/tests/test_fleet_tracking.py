@@ -161,7 +161,9 @@ def test_replica_release_uses_enrolled_directory(world, tmp_path, name):
     assert tracker.sync_replicas(latest)["changes"] == []
 
 
-def test_published_source_rejects_a_worktree_an_old_tip_or_local_changes(world, monkeypatch):
+def test_published_source_rejects_a_worktree_an_old_tip_or_local_changes(
+    world, monkeypatch
+):
     """Bind local Git to the configured, verified project without refreshing."""
     tracker, upstream, repo, pin = world
     revision = _git(repo, "rev-parse", "origin/main")

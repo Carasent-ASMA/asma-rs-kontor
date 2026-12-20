@@ -388,7 +388,9 @@ class Tracker:
         return result
 
     def published_source(
-        self, selected: Path, *,
+        self,
+        selected: Path,
+        *,
         verify_project: Callable[[Path, str], None] | None = None,
     ) -> tuple[Path, str]:
         """Verify the already selected release under selection_lock, without a fetch."""

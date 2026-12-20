@@ -2,10 +2,11 @@
 //! The owning workflow supplies the assigned task and freshly verified forge pins.
 //! Never infer a grant, publish, replay an uncertain write or discard a resolution.
 
-use std::fs::{self, File, OpenOptions};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use kontor_core::publication::CommitSha;
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use super::{Plan, Result, git, inspect, read, unconfirmed, verify_root};
 use crate::output::{self, ExitClass};
 
+mod intent;
 mod lfs;
 
 #[derive(PartialEq)]
@@ -25,6 +27,7 @@ struct Task {
     config: PathBuf,
     git_dir: PathBuf,
     identity: (u64, u64),
+    git_identity: (u64, u64),
     front_door: String,
     filters: Option<lfs::Proof>,
 }
@@ -130,11 +133,15 @@ fn verify_assignment(plan: &Plan, base: &str) -> Result<()> {
     if read(
         root,
         &["config", "--get-all", &format!("branch.{target}.remote")],
-    )? != "origin"
+    )
+    .map_err(|_| "ambiguous_task_upstream")?
+        != "origin"
         || read(
             root,
             &["config", "--get-all", &format!("branch.{target}.merge")],
-        )? != local
+        )
+        .map_err(|_| "ambiguous_task_upstream")?
+            != local
     {
         return Err("ambiguous_task_upstream");
     }
@@ -210,6 +217,7 @@ impl Task {
         {
             return Err("invalid_task_git_directory");
         }
+        let dir = fs::metadata(&git_dir).map_err(|_| "invalid_task_git_directory")?;
         if delegated {
             delegated_checkout(root, &git_dir)?;
         }
@@ -242,6 +250,7 @@ impl Task {
             config,
             git_dir,
             identity: (meta.dev(), meta.ino()),
+            git_identity: (dir.dev(), dir.ino()),
             front_door: front_door.to_owned(),
         })
     }
@@ -306,6 +315,9 @@ impl Task {
             || read(root, &["ls-files", "--stage", "-z"])?
                 .split_terminator('\0')
                 .any(|row| row.starts_with("160000 "))
+            || read(root, &["ls-tree", "-r", "-z", &self.plan.pin])?
+                .split_terminator('\0')
+                .any(|row| row.starts_with("160000 "))
             || read(root, &["ls-tree", "-r", "-z", &self.base])?
                 .split_terminator('\0')
                 .any(|row| row.starts_with("160000 "))
@@ -331,7 +343,22 @@ impl Task {
         }
         let ancestor = read(root, &["merge-base", "--all", &self.plan.pin, &self.base])?;
         CommitSha::parse(&ancestor).map_err(|_| "ambiguous_merge_base")?;
-        Ok(ancestor == self.base)
+        if ancestor == self.base {
+            return Ok(true);
+        }
+        // With empty stdin this checks the projection command without
+        // computing a merge or writing objects before durable intent.
+        if read(
+            root,
+            &["merge-tree", "--write-tree", "--no-messages", "--stdin"],
+        )
+        .as_deref()
+            != Ok("")
+        {
+            return Err("projection_unavailable");
+        }
+        verify_attributes(root, &[&self.plan.pin, &self.base, &ancestor])?;
+        Ok(false)
     }
 
     fn outcome(&self, result: &str) -> Value {
@@ -367,6 +394,7 @@ impl Task {
         if let Some(proof) = &self.filters {
             proof.verify_projection(&self.plan.target, tree)?;
         }
+        verify_attributes(&self.plan.target, &[tree])?;
         match out.status.code() {
             Some(0) => Ok(Some(tree.to_owned())),
             Some(1) => Ok(None),
@@ -433,7 +461,73 @@ impl Task {
     }
 }
 
+// Built-in merge=union needs no configured driver. Query Git's effective
+// attributes for all paths, including those present on just one side.
+fn verify_attributes(root: &Path, trees: &[&str]) -> Result<()> {
+    const INVALID: &str = "unsupported_merge_attribute";
+    let mut names = BTreeSet::new();
+    let mut sources = vec![None, Some("--cached".to_owned())];
+    let mut entries = vec![read(root, &["ls-files", "-z"])?];
+    for rev in trees {
+        sources.push(Some(format!("--source={rev}")));
+        entries.push(read(root, &["ls-tree", "-rz", "--name-only", rev])?);
+    }
+    for list in &entries {
+        names.extend(list.split_terminator('\0'));
+    }
+    let input = names
+        .iter()
+        .flat_map(|name| name.bytes().chain([0]))
+        .collect::<Vec<_>>();
+    for source in sources {
+        let mut child = git(root)
+            .arg("check-attr")
+            .args(source)
+            .args(["-z", "--stdin", "merge"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|_| INVALID)?;
+        let mut stdin = child.stdin.take().ok_or(INVALID)?;
+        // Drain stdout while feeding paths. Both can exceed a pipe buffer.
+        let data = &input;
+        let output = std::thread::scope(|s| -> Result<_> {
+            let writer = s.spawn(move || stdin.write_all(data));
+            let output = child.wait_with_output().map_err(|_| INVALID)?;
+            writer.join().map_err(|_| INVALID)?.map_err(|_| INVALID)?;
+            Ok(output)
+        })?;
+        if !output.status.success() || !output.stderr.is_empty() {
+            return Err(INVALID);
+        }
+        let mut fields = std::str::from_utf8(&output.stdout)
+            .map_err(|_| INVALID)?
+            .split('\0');
+        for name in &names {
+            if fields.next() != Some(*name)
+                || fields.next() != Some("merge")
+                || !matches!(
+                    fields.next(),
+                    Some("unspecified" | "set" | "unset" | "text" | "binary")
+                )
+            {
+                return Err(INVALID);
+            }
+        }
+        if fields.next() != Some("") || fields.next().is_some() {
+            return Err(INVALID);
+        }
+    }
+    Ok(())
+}
+
 fn prepare(args: &Value) -> Result<Value> {
+    if std::env::var_os("PATH")
+        .is_none_or(|p| std::env::split_paths(&p).any(|dir| !dir.is_absolute()))
+    {
+        return Err("relative_git_search_path");
+    }
     if std::env::vars_os().any(|(k, _)| {
         k.as_encoded_bytes().starts_with(b"GIT_CONFIG")
             || k.as_encoded_bytes().starts_with(b"GIT_ATTR_")
@@ -441,6 +535,18 @@ fn prepare(args: &Value) -> Result<Value> {
         return Err("transient_git_configuration");
     }
     let task = Task::load(args)?;
+    let directory = File::open(&task.git_dir).map_err(|_| "invalid_task_git_directory")?;
+    if task.front_door == "kontor" {
+        directory.try_lock().map_err(|_| "task_checkout_busy")?;
+    }
+    let meta = directory
+        .metadata()
+        .map_err(|_| "invalid_task_git_directory")?;
+    if (meta.dev(), meta.ino()) != task.git_identity
+        || meta.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err("invalid_task_git_directory");
+    }
     let current = task.check()?;
     // One attempt per assigned checkout and task head. A different base does
     // not clear an earlier uncertain write. An owner reconciles that first.
@@ -459,31 +565,32 @@ fn prepare(args: &Value) -> Result<Value> {
     if args["mode"] != "prepare" {
         return Err("invalid_integration_mode");
     }
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|_| "inspect_existing_integration_intent")?;
-    writeln!(file, "{}", task.outcome("pending"))
-        .and_then(|_| file.sync_all())
-        .and_then(|_| File::open(&task.git_dir)?.sync_all())
-        .map_err(|_| "integration_intent_not_saved")?;
-    let still_owned = |file: &File| {
-        file.metadata()
-            .and_then(|initial| {
-                fs::symlink_metadata(&path).map(|live| {
-                    live.is_file()
-                        && live.nlink() == 1
-                        && (initial.dev(), initial.ino()) == (live.dev(), live.ino())
-                })
-            })
-            .unwrap_or(false)
-    };
-    let projection = task.projection()?;
-    if task.check() != Ok(false) || Task::load(args).as_ref() != Ok(&task) || !still_owned(&file) {
-        return Err("integration_inputs_changed");
+    let mut intent = intent::Intent::create(&task, &directory, &path)?;
+    if !intent.save(&task.outcome("pending")) {
+        return Ok(unconfirmed("integration_intent_not_saved"));
     }
+    let projection = task.projection().and_then(|tree| {
+        if task.check() != Ok(false) || Task::load(args).as_ref() != Ok(&task) {
+            return Err("integration_inputs_changed");
+        }
+        Ok(tree)
+    });
+    let projection = match projection {
+        Ok(tree) if intent.owned() => tree,
+        Ok(_) => return Ok(unconfirmed("integration_intent_changed")),
+        Err(rule) => {
+            let mut refusal = task.outcome("not_started");
+            refusal["code"] = "invalid_request".into();
+            refusal["rule"] = rule.into();
+            refusal["intent_recorded"] = true.into();
+            refusal["action"] = "Merge did not start. Reconcile the recorded intent with the assigned owner before retrying.".into();
+            return Ok(if intent.save(&refusal) {
+                refusal
+            } else {
+                unconfirmed("integration_receipt_not_saved")
+            });
+        }
+    };
     let status = git(&task.plan.target)
         .args([
             "merge",
@@ -501,12 +608,7 @@ fn prepare(args: &Value) -> Result<Value> {
     let Ok(outcome) = task.readback(args, status, projection) else {
         return Ok(unconfirmed("integration_unconfirmed"));
     };
-    if task.recheck_boundary().is_err()
-        || !still_owned(&file)
-        || writeln!(file, "{}", outcome)
-            .and_then(|_| file.sync_all())
-            .is_err()
-    {
+    if task.recheck_boundary().is_err() || !intent.save(&outcome) {
         return Ok(unconfirmed("integration_receipt_not_saved"));
     }
     Ok(outcome)
@@ -516,14 +618,31 @@ pub(in crate::local) fn integrate(tool: &'static ToolSpec, args: &Value) -> Exit
     match prepare(args) {
         Ok(body) => output::emit(&Envelope {
             tool: tool.name.to_owned(),
-            status: if body["code"].is_null() { 200 } else { 409 },
+            status: match body["code"].as_str() {
+                None => 200,
+                Some("invalid_request") => 400,
+                _ => 409,
+            },
             body,
         }),
         Err(rule) => output::emit_local(
             tool.name,
             "invalid_request",
             rule,
-            "verify project writer, assignment, clean checkout, exact pins and any outstanding merge before proceeding",
+            match rule {
+                "task_checkout_dirty" => {
+                    "inspect git status --short --ignored in the assigned checkout and preserve local files"
+                }
+                "inspect_existing_integration_intent" => {
+                    "reconcile the existing private intent and any pending merge with the assigned owner"
+                }
+                "projection_unavailable" => {
+                    "verify Git support for merge-tree --write-tree --no-messages --stdin"
+                }
+                _ => {
+                    "verify project writer, assignment, clean checkout, exact pins and any outstanding merge before proceeding"
+                }
+            },
         ),
     }
 }

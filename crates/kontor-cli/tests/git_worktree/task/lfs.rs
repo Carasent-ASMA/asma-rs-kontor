@@ -34,7 +34,7 @@ fn setup(c: &Case) {
 
 fn isolate(c: &Case, cmd: &mut Command) {
     let root = &c.p.root;
-    let path = std::env::var_os("PATH").unwrap();
+    let path = super::fixture_path();
     let paths = std::iter::once(root.join("tools")).chain(std::env::split_paths(&path));
     cmd.env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("xdg"))
@@ -261,15 +261,14 @@ fn stale_controls_after_projection_do_not_start_merge_or_replay() {
         interrupt(
             &c,
             &format!(
-                r#"if test "$2" = merge-tree; then "$real" "$@" || exit 1; {change}; exit 0; fi"#
+                r#"if test "$2" = merge-tree && test "$5" != --stdin; then "$real" "$@" || exit 1; {change}; exit 0; fi"#
             ),
         );
-        assert_eq!(
-            run(&c, false, "prepare", 2)["rule"],
-            "integration_inputs_changed"
+        super::assert_not_started(
+            &c,
+            &run(&c, false, "prepare", 2),
+            "integration_inputs_changed",
         );
-        assert!(!c.git_dir().join("MERGE_HEAD").exists());
-        assert_eq!(fs::read_to_string(c.intent()).unwrap().lines().count(), 1);
         assert!(!c.p.target.join("new").exists());
     }
 }
@@ -419,12 +418,11 @@ fn late_ours_activation_cannot_reach_a_merge() {
     git(&c.p.target, &["config", "merge.ours.driver", "true"]);
     interrupt(
         &c,
-        r#"if test "$2" = merge-tree; then "$real" "$@"; code=$?; echo "* merge=ours" > "$HOME/.git/info/attributes"; exit $code; fi"#,
+        r#"if test "$2" = merge-tree && test "$5" != --stdin; then "$real" "$@"; code=$?; echo "* merge=ours" > "$HOME/.git/info/attributes"; exit $code; fi"#,
     );
-    assert_eq!(
-        run(&c, true, "prepare", 2)["rule"],
-        "integration_inputs_changed"
+    super::assert_not_started(
+        &c,
+        &run(&c, true, "prepare", 2),
+        "unsupported_merge_attribute",
     );
-    assert!(!c.git_dir().join("MERGE_HEAD").exists());
-    assert_eq!(fs::read_to_string(c.intent()).unwrap().lines().count(), 1);
 }

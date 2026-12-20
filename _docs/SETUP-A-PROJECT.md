@@ -824,12 +824,28 @@ kontor --tier operator git-task-integrate --mode check \
 ```
 
 Use the same catalog, module and CI policy options as the worktree preview.
+The pull request must target the project's configured base for that repository.
+A different release or epic base requires its own supported integration path.
 An existing named placement may specify its full `--key-slug exm-42-retry`.
 The exact task checkout must be a registered linked worktree with the
-selected common directory and matching upstream. A clean checkout includes
-no ignored or untracked files. Gitlinks, sparse or hidden index entries,
-unqualified drivers or filters, and recorded resolution reuse
-stop preparation. Leave drivers, hooks and settings intact.
+selected common directory and matching upstream. Both writers take the
+same nonblocking exclusive lock on its Git directory. This coordinates
+cooperating processes. Retain one owner and prevent concurrent changes to
+Git settings, hooks, tools and files through the entire operation.
+
+Use trusted tools on an absolute search path. Verify Git supports
+`merge-tree --write-tree --no-messages --stdin` and `check-attr --source`.
+The empty projection probe writes no merge objects. Gitlinks, sparse or
+hidden entries, recorded resolution reuse and unqualified drivers or filters
+stop preparation. Check the assigned directory with
+`git --no-optional-locks status --short --ignored` locally if refused as dirty.
+Preserve local, untracked and ignored files. Never clean them to force a pass.
+Leave drivers, hooks and settings intact.
+
+Kontor checks effective merge attributes in the checkout, index, task,
+configured base, merge base and projected result. Only unspecified, set,
+unset, text and binary are supported. Even Git's built-in `merge=union`
+can combine conflicting lines without recording a conflict.
 
 The only filter exception is a single standard Git LFS configuration
 with the exact clean, smudge, process and required settings. Both command
@@ -849,20 +865,44 @@ macros. A conflict still requires explicit resolution. The operator
 must never turn on the driver to clear it.
 
 `check` reports `current` or `eligible` without starting a merge. For an
-authorized attempt repeat the same command with `--mode prepare`. It records a
-private intent in the worktree's Git directory, rechecks the assignment and
-leaves the merge uncommitted. Inspect `prepared` or the paths reported with
-`conflicts` (exit 4). Preserve existing resolutions. The owner verifies the
-pending parent, resolves conflicts, checks the staged tree and uses the
-project's separate checkpoint procedure. Read back both parents, rerun
-verification and obtain independent review on the new head.
+authorized attempt repeat the same command with `--mode prepare`. Kontor records
+intent, rechecks the assignment and leaves any merge uncommitted. Read
+`body.code` and `body.result` together. Exit status alone is insufficient.
 
-After interruption, changed inputs, `delivery_unconfirmed` or rollback,
-reconcile the intent, checkout, index, head and pending merge with the same
-owner. The operation never aborts, resets or retries a recorded attempt.
-Preserve the work and evidence before any separately authorized recovery.
-Revert adoption through the owning project configuration only after
-reconciling outstanding attempts.
+| Response | Owner action |
+| --- | --- |
+| Success with `prepared` | Verify the pending parent and staged tree. |
+| Exit 4, status 409, `revision_conflict` with `conflicts` | Inspect the reported paths, preserve prior edits and resolve conflicts explicitly. |
+| Exit 4, status 409, `delivery_unconfirmed`, or a lost or malformed response | Stop further writes. Reconcile the actual checkout, index, refs and private record before deciding what happened. |
+| Exit 2, status 400, `invalid_request` with `not_started` and `intent_recorded: true` | No merge started. Reconcile the recorded attempt below. Projection may already have written Git objects. |
+| Exit 2 with a top-level `rule` | Inspect the admission failure. An existing intent or merge may belong to an earlier attempt. |
+
+After resolving any conflicts, use the project's separate checkpoint
+procedure. Read back both parents, rerun verification and obtain independent
+review on the new head.
+
+#### Reconcile a recorded task integration
+
+The private file is `<absolute Git directory>/kontor-integrate-<task head>`.
+Find the linked checkout's directory with `git rev-parse --absolute-git-dir`.
+The first JSON line is `pending`. A second complete line records `prepared`,
+`conflicts` or `not_started`. A missing, partial, replaced or inconsistent
+record after an attempted write is unresolved. A single pending line can
+mean that Git already ran. Never infer a safe retry from an empty index,
+a process exit, a timeout or a separate abort.
+
+Only the assigned owner with recovery authority can release a proven
+`not_started` refusal. Stop competing writers and hold the same exclusive
+Git directory lock. Verify the two records agree on assignment, checkout,
+configuration and both pins. Confirm no merge or other operation is active,
+the original head and clean index are intact, and no work was displaced.
+Preserve the private file by moving it under a fresh unique archive name
+in the same directory without replacing any file. Release the lock.
+Correct the refusal, obtain fresh forge pins and run `check` again before
+a new authorized preparation. If any evidence is missing, retain the
+original file and reconcile with the owning workflow. Kontor never
+automatically clears, aborts, resets or repeats a recorded attempt.
+Revert adoption only after reconciling outstanding attempts.
 
 ### 7.4 JSON-to-YAML migration and credential references
 
