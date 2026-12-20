@@ -8,6 +8,9 @@ use std::process::{Command, Output};
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[path = "git_worktree/task.rs"]
+mod task;
+
 const CONFIG: &str = "schema_version: 1
 project:
   key: ICE

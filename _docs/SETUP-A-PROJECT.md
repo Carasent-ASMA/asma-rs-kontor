@@ -787,6 +787,83 @@ existing branch or incomplete write is never reset or taken over. On
 `delivery_unconfirmed`, inspect the existing work, Git registration and
 hook result before taking further action. Preserve the intent as evidence.
 
+#### Prepare a task branch for review against a changed base
+
+Keep the selected configuration, project root and catalog under the
+project owner's control. Never substitute a configuration supplied by
+the task branch or switch writers to work around a refusal.
+
+A project using Kontor directly sets `project.cli.command` to `kontor`
+and lists `git-task-integrate` in `project.cli.verbs`. A project retaining
+its current CLI can delegate this single operation by keeping its command
+and `git` verb and setting `project.cli.operations.git-task-integrate` to
+`kontor`. Use that project's command for all delegated calls. Its adapter
+checks the selected published configuration and project admission, then
+holds the exclusive lock on the assigned worktree's Git directory. It
+runs Kontor from that checkout with the locked directory descriptor as
+standard input. The checkout and directory must belong to the operator.
+This cooperative lock protects against concurrent adapter invocations.
+An authorized local account can recreate the same descriptor, so the lock
+cannot establish a trusted automation identity or a permission grant.
+
+The assigned operator first verifies the task binding, sole writer,
+open pull request, repository, exact branch names, head and current base
+tip with the owning workflow. Honor all holds. Refresh the remote-tracking
+refs through the supported project procedure. Supply both full commit IDs
+and the exact pull request base name. This command cannot verify tracker
+ownership, contact the forge or grant publication authority.
+
+For projects using Kontor directly, check a candidate with the following
+command.
+
+```sh
+kontor --tier operator git-task-integrate --mode check \
+  --config-dir "$CONFIG" --project-root "$PROJECT" --ticket EXM-42 \
+  --target-branch fix/EXM-42-retry --expected-head "$TASK_HEAD" \
+  --base-branch "$BASE_BRANCH" --base-commit "$BASE_TIP"
+```
+
+Use the same catalog, module and CI policy options as the worktree preview.
+An existing named placement may specify its full `--key-slug exm-42-retry`.
+The exact task checkout must be a registered linked worktree with the
+selected common directory and matching upstream. A clean checkout includes
+no ignored or untracked files. Gitlinks, sparse or hidden index entries,
+unqualified drivers or filters, and recorded resolution reuse
+stop preparation. Leave drivers, hooks and settings intact.
+
+The only filter exception is a single standard Git LFS configuration
+with the exact clean, smudge, process and required settings. Both command
+paths must independently establish that no filter can run. This requires
+one merge base and an identical, regular, filter-free set of attribute
+files in both inputs, the base, the index and the projected merge.
+Kontor also checks the checkout, including ignored files, and Git's
+repository, global and system attribute sources. A missing capability,
+ambiguous file or changed observation stops the operation. A change after
+the merge leaves it unconfirmed for the owner to inspect.
+
+With those exact dormant LFS bindings, one literal
+`merge.ours.driver=true` may also remain configured if there are no other
+`merge.*` settings and the same proof excludes every merge attribute and
+the built-in binary macro. This includes default rules and attribute
+macros. A conflict still requires explicit resolution. The operator
+must never turn on the driver to clear it.
+
+`check` reports `current` or `eligible` without starting a merge. For an
+authorized attempt repeat the same command with `--mode prepare`. It records a
+private intent in the worktree's Git directory, rechecks the assignment and
+leaves the merge uncommitted. Inspect `prepared` or the paths reported with
+`conflicts` (exit 4). Preserve existing resolutions. The owner verifies the
+pending parent, resolves conflicts, checks the staged tree and uses the
+project's separate checkpoint procedure. Read back both parents, rerun
+verification and obtain independent review on the new head.
+
+After interruption, changed inputs, `delivery_unconfirmed` or rollback,
+reconcile the intent, checkout, index, head and pending merge with the same
+owner. The operation never aborts, resets or retries a recorded attempt.
+Preserve the work and evidence before any separately authorized recovery.
+Revert adoption through the owning project configuration only after
+reconciling outstanding attempts.
+
 ### 7.4 JSON-to-YAML migration and credential references
 
 Authored configuration is YAML only. Where a runtime or external tool requires

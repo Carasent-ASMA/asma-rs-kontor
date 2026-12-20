@@ -171,13 +171,26 @@ fn preview(args: &Value, rules: &ProjectBranchRules, body: &Value) -> Result<Val
     }
     let ticket = TrackerKey::parse(args["ticket"].as_str().ok_or("missing ticket")?)
         .map_err(|r| r.rule())?;
-    let kind = BranchType::parse(args["branch_type"].as_str().ok_or("missing branch_type")?)
-        .map_err(|_| "invalid branch_type")?;
-    let summary = args["summary"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
-        .ok_or("invalid summary")?;
-    let branch = BranchName::derive(kind, &ticket, summary);
+    let (branch, subject) = if let Some(text) = args["target_branch"].as_str() {
+        // An existing task branch is already named. Never synthesize a
+        // checkpoint subject or truncate a slug to make it match the ticket.
+        let branch = BranchName::parse(text).map_err(|r| r.rule())?;
+        if branch.key() != Some(&ticket) || branch.branch_type() == BranchType::Releases {
+            return Err("task_branch_mismatch");
+        }
+        (branch, None)
+    } else {
+        let kind = BranchType::parse(args["branch_type"].as_str().ok_or("missing branch_type")?)
+            .map_err(|_| "invalid branch_type")?;
+        let summary = args["summary"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control))
+            .ok_or("invalid summary")?;
+        (
+            BranchName::derive(kind, &ticket, summary),
+            Some(format!("{ticket} {summary}")),
+        )
+    };
     rules.ensure_branch(&branch).map_err(|r| r.rule())?;
     let root = body["repository_root_alias"].as_str();
     let name = args["module"].as_str().or(root).ok_or("select a module")?;
@@ -195,13 +208,24 @@ fn preview(args: &Value, rules: &ProjectBranchRules, body: &Value) -> Result<Val
     if base == branch.as_str() || body["base_branch"] == branch.as_str() {
         return Err("protected_branch");
     }
+    let mut key = ticket.as_str().to_ascii_lowercase();
+    if let Some(placement) = args["key_slug"].as_str() {
+        if !placement.strip_prefix(&format!("{key}-")).is_some_and(|s| {
+            s.split('-').all(|p| {
+                !p.is_empty()
+                    && p.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+        }) {
+            return Err("invalid_task_placement");
+        }
+        key = placement.to_owned();
+    }
     let worktree = body["worktree_layout"]
         .as_str()
         .ok_or("missing worktree layout")?
-        .replace("<key-slug>", &ticket.as_str().to_ascii_lowercase())
+        .replace("<key-slug>", &key)
         .replace("<module>", checkout);
-    Ok(
-        json!({"branch":branch.as_str(),"commit_subject":format!("{ticket} {summary}"),
-        "base_branch":base,"worktree":worktree,"module":name,"tracker_verified":false}),
-    )
+    Ok(json!({"branch":branch.as_str(),"commit_subject":subject,
+        "base_branch":base,"worktree":worktree,"module":name,"tracker_verified":false}))
 }
