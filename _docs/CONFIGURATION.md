@@ -2777,8 +2777,13 @@ Terminate the initiating caller to cancel, or place `STOP` in the private
 project state directory to withhold subsequent guarded effects. A stop
 cannot undo an operation already released. An expired window, changed
 input, cancellation or the loss of the caller grants no successor rights.
-Use a separate `dispatch --observe` invocation with the original files for
-readback. Keep the compatible pack available through settlement. The
+A `held` receipt can follow an accepted turn, including when the window
+expires. Before taking any further action, use `dispatch --observe`
+with the original files and check the native timeline. Preserve the
+reservation, session and checkout until the owner verifies the outcome.
+Never retry from the receipt alone.
+
+Keep the compatible pack available through settlement. The
 invocation key is never stored, so neither restarting this command nor
 rolling back the pack transfers an outstanding assignment.
 

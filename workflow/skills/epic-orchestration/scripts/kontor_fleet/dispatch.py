@@ -744,7 +744,8 @@ def _supervise(
             # the full reservation, revision, slot and lease in one transaction.
             with guidance._history(project, wait=False) as db:
                 _check_pending(db, goal, state["slot"], state)
-                authorize(lease_only=True)
+                if "initiator" in state:
+                    authorize(lease_only=True)
                 require(previous[-1] is record, "Continuation changed.")
                 previous.pop()
                 state.update(phase="accepted", revision=state["revision"] + 1)
@@ -769,26 +770,21 @@ def _supervise(
                 _release_guarded(project, goal, state, authorize)
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
-            if "initiator" in state:
-                try:
-                    confirm()
-                except Exception:
-                    withdraw()
-                    raise
-                reserved = True
-                return confirm  # Recheck cancellation after the final native read.
+            try:
+                confirm()
+            except Exception:
+                withdraw()
+                raise
             reserved = True
+            return confirm  # Recheck cancellation after the final native read.
 
         pending_until = None
         outcome = None
         try:
-            if switching and "initiator" in state:
+            if switching:
                 outcome = continuation.native_switch(
                     attempt, place, title, record, "switch", reserve=reserve
                 )
-            elif switching:
-                reserve()
-                continuation.native_switch(attempt, place, title, record, "switch")
             else:
                 outcome = continuation.native_resume(attempt, place, title, record, reserve=reserve)
         except (OSError, ValueError, KeyError, TypeError):
@@ -799,11 +795,7 @@ def _supervise(
             # The qualified client explicitly refused before invoking
             # transport. EOF, timeout or missing input never reach here.
             require(reserved and previous[-1] is record, "Unexpected native refusal.")
-            if "initiator" in state:
-                withdraw()
-            else:
-                previous.pop()
-                _save(project, goal, state, "accepted")
+            withdraw()
             return {**state, "status": "held", "reason": "changed_before_send"}
         attempt = _effective(state)
         info, rows = _inspect(place, attempt, labels, title, owner)
@@ -1038,7 +1030,8 @@ def _release_guarded(project, goal, state, authorize):
     check_owner = authorize()
     with guidance._history(project, wait=False) as db:
         _check_pending(db, goal, state["slot"], state)
-        check_owner()
+        if "initiator" in state:
+            check_owner()
 
 
 def _check_watch(db, goal, watch):
@@ -1172,7 +1165,7 @@ def _dispatch(
             if state.get("phase") in ("sending", "accepted", "checking", "resuming"):
                 with guidance._history(project, wait=False) as db:
                     _check_watch(db, goal, watch)
-        if state.get("phase") == "checking":
+        if state.get("phase") in ("checking", "resuming"):
             check_inputs()
         return check_owner
 

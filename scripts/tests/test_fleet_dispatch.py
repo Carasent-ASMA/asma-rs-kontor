@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1253,8 +1254,16 @@ class NativeRecovery(unittest.TestCase):
         self.unproven = False
         self.failed = False
 
-        def native(attempt, operation):
+        def native(attempt, operation, *, reserve=None):
             step = operation["step"]
+            if reserve is not None:
+                self.assertEqual(step, "switch")
+                confirm = reserve()
+                if confirm is not None:
+                    try:
+                        confirm()
+                    except ValueError:
+                        return {"withheld": True}
             self.calls.append(step)
             intent = dict.fromkeys(
                 ("history", "composed", "sourceSession", "server", "summary", "blocks"), DIGEST
@@ -1347,12 +1356,12 @@ class NativeRecovery(unittest.TestCase):
         original = d.continuation.native_switch
         plans = []
 
-        def flaky(*args):
+        def flaky(*args, **kwargs):
             if args[-1] == "plan":
                 plans.append(args[-2]["switch"]["id"])
                 if len(plans) == 1:
                     raise ValueError("provider metadata unavailable")
-            return original(*args)
+            return original(*args, **kwargs)
 
         with patch.object(d.continuation, "native_switch", flaky):
             result = self.deliver(supervise=True)
@@ -1418,6 +1427,46 @@ class NativeRecovery(unittest.TestCase):
         self.grant = DIGEST
         self.assertEqual(self.scan()[0]["status"], "reply_observed")
         self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_final_switch_revoked_grant_after_reservation_prevents_transport(self):
+        with patch.object(self, "deliver", partial(self.deliver, require_watch=True)):
+            self.start()
+        save = d._save
+
+        def stop(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "resuming":
+                self.grant = None
+
+        with patch.object(d, "_save", stop):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertIsNone(self.grant)
+        self.assertNotIn("switch", self.calls)
+        saved = d._read_state(self.project, GOAL)
+        self.assertEqual(saved["phase"], "accepted")
+        self.assertEqual(saved["recovery"]["attempts"], [])
+        self.grant = DIGEST
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_final_switch_settlement_prevents_transport(self):
+        self.start()
+        save = d._save
+
+        def settle(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "resuming":
+                with d.guidance._history(self.project) as db:
+                    db.execute("INSERT INTO pins VALUES ('pin','test',?,'',0,'','','')", (GOAL,))
+                    db.execute("INSERT INTO results VALUES (1,'pin','intervention','a','b','c')")
+
+        with patch.object(d, "_save", settle):
+            results = self.scan()
+        self.assertEqual(results[0]["status"], "held")
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(self.scan(), [])
 
     def test_watcher_rechecks_original_assignment_after_the_last_handoff(self):
         self.start()
