@@ -673,3 +673,50 @@ def test_grant_never_moves_between_native_projects(world, installed, before, aft
     latest = publish(world, native=after)
     assert job.registration(latest, BINDING) is None
     assert job.registration(initial, BINDING, retained=True) is None
+
+
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
+@pytest.mark.parametrize("replaced", [False, True])
+def test_only_the_original_watcher_can_retire_settled_work(installed, interrupted, replaced):
+    job, _ = installed
+    if replaced:
+        folder = job.standing().folder
+        (folder / "DIRECT-SUPERVISION.json").rename(folder / "previous.json")
+        authorize(installed)
+
+    with guidance._history(interrupted.project) as db:
+        db.execute("INSERT INTO pins VALUES ('pin','test',?,'',0,'','','')", (delivery.GOAL,))
+        db.execute("INSERT INTO results VALUES (1,'pin','intervention','a','b','c')")
+        before = db.execute("SELECT rowid,goal,request FROM supervised").fetchall()
+        assert len(before) == 1
+
+    expected = [dict(goal_id=delivery.GOAL, status="held")] if replaced else []
+    outcome = job.tick()
+    with guidance._history(interrupted.project) as db:
+        remaining = db.execute("SELECT rowid,goal,request FROM supervised").fetchall()
+        assert remaining == (before if replaced else [])
+    assert outcome == expected
+    assert interrupted.calls == []
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_mismatched_watch_never_rotates_or_retires_work(installed, interrupted, settled):
+    job, _ = installed
+    with guidance._history(interrupted.project) as db:
+        request = json.loads(db.execute("SELECT request FROM supervised").fetchone()[0])
+        # The stored route disagrees with the original reservation, even though
+        # it still names a valid grant. A second job makes rotation observable.
+        request["excluded"].append("other")
+        db.execute("UPDATE supervised SET request=?", (json.dumps(request),))
+        supervision.register(db, "another", dict(request, goal_id="another", grant="a" * 64))
+        if settled:
+            db.execute("INSERT INTO pins VALUES ('pin','test',?,'',0,'','','')", (delivery.GOAL,))
+            db.execute("INSERT INTO results VALUES (1,'pin','intervention','a','b','c')")
+        query = "SELECT rowid,goal,request FROM supervised ORDER BY rowid"
+        before = db.execute(query).fetchall()
+
+    outcomes = job.tick()
+    with guidance._history(interrupted.project) as db:
+        assert db.execute(query).fetchall() == before
+    assert outcomes == [dict(goal_id=g, status="held") for g in (delivery.GOAL, "another")]
+    assert interrupted.calls == []
