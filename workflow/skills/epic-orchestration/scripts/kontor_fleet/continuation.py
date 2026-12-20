@@ -795,6 +795,15 @@ try {
         rows.some(e=>e!==accepted && e.item.messageId===input.messageId ||
                      e!==tail && e.item.messageId===last.messageId ||
                      e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
+    // A live foreground reply can contain a previously failed shell check.
+    // Verify the exact CLI tool sequence and never pair overlapping attempts.
+    const rechecked=operation.rechecked;
+    if (rechecked) {
+      const calls=segment.filter(e=>e.item.type==="tool_call");
+      if (operation.reviewId || operation.commit || operation.through || operation.following ||
+          pluginHash(calls.map(e=>e.item))!==rechecked ||
+          calls.some((e,i)=>i && e.seqStart<=calls[i-1].seqEnd)) throw Error();
+    }
     const spans=[];
     for (const e of segment) {
       const item=e.item, ranges=e.sourceSeqRanges;
@@ -804,7 +813,8 @@ try {
           (e!==tail && e.seqEnd>=tail.seqStart) ||
           (e!==accepted && e.seqStart<=accepted.seqEnd) ||
           (e!==accepted && !["assistant_message","reasoning","tool_call","todo"].includes(item.type)) ||
-          (item.type==="tool_call" && item.status!=="completed"))
+          (item.type==="tool_call" && item.status!=="completed" &&
+            !(rechecked && item.status==="failed")))
         throw Error();
       for (const range of ranges) spans.push(range);
     }

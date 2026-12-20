@@ -792,7 +792,11 @@ def _supervise(
                 receipt.update(status="interrupted")
         if receipt["status"] == "reply_candidate":
             try:
-                proof = reply.proof(state, attempt, place, title, labels, rows, terminal=terminal)
+                requested = continuation.checkpoint(fields, rows[-1])
+                proof = reply.proof(
+                    state, attempt, place, title, labels, rows, terminal=terminal,
+                    guarded_final=guarded and not requested,
+                )
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
                 if checkpoint is not None:
                     require(
@@ -806,7 +810,7 @@ def _supervise(
                     )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 return {**receipt, "status": "history_unconfirmed"}
-            if continuation.checkpoint(fields, rows[-1]):
+            if requested:
                 receipt.update(status="checkpoint")
             else:
                 receipt.update(status="reply_observed")

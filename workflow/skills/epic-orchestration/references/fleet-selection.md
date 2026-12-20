@@ -168,6 +168,14 @@ invocation may observe the result but cannot resume that caller's work.
 This mode neither enrolls a watcher nor transfers authority to another
 owner. Keep verification separate from the dispatch receipt.
 
+For a live guarded reply on the original session, a shell command that
+exited with code 1 can be matched to a later successful run of the exact
+command in the same turn and checkout. Each failure needs its own later
+success. The CLI and native timeline must agree on the ordered calls.
+Kontor never runs a command from that history. The live completion event
+and independent outcome verification are still required. This observation
+does not authorize another message, a checkpoint or review acceptance.
+
 Observation opens the SQLite ledger in read-only mode and respects
 active writer locks. The workflow uses SQLite's default journal mode.
 If another tool has converted a dormant ledger to write-ahead logging,
