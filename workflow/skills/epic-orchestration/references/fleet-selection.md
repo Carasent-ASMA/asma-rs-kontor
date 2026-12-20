@@ -293,6 +293,12 @@ reconciliation. No ledger entry reopens a withdrawn watch. These calls
 require an integrated owner and a compatible reader. Ordinary dispatch
 does not infer review status from a role or an advisory outcome.
 
+The first bound reservation also protects that project’s local history
+against older writers. A legacy client cannot settle a bound assignment,
+expire its pending watch or reuse its checkout before disposition. Use a
+compatible reader and writer to reconcile pending reviews before rolling
+back. Leave the history intact. These checks do not enroll older goals.
+
 ### Interrupted and unanswered reviews
 
 The deadline limits new sends. Under the original live grant, the watcher

@@ -393,7 +393,7 @@ class Checkpoint:
                         and db.execute("SELECT 1 FROM supervised WHERE goal=?", (goal,)).fetchone()
                     ):
                         reply._registered(db, goal, state["recovery"]["watch"])
-                        db.execute("DELETE FROM supervised WHERE goal=?", (goal,))
+                        supervision.withdraw(db, goal)
                     new = dict(
                         state,
                         phase="superseded",
@@ -507,9 +507,10 @@ class Checkpoint:
             if not acquired:
                 raise ValueError("The original review is still supervised.")
             state = dispatch._read_state(project, goal, observe=True)
-            binding = state["review_binding"]
+            binding = state.get("review_binding")
             if (
-                not state.get("review_required")
+                not binding
+                or not state.get("review_required")
                 or not state.get("reply_proof")
                 or reply._canonical(self.owner) != binding["owner_sha256"]
             ):

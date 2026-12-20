@@ -170,6 +170,8 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
             )
         if phase == "sending" and watch:
             supervision.register(db, goal, watch)
+            if "review_binding" in state:
+                supervision.protect_review(db)
         elif phase == "sending" and "review_binding" in state:
             # The acknowledgment must join the original reservation without
             # recreating a watch withdrawn during the transport call.
@@ -177,10 +179,7 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
         if phase == "placing" and watch:
             # Undo only the enrollment made by this unissued reservation.
             require(
-                db.execute(
-                    "DELETE FROM supervised WHERE goal=? AND request=?",
-                    (goal, json.dumps(watch)),
-                ).rowcount == 1,
+                supervision.withdraw(db, goal, expected=watch) == 1,
                 "Supervision reservation changed.",
             )
         if phase in {"checking", "resuming"} or (phase == "sending" and "slot" in state):

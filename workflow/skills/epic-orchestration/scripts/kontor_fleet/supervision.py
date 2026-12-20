@@ -66,6 +66,40 @@ def register(db, goal, request):
     db.execute("INSERT INTO supervised VALUES (?,?)", (goal, json.dumps(request)))
 
 
+def protect_review(db):
+    """Fence older writers in the same transaction as the first bound reservation."""
+    # Do not use executescript here. It commits an open reservation.
+    db.execute("""CREATE TABLE IF NOT EXISTS review_writes (
+        goal TEXT PRIMARY KEY, effect TEXT NOT NULL)""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS bound_result BEFORE INSERT ON results
+        WHEN EXISTS (SELECT 1 FROM pins JOIN dispatch ON goal=goal_id
+                     WHERE assignment_id=NEW.assignment_id
+                     AND json_type(body,'$.review_binding') IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM review_writes
+                                     WHERE goal=goal_id AND effect='result'))
+        BEGIN SELECT RAISE(ABORT,'Review requires checked settlement'); END""")
+    pending = """SELECT 1 FROM dispatch WHERE goal=OLD.goal
+        AND json_type(body,'$.review_binding') IS NOT NULL
+        AND json_type(body,'$.review_disposition') IS NULL
+        AND json_type(body,'$.review_supersession') IS NULL"""
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS bound_slot BEFORE DELETE ON slots
+        WHEN EXISTS ({pending})
+        BEGIN SELECT RAISE(ABORT,'Pending review holds checkout'); END""")
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS bound_watch BEFORE DELETE ON supervised
+        WHEN EXISTS ({pending}) AND NOT EXISTS (
+            SELECT 1 FROM review_writes WHERE goal=OLD.goal AND effect='withdraw')
+        BEGIN SELECT RAISE(ABORT,'Pending review requires explicit withdrawal'); END""")
+
+
+def withdraw(db, goal, *, expected=None):
+    with guidance._review_write(db, goal, "withdraw"):
+        if expected is None:
+            return db.execute("DELETE FROM supervised WHERE goal=?", (goal,)).rowcount
+        return db.execute(
+            "DELETE FROM supervised WHERE goal=? AND request=?", (goal, json.dumps(expected))
+        ).rowcount
+
+
 def pending_review(db, goal):
     """A guidance outcome cannot dispose of a separately bound formal review."""
     if not db.execute(
@@ -107,7 +141,7 @@ def retire(project, goal, *, interrupted=None):
                     (state["revision"], json.dumps(state, sort_keys=True), goal),
                 )
                 return
-            db.execute("DELETE FROM supervised WHERE goal=?", (goal,))
+            withdraw(db, goal)
 
 
 def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):

@@ -1,6 +1,7 @@
 """A supervised assignment, the actual SDK bridge and disposable native pages."""
 
 import json
+import sqlite3
 import unittest
 from copy import deepcopy
 from unittest.mock import patch
@@ -1156,6 +1157,53 @@ class ReviewFixture(unittest.TestCase):
 
 
 class BoundReview(ReviewFixture):
+    def test_interrupted_withdrawal_leaves_no_legacy_write_permission(self):
+        with self.assertRaises(KeyboardInterrupt), d.guidance._history(self.project) as db:
+            self.assertEqual(d.supervision.withdraw(db, self.goal), 1)
+            raise KeyboardInterrupt
+        self.assertTrue(watcher.pending(self.project))
+        with d.guidance._history(self.project) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM review_writes").fetchone())
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("DELETE FROM supervised WHERE goal=?", (self.goal,))
+            db.execute("INSERT INTO supervised VALUES ('ordinary','{}')")
+            db.execute("INSERT INTO slots VALUES ('unrelated','ordinary')")
+            self.assertEqual(db.execute("DELETE FROM supervised WHERE goal='ordinary'").rowcount, 1)
+            self.assertEqual(db.execute("DELETE FROM slots WHERE goal='ordinary'").rowcount, 1)
+
+    def test_legacy_result_cannot_preempt_bound_reply(self):
+        with d.guidance._history(self.project) as db:
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO results(assignment_id) VALUES (?)", (self.identity,))
+            db.execute("INSERT INTO pins(assignment_id,goal_id) VALUES ('other','other')")
+            db.execute("INSERT INTO results(assignment_id) VALUES ('other')")
+        self.observe()
+        self.assertTrue(self.outcome())
+
+    def test_legacy_expiry_cannot_delete_pending_watch(self):
+        with d.guidance._history(self.project) as db:
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("DELETE FROM supervised WHERE goal=?", (self.goal,))
+        self.observe()
+        self.assertTrue(self.outcome())
+        with d.guidance._history(self.project) as db:
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("DELETE FROM supervised WHERE goal=?", (self.goal,))
+        d.supervision.retire(self.project, self.goal)
+        self.assertFalse(watcher.pending(self.project))
+
+    def test_legacy_slot_cleanup_waits_for_formal_disposition(self):
+        self.observe()
+        self.assertTrue(self.outcome())
+        with d.guidance._history(self.project) as db:
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("DELETE FROM slots WHERE slot=?", (self.slot,))
+        self.assertTrue(self.confirm(self.disposition(self.receive()))["recorded"])
+        with d.guidance._history(self.project) as db:
+            self.assertEqual(db.execute("DELETE FROM slots WHERE slot=?", (self.slot,)).rowcount, 1)
+        self.assertEqual(self.seat.scan(), [])
+        self.assertFalse(watcher.pending(self.project))
+
     def test_late_committed_reply_can_be_received_without_extending_the_send_window(self):
         self.seat.committed()
         from datetime import datetime as clock, timezone
