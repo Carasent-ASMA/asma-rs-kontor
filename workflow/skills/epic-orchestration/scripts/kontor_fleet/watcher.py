@@ -382,10 +382,15 @@ class Watcher:
         grant = authorized()
         if any(grant.get(k) != v for k, v in self._source(pin).items()):
             raise ValueError("Direct supervision project changed.")
+
+        def active_digest() -> str:
+            authorized()
+            return digest
+
         return supervision.sweep(
             pin,
             check_handoff,
-            authorized,
+            active_digest,
             watch_grant=partial(self.registration, retained=True),
             review_target=self.review_target,
         )

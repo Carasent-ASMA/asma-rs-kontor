@@ -163,15 +163,36 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         try:
             request = json.loads(raw)
             pin = Path(request["config"])
-            check_authority()
             with owner(project, goal) as acquired:
                 if not acquired:
                     continue
-                with guidance._history(project) as db:
+
+                # The live supervisor checks its delegation on every call.
+                # Adapters without a digest must validate the retained binding.
+                grant = check_authority()
+                if grant is None:
+                    grant = (watch_grant or registration)(pin, request["binding"])
+                if not grant or request["grant"] != grant:
+                    raise ValueError("Watch enrollment changed.")
+                # Defer a busy ledger to the next scan instead of using a stale check.
+                with guidance._history(project, wait=False) as db:
                     if not db.execute(
                         "SELECT 1 FROM supervised WHERE goal=? AND request=?", (goal, raw)
                     ).fetchone():
                         continue
+                    row = db.execute(
+                        "SELECT revision,body FROM dispatch WHERE goal=?", (goal,)
+                    ).fetchone()
+                    if not row:
+                        raise ValueError("Missing watch reservation.")
+                    state = json.loads(row[1])
+                    recovery = state.get("recovery") or {}
+                    if (
+                        request["goal_id"] != goal
+                        or state["revision"] != row[0]
+                        or recovery.get("watch") != guidance._hash(request)
+                    ):
+                        raise ValueError("Changed direct watch.")
                     # Keep later work reachable when a slow native read consumes a scan.
                     if len(jobs) > 1:
                         db.execute(
@@ -186,17 +207,15 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     if done and not pending_review(db, goal):
                         db.execute("DELETE FROM supervised WHERE goal=? AND request=?", (goal, raw))
                         continue
-                state = dispatch._read_state(project, goal)
                 if "supersession_intent" in state:
                     results.append({"goal_id": goal, "status": "owner_reconciliation"})
                     continue
-                recovery = state.get("recovery") or {}
                 if state.get("phase") not in (
                     "sending",
                     "accepted",
                     "checking",
                     "resuming",
-                ) or recovery.get("watch") != guidance._hash(request):
+                ):
                     raise ValueError("Changed direct watch.")
 
                 def verify():
