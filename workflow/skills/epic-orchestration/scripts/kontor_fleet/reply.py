@@ -55,7 +55,7 @@ def wait(state, attempt, labels, rows, seconds, place=None, title=None, *, reche
             window = continuation.SWITCH_WAIT
         operation = dict(
             step="terminal",
-            labels=labels,
+            labels=attempt.get("reuse", {}).get("labels", labels),
             input=expected,
             prompt=active["prompt_hash"],
             switching=switching,
@@ -277,6 +277,12 @@ def proof(
             raise ValueError("Missing continuation identity.")
         admission = transport["admission"]
     operation = dict(step="reply", labels=labels, inputs=inputs, ready=recovery["seq"])
+    if reuse := attempt.get("reuse"):
+        if (review_probe or following or window or len(inputs) < 2
+                or inputs[1][0] != reuse["message_id"]):
+            raise ValueError("Retained assignment requires its exact live interval.")
+        operation.update(labels=reuse["labels"], predecessor=reuse["anchor"],
+                         nextInput=reuse["message_id"])
     guarded = (
         guarded_final and terminal and "initiator" in state and not saved and not recovery.get("watch")
         and not state.get("review_required") and not state.get("review_binding")
