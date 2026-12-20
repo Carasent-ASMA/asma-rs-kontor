@@ -2806,6 +2806,17 @@ Omit the label for foreground supervision on a new assignment. Local
 snapshots cannot confer watcher authority. These operations never install
 jobs or expand the scope of earlier work.
 
+For enrolled work, a requested checkpoint witnessed live is saved before
+planning a continuation. A new supervisor checks the same grant, session,
+turn, history and checkout again. An uncertain send stays reserved. A
+checkpoint never counts as a result.
+
+After issuing a continuation the watcher can listen once for up to ten
+seconds if that exact turn is running. A later scan needs durable native
+completion evidence for a missed finish. On hosts without that capability,
+an unwitnessed idle reply stays unconfirmed. Keep the assignment for
+reconciliation and verify the outcome independently.
+
 ### Supervising a local project
 
 Use the project's own configuration directory, private state root and

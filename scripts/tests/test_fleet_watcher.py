@@ -235,7 +235,7 @@ def test_handoff_rejects_changed_host_or_extended_validity(installed, tmp_path):
 
 
 @pytest.fixture
-def interrupted(installed):
+def enrolled(installed):
     """Reuse the dispatch fixture's simulated provider, real state and real switch fences."""
     job, pin = installed
     authorize(installed)
@@ -256,11 +256,290 @@ def interrupted(installed):
             return route
 
         with patch.object(direct, "resolve_direct", resolve):
-            client.start()
-            assert watcher.pending(client.project)
             yield client
     finally:
         client.doCleanups()
+
+
+@pytest.fixture
+def interrupted(enrolled):
+    enrolled.start()
+    assert watcher.pending(enrolled.project)
+    return enrolled
+
+
+@pytest.fixture
+def witnessed(enrolled, request, monkeypatch):
+    """A live completion on a host without a durable turn commitment."""
+    client = enrolled
+    d = delivery.d
+    marker = "KONTOR_" + getattr(request, "param", "HANDOFF") + " " + delivery.GOAL
+    brief = delivery.TITLE + "\n" + marker
+    fields = json.loads(client.assignment.read_text())
+    client.assignment.write_text(json.dumps(dict(fields, brief=brief)))
+    monkeypatch.setattr(delivery, "PROMPT", brief + "\n\nReturn evidence.")
+    client.start()
+    client.proof.stop()  # Exercise the production comparison of live and saved evidence.
+    a = client.a
+    a["rows"].pop()
+    a["info"]["Status"] = a["seat"]["status"] = "running"
+    client.page = dict(
+        session=client.session,
+        sid="source",
+        input="task",
+        prompt=d._sha(delivery.PROMPT),
+        first=3,
+        seq=5,
+        message="checkpoint",
+        turn="source-turn",
+        last=d._sha(marker),
+        footer=d._sha("footer"),
+        provider=client.source,
+    )
+
+    def finish(*args):
+        a["rows"].append(dict(type="assistant_message", messageId="checkpoint", text=marker))
+        a["info"]["Status"] = a["seat"]["status"] = "idle"
+        return dict(client.page, event=d._sha("event"))
+
+    transport = d.continuation._native
+
+    def native(attempt, operation, **kwargs):
+        if operation["step"] != "reply":
+            return transport(attempt, operation, **kwargs)
+        if "commit" in operation:
+            raise ValueError("No committed completion on this host.")
+        return dict(
+            client.page,
+            status="idle",
+            error=None,
+            title=d._sha(delivery.TITLE),
+            cwd=str(client.cwd),
+            workspace_id="w",
+            model="a/b",
+            effort="high",
+            mode="auto-review",
+        )
+
+    with patch.object(d.reply, "wait", finish), patch.object(d.continuation, "_native", native):
+        yield client
+
+
+def lose_owner(client, phase="checking"):
+    d = delivery.d
+    save = d._save
+
+    def lost(*args, **kwargs):
+        save(*args, **kwargs)
+        if args[3] == phase:
+            raise SystemExit()
+
+    with patch.object(d, "_save", lost), pytest.raises(SystemExit):
+        client.deliver(supervise=True)
+    state = d._read_state(client.project, delivery.GOAL, observe=True)
+    assert state["phase"] == phase
+    assert "reply_proof" not in state and not client.sent
+    return state
+
+
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
+@pytest.mark.parametrize("witnessed", ["HANDOFF", "CHECKPOINT"], indirect=True)
+def test_witnessed_checkpoint_survives_owner_loss(installed, witnessed):
+    job, _ = installed
+    client = witnessed
+    d = delivery.d
+    state = lose_owner(client)
+    assert not state["recovery"]["attempts"]
+    assert client.deliver(observe=True)["status"] == "checkpoint"
+    assert d._read_state(client.project, delivery.GOAL, observe=True) == state
+    job.tick()
+    job.tick()
+    assert client.calls.count("switch") + len(client.sent) == 1
+    after = d._read_state(client.project, delivery.GOAL, observe=True)
+    (step,) = after["recovery"]["attempts"]
+    assert step["accepted_id"] == (step.get("switch") or step["resume"])["id"]
+    assert "reply_proof" not in after  # The next turn needs its own evidence.
+    assert "checkpoint_proof" not in after
+    assert step["reason"] == ("handoff" if "switch" in step else "checkpoint")
+    assert len(client.sends) == len(client.agents) == 1
+
+
+@pytest.mark.parametrize("change", ["turn", "history", "work", "reply", "grant", "late"])
+def test_witnessed_checkpoint_does_not_follow_changed_evidence(installed, witnessed, change):
+    job, _ = installed
+    state = lose_owner(witnessed)
+    if change == "turn":
+        witnessed.page["turn"] = "different-turn"
+    elif change == "history":
+        witnessed.a["rows"][-2]["callId"] = "another-edit"
+    elif change == "work":
+        witnessed.work = "other-writer"
+    elif change == "reply":
+        witnessed.a["rows"][-1]["text"] = "Done."
+    elif change == "grant":
+        folder = job.standing().folder
+        (folder / "DIRECT-SUPERVISION.json").rename(folder / "previous.json")
+        authorize(installed)
+    else:
+        witnessed.a["rows"].append(dict(type="user_message", messageId="other", text="New"))
+    assert job.tick()[0]["status"] in ("held", "history_unconfirmed")
+    assert delivery.d._read_state(witnessed.project, delivery.GOAL, observe=True) == state
+    assert witnessed.calls == ["plan"] and not witnessed.sent
+
+
+def test_witnessed_checkpoint_revoked_after_reservation_never_sends(installed, witnessed):
+    job, _ = installed
+    d = delivery.d
+    save = d._save
+    stop = job.standing().folder / "DISABLED"
+
+    def revoke(*args, **kwargs):
+        save(*args, **kwargs)
+        if args[3] == "resuming":
+            stop.touch()
+
+    with patch.object(d, "_save", revoke), pytest.raises(ValueError):
+        witnessed.deliver(supervise=True)
+    state = d._read_state(witnessed.project, delivery.GOAL, observe=True)
+    assert "checkpoint_proof" in state and not state["recovery"]["attempts"]
+    assert witnessed.calls == ["plan"] and not witnessed.sent
+    assert job.tick() == []
+
+
+@pytest.mark.parametrize("witnessed", ["HANDOFF", "CHECKPOINT"], indirect=True)
+def test_witnessed_checkpoint_rechecks_work_after_final_native_read(witnessed):
+    d = delivery.d
+    method = "native_switch" if "KONTOR_HANDOFF" in delivery.PROMPT else "native_resume"
+    original = getattr(d.continuation, method)
+
+    def check(*args, reserve=None):
+        if reserve is None:
+            return original(*args)
+        confirm = reserve()
+        witnessed.work = "another edit during the native read"
+        with pytest.raises(ValueError, match="Work changed"):
+            confirm()
+        return {"withheld": True}
+
+    with patch.object(d.continuation, method, check):
+        assert witnessed.deliver(supervise=True)["reason"] == "changed_before_send"
+    state = d._read_state(witnessed.project, delivery.GOAL, observe=True)
+    assert "checkpoint_proof" in state and not state["recovery"]["attempts"]
+    assert not witnessed.sent and "switch" not in witnessed.calls
+
+
+def test_witnessed_checkpoint_does_not_replay_an_uncertain_reservation(installed, witnessed):
+    job, _ = installed
+    state = lose_owner(witnessed, "resuming")
+    assert "checkpoint_proof" not in state
+    assert len(state["recovery"]["attempts"]) == 1
+    for _ in range(2):
+        assert job.tick()[0]["status"] == "switch_unconfirmed"
+    assert witnessed.calls == ["plan"] and not witnessed.sent
+
+
+def test_witnessed_checkpoint_precedes_planning_and_can_survive_a_proven_refusal(
+    installed, witnessed
+):
+    job, _ = installed
+    d = delivery.d
+    with patch.object(d.continuation, "native_switch", side_effect=ValueError):
+        assert witnessed.deliver(supervise=True)["status"] == "held"
+    assert "checkpoint_proof" in d._read_state(witnessed.project, delivery.GOAL, observe=True)
+    transport = d.continuation._native
+
+    def refuse(attempt, operation, **kwargs):
+        if operation["step"] == "switch":
+            kwargs["reserve"]()
+            return {"withheld": True}
+        return transport(attempt, operation, **kwargs)
+
+    with patch.object(d.continuation, "_native", refuse):
+        assert job.tick()[0]["status"] == "held"
+    assert "checkpoint_proof" in d._read_state(witnessed.project, delivery.GOAL, observe=True)
+    job.tick()
+    assert witnessed.calls.count("switch") == 1
+
+
+def test_witnessed_checkpoint_requires_the_same_native_tail(installed, witnessed):
+    d = delivery.d
+    with patch.object(d.continuation, "session", return_value=(witnessed.session, 6)):
+        assert witnessed.deliver(supervise=True)["status"] == "held"
+    state = d._read_state(witnessed.project, delivery.GOAL, observe=True)
+    assert "checkpoint_proof" not in state and not state["recovery"]["attempts"]
+    assert not witnessed.calls
+    assert installed[0].tick()[0]["status"] == "history_unconfirmed"
+
+
+@pytest.mark.parametrize("witnessed", ["CHECKPOINT"], indirect=True)
+@pytest.mark.parametrize("outcome", ["completed", "timeout", "revoked", "checkpoint"])
+def test_watcher_can_witness_its_own_running_continuation_once(installed, witnessed, outcome):
+    job, _ = installed
+    client = witnessed
+    d = delivery.d
+    if outcome == "checkpoint":
+        # Recover a transport failure before the requested checkpoint.
+        client.a["info"]["Status"] = client.a["seat"]["status"] = "error"
+        client.a["rows"].append(dict(type="assistant_message", text="[System Error] ETIMEDOUT"))
+    else:
+        lose_owner(client)
+    send = d.continuation.native_resume
+    rows = client.a["rows"]
+
+    def resume(*args, **kwargs):
+        result = send(*args, **kwargs)
+        if kwargs.get("reserve"):
+            rows.pop()
+            client.a["info"]["Status"] = client.a["seat"]["status"] = "running"
+        if result:
+            result["turn"] = d._sha("resumed-turn")
+        return result
+
+    def finish(state, attempt, labels, history, seconds):
+        assert 0 < seconds <= 10
+        step = state["recovery"]["attempts"][-1]
+        assert step["accepted_id"] == client.reserved_id
+        if outcome == "timeout":
+            return {}
+        if outcome == "revoked":
+            (job.standing().folder / "DISABLED").touch()
+        result = "KONTOR_CHECKPOINT " + delivery.GOAL if outcome == "checkpoint" else "Verified."
+        client.page.update(
+            input=client.reserved_id,
+            prompt=step["prompt_hash"],
+            first=6,
+            seq=8,
+            message="result",
+            turn="resumed-turn",
+            last=d._sha(result),
+        )
+        rows.append(dict(type="tool_call", name="Edit", status="completed", callId="fix"))
+        rows.append(dict(type="assistant_message", messageId="result", text=result))
+        client.a["info"]["Status"] = client.a["seat"]["status"] = "idle"
+        return dict(client.page, event=d._sha("resumed"))
+
+    with (
+        patch.object(d.continuation, "native_resume", resume),
+        patch.object(d.reply, "wait", side_effect=finish) as wait,
+    ):
+        status = job.tick()[0]["status"]
+        if outcome == "timeout":
+            assert status == "accepted" and job.tick()[0]["status"] == "accepted"
+        elif outcome == "revoked":
+            assert status == "held" and job.tick() == []
+        elif outcome == "checkpoint":
+            assert status == "checkpoint"
+        else:
+            assert status == "reply_observed" and job.tick() == []
+        wait.assert_called_once()
+    state = d._read_state(client.project, delivery.GOAL, observe=True)
+    assert len(client.sent) == 1 and watcher.pending(client.project)
+    if outcome == "completed":
+        assert state["reply_proof"]["input_id"] == client.reserved_id
+        assert state["reply_proof"]["terminal_event_sha256"] == d._sha("resumed")
+    else:
+        assert "reply_proof" not in state
+        assert ("checkpoint_proof" in state) == (outcome == "checkpoint")
 
 
 @pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
