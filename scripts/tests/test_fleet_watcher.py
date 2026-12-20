@@ -525,7 +525,8 @@ def test_witnessed_checkpoint_requires_the_same_native_tail(installed, witnessed
 @pytest.mark.parametrize("witnessed", ["CHECKPOINT"], indirect=True)
 @pytest.mark.parametrize(
     "outcome", ["completed", "timeout", "revoked", "checkpoint", "late", "missing",
-                "repaired", "changed", "revoked_during_read", "repaired_checkpoint"]
+                "repaired", "changed", "revoked_during_read", "repaired_checkpoint",
+                "later_input", "missing_input", "switch_during", "duplicate_before"]
 )
 def test_watcher_can_witness_its_own_running_continuation_once(installed, witnessed, outcome):
     job, _ = installed
@@ -545,7 +546,8 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
         # It cannot succeed while the reserved turn is still running.
         if not kwargs.get("reserve") and (
             outcome == "missing" or (
-                outcome in ("late", "repaired") and client.a["info"]["Status"] == "running"
+                outcome in ("late", "repaired", "later_input", "missing_input", "switch_during")
+                and client.a["info"]["Status"] == "running"
             )
         ):
             raise ValueError("Admission unavailable.")
@@ -553,6 +555,8 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
         if kwargs.get("reserve"):
             rows.pop()
             client.a["info"]["Status"] = client.a["seat"]["status"] = "running"
+            if outcome == "duplicate_before":
+                rows.append(dict(rows[-1]))
         if result:
             result["turn"] = d._sha("resumed-turn")
         return result
@@ -560,7 +564,7 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
     def finish(state, attempt, labels, history, seconds, *, place, title, recheck):
         assert 10 < seconds <= 60
         step = state["recovery"]["attempts"][-1]
-        if outcome in ("late", "missing", "repaired"):
+        if outcome in ("late", "missing", "repaired", "later_input", "missing_input", "switch_during"):
             assert step["resume"]["id"] == client.reserved_id and "accepted_id" not in step
         else:
             assert step["accepted_id"] == client.reserved_id
@@ -568,6 +572,18 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
             (job.standing().folder / "DISABLED").touch()
             recheck()
             pytest.fail("revocation ignored")
+        if outcome in ("later_input", "missing_input", "switch_during"):
+            original = list(rows)
+            if outcome == "later_input":
+                rows.append(dict(type="user_message", messageId="other", text="New"))
+            elif outcome == "switch_during":
+                rows.append(dict(type="provider_switch"))
+            else:
+                rows.pop()
+            verdict = recheck()
+            rows[:] = original
+            assert verdict == "stop"
+            return None
         assert recheck() == "running"
         if outcome == "timeout":
             return {}
@@ -610,7 +626,9 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
         status = job.tick()[0]["status"]
         if outcome == "timeout":
             assert status == "accepted" and job.tick()[0]["status"] == "accepted"
-        elif outcome == "missing":
+        elif outcome == "duplicate_before":
+            assert status == "later_input" and job.tick()[0]["status"] == status
+        elif outcome in ("missing", "later_input", "missing_input", "switch_during"):
             assert status == "resume_unconfirmed"
             assert job.tick()[0]["status"] == "resume_unconfirmed"
         elif outcome in ("revoked", "revoked_during_read"):
@@ -627,7 +645,7 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
             assert "rechecked_sha256" in observed["reply_proof"]
             rows[-2]["callId"] = "substitute"
             assert client.deliver(observe=True)["status"] == "history_unconfirmed"
-        wait.assert_called_once()
+        assert wait.call_count == int(outcome != "duplicate_before")
     state = d._read_state(client.project, delivery.GOAL, observe=True)
     assert len(client.sent) == 1 and watcher.pending(client.project)
     if outcome in ("completed", "late", "repaired"):

@@ -448,6 +448,14 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
             receipt.update(status="later_input")
             return None
         if resume is not None:
+            # A native admission read can be unavailable until the turn is
+            # idle. Never let that mask a conflicting CLI read, even if the
+            # next page again ends with the expected input.
+            if record is resumes[-1] and any(
+                row.get("type") in ("user_message", "provider_switch") for row in rows[index + 1 :]
+            ):
+                receipt.update(status="later_input")
+                return None
             try:
                 if (
                     not re.fullmatch(r"resume-[a-f0-9]{32}", record["nonce"])
@@ -467,8 +475,7 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
                 elif running and "initiator" in state and record is resumes[-1]:
                     # Native admission needs an idle tail. Keep the reserved
                     # input pending while the caller listens for its event.
-                    later = any(row["type"] == "user_message" for row in rows[index + 1 :])
-                    receipt.update(status="later_input" if later else "resume_unconfirmed")
+                    receipt.update(status="resume_unconfirmed")
                     return None
                 # Recheck the active segment even after an earlier observation
                 # accepted it. An older segment has its own sealed admission.
