@@ -66,6 +66,19 @@ def register(db, goal, request):
     db.execute("INSERT INTO supervised VALUES (?,?)", (goal, json.dumps(request)))
 
 
+def pending_review(db, goal):
+    """A guidance outcome cannot dispose of a separately bound formal review."""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+    ).fetchone():
+        return False
+    row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+    if not row:
+        return False
+    state = json.loads(row[0])
+    return "review_binding" in state and "review_disposition" not in state
+
+
 def retire(project, goal):
     with guidance._history(project) as db:
         if db.execute(
@@ -112,20 +125,29 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
                     ).fetchone()
-                if done:
-                    retire(project, goal)
-                    continue
+                    if done:
+                        # Keep only custody, never issue work after a result.
+                        if not pending_review(db, goal):
+                            db.execute(
+                                "DELETE FROM supervised WHERE goal=? AND request=?", (goal, raw)
+                            )
+                        continue
                 state = dispatch._read_state(project, goal)
                 recovery = state.get("recovery") or {}
-                if (
-                    state.get("phase") not in ("sending", "accepted", "checking", "resuming")
-                    or recovery.get("watch") != guidance._hash(request)
-                ):
+                if state.get("phase") not in (
+                    "sending",
+                    "accepted",
+                    "checking",
+                    "resuming",
+                ) or recovery.get("watch") != guidance._hash(request):
                     raise ValueError("Changed direct watch.")
+                if "reply_proof" in state:
+                    # An observation awaits its owner. Check only the local result
+                    # on later ticks, never solicit another message or continuation.
+                    continue
                 try:
                     dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
                 except dispatch.DispatchError:
-                    retire(project, goal)
                     results.append({"goal_id": goal, "status": "expired"})
                     continue
 
@@ -161,12 +183,6 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                     authorize=verify,
                 )
                 status = receipt["status"]
-                if status in (
-                    "reply_observed",
-                    "later_input",
-                    "no_progress",
-                ):
-                    retire(project, goal)
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):
             status = "held"
         results.append({"goal_id": goal, "status": status})

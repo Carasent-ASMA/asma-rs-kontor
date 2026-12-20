@@ -511,7 +511,7 @@ def test_active_enrollment_loss_is_reported_without_resending(labeled):
     assert len(labeled.agents) == len(labeled.sends) == 1
 
 
-def test_labeled_resume_and_retired_readback(labeled):
+def test_labeled_resume_preserves_watch_for_unconfirmed_reply(labeled):
     from kontor_fleet import supervision, watcher
 
     assert labeled.run_cli()["status"] == "accepted"
@@ -523,9 +523,10 @@ def test_labeled_resume_and_retired_readback(labeled):
     )
     assert [row["status"] for row in results] == ["accepted"]
     labeled.agents[-1]["rows"].append(dict(type="assistant_message", text="done"))
-    assert labeled.run_cli()["status"] == "reply_observed"
-    assert not watcher.pending(labeled.project)
-    assert labeled.run_cli()["status"] == "reply_observed"
+    # This fixture has no enrolled native session or terminal message ID.
+    assert labeled.run_cli()["status"] == "history_unconfirmed"
+    assert watcher.pending(labeled.project)
+    assert labeled.run_cli()["status"] == "history_unconfirmed"
     assert len(labeled.agents) == len(labeled.sends) == 1
 
 

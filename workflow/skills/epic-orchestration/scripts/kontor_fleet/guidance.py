@@ -391,7 +391,13 @@ def record(config_dir: Path, result: Path) -> dict:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
             ).fetchone():
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
-                if job and json.loads(job[0]).get("phase") == "resuming":
+                state = json.loads(job[0]) if job else {}
+                if "review_binding" in state and (
+                    not state.get("reply_proof")
+                    or state["reply_proof"]["assignment_id"] != identity
+                ):
+                    raise GuidanceError("Reconcile the bound review input before settlement.")
+                if state.get("phase") == "resuming":
                     raise GuidanceError("Reconcile the reserved continuation before settlement.")
             # One final observation per stable goal, including a fallback
             # routed to another model, role, or policy in this project.

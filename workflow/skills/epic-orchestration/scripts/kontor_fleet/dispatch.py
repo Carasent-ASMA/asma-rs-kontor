@@ -20,7 +20,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, direct, guidance, supervision
+from . import continuation, direct, guidance, reply, supervision
 
 # Only these native adapters provide independent first-turn payload evidence.
 _SWITCH_DESTINATIONS = {"codex", "claude"}
@@ -170,6 +170,10 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
             )
         if phase == "sending" and watch:
             supervision.register(db, goal, watch)
+        elif phase == "sending" and "review_binding" in state:
+            # The acknowledgment must join the original reservation without
+            # recreating a watch withdrawn during the transport call.
+            reply._registered(db, goal, state["recovery"]["watch"])
         if phase == "placing" and watch:
             # Undo only the enrollment made by this unissued reservation.
             require(
@@ -187,6 +191,12 @@ def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> No
             )
         if "slot" in state and phase == "placing":
             db.execute("CREATE TABLE IF NOT EXISTS slots (slot TEXT PRIMARY KEY, goal TEXT)")
+            held = db.execute("SELECT goal FROM slots WHERE slot=?", (state["slot"],)).fetchone()
+            if held and held[0] != goal:
+                require(
+                    not supervision.pending_review(db, held[0]),
+                    "A pending review holds this checkout.",
+                )
             db.execute(
                 """DELETE FROM slots WHERE slot=? AND goal IN
                 (SELECT goal_id FROM pins JOIN results USING(assignment_id))""",
@@ -288,6 +298,7 @@ def _inspect(
         timeline.get("agentId") == identity and isinstance(timeline.get("items"), list),
         "Missing correlated timeline.",
     )
+    info["full_log_page"] = len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = [row for row in rows if row.get("type") != "reasoning"]
     if "unissued" in attempt:
@@ -351,6 +362,9 @@ def _effective(state):
 
 def _correlate(state, rows, receipt, place, title, accept):
     """Only our reserved continuation may explain another native work input."""
+    if any(reply.peer(item) for item in rows[3:]):
+        receipt.update(status="later_input")
+        return None
     resumes = (state.get("recovery") or {}).get("attempts", [])
     cursor = 3
     seen = {rows[0]["messageId"], rows[2]["messageId"]}
@@ -503,6 +517,7 @@ def _supervise(
     rows,
     enabled,
     renew,
+    retain,
     *,
     owner,
     observe=False,
@@ -516,6 +531,7 @@ def _supervise(
     title = fields["brief"].splitlines()[0]
     pending_until = None
     rechecked = None
+    terminal = None
 
     def accept():
         # An observer may correlate new evidence in its private readback only.
@@ -526,12 +542,49 @@ def _supervise(
         if not observe and "initiator" in state:
             authorize()
         receipt = _observe(state, info, rows, check, place, title, accept)
+        if "reply_proof" in state:
+            # A late change cannot turn an already observed reply into a recovery order.
+            receipt.pop("reply_proof", None)
+            if receipt["status"] != "reply_candidate":
+                return {**receipt, "status": "history_unconfirmed"}
+        missing_start = (
+            receipt["status"] in {"uncertain", "history_unconfirmed"}
+            and info.get("full_log_page")
+            and not observe
+        )
+        if (
+            (receipt["status"] == "later_input" or missing_start)
+            and info["placement_unchanged"]
+            and info.get("Status") == "idle"
+            and not terminal
+            and state["phase"] in ("sending", "accepted")
+            and recovery
+            and recovery.get("watch")
+            and not recovery["attempts"]
+            and not recovery.get("zerosub")
+        ):
+            # A later conversation is never a continuation order. Only preserve
+            # the original native completion, with no action on subsequent work.
+            try:
+                proof = reply.before_next_input(
+                    state,
+                    attempt,
+                    place,
+                    title,
+                    labels,
+                    rows,
+                    fields,
+                    probe=check if missing_start else None,
+                )
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return receipt
+            receipt.update(status="reply_observed", message_id=proof["input_id"])
         pool = None
         if (
             recovery
             and recovery.get("zerosub")
             and attempt["provider"] in _SWITCH_DESTINATIONS
-            and receipt["status"] in ("accepted", "interrupted", "reply_observed")
+            and receipt["status"] in ("accepted", "interrupted", "reply_candidate")
         ):
             offset = next(
                 i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message"
@@ -542,7 +595,7 @@ def _supervise(
             ):
                 # A later message cannot settle an in-flight or uncertain pool operation.
                 return {**receipt, "status": "held", "reason": "pool_changed"}
-            if receipt["status"] == "reply_observed" and continuation.quota_notice(
+            if receipt["status"] == "reply_candidate" and continuation.quota_notice(
                 attempt["provider"], info["Status"], rows[-1]
             ):
                 # A Claude limit can arrive as an idle reply before the plugin
@@ -556,8 +609,16 @@ def _supervise(
             ):
                 pool = continuation.pool_hash(rows[-1])
                 receipt.update(status="interrupted")
-        if receipt["status"] == "reply_observed" and continuation.checkpoint(fields, rows[-1]):
-            receipt.update(status="checkpoint")
+        if receipt["status"] == "reply_candidate":
+            try:
+                proof = reply.proof(state, attempt, place, title, labels, rows, terminal=terminal)
+                require(state.get("reply_proof", proof) == proof, "Native reply changed.")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return {**receipt, "status": "history_unconfirmed"}
+            if continuation.checkpoint(fields, rows[-1]):
+                receipt.update(status="checkpoint")
+            else:
+                receipt.update(status="reply_observed")
         status = receipt["status"]
         if status == "reply_observed" and recovery and recovery["attempts"]:
             try:
@@ -565,6 +626,16 @@ def _supervise(
                 receipt["worktree_changed"] = work != recovery["attempts"][-1]["work"]
             except (OSError, ValueError):
                 receipt.update(status="held", reason="continuation_readback")
+        if receipt["status"] == "reply_observed":
+            retain(proof)
+            return dict(
+                {**receipt, **state},
+                revision=state["revision"],
+                reply_hash=proof["result_sha256"],
+                reply_proof=proof,
+            )
+        if "reply_proof" in state:
+            return {**receipt, "status": "history_unconfirmed"}
         if not enabled:
             return receipt
         if (
@@ -572,9 +643,18 @@ def _supervise(
             and status in {"accepted", "uncertain", "resume_unconfirmed", "switch_unconfirmed"}
             and info["placement_unchanged"]
             and info.get("Status") == "running"
-            and _wait_turn(info, place, attempt)
         ):
+            # A passive scan never waits or subscribes. A foreground owner can
+            # reattach only while the exact reserved turn is still running.
+            if recovery and not terminal and not observe:
+                terminal = reply.wait(state, attempt, labels, rows, _remaining(place, attempt))
+            if terminal is None and not _wait_turn(info, place, attempt):
+                return receipt
+            if terminal and _remaining(place, attempt) <= 0:
+                return {**receipt, "status": "history_unconfirmed"}
             info, rows = _inspect(place, attempt, labels, title, owner)
+            if terminal and info.get("Status") == "running":
+                return {**receipt, "status": "history_unconfirmed"}
             continue
         # Wait briefly for a late input or turn ID. No transport replay.
         if (
@@ -605,6 +685,10 @@ def _supervise(
         )
         if reason is None:
             return receipt
+        if "review_binding" in state:
+            # A formal association identifies one exact input, session and turn.
+            # A continuation cannot supply its verdict or inherit this review.
+            return {**receipt, "status": "held", "reason": "review_interrupted"}
         switching = reason in _SWITCH_REASONS
         if switching and not recovery.get("switch_policy"):
             return receipt
@@ -781,6 +865,7 @@ def _supervise(
             return confirm  # Recheck cancellation after the final native read.
 
         pending_until = None
+        terminal = None
         outcome = None
         try:
             if switching:
@@ -824,6 +909,8 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
         and sends[1]["messageId"] != attempt["ready_id"]
     ):
         message_id = sends[1]["messageId"]
+        if state.get("review_required") and state.get("review_input") != message_id:
+            return {**receipt, "status": "history_unconfirmed"}
         if "accepted_id" not in attempt:
             attempt["accepted_id"] = message_id
             accept()
@@ -843,10 +930,7 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
             and rows[-1].get("type") == "assistant_message"
             and not guidance._text(rows[-1].get("text")).startswith("[System Error] ")
         ):
-            receipt.update(
-                status="reply_observed",
-                reply_hash=_sha(guidance._text(rows[-1].get("text"))),
-            )
+            receipt.update(status="reply_candidate")
         elif info.get("Status") == "error":
             receipt.update(status="interrupted")
     elif "accepted_id" in attempt:
@@ -944,7 +1028,17 @@ def dispatch(
     supervise=False,
     watch_grant=None,
     require_watch=False,
+    bind_review=None,
 ):
+    """Optionally bind an existing review owner after readiness, before any work send."""
+    if bind_review is not None:
+        # Peer messages project as tool calls and lack the required native
+        # input commitment. Never hide the sender to force a user message.
+        require(not os.environ.get("PASEO_AGENT_ID"), "Peer review transport unavailable.")
+        require(
+            callable(bind_review) and require_watch and not observe,
+            "A formal review requires a supervised reservation.",
+        )
     args = (path, host, binding, assignment, placement, unavailable, excluded, check_handoff)
     if observe:
         return _dispatch(*args, lease=None)
@@ -996,17 +1090,12 @@ def dispatch(
                 watch=request if grant else None,
                 eligible=eligible,
                 require_watch=require_watch,
+                bind_review=bind_review,
             )
         except KeyboardInterrupt:
             supervision.retire(project, goal)
             raise
-        if receipt["status"] in (
-            "reply_observed",
-            "later_input",
-            "no_progress",
-        ):
-            supervision.retire(project, goal)
-        elif require_watch:
+        if require_watch:
             # Native acceptance alone does not establish ongoing supervision.
             require(eligible(), "Watch authorization changed.")
             with guidance._history(project, wait=False) as db:
@@ -1065,9 +1154,12 @@ def _dispatch(
     require_watch=False,
     initiator: bytes | None = None,
     reconcile_only=False,
+    sealed_review=None,
+    bind_review=None,
 ) -> dict:
     """Deliver one assignment or reconcile the original native turn."""
     observe = lease is None
+    require(sealed_review is None or observe, "Historical review requires observation.")
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     declared = guidance._fields(
@@ -1216,6 +1308,16 @@ def _dispatch(
     if state.get("watch_required") or (not state["revision"] and require_watch):
         scope_fields.append("kontor/required-watch@1")
         state["watch_required"] = True
+    if bind_review is not None:
+        require(
+            not state["revision"] or state.get("review_required"),
+            "Cannot turn an existing assignment into a review.",
+        )
+        state["review_required"] = True
+    if state.get("review_required"):
+        scope_fields.append("kontor/review-owner@1")
+        if state.get("phase") in (None, "placing", "capacity") and not observe:
+            require(bind_review is not None, "Resume with the original review owner.")
     # An older reader must not act on a fresh reservation without the lease.
     # Keep existing scope digests intact for retries and passive reconciliation.
     if not state["revision"] or state.get("owner_required") is True:
@@ -1277,6 +1379,43 @@ def _dispatch(
         operation=goal,
         fleet=policy_hash,
     )
+
+    def retain(proof):
+        # A watch remains enrolled until independent settlement. Seal only
+        # metadata under the same lease, original grant and exact reservation.
+        if observe or "reply_proof" in state or not (state.get("recovery") or {}).get("watch"):
+            return
+        require(
+            watch
+            and state["recovery"]["watch"] == guidance._hash(watch)
+            and (orphan is not None or eligible()),
+            "Watch authorization changed.",
+        )
+        check_inputs()
+        guard()
+        _deadline({"expires_at": attempts[-1]["send_expiry"]})
+        with guidance._history(project, wait=False) as db:
+            _check_pending(db, goal, slot, state)
+            _check_watch(db, goal, watch)
+            sealed = dict(state, revision=state["revision"] + 1, reply_proof=proof)
+            if state["phase"] == "sending":
+                # The original send acknowledgement and terminal observation
+                # were both lost. Save them in one guarded ledger transaction.
+                require(
+                    not state["recovery"]["attempts"]
+                    and "accepted_id" not in attempts[-1]
+                    and "terminal_commit_sha256" in proof,
+                    "Inconsistent original input.",
+                )
+                sealed.update(
+                    phase="accepted",
+                    attempts=[*attempts[:-1], dict(attempts[-1], accepted_id=proof["input_id"])],
+                )
+            db.execute(
+                "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
+                (sealed["revision"], json.dumps(sealed, sort_keys=True), goal),
+            )
+        state.update(sealed)
 
     def check_refusal(attempt):
         # A bare alias can represent a whole managed family, even when
@@ -1389,6 +1528,20 @@ def _dispatch(
             attempt = _effective(state)
             labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
             info, rows = _inspect(place, attempt, labels, title, owner)
+            if sealed_review is not None:
+                require(
+                    state["phase"] == "accepted"
+                    and sealed_review == state.get("reply_proof")
+                    and info["placement_unchanged"]
+                    and info.get("Status") == "idle"
+                    and not state["recovery"]["attempts"],
+                    "Original review changed.",
+                )
+                observed = reply.proof(
+                    state, attempt, place, title, labels, None, review_probe=check
+                )
+                require(observed == sealed_review, "Recorded review changed.")
+                return dict(status="review_rechecked", reply_proof=observed)
             if state["phase"] in ("sending", "accepted", "checking", "resuming"):
                 return _supervise(
                     project,
@@ -1401,6 +1554,7 @@ def _dispatch(
                     rows,
                     supervise,
                     renew,
+                    retain,
                     single=orphan is not None,
                     owner=owner,
                     observe=observe,
@@ -1530,6 +1684,14 @@ def _dispatch(
             check_handoff(path, host, fresh)
             _deadline(place)
         enrolled = (state.get("recovery") or {}).get("watch")
+        if bind_review is not None:
+            require(enrolled and eligible(), "No current authority for a supervised review.")
+            state.setdefault("review_input", str(uuid.uuid4()))
+            review = reply.bind(bind_review, project, goal, scope, place, owner, attempt)
+            require(
+                state.setdefault("review_binding", review) == review,
+                "Original review binding changed.",
+            )
         if not require_watch or enrolled:
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
         issued = False
@@ -1575,7 +1737,15 @@ def _dispatch(
 
         try:
             try:
-                _send(info["Id"], guide["prompt"], release)
+                if bind_review is not None:
+                    ack = reply.send(
+                        state, attempt, place, title, rows[-1], guide["prompt"], release
+                    )
+                    if ack:
+                        state["review_send_sha256"] = ack
+                        _save(project, goal, state, "sending")
+                else:
+                    _send(info["Id"], guide["prompt"], release)
             except direct.DirectRouteError:
                 if not issued:
                     raise
@@ -1602,6 +1772,7 @@ def _dispatch(
             rows,
             supervise,
             renew,
+            retain,
             owner=owner,
             authorize=guard,
         )

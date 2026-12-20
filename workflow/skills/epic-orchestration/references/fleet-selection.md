@@ -174,14 +174,76 @@ versions cannot take them over after rollback. Use a compatible version
 to resume them. Existing assignments retain their original scope and
 permissions.
 
-`accepted` identifies one observed native input. `reply_observed` records
-a response for independent verification. `held`, `later_input` and
-`history_unconfirmed` preserve earlier acceptance while the owner checks
-current permissions or intervening work. Only the authorized owner may
-renew the placement deadline. `interrupted`, `uncertain` and
+`accepted` identifies one observed native input. For `reply_observed`
+the qualified local timeline must confirm the accepted input ID and
+digest, enrolled session, placement, route and terminal message on the
+same started turn. A later human or peer input cannot authorize a retry or
+supply the original answer. A peer message can appear as a completed
+tool call. Missing identifiers, incomplete history or an unproven turn
+leave the response unconfirmed. `held`,
+`later_input` and `history_unconfirmed` preserve earlier acceptance while
+the owner checks current permissions or intervening work. Only the
+authorized owner may renew the placement deadline. `interrupted`, `uncertain` and
 `capacity` retain the obligation. A previously reserved checkout remains
 occupied until its outcome is recorded. Use the normal seat lifecycle for
 an existing occupant. No message or process status proves completion.
+
+A foreground wait on a running, reserved input can observe its native
+`turn_completed` event. It must match the active agent, provider, session
+and turn. The event's previously absent metrics must appear on the exact
+final assistant row. An idle status, an attached footer or a generic
+`send` completion alone is insufficient. A restarted foreground owner can
+reattach while that turn is running. Passive reads and watcher sweeps do
+not subscribe. A compatible adapter can instead commit the completion
+digest with the saved terminal metrics. A registered observer may recover
+a missed event from that record. Check the original session, payload,
+accepted input, turn, result and saved row. For a switch, also require
+the exact composed handoff admitted by the destination. A canceled turn
+or an unconfirmed save cannot supply this proof. If neither source is
+available, preserve the pending input without replay.
+
+When the original response precedes a later user input, an enrolled
+observer may retain only the committed original exchange. It must verify
+the boundary, read adjacent pages back to the original readiness exchange
+if needed, and check the same evidence again. A gap, peer message,
+unresolved pool operation or intervening recovery precludes this lookup.
+A prior watch or receipt cannot confer new authority after rollback.
+
+### Supervised formal review
+
+For a new formal assignment the authorized receiving workflow calls
+`dispatch.dispatch` with `supervise=True`, `require_watch=True` and a
+`bind_review` callback. It must commit or recover the same owner assignment
+after readiness and before work delivery. Use the supplied project, goal,
+scope, assignment ID, epic, task, native ID and input digest. Return the
+verified immutable assignment, including the owner, reviewer placement,
+operation, request key and generation. Retry this step idempotently.
+An existing ordinary assignment cannot acquire a review obligation.
+
+For this opt-in path the local host reserves a message ID before sending.
+The qualified SDK must return that ID in a queue acknowledgment. A
+separate timeline read must confirm the started turn on the same input.
+After a sealed reply, use `reply.review_start` to read this evidence and
+associate it durably with the assignment. A missing acknowledgment
+requires reconciliation, even if the reply is visible. The current
+adapter projects peer inputs as tool calls without a matching committed
+turn. Preserve sender provenance. Peer launch stops before placement.
+
+Call `reply.review_return` with that start,
+its digest and a read-only result reader. The owner must preserve the
+canonical return, record the exact receipt and make a separate decision.
+A different input, session or continuation cannot inherit the verdict.
+
+After the decision, pass `reply.confirm_disposition` a reader returning
+the verified disposition audit and archived return as a pair. Confirmation
+checks the original association, receipt and next step. Repeating it cannot
+record a second decision. The watcher retains the checkout and performs
+no more delivery once a reply is sealed. It retires automatically after
+both this confirmation and the independent guidance result, in either
+order. Explicit withdrawal stops observation and requires owner
+reconciliation. No ledger entry reopens a withdrawn watch. These calls
+require an integrated owner and a compatible reader. Ordinary dispatch
+does not infer review status from a role or an advisory outcome.
 
 Supervised dispatch (the project default) waits on the native turn until
 the original deadline. After a caller restart, repeat the command with
@@ -242,6 +304,21 @@ assignment. Keep required independent review and lifecycle holds.
   With no hook the foreground caller retains supervision.
   A scan can resume registered work but
   cannot create a placement, impersonate a parent or extend the window.
+
+A registered watch keeps the first verified reply's identifiers and
+digests in the private reservation. Subsequent ticks check the local
+result ledger without polling that seat again. The watch stays pending
+until independent settlement. An observed reply, intervening input,
+expiry or lack of progress cannot settle the work.
+
+For a direct review, only a receiver already bound to the original send
+can use `kontor_fleet.reply.review_return`. The receiver verifies its
+assignment and committed start, supplies that exact association and reads
+the full result from its own read-only source. The helper checks the
+retained proof and returns an in-memory evidence packet. Never log or
+publish the body. A continuation cannot satisfy the original review turn.
+This helper sends nothing and grants no authority. The receiver still
+owns verification, recording the handoff and deciding the outcome.
 
 An interrupted `checking` phase has no new send intent. Recompute the route
 and verify the current owner, placement, permissions, work and timeline

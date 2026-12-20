@@ -218,6 +218,84 @@ try {
     console.log(JSON.stringify({parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
+  } else if (operation?.step==="terminal") {
+    // A bounded foreground wait. The stream carries the outcome. A second
+    // read must find its newly saved metrics on the exact assistant row.
+    const {labels,input,prompt,deadline}=operation;
+    let armed=false, invalid=false, outcome, resolve, timer;
+    const finished=new Promise(r=>{resolve=r});
+    const fail=()=>{invalid=true; resolve()};
+    const subscription=client.subscribeAgentTimeline(id,message=>{
+      const p=message.payload, e=p?.event;
+      if (message.type!=="agent_stream" || p?.agentId!==id || !e) return fail();
+      if (e.type==="timeline") {
+        const i=e.item;
+        if (outcome || i?.type==="user_message" || i?.type==="provider_switch" ||
+            i?.agentMessage!==undefined || i?.name==="agent_message" ||
+            i?.callId?.startsWith("paseo-agent-message:")) fail();
+      } else if (e.type==="turn_completed") {
+        if (!armed || outcome || !e.turnId || e.nextTurnPending || !Array.isArray(e.metrics) ||
+            !e.metrics.length || e.metrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string") ||
+            !p.timestamp || !Number.isFinite(Date.parse(p.timestamp))) return fail();
+        outcome={turn:e.turnId,provider:e.provider,footer:pluginHash(e.metrics),
+                 timestamp:p.timestamp,subscription:p.subscriptionId};
+        resolve();
+      } else if (["turn_started","turn_failed","turn_canceled","permission_requested"].includes(e.type))
+        fail();
+    });
+    let result;
+    try {
+      await subscription.ready;
+      const before=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+      const a=before.agent, sid=a?.runtimeInfo?.sessionId;
+      const user=before.entries.findLast(r=>r.item.type==="user_message");
+      const turn=user?.turnId;
+      if (invalid || before.agentId!==id || !before.epoch || before.projection!=="projected" ||
+          before.direction!=="tail" || before.error!==null || before.retirements?.length ||
+          [before.hasOlder,before.hasNewer,before.gap,before.reset,before.staleCursor].some(v=>v!==false) ||
+          !turn || user.item.messageId!==input || hash(user.item.text)!==prompt ||
+          a?.id!==id || a.status!=="running" || a.activeTurn?.turnId!==turn ||
+          a.provider!==user.provider || user.rejected || a.nextTurnPending || a.archivedAt ||
+          a.pendingPermissions?.length!==0 ||
+          !sid || a.persistence?.sessionId!==sid || a.persistence.provider!==a.provider ||
+          a.runtimeInfo.provider!==a.provider || a.runtimeInfo.model!==a.model ||
+          Object.entries(labels).some(([k,v])=>a.labels?.[k]!==v) ||
+          before.entries.some(e=>e.turnId===turn && e.turnMetrics!==undefined)) throw Error();
+      const session=hash(JSON.stringify([instance.serverId,id,sid,before.epoch,before.activeSegmentStartSeq]));
+      const ms=deadline-Date.now();
+      if (ms<=0 || ms>10000) throw Error();
+      armed=true;
+      timer=setTimeout(resolve,ms);
+      await finished;
+      if (invalid) throw Error();
+      if (!outcome) {
+        result={waiting:true};
+      } else {
+        if (outcome.turn!==turn || outcome.provider!==a.provider ||
+            (outcome.subscription!=null && outcome.subscription!==subscription.subscriptionId)) throw Error();
+        const after=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+        const tail=after.entries.at(-1), item=tail?.item;
+        const active=after.entries.findLast(e=>e.item.type==="user_message");
+        const now=await readDaemonInstance(home);
+        if (invalid || !now || !isSameDaemonInstance(instance,now) || after.agentId!==id ||
+            after.epoch!==before.epoch || after.activeSegmentStartSeq!==before.activeSegmentStartSeq ||
+            after.agent?.runtimeInfo?.sessionId!==sid || after.agent?.persistence?.sessionId!==sid ||
+            after.agent?.id!==id || after.agent?.provider!==a.provider || after.projection!=="projected" ||
+            after.direction!=="tail" || after.error!==null || after.retirements?.length ||
+            [after.hasOlder,after.hasNewer,after.gap,after.reset,after.staleCursor].some(v=>v!==false) ||
+            active?.turnId!==turn || active.item.messageId!==input || active.seqStart!==user.seqStart ||
+            item?.type!=="assistant_message" || !item.messageId || tail.turnId!==turn ||
+            tail.provider!==a.provider || pluginHash(tail.turnMetrics)!==outcome.footer) throw Error();
+        result={session,input,prompt,turn,first:user.seqStart,provider:a.provider,footer:outcome.footer,
+          seq:tail.seqEnd,message:item.messageId,last:hash(item.text),
+          event:pluginHash(["turn_completed",id,session,input,turn,a.provider,outcome.timestamp,outcome.footer])};
+      }
+    } finally {
+      clearTimeout(timer);
+      await subscription.release();
+    }
+    if (invalid) throw Error();
+    console.log(JSON.stringify(result));
   } else {
   const fs=await import("node:fs");
   function gate(signal) {
@@ -247,18 +325,108 @@ try {
           new Set(pool.accounts.map(a=>a.id)).size!==pool.accounts.length) throw Error();
     }
   }
-  const page = await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
-  const tail = page.entries.at(-1);
-  const reply = inspectPool ? page.entries.at(-2) : tail;
+  const head = await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+  // A saved receipt has an exact end cursor. If no receipt exists and the
+  // original exchange was displaced, read from the start to the next input.
+  const initial=operation?.step==="prefix";
+  const prefix=initial || (operation?.step==="reply" && operation.window!==undefined);
+  const through = operation?.step==="reply" ? operation.through : undefined;
+  const later=through!==undefined && through<head.window?.maxSeq;
+  const earlier=prefix || later || (through!==undefined && head.hasOlder===true);
+  if (through!==undefined && (prefix || !Number.isSafeInteger(through) || through<=0 ||
+      !operation.commit || through>head.window?.maxSeq)) throw Error();
+  if (prefix && (head.hasOlder!==true || head.window?.minSeq!==1 ||
+      client.getLastServerInfoMessage()?.features?.committedTurnCompletion!==true)) throw Error();
+  if ((prefix || through!==undefined) && (!head.epoch || head.agentId!==id || head.error!==null ||
+      head.hasNewer!==false || head.reset!==false || head.staleCursor!==false || head.gap!==false ||
+      head.direction!=="tail" || head.projection!=="projected" ||
+      !Array.isArray(head.retirements) || head.retirements.length ||
+      !Number.isSafeInteger(head.window?.maxSeq) || head.window.nextSeq!==head.window.maxSeq+1 ||
+      head.entries.at(-1)?.seqEnd!==head.window.maxSeq)) throw Error();
+  const page = earlier ? await client.fetchAgentTimeline(id,{direction:prefix?"after":"before",limit:1000,
+    cursor:{epoch:head.epoch,seq:prefix?0:through+1},projection:"projected",timeout:5000}) : head;
+  if (through!==undefined && page.entries.at(-1)?.seqEnd!==through) throw Error();
+  // Follow the original interval only, under the native read deadline. Keep
+  // every page on the same snapshot. Visible holes or overlaps are ambiguous.
+  let firstPage=page, history=page.entries;
+  if (earlier) {
+    const pages=[page.entries];
+    const direction=prefix?"after":"before";
+    let part=page, inputs=0;
+    for (;;) {
+      const rows=part.entries, low=rows[0]?.seqStart, high=rows.at(-1)?.seqEnd;
+      if (part.direction!==direction || part.projection!=="projected" ||
+          part.error!==null || part.agentId!==id || part.reset!==false ||
+          part.staleCursor!==false || part.gap!==false || !Array.isArray(part.retirements) ||
+          part.retirements.length || part.epoch!==head.epoch ||
+          part.activeSegmentStartSeq!==head.activeSegmentStartSeq ||
+          pluginHash(part.window)!==pluginHash(head.window) ||
+          pluginHash(part.agent)!==pluginHash(head.agent) ||
+          !Number.isSafeInteger(low) || !Number.isSafeInteger(high) ||
+          low<head.window.minSeq || low>high || high>head.window.maxSeq ||
+          part.hasNewer!==(high<head.window.maxSeq) || part.hasOlder!==(low>head.window.minSeq))
+        throw Error();
+      if (prefix) {
+        inputs+=rows.filter(e=>e.item.type==="user_message").length;
+        if (inputs>=3 || !part.hasNewer) break;
+      } else {
+        firstPage=part;
+        if (!part.hasOlder) break;
+      }
+      const cursor=prefix?part.endCursor:part.startCursor;
+      if (cursor?.epoch!==head.epoch || cursor.seq!==(prefix?high:low)) throw Error();
+      part=await client.fetchAgentTimeline(id,{direction,limit:1000,cursor,projection:"projected",timeout:5000});
+      if (prefix ? part.entries[0]?.seqStart!==high+1 : part.entries.at(-1)?.seqEnd!==low-1)
+        throw Error();
+      pages.push(part.entries);
+    }
+    if (pages.length>1) history=(prefix?pages:pages.reverse()).flat();
+  }
+  if (prefix) {
+    const inputs=history.filter(e=>e.item.type==="user_message");
+    const stop=inputs[2] ? history.indexOf(inputs[2]) : history.length;
+    const last=head.entries.at(-1)?.item;
+    if (page.hasOlder!==false || page.hasNewer!==true || history[0]?.seqStart!==1 || stop<4 ||
+        !inputs[1]?.turnId || last?.type!=="assistant_message" || head.agent?.status!=="idle" ||
+        (!inputs[2] && (history.at(-1)?.seqEnd!==head.window.maxSeq ||
+          pluginHash(history.at(-1))!==pluginHash(head.entries.at(-1)))) ||
+        head.entries.some(e=>e.seqStart>history[stop-1].seqEnd && e.turnId===inputs[1].turnId)) throw Error();
+    const window=pluginHash([page.epoch,page.window,page.activeSegmentStartSeq,head.agent?.updatedAt,
+      last.messageId,hash(last.text),history.slice(0,stop+1)]);
+    if (initial) {
+      const probe=history.slice(0,history.indexOf(inputs[1])).at(-1);
+      if (inputs[0].item.messageId!==operation.ready || hash(inputs[1].item.text)!==operation.prompt ||
+          last.messageId!==operation.tail[0] || hash(last.text)!==operation.tail[1] ||
+          !history[stop-1].turnCompletionSha256 || probe?.item.type!=="assistant_message" ||
+          hash(JSON.stringify([instance.serverId,id,page.agent?.runtimeInfo?.sessionId,
+                               page.epoch,page.activeSegmentStartSeq]))!==operation.session) throw Error();
+      const rows=[inputs[0],probe,inputs[1],history[stop-1],inputs[2]].filter(Boolean)
+        .map(({item:{type,messageId,text} })=>({type,messageId,text}));
+      if (rows[4]) rows[4].text=hash(rows[4].text);
+      console.log(JSON.stringify({rows,window}));
+      return;
+    }
+    if (!!operation.following!==!!inputs[2] || operation.window!==window) throw Error();
+  }
+  // When the first observation was missed, require an explicit boundary in
+  // both views. Never substitute the reply to the subsequent conversation.
+  const following = operation?.step==="reply" ? operation.following : undefined;
+  const boundary = following ? history.filter(e=>e.item.type==="user_message")[2] : undefined;
+  if (following && (!operation.commit || through!==undefined || !boundary || boundary.rejected ||
+      boundary.item.messageId!==following[0] || hash(boundary.item.text)!==following[1])) throw Error();
+  const interval = boundary ? history.slice(0,history.indexOf(boundary)) : history;
+  const tail = interval.at(-1);
+  const reply = inspectPool ? history.at(-2) : tail;
   const last = reply?.item;
-  const accepted = page.entries.findLast(e=>e.item.type==="user_message");
+  const accepted = interval.findLast(e=>e.item.type==="user_message");
   const input = accepted?.item;
   const agent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
   const queue = await client.listAgentQueue(id,{timeout:5000});
   const now = await readDaemonInstance(home);
   const sid = agent?.runtimeInfo?.sessionId;
   if (!now || !isSameDaemonInstance(instance,now) || page.error || page.reset || page.gap ||
-      page.staleCursor || page.hasNewer || page.agentId!==id ||
+      page.staleCursor || page.agentId!==id ||
+      (operation?.step==="reply" ? page.hasNewer!==(prefix || later) : page.hasNewer) ||
       last?.type!=="assistant_message" || typeof last.text!=="string" ||
       !input?.messageId || !page.epoch || !Number.isSafeInteger(tail.seqEnd) ||
       agent?.id!==id || agent.archivedAt || agent.activeTurn || agent.nextTurnPending ||
@@ -275,6 +443,107 @@ try {
             (!tail.turnId || tail.turnId===accepted.turnId),
     error:agent.lastError?hash(agent.lastError):null
   };
+  if (operation?.step==="reply") {
+    // The logs CLI omits native provider, turn and sequence provenance.
+    const rows=interval, segment=rows.slice(rows.indexOf(accepted));
+    const named=x=>typeof x==="string" && !!x.trim();
+    const peer=i=>i.agentMessage!==undefined || i.name==="agent_message" ||
+      i.callId?.startsWith("paseo-agent-message:");
+    const inputs=rows.filter(e=>e.item.type==="user_message");
+    if (boundary && (!named(boundary.turnId) || boundary.seqStart!==tail.seqEnd+1 ||
+        boundary.provider!==agent.provider || !Number.isSafeInteger(boundary.seqStart) ||
+        history.slice(rows.length).some(e=>peer(e.item) || e.rejected ||
+          e.provider!==agent.provider || e.item.type==="provider_switch" || e.item.type==="plugin" ||
+          !Number.isSafeInteger(e.seqStart) || e.seqStart<=tail.seqEnd ||
+          rows.some(old=>old.turnId===e.turnId || old.item.messageId && old.item.messageId===e.item.messageId))))
+      throw Error();
+    // Dispatch drops reasoning from its CLI view. Restrict the native
+    // readiness prefix to the original pair or one same-turn metadata row.
+    const probe=rows.slice(0,rows.indexOf(inputs[1])), ready=probe.at(-1);
+    if (!(probe.length===2 || probe.length===3 && probe[1].item.type==="reasoning") ||
+        probe[0]!==inputs[0] || !named(probe[0].turnId) || probe[0].turnId===inputs[1].turnId ||
+        ready.item.type!=="assistant_message" || ready.item.text.trim()!=="READY" ||
+        ready.seqEnd!==operation.ready || inputs[1].seqStart!==operation.ready+1 ||
+        probe.some((e,i)=>e.turnId!==probe[0].turnId || e.provider!==inputs[1].provider ||
+          e.rejected || !Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
+          e.seqStart>e.seqEnd || (i && e.seqStart!==probe[i-1].seqEnd+1) ||
+          !e.sourceSeqRanges?.length || e.sourceSeqRanges.at(-1).endSeq!==e.seqEnd ||
+          e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
+            !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq))) throw Error();
+    const effort=a=>a.effectiveThinkingOptionId??a.thinkingOptionId??null;
+    const same=a=>a?.id===id && a.provider===agent.provider && a.model===agent.model &&
+      a.persistence?.provider===agent.provider && a.persistence?.sessionId===sid &&
+      a.runtimeInfo?.provider===agent.provider && a.runtimeInfo?.sessionId===sid &&
+      a.runtimeInfo?.model===agent.model && a.workspaceId===agent.workspaceId &&
+      a.cwd===agent.cwd && a.title===agent.title && a.currentModeId===agent.currentModeId &&
+      a.updatedAt===agent.updatedAt && a.usageScopeKey===agent.usageScopeKey && effort(a)===effort(agent) &&
+      a.status==="idle" && !a.archivedAt && !a.lastError && !a.activeTurn && !a.nextTurnPending &&
+      a.waitingOn===0 && a.pendingPermissions?.length===0 &&
+      (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0 &&
+      Object.entries(operation.labels).every(([k,v])=>a.labels?.[k]===v);
+    if (page.projection!=="projected" || page.direction!==(prefix?"after":earlier?"before":"tail") ||
+        [page.gap,page.staleCursor,page.reset,firstPage.hasOlder].some(v=>v!==false) ||
+        page.error!==null || page.retirements?.length || head.window?.maxSeq!==head.entries.at(-1)?.seqEnd ||
+        page.window.nextSeq!==page.window.maxSeq+1 || !same(agent) || !same(page.agent) || !same(head.agent) ||
+        page.window.minSeq!==rows[0].seqStart || inputs.length!==operation.inputs.length ||
+        inputs.some(({item:i,rejected},n)=>rejected || i.images?.length ||
+          i.messageId!==operation.inputs[n][0] || hash(i.text)!==operation.inputs[n][1]) ||
+        rows.some(e=>peer(e.item)) || !Array.isArray(tail.turnMetrics) || !tail.turnMetrics.length ||
+        segment.some(e=>e!==tail && e.turnMetrics!==undefined) ||
+        !named(accepted.turnId) || !named(last.messageId) || !named(input.text) ||
+        !named(last.text) || last.text.includes("…[truncated ") || input.images?.length ||
+        input.messageId===last.messageId || accepted.seqEnd>=tail.seqStart ||
+        rows.some(e=>e!==accepted && e.item.messageId===input.messageId ||
+                     e!==tail && e.item.messageId===last.messageId ||
+                     e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
+    const spans=[];
+    for (const e of segment) {
+      const item=e.item, ranges=e.sourceSeqRanges;
+      if (e.rejected || e.turnId!==accepted.turnId || e.provider!==agent.provider ||
+          !Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
+          !ranges?.length || ranges[0].startSeq!==e.seqStart || ranges.at(-1).endSeq!==e.seqEnd ||
+          (e!==tail && e.seqEnd>=tail.seqStart) ||
+          (e!==accepted && e.seqStart<=accepted.seqEnd) ||
+          (e!==accepted && !["assistant_message","reasoning","tool_call","todo"].includes(item.type)) ||
+          (item.type==="tool_call" && item.status!=="completed"))
+        throw Error();
+      for (const range of ranges) spans.push(range);
+    }
+    let cursor=accepted.seqStart;
+    for (const {startSeq,endSeq} of spans.sort((a,b)=>a.startSeq-b.startSeq)) {
+      if (startSeq!==cursor || !Number.isSafeInteger(endSeq) || endSeq<cursor) throw Error();
+      cursor=endSeq+1;
+    }
+    if (cursor!==tail.seqEnd+1) throw Error();
+    const features=client.getLastServerInfoMessage()?.features;
+    if (operation.commit && features?.committedTurnCompletion===true) {
+      if (features.timelineRewindOperations!==true || !Array.isArray(page.retirements) ||
+          !named(input.clientMessageId) || input.clientMessageId!==input.messageId ||
+          !/^[a-f0-9]{64}$/.test(operation.commit) ||
+          tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
+      // Replay the public commitment using the prompt digest reserved before the send.
+      // The native SDK never returns provider-private handoff text.
+      const binding=["paseo.completed-turn.v1",id,page.epoch,page.activeSegmentStartSeq,
+        sid,agent.provider,agent.model,accepted.turnId,accepted.seqStart,
+        input.messageId,input.clientMessageId,input.text,operation.commit,
+        tail.seqStart,tail.seqEnd,last.messageId,last.text,
+        tail.turnMetrics.map(m=>[m.label,m.value,m.tone??null])];
+      const committed=hash(JSON.stringify(binding));
+      if (tail.turnCompletionSha256!==committed) throw Error();
+      evidence.committed=committed;
+    }
+    if (operation.reviewId!==undefined) {
+      if (input.clientMessageId!==operation.reviewId || input.messageId!==operation.reviewId)
+        throw Error();
+      evidence.reviewTurn=pluginHash([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq,
+        agent.provider,agent.model,accepted.turnId,accepted.seqStart,input.messageId,
+        input.clientMessageId,input.text]);
+    }
+    Object.assign(evidence,{sid,title:hash(agent.title),first:accepted.seqStart,turn:accepted.turnId,
+      message:last.messageId,prompt:hash(input.text),footer:pluginHash(tail.turnMetrics)});
+    console.log(JSON.stringify(evidence));
+    return;
+  }
   if (inspectPool) {
     const family=agent.provider, item=tail.item, row=item.data;
     const other=family==="claude" ? "ChatGPT" : "Claude";
@@ -323,7 +592,7 @@ try {
                     a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null)) throw Error();
     evidence.pool=hash(JSON.stringify([evidence.pool??null,destination,ready.map(a=>a.id).sort()]));
   }
-  if (operation?.step==="resume" || operation?.step==="resume-proof") {
+  if (["resume","resume-proof","review"].includes(operation?.step)) {
     const {step,source,text,messageId,seq,priorInput} = operation;
     if (page.hasOlder || !evidence.started || evidence.session!==operation.session ||
         (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0)!==0 ||
@@ -359,6 +628,11 @@ try {
           evidence.status!==(operation.error===null?"idle":"error") ||
           !Number.isFinite(operation.expiry) || Date.now()>=operation.expiry ||
           typeof client.sendAgentMessage!=="function") throw Error();
+      if (step==="review" && (process.env.PASEO_AGENT_ID || last.text.trim()!=="READY" ||
+          (operation.reviewerSession && operation.reviewerSession!==sid) ||
+          entries.filter(e=>e.item.type==="user_message").length!==1 ||
+          entries.some(e=>!["user_message","reasoning","assistant_message"].includes(e.item.type))))
+        throw Error();
       // The caller commits the exact intent before admitting this single call.
       // EOF on the private socket means the supervisor disappeared. Do nothing.
       gate("?");
@@ -394,7 +668,10 @@ try {
         throw Error();
       }
       const sourceAgentId=process.env.PASEO_AGENT_ID?.trim() || undefined;
-      await client.sendAgentMessage(id,text,{messageId,activeTurnBehavior:"queue",sourceAgentId});
+      const ack=await client.sendAgentMessage(id,text,{messageId,activeTurnBehavior:"queue",sourceAgentId});
+      // Do not project a missing acknowledgment from a later timeline entry.
+      if (step==="review" && ack?.messageId===messageId && ack.deliveryStatus==="queued" &&
+          ack.activeTurnBehavior==="queue") fs.writeSync(operation.gate,"="+pluginHash(ack));
     }
   } else if (operation && operation.step!=="pool") {
     const {step, target, source, text, messageId} = operation;
@@ -517,6 +794,12 @@ def _issue(cli, command, operation, reserve):
                             return {"withheld": True}
                     control.sendall(b"!")
                     reply = control.recv(1)
+                if reply == b"=" and operation["step"] == "review":
+                    with control.makefile("rb") as stream:
+                        digest = stream.read(64)
+                    if re.fullmatch(rb"[a-f0-9]{64}", digest):
+                        child.wait(timeout=25)
+                        return {"send_response_sha256": digest.decode("ascii")}
                 child.wait(timeout=25)
                 if reply == b"-":
                     return {"withheld": True}
