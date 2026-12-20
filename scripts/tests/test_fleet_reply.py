@@ -485,6 +485,72 @@ class NativeReply(unittest.TestCase):
             observe(passed, failed)
         self.assert_unresolved()
 
+    def test_watched_recheck_needs_issuing_event_then_identical_sealed_trace(self):
+        state, attempt, labels, place, failed, passed = self.guarded_calls()
+        del state["initiator"]
+        recovery = state["recovery"]
+        recovery["watch"] = state["watch_intent"]
+        later = dict(type="user_message", text="Continue", messageId="follow")
+        admission = dict(first=6, turn=d._sha("later-turn"), session=recovery["session"])
+        step = dict(accepted_id="follow", seq=5, prompt_hash=d._sha("Continue"),
+                    resume=dict(id="follow", admission=admission))
+        recovery["attempts"] = [step]
+
+        def write(*tools, change=False, result=ANSWER):
+            def admit(doc):
+                for row in doc["page"]["entries"][5:]:
+                    row["turnId"] = "later-turn"
+                if change:
+                    doc["page"]["entries"][6]["item"]["callId"] = "substituted"
+
+            self.write(READ, answer("earlier", "old"), later, *tools, answer(result), alter=admit)
+
+        def read(**kw):
+            return reply.proof(state, attempt, place, fixture.TITLE, labels, self.a["rows"], **kw)
+
+        write(failed, passed)
+        event = reply.wait(state, attempt, labels, self.a["rows"], 3)
+        self.assertTrue(event)
+        with self.assertRaises(ValueError):
+            read(terminal=event)
+        for marker in ("KONTOR_CHECKPOINT", "KONTOR_HANDOFF"):
+            text = f"{marker} {self.goal}"
+            write(failed, passed, result=text)
+            fields = dict(goal_id=self.goal, brief=fixture.TITLE + "\n" + text)
+            rows = self.a["rows"]
+            marker_event = reply.wait(state, attempt, labels, rows, 3)
+            self.assertTrue(marker_event)
+            with self.assertRaises(ValueError):
+                read(terminal=marker_event, issuing_final=not d.continuation.checkpoint(fields, rows[-1]))
+        write(failed, passed)
+        with self.assertRaises(ValueError):
+            read()
+        for change in (
+            dict(watch_rechecks=False), dict(watch_intent="changed"),
+            dict(review_required=True, review_input="follow"), dict(initiator=fixture.DIGEST),
+        ):
+            with patch.dict(state, change), self.assertRaises(ValueError):
+                read(terminal=event, issuing_final=True)
+        with patch.dict(recovery, attempts=[{"switch": {}}, step]), self.assertRaises(ValueError):
+            read(terminal=event, issuing_final=True)
+        write(failed, passed, change=True)
+        with self.assertRaises(ValueError):
+            read(terminal=event, issuing_final=True)
+        write(failed, passed)
+        sealed = read(terminal=event, issuing_final=True)
+        self.assertEqual(sealed["rechecked_sha256"], d.continuation.pool_hash([failed, passed]))
+        self.assertNotIn("check.py", json.dumps(sealed))
+        state["reply_proof"] = sealed
+        self.assertEqual(read(), sealed)
+        with patch.dict(state, reply_proof={k: v for k, v in sealed.items() if k != "rechecked_sha256"}):
+            with self.assertRaises(ValueError):
+                read()
+        for tools in ((failed,), (failed, dict(passed, callId="other")), (READ, passed)):
+            write(*tools)
+            with self.assertRaises(ValueError):
+                read()
+        self.assert_unresolved()
+
     def test_exact_admitted_continuation_only(self):
         for kind in ("resume", "switch"):
             with self.subTest(kind=kind):
