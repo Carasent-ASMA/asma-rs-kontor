@@ -17,7 +17,7 @@ installed = watches.installed
 
 
 def local_job(installed, root, *, shared=None):
-    host, template = installed
+    _, template = installed
     folder = configure(root, "LOCAL")
     shutil.copyfile(
         template / "orchestration/tooling.yml",
@@ -25,7 +25,7 @@ def local_job(installed, root, *, shared=None):
     )
     project = Project(folder)
     pin = project.bind(shared=shared)
-    return watcher.Watcher(project, host.standing), pin
+    return watches.project_job(project), pin
 
 
 def test_local_enrollment_requires_stopped_owner_and_never_borrows_a_grant(
@@ -149,7 +149,7 @@ def test_dormant_local_project_cannot_grant_new_supervision(installed, tmp_path,
 
 
 def test_cli_authorization_reads_selected_files_without_publishing_changes(
-    installed, tmp_path, monkeypatch
+    installed, tmp_path
 ):
     from kontor_fleet import __main__ as cli
 
@@ -157,7 +157,6 @@ def test_cli_authorization_reads_selected_files_without_publishing_changes(
     root = job.tracker.config
     proof = job.standing()
     (proof.folder / "DISABLED").touch()
-    monkeypatch.setattr(watcher, "LaunchAgent", lambda label: job.standing)
     flags = [
         "--config-dir",
         str(root),

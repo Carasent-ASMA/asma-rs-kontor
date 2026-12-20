@@ -12,6 +12,9 @@ from pathlib import Path
 
 from . import continuation, guidance
 
+# Leave time in the native transport budget for the saved-row readback.
+SWITCH_WAIT = 20
+
 
 def peer(item: dict) -> bool:
     """Paseo can represent a new peer input as a completed tool, even on the same turn."""
@@ -49,12 +52,16 @@ def wait(state, attempt, labels, rows, seconds):
         user = next(row for row in reversed(rows) if row.get("type") == "user_message")
         if user.get("messageId") != expected or _digest(user["text"]) != active["prompt_hash"]:
             return None
+        switching = bool(active.get("switch"))
         operation = dict(
             step="terminal",
             labels=labels,
             input=expected,
             prompt=active["prompt_hash"],
-            deadline=int(1000 * (time.time() + min(10, seconds))),
+            switching=switching,
+            provider=attempt["provider"],
+            model=attempt["model"],
+            deadline=int(1000 * (time.time() + min(SWITCH_WAIT if switching else 10, seconds))),
         )
         witness = continuation._native(attempt, operation)
         return {} if witness == {"waiting": True} else witness

@@ -7,11 +7,14 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -21,6 +24,10 @@ from .project import Project
 
 _AMENDMENT = "DIRECT-SUPERVISION.json"
 _SCHEMA = "kontor/direct-supervision@1"
+_JOB_SCHEMA = "kontor/direct-supervision@2"
+_JOB_ENV = (
+    "AUTONOMY_COORDINATOR", "AUTONOMY_DELEGATION", "AUTONOMY_SUPERVISION", "XDG_STATE_HOME", "PATH"
+)
 
 
 def _owned(path: Path, *, private: bool = False) -> None:
@@ -34,6 +41,102 @@ def _owned(path: Path, *, private: bool = False) -> None:
         raise ValueError("Unsafe watcher file.")
 
 
+def _job_report(target: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["/bin/launchctl", "print", target],
+            stderr=subprocess.DEVNULL,
+            env={"LC_ALL": "C"},
+            timeout=3,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Cannot confirm the running project worker.") from exc
+
+
+@dataclass(frozen=True)
+class _Job:
+    """Proof of a particular command, distinct from permission to enroll work."""
+
+    digest: str
+    launch: Path
+    config: Path
+    argv: tuple[str, ...]
+    environment: dict = field(repr=False)
+
+    def check_loaded(self, *, executing: bool) -> None:
+        if executing and (
+            # Framework Python on macOS can rewrite argv[0] to its internal launcher.
+            sys.executable != self.argv[0]
+            or tuple(sys.orig_argv[1:]) != self.argv[1:]
+            or any(os.environ.get(k) != v for k, v in self.environment.items())
+        ):
+            raise ValueError("Expected the original project worker invocation.")
+        target = f"gui/{os.getuid()}/{self.argv[-1]}"
+        report = _job_report(target)
+        # Ignore nested processes and the separate inherited and default environments.
+        def values(key):
+            return re.findall(rf"^\t{key} = (.*)$", report, re.MULTILINE)
+
+        sections = re.findall(r"^\tenvironment = \{\n(.*?)^\t\}$", report, re.MULTILINE | re.DOTALL)
+        if len(sections) != 1 or any(
+            re.findall(rf"^\t\t{key} => (.*)$", sections[0], re.MULTILINE) != [self.environment[key]]
+            for key in _JOB_ENV if key in self.environment
+        ):
+            raise ValueError("Expected the approved project job environment.")
+        expected = "".join(f"\t\t{arg}\n" for arg in self.argv)
+        if (
+            not report.startswith(target + " = {\n")
+            or values("path") != [str(self.launch)]
+            or values("program") != [self.argv[0]]
+            or re.findall(r"^\targuments = \{\n(.*?)^\t\}$", report, re.MULTILINE | re.DOTALL)
+            != [expected]
+        ):
+            raise ValueError("Missing or changed project job.")
+        if executing and (values("state") != ["running"] or values("pid") != [str(os.getpid())]):
+            raise ValueError("Expected the registered project worker.")
+
+
+def _project_job(launch: Path, raw: bytes, job: dict, config: Path) -> _Job:
+    root = Path(__file__).resolve(strict=True).parent
+    entry = root / "__main__.py"
+    argv = (
+        sys.executable, "-I", "-B", str(entry), "--config-dir", str(config),
+        "tick", "--label", job["Label"],
+    )
+    if (
+        "Program" in job
+        or job.get("Disabled")
+        or job["ProgramArguments"] != list(argv)
+        or any("\n" in arg or "\r" in arg for arg in argv)
+    ):
+        raise ValueError("Expected the installed project tick command.")
+    env = job["EnvironmentVariables"]
+    for key in _JOB_ENV:
+        value = guidance._text(env.get(key))
+        if "\n" in value or "\r" in value:
+            raise ValueError("Invalid project worker environment.")
+    if not Path(env["XDG_STATE_HOME"]).is_absolute() or not all(
+        Path(part).is_absolute() for part in env["PATH"].split(os.pathsep)
+    ):
+        raise ValueError("Expected absolute project worker paths.")
+    if not all(shutil.which(name, path=env["PATH"]) for name in ("git", "node", "paseo")):
+        raise ValueError("Missing project worker dependency.")
+    _owned(entry)
+    if not entry.stat().st_size:
+        raise ValueError("Missing project worker.")
+    runtime = Path(sys.executable).resolve(strict=True)
+    files = {}
+    for module in root.glob("*.py"):
+        _owned(module)
+        files[module.name] = hashlib.sha256(module.read_bytes()).hexdigest()
+    digest = guidance._hash([
+        hashlib.sha256(raw).hexdigest(), str(runtime), sys.version,
+        hashlib.sha256(runtime.read_bytes()).hexdigest(), files,
+    ])
+    return _Job(digest, launch, config, argv, env)
+
+
 @dataclass(frozen=True)
 class Standing:
     """Live proof supplied by the installed watcher adapter on every authority check."""
@@ -41,6 +144,7 @@ class Standing:
     folder: Path
     digest: str
     owner: str
+    job: _Job | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +154,7 @@ class LaunchAgent:
     label: str
     worker: str = "watcher.py"
     holder: str = "programme_coordinator"
+    config: Path | None = None
 
     def __call__(self) -> Standing:
         if not all(
@@ -59,7 +164,8 @@ class LaunchAgent:
         launch = Path.home() / "Library/LaunchAgents" / (self.label + ".plist")
         _owned(launch)
         try:
-            job = plistlib.loads(launch.read_bytes())
+            raw = launch.read_bytes()
+            job = plistlib.loads(raw)
             env = job["EnvironmentVariables"]
             base = Path(env["AUTONOMY_DELEGATION"])
             worker = Path(job["ProgramArguments"][-1])
@@ -73,15 +179,19 @@ class LaunchAgent:
             job.get("Label") != self.label
             or not base.is_absolute()
             or base.name != "STANDING-RETRY-DELEGATION.json"
-            or not worker.is_absolute()
-            or worker.resolve(strict=True) != folder / self.worker
             or not checkpoint.is_absolute()
             or Path(os.environ.get("XDG_STATE_HOME") or state)
             != Path(env.get("XDG_STATE_HOME") or state)
         ):
             raise ValueError("Installed watcher identity or state directory changed.")
+        execution = None
+        if self.config is not None and not worker.is_absolute():
+            execution = _project_job(launch, raw, job, self.config)
+        else:
+            if not worker.is_absolute() or worker.resolve(strict=True) != folder / self.worker:
+                raise ValueError("Installed watcher changed.")
+            _owned(worker)
         _owned(base)
-        _owned(worker)
         _owned(checkpoint, private=True)
         active, _ = guidance._json(checkpoint, limit=4 * 1024 * 1024)
         owner = direct._mapping(active.get("owner"))
@@ -94,7 +204,7 @@ class LaunchAgent:
             or direct._mapping(frame.get("holders")).get(self.holder) != coordinator
         ):
             raise ValueError("Missing active watcher owner or standing delegation.")
-        return Standing(folder, digest, guidance._hash(owner))
+        return Standing(folder, digest, guidance._hash(owner), execution)
 
 
 def pending(project: str) -> bool:
@@ -197,6 +307,10 @@ class Watcher:
             or info.st_mode & 0o022
         ):
             raise ValueError("Unsafe watcher directory.")
+        if proof.job:
+            expected = Project(proof.job.config, create_state=False)
+            if expected.selector != self.tracker.selector or self.schema != _SCHEMA:
+                raise ValueError("Project worker selection changed.")
         guidance._sha(proof.digest)
         guidance._sha(proof.owner)
         return proof
@@ -264,6 +378,8 @@ class Watcher:
             or os.environ.get("PASEO_AGENT_ID")
         ):
             raise ValueError("Expected a stopped watcher, exact standing digest and bindings.")
+        if self.schema == _JOB_SCHEMA or (self.schema == _SCHEMA and not proof.job):
+            raise ValueError("New standalone grants require a project worker.")
         for binding in bindings:
             _eligible(pin, binding)
         source = self._source(pin)
@@ -281,6 +397,8 @@ class Watcher:
             bindings=sorted(bindings),
             generation=os.urandom(16).hex(),
         )
+        if proof.job:
+            grant.update(schema=_JOB_SCHEMA, job=proof.job.digest)
         data = (json.dumps(grant, indent=2, sort_keys=True) + "\n").encode()
         amendment = proof.folder / _AMENDMENT
         _owned(stop)
@@ -297,11 +415,18 @@ class Watcher:
             os.fsync(output.fileno())
         return {"amendment": str(amendment), "digest": hashlib.sha256(data).hexdigest()}
 
-    def read_grant(self) -> tuple[dict, str]:
+    def read_grant(
+        self, *, executing: bool = False, enrolling: bool = False
+    ) -> tuple[dict, str]:
         proof = self._standing()
         amendment = proof.folder / _AMENDMENT
         _owned(amendment, private=True)
         grant, token = guidance._json(amendment)
+        if proof.job:
+            if grant.get("job") != proof.job.digest:
+                raise ValueError("Project worker changed.")
+        elif self.schema == _JOB_SCHEMA or "job" in grant:
+            raise ValueError("Missing project worker.")
         if isinstance(self.tracker, Project):
             self.tracker.check_watch_state()
             guidance._sha(grant.get("local_snapshot"))
@@ -318,7 +443,7 @@ class Watcher:
                 raise ValueError("Expected a tracked delegation.")
         if (
             os.path.lexists(proof.folder / "DISABLED")
-            or grant.get("schema") != self.schema
+            or grant.get("schema") != (_JOB_SCHEMA if proof.job else self.schema)
             or grant.get("standing_sha256") != proof.digest
             or grant.get("status") != "active"
             or grant.get("owner") != proof.owner
@@ -333,12 +458,14 @@ class Watcher:
             raise ValueError("Watcher authorization stopped or changed.")
         guidance._sha(grant.get("project"))
         guidance._sha(grant.get("origin"))
+        if proof.job and (executing or enrolling):
+            proof.job.check_loaded(executing=executing)
         return grant, token
 
     def registration(self, pin: Path, binding: str, *, retained: bool = False) -> str | None:
         """Enroll only at first dispatch. Retained pins honor subsequent revocation."""
         try:
-            grant, token = self.read_grant()
+            grant, token = self.read_grant(enrolling=not retained)
             if binding not in grant["bindings"]:
                 return None
             source = self._source(pin, retained=retained)
@@ -374,7 +501,7 @@ class Watcher:
         """Bind a sweep to the selected project and recheck authority before each effect."""
 
         def authorized() -> dict:
-            grant, token = self.read_grant()
+            grant, token = self.read_grant(executing=True)
             if token != digest or self._selected() != pin:
                 raise ValueError("Watcher delegation or selection changed.")
             return grant

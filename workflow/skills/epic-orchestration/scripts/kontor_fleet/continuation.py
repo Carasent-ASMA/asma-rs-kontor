@@ -324,7 +324,7 @@ try {
   } else if (operation?.step==="terminal") {
     // A bounded foreground wait. The stream carries the outcome. A second
     // read must find its newly saved metrics on the exact assistant row.
-    const {labels,input,prompt,deadline}=operation;
+    const {labels,input,prompt,deadline,switching,provider,model}=operation;
     let armed=false, invalid=false, outcome, resolve, timer;
     const finished=new Promise(r=>{resolve=r});
     const fail=()=>{invalid=true; resolve()};
@@ -337,7 +337,7 @@ try {
             i?.agentMessage!==undefined || i?.name==="agent_message" ||
             i?.callId?.startsWith("paseo-agent-message:")) fail();
       } else if (e.type==="turn_completed") {
-        if (!armed || outcome || !e.turnId || e.nextTurnPending || !Array.isArray(e.metrics) ||
+        if (!armed || Date.now()>=deadline || outcome || !e.turnId || e.nextTurnPending || !Array.isArray(e.metrics) ||
             !e.metrics.length || e.metrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string") ||
             !p.timestamp || !Number.isFinite(Date.parse(p.timestamp))) return fail();
         outcome={turn:e.turnId,provider:e.provider,footer:pluginHash(e.metrics),
@@ -349,24 +349,57 @@ try {
     let result;
     try {
       await subscription.ready;
-      const before=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
-      const a=before.agent, sid=a?.runtimeInfo?.sessionId;
-      const user=before.entries.findLast(r=>r.item.type==="user_message");
-      const turn=user?.turnId;
-      if (invalid || before.agentId!==id || !before.epoch || before.projection!=="projected" ||
-          before.direction!=="tail" || before.error!==null || before.retirements?.length ||
-          [before.hasOlder,before.hasNewer,before.gap,before.reset,before.staleCursor].some(v=>v!==false) ||
-          !turn || user.item.messageId!==input || hash(user.item.text)!==prompt ||
-          a?.id!==id || a.status!=="running" || a.activeTurn?.turnId!==turn ||
-          a.provider!==user.provider || user.rejected || a.nextTurnPending || a.archivedAt ||
-          a.pendingPermissions?.length!==0 ||
-          !sid || a.persistence?.sessionId!==sid || a.persistence.provider!==a.provider ||
-          a.runtimeInfo.provider!==a.provider || a.runtimeInfo.model!==a.model ||
-          Object.entries(labels).some(([k,v])=>a.labels?.[k]!==v) ||
-          before.entries.some(e=>e.turnId===turn && e.turnMetrics!==undefined)) throw Error();
+      // A fresh destination can expose its running input before the provider
+      // binds a session. Keep one subscription. Only missing information may
+      // settle, never a conflicting identity or an event before arming.
+      const start=Date.now(), until=Math.min(deadline,start+4000);
+      if (!Number.isSafeInteger(deadline) || deadline-start>(switching?20000:10000)) throw Error();
+      let sid,anchor;
+      function snapshot(page,running) {
+        const a=page.agent, user=page.entries.findLast(r=>r.item.type==="user_message");
+        const turn=user?.turnId;
+        const key=JSON.stringify([page.epoch,page.activeSegmentStartSeq,turn,user?.seqStart,
+          a?.workspaceId,a?.cwd,a?.title,a?.currentModeId,a?.effectiveThinkingOptionId??a?.thinkingOptionId]);
+        anchor??=key;
+        if (invalid || key!==anchor || page.agentId!==id || !page.epoch || page.projection!=="projected" ||
+            page.direction!=="tail" || page.error!==null || page.retirements?.length ||
+            [page.hasOlder,page.hasNewer,page.gap,page.reset,page.staleCursor].some(v=>v!==false) ||
+            !turn || user.item.messageId!==input || hash(user.item.text)!==prompt || user.item.images?.length ||
+            page.entries.some(e=>e.item.agentMessage!==undefined || e.item.name==="agent_message" ||
+              e.item.callId?.startsWith("paseo-agent-message:") || (e.item.messageId===input && e!==user)) ||
+            a?.id!==id || (running ? a.status!=="running" || a.activeTurn?.turnId!==turn :
+              a.status!=="idle" || a.activeTurn) ||
+            a.provider!==provider || a.model!==model || user.provider!==provider ||
+            user.rejected || a.nextTurnPending || a.archivedAt || a.pendingPermissions?.length!==0 ||
+            Object.entries(labels).some(([k,v])=>a.labels?.[k]!==v) ||
+            (running && page.entries.some(e=>e.turnId===turn && e.turnMetrics!==undefined))) throw Error();
+        const live=a.runtimeInfo, saved=a.persistence;
+        for (const value of [live?.sessionId,saved?.sessionId]) {
+          if (value==null) continue;
+          sid??=value;
+          if (!value || typeof value!=="string" || sid!==value) throw Error();
+        }
+        if ((live?.provider!=null && live.provider!==provider) ||
+            (saved?.provider!=null && saved.provider!==provider) ||
+            (live?.model!=null && live.model!==model)) throw Error();
+        if (sid && live?.sessionId===sid && saved?.sessionId===sid &&
+            live.provider===provider && saved.provider===provider && live.model===model) return {a,user,turn};
+        if (!running || !switching || Date.now()>=until) throw Error();
+      }
+      let before,bound;
+      while (!bound) {
+        const ms=deadline-Date.now();
+        if (invalid || ms<=0) throw Error();
+        before=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",
+          timeout:Math.min(5000,ms)});
+        bound=snapshot(before,true);
+        if (bound) break;
+        await new Promise(r=>setTimeout(r,Math.min(250,until-Date.now())));
+      }
+      const {a,user,turn}=bound;
       const session=hash(JSON.stringify([instance.serverId,id,sid,before.epoch,before.activeSegmentStartSeq]));
       const ms=deadline-Date.now();
-      if (ms<=0 || ms>10000) throw Error();
+      if (ms<=0 || invalid) throw Error();
       armed=true;
       timer=setTimeout(resolve,ms);
       await finished;
@@ -378,15 +411,9 @@ try {
             (outcome.subscription!=null && outcome.subscription!==subscription.subscriptionId)) throw Error();
         const after=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
         const tail=after.entries.at(-1), item=tail?.item;
-        const active=after.entries.findLast(e=>e.item.type==="user_message");
+        snapshot(after,false);
         const now=await readDaemonInstance(home);
-        if (invalid || !now || !isSameDaemonInstance(instance,now) || after.agentId!==id ||
-            after.epoch!==before.epoch || after.activeSegmentStartSeq!==before.activeSegmentStartSeq ||
-            after.agent?.runtimeInfo?.sessionId!==sid || after.agent?.persistence?.sessionId!==sid ||
-            after.agent?.id!==id || after.agent?.provider!==a.provider || after.projection!=="projected" ||
-            after.direction!=="tail" || after.error!==null || after.retirements?.length ||
-            [after.hasOlder,after.hasNewer,after.gap,after.reset,after.staleCursor].some(v=>v!==false) ||
-            active?.turnId!==turn || active.item.messageId!==input || active.seqStart!==user.seqStart ||
+        if (invalid || !now || !isSameDaemonInstance(instance,now) ||
             item?.type!=="assistant_message" || !item.messageId || tail.turnId!==turn ||
             tail.provider!==a.provider || pluginHash(tail.turnMetrics)!==outcome.footer) throw Error();
         result={session,input,prompt,turn,first:user.seqStart,provider:a.provider,footer:outcome.footer,

@@ -193,8 +193,12 @@ A foreground wait on a running, reserved input can observe its native
 and turn. The event's previously absent metrics must appear on the exact
 final assistant row. An idle status, an attached footer or a generic
 `send` completion alone is insufficient. A restarted foreground owner can
-reattach while that turn is running. Passive reads and watcher sweeps do
-not subscribe. A compatible adapter can instead commit the completion
+reattach while that turn is running. A watcher that just issued the
+continuation may also listen once for that reserved input. The window
+is at most ten seconds for a resume and twenty for a provider switch,
+within the existing deadline. A destination may bind its session ID
+late. Verify the same running turn before accepting the event. Passive
+scans never subscribe. A compatible adapter can commit the completion
 digest with the saved terminal metrics. A registered observer may recover
 a missed event from that record. Check the original session, payload,
 accepted input, turn, result and saved row. For a switch, also require
@@ -404,8 +408,11 @@ assignment. Keep required independent review and lifecycle holds.
 - `watch_bindings` registers eligible supervised assignments with the
   local recovery ledger, including delegated work with a verifiable
   parent. Require an absolute config pin and recheck the original parent
-  session before each takeover. The consuming CLI must supply a separate
-  watcher grant and invoke the sweep on each authorized tick. The
+  session before each takeover. Use the standalone project worker or
+  an existing project adapter under its own standing authorization.
+  Bind new standalone work to the approved job, project configuration
+  directory and installed runtime. Keep the original grant for earlier
+  assignments. Invoke the sweep only on authorized ticks. The
   registration hook must return only a non-secret digest or reference.
   Its value is stored in the private ledger. Never supply a credential.
   With no hook the foreground caller retains supervision.
