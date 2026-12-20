@@ -86,6 +86,33 @@ async function fixture(adam = false) {
 }
 
 describe("project chat routing", () => {
+  it("saves a direct root and creates only in the matching, already bound Paseo workspace", async () => {
+    const s = await fixture(true);
+    const path = join(s.root, "volume");
+    await rename(s.cwd, path);
+    await symlink(path, s.cwd);
+    const { id, aliasId } = await inspectFolder("host", s.cwd, "verify");
+    const project = s.library.projects[0]!;
+    project.path = path;
+    s.library.selected = project.id = id;
+    expect((await s.service.options({ projectId: id })).enabled).toBe(false);
+    project.workspacePath = s.cwd;
+    expect((await s.service.options({ projectId: id })).enabled).toBe(false);
+    s.library.selected = project.id = aliasId!;
+    const options = await s.service.options({ projectId: aliasId! });
+    expect(options).toMatchObject({ enabled: true, desks: [{ cwd: s.cwd, lead: { ADHOC: "workspace" } }] });
+    const request = () => s.request({ ...quick, projectId: options.catalogProjectId! });
+    expect((await s.service.create(request())).state).toBe("verified");
+    project.path = s.root;
+    expect((await s.service.create(request())).state).toBe("refused");
+    project.path = path;
+    await rm(s.cwd);
+    await symlink(s.root, s.cwd);
+    expect((await s.service.create(request())).state).toBe("refused");
+    expect(s.create).toHaveBeenCalledOnce();
+    expect(s.provision).not.toHaveBeenCalled();
+  });
+
   it("keeps the native workspace path only after explicitly binding the moved folder", async () => {
     const s = await fixture(true);
     const destination = join(s.root, "moved");

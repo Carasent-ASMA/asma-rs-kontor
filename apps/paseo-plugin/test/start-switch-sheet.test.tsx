@@ -210,6 +210,70 @@ describe("project root editor", () => {
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
+  it("offers to retain the existing workspace when the operator enters its direct root", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change("/volume/catalog");
+    const root = { path: "/volume/catalog", id: folder("d"), matchingIds: [selected.id] };
+    p.verify.mockResolvedValue(root);
+    await p.save();
+    expect(model.settings.save).not.toHaveBeenCalled();
+    expect(p.render().some(n => [n.props.children].flat().includes(selected.path))).toBe(true);
+    const alias = { ...root, aliasId: selected.id };
+    p.verify.mockResolvedValueOnce(root).mockResolvedValueOnce(alias);
+    await p.save("Keep workspace");
+    expect(model.settings.save).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary:
+      { ...library, projects: [{ ...selected, path: root.path, workspacePath: selected.path }, other] } }, "rev-1");
+    expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it("does not bind a moved workspace or silently accept a changed destination", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change("/volume/catalog");
+    const root = { path: "/volume/catalog", id: folder("d"), matchingIds: [selected.id] };
+    p.verify.mockResolvedValue(root);
+    await p.save();
+    const moved = { ...root, path: "/elsewhere", aliasId: selected.id };
+    p.verify.mockResolvedValueOnce(root).mockResolvedValueOnce(moved);
+    await p.save("Keep workspace");
+    expect(model.settings.save).not.toHaveBeenCalled();
+    expect(text(p.render())).toContain("same folder");
+    await p.save("Use root only");
+    expect(model.settings.save).toHaveBeenCalledExactlyOnceWith({ ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary:
+      { ...library, selected: root.id, projects: [{ ...selected, id: root.id, path: root.path }, other] } }, "rev-1");
+  });
+
+  it("requires a new choice if the direct root changes before saving", async () => {
+    const p = panel();
+    p.edit("ASMA"); p.change("/volume/catalog");
+    const root = { path: "/volume/catalog", id: folder("d"), matchingIds: [selected.id] };
+    p.verify.mockResolvedValueOnce(root);
+    await p.save();
+    p.verify.mockResolvedValueOnce({ path: root.path, id: folder("e") });
+    await p.save("Keep workspace");
+    expect(text(p.render())).toContain("root folder changed");
+    expect(action(p.render(), "Keep workspace")).toBeUndefined();
+    expect(model.settings.save).not.toHaveBeenCalled();
+  });
+
+  it("rechecks both paths and lets the operator disconnect an existing workspace", async () => {
+    const p = panel();
+    const root = { path: "/volume/catalog", id: folder("d"), matchingIds: [selected.id] };
+    const alias = { ...root, aliasId: selected.id };
+    const linked = { ...selected, path: root.path, workspacePath: selected.path };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: { ...library, projects: [linked, other] } };
+    p.edit("ASMA");
+    expect(p.input().props.value).toBe(root.path);
+    p.verify.mockResolvedValueOnce(root).mockResolvedValueOnce(alias);
+    await p.save();
+    expect(p.verify.mock.calls).toHaveLength(2);
+    expect(model.settings.save).toHaveBeenLastCalledWith(model.settings.values, "rev-1");
+    p.verify.mockResolvedValue(root);
+    await p.save("Use root only");
+    await p.save("Use new root and save");
+    expect(model.settings.save).toHaveBeenLastCalledWith({ ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary:
+      { ...library, selected: root.id, projects: [{ ...selected, id: root.id, path: root.path }, other] } }, "rev-1");
+  });
+
   it("requires new confirmation if the resolved target changes again", async () => {
     const p = panel();
     p.edit("ASMA");
