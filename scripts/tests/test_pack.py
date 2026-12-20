@@ -1190,8 +1190,8 @@ class ConfigRefusalRenderTests(PackCase):
                     for name in (
                         "__init__.py", "__main__.py", "continuation.py", "defaults.py",
                         "direct.py", "dispatch.py", "foreground.py", "guidance.py", "project.py",
-                        "release.py",
-                        "replica.py", "reply.py", "supervision.py", "tracking.py", "watcher.py",
+                        "notice.py", "release.py",
+                        "replica.py", "reply.py", "review.py", "supervision.py", "tracking.py", "watcher.py",
                     )
                 }
                 additions = {

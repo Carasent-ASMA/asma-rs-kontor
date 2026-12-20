@@ -1018,6 +1018,7 @@ class ReviewFixture(unittest.TestCase):
                     watch_grant=lambda *_: self.seat.grant,
                     require_watch=True,
                     bind_review=bind,
+                    review_target=getattr(self, "review_target", None),
                 )
 
             with patch.object(d, "_inspect", interrupt):
@@ -1148,6 +1149,135 @@ class ReviewFixture(unittest.TestCase):
 
 
 class BoundReview(ReviewFixture):
+    def native_packet(self, check_authority=lambda: None):
+        return reply.review_return(
+            self.project,
+            self.goal,
+            self.state["scope"],
+            self.identity,
+            self.start,
+            self.association,
+            check_authority=check_authority,
+        )
+
+    def test_native_result_requires_authority_and_only_returns_the_bound_answer(self):
+        self.observe()
+        expected = self.receive()
+        with patch.object(d.continuation, "_native", side_effect=AssertionError("early read")):
+            for verify in (None, lambda: False):
+                with self.assertRaises(ValueError):
+                    self.native_packet(verify)
+            with patch.object(
+                d, "_read_state", return_value=dict(self.state, review_required=False)
+            ):
+                with self.assertRaises(ValueError):
+                    self.native_packet()
+        checks = []
+        self.assertEqual(self.native_packet(lambda: checks.append(True)), expected)
+        self.assertEqual(checks, [True, True])
+        self.assertEqual(self.seat.state(), self.state)
+        self.assertNotIn("Synthetic review", json.dumps(self.state))
+        self.assertEqual(len((self.seat.cli / "requests").read_text().splitlines()), 1)
+
+    def foreground_reply(self):
+        def observe_running():
+            return self.seat.owner.deliver(
+                supervise=True, require_watch=True, watch_grant=lambda *_: self.seat.grant
+            )
+
+        with patch.object(self.seat, "deliver", observe_running):
+            return self.seat.finish()
+
+    def test_foreground_review_retains_matching_commit_for_independent_receiver(self):
+        self.seat.committed()
+        self.assertEqual(self.foreground_reply()["status"], "reply_observed")
+        self.state = self.seat.state()
+        self.assertIn("terminal_commit_sha256", self.state["reply_proof"])
+        self.assertNotIn("terminal_event_sha256", self.state["reply_proof"])
+        self.start = reply.review_start(self.project, self.goal, self.state["scope"], self.identity)
+        self.association = self.hash(self.start)
+        self.assertEqual(self.native_packet()["result"], ANSWER)
+        self.held()
+
+    def test_changed_foreground_stamp_cannot_fall_back_to_live_event(self):
+        self.seat.committed(
+            alter=lambda doc: doc["page"]["entries"][-1].update(
+                turnCompletionSha256=d._sha("wrong")
+            )
+        )
+        self.assertEqual(self.foreground_reply()["status"], "history_unconfirmed")
+        self.assertNotIn("reply_proof", self.seat.state())
+
+    def test_live_only_review_requires_the_owners_independent_body_reader(self):
+        self.seat.write(READ, answer())
+        self.assertEqual(self.foreground_reply()["status"], "reply_observed")
+        self.state = self.seat.state()
+        self.assertIn("terminal_event_sha256", self.state["reply_proof"])
+        self.start = reply.review_start(self.project, self.goal, self.state["scope"], self.identity)
+        self.association = self.hash(self.start)
+        with self.assertRaisesRegex(ValueError, "requires a committed turn"):
+            self.native_packet()
+        self.assertEqual(self.receive()["result"], ANSWER)
+        self.assertEqual(self.seat.state(), self.state)
+        self.held()
+
+    def test_native_result_rejects_withdrawal_while_reading_and_after_retirement(self):
+        self.observe()
+        verify = iter([True, False])
+        with self.assertRaises(ValueError):
+            self.native_packet(lambda: next(verify))
+        native = d.continuation._native
+
+        def retire(*args, **kwargs):
+            result = native(*args, **kwargs)
+            if "result" in result:
+                d.supervision.retire(self.project, self.goal)
+            return result
+
+        with patch.object(d.continuation, "_native", retire), self.assertRaises(ValueError):
+            self.native_packet()
+        self.assertFalse(watcher.pending(self.project))
+        with (
+            patch.object(d.continuation, "_native", side_effect=AssertionError("retired read")),
+            self.assertRaises(ValueError),
+        ):
+            self.native_packet()
+        self.assertEqual(self.seat.state(), self.state)
+
+    def test_native_result_rechecks_the_seal_and_never_substitutes_a_different_body(self):
+        self.observe()
+        native = d.continuation._native
+
+        def substitute(*args, **kwargs):
+            result = native(*args, **kwargs)
+            if "result" in result:
+                result["result"] = "wrong answer"
+            return result
+
+        with patch.object(d.continuation, "_native", substitute), self.assertRaises(ValueError):
+            self.native_packet()
+
+        def withdraw(*args, **kwargs):
+            result = native(*args, **kwargs)
+            if "result" in result:
+                self.seat.committed(
+                    alter=lambda doc: doc["page"]["entries"][-1].pop("turnCompletionSha256")
+                )
+            return result
+
+        with patch.object(d.continuation, "_native", withdraw), self.assertRaises(ValueError):
+            self.native_packet()
+        for change in (
+            lambda doc: doc["page"]["entries"][2]["item"].update(clientMessageId="other"),
+            lambda doc: doc["page"]["entries"][3].update(item=PEER),
+            lambda doc: doc["page"]["entries"][-1]["item"].update(text="other"),
+        ):
+            self.seat.committed(alter=change)
+            with self.assertRaises(ValueError):
+                self.native_packet()
+        self.assertEqual(self.seat.state(), self.state)
+        self.held()
+
     def long_return(self, end):
         self.seat.long_review(end)
         self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
@@ -1155,7 +1285,12 @@ class BoundReview(ReviewFixture):
         meta = state["reply_proof"]
         self.assertEqual(meta["through"], end)
         self.assertEqual(meta["result_sha256"], d._sha(ANSWER))
-        self.assertEqual(self.sealed_packet(state)["result"], ANSWER)
+        expected = self.sealed_packet(state)
+        self.assertEqual(expected["result"], ANSWER)
+        self.state = state
+        self.start = reply.review_start(self.project, self.goal, state["scope"], self.identity)
+        self.association = self.hash(self.start)
+        self.assertEqual(self.native_packet(), expected)
         self.assertEqual(self.seat.scan(), [])
         self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
 
@@ -1214,7 +1349,9 @@ class BoundReview(ReviewFixture):
         for count in (2, 1200):
             with self.subTest(later=count):
                 self.seat.later(count)
-                self.assertEqual(packet(lambda: ANSWER)["result"], ANSWER)
+                expected = packet(lambda: ANSWER)
+                self.assertEqual(expected["result"], ANSWER)
+                self.assertEqual(self.native_packet(), expected)
                 self.assertEqual(self.seat.state(), state)
         for change in (
             lambda doc: doc["earlier"].update(epoch="different"),

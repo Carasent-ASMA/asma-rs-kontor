@@ -136,6 +136,12 @@ def before_next_input(state, attempt, place, title, labels, rows, fields, *, pro
     )
 
 
+class _ReviewResult:
+    """Keep the selected body out of the evidence returned to dispatch."""
+
+    text: str | None = None
+
+
 def proof(
     state,
     attempt,
@@ -146,6 +152,7 @@ def proof(
     *,
     terminal=None,
     review_probe=None,
+    read_result: _ReviewResult | None = None,
     following=None,
     window=None,
 ) -> dict:
@@ -207,6 +214,24 @@ def proof(
             operation["window"] = window
     if state.get("review_required"):
         operation["reviewId"] = _id(state["review_input"])
+        if terminal and not previous and not saved and recovery.get("watch"):
+            # A foreground event must agree with an independently committed
+            # original turn when present. Never upgrade an earlier observation.
+            operation["liveCommit"] = active["prompt_hash"]
+    if read_result is not None:
+        if (
+            type(read_result) is not _ReviewResult
+            or read_result.text is not None
+            or review_probe is None
+            or "reviewId" not in operation
+        ):
+            raise ValueError("Only a sealed formal review can supply a result.")
+        operation["reviewResult"] = dict(
+            message=last_id,
+            digest=last_hash,
+            committed=guidance._sha(saved["terminal_commit_sha256"]),
+            turn=guidance._sha(saved["turn_readback_sha256"]),
+        )
     data = continuation._native(attempt, operation)
     message = _id(data["message"])
     turn = _id(data["turn"])
@@ -264,6 +289,8 @@ def proof(
         if not terminal or any(terminal[k] != data[k] for k in keys):
             raise ValueError("No matching live completion and saved terminal row.")
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
+        if "liveCommit" in operation and "committed" in data:
+            source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
     if state.get("review_required"):
         if data["input"] != state["review_input"]:
             raise ValueError("A different input cannot answer this review.")
@@ -286,14 +313,22 @@ def proof(
         first=data["first"],
         through=data["seq"],
     )
-    return dict(bound, return_readback_sha256=guidance._hash(bound))
+    observation = dict(bound, return_readback_sha256=guidance._hash(bound))
+    if read_result is not None:
+        text = guidance._text(data.get("result"))
+        if observation != saved or _digest(text) != last_hash:
+            raise ValueError("Native review result changed.")
+        read_result.text = text
+    return observation
 
 
-def _recheck_commit(project: str, goal: str, watch: str, evidence: dict) -> None:
+def _recheck_commit(project: str, goal: str, watch: str, evidence: dict, read_result=None) -> None:
     """Re-read only the exact registered assignment before returning its result."""
     from . import dispatch, watcher
 
     request = _registration(project, goal, watch)
+    if read_result is not None:
+        guidance._sha(request.get("grant"))
     pin = Path(request["config"])
     if guidance._config(pin)[0] != project:
         raise ValueError("Different review project.")
@@ -308,6 +343,7 @@ def _recheck_commit(project: str, goal: str, watch: str, evidence: dict) -> None
         watcher.check_handoff,
         lease=None,
         sealed_review=evidence,
+        read_review_result=read_result,
     )
     if (
         current.get("status") != "review_rechecked"
@@ -428,9 +464,11 @@ def review_start(project: str, goal: str, scope: str, assignment_id: str) -> dic
     return start
 
 
-def _check_source(project, goal, state, proof):
+def _check_source(project, goal, state, proof, read_result=None):
     if "terminal_commit_sha256" in proof:
-        _recheck_commit(project, goal, state["recovery"]["watch"], proof)
+        _recheck_commit(project, goal, state["recovery"]["watch"], proof, read_result)
+    elif read_result is not None:
+        raise ValueError("Native result retrieval requires a committed turn.")
     else:
         _registration(project, goal, state["recovery"]["watch"])
 
@@ -535,25 +573,43 @@ def review_return(
     assignment_id: str,
     start: dict,
     association: str,
-    read_result: Callable[[], str],
+    read_result: Callable[[], str] | None = None,
+    *,
+    check_authority: Callable[[], bool | None] | None = None,
 ) -> dict:
-    """For an authorized receiver with a committed start and its own read-only result source.
+    """Read the bound reply from a committed native turn or the receiver's own source.
 
-    Construct evidence in memory only. The receiver owns verification of its earlier
-    assignment, send and association, and any subsequent receipt or disposition.
+    The native reader requires the owner to check the original grant before
+    and after retrieval. The check must raise or return False on refusal.
+    The receiver owns verification of the association, receipt and disposition.
     """
     from . import dispatch
 
-    def observed():
+    def observed(result=None):
         state = dispatch._read_state(project, goal, observe=True)
         proof = _retained(state, goal, scope, assignment_id, start, association)
-        _check_source(project, goal, state, proof)
-        return proof
+        _check_source(project, goal, state, proof, result)
+        return proof, state["recovery"]["watch"]
 
-    evidence = observed()
-    packet = _packet(evidence, association, read_result())
-    if observed() != evidence:
+    def verify():
+        if not callable(check_authority) or check_authority() is False:
+            raise ValueError("Missing current review authority.")
+
+    verify_grant = read_result is None or check_authority is not None
+    if verify_grant:
+        verify()
+    if read_result is None:
+        result = _ReviewResult()
+        evidence, watch = observed(result)
+        packet = _packet(evidence, association, result.text)
+    else:
+        evidence, watch = observed()
+        packet = _packet(evidence, association, read_result())
+    if observed() != (evidence, watch):
         raise ValueError("Different review observation.")
+    if verify_grant:
+        verify()
+        _registration(project, goal, watch)
     return packet
 
 

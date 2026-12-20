@@ -87,9 +87,9 @@ def retire(project, goal):
             db.execute("DELETE FROM supervised WHERE goal=?", (goal,))
 
 
-def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
+def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
-    from . import dispatch
+    from . import dispatch, notice
 
     if os.environ.get("PASEO_AGENT_ID"):
         raise ValueError("A watcher cannot impersonate another placement owner.")
@@ -125,12 +125,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
                     ).fetchone()
-                    if done:
-                        # Keep only custody, never issue work after a result.
-                        if not pending_review(db, goal):
-                            db.execute(
-                                "DELETE FROM supervised WHERE goal=? AND request=?", (goal, raw)
-                            )
+                    # Retain only review custody. Never issue work after a result.
+                    if done and not pending_review(db, goal):
+                        db.execute("DELETE FROM supervised WHERE goal=? AND request=?", (goal, raw))
                         continue
                 state = dispatch._read_state(project, goal)
                 recovery = state.get("recovery") or {}
@@ -141,15 +138,6 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                     "resuming",
                 ) or recovery.get("watch") != guidance._hash(request):
                     raise ValueError("Changed direct watch.")
-                if "reply_proof" in state:
-                    # An observation awaits its owner. Check only the local result
-                    # on later ticks, never solicit another message or continuation.
-                    continue
-                try:
-                    dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
-                except dispatch.DispatchError:
-                    results.append({"goal_id": goal, "status": "expired"})
-                    continue
 
                 def verify():
                     check_authority()
@@ -165,6 +153,20 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                     check_handoff(*args)
                     verify()
 
+                if "reply_proof" in state:
+                    # Only an originally bound notice may reach the owner.
+                    # Never issue another assignment after the first reply.
+                    status = notice.reconcile(project, goal, state, request, verify, review_target)
+                    if status:
+                        results.append({"goal_id": goal, "status": status})
+                    continue
+                if done:
+                    raise ValueError("Settled review without a matching observation.")
+                try:
+                    dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
+                except dispatch.DispatchError:
+                    results.append({"goal_id": goal, "status": "expired"})
+                    continue
                 verify()
 
                 receipt = dispatch._dispatch(

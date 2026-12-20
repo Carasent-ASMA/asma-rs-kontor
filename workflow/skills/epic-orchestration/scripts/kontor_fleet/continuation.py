@@ -218,6 +218,97 @@ try {
     console.log(JSON.stringify({parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
     ))}));
+  } else if (operation?.step==="owner-notice") {
+    const {session,messageId,text,gate}=operation, sending=gate!==undefined;
+    const named=s=>typeof s==="string" && !!s.trim();
+    const features=client.getLastServerInfoMessage()?.features;
+    const owner=a=>a?.id===id && !a.archivedAt && !a.internal && ["idle","running"].includes(a.status) &&
+      a.runtimeInfo?.sessionId===session && a.persistence?.sessionId===session &&
+      named(a.provider) && a.runtimeInfo.provider===a.provider && a.persistence.provider===a.provider &&
+      (!sending || (a.status==="idle" && !a.lastError && !a.providerUnavailable &&
+        !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 && a.pendingPermissions?.length===0 &&
+        (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0));
+    async function inspectNotice() {
+      if (!named(id) || !named(session) || !named(text) || process.env.PASEO_AGENT_ID ||
+          !named(messageId) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(messageId) ||
+          features?.agentMessageQueue!==true || features.agentMessageProvenance!==true) return;
+      // Validate the whole projected window. A matching tail alone cannot rule out
+      // a previous delivery, a peer call or a duplicate on an earlier page.
+      let cursor, snapshot, seen=false;
+      for (let n=0;n<32;n++) {
+        const direction=cursor?"before":"tail";
+        const page=await client.fetchAgentTimeline(id,{direction,cursor,limit:1000,projection:"projected",timeout:5000});
+        const {agent,window,epoch,activeSegmentStartSeq:segment,entries}=page;
+        const key=pluginHash([epoch,window,segment,agent?.provider,agent?.updatedAt]);
+        if (!owner(agent) || page.agentId!==id || !named(epoch) || !Number.isSafeInteger(segment) ||
+            page.direction!==direction || page.projection!=="projected" || page.error!==null ||
+            [page.reset,page.gap,page.staleCursor].some(v=>v!==false) || page.retirements?.length!==0 ||
+            !Number.isSafeInteger(window?.maxSeq) || window.nextSeq!==window.maxSeq+1 ||
+            window.minSeq!==(window.maxSeq===0?0:1) || segment<0 || segment>window.maxSeq ||
+            page.hasNewer!==!!cursor || !Array.isArray(entries) || (cursor && key!==snapshot)) return;
+        snapshot=key;
+        // Concurrent tools can overlap. Check their disjoint source ranges in order.
+        let next=cursor?.seq ?? window.nextSeq;
+        const ranges=entries.flatMap(e=>e.sourceSeqRanges).sort((a,b)=>b.endSeq-a.endSeq);
+        for (const r of ranges) {
+          if (r.endSeq!==next-1 || !Number.isSafeInteger(r.startSeq) ||
+              r.startSeq<1 || r.startSeq>r.endSeq) return;
+          next=r.startSeq;
+        }
+        for (const e of entries) {
+          const i=e.item;
+          if (!e.sourceSeqRanges?.length || e.seqStart!==e.sourceSeqRanges[0].startSeq ||
+              e.seqEnd!==e.sourceSeqRanges.at(-1).endSeq) return;
+          if (i.messageId!==messageId && i.clientMessageId!==messageId &&
+              !["paseo-agent-message:","paseo-system:","paseo-change-request:"].some(p=>i.callId===p+messageId))
+            continue;
+          if (sending || seen || e.rejected || !named(e.turnId) || e.provider!==agent.provider ||
+              e.seqStart<=segment || i.type!=="user_message" || i.agentMessage!==undefined ||
+              i.name==="agent_message" || i.callId!==undefined || i.images?.length || i.text!==text ||
+              i.messageId!==messageId || i.clientMessageId!==messageId) return;
+          seen=true;
+        }
+        if (page.hasOlder!==(next>1) || (next>1 && !entries.length)) return;
+        if (next>1) {
+          cursor={epoch,seq:next};
+          continue;
+        }
+        const inbox=await client.listAgentQueue(id,{timeout:5000});
+        const latest=(await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
+        const now=await readDaemonInstance(home);
+        if (!now || !isSameDaemonInstance(instance,now) || !owner(latest) ||
+            latest.provider!==agent.provider || latest.updatedAt!==agent.updatedAt ||
+            !Array.isArray(inbox?.items) || (sending ? inbox.items.length || inbox.held!==false :
+              inbox.items.some(i=>!named(i.id) || i.id===messageId))) return;
+        return sending || seen ? snapshot : undefined;
+      }
+    }
+    if (!sending) {
+      console.log(JSON.stringify(await inspectNotice()?{observed:true}:{}));
+    } else {
+      const fs=await import("node:fs");
+      const snapshot=await inspectNotice().catch(()=>undefined);
+      if (!snapshot || typeof client.sendAgentMessage!=="function") {
+        fs.writeSync(gate,"-");
+      } else {
+        // The owner reserves, then authorizes. Recheck after each release.
+        for (const signal of ["?","+"]) {
+          const release=Buffer.alloc(1);
+          if (fs.writeSync(gate,signal)!==1 || fs.readSync(gate,release)!==1 || release.toString()!=="!") throw Error();
+          if (await inspectNotice().catch(()=>undefined)!==snapshot) {
+            fs.writeSync(gate,"-");
+            throw Error();
+          }
+        }
+        // The last native read can take several pages. Revalidate the local
+        // delegation and lease after it returns, immediately before invocation.
+        const release=Buffer.alloc(1);
+        if (fs.writeSync(gate,"*")!==1 || fs.readSync(gate,release)!==1 || release.toString()!=="!") throw Error();
+        const ack=await client.sendAgentMessage(id,text,{messageId,activeTurnBehavior:"queue"});
+        if (ack?.messageId===messageId && ack.deliveryStatus==="queued" && ack.activeTurnBehavior==="queue")
+          fs.writeSync(gate,"="+pluginHash(ack));
+      }
+    }
   } else if (operation?.step==="terminal") {
     // A bounded foreground wait. The stream carries the outcome. A second
     // read must find its newly saved metrics on the exact assistant row.
@@ -516,16 +607,17 @@ try {
     }
     if (cursor!==tail.seqEnd+1) throw Error();
     const features=client.getLastServerInfoMessage()?.features;
-    if (operation.commit && features?.committedTurnCompletion===true) {
-      if (features.timelineRewindOperations!==true || !Array.isArray(page.retirements) ||
+    const commit=operation.commit ?? (tail.turnCompletionSha256!=null ? operation.liveCommit : undefined);
+    if (commit) {
+      if (features?.committedTurnCompletion!==true || features.timelineRewindOperations!==true || !Array.isArray(page.retirements) ||
           !named(input.clientMessageId) || input.clientMessageId!==input.messageId ||
-          !/^[a-f0-9]{64}$/.test(operation.commit) ||
+          !/^[a-f0-9]{64}$/.test(commit) ||
           tail.turnMetrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string")) throw Error();
       // Replay the public commitment using the prompt digest reserved before the send.
       // The native SDK never returns provider-private handoff text.
       const binding=["paseo.completed-turn.v1",id,page.epoch,page.activeSegmentStartSeq,
         sid,agent.provider,agent.model,accepted.turnId,accepted.seqStart,
-        input.messageId,input.clientMessageId,input.text,operation.commit,
+        input.messageId,input.clientMessageId,input.text,commit,
         tail.seqStart,tail.seqEnd,last.messageId,last.text,
         tail.turnMetrics.map(m=>[m.label,m.value,m.tone??null])];
       const committed=hash(JSON.stringify(binding));
@@ -541,6 +633,15 @@ try {
     }
     Object.assign(evidence,{sid,title:hash(agent.title),first:accepted.seqStart,turn:accepted.turnId,
       message:last.messageId,prompt:hash(input.text),footer:pluginHash(tail.turnMetrics)});
+    // Only the receiver can request the single, previously sealed assistant row.
+    // All other timeline and dispatch reads continue to return metadata alone.
+    if (operation.reviewResult!==undefined) {
+      const expected=operation.reviewResult;
+      if (through===undefined || !operation.reviewId || !evidence.committed ||
+          evidence.committed!==expected.committed || evidence.reviewTurn!==expected.turn ||
+          evidence.message!==expected.message || evidence.last!==expected.digest) throw Error();
+      evidence.result=last.text;
+    }
     console.log(JSON.stringify(evidence));
     return;
   }
@@ -786,15 +887,24 @@ def _issue(cli, command, operation, reserve):
                 control.sendall(b"!")
                 reply = control.recv(1)
                 if reply == b"+":
+                    release = None
                     if confirm is not None:
                         try:
-                            confirm()
+                            release = confirm()
                         except (ValueError, KeyError, OSError):
                             # No release byte. The client cannot have called Paseo.
                             return {"withheld": True}
                     control.sendall(b"!")
                     reply = control.recv(1)
-                if reply == b"=" and operation["step"] == "review":
+                    if reply == b"*" and operation["step"] == "owner-notice":
+                        try:
+                            if release is not None:
+                                release()
+                        except (ValueError, KeyError, OSError):
+                            return {"withheld": True}
+                        control.sendall(b"!")
+                        reply = control.recv(1)
+                if reply == b"=" and operation["step"] in ("review", "owner-notice"):
                     with control.makefile("rb") as stream:
                         digest = stream.read(64)
                     if re.fullmatch(rb"[a-f0-9]{64}", digest):

@@ -20,7 +20,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, direct, guidance, reply, supervision
+from . import continuation, direct, guidance, notice, reply, supervision
 
 # Only these native adapters provide independent first-turn payload evidence.
 _SWITCH_DESTINATIONS = {"codex", "claude"}
@@ -1029,8 +1029,14 @@ def dispatch(
     watch_grant=None,
     require_watch=False,
     bind_review=None,
+    review_target=None,
 ):
     """Optionally bind an existing review owner after readiness, before any work send."""
+    if review_target is not None:
+        require(
+            callable(review_target) and bind_review is not None,
+            "Owner notices require an explicit review.",
+        )
     if bind_review is not None:
         # Peer messages project as tool calls and lack the required native
         # input commitment. Never hide the sender to force a user message.
@@ -1091,6 +1097,7 @@ def dispatch(
                 eligible=eligible,
                 require_watch=require_watch,
                 bind_review=bind_review,
+                review_target=review_target,
             )
         except KeyboardInterrupt:
             supervision.retire(project, goal)
@@ -1155,11 +1162,17 @@ def _dispatch(
     initiator: bytes | None = None,
     reconcile_only=False,
     sealed_review=None,
+    read_review_result=None,
     bind_review=None,
+    review_target=None,
 ) -> dict:
     """Deliver one assignment or reconcile the original native turn."""
     observe = lease is None
     require(sealed_review is None or observe, "Historical review requires observation.")
+    require(
+        read_review_result is None or (observe and sealed_review is not None),
+        "A result reader requires the sealed review.",
+    )
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     declared = guidance._fields(
@@ -1314,6 +1327,18 @@ def _dispatch(
             "Cannot turn an existing assignment into a review.",
         )
         state["review_required"] = True
+    if review_target is not None:
+        require(
+            not state["revision"] or state.get("notice_required"),
+            "Existing assignments cannot acquire an owner notification.",
+        )
+        state["notice_required"] = True
+    if state.get("notice_required"):
+        scope_fields.append("kontor/review-notice@1")
+        if state.get("phase") in (None, "placing", "capacity") and not observe:
+            require(
+                review_target is not None, "Resume with the original review notification authority."
+            )
     if state.get("review_required"):
         scope_fields.append("kontor/review-owner@1")
         if state.get("phase") in (None, "placing", "capacity") and not observe:
@@ -1538,7 +1563,14 @@ def _dispatch(
                     "Original review changed.",
                 )
                 observed = reply.proof(
-                    state, attempt, place, title, labels, None, review_probe=check
+                    state,
+                    attempt,
+                    place,
+                    title,
+                    labels,
+                    None,
+                    review_probe=check,
+                    read_result=read_review_result,
                 )
                 require(observed == sealed_review, "Recorded review changed.")
                 return dict(status="review_rechecked", reply_proof=observed)
@@ -1692,6 +1724,12 @@ def _dispatch(
                 state.setdefault("review_binding", review) == review,
                 "Original review binding changed.",
             )
+            if review_target is not None:
+                _, token = notice.target(review_target, project, goal, state, binding)
+                require(
+                    state.setdefault("review_notify", token) == token and token != watch["grant"],
+                    "Expected a distinct original notification grant.",
+                )
         if not require_watch or enrolled:
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
         issued = False
@@ -1724,6 +1762,9 @@ def _dispatch(
                 guard()
                 if not require_watch:
                     require(eligible(), "Watch authorization changed.")
+            if review_target is not None:
+                _, token = notice.target(review_target, project, goal, state, binding)
+                require(token == state["review_notify"], "Notification grant changed before send.")
             check_inputs()
             with guidance._history(project, wait=False) as db:
                 if enrolled:

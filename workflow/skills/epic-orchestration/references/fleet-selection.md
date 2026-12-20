@@ -229,10 +229,36 @@ requires reconciliation, even if the reply is visible. The current
 adapter projects peer inputs as tool calls without a matching committed
 turn. Preserve sender provenance. Peer launch stops before placement.
 
-Call `reply.review_return` with that start,
-its digest and a read-only result reader. The owner must preserve the
-canonical return, record the exact receipt and make a separate decision.
-A different input, session or continuation cannot inherit the verdict.
+Call `reply.review_return` with that start and its digest. Supply a
+read-only result reader or a live `check_authority` for retrieval from
+the committed native turn. The native reader checks the grant before
+and after retrieval. It keeps the body in memory until the owner archives
+it. A different input, session or continuation cannot inherit the verdict.
+
+An authorized host can use `review.Checkpoint` with the installed
+checkpoint helper, private checkpoint directory, authenticated owner
+and a verifier. The verifier must check the requested action (`bind`,
+`notify` or `receive`), current owner, project and exact assignment.
+It returns a stable authorization digest or refuses. Never select a helper
+or credentials from the assignment. Pass `checkpoint.binder(spec)` as
+`bind_review` with the approved operation, generation, gate, original
+base and reviewed heads and trees, and packet digest.
+
+For an owner notice, pass `checkpoint.target` as `review_target` to
+both dispatch and the watcher. This requires a separate notification
+delegation at dispatch. No previous assignment inherits it. The watcher
+checks the same unresolved operation and idle owner before queuing one
+notice. A busy owner waits. After an ambiguous send, reconcile the
+reserved message with the native timeline. Never retry on a timeout.
+Only proof that the call did not occur releases the reservation.
+
+The owner can run `checkpoint.receive_notice(project, event, watch_grant=...)`
+or resume `checkpoint.receive(project, goal, watch_grant=...)` on restart.
+The event only locates an active review. Reception associates the original
+input and records the verified return through owner checkpoint operations.
+It grants no delivery authority. The owner must issue a separate decision
+and repeat reception to confirm it. After retirement an already confirmed
+decision can only be read back by the same authorized owner.
 
 After the decision, pass `reply.confirm_disposition` a reader returning
 the verified disposition audit and archived return as a pair. Confirmation
