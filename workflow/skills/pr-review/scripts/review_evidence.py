@@ -7,6 +7,7 @@ No forge, runtime session, project configuration or network is required.
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import os
@@ -208,3 +209,125 @@ def verify_repair_progress(entry, fixes, pr, findings, head):
             target, cursor = old["base"], previous.get("repair_of")
         if cursor:
             raise ValueError("reconcile the missing prior correction receipt")
+
+
+# Prose can identify conditions to investigate. It can never grant authority
+# or change the project's formal hold and merge rules.
+_DRAFT_CONDITION = re.compile(
+    r"\b(?:held draft|(?:adoption|release) hold|review[ -]only|do[ -]not[ -]merge"
+    r"|merge only after|held:\s*no merge|keep (?:this |the )?(?:pr |pull request )?"
+    r"(?:(?:in|as) (?:a )?)?draft)\b", re.IGNORECASE)
+
+
+def _draft_check(item, scope, policy, days, since):
+    """Discover a due check. Only the host knows local calendar days and author activity."""
+    assess = policy.get("assess_after_days") if isinstance(policy, dict) else None
+    verify = policy.get("takeover_after_days") if isinstance(policy, dict) else None
+    if (any(type(n) is not int for n in (assess, verify, days)) or not 0 < assess < verify
+            or days < 0 or not isinstance(since, str)
+            or dt.datetime.fromisoformat(since.replace("Z", "+00:00")).tzinfo is None):
+        raise ValueError("Invalid draft policy or silence clock")
+    if days < assess:
+        return None
+    # Keep the assessment stable across polls and the second threshold. A new
+    # silence, author edit or different target invalidates the old assessment.
+    binding = [scope, assess, verify, since, item["target_sha"], item.get("branch"), item.get("base_branch"),
+               item.get("author"), item.get("title"), item.get("body")]
+    raw = json.dumps(binding, separators=(",", ":"), allow_nan=False)
+    return dict(assessment=hashlib.sha256(raw.encode()).hexdigest(), target_sha=item["target_sha"],
+                draft_check="verify" if days >= verify else "assess")
+
+
+def follow_through(project: dict, item: dict, *, entry: dict, seen: dict, queued: int,
+                   held: bool, uncertain: bool, writing: bool, exhausted: bool,
+                   superseded: bool, current: bool, conflict: bool, noticed: bool,
+                   draft_policy: dict | None = None, silence_days: int | None = None,
+                   silence_since: str | None = None) -> dict:
+    """Route one open PR for observation under the host's existing desk lock.
+
+    The host supplies policy, its own records and typed observations. A row
+    identifies the responsible route and the next check. It is never permission
+    to send, adopt, promote, spend a review, publish, close or merge.
+    """
+    forge = project["forge"]
+    repo, number = item["repo"], item["number"]
+    repos = forge["repositories"]
+    if (not isinstance(repos, list) or not isinstance(repo, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+            or repo.split("/")[0] != forge["organization"] or repos.count(repo) != 1
+            or type(number) is not int or number <= 0):
+        raise ValueError("PR outside the selected project")
+    head, base, draft = item["head_sha"], item["base_sha"], item["is_draft"]
+    signals = (held, uncertain, writing, exhausted, superseded, current, conflict, noticed)
+    if (not _commit(head) or not _commit(base) or type(draft) is not bool
+            or type(queued) is not int or queued < 0 or any(type(v) is not bool for v in signals)):
+        raise ValueError("Incomplete PR observation")
+    coordinator = entry.get("adam_agent_id")
+    scope = [project["key"], repo, number, head, base, draft, entry.get("criteria_revision"),
+             coordinator, entry.get("adam_workspace_id")]
+
+    def route(owner, check, **detail):
+        identity = [scope, owner, check]
+        if detail:
+            identity.append(detail)
+        raw = json.dumps(identity, separators=(",", ":"), allow_nan=False)
+        return dict(owner=owner, check=check, operation=hashlib.sha256(raw.encode()).hexdigest(),
+                    head=head, base=base, draft=draft, **detail)
+
+    host = "desk host"
+    if uncertain or entry.get("adam_pending"):
+        return route(host, "reconcile prior effects")
+    if held or entry.get("hold") or "released" in seen:
+        return route(host, "preserve hold")
+    if exhausted:
+        return route("decision owner", "recover review evidence within existing limits")
+    if (not current or queued > 1 or (queued and entry)
+            or any(row and (type(row.get("number")) is not int
+                            or (row.get("repo"), row.get("number")) != (repo, number))
+                   for row in (entry, seen))):
+        return route(host, "reconcile forge and desk")
+    if writing:
+        return route("existing writer", "await current work")
+    if superseded or "already_merged" in seen or "already_merged" in entry:
+        return route(host, "verify disposition without closing")
+    if seen.get("status") == "closed":
+        return route(host, "reconcile forge and desk")
+    if entry:
+        if not all(isinstance(v, str) and v.strip() for v in (coordinator, entry.get("adam_workspace_id"))):
+            return route(host, "reconcile original coordinator")
+        owner = "existing coordinator"
+        if (entry.get("head_sha") != head or entry.get("base_sha") != base
+                or entry.get("draft") is not draft):
+            return route(owner, "recheck revision and readiness")
+        if draft:
+            return route(owner, "keep review paused and check author progress")
+        if entry.get("stage") == "done":
+            return route(owner, "check current acceptance and merge prerequisites")
+        return route(owner, "reconcile current round")
+    if queued:
+        return route(host, "retain existing queue entry")
+    if draft and draft_policy is not None:
+        # A forge may keep the historical base commit on the PR after its
+        # target branch advances. Never reuse that base as a live branch tip.
+        if (not _commit(item.get("target_sha"))
+                or not all(isinstance(item.get(k), str) and item[k].strip()
+                           for k in ("branch", "base_branch", "author", "title"))
+                or item["author"] == "unknown" or not isinstance(item.get("body"), str)):
+            return route(host, "reconcile forge and desk")
+        if any(_DRAFT_CONDITION.search(item[k]) for k in ("title", "body")):
+            return route(host, "reconcile stated draft conditions against current evidence")
+        due = _draft_check(item, scope, draft_policy, silence_days, silence_since)
+        if due:
+            check = ("assess stalled draft relevance and author activity"
+                     if due["draft_check"] == "assess" else
+                     "verify stalled draft usefulness, ownership and continuation authority")
+            return route(host, check, **due)
+    if draft and noticed:
+        return route(host, "check stalled draft relevance and original ownership")
+    if conflict:
+        return route("PR author", "check relevance and guarded conflict integration")
+    if draft:
+        return route("PR author", "verify relevance, holds and writer before resuming")
+    if seen.get("baseline") is True and seen.get("status") == "open":
+        return route(host, "check adoption eligibility and prior ownership")
+    return route(host, "recover missing desk history")

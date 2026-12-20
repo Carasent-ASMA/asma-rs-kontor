@@ -220,9 +220,28 @@ PR desk runbook.
 The reviewing side owns corrections through SWE dispatch and independent
 verification. Review seats remain read-only.
 
-- A draft pull request means someone is still working: the desk does nothing
-  with it. A reviewed pull request turned draft pauses; when it is ready again,
-  the desk wakes its Adam once for a new round.
+- A draft pauses normal review. On each full poll, a capable desk uses
+  [follow_through](scripts/review_evidence.py) for open drafts and stranded
+  ready PRs in the configured repositories. Reconcile the current forge
+  revision, readiness, recorded owner, holds and prior effects. Retain an
+  existing writer, coordinator or queue position. Check relevance and author
+  progress before resuming work. Preserve explicit releases and unknown
+  outcomes. A reviewed PR that becomes ready again uses its existing review
+  procedure and budget.
+- If the project configures draft recovery, assess usefulness after its
+  first silence threshold. Record the evidence for useful, waiting, not
+  useful or unsure. At the second threshold recheck useful drafts against
+  current author activity, comments, opt-outs, prior effects and writer
+  ownership. Read the live target branch separately from the base recorded
+  on the PR. Reuse an assessment only while its fingerprint matches.
+  Resolve missing evidence and revisit dependencies as they change. A
+  host with takeover authority can continue eligible work on the same PR
+  under its existing publication and independent review rules. Neither
+  silence nor a missing assignee establishes writer vacancy.
+- Keep the next check in the desk's own snapshot. The operation identifier
+  correlates observations only. It never authorizes a send, takeover,
+  promotion, new round or merge. An incomplete or stale poll requires new
+  evidence before action.
 - Authors keep unfinished or held PRs draft under the shared
   [PR readiness rule](../long-task-commit-checkpoints/SKILL.md#pull-request-readiness).
   The desk never treats a non-draft PR with a hold marker (such as "do not
