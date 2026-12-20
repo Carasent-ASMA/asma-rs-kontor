@@ -394,9 +394,7 @@ def send(state, attempt, place, title, ready, prompt, release):
     if _digest(prompt) != attempt["prompt_hash"]:
         raise ValueError("Changed formal review input.")
     result = continuation._native(attempt, operation, reserve=lambda: release)
-    if result.get("withheld"):
-        raise ValueError("Review no longer ready.")
-    return result.get("send_response_sha256")
+    return result
 
 
 def _start(state, evidence):
@@ -433,11 +431,13 @@ def review_start(project: str, goal: str, scope: str, assignment_id: str) -> dic
 def _check_source(project, goal, state, proof):
     if "terminal_commit_sha256" in proof:
         _recheck_commit(project, goal, state["recovery"]["watch"], proof)
-    elif state.get("review_required"):
+    else:
         _registration(project, goal, state["recovery"]["watch"])
 
 
 def _retained(state, goal, scope, assignment_id, start, association):
+    if not state.get("review_required") or not state.get("review_binding"):
+        raise ValueError("No bound review.")
     evidence = state.get("reply_proof")
     if not isinstance(evidence, dict) or state["scope"] != scope:
         raise ValueError("No matching retained observation.")
@@ -483,13 +483,12 @@ def _retained(state, goal, scope, assignment_id, start, association):
     guidance._sha(start["assignment_sha256"])
     _id(start["request_key"])
     _id(start["placement_id"])
-    if state.get("review_required"):
-        binding = state["review_binding"]
-        if start != _start(state, evidence) or binding["session_id"] not in (
-            None,
-            evidence["reviewer"]["session_id"],
-        ):
-            raise ValueError("Wrong bound review.")
+    binding = state["review_binding"]
+    if start != _start(state, evidence) or binding["session_id"] not in (
+        None,
+        evidence["reviewer"]["session_id"],
+    ):
+        raise ValueError("Wrong bound review.")
     if (
         _canonical(start) != association
         or start["source"] != "paseo-direct"

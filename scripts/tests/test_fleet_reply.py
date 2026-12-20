@@ -372,44 +372,9 @@ class NativeReply(unittest.TestCase):
             )
             return reply.review_return(**{**args, **changes})
 
-        # A legacy ledger record remains unproven even with a consistent old readback hash.
-        legacy = deepcopy(state)
-        old = legacy["reply_proof"]
-        for name in ("terminal_event_sha256", "terminal_footer_sha256", "return_readback_sha256"):
-            old.pop(name)
-        old["return_readback_sha256"] = d.guidance._hash(old)
-        with patch.object(d, "_read_state", return_value=legacy), self.assertRaises(ValueError):
-            packet(read_result=lambda: self.fail("read without terminal evidence"))
-        body = packet()
-        self.assertEqual(body["result"], ANSWER)
-        self.assertEqual(body["association_sha256"], association)
-        self.assertEqual(len(body), 9)
-        for changes in (
-            dict(association=d._sha("other")),
-            dict(scope="other"),
-            dict(assignment_id="other"),
-            dict(read_result=lambda: ANSWER.strip()),
-            dict(start=dict(start, turn_id="different")),
-        ):
-            with self.assertRaises(ValueError):
-                packet(**changes)
-        for altered in (
-            dict(start, turn_id="foreign"),
-            dict(start, unknown=1),
-            {k: v for k, v in start.items() if k != "placement_id"},
-        ):
-            other = d._sha(json.dumps(altered, sort_keys=True, separators=(",", ":")) + "\n")
-            with self.assertRaises(ValueError):
-                packet(
-                    start=altered,
-                    association=other,
-                    read_result=lambda: self.fail("unexpected read"),
-                )
-        changed = deepcopy(state)
-        changed["attempts"][-1]["model"] = "different"
-        with patch.object(d, "_read_state", side_effect=[state, changed]):
-            with self.assertRaises(ValueError):
-                packet()
+        # An ordinary watch cannot inherit a formal review after the send.
+        with self.assertRaisesRegex(ValueError, "bound review"):
+            packet(read_result=lambda: self.fail("read without a binding"))
         self.assertEqual(self.state(), state)
         self.assertTrue(watcher.pending(self.project))
         self.assertEqual(self.owner.sends, [fixture.PROMPT])
@@ -920,8 +885,8 @@ class NativeReply(unittest.TestCase):
             doc["agent"]["model"],
             "work-turn",
             3,
-            "task",
-            "task",
+            entries[2]["item"]["messageId"],
+            entries[2]["item"]["clientMessageId"],
             fixture.PROMPT,
             d._sha(fixture.PROMPT),
             end,
@@ -990,131 +955,6 @@ class NativeReply(unittest.TestCase):
             )
         )
 
-    def long_return(self, end):
-        self.long_review(end)
-        self.assertEqual(self.scan()[0]["status"], "reply_observed")
-        state = self.state()
-        meta = state["reply_proof"]
-        self.assertEqual(meta["through"], end)
-        self.assertEqual(meta["result_sha256"], d._sha(ANSWER))
-        self.assertEqual(self.review_packet(state, meta)(lambda: ANSWER)["result"], ANSWER)
-        self.assertEqual(self.scan(), [])
-        self.assertEqual(self.owner.sends, [fixture.PROMPT])
-
-    def test_original_pages_end_on_boundary(self):
-        self.long_return(1000)
-
-    def test_original_pages_require_three_pages_and_restart(self):
-        self.long_return(2001)
-
-    def test_original_pages_when_the_answer_is_still_current(self):
-        self.long_review(1001, current=True)
-        self.assertEqual(self.scan()[0]["status"], "reply_observed")
-        state = self.state()
-        self.assertEqual(
-            self.review_packet(state, state["reply_proof"])(lambda: ANSWER)["result"], ANSWER
-        )
-        self.assertEqual(self.owner.sends, [fixture.PROMPT])
-
-    def test_original_pages_must_be_adjacent_and_stable(self):
-        state = self.state()
-        for change in (
-            lambda d: d["after1000"].update(staleCursor=True),
-            lambda d: d["after1000"]["entries"].pop(0),
-            lambda d: d["after1000"]["agent"].update(status="running"),
-            lambda d: d["after1000"].update(epoch="other"),
-            lambda d: d["after1000"].update(retirements=[dict(seq=1002, retireFromSeq=4)]),
-            lambda d: d["after0"]["endCursor"].update(seq=999),
-        ):
-            self.long_review(1001, change=change)
-            self.assertEqual(self.scan()[0]["status"], "uncertain")
-            self.assertEqual(self.state(), state)
-            self.assert_unresolved()
-        self.long_review(1001, change=lambda d: d["before2"].update(gap=True))
-        self.assertEqual(self.scan()[0]["status"], "reply_observed")
-        state = self.state()
-        with self.assertRaises(ValueError):
-            self.review_packet(state, state["reply_proof"])(lambda: ANSWER)
-        self.assertEqual(self.owner.sends, [fixture.PROMPT])
-
-    def review_packet(self, state, meta):
-        start = dict(
-            source="paseo-direct",
-            request_key="request",
-            assignment_sha256=d._sha("assignment"),
-            placement_id="place",
-            reviewer=meta["reviewer"],
-            turn_id="work-turn",
-            input_id="task",
-            input_sha256=d._sha(fixture.PROMPT),
-            send_response_sha256=d._sha("send"),
-            turn_readback_sha256=d._sha("start"),
-        )
-        association = d._sha(json.dumps(start, sort_keys=True, separators=(",", ":")) + "\n")
-
-        def packet(read):
-            return reply.review_return(
-                self.project,
-                self.goal,
-                state["scope"],
-                meta["assignment_id"],
-                start,
-                association,
-                read,
-            )
-
-        return packet
-
-    def test_review_receiver_rechecks_a_committed_reply_before_using_it(self):
-        self.committed()
-        self.assertEqual(self.scan()[0]["status"], "reply_observed")
-        state = self.state()
-        meta = state["reply_proof"]
-        packet = self.review_packet(state, meta)
-
-        self.assertEqual(packet(lambda: ANSWER)["result"], ANSWER)
-
-        sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
-        sdk.write_text(
-            sdk.read_text().replace(
-                "async fetchAgentTimeline(){",
-                """async fetchAgentTimeline(id,params){
-              if(params?.direction==="before"){
-                if(params.cursor.epoch!=="epoch" || params.cursor.seq!==6) throw Error();
-                return load().earlier;
-              }""",
-            )
-        )
-        for count in (2, 1200):
-            with self.subTest(later=count):
-                self.later(count)
-                self.assertEqual(packet(lambda: ANSWER)["result"], ANSWER)
-                self.assertEqual(self.state(), state)
-        for change in (
-            lambda doc: doc["earlier"].update(epoch="different"),
-            lambda doc: doc["earlier"]["entries"][-1].pop("turnCompletionSha256"),
-            lambda doc: doc["earlier"].update(staleCursor=True),
-            lambda doc: doc["earlier"].update(retirements=[dict(seq=8, retireFromSeq=3)]),
-            lambda doc: doc["earlier"]["window"].update(maxSeq=15),
-            lambda doc: doc["earlier"]["entries"][-1]["item"].update(text="changed"),
-            lambda doc: doc["page"]["agent"].update(status="running"),
-        ):
-            self.later(1200, mutate=change)
-            with self.assertRaises(ValueError):
-                packet(lambda: ANSWER)
-        self.committed()
-
-        def withdraw():
-            self.committed(alter=lambda doc: doc["page"]["entries"][-1].pop("turnCompletionSha256"))
-            return ANSWER
-
-        with self.assertRaises(ValueError):
-            packet(withdraw)
-        self.assertEqual(self.state(), state)
-        self.assertTrue(watcher.pending(self.project))
-        self.assertEqual(self.owner.sends, [fixture.PROMPT])
-        self.assertFalse((self.cli / "requests").exists())
-
 
 class ReviewFixture(unittest.TestCase):
     """A formal observation and its advisory result can race in either order."""
@@ -1172,13 +1012,38 @@ class ReviewFixture(unittest.TestCase):
                 )
                 raise SystemExit()
 
-            with patch.object(d, "_inspect", interrupt):
+            def deliver():
                 return self.seat.owner.deliver(
                     supervise=True,
                     watch_grant=lambda *_: self.seat.grant,
                     require_watch=True,
                     bind_review=bind,
                 )
+
+            with patch.object(d, "_inspect", interrupt):
+                if getattr(self, "expire_first", False):
+                    script = d.continuation._script
+
+                    def expire(operation):
+                        # Advance the simulated clock at the final SDK check,
+                        # after the owner confirmed but before any invocation.
+                        return script(operation).replace(
+                            'if (ready) gate("+");',
+                            'if (ready) gate("+"); Date.now=()=>operation.expiry;',
+                        )
+
+                    with (
+                        patch.object(d.continuation, "_script", expire),
+                        self.assertRaises(ValueError),
+                    ):
+                        deliver()
+                    saved = self.seat.state()
+                    self.assertEqual(saved["phase"], "placing")
+                    self.assertIn("unissued", saved["attempts"][-1])
+                    self.assertFalse((self.seat.cli / "requests").exists())
+                    self.assertFalse(watcher.pending(self.seat.project))
+                    self.first = saved
+                return deliver()
 
         self.seat.deliver = launch
         self.seat.setUp()
@@ -1187,7 +1052,7 @@ class ReviewFixture(unittest.TestCase):
         self.slot = self.seat.state()["slot"]
         self.attempt = self.seat.state()["attempts"][-1]
         self.identity = self.attempt["assignment_id"]
-        self.assertEqual(len(self.native_calls), 1)
+        self.assertEqual(len(self.native_calls), 2 if getattr(self, "expire_first", False) else 1)
         self.assertEqual(self.native_calls[0]["assignment_id"], self.identity)
         self.assertEqual(self.binding["reviewer"]["native_id"], self.attempt["agent_id"])
         with d.guidance._history(self.project) as db:
@@ -1283,6 +1148,166 @@ class ReviewFixture(unittest.TestCase):
 
 
 class BoundReview(ReviewFixture):
+    def long_return(self, end):
+        self.seat.long_review(end)
+        self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+        state = self.seat.state()
+        meta = state["reply_proof"]
+        self.assertEqual(meta["through"], end)
+        self.assertEqual(meta["result_sha256"], d._sha(ANSWER))
+        self.assertEqual(self.sealed_packet(state)["result"], ANSWER)
+        self.assertEqual(self.seat.scan(), [])
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+
+    def test_original_pages_end_on_boundary(self):
+        self.long_return(1000)
+
+    def test_original_pages_require_three_pages_and_restart(self):
+        self.long_return(2001)
+
+    def test_original_pages_when_the_answer_is_still_current(self):
+        self.seat.long_review(1001, current=True)
+        self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+        state = self.seat.state()
+        self.assertEqual(self.sealed_packet(state)["result"], ANSWER)
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+
+    def test_original_pages_must_be_adjacent_and_stable(self):
+        state = self.seat.state()
+        for change in (
+            lambda d: d["after1000"].update(staleCursor=True),
+            lambda d: d["after1000"]["entries"].pop(0),
+            lambda d: d["after1000"]["agent"].update(status="running"),
+            lambda d: d["after1000"].update(epoch="other"),
+            lambda d: d["after1000"].update(retirements=[dict(seq=1002, retireFromSeq=4)]),
+            lambda d: d["after0"]["endCursor"].update(seq=999),
+        ):
+            self.seat.long_review(1001, change=change)
+            self.assertEqual(self.seat.scan()[0]["status"], "uncertain")
+            self.assertEqual(self.seat.state(), state)
+            self.assertTrue(watcher.pending(self.project))
+        self.seat.long_review(1001, change=lambda d: d["before2"].update(gap=True))
+        self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+        state = self.seat.state()
+        with self.assertRaises(ValueError):
+            self.sealed_packet(state)
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+
+    def test_review_receiver_rechecks_a_committed_reply_before_using_it(self):
+        self.observe()
+        state = self.state
+        packet = self.receive
+
+        self.assertEqual(packet(lambda: ANSWER)["result"], ANSWER)
+
+        sdk = self.seat.cli / "node_modules/@getpaseo/client/fixture.js"
+        sdk.write_text(
+            sdk.read_text().replace(
+                "async fetchAgentTimeline(){",
+                """async fetchAgentTimeline(id,params){
+              if(params?.direction==="before"){
+                if(params.cursor.epoch!=="epoch" || params.cursor.seq!==6) throw Error();
+                return load().earlier;
+              }""",
+            )
+        )
+        for count in (2, 1200):
+            with self.subTest(later=count):
+                self.seat.later(count)
+                self.assertEqual(packet(lambda: ANSWER)["result"], ANSWER)
+                self.assertEqual(self.seat.state(), state)
+        for change in (
+            lambda doc: doc["earlier"].update(epoch="different"),
+            lambda doc: doc["earlier"]["entries"][-1].pop("turnCompletionSha256"),
+            lambda doc: doc["earlier"].update(staleCursor=True),
+            lambda doc: doc["earlier"].update(retirements=[dict(seq=8, retireFromSeq=3)]),
+            lambda doc: doc["earlier"]["window"].update(maxSeq=15),
+            lambda doc: doc["earlier"]["entries"][-1]["item"].update(text="changed"),
+            lambda doc: doc["page"]["agent"].update(status="running"),
+        ):
+            self.seat.later(1200, mutate=change)
+            with self.assertRaises(ValueError):
+                packet(lambda: ANSWER)
+        self.seat.committed()
+
+        def withdraw():
+            self.seat.committed(
+                alter=lambda doc: doc["page"]["entries"][-1].pop("turnCompletionSha256")
+            )
+            return ANSWER
+
+        with self.assertRaises(ValueError):
+            packet(withdraw)
+        self.assertEqual(self.seat.state(), state)
+        self.assertTrue(watcher.pending(self.project))
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+        self.assertEqual(len((self.seat.cli / "requests").read_text().splitlines()), 1)
+
+    def sealed_packet(self, state, read=lambda: ANSWER):
+        start = reply.review_start(self.project, self.goal, state["scope"], self.identity)
+        return reply.review_return(
+            self.project, self.goal, state["scope"], self.identity, start, self.hash(start), read
+        )
+
+    def test_only_an_exact_association_can_return_the_result(self):
+        self.observe()
+        state = self.state
+        start = self.start
+        association = self.association
+
+        def packet(**changes):
+            args = dict(
+                project=self.project,
+                goal=self.goal,
+                scope=state["scope"],
+                assignment_id=self.identity,
+                start=start,
+                association=association,
+                read_result=lambda: ANSWER,
+            )
+            return reply.review_return(**{**args, **changes})
+
+        # A legacy ledger record remains unproven even with a consistent old readback hash.
+        legacy = deepcopy(state)
+        old = legacy["reply_proof"]
+        for name in ("terminal_commit_sha256", "terminal_footer_sha256", "return_readback_sha256"):
+            old.pop(name)
+        old["return_readback_sha256"] = d.guidance._hash(old)
+        with patch.object(d, "_read_state", return_value=legacy), self.assertRaises(ValueError):
+            packet(read_result=lambda: self.fail("read without terminal evidence"))
+        body = packet()
+        self.assertEqual(body["result"], ANSWER)
+        self.assertEqual(body["association_sha256"], association)
+        self.assertEqual(len(body), 9)
+        for changes in (
+            dict(association=d._sha("other")),
+            dict(scope="other"),
+            dict(assignment_id="other"),
+            dict(read_result=lambda: ANSWER.strip()),
+            dict(start=dict(start, turn_id="different")),
+        ):
+            with self.assertRaises(ValueError):
+                packet(**changes)
+        for altered in (
+            dict(start, turn_id="foreign"),
+            dict(start, unknown=1),
+            {k: v for k, v in start.items() if k != "placement_id"},
+        ):
+            other = d._sha(json.dumps(altered, sort_keys=True, separators=(",", ":")) + "\n")
+            with self.assertRaises(ValueError):
+                packet(
+                    start=altered,
+                    association=other,
+                    read_result=lambda: self.fail("unexpected read"),
+                )
+        changed = deepcopy(state)
+        changed["attempts"][-1]["model"] = "different"
+        with patch.object(d, "_read_state", side_effect=[state, state, changed]):
+            with self.assertRaises(ValueError):
+                packet()
+        self.assertEqual(self.seat.state(), state)
+        self.held()
+
     def test_before_receipt(self):
         self.observe()
         self.assertTrue(self.outcome())
@@ -1503,3 +1528,16 @@ class ReviewAdmission(unittest.TestCase):
             )
         self.assertFalse(owner.agents)
         self.assertFalse(owner.sends)
+
+
+class WithheldReview(ReviewFixture):
+    expire_first = True
+
+    def test_proven_expiry_after_release_preserves_the_unsent_reservation(self):
+        self.assertEqual(self.native_calls[0], self.native_calls[1])
+        self.assertEqual(len(self.seat.owner.agents), 1)
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+        self.observe()
+        self.assertEqual(self.state["review_input"], self.first["review_input"])
+        self.assertEqual(self.state["review_binding"], self.first["review_binding"])
+        self.held()

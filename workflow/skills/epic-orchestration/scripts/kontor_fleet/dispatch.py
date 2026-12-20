@@ -1738,11 +1738,16 @@ def _dispatch(
         try:
             try:
                 if bind_review is not None:
-                    ack = reply.send(
+                    result = reply.send(
                         state, attempt, place, title, rows[-1], guide["prompt"], release
                     )
-                    if ack:
-                        state["review_send_sha256"] = ack
+                    # Only the native pre-call refusal can undo a release.
+                    # Lost replies and process exits remain reserved.
+                    if result == {"withheld": True}:
+                        issued = False
+                        raise DispatchError("Review no longer ready.")
+                    if "send_response_sha256" in result:
+                        state["review_send_sha256"] = guidance._sha(result["send_response_sha256"])
                         _save(project, goal, state, "sending")
                 else:
                     _send(info["Id"], guide["prompt"], release)
