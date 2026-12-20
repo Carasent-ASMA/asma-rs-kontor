@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -97,6 +98,64 @@ def fake_cli(test):
         )
         (module / "fixture.js").write_text(source)
     return cli
+
+
+class OpenCodeReceipt(unittest.TestCase):
+    def test_exact_first_input_and_destination_model(self):
+        cli = fake_cli(self)
+        # The fixture accepts only the two read operations on this synthetic
+        # destination. It cannot send, create, enumerate or contact a service.
+        tool = cli / "opencode"
+        tool.write_text(
+            "#!" + sys.executable + "\n" + r"""
+import json, sys
+from pathlib import Path
+data = json.loads(Path("evidence.json").read_text())
+sid = data["sid"]
+if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
+    print(json.dumps(data["info"]))
+elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=asc"]:
+    print(json.dumps(data["page"]))
+else:
+    sys.exit(1)
+"""
+        )
+        tool.chmod(0o700)
+        script = d.continuation._PROVIDER_READ + r"""
+import assert from "node:assert/strict";
+import {writeFileSync} from "node:fs";
+const sid="ses_00000000000000000000000000", cwd="/test";
+const ref={id:"demo-flash", providerID:"vendor", variant:"max"};
+const info={id:sid, location:{directory:cwd}, time:{created:1}, model:ref};
+const input={type:"user", text:"context\ncontinue", id:"first"};
+const answer={type:"assistant", id:"second", model:ref, content:[{type:"text",text:"ok"}]};
+const request={sid,cwd,provider:"opencode",model:"vendor/demo-flash",effort:"max",blocks:["context","continue"]};
+const proof=(data, overrides={}, cursor={}, args={})=>{
+  writeFileSync("evidence.json", JSON.stringify({sid,info:{...info,...overrides},page:{data,cursor}}));
+  return readProviderTurn({...request,...args});
+};
+const result=await proof([input,answer]);
+assert.equal(result.model,request.model);
+assert.equal(result.provider,request.provider);
+assert.equal((await proof([input],{}, {},{running:true})).pendingTurn,result.turn);
+for (const rows of [
+  [input], [answer,input], [input,input,answer], [{...input,text:"continue"},answer],
+  [{...input,files:["extra"]},answer], [input,{...answer,error:{}}],
+  [input,{...answer,model:{...ref,variant:"low"}}],
+  [input,{...answer,model:{...ref,providerID:"other"}}],
+  [input,{...answer,content:[]}],
+]) await assert.rejects(proof(rows));
+for(const change of [{id:"other"},{parentID:"child"},{fork:{}},{revert:{}},
+  {location:{directory:"elsewhere"}},{time:{archived:3}}])
+  await assert.rejects(proof([input,answer],change));
+await assert.rejects(proof([input,answer],{},{previous:"older"}));
+await assert.rejects(proof([input,answer],{},{},{sid:"ses_../../other"}));
+"""
+        subprocess.run(
+            [shutil.which("node"), "--input-type=module", "-"], input=script,
+            text=True, cwd=cli, check=True, timeout=20,
+            env={**os.environ, "PATH": str(cli)},
+        )
 
 
 class QuotaNotices(unittest.TestCase):

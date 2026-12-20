@@ -109,14 +109,24 @@ _PROVIDER_READ = r"""
 // Bound to one destination session. Never enumerate, resume, or send provider work.
 // The caller must separately reconcile the native switch marker, message ID,
 // effective settings and first turn on the same Paseo agent.
-export async function readProviderTurn({provider, sid, cwd, model, blocks, running=false}) {
+async function openCodeRead(...args) {
+  // Read a single local service using its own CLI. Never pass credentials or
+  // start a session. The API operation is fixed by the caller.
+  const {execFile} = await import("node:child_process");
+  const {promisify} = await import("node:util");
+  const {stdout} = await promisify(execFile)("opencode", ["api", ...args],
+    {timeout:3000, maxBuffer:2*1024*1024, encoding:"utf8"});
+  return JSON.parse(stdout);
+}
+export async function readProviderTurn({provider, sid, cwd, model, effort, blocks, running=false}) {
   const {createHash} = await import("node:crypto");
   const hash = value => createHash("sha256").update(value, "utf8").digest("hex");
   const valid = text => typeof text === "string" && text.trim().length > 0;
   const requireMatch = condition => { if (!condition) throw Error(); };
   try {
     requireMatch(typeof sid === "string" &&
-      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(sid) &&
+      (provider==="opencode" ? /^ses_[A-Za-z0-9]{10,64}$/.test(sid) :
+        /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(sid)) &&
       valid(cwd) && cwd.startsWith("/") && valid(model) &&
       Array.isArray(blocks) && blocks.length > 0 && blocks.every(valid));
     let first, observedModel, turn;
@@ -144,6 +154,35 @@ export async function readProviderTurn({provider, sid, cwd, model, blocks, runni
           break;
         }
       }
+    } else if (provider === "opencode") {
+      const matches = ref => ref && valid(ref.providerID) && valid(ref.id) &&
+        ref.providerID+"/"+ref.id===model && (ref.variant??null)===(effort??null);
+      const check = info => requireMatch(info?.id===sid && info.location?.directory===cwd &&
+        info.time?.archived==null && info.parentID==null && !info.fork && !info.revert && matches(info.model));
+      const session = () => openCodeRead("session.get", "--param", "sessionID="+sid);
+      check(await session());
+      const page = await openCodeRead("GET", "/api/session/"+sid+"/message?limit=16&order=asc");
+      requireMatch(Array.isArray(page?.data) && page.cursor && page.cursor.previous==null);
+      const rows = page.data;
+      let i=0;
+      while (["agent-switched","model-switched"].includes(rows[i]?.type)) {
+        if (rows[i].type==="model-switched") requireMatch(matches(rows[i].model));
+        i++;
+      }
+      if (running && i===rows.length && !page.cursor.next) return null;
+      const input=rows[i++], answer=rows[i];
+      // The v2 adapter combines text segments with a single newline.
+      requireMatch(input?.type==="user" && valid(input.id) && input.text===blocks.join("\n") &&
+        [input.files,input.skills,input.agents].every(v=>v==null || (Array.isArray(v) && !v.length)));
+      if (running && !answer && !page.cursor.next) return {pendingTurn:hash(input.id)};
+      requireMatch(answer?.type==="assistant" && valid(answer.id) && !answer.error &&
+        answer.finish!=="error" && matches(answer.model) && Array.isArray(answer.content) &&
+        answer.content.some(part=>part.type==="text" && valid(part.text) ||
+          part.type==="tool" && valid(part.id)));
+      check(await session());
+      turn=input.id;
+      observedModel=model;
+      first=blocks.map(text=>({type:"text",text}));
     } else if (provider === "codex") {
       const {spawn} = await import("node:child_process");
       const {createInterface} = await import("node:readline");
@@ -405,7 +444,7 @@ try {
           first.seqStart<=page.activeSegmentStartSeq) throw Error();
       // Compare the native provider record, not another rendering of the Paseo timeline.
       const destination = await readProviderTurn({provider:target.provider,sid,cwd:agent.cwd,
-                                                  model:target.model,blocks,running});
+                                                  model:target.model,effort:target.effort,blocks,running});
       if (running && (destination===null || destination.pendingTurn)) return destination??{};
       if (destination.blocks!==intent.blocks || destination.session!==hash(sid) ||
           destination.session===intent.sourceSession || destination.provider!==target.provider ||
@@ -1021,11 +1060,17 @@ try {
         members.some(a=>a.status!=="limited" || a.disabled!==false || a.ceilingHit!==false ||
                      typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
     reset=Math.min(...members.map(a=>Date.parse(a.limitedUntil)));
-    if (operation.target && !destination) throw Error();
+    if (operation.target && !destination && operation.target.provider!=="opencode") throw Error();
     // Only a digest leaves this process. A change before effect invalidates
     // the plan, even if every account is still limited.
     evidence.pool=hash(JSON.stringify([id,family,seat.accountId,operation.pool,
       members.map(a=>[a.id,a.limitedUntil]).sort()]));
+  }
+  if (["plan","switch"].includes(operation?.step) && operation.target?.provider==="opencode") {
+    // ZeroSub owns the source pool only. OpenCode v2 has a separate
+    // first-input reader. Confirm that reader is available before sending.
+    const info=await openCodeRead("server.info");
+    if (typeof info?.version!=="string" || !info.version.startsWith("2.")) throw Error();
   }
   if (destination && pool) {
     // ZeroSub routes every new bare-provider session, including a deliberate

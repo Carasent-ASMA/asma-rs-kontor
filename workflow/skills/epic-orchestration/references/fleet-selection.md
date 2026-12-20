@@ -112,7 +112,7 @@ of support, never to the permission tier.
 ### Dispatch a new routine assignment
 
 The placement owner can use the project's installed dispatch command for
-an admitted team slot in an isolated task workspace. The
+an admitted slot in an isolated task workspace. The
 `direct_delivery.roles` map in `orchestration/tooling.yml` pairs enabled
 fleet bindings with their exact roles. Its `modes` map selects a supported
 permission mode by native provider. Without that configuration use the
@@ -425,8 +425,17 @@ past an unknown tool effect.
 
 ### Recovery after a supervisor or provider stops
 
-Optional lists under `direct_delivery` in `orchestration/tooling.yml`
-name existing team bindings. All default to empty. Pin the approved
+For single-seat recovery set `direct_delivery.recovery_scope` to `fleet` in
+`orchestration/tooling.yml`. Team, advisor and Core Team leadership roles
+then follow the selected fleet. Use `slot_roles` for slot-to-role codes and
+`roles` for exact binding overrides. Other slots use their upper-case name.
+Leadership also needs `activation_realm` naming the local Kontor realm under
+the state directory, with the selected policy and exact roster activated.
+The activated resolver verifies the seat. Committees still require joint
+allocation. New watch registrations require the exact standing grant.
+Changing scope leaves existing assignments pinned.
+
+Alternatively, optional lists under `direct_delivery` name team bindings. All default to empty. Pin the approved
 configuration when dispatching. A new grant cannot expand an older
 assignment. Keep required independent review and lifecycle holds.
 
@@ -502,7 +511,10 @@ target configuration and first admitted turn on the same host. A settings
 change alone leaves `switch_unconfirmed`. Wait for late evidence without
 issuing the operation again. For Claude and Codex, independently read the first
 native user input and model from the destination SDK session. Its ordered
-handoff and continuation blocks must match the reservation. Keep only
+handoff and continuation blocks must match the reservation. For fleet recovery,
+OpenCode v2 also supports a destination read through its local API. Match the
+first joined input, directory, session, model, effort and first assistant action.
+A listed route grants no spending or permission change. Keep only
 digests and identifiers. SDK readback proves the recorded input, not the
 remote provider's internal processing. Missing evidence holds recovery.
 
