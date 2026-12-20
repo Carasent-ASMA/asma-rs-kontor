@@ -204,6 +204,19 @@ def _rechecked_tools(rows, cwd):
     return continuation.pool_hash(calls)
 
 
+def watched_resume(state):
+    """Only new, non-review watches on their original session qualify."""
+    recovery = state.get("recovery") or {}
+    steps = recovery.get("attempts")
+    return (
+        state.get("watch_rechecks") is True and "initiator" not in state
+        and not state.get("review_required") and not state.get("review_binding")
+        and "checkpoint_proof" not in state
+        and recovery.get("watch") and recovery["watch"] == state.get("watch_intent")
+        and steps and all("resume" in step and "switch" not in step for step in steps)
+    )
+
+
 def proof(
     state,
     attempt,
@@ -214,6 +227,7 @@ def proof(
     *,
     terminal=None,
     guarded_final=False,
+    issuing_final=False,
     review_probe=None,
     read_result: _ReviewResult | _QueueReceipt | None = None,
     following=None,
@@ -263,12 +277,24 @@ def proof(
             raise ValueError("Missing continuation identity.")
         admission = transport["admission"]
     operation = dict(step="reply", labels=labels, inputs=inputs, ready=recovery["seq"])
-    if (
+    guarded = (
         guarded_final and terminal and "initiator" in state and not saved and not recovery.get("watch")
         and not state.get("review_required") and not state.get("review_binding")
         and not any("switch" in step for step in previous)
+    )
+    # A passive read can only reproduce a sealed live observation. Never
+    # upgrade an old reply or a host commitment into a repaired result.
+    replay = saved is not None and "rechecked_sha256" in saved
+    if replay and not (
+        watched_resume(state) and not terminal and "terminal_event_sha256" in saved
+        and "terminal_commit_sha256" not in saved
     ):
+        raise ValueError("Changed watched observation.")
+    issuing = issuing_final and terminal and not saved and watched_resume(state)
+    if guarded or issuing or replay:
         trace = _rechecked_tools(rows, place["cwd"])
+        if replay and (not trace or trace != guidance._sha(saved["rechecked_sha256"])):
+            raise ValueError("Rechecked commands changed.")
         if trace:
             # Resumed turns also check the anchor in dispatch._guard_work.
             if not previous and continuation.snapshot(place)[0] != recovery["checkout"]:
@@ -399,6 +425,8 @@ def proof(
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
         if "liveCommit" in operation and "committed" in data:
             source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
+    if (issuing or replay) and "rechecked" in operation:
+        source["rechecked_sha256"] = operation["rechecked"]
     if state.get("review_required"):
         if data["input"] != state["review_input"]:
             raise ValueError("A different input cannot answer this review.")
@@ -422,6 +450,8 @@ def proof(
         through=data["seq"],
     )
     observation = dict(bound, return_readback_sha256=guidance._hash(bound))
+    if replay and observation != saved:
+        raise ValueError("Saved recheck changed.")
     if "queueResponseFor" in operation:
         digest = guidance._sha(data.get("queueResponseSha256"))
         if observation != saved or state.get("review_send_sha256", digest) != digest:

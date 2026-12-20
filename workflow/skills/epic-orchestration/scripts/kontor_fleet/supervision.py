@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -150,6 +151,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
 
     if os.environ.get("PASEO_AGENT_ID"):
         raise ValueError("A watcher cannot impersonate another placement owner.")
+    # Leave headroom for admission, checkout and proof within the host tick.
+    # Never extend a listener when other enrolled jobs are sharing the scan.
+    scan_until = time.monotonic() + 60
     check_authority()
     project = guidance._config(path)[0]
     with guidance._history(project) as db:
@@ -269,6 +273,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     supervise=not receipt_only,
                     watch=request,
                     orphan=goal,
+                    scan_until=scan_until if len(jobs) == 1 else None,
                     authorize=verify,
                 )
                 status = receipt["status"]

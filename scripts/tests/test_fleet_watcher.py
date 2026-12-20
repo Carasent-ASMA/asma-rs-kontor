@@ -355,6 +355,11 @@ def witnessed(enrolled, request, monkeypatch):
             return transport(attempt, operation, **kwargs)
         if "commit" in operation:
             raise ValueError("No committed completion on this host.")
+        # Match the native reader's veto on unreconciled failed tools.
+        if "rechecked" not in operation and any(
+            row.get("status") == "failed" for row in a["rows"]
+        ):
+            raise ValueError("Unresolved failure.")
         return dict(
             client.page,
             status="idle",
@@ -519,7 +524,9 @@ def test_witnessed_checkpoint_requires_the_same_native_tail(installed, witnessed
 
 @pytest.mark.parametrize("witnessed", ["CHECKPOINT"], indirect=True)
 @pytest.mark.parametrize(
-    "outcome", ["completed", "timeout", "revoked", "checkpoint", "late", "missing"]
+    "outcome", ["completed", "timeout", "revoked", "checkpoint", "late", "missing",
+                "repaired", "changed", "revoked_during_read", "repaired_checkpoint",
+                "later_input", "missing_input", "switch_during", "duplicate_before"]
 )
 def test_watcher_can_witness_its_own_running_continuation_once(installed, witnessed, outcome):
     job, _ = installed
@@ -538,29 +545,53 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
         # The native admission proof requires a finished assistant row.
         # It cannot succeed while the reserved turn is still running.
         if not kwargs.get("reserve") and (
-            outcome == "missing" or (outcome == "late" and client.a["info"]["Status"] == "running")
+            outcome == "missing" or (
+                outcome in ("late", "repaired", "later_input", "missing_input", "switch_during")
+                and client.a["info"]["Status"] == "running"
+            )
         ):
             raise ValueError("Admission unavailable.")
         result = send(*args, **kwargs)
         if kwargs.get("reserve"):
             rows.pop()
             client.a["info"]["Status"] = client.a["seat"]["status"] = "running"
+            if outcome == "duplicate_before":
+                rows.append(dict(rows[-1]))
         if result:
             result["turn"] = d._sha("resumed-turn")
         return result
 
-    def finish(state, attempt, labels, history, seconds, *, place, title):
-        assert 0 < seconds <= 10
+    def finish(state, attempt, labels, history, seconds, *, place, title, recheck):
+        assert 10 < seconds <= 60
         step = state["recovery"]["attempts"][-1]
-        if outcome in ("late", "missing"):
+        if outcome in ("late", "missing", "repaired", "later_input", "missing_input", "switch_during"):
             assert step["resume"]["id"] == client.reserved_id and "accepted_id" not in step
         else:
             assert step["accepted_id"] == client.reserved_id
+        if outcome == "revoked_during_read":
+            (job.standing().folder / "DISABLED").touch()
+            recheck()
+            pytest.fail("revocation ignored")
+        if outcome in ("later_input", "missing_input", "switch_during"):
+            original = list(rows)
+            if outcome == "later_input":
+                rows.append(dict(type="user_message", messageId="other", text="New"))
+            elif outcome == "switch_during":
+                rows.append(dict(type="provider_switch"))
+            else:
+                rows.pop()
+            verdict = recheck()
+            rows[:] = original
+            assert verdict == "stop"
+            return None
+        assert recheck() == "running"
         if outcome == "timeout":
             return {}
         if outcome == "revoked":
             (job.standing().folder / "DISABLED").touch()
-        result = "KONTOR_CHECKPOINT " + delivery.GOAL if outcome == "checkpoint" else "Verified."
+        result = "KONTOR_CHECKPOINT " + delivery.GOAL if outcome in (
+            "checkpoint", "repaired_checkpoint"
+        ) else "Verified."
         client.page.update(
             input=client.reserved_id,
             prompt=step["prompt_hash"],
@@ -570,7 +601,20 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
             turn="resumed-turn",
             last=d._sha(result),
         )
+        repair = outcome in ("repaired", "changed", "repaired_checkpoint")
+        if repair:
+            shell = dict(type="shell", cwd=place["cwd"], command="make check")
+            rows.append(dict(
+                type="tool_call", name="shell", callId="first", status="failed",
+                detail=dict(shell, exitCode=1), error={"message": "Command exited with code 1"},
+            ))
         rows.append(dict(type="tool_call", name="Edit", status="completed", callId="fix"))
+        if repair:
+            if outcome == "changed":
+                shell["command"] = "other"
+            rows.append(dict(type="tool_call", name="shell", callId="second", status="completed",
+                             detail=dict(shell, exitCode=0)))
+            client.page["seq"] = 10
         rows.append(dict(type="assistant_message", messageId="result", text=result))
         client.a["info"]["Status"] = client.a["seat"]["status"] = "idle"
         return dict(client.page, event=d._sha("resumed"))
@@ -582,19 +626,29 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
         status = job.tick()[0]["status"]
         if outcome == "timeout":
             assert status == "accepted" and job.tick()[0]["status"] == "accepted"
-        elif outcome == "missing":
+        elif outcome == "duplicate_before":
+            assert status == "later_input" and job.tick()[0]["status"] == status
+        elif outcome in ("missing", "later_input", "missing_input", "switch_during"):
             assert status == "resume_unconfirmed"
             assert job.tick()[0]["status"] == "resume_unconfirmed"
-        elif outcome == "revoked":
+        elif outcome in ("revoked", "revoked_during_read"):
             assert status == "held" and job.tick() == []
         elif outcome == "checkpoint":
             assert status == "checkpoint"
+        elif outcome in ("changed", "repaired_checkpoint"):
+            assert status == "history_unconfirmed" and job.tick()[0]["status"] == status
         else:
             assert status == "reply_observed" and job.tick() == []
-        wait.assert_called_once()
+        if outcome == "repaired":
+            observed = client.deliver(observe=True)
+            assert observed["status"] == "reply_observed"
+            assert "rechecked_sha256" in observed["reply_proof"]
+            rows[-2]["callId"] = "substitute"
+            assert client.deliver(observe=True)["status"] == "history_unconfirmed"
+        assert wait.call_count == int(outcome != "duplicate_before")
     state = d._read_state(client.project, delivery.GOAL, observe=True)
     assert len(client.sent) == 1 and watcher.pending(client.project)
-    if outcome in ("completed", "late"):
+    if outcome in ("completed", "late", "repaired"):
         assert state["reply_proof"]["input_id"] == client.reserved_id
         assert state["reply_proof"]["terminal_event_sha256"] == d._sha("resumed")
     else:

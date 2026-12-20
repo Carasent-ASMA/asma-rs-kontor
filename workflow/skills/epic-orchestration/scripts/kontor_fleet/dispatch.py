@@ -448,6 +448,14 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
             receipt.update(status="later_input")
             return None
         if resume is not None:
+            # A native admission read can be unavailable until the turn is
+            # idle. Never let that mask a conflicting CLI read, even if the
+            # next page again ends with the expected input.
+            if record is resumes[-1] and any(
+                row.get("type") in ("user_message", "provider_switch") for row in rows[index + 1 :]
+            ):
+                receipt.update(status="later_input")
+                return None
             try:
                 if (
                     not re.fullmatch(r"resume-[a-f0-9]{32}", record["nonce"])
@@ -467,8 +475,7 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
                 elif running and "initiator" in state and record is resumes[-1]:
                     # Native admission needs an idle tail. Keep the reserved
                     # input pending while the caller listens for its event.
-                    later = any(row["type"] == "user_message" for row in rows[index + 1 :])
-                    receipt.update(status="later_input" if later else "resume_unconfirmed")
+                    receipt.update(status="resume_unconfirmed")
                     return None
                 # Recheck the active segment even after an earlier observation
                 # accepted it. An older segment has its own sealed admission.
@@ -609,12 +616,12 @@ def _closed_reply(
     return proof
 
 
-def _listenable(state, status, events):
+def _listenable(state, status, events, *, issuing=False):
     recovery = state.get("recovery")
     if not recovery:
         return False
     steps = recovery["attempts"]
-    if "initiator" not in state:
+    if "initiator" not in state and not (issuing and reply.watched_resume(state)):
         return status == "accepted" and recovery.get("watch") and not steps
     if any("switch" in step for step in steps):
         return False
@@ -628,10 +635,12 @@ def _listenable(state, status, events):
     )
 
 
-def _turn_status(state, current, events, place, title):
+def _turn_status(state, current, events, place, title, *, issuing=False):
     # An idle read can prove admission. Commit it only on final readback.
     seen = _observe(deepcopy(state), current, events, _probe_text(title), place, title, lambda: None)
-    if current.get("Status") == "running" and _listenable(state, seen["status"], events):
+    if current.get("Status") == "running" and _listenable(
+        state, seen["status"], events, issuing=issuing
+    ):
         return "running"
     return {"reply_candidate": "idle", "interrupted": "interrupted"}.get(seen["status"], "stop")
 
@@ -652,6 +661,7 @@ def _supervise(
     owner,
     observe=False,
     single=False,
+    scan_until=None,
     authorize=lambda: None,
     terminal=None,
 ):
@@ -663,6 +673,7 @@ def _supervise(
     pending_until = None
     rechecked = None
     just_issued = False
+    issued_event = False
     stopped = None
     guarded = enabled and not observe and "initiator" in state
 
@@ -679,7 +690,7 @@ def _supervise(
         nonlocal stopped
         authorize(observing=True)
         current, events = _inspect(place, attempt, labels, title, owner)
-        status = _turn_status(state, current, events, place, title)
+        status = _turn_status(state, current, events, place, title, issuing=single)
         authorize(observing=True)
         if status in ("running", "idle"):
             return status
@@ -796,6 +807,7 @@ def _supervise(
                 proof = reply.proof(
                     state, attempt, place, title, labels, rows, terminal=terminal,
                     guarded_final=guarded and not requested,
+                    issuing_final=issued_event and not requested,
                 )
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
                 if checkpoint is not None:
@@ -852,15 +864,20 @@ def _supervise(
             ):
                 just_issued = False
                 authorize()
-                # The destination starts a fresh provider session. Only the
-                # issuing watcher can spend the extended observation window.
                 window = continuation.SWITCH_WAIT if "switch" in recovery["attempts"][-1] else 10
+                options = {}
+                if scan_until is not None and reply.watched_resume(state):
+                    # Spend only this scan's remaining observation time. A
+                    # single subscription survives periodic authority checks.
+                    window = scan_until - time.monotonic()
+                    options["recheck"] = recheck_turn
                 terminal = reply.wait(
                     state, attempt, labels, rows, min(window, _remaining(place, attempt)),
-                    place=place, title=title,
+                    place=place, title=title, **options,
                 )
                 if terminal and _remaining(place, attempt) > 0:
                     authorize()
+                    issued_event = True
                     info, rows = _inspect(place, attempt, labels, title, owner)
                     continue
             # A repaired interruption may reach its first requested checkpoint.
@@ -1428,6 +1445,7 @@ def _dispatch(
     supervise: bool = False,
     watch=None,
     orphan=None,
+    scan_until=None,
     authorize=lambda: None,
     eligible=lambda: False,
     require_watch=False,
@@ -1625,6 +1643,13 @@ def _dispatch(
         scope_fields.append("kontor/review-owner@1")
         if state.get("phase") in (None, "placing", "capacity") and not observe:
             require(bind_review is not None, "Resume with the original review owner.")
+    # Only prospective watches may recognize repaired final turns. A
+    # rollback cannot silently reinterpret their observation contract.
+    if state.get("watch_rechecks") is True or (
+        not state["revision"] and watch and not state.get("review_required")
+    ):
+        state["watch_rechecks"] = True
+        scope_fields.append("kontor/watch-rechecks@1")
     # An older reader must not act on a fresh reservation without the lease.
     # Keep existing scope digests intact for retries and passive reconciliation.
     if not state["revision"] or state.get("owner_required") is True:
@@ -1893,6 +1918,7 @@ def _dispatch(
                     renew,
                     retain,
                     single=orphan is not None,
+                    scan_until=scan_until,
                     owner=owner,
                     observe=observe,
                     authorize=guard,

@@ -168,13 +168,17 @@ invocation may observe the result but cannot resume that caller's work.
 This mode neither enrolls a watcher nor transfers authority to another
 owner. Keep verification separate from the dispatch receipt.
 
-For a live guarded reply on the original session, a shell command that
-exited with code 1 can be matched to a later successful run of the exact
-command in the same turn and checkout. Each failure needs its own later
+For a live guarded reply or a newly enrolled watcher's own live resume on
+the original session, a shell command that exited with code 1 can be
+matched to a later successful run of the exact command in the same turn
+and checkout. Each failure needs its own later
 success. The CLI and native timeline must agree on the ordered calls.
 Kontor never runs a command from that history. The live completion event
 and independent outcome verification are still required. This observation
 does not authorize another message, a checkpoint or review acceptance.
+For a watched resume, retain the ordered tool digest with the terminal
+observation. Later reads must match that exact evidence. Never infer a
+repair from passive history, an older enrollment or a provider switch.
 
 Observation opens the SQLite ledger in read-only mode and respects
 active writer locks. The workflow uses SQLite's default journal mode.
@@ -212,9 +216,12 @@ their retries. Recheck authority, the reservation and the input before
 retaining evidence. A lost stream requires immediate readback. Preserve
 an uncertain input without sending again. A restarted foreground owner
 can reattach while that turn is running. A watcher that just issued the
-continuation may also listen once for that reserved input. The window
-is at most ten seconds for a resume and thirty for a provider switch,
-within the existing deadline. A destination may bind its session ID
+continuation may also listen once for that reserved input. A new
+non-review watch alone in a scan can keep that listener for a same-session
+resume through the first sixty seconds of the scan, rechecking ownership,
+authority and the input throughout. Other resumes have at most ten seconds.
+Provider switches have at most thirty. All remain within the original
+deadline. A destination may bind its session ID
 late. After an incomplete first transcript, only new activity on that
 turn warrants another read. Keep the observed input ID and verify
 the same running turn before accepting the event. Passive
