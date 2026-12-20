@@ -64,7 +64,14 @@ class Scope:
                 raise ValueError("Checkpoint profile changed during selection.")
             result = apply()
 
-        self.project.current(force=True, before_select=admit)
+        try:
+            self.project.current(force=True, before_select=admit)
+        except (OSError, UnicodeError):
+            if result is None:
+                raise
+            # The owner journal already committed. A selector write can fail
+            # on either side of replacement. Never log or replay a refusal.
+            return dict(result, project_selection="unconfirmed", delivery_effects_allowed=False)
         if result is None:
             raise ValueError("Missing checkpoint publication.")
         return result

@@ -56,6 +56,9 @@ The command publishes a new project selection only after the checkpoint
 accepts the request. A rejected update leaves the previous selection in
 place. If publication stops after writing the checkpoint, inspect the
 original journal before retrying. Its recorded profile remains authoritative.
+An I/O failure while publishing the selection after a successful checkpoint
+returns the saved receipt with `project_selection=unconfirmed` and
+`delivery_effects_allowed=false`. Do not repeat the committed change.
 The next new assignment refreshes the project selection from its source.
 
 This operation grants no runtime authority. It does not start a watcher,

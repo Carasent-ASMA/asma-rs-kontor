@@ -368,6 +368,45 @@ def test_checkpoint_precedes_selection_and_recovers_after_interruption(pair, mon
     assert next_epic["checkpoint"]["bindings"] == saved["checkpoint"]["bindings"]
 
 
+@pytest.mark.parametrize("op", ["init", "rebind"])
+@pytest.mark.parametrize("after_replace", [False, True])
+def test_selector_io_error_does_not_refuse_a_committed_checkpoint(
+    pair, monkeypatch, op, after_replace
+):
+    from kontor_fleet import tracking
+
+    project, _, call = pair
+    args = ()
+    if op == "rebind":
+        call(project, "SAMPLE-4", "init")
+        args = ("--event-id", "admit", "--expected-revision", "0")
+    prior = project.selected()
+    (project.config / "rules/owner.yml").write_text("schema_version: 1\nprofile_id: future\n")
+    write = tracking.write_selection
+
+    def interrupted(target, candidate):
+        assert target == project.selector and candidate != prior
+        if after_replace:
+            write(target, candidate)
+        raise OSError("publication interrupted")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tracking, "write_selection", interrupted)
+        committed = call(project, "SAMPLE-4", op, *args)
+    assert committed["project_selection"] == "unconfirmed"
+    assert committed["delivery_effects_allowed"] is False
+    assert (project.selected() != prior) == after_replace
+    saved = call(project, "SAMPLE-4")
+    assert committed["digest"] == saved["digest"]
+    if op == "rebind":
+        replay = call(project, "SAMPLE-4", op, *args)
+        assert replay["duplicate"] and replay["digest"] == saved["digest"]
+    assert (
+        call(project, "SAMPLE-5", "init")["checkpoint"]["bindings"]
+        == saved["checkpoint"]["bindings"]
+    )
+
+
 def test_failed_init_leaves_the_selected_fleet_untouched(pair, tmp_path):
     p, _, call = pair
     pin = p.selected()
