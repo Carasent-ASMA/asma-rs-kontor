@@ -856,7 +856,7 @@ class NativeReply(unittest.TestCase):
         self.assertEqual(self.scan(), [])
         self.assertEqual(self.owner.sends, [fixture.PROMPT])
 
-    def long_review(self, end, *, change=lambda doc: None, current=False):
+    def long_review(self, end, *, change=lambda doc: None, current=False, unanswered=False):
         path = self.cli / "page.json"
         self.committed()
         doc = json.loads(path.read_text())
@@ -915,6 +915,8 @@ class NativeReply(unittest.TestCase):
             )
         if current:
             del entries[-2:]
+        elif unanswered:
+            entries.pop()
         limit = len(entries)
         original["window"].update(maxSeq=limit, nextSeq=limit + 1)
         page = dict(original, entries=[])
@@ -1358,6 +1360,71 @@ class BoundReview(ReviewFixture):
         self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
         state = self.seat.state()
         self.assertEqual(self.sealed_packet(state)["result"], ANSWER)
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+
+    def test_old_verdict_precedes_many_unrelated_turns_ending_in_a_new_input(self):
+        self.seat.first_page_reader()
+
+        def conversations(doc):
+            for e in doc["page"]["entries"] + doc["prefix"]["entries"]:
+                seq = e["seqStart"]
+                if seq >= 6:
+                    e["turnId"] = f"new-{seq // 2}"
+                    e["item"] = dict(
+                        type="assistant_message" if seq % 2 else "user_message",
+                        text="another verdict" if seq % 2 else "unrelated",
+                        messageId=f"extra-{seq}",
+                    )
+            self.seat.a["rows"] = [entry["item"] for entry in doc["page"]["entries"]]
+
+        self.seat.later(1003, mutate=conversations)
+        path = self.seat.cli / "page.json"
+        stable = path.read_bytes()
+        changed = json.loads(stable)
+        changed["page"]["entries"][0]["item"]["text"] = "different overlap"
+        path.write_text(json.dumps(changed))
+        original = self.seat.state()
+        self.assertNotEqual(self.seat.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.seat.state(), original)
+        path.write_bytes(stable)
+        self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+        state = self.seat.state()
+        self.assertEqual(state["reply_proof"]["through"], 5)
+        self.assertEqual(self.sealed_packet(state)["result"], ANSWER)
+        self.assertEqual(self.seat.scan(), [])
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+
+    def test_unanswered_following_input_only_delimits_the_committed_review(self):
+        self.seat.long_review(1000, unanswered=True)
+        self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+        state = self.seat.state()
+        self.assertEqual(state["reply_proof"]["through"], 1000)
+        self.assertEqual(self.sealed_packet(state)["result"], ANSWER)
+        self.assertEqual(self.seat.scan(), [])
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+
+    def test_unanswered_following_input_requires_an_exact_inactive_boundary(self):
+        self.seat.long_review(1001, unanswered=True)
+        path = self.seat.cli / "page.json"
+        doc = json.loads(path.read_bytes())
+        original = self.seat.state()
+        for change in (
+            lambda d: d["page"]["entries"][-1]["item"].update(text="changed"),
+            lambda d: d["page"]["entries"][-1]["item"].update(type="assistant_message"),
+            lambda d: d["after1000"]["entries"][-1]["item"].update(messageId="different"),
+            lambda d: d["after1000"]["entries"][-1].update(rejected=True),
+            lambda d: d["page"]["entries"][-1].update(turnId="original"),
+            lambda d: d["agent"].update(nextTurnPending=True),
+            lambda d: d["after1000"]["entries"][0].pop("turnCompletionSha256"),
+        ):
+            altered = deepcopy(doc)
+            change(altered)
+            path.write_text(json.dumps(altered))
+            self.assertNotEqual(self.seat.scan()[0]["status"], "reply_observed")
+            self.assertEqual(self.seat.state(), original)
+        path.write_text(json.dumps(doc))
+        self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.seat.state()["reply_proof"]["through"], 1001)
         self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
 
     def test_original_pages_must_be_adjacent_and_stable(self):

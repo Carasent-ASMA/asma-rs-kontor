@@ -205,7 +205,10 @@ available, preserve the pending input without replay.
 When the original response precedes a later user input, an enrolled
 observer may retain only the committed original exchange. It must verify
 the boundary, read adjacent pages back to the original readiness exchange
-if needed, and check the same evidence again. A gap, peer message,
+if needed, and check the same evidence again. When the latest input has
+no answer, verify the first following input and match the later history
+to the current CLI and SDK views. The session must be idle with no
+pending work. This permits only the earlier receipt. A gap, peer message,
 unresolved pool operation or intervening recovery precludes this lookup.
 A prior watch or receipt cannot confer new authority after rollback.
 

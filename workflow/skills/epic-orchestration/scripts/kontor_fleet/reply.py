@@ -72,14 +72,16 @@ def before_next_input(state, attempt, place, title, labels, rows, fields, *, pro
         if not rows:
             raise ValueError("History has no matching tail.")
         tail = rows[-1]
-        if tail.get("type") != "assistant_message" or any(peer(row) for row in rows):
+        if tail.get("type") not in ("assistant_message", "user_message") or any(
+            peer(row) for row in rows
+        ):
             raise ValueError("No matching current tail.")
         initial = continuation._native(
             attempt,
             dict(
                 step="prefix",
                 session=state["recovery"]["session"],
-                tail=[_id(tail["messageId"]), _digest(guidance._text(tail["text"]))],
+                tail=[tail["type"], _id(tail["messageId"]), _digest(guidance._text(tail["text"]))],
                 ready=attempt["ready_id"],
                 prompt=attempt["prompt_hash"],
             ),

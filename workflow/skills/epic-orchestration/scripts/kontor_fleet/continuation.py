@@ -485,7 +485,20 @@ try {
         throw Error();
       if (prefix) {
         inputs+=rows.filter(e=>e.item.type==="user_message").length;
-        if (inputs>=3 || !part.hasNewer) break;
+        if (!part.hasNewer) break;
+        if (inputs>=3) {
+          if (head.entries.at(-1)?.item.type!=="user_message") break;
+          // For an unanswered tail, join the pages before treating a later
+          // input as a boundary. Compare the overlap on the same snapshot.
+          const offset=head.entries.findIndex(e=>e.seqEnd===high);
+          if (offset>=0) {
+            const overlap=Math.min(rows.length,offset+1);
+            if (pluginHash(rows.slice(-overlap))!==
+                pluginHash(head.entries.slice(offset+1-overlap,offset+1))) throw Error();
+            pages.push(head.entries.slice(offset+1));
+            break;
+          }
+        }
       } else {
         firstPage=part;
         if (!part.hasOlder) break;
@@ -503,17 +516,24 @@ try {
     const inputs=history.filter(e=>e.item.type==="user_message");
     const stop=inputs[2] ? history.indexOf(inputs[2]) : history.length;
     const last=head.entries.at(-1)?.item;
+    // The first following input bounds the reply. The latest one only
+    // anchors this snapshot to the CLI, even with intervening turns.
+    const nextInput=last?.type==="user_message" && inputs[2] &&
+      !last.images?.length && !inputs[2].item.images?.length &&
+      pluginHash(history.at(-1))===pluginHash(head.entries.at(-1));
     if (page.hasOlder!==false || page.hasNewer!==true || history[0]?.seqStart!==1 || stop<4 ||
-        !inputs[1]?.turnId || last?.type!=="assistant_message" || head.agent?.status!=="idle" ||
+        !inputs[1]?.turnId || (last?.type!=="assistant_message" && !nextInput) ||
+        head.agent?.status!=="idle" ||
         (!inputs[2] && (history.at(-1)?.seqEnd!==head.window.maxSeq ||
           pluginHash(history.at(-1))!==pluginHash(head.entries.at(-1)))) ||
         head.entries.some(e=>e.seqStart>history[stop-1].seqEnd && e.turnId===inputs[1].turnId)) throw Error();
     const window=pluginHash([page.epoch,page.window,page.activeSegmentStartSeq,head.agent?.updatedAt,
-      last.messageId,hash(last.text),history.slice(0,stop+1)]);
+      last.type,last.messageId,hash(last.text),history.slice(0,stop+1)]);
     if (initial) {
       const probe=history.slice(0,history.indexOf(inputs[1])).at(-1);
       if (inputs[0].item.messageId!==operation.ready || hash(inputs[1].item.text)!==operation.prompt ||
-          last.messageId!==operation.tail[0] || hash(last.text)!==operation.tail[1] ||
+          last.type!==operation.tail[0] || last.messageId!==operation.tail[1] ||
+          hash(last.text)!==operation.tail[2] ||
           !history[stop-1].turnCompletionSha256 || probe?.item.type!=="assistant_message" ||
           hash(JSON.stringify([instance.serverId,id,page.agent?.runtimeInfo?.sessionId,
                                page.epoch,page.activeSegmentStartSeq]))!==operation.session) throw Error();
