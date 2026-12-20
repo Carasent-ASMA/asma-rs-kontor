@@ -2813,10 +2813,11 @@ checkpoint never counts as a result.
 
 The issuing watcher listens once while the reserved turn is running.
 It waits up to ten seconds for a resume or twenty seconds for a native
-provider switch, within the assignment deadline. During a switch, the
-destination can take a few seconds to bind its session ID. The watcher
-keeps one subscription open while the same turn, reserved input and
-project labels remain visible. Changed identities invalidate the
+provider switch, within the assignment deadline. During a switch the
+watcher listens to the running turn before checking the completed reply
+for admission. It can wait for the destination session ID throughout
+that same window while the turn, reserved input and project labels
+remain visible on one subscription. Changed identities invalidate the
 observation. Later scans never wait or resend. The watcher must
 still confirm admission and match the terminal event to the completed turn
 before recording a reply. A later scan needs durable native completion

@@ -609,6 +609,8 @@ def test_only_the_issuing_watcher_waits_for_a_witnessed_switch(installed, witnes
     def native(attempt, operation, **kwargs):
         nonlocal remaining
         step = operation["step"]
+        if step == "proof" and outcome == "late":
+            assert client.a["info"]["Status"] == "idle", "Admission must follow the live wait"
         if step == "switch" and outcome == "withheld":
             kwargs["reserve"]()()
             return {"withheld": True}

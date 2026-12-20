@@ -48,6 +48,7 @@ class NativeReply(unittest.TestCase):
               const doc=load();
               if (this.callback && !this.starting && doc.starting) {
                 this.starting=true;
+                if (doc.bindDelay) await new Promise(resolve=>setTimeout(resolve,doc.bindDelay));
                 return doc.starting;
               }
               if (!this.callback || this.requested) return doc.page;
@@ -357,7 +358,7 @@ class NativeReply(unittest.TestCase):
         ]
         for case in (
             "bound", "epoch", "turn", "mismatch", "permission", "segment", "early",
-            "cwd", "images", "peer", "reused",
+            "cwd", "images", "peer", "reused", "late_binding", "late_conflict",
         ):
             with self.subTest(case=case):
 
@@ -386,6 +387,10 @@ class NativeReply(unittest.TestCase):
                         page["entries"].append(dict(item=PEER))
                     elif case == "reused":
                         page["entries"][2]["item"]["messageId"] = "follow"
+                    elif case in ("late_binding", "late_conflict"):
+                        doc["bindDelay"] = 4100
+                        if case == "late_conflict":
+                            agent["persistence"]["sessionId"] = "other"
 
                 self.write(
                     answer("earlier", "old"),
@@ -395,7 +400,7 @@ class NativeReply(unittest.TestCase):
                     stream=start,
                 )
                 event = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 20)
-                if case == "bound":
+                if case in ("bound", "late_binding"):
                     self.assertTrue(event)
                     self.assertEqual(event["input"], "follow")
                 else:

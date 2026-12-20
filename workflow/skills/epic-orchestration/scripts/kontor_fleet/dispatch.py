@@ -367,7 +367,7 @@ def _effective(state):
     return original
 
 
-def _correlate(state, rows, receipt, place, title, accept):
+def _correlate(state, rows, receipt, place, title, accept, *, running):
     """Only our reserved continuation may explain another native work input."""
     if any(reply.peer(item) for item in rows[3:]):
         receipt.update(status="later_input")
@@ -448,6 +448,11 @@ def _correlate(state, rows, receipt, place, title, accept):
                 receipt.update(status="resume_unconfirmed")
                 return None
         if switch and "accepted_id" not in record:
+            # Native admission requires an idle assistant tail. Leave the
+            # reservation intact so we can listen before the turn finishes.
+            if running:
+                receipt.update(status="switch_unconfirmed")
+                return None
             try:
                 proof = continuation.native_switch(_effective(state), place, title, record, "proof")
             except (OSError, ValueError, KeyError, TypeError):
@@ -1077,7 +1082,9 @@ def _observe(state, info, rows, check, place, title, accept) -> dict:
             receipt.update(
                 status="switch_unconfirmed" if pending and "switch" in pending[-1] else "held"
             )
-        elif _correlate(state, rows, receipt, place, title, accept) is None:
+        elif _correlate(
+            state, rows, receipt, place, title, accept, running=info.get("Status") == "running"
+        ) is None:
             return receipt
         elif (
             info.get("Status") == "idle"
