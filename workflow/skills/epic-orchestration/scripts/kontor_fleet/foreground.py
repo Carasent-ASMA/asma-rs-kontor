@@ -10,12 +10,16 @@ import signal
 import socket
 import sqlite3
 import stat
+import time
 from contextlib import closing, suppress
+from datetime import datetime
 from pathlib import Path
 
-from . import dispatch, guidance, supervision, watcher
+from . import continuation, dispatch, guidance, supervision, watcher
 from .dispatch import require
 from .project import _digest, _read_local
+
+_CRASHES = (-signal.SIGKILL, -signal.SIGSEGV, -signal.SIGBUS)
 
 
 def _check_stop(project):
@@ -79,7 +83,7 @@ def _check_lease(fd, lease, inputs):
     )
 
 
-def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None):
+def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None, observed=None):
     def check_owner():
         _check_lease(fd, lease, inputs)
         _check_stop(project)
@@ -105,7 +109,105 @@ def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None):
         authorize=authorize,
         initiator=key,
         reconcile_only=parent is None,
+        witnessed=observed,
     )
+
+
+def _listen(channel, operation, recheck):
+    """Only the caller subscribes. The dispatcher still checks the live assignment."""
+    request = json.dumps([operation["labels"], operation["deadline"]]).encode()
+    channel.sendall(b"?" + request + b"\n")
+    with channel.makefile("rb") as stream:
+        while True:
+            line = stream.readline()
+            if not line.startswith(b"?"):
+                return json.loads(line)
+            token = continuation._inspection_until.set(float(line[1:]))
+            try:
+                status = recheck()
+            except Exception:
+                channel.sendall(b"x")
+                raise
+            finally:
+                continuation._inspection_until.reset(token)
+            channel.sendall({"running": b"r", "idle": b"i", "stop": b"s", "interrupted": b"e"}[status])
+
+
+def _observe_turn(child, channel, stream, request, fd, project, arguments, lease, inputs, key):
+    # The worker supplies no command or script. Rebuild the read-only
+    # operation from the caller's accepted reservation.
+    labels, deadline = json.loads(request)
+    _check_lease(fd, lease, inputs)
+    _check_stop(project)
+    state = dispatch._read_state(*lease, observe=True)
+    attempt = state["attempts"][-1]
+    steps = state["recovery"]["attempts"]
+    active = steps[-1] if steps else attempt
+    require(
+        state["initiator"] == hashlib.sha256(key).hexdigest()
+        and (state["phase"] == "accepted" or (
+            state["phase"] == "resuming" and steps and "resume" in active
+        ))
+        and not any("switch" in step for step in steps)
+        and labels["operation"] == lease[1]
+        and labels["attempt"] == attempt["nonce"],
+        "Changed foreground reservation.",
+    )
+    place = guidance._json(arguments[4])[0]
+    until = min(place["expires_at"], attempt["send_expiry"])
+    operation = dict(
+        step="terminal", labels=labels,
+        input=active["resume"]["id"] if steps else active["accepted_id"],
+        prompt=active["prompt_hash"],
+        switching=False, provider=attempt["provider"], model=attempt["model"],
+        deadline=min(deadline, int(datetime.fromisoformat(until).timestamp() * 1000)),
+    )
+    signal_seen = None
+
+    def after_exit():
+        # Keep the existing stream through a crash, even on a long turn.
+        # A closed socket never establishes an idle seat or a completed turn.
+        child.join(timeout=continuation.read_timeout(1))
+        if child.exitcode not in _CRASHES:
+            return "stop"
+        _check_lease(fd, lease, inputs)
+        require(inputs == _inputs(project, arguments), "Original inputs changed.")
+        with guidance._history(lease[0], wait=False) as db:
+            dispatch._check_pending(db, lease[1], state["slot"], state)
+        fields = guidance._fields(arguments[3], guidance._ASSIGNMENT)
+        title = fields["brief"].splitlines()[0]
+        settings = dispatch._policy(arguments[0], arguments[2], fields["role"])
+        named = dispatch._named_place(place, settings)
+        info, events = dispatch._inspect(named, attempt, labels, title, None)
+        status = dispatch._turn_status(state, info, events, named, title)
+        require(status != "stop", "Turn changed while recovering the dispatcher.")
+        return status
+
+    def check():
+        nonlocal signal_seen
+        cutoff = continuation._inspection_until.get()
+        channel.settimeout(continuation.read_timeout(continuation.FOREGROUND_RECHECK))
+        try:
+            channel.sendall(f"?{cutoff}\n".encode())
+            status = stream.read(1)
+        except (BrokenPipeError, ConnectionResetError):
+            status = b""
+        finally:
+            channel.settimeout(None)
+        if not status:
+            return after_exit()
+        signal_seen = status
+        return {b"r": "running", b"i": "idle"}.get(status, "stop")
+
+    terminal = continuation.foreground(attempt, operation, check)
+    if signal_seen != b"x":
+        with suppress(BrokenPipeError, ConnectionResetError):
+            channel.sendall(json.dumps(terminal).encode() + b"\n")
+    # A changed turn or a failed check cannot become recoverable if the
+    # dispatcher dies before sending its final receipt. An actual provider
+    # interruption still requires reconciliation on the original seat.
+    veto = signal_seen not in (None, b"r", b"i", b"e")
+    return ((state, terminal) if terminal else None), veto
 
 
 def _worker(channel, *args):
@@ -126,7 +228,13 @@ def _worker(channel, *args):
         try:
             os.set_inheritable(fd, False)
             try:
-                result = _deliver(fd, *args, parent=parent)
+                token = continuation._caller_listener.set(
+                    lambda operation, recheck: _listen(channel, operation, recheck)
+                )
+                try:
+                    result = _deliver(fd, *args, parent=parent)
+                finally:
+                    continuation._caller_listener.reset(token)
             except (
                 ValueError,
                 KeyError,
@@ -155,22 +263,40 @@ def _protect(fd, *args):
         try:
             remote.close()
             socket.send_fds(control, [b"+"], [fd])
+            observed = None
+            veto = False
+            expires = guidance._json(args[1][4])[0]["expires_at"]
+            deadline = datetime.fromisoformat(expires).timestamp()
             with control.makefile("rb") as stream:
-                data = stream.read()
-            child.join()
+                while True:
+                    left = deadline - time.time()
+                    require(left > 0, "Foreground placement expired.")
+                    control.settimeout(left)
+                    data = stream.readline()
+                    if not (data.startswith(b"?") and data.endswith(b"\n")):
+                        break
+                    require(not veto, "Foreground observation stopped.")
+                    observed, veto = _observe_turn(child, control, stream, data[1:], fd, *args)
+            child.join(timeout=5)
+            require(not child.is_alive(), "Dispatcher did not exit after its receipt.")
         finally:
             if child.is_alive():
+                # Caller cleanup must never authorize recovery from this signal.
                 child.terminate()
+                child.join(timeout=1)
+            if child.is_alive():
+                child.kill()
                 child.join()
         if child.exitcode == 0 and data:
             return json.loads(data)
         # Explicit cancellation, normal refusal and loss of a response are
         # never crash evidence. A transport may have outlived this child.
         require(
-            not data and child.exitcode in (-signal.SIGKILL, -signal.SIGSEGV, -signal.SIGBUS),
+            not data and not veto and child.exitcode in _CRASHES,
             "Dispatcher stopped without a recoverable crash.",
         )
-        return dict(_deliver(fd, *args), dispatcher_exit=child.exitcode)
+        options = {"observed": observed} if observed else {}
+        return dict(_deliver(fd, *args, **options), dispatcher_exit=child.exitcode)
 
 
 def record_acceptance(

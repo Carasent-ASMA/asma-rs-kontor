@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 from contextlib import closing
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -56,6 +57,27 @@ def _rows(*args: str) -> list[dict]:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _named_place(place, settings):
+    if "paseo_project" not in settings:
+        return place
+    native = direct._mapping(settings["paseo_project"])
+    name = native.get("name")
+    require(
+        set(native) == {"id", "name"}
+        and native["id"] == place["project_id"]
+        and isinstance(name, str)
+        and bool(name.strip())
+        and name == name.strip()
+        and name.isprintable(),
+        "Placement must match the configured Paseo project.",
+    )
+    return dict(place, project_name=name)
+
+
+def _probe_text(title):
+    return title + "\nPlacement check only. No tools or task effects. Reply READY and end this turn."
 
 
 def _workspace(place: dict) -> None:
@@ -153,13 +175,18 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
         return json.loads(row[0]) if row else {"revision": 0, "attempts": []}
 
 
-def _save(project: str, goal: str, state: dict, phase: str, *, watch=None) -> None:
+def _save(project: str, goal: str, state: dict, phase: str, *, watch=None, accepting=None) -> None:
     """A compare-and-set before each effect. Do not hold a transaction over the network."""
     revision = state["revision"]
     state.update(phase=phase, revision=revision + 1)
     # Never queue a validated continuation behind another writer. On contention
     # the last durable phase remains checking and the next owner revalidates.
-    with guidance._history(project, wait=phase != "resuming") as db:
+    with guidance._history(project, wait=phase != "resuming" and accepting is None) as db:
+        if accepting is not None:
+            # A slow native admission must not commit after settlement or revocation.
+            before, check_owner = accepting
+            _check_pending(db, goal, before["slot"], before)
+            check_owner()
         if phase in {"placing", "sending", "checking", "resuming"}:
             require(
                 not db.execute(
@@ -437,6 +464,12 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
                         or proof["first"] <= record["seq"]
                     ):
                         raise ValueError("Invalid continuation admission.")
+                elif running and "initiator" in state and record is resumes[-1]:
+                    # Native admission needs an idle tail. Keep the reserved
+                    # input pending while the caller listens for its event.
+                    later = any(row["type"] == "user_message" for row in rows[index + 1 :])
+                    receipt.update(status="later_input" if later else "resume_unconfirmed")
+                    return None
                 # Recheck the active segment even after an earlier observation
                 # accepted it. An older segment has its own sealed admission.
                 if record is resumes[-1]:
@@ -445,7 +478,10 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
                         raise ValueError("Changed native turn.")
                     resume["admission"] = proof
             except (OSError, ValueError, KeyError, TypeError):
-                receipt.update(status="resume_unconfirmed")
+                if running and "initiator" in state:
+                    receipt.update(status="history_unconfirmed")
+                else:
+                    receipt.update(status="resume_unconfirmed")
                 return None
         if switch and "accepted_id" not in record:
             # Native admission requires an idle assistant tail. Leave the
@@ -573,6 +609,33 @@ def _closed_reply(
     return proof
 
 
+def _listenable(state, status, events):
+    recovery = state.get("recovery")
+    if not recovery:
+        return False
+    steps = recovery["attempts"]
+    if "initiator" not in state:
+        return status == "accepted" and recovery.get("watch") and not steps
+    if any("switch" in step for step in steps):
+        return False
+    if status == "accepted":
+        return True
+    # _correlate validates the full prefix and reserved resume before
+    # returning pending. Never listen on the previous input if it is absent.
+    return (
+        status == "resume_unconfirmed" and state["phase"] == "resuming"
+        and steps and "resume" in steps[-1] and len(events) > steps[-1]["offset"]
+    )
+
+
+def _turn_status(state, current, events, place, title):
+    # An idle read can prove admission. Commit it only on final readback.
+    seen = _observe(deepcopy(state), current, events, _probe_text(title), place, title, lambda: None)
+    if current.get("Status") == "running" and _listenable(state, seen["status"], events):
+        return "running"
+    return {"reply_candidate": "idle", "interrupted": "interrupted"}.get(seen["status"], "stop")
+
+
 def _supervise(
     project,
     fields,
@@ -590,6 +653,7 @@ def _supervise(
     observe=False,
     single=False,
     authorize=lambda: None,
+    terminal=None,
 ):
     """Follow the existing input and resume proven interruptions, never an unknown effect."""
     attempt = _effective(state)
@@ -598,29 +662,29 @@ def _supervise(
     title = fields["brief"].splitlines()[0]
     pending_until = None
     rechecked = None
-    terminal = None
     just_issued = False
     stopped = None
+    guarded = enabled and not observe and "initiator" in state
 
     def accept():
         # An observer may correlate new evidence in its private readback only.
-        if not observe:
+        if guarded:
+            _save(project, goal, state, "accepted", accepting=(before_read, authorize()))
+        elif not observe:
             _save(project, goal, state, "accepted")
 
-    def recheck():
-        # The original input is already accepted. No new input or placement
+    def recheck_turn():
+        # The current input is already reserved. No new input or placement
         # can inherit its live completion, even if a later read looks normal.
         nonlocal stopped
         authorize(observing=True)
         current, events = _inspect(place, attempt, labels, title, owner)
-        seen = _observe(state, current, events, check, place, title, accept)
+        status = _turn_status(state, current, events, place, title)
         authorize(observing=True)
-        if current.get("Status") == "running" and seen["status"] == "accepted":
-            return "running"
-        if seen["status"] == "reply_candidate":
-            return "idle"
+        if status in ("running", "idle"):
+            return status
         stopped = current, events
-        return "stop"
+        return "interrupted" if guarded and status == "interrupted" else "stop"
 
     while True:
         if not observe and "initiator" in state:
@@ -645,7 +709,12 @@ def _supervise(
                 reply_hash=proof["result_sha256"],
                 reply_proof=proof,
             )
+        before_read = deepcopy(state) if guarded else None
         receipt = _observe(state, info, rows, check, place, title, accept)
+        if guarded and terminal and (
+            receipt["status"] != "reply_candidate" or _remaining(place, attempt) <= 0
+        ):
+            return {**receipt, "status": "history_unconfirmed"}
         checkpoint = state.get("checkpoint_proof")
         if "checkpoint_proof" in state and (
             not isinstance(checkpoint, dict)
@@ -749,6 +818,11 @@ def _supervise(
             except (OSError, ValueError):
                 receipt.update(status="held", reason="continuation_readback")
         if receipt["status"] == "reply_observed":
+            if guarded:
+                # Proof and checkout reads can race a stop or independent settlement.
+                authorize(observing=True)
+                if _remaining(place, attempt) <= 0:
+                    return {**receipt, "status": "history_unconfirmed"}
             retain(proof)
             return dict(
                 {**receipt, **state},
@@ -797,16 +871,13 @@ def _supervise(
         ):
             # A passive scan never waits or subscribes. A foreground owner can
             # reattach only while the exact reserved turn is still running.
-            enrolled = (
-                not observe and status == "accepted" and recovery
-                and recovery.get("watch") and not recovery["attempts"]
-            )
-            if enrolled:
+            continuous = not observe and _listenable(state, status, rows)
+            if continuous:
                 if _remaining(place, attempt) <= 0:
                     return receipt
                 authorize(observing=True)
                 terminal = reply.wait(
-                    state, attempt, labels, rows, _remaining(place, attempt), recheck=recheck
+                    state, attempt, labels, rows, _remaining(place, attempt), recheck=recheck_turn
                 )
                 authorize(observing=True)
                 if stopped:
@@ -822,7 +893,7 @@ def _supervise(
             if terminal and _remaining(place, attempt) <= 0:
                 return {**receipt, "status": "history_unconfirmed"}
             info, rows = _inspect(place, attempt, labels, title, owner)
-            if (terminal or enrolled) and info.get("Status") == "running":
+            if (terminal or continuous) and info.get("Status") == "running":
                 # A failed stream cannot start a blind wait or another subscription.
                 return {**receipt, "status": "history_unconfirmed"}
             continue
@@ -1358,6 +1429,7 @@ def _dispatch(
     require_watch=False,
     initiator: bytes | None = None,
     reconcile_only=False,
+    witnessed=None,
     sealed_review=None,
     read_review_result=None,
     bind_review=None,
@@ -1397,27 +1469,12 @@ def _dispatch(
         and len(title) <= 160,
         "Require a routine assignment with an exact role and task title.",
     )
-    check = (
-        title + "\nPlacement check only. No tools or task effects. Reply READY and end this turn."
-    )
+    check = _probe_text(title)
     project, _ = guidance._config(path)
     require(observe or lease == (project, goal), "Assignment owner changed.")
     settings = _policy(path, binding, role)
     modes = settings["modes"]
-    if "paseo_project" in settings:
-        native = direct._mapping(settings["paseo_project"])
-        name = native.get("name")
-        require(
-            set(native) == {"id", "name"}
-            and native["id"] == place["project_id"]
-            and isinstance(name, str)
-            and bool(name.strip())
-            and name == name.strip()
-            and name.isprintable(),
-            "Placement must match the configured Paseo project.",
-        )
-        # Included in the reserved scope, then rechecked against native inventory.
-        place = dict(declared, project_name=name)
+    place = _named_place(declared, settings)
     if watch:
         require(
             watch.get("goal_id") == goal and binding in settings.get("watch_bindings", []),
@@ -1456,6 +1513,10 @@ def _dispatch(
         if lease_only:
             require(initiator is not None, "Missing initiating owner.")
             return authorize(lease_only=True)
+        if observing and initiator is not None:
+            # The initiating caller owns its lease directly, without a watch grant.
+            check_inputs()
+            return _release_guarded(project, goal, state, authorize)
         if watch and owner:
             require(
                 owner == watch.get("parent")
@@ -1493,6 +1554,11 @@ def _dispatch(
         sorted(excluded),
     ]
     state = _read_state(project, goal, observe)
+    terminal = None
+    if witnessed is not None:
+        require(initiator is not None and reconcile_only, "No recovering foreground caller.")
+        if witnessed[0] == state:
+            terminal = witnessed[1]
     # Keep the grant mandatory through both transport confirmations, even
     # after the reservation consumes the checkpoint in the ledger.
     checkpoint_watch = "checkpoint_proof" in state
@@ -1826,6 +1892,7 @@ def _dispatch(
                     owner=owner,
                     observe=observe,
                     authorize=guard,
+                    terminal=terminal,
                 )
             while (
                 supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt)

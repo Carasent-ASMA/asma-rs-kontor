@@ -158,7 +158,12 @@ owner reconciles it. Only the owner records the transition.
 The standalone local command can protect a fresh foreground assignment
 with `dispatch --guard-dispatch`. The original initiating caller keeps
 the lock and can reconcile an existing work reservation after confirmed
-dispatcher death. Preserve the original inputs and expiry. A later
+dispatcher death. The caller listens across dispatcher checks and crashes
+for the original input and same-session resumes. For a running resume,
+match the reserved input and prompt before listening. Confirm native
+admission independently once idle. A stop, changed assignment or recorded
+result prevents an outstanding admission from advancing the reservation.
+Preserve the original inputs and expiry. A later
 invocation may observe the result but cannot resume that caller's work.
 This mode neither enrolls a watcher nor transfers authority to another
 owner. Keep verification separate from the dispatch receipt.
