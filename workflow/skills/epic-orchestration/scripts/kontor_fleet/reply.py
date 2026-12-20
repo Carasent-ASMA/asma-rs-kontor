@@ -163,6 +163,7 @@ def proof(
     read_result: _ReviewResult | _QueueReceipt | None = None,
     following=None,
     window=None,
+    closed=False,
 ) -> dict:
     """Compare independent SDK evidence with the CLI and original session reservation."""
     recovery = state.get("recovery")
@@ -249,12 +250,26 @@ def proof(
             committed=guidance._sha(saved["terminal_commit_sha256"]),
             turn=guidance._sha(saved["turn_readback_sha256"]),
         )
+    if closed:
+        if (
+            previous
+            or terminal is not None
+            or "commit" not in operation
+            or "checkpoint_proof" in state
+            or recovery["watch"] != state.get("watch_intent")
+            or len(inputs) != 2
+            or following is not None
+            or window is not None
+        ):
+            raise ValueError("Only the registered original commit can survive closure.")
+        operation["closed"] = True
     data = continuation._native(attempt, operation)
     message = _id(data["message"])
     turn = _id(data["turn"])
     if (
         data["session"] != guidance._sha(recovery["session"])
-        or data["status"] != "idle"
+        or data["status"] != ("closed" if closed else "idle")
+        or (closed and data.get("attentionReason") != "finished")
         or data["error"] is not None
         or data["title"] != _digest(title)
         or any(data[key] != place[key] for key in ("workspace_id", "cwd"))

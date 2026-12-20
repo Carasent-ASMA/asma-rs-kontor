@@ -202,6 +202,16 @@ the exact composed handoff admitted by the destination. A canceled turn
 or an unconfirmed save cannot supply this proof. If neither source is
 available, preserve the pending input without replay.
 
+After a restart, the original registered watch may read a committed
+reply from a closed session. Both CLI views must agree on closure. The
+SDK must also show the same finished, unarchived session with no error,
+pending permissions, active work or queued input. Verify the original
+readiness exchange and work input through the exact committed terminal
+row. Keep the existing grant, deadline and separate queue acknowledgment
+requirements. A closed session cannot supply a new live event, authorize
+work or resume a checkpoint. Leave intervening inputs, switches and
+unconfirmed outcomes pending.
+
 When the original response precedes a later user input, an enrolled
 observer may retain only the committed original exchange. It must verify
 the boundary, read adjacent pages back to the original readiness exchange
