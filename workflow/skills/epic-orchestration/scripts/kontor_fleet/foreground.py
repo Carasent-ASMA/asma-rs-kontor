@@ -43,8 +43,6 @@ def _inputs(project, arguments):
     place, placement_hash = guidance._json(placement)
     assignment_hash = guidance._json(assignment)[1]
     host_hash = hashlib.sha256(dispatch.direct._sources(pin, host)[-1]).hexdigest()
-    ledger = guidance._state_file(project.identity, create=False)
-    info = ledger.stat()
     dispatch._deadline(place)
     _check_stop(project)
     return dict(
@@ -52,32 +50,38 @@ def _inputs(project, arguments):
         assignment=assignment_hash,
         placement=placement_hash,
         host=host_hash,
-        ledger=ledger,
-        device=info.st_dev,
-        inode=info.st_ino,
+        **_ledger(project),
+    )
+
+
+def _ledger(project):
+    ledger = guidance._state_file(project.identity, create=False)
+    info = ledger.lstat()
+    require(stat.S_ISREG(info.st_mode), "Expected a regular assignment ledger.")
+    return dict(ledger=ledger, device=info.st_dev, inode=info.st_ino)
+
+
+def _check_lease(fd, lease, inputs):
+    ledger = inputs["ledger"].lstat()
+    require(
+        (ledger.st_dev, ledger.st_ino) == (inputs["device"], inputs["inode"]),
+        "Assignment ledger changed.",
+    )
+    held = os.fstat(fd)
+    lock = inputs["ledger"].parent / (guidance._hash(list(lease)) + ".lock")
+    require(
+        stat.S_ISREG(held.st_mode)
+        and held.st_nlink == 1
+        and held.st_uid == os.getuid()
+        and not held.st_mode & 0o077
+        and os.path.samestat(held, lock.lstat()),
+        "Assignment lease changed.",
     )
 
 
 def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None):
-    def check_lease():
-        ledger = inputs["ledger"].stat()
-        require(
-            (ledger.st_dev, ledger.st_ino) == (inputs["device"], inputs["inode"]),
-            "Assignment ledger changed.",
-        )
-        held = os.fstat(fd)
-        lock = inputs["ledger"].parent / (guidance._hash(list(lease)) + ".lock")
-        require(
-            stat.S_ISREG(held.st_mode)
-            and held.st_nlink == 1
-            and held.st_uid == os.getuid()
-            and not held.st_mode & 0o077
-            and os.path.samestat(held, lock.lstat()),
-            "Assignment lease changed.",
-        )
-
     def check_owner():
-        check_lease()
+        _check_lease(fd, lease, inputs)
         _check_stop(project)
         if parent is not None:
             require(
@@ -87,7 +91,7 @@ def _deliver(fd, project, arguments, lease, inputs, key, *, parent=None):
 
     def authorize(*, lease_only=False):
         if lease_only:
-            return check_lease()
+            return _check_lease(fd, lease, inputs)
         require(inputs == _inputs(project, arguments), "Original inputs changed.")
         check_owner()
         return check_owner
@@ -182,8 +186,10 @@ def record_acceptance(
     )
     goal = guidance._fields(assignment, guidance._ASSIGNMENT)["goal_id"]
     lease = project.identity, goal
-    with supervision.owner(*lease) as acquired:
-        require(acquired, "This assignment already has a supervisor.")
+    with supervision.lease(*lease) as fd:
+        require(fd is not None, "This assignment already has a supervisor.")
+        inputs = _ledger(project)
+        _check_lease(fd, lease, inputs)
         before = dispatch._read_state(*lease, observe=True)
         require(
             before.get("initiator")
@@ -215,9 +221,11 @@ def record_acceptance(
             and transport.get("admission"),
             "No matching guarded continuation reply.",
         )
+        _check_lease(fd, lease, inputs)
         if before["phase"] == "resuming":
             with guidance._history(project.identity) as db:
                 dispatch._check_pending(db, goal, before["slot"], before)
+                _check_lease(fd, lease, inputs)
                 before.update(
                     recovery=receipt["recovery"],
                     phase="accepted",
@@ -227,6 +235,7 @@ def record_acceptance(
                     "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
                     (before["revision"], json.dumps(before, sort_keys=True), goal),
                 )
+                _check_lease(fd, lease, inputs)
         return dict(status="accepted", message_id=message, snapshot=pin.name)
 
 

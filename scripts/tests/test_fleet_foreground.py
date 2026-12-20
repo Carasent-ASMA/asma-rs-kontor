@@ -571,3 +571,34 @@ def test_orphaned_guarded_acceptance_requires_a_unique_proven_reply_and_no_live_
     assert dispatch._read_state(*local.lease) == after
     assert len(local.sent) == len(local.agents) == 1
     assert local.sends == [delivery.PROMPT]
+
+
+@pytest.mark.parametrize("target", ["lease", "ledger"])
+def test_guarded_acceptance_refuses_a_replaced_file_during_proof(local, target):
+    with owner(local) as request:
+        interrupt(local, request)
+        local.drop = "before"
+        assert foreground._deliver(*request)["status"] == "resume_unconfirmed"
+    local.a["rows"].extend([
+        dict(type="user_message", text=local.sent[0], messageId=local.reserved_id),
+        dict(type="assistant_message", text="done", messageId="reply"),
+    ])
+    local.a["info"]["Status"] = local.a["seat"]["status"] = "idle"
+    before = dispatch._read_state(*local.lease)
+    read = dispatch.dispatch
+
+    def replace(*args, **kwargs):
+        receipt = read(*args, **kwargs)
+        assert receipt["status"] == "reply_observed"
+        path = guidance._state_file(local.lease[0], create=False)
+        if target == "lease":
+            path = path.parent / (guidance._hash(list(local.lease)) + ".lock")
+        original = path.rename(path.with_suffix(".old"))
+        path.write_bytes(original.read_bytes())
+        path.chmod(0o600)
+        return receipt
+
+    with patch.object(dispatch, "dispatch", replace), pytest.raises(ValueError, match=target):
+        cli.run(acceptance_args(local, local.reserved_id))
+    assert dispatch._read_state(*local.lease) == before
+    assert len(local.sent) == len(local.sends) == 1
