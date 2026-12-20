@@ -392,8 +392,21 @@ def record(config_dir: Path, result: Path) -> dict:
             ).fetchone():
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
                 state = json.loads(job[0]) if job else {}
-                if "review_binding" in state and (
-                    not state.get("reply_proof")
+                if "review_supersession" in state:
+                    if (
+                        state["phase"] != "superseded"
+                        or outcome == "verified"
+                        or state["attempts"][-1]["assignment_id"] != identity
+                        or payload.get("review_supersession_sha256")
+                        != _sha(state["review_supersession"])
+                    ):
+                        raise GuidanceError(
+                            "A superseded review requires its non-verdict evidence."
+                        )
+                elif "review_binding" in state and (
+                    "supersession_intent" in state
+                    or not state.get("review_send_sha256")
+                    or not state.get("reply_proof")
                     or state["reply_proof"]["assignment_id"] != identity
                 ):
                     raise GuidanceError("Reconcile the bound review input before settlement.")

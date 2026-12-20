@@ -220,22 +220,28 @@ try {
     ))}));
   } else if (operation?.step==="owner-notice") {
     const {session,messageId,text,gate}=operation, sending=gate!==undefined;
+    const pageLimit=32, exhausted=Symbol();
     const named=s=>typeof s==="string" && !!s.trim();
     const features=client.getLastServerInfoMessage()?.features;
-    const owner=a=>a?.id===id && !a.archivedAt && !a.internal && ["idle","running"].includes(a.status) &&
+    // Paseo can unload a finished session. Never wake a stopped, failed
+    // or unbound seat, or create a new session when persistence is missing.
+    const ready=a=>a.status==="idle" || (a.status==="closed" && a.attentionReason==="finished" &&
+      !a.lastError && !a.providerUnavailable);
+    const owner=a=>a?.id===id && !a.archivedAt && !a.internal && (ready(a) || a.status==="running") &&
       a.runtimeInfo?.sessionId===session && a.persistence?.sessionId===session &&
       named(a.provider) && a.runtimeInfo.provider===a.provider && a.persistence.provider===a.provider &&
-      (!sending || (a.status==="idle" && !a.lastError && !a.providerUnavailable &&
+      (!sending || (ready(a) && !a.lastError && !a.providerUnavailable &&
         !a.activeTurn && !a.nextTurnPending && a.waitingOn===0 && a.pendingPermissions?.length===0 &&
         (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0));
     async function inspectNotice() {
       if (!named(id) || !named(session) || !named(text) || process.env.PASEO_AGENT_ID ||
+          (sending && typeof client.sendAgentMessage!=="function") ||
           !named(messageId) || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(messageId) ||
           features?.agentMessageQueue!==true || features.agentMessageProvenance!==true) return;
       // Validate the whole projected window. A matching tail alone cannot rule out
       // a previous delivery, a peer call or a duplicate on an earlier page.
       let cursor, snapshot, seen=false;
-      for (let n=0;n<32;n++) {
+      for (let n=1;n<=pageLimit;n++) {
         const direction=cursor?"before":"tail";
         const page=await client.fetchAgentTimeline(id,{direction,cursor,limit:1000,projection:"projected",timeout:5000});
         const {agent,window,epoch,activeSegmentStartSeq:segment,entries}=page;
@@ -269,7 +275,7 @@ try {
           seen=true;
         }
         if (page.hasOlder!==(next>1) || (next>1 && !entries.length)) return;
-        if (next>1) {
+        if (next>1 && n<pageLimit) {
           cursor={epoch,seq:next};
           continue;
         }
@@ -280,15 +286,21 @@ try {
             latest.provider!==agent.provider || latest.updatedAt!==agent.updatedAt ||
             !Array.isArray(inbox?.items) || (sending ? inbox.items.length || inbox.held!==false :
               inbox.items.some(i=>!named(i.id) || i.id===messageId))) return;
+        // A contiguous but incomplete scan can only request owner pull.
+        // Never promote even a matching tail to proof of unique delivery.
+        if (next>1) return exhausted;
         return sending || seen ? snapshot : undefined;
       }
     }
     if (!sending) {
-      console.log(JSON.stringify(await inspectNotice()?{observed:true}:{}));
+      const result=await inspectNotice();
+      console.log(JSON.stringify(result===exhausted?{window_exceeded:true}:result?{observed:true}:{}));
     } else {
       const fs=await import("node:fs");
       const snapshot=await inspectNotice().catch(()=>undefined);
-      if (!snapshot || typeof client.sendAgentMessage!=="function") {
+      if (snapshot===exhausted) {
+        fs.writeSync(gate,"L");
+      } else if (!snapshot) {
         fs.writeSync(gate,"-");
       } else {
         // The owner reserves, then authorizes. Recheck after each release.
@@ -416,7 +428,22 @@ try {
           new Set(pool.accounts.map(a=>a.id)).size!==pool.accounts.length) throw Error();
     }
   }
-  const head = await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+  // Only a recheck of the sealed original review can request its queue response.
+  const responseFor=operation?.queueResponseFor;
+  if (responseFor!==undefined && (operation.step!=="reply" || responseFor!==operation.reviewId ||
+      typeof responseFor!=="string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(responseFor) ||
+      operation.window!==undefined || operation.following!==undefined ||
+      !Number.isSafeInteger(operation.through) || operation.through<=0 ||
+      operation.inputs?.length!==2 || operation.inputs[1][0]!==responseFor ||
+      !/^[a-f0-9]{64}$/.test(operation.commit) || operation.commit!==operation.inputs[1][1])) throw Error();
+  const requested=responseFor!==undefined &&
+    client.getLastServerInfoMessage()?.features?.committedQueueResponse===true;
+  const fetchPage=(direction,cursor)=>client.fetchAgentTimeline(id,{
+    direction,limit:1000,projection:"projected",timeout:5000,...(cursor?{cursor}:{}),
+    ...(requested?{queueResponseFor:responseFor}:{})
+  });
+  const head = await fetchPage("tail");
   // A saved receipt has an exact end cursor. If no receipt exists and the
   // original exchange was displaced, read from the start to the next input.
   const initial=operation?.step==="prefix";
@@ -434,8 +461,7 @@ try {
       !Array.isArray(head.retirements) || head.retirements.length ||
       !Number.isSafeInteger(head.window?.maxSeq) || head.window.nextSeq!==head.window.maxSeq+1 ||
       head.entries.at(-1)?.seqEnd!==head.window.maxSeq)) throw Error();
-  const page = earlier ? await client.fetchAgentTimeline(id,{direction:prefix?"after":"before",limit:1000,
-    cursor:{epoch:head.epoch,seq:prefix?0:through+1},projection:"projected",timeout:5000}) : head;
+  const page = earlier ? await fetchPage(prefix?"after":"before",{epoch:head.epoch,seq:prefix?0:through+1}) : head;
   if (through!==undefined && page.entries.at(-1)?.seqEnd!==through) throw Error();
   // Follow the original interval only, under the native read deadline. Keep
   // every page on the same snapshot. Visible holes or overlaps are ambiguous.
@@ -466,7 +492,7 @@ try {
       }
       const cursor=prefix?part.endCursor:part.startCursor;
       if (cursor?.epoch!==head.epoch || cursor.seq!==(prefix?high:low)) throw Error();
-      part=await client.fetchAgentTimeline(id,{direction,limit:1000,cursor,projection:"projected",timeout:5000});
+      part=await fetchPage(direction,cursor);
       if (prefix ? part.entries[0]?.seqStart!==high+1 : part.entries.at(-1)?.seqEnd!==low-1)
         throw Error();
       pages.push(part.entries);
@@ -630,6 +656,25 @@ try {
       evidence.reviewTurn=pluginHash([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq,
         agent.provider,agent.model,accepted.turnId,accepted.seqStart,input.messageId,
         input.clientMessageId,input.text]);
+    }
+    if (responseFor!==undefined) {
+      const supplied=e=>e.queueResponseSha256!==undefined || e.queueResponseBindingSha256!==undefined;
+      // The tail and historical fetches may overlap. Both must show the same
+      // terminal row, with no response attributed to any other entry.
+      if (history.some(e=>e!==tail && supplied(e))) throw Error();
+      for (const row of head.entries) {
+        if (row.seqEnd===tail.seqEnd) {
+          if ((supplied(row) || supplied(tail)) && pluginHash(row)!==pluginHash(tail)) throw Error();
+        } else if (supplied(row)) throw Error();
+      }
+      if (supplied(tail)) {
+        const digest=tail.queueResponseSha256;
+        if (!evidence.committed || typeof digest!=="string" || !/^[a-f0-9]{64}$/.test(digest) ||
+            tail.queueResponseBindingSha256!==hash(JSON.stringify(["paseo.queue-response.v1",
+              instance.serverId,id,input.messageId,hash(input.text),tail.turnCompletionSha256,digest])))
+          throw Error();
+        if (requested && features?.committedQueueResponse===true) evidence.queueResponseSha256=digest;
+      }
     }
     Object.assign(evidence,{sid,title:hash(agent.title),first:accepted.seqStart,turn:accepted.turnId,
       message:last.messageId,prompt:hash(input.text),footer:pluginHash(tail.turnMetrics)});
@@ -869,6 +914,7 @@ try {
 
 def _issue(cli, command, operation, reserve):
     """Let the qualified client finish read-only checks before committing intent."""
+    notice = operation["step"] == "owner-notice"
     control, gate = socket.socketpair()
     with control, gate:
         control.settimeout(25)
@@ -876,14 +922,19 @@ def _issue(cli, command, operation, reserve):
             command, cwd=cli, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, pass_fds=(gate.fileno(),),
         ) as child:
+            unreleased_notice = False
             try:
                 script = _script({**operation, "gate": gate.fileno()})
                 gate.close()
                 with child.stdin:
                     child.stdin.write(script.encode())
-                if control.recv(1) != b"?":
+                signal = control.recv(1)
+                if notice and signal == b"L":
+                    return {"window_exceeded": True}
+                if signal != b"?":
                     raise ValueError("Native continuation unavailable.")
                 confirm = reserve()
+                unreleased_notice = notice
                 control.sendall(b"!")
                 reply = control.recv(1)
                 if reply == b"+":
@@ -896,14 +947,16 @@ def _issue(cli, command, operation, reserve):
                             return {"withheld": True}
                     control.sendall(b"!")
                     reply = control.recv(1)
-                    if reply == b"*" and operation["step"] == "owner-notice":
-                        try:
-                            if release is not None:
-                                release()
-                        except (ValueError, KeyError, OSError):
-                            return {"withheld": True}
+                    if reply == b"*" and notice:
+                        if release is not None:
+                            release()
+                        # Even an exception from this write can mean the last
+                        # byte reached the client. Only readback is safe then.
+                        unreleased_notice = False
                         control.sendall(b"!")
                         reply = control.recv(1)
+                if unreleased_notice:
+                    return {"withheld": True}
                 if reply == b"=" and operation["step"] in ("review", "owner-notice"):
                     with control.makefile("rb") as stream:
                         digest = stream.read(64)
@@ -911,11 +964,19 @@ def _issue(cli, command, operation, reserve):
                         child.wait(timeout=25)
                         return {"send_response_sha256": digest.decode("ascii")}
                 child.wait(timeout=25)
-                if reply == b"-":
+                if reply == b"-" and not notice:
                     return {"withheld": True}
+            except Exception:
+                if not unreleased_notice:
+                    raise
+                return {"withheld": True}
             finally:
                 if child.poll() is None:
                     child.kill()
+                if unreleased_notice:
+                    # Withholding requires both an unsent final release and a
+                    # stopped bridge. A failed stop must leave the intent held.
+                    child.wait(timeout=25)
     # The queue acknowledgement alone does not establish acceptance.
     return {}
 

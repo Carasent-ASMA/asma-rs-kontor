@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
-from . import direct, dispatch, guidance, notice, reply
+from . import direct, dispatch, guidance, notice, reply, supervision
 
 
 @dataclass(frozen=True)
@@ -166,7 +166,7 @@ class Checkpoint:
                     placement_id=guidance._sha(request["assignment_id"]),
                 ),
             )
-            if review.phase in {"none", "disposed"}:
+            if review.phase in {"none", "disposed", "superseded"}:
                 if (
                     spec["generation"]
                     != review.record.get("assignment", {}).get("generation", 0) + 1
@@ -200,6 +200,7 @@ class Checkpoint:
             assignment = current["assignment"]
             if (
                 current["disposition"] is not None
+                or "supersession_sha256" in current
                 or state["epic"] != binding["epic"]
                 or assignment["owner"] != self.owner
                 or assignment["operation"] != binding["operation"]
@@ -209,16 +210,284 @@ class Checkpoint:
                 raise ValueError("No matching unresolved owner decision.")
         return self.owner.copy(), verify()
 
+    def supersede(self, project, goal, *, verify_worker):
+        """Retire an unanswered attempt. No decision, new placement or grant.
+
+        Both checks come from the authenticated host. The independent worker
+        verifier must reconcile every outstanding effect, prove the original
+        worker quiescent and rule out an unconsumed result. It returns the
+        stable digest of that private evidence, or refuses.
+        """
+        with supervision.owner(project, goal) as acquired:
+            if not acquired:
+                raise ValueError("The original review is still supervised.")
+            state = dispatch._read_state(project, goal, observe=True)
+            binding = state.get("review_binding")
+            if (
+                not state.get("review_required")
+                or not binding
+                or reply._canonical(self.owner) != binding["owner_sha256"]
+                or "review_disposition" in state
+                or (state.get("reply_proof") and state.get("review_send_sha256"))
+            ):
+                raise ValueError("No unanswered review for this owner.")
+            attempt = state["attempts"][-1]
+            ref = dict(
+                project=project,
+                goal_id=goal,
+                scope=state["scope"],
+                assignment_id=attempt["assignment_id"],
+                review=binding,
+                owner=self.owner,
+                native_id=attempt["agent_id"],
+                input_id=state["review_input"],
+                session_sha256=(state.get("recovery") or {}).get("session"),
+                response_sha256=state.get("review_send_sha256"),
+                reply_sha256=state.get("reply_proof", {}).get("return_readback_sha256"),
+            )
+            required = ("verify_reconciliation", "no_pending_capture", "read_review_supersession")
+            if any(not callable(getattr(self.helper, name, None)) for name in required):
+                raise ValueError("The owner helper does not support review supersession.")
+            authority = self._guard("supersede", ref)
+            token = authority()
+            evidence = guidance._sha(verify_worker(deepcopy(ref)))
+            if evidence in (
+                token,
+                ref["assignment_id"],
+                ref["session_sha256"],
+                ref["response_sha256"],
+                ref["reply_sha256"],
+            ):
+                raise ValueError(
+                    "Worker evidence must be independent of authorization and delivery."
+                )
+
+            def verify():
+                authority()
+                if guidance._sha(verify_worker(deepcopy(ref))) != evidence:
+                    raise ValueError("Worker evidence changed.")
+
+            snapshot = self._read(verify)
+            checkpoint, _, current = snapshot
+            if checkpoint["epic"] != binding["epic"]:
+                raise ValueError("Review belongs to another epic.")
+            assignment = current.record["assignment"]
+            key = binding["assignment_sha256"]
+            t = self.helper
+            if reply._canonical(assignment) == key and current.phase != "superseded":
+                if (
+                    current.phase not in ("awaiting_association", "waiting")
+                    or assignment["owner"] != self.owner
+                    or assignment["reviewer"]["native_id"] != ref["native_id"]
+                    or assignment["reviewer"]["placement_id"] != ref["assignment_id"]
+                ):
+                    raise ValueError("Cannot replace a different or answered review.")
+                capture = dict(
+                    source="paseo-direct",
+                    owner=self.owner,
+                    epic=binding["epic"],
+                    operation=binding["operation"],
+                    generation=binding["generation"],
+                    gate=assignment["gate"],
+                    assignment_sha256=key,
+                    association_sha256=current.record["association"],
+                    worker_state="reconciled-quiescent",
+                    authority_sha256=token,
+                    evidence_sha256=evidence,
+                )
+                t.verify_reconciliation(current.record, capture)
+                intent = reply._canonical(capture)
+                verify()
+                with t.locked(str(self.folder)) as root:
+                    if self._state(root) != snapshot[:2]:
+                        raise ValueError("Owner checkpoint moved before retirement.")
+                    t.no_pending_capture(root, current.record)
+                    name = f"direct-review-reconciliation-{key}.json"
+                    try:
+                        prior = t.read_at(root, name, t.MAX_SOURCE_BYTES)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        if prior != t.encoded(capture, t.MAX_SOURCE_BYTES):
+                            raise ValueError("Another reconciliation is pending.")
+                    # Fence the attempt before touching the owner's journal. A crash
+                    # can then only resume the same reconciliation, never delivery.
+                    with guidance._history(project) as db:
+                        row = db.execute(
+                            "SELECT revision,body FROM dispatch JOIN slots USING(goal) "
+                            "WHERE goal=? AND slot=? AND NOT EXISTS "
+                            "(SELECT 1 FROM pins JOIN results USING(assignment_id) WHERE goal_id=?)",
+                            (goal, state["slot"], goal),
+                        ).fetchone()
+                        if not row or row[0] != state["revision"] or json.loads(row[1]) != state:
+                            raise ValueError("Review or recorded result changed.")
+                        if "supersession_intent" in state:
+                            if state["supersession_intent"] != intent:
+                                raise ValueError("Another reconciliation already started.")
+                        else:
+                            state.update(supersession_intent=intent, revision=state["revision"] + 1)
+                            db.execute(
+                                "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
+                                (state["revision"], json.dumps(state, sort_keys=True), goal),
+                            )
+                self._commit(
+                    verify,
+                    snapshot,
+                    assignment,
+                    "reconciliation",
+                    key,
+                    capture,
+                    "--review-supersede",
+                    reply._canonical(capture),
+                )
+            # A crash may have advanced the original checkpoint before the
+            # fleet could see it. Resolve that same operation from its claims.
+            verify()
+            with t.locked(str(self.folder)) as root:
+                checkpoint, _ = self._state(root)
+                current = t.read_direct_review(root, checkpoint)
+                audit = t.read_review_supersession(root, checkpoint, current, binding["operation"])
+            capture = dict(audit)
+            digest = guidance._sha(capture.pop("supersession_sha256"))
+            if (
+                capture.pop("phase") != "superseded"
+                or state.get("supersession_intent") != digest
+                or reply._canonical(capture) != digest
+                or capture["owner"] != self.owner
+                or capture["assignment_sha256"] != key
+                or capture["authority_sha256"] != token
+                or capture["evidence_sha256"] != evidence
+                or any(capture[k] != binding[k] for k in ("epic", "operation", "generation"))
+            ):
+                raise ValueError("Supersession does not match the original review.")
+            verify()
+
+            def record_supersession():
+                with guidance._history(project) as db:
+                    row = db.execute(
+                        "SELECT revision,body FROM dispatch WHERE goal=?", (goal,)
+                    ).fetchone()
+                    if not row or row[0] != state["revision"] or json.loads(row[1]) != state:
+                        raise ValueError("Original review changed.")
+                    if "review_supersession" in state:
+                        if state["review_supersession"] != digest:
+                            raise ValueError("Another supersession was already recorded.")
+                        return False
+                    if (
+                        "review_disposition" in state
+                        or not db.execute(
+                            "SELECT 1 FROM slots WHERE slot=? AND goal=?", (state["slot"], goal)
+                        ).fetchone()
+                    ):
+                        raise ValueError("Checkout or review disposition changed.")
+                    if (
+                        db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='supervised'"
+                        ).fetchone()
+                        and db.execute("SELECT 1 FROM supervised WHERE goal=?", (goal,)).fetchone()
+                    ):
+                        reply._registered(db, goal, state["recovery"]["watch"])
+                        db.execute("DELETE FROM supervised WHERE goal=?", (goal,))
+                    new = dict(
+                        state,
+                        phase="superseded",
+                        review_supersession=digest,
+                        revision=state["revision"] + 1,
+                    )
+                    db.execute(
+                        "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
+                        (new["revision"], json.dumps(new, sort_keys=True), goal),
+                    )
+                return True
+
+            recorded = record_supersession()
+            return dict(
+                phase="superseded",
+                recorded=recorded,
+                supersession_sha256=digest,
+                delivery_effects_allowed=False,
+            )
+
+    def confirm_retired(self, project, goal):
+        """Reconcile a decision already in owner custody using separate authority.
+
+        Never use the withdrawn watch to recover a result or authorize a decision.
+        """
+        with supervision.owner(project, goal) as acquired:
+            if not acquired:
+                raise ValueError("The original review is still supervised.")
+            state = dispatch._read_state(project, goal, observe=True)
+            binding = state["review_binding"]
+            if (
+                not state.get("review_required")
+                or not state.get("reply_proof")
+                or reply._canonical(self.owner) != binding["owner_sha256"]
+            ):
+                raise ValueError("No original review for this owner.")
+            identity = state["reply_proof"]["assignment_id"]
+            authorize = self._guard(
+                "confirm_retired",
+                dict(
+                    project=project,
+                    goal_id=goal,
+                    scope=state["scope"],
+                    assignment_id=identity,
+                    review=binding,
+                ),
+            )
+            t = self.helper
+            with t.locked(str(self.folder)) as root:
+                checkpoint, _ = self._state(root)
+                review = t.read_direct_review(root, checkpoint)
+                audit = t.read_review_disposition(root, checkpoint, review, binding["operation"])
+                start = t.review_object(root, "association", audit["association_sha256"])
+                returned = t.review_object(root, "evidence", audit["return_evidence_sha256"])
+            digest = reply._verified_disposition(
+                state, goal, state["scope"], identity, start, lambda: (audit, returned)
+            )
+            token = authorize()
+            with guidance._history(project, wait=False) as db:
+                if db.execute("SELECT 1 FROM supervised WHERE goal=?", (goal,)).fetchone():
+                    raise ValueError("Use the existing watch.")
+                row = db.execute(
+                    "SELECT revision,body FROM dispatch WHERE goal=?", (goal,)
+                ).fetchone()
+                if not row or row[0] != state["revision"] or json.loads(row[1]) != state:
+                    raise ValueError("Review changed during reconciliation.")
+                if "review_disposition" in state:
+                    if state["review_disposition"] != digest:
+                        raise ValueError("Review already changed.")
+                    return dict(recorded=False, disposition_sha256=digest)
+                confirmed = dict(
+                    state,
+                    review_disposition=digest,
+                    retired_confirmation_grant=token,
+                    revision=state["revision"] + 1,
+                )
+                db.execute(
+                    "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
+                    (confirmed["revision"], json.dumps(confirmed, sort_keys=True), goal),
+                )
+            return dict(recorded=True, disposition_sha256=digest)
+
     def receive_notice(self, project, event, *, watch_grant):
         """Resolve an opaque notice only within the selected project's active watches."""
-        event = guidance._sha(event)
+        return self._resolve(project, event, watch_grant, by_event=True)
+
+    def receive_assignment(self, project, assignment_sha256, *, watch_grant):
+        """Resume from the original owner checkpoint even when the notification was lost."""
+        return self._resolve(project, assignment_sha256, watch_grant, by_event=False)
+
+    def _resolve(self, project, identity, watch_grant, *, by_event):
+        digest = guidance._sha(identity)
+        field = "$.review_notice.event" if by_event else "$.review_binding.assignment_sha256"
         try:
             path = guidance._state_file(guidance._sha(project), create=False)
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
                 matches = db.execute(
                     "SELECT goal FROM supervised JOIN dispatch USING(goal) "
-                    "WHERE json_extract(body, '$.review_notice.event')=?",
-                    (event,),
+                    "WHERE json_extract(body, ?) = ?",
+                    (field, digest),
                 ).fetchmany(2)
         except (OSError, sqlite3.Error):
             raise ValueError("Cannot resolve review notice.") from None
@@ -229,16 +498,27 @@ class Checkpoint:
         if (
             not state.get("notice_required")
             or not state.get("review_notify")
-            or state.get("review_notice", {}).get("event") != event
-            or event != notice.event_id(project, goal, state)
+            or not state.get("reply_proof")
         ):
-            raise ValueError("Review notice changed.")
+            raise ValueError("No sealed review for the original owner.")
+        if by_event:
+            if (
+                state.get("review_notice", {}).get("event") != digest
+                or notice.event_id(project, goal, state) != digest
+            ):
+                raise ValueError("Review notice changed.")
+        elif state["review_binding"]["assignment_sha256"] != digest:
+            raise ValueError("Review assignment changed.")
         return self.receive(project, goal, watch_grant=watch_grant)
 
     def receive(self, project, goal, *, watch_grant):
         """Receive once as the original owner, or reconcile a decision already recorded."""
         state = dispatch._read_state(project, goal, observe=True)
-        if not state.get("review_required") or not state.get("reply_proof"):
+        if (
+            not state.get("review_required")
+            or not state.get("reply_proof")
+            or "supersession_intent" in state
+        ):
             raise ValueError("Missing supervised review reply.")
         binding = state["review_binding"]
         proof = state["reply_proof"]
@@ -306,6 +586,7 @@ class Checkpoint:
             result = reply.confirm_disposition(project, goal, scope, assignment_id, start, read)
             return dict(phase="disposed", **result)
         if review.phase in {"awaiting_association", "waiting"}:
+            reply.recover_ack(project, goal, state, verify)
             start = reply.review_start(project, goal, scope, assignment_id)
             link = reply._canonical(start)
             if review.phase == "awaiting_association":

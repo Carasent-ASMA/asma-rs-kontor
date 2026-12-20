@@ -136,6 +136,12 @@ def before_next_input(state, attempt, place, title, labels, rows, fields, *, pro
     )
 
 
+class _QueueReceipt:
+    """Capture a native queue response separately from the immutable reply proof."""
+
+    digest: str | None = None
+
+
 class _ReviewResult:
     """Keep the selected body out of the evidence returned to dispatch."""
 
@@ -152,7 +158,7 @@ def proof(
     *,
     terminal=None,
     review_probe=None,
-    read_result: _ReviewResult | None = None,
+    read_result: _ReviewResult | _QueueReceipt | None = None,
     following=None,
     window=None,
 ) -> dict:
@@ -218,7 +224,12 @@ def proof(
             # A foreground event must agree with an independently committed
             # original turn when present. Never upgrade an earlier observation.
             operation["liveCommit"] = active["prompt_hash"]
-    if read_result is not None:
+    receipt = type(read_result) is _QueueReceipt
+    if receipt or (review_probe is not None and state.get("review_send_recovered")):
+        if review_probe is None or "reviewId" not in operation or "commit" not in operation:
+            raise ValueError("Queue receipts require the original committed review.")
+        operation["queueResponseFor"] = operation["reviewId"]
+    if read_result is not None and not receipt:
         if (
             type(read_result) is not _ReviewResult
             or read_result.text is not None
@@ -314,7 +325,13 @@ def proof(
         through=data["seq"],
     )
     observation = dict(bound, return_readback_sha256=guidance._hash(bound))
-    if read_result is not None:
+    if "queueResponseFor" in operation:
+        digest = guidance._sha(data.get("queueResponseSha256"))
+        if observation != saved or state.get("review_send_sha256", digest) != digest:
+            raise ValueError("Saved queue evidence changed.")
+        if receipt:
+            read_result.digest = digest
+    if read_result is not None and not receipt:
         text = guidance._text(data.get("result"))
         if observation != saved or _digest(text) != last_hash:
             raise ValueError("Native review result changed.")
@@ -351,6 +368,46 @@ def _recheck_commit(project: str, goal: str, watch: str, evidence: dict, read_re
         or _registration(project, goal, watch) != request
     ):
         raise ValueError("Committed native reply no longer confirmed.")
+
+
+def recover_ack(project, goal, state, verify):
+    """Join a separately recorded native queue response to a sealed turn, without a send."""
+    if state.get("review_send_sha256") or not state.get("review_required"):
+        return
+    proof = state["reply_proof"]
+    if (
+        not state.get("review_binding")
+        or "terminal_commit_sha256" not in proof
+        or state["review_input"] != proof["input_id"]
+        or verify() is False
+    ):
+        raise ValueError("Queue response recovery requires the original authorized review.")
+    watch = state["recovery"]["watch"]
+    receipt = _QueueReceipt()
+    _recheck_commit(project, goal, watch, proof, receipt)
+    recovered = dict(
+        state,
+        review_send_sha256=guidance._sha(receipt.digest),
+        review_send_recovered=True,
+        revision=state["revision"] + 1,
+    )
+    start = _start(recovered, proof)
+    _retained(recovered, goal, state["scope"], proof["assignment_id"], start, _canonical(start))
+    if verify() is False:
+        raise ValueError("Review authorization changed.")
+    with guidance._history(project, wait=False) as db:
+        row = db.execute(
+            "SELECT revision,body FROM dispatch JOIN slots USING(goal) WHERE goal=? AND slot=?",
+            (goal, state["slot"]),
+        ).fetchone()
+        if not row or row[0] != state["revision"] or json.loads(row[1]) != state:
+            raise ValueError("Review changed during receipt recovery.")
+        _registered(db, goal, watch)
+        db.execute(
+            "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
+            (recovered["revision"], json.dumps(recovered, sort_keys=True), goal),
+        )
+    state.update(recovered)
 
 
 def _canonical(value: dict) -> str:
@@ -645,6 +702,33 @@ def confirm_disposition(project, goal, scope, assignment_id, start, read_disposi
     from . import dispatch
 
     state = dispatch._read_state(project, goal, observe=True)
+    digest = _verified_disposition(state, goal, scope, assignment_id, start, read_disposition)
+    with guidance._history(project, wait=False) as db:
+        row = db.execute("SELECT revision,body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        if not row:
+            raise ValueError("Missing original assignment.")
+        current = json.loads(row[1])
+        if row[0] != current.get("revision"):
+            raise ValueError("Inconsistent review revision.")
+        # A simultaneous exact confirmation can advance the revision only once.
+        if "review_disposition" in state:
+            if current != state or state["review_disposition"] != digest:
+                raise ValueError("Review already changed.")
+            return dict(recorded=False, disposition_sha256=digest)
+        sealed = dict(state, review_disposition=digest, revision=state["revision"] + 1)
+        if current == sealed:
+            return dict(recorded=False, disposition_sha256=digest)
+        if current != state:
+            raise ValueError("Review already changed.")
+        _registered(db, goal, current["recovery"]["watch"])
+        db.execute(
+            "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
+            (sealed["revision"], json.dumps(sealed, sort_keys=True), goal),
+        )
+    return dict(recorded=True, disposition_sha256=digest)
+
+
+def _verified_disposition(state, goal, scope, assignment_id, start, read_disposition):
     if not state.get("review_required"):
         raise ValueError("No bound review.")
     association = _canonical(start)
@@ -683,27 +767,4 @@ def confirm_disposition(project, goal, scope, assignment_id, start, read_disposi
     ):
         raise ValueError("No matching terminal review disposition.")
     guidance._text(decision.get("next_disposition"))
-    digest = _canonical(audit)
-    with guidance._history(project, wait=False) as db:
-        row = db.execute("SELECT revision,body FROM dispatch WHERE goal=?", (goal,)).fetchone()
-        if not row:
-            raise ValueError("Missing original assignment.")
-        current = json.loads(row[1])
-        if row[0] != current.get("revision"):
-            raise ValueError("Inconsistent review revision.")
-        # A simultaneous exact confirmation can advance the revision only once.
-        if "review_disposition" in state:
-            if current != state or state["review_disposition"] != digest:
-                raise ValueError("Review already changed.")
-            return dict(recorded=False, disposition_sha256=digest)
-        sealed = dict(state, review_disposition=digest, revision=state["revision"] + 1)
-        if current == sealed:
-            return dict(recorded=False, disposition_sha256=digest)
-        if current != state:
-            raise ValueError("Review already changed.")
-        _registered(db, goal, current["recovery"]["watch"])
-        db.execute(
-            "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
-            (sealed["revision"], json.dumps(sealed, sort_keys=True), goal),
-        )
-    return dict(recorded=True, disposition_sha256=digest)
+    return _canonical(audit)

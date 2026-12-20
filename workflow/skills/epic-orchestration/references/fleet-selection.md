@@ -225,8 +225,13 @@ The qualified SDK must return that ID in a queue acknowledgment. A
 separate timeline read must confirm the started turn on the same input.
 After a sealed reply, use `reply.review_start` to read this evidence and
 associate it durably with the assignment. A missing acknowledgment
-requires reconciliation, even if the reply is visible. The current
-adapter projects peer inputs as tool calls without a matching committed
+requires its own evidence even if the reply is visible. A qualified host
+can recover the digest of the actual successful queue response from a
+separate read of the committed turn. The binding must match the original
+server, reviewer, input ID, prompt and completion. If the feature is
+unavailable, the response is missing or the evidence conflicts, hold
+the attempt. Never reconstruct a receipt from message text or send again.
+The current adapter projects peer inputs as tool calls without a matching committed
 turn. Preserve sender provenance. Peer launch stops before placement.
 
 Call `reply.review_return` with that start and its digest. Supply a
@@ -238,7 +243,9 @@ it. A different input, session or continuation cannot inherit the verdict.
 An authorized host can use `review.Checkpoint` with the installed
 checkpoint helper, private checkpoint directory, authenticated owner
 and a verifier. The verifier must check the requested action (`bind`,
-`notify` or `receive`), current owner, project and exact assignment.
+`notify`, `receive`, `confirm_retired` or `supersede`), current owner,
+project and exact assignment. Refuse unknown actions. No action
+automatically authorizes another.
 It returns a stable authorization digest or refuses. Never select a helper
 or credentials from the assignment. Pass `checkpoint.binder(spec)` as
 `bind_review` with the approved operation, generation, gate, original
@@ -248,12 +255,22 @@ For an owner notice, pass `checkpoint.target` as `review_target` to
 both dispatch and the watcher. This requires a separate notification
 delegation at dispatch. No previous assignment inherits it. The watcher
 checks the same unresolved operation and idle owner before queuing one
-notice. A busy owner waits. After an ambiguous send, reconcile the
-reserved message with the native timeline. Never retry on a timeout.
-Only proof that the call did not occur releases the reservation.
+notice. An unloaded session is eligible only if Paseo reports it finished,
+unarchived and bound to the same persisted session. A busy owner waits.
+After an ambiguous send, reconcile the reserved message with the native
+timeline. Only proof that the call did not occur releases the reservation.
+When the stable history exceeds the 32-page verification window, stop
+scanning it and defer to the owner's checkpoint. Preserve uncertainty
+about any outstanding notice.
 
 The owner can run `checkpoint.receive_notice(project, event, watch_grant=...)`
 or resume `checkpoint.receive(project, goal, watch_grant=...)` on restart.
+If the notification or goal ID is unavailable, use the assignment digest
+from the owner's verified checkpoint with
+`checkpoint.receive_assignment(project, assignment_sha256, watch_grant=...)`.
+All three calls must recheck the existing assignment against current
+permissions using `partial(watcher.registration, retained=True)`. Admission
+of a new assignment still requires the current project selection.
 The event only locates an active review. Reception associates the original
 input and records the verified return through owner checkpoint operations.
 It grants no delivery authority. The owner must issue a separate decision
@@ -270,6 +287,34 @@ order. Explicit withdrawal stops observation and requires owner
 reconciliation. No ledger entry reopens a withdrawn watch. These calls
 require an integrated owner and a compatible reader. Ordinary dispatch
 does not infer review status from a role or an advisory outcome.
+
+### Interrupted and unanswered reviews
+
+The deadline limits new sends. Under the original live grant, the watcher
+can retain an independently committed late reply for a bound review.
+Interrupting the local caller suppresses automatic owner notices and
+leaves receipt reconciliation available. Withdrawing the registration
+stops observation. If the owner already recorded a decision, only the
+separately authorized `checkpoint.confirm_retired(project, goal)` can
+reconcile its preserved audit after withdrawal. It cannot recover a new
+reply, decide a review or restore a watch.
+
+For an unanswered review, the original owner may use
+`checkpoint.supersede(project, goal, verify_worker=...)` with a compatible
+checkpoint helper. Require independent evidence that the worker has
+stopped, all sends and effects are reconciled, and no return is waiting
+to be received. The trusted verifier checks the exact request and returns
+a stable evidence digest. Preserve the full evidence privately. On any
+uncertainty, retain the hold. The helper must reject pending captures and
+received verdicts. Restore the same authorized operation after a crash.
+
+Record the non-verdict receipt as `evidence.review_supersession_sha256`
+in an independent adverse or inconclusive outcome for the original attempt.
+No supersession counts as success. The checkout remains reserved until
+the outcome is recorded. The review gate stays open for the next generation
+of the same task and reviewed changes. Recheck placement, independence and
+permissions before any replacement. Keep compatible checkpoint and workflow
+readers until the outstanding generation has been reconciled.
 
 Supervised dispatch (the project default) waits on the native turn until
 the original deadline. After a caller restart, repeat the command with

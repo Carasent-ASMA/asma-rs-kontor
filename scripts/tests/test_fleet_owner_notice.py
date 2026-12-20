@@ -119,6 +119,32 @@ class OwnerNotice(unittest.TestCase):
         self.assertEqual(self.native(), {})
         self.assertEqual(len(self.requests.read_text().splitlines()), 1)
 
+    def test_completed_owner_can_resume_only_the_same_persisted_session(self):
+        self.agent.update(
+            status="closed", attentionReason="finished", requiresAttention=True
+        )
+        self.page["agent"] = self.agent.copy()
+        for change in (
+            dict(attentionReason="error"),
+            dict(attentionReason=None),
+            dict(lastError="prior-failure"),
+            dict(archivedAt="yesterday"),
+            dict(providerUnavailable=True),
+            dict(persistence={}),
+            dict(pendingPermissions=["wait"]),
+            dict(nextTurnPending=True),
+        ):
+            with self.subTest(field=next(iter(change))):
+                self.write(agent=dict(self.agent, **change))
+                with self.assertRaises(ValueError):
+                    self.native(self.fail)
+        self.assertFalse(self.requests.exists())
+        self.write()
+        self.assertIn("send_response_sha256", self.native(lambda: None))
+        self.write(self.user)
+        self.assertEqual(self.native(), {"observed": True})
+        self.assertEqual(len(self.requests.read_text().splitlines()), 1)
+
     def test_busy_changed_or_already_contacted_owner_never_reserves(self):
         for changes in (
             dict(agent=dict(self.agent, id="other")),
@@ -251,3 +277,149 @@ class OwnerNotice(unittest.TestCase):
         self.write(self.user, self.user)
         self.assertFalse(self.native().get("observed"))
         self.assertFalse(self.requests.exists())
+
+    def test_unreleased_notice_timeouts_stop_the_bridge_before_retry(self):
+        from unittest.mock import patch
+
+        # Delay one native scan on either side of confirm(), never a live host.
+        self.sdk.write_text(
+            self.sdk.read_text().replace(
+                "fetchAgentTimeline:async()=>load().page,",
+                """fetchAgentTimeline:async()=>{
+                  if (load().slow) {
+                    fs.writeFileSync("scanning", "");
+                    await new Promise(done=>setTimeout(done,30000));
+                  }
+                  return load().page;
+                },""",
+            )
+        )
+        for late in (False, True):
+            self.write()
+            control, gate = continuation.socket.socketpair()
+
+            def stall():
+                self.write(slow=True)
+                control.settimeout(0.5)
+
+            with patch.object(
+                continuation.socket, "socketpair", return_value=(control, gate)
+            ):
+                reserve = (lambda: stall) if late else stall
+                self.assertEqual(self.native(reserve), {"withheld": True})
+            (self.cli / "scanning").unlink()
+            self.assertFalse(self.requests.exists())
+        self.write()
+        self.assertIn("send_response_sha256", self.native(lambda: None))
+        self.assertEqual(len(self.requests.read_text().splitlines()), 1)
+
+    def test_callback_exception_or_eof_before_last_release_is_withheld(self):
+        def interrupted():
+            raise RuntimeError("Owner authorization check interrupted")
+
+        self.assertEqual(self.native(lambda: interrupted), {"withheld": True})
+        self.assertEqual(self.native(lambda: lambda: interrupted), {"withheld": True})
+        self.sdk.write_text(
+            self.sdk.read_text().replace(
+                "fetchAgentTimeline:async()=>load().page,",
+                "fetchAgentTimeline:async()=>load().stop ? process.exit(1) : load().page,",
+            )
+        )
+        self.assertEqual(self.native(lambda: self.write(stop=True)), {"withheld": True})
+        self.assertFalse(self.requests.exists())
+
+    def test_timeout_after_final_release_is_ambiguous_even_if_ack_was_delayed(self):
+        from unittest.mock import patch
+
+        self.sdk.write_text(
+            self.sdk.read_text().replace(
+                "if(load().loseAck)",
+                "await new Promise(done=>setTimeout(done,30000)); if(load().loseAck)",
+            )
+        )
+        control, gate = continuation.socket.socketpair()
+        with patch.object(
+            continuation.socket, "socketpair", return_value=(control, gate)
+        ):
+            with self.assertRaises(ValueError):
+                self.native(lambda: lambda: lambda: control.settimeout(0.5))
+        self.assertEqual(
+            json.loads(self.requests.read_text())["options"]["messageId"], self.message
+        )
+        self.write(self.user)
+        self.assertEqual(self.native(), {"observed": True})
+        self.assertEqual(len(self.requests.read_text().splitlines()), 1)
+
+    def test_long_timeline_distinguishes_the_page_limit_from_an_unverified_scan(self):
+        self.sdk.write_text(
+            self.sdk.read_text().replace(
+                "fetchAgentTimeline:async()=>load().page,",
+                """fetchAgentTimeline:async(id,{cursor,direction,limit})=>{
+                  fs.appendFileSync("pages", "p");
+                  const {page, total, broken}=load(), end=cursor?cursor.seq-1:total;
+                  const start=Math.max(1,end-limit+1), entries=[];
+                  for (let i=start;i<=end;i++) {
+                    entries.push({...page.entries[0], seqStart:i, seqEnd:i,
+                      sourceSeqRanges:[{startSeq:i,endSeq:i}],
+                      item:i===total?page.entries[0].item:{type:"reasoning",text:"ok"} });
+                  }
+                  return {...page, entries, direction, hasOlder:start>1, hasNewer:end<total,
+                          gap:!!broken && start===2,
+                          window:{minSeq:1,maxSeq:total,nextSeq:total+1} };
+                },""",
+            )
+        )
+        pages = self.cli / "pages"
+        self.write(self.user, total=32000)
+        self.assertEqual(self.native(), {"observed": True})
+        self.assertEqual(len(pages.read_text()), 32)
+        self.write(self.user, total=32001)
+        self.assertEqual(self.native(), {"window_exceeded": True})
+        self.assertEqual(len(pages.read_text()), 64)
+        self.write(dict(type="reasoning", text="ok"), total=32001)
+        self.assertEqual(self.native(self.fail), {"window_exceeded": True})
+        self.assertEqual(len(pages.read_text()), 96)
+        self.write(dict(type="reasoning", text="ok"), total=32001, broken=True)
+        self.assertEqual(self.native(), {})
+        with self.assertRaises(ValueError):
+            self.native(self.fail)
+        self.assertEqual(len(pages.read_text()), 160)
+        self.assertFalse(self.requests.exists())
+
+    def test_inconclusive_final_write_or_failed_stop_never_allows_retry(self):
+        from unittest.mock import MagicMock, patch
+
+        control, gate = continuation.socket.socketpair()
+        wrapped = MagicMock(wraps=control)
+
+        def ambiguous(data):
+            control.sendall(data)
+            if wrapped.sendall.call_count == 3:
+                raise OSError("Last byte may already have arrived")
+
+        wrapped.sendall.side_effect = ambiguous
+        with (
+            control,
+            patch.object(
+                continuation.socket, "socketpair", return_value=(wrapped, gate)
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                self.native(lambda: None)
+        self.assertEqual(wrapped.sendall.call_count, 3)
+
+        # No new send under the uncertain message ID.
+        self.notice["messageId"] = str(uuid.uuid4())
+        wait = continuation.subprocess.Popen.wait
+
+        def cannot_prove_stopped(child, timeout=None):
+            if timeout is not None:
+                raise OSError("No stop proof")
+            return wait(child)
+
+        def refuse():
+            raise ValueError("Stopped before release")
+
+        with patch.object(continuation.subprocess.Popen, "wait", cannot_prove_stopped):
+            with self.assertRaises(ValueError):
+                self.native(lambda: refuse)

@@ -975,12 +975,17 @@ class ReviewFixture(unittest.TestCase):
             self.binding = dict(
                 operation="qa-01",
                 generation=1,
+                gate="qa",
                 request_key="rev",
                 epic=request["epic"],
                 task=request["task"],
                 owner=dict(native_id="lead", session_id="s0"),
                 reviewer=dict(
-                    native_id=request["native_id"], placement_id="seat", session_id=SESSION
+                    native_id=request["native_id"],
+                    placement_id=request["assignment_id"]
+                    if getattr(self, "with_checkpoint", False)
+                    else "seat",
+                    session_id=SESSION,
                 ),
                 input_sha256=request["input_sha256"],
             )
@@ -1149,6 +1154,54 @@ class ReviewFixture(unittest.TestCase):
 
 
 class BoundReview(ReviewFixture):
+    def test_late_committed_reply_can_be_received_without_extending_the_send_window(self):
+        self.seat.committed()
+        from datetime import datetime as clock, timezone
+
+        class Later(clock):
+            @classmethod
+            def now(cls, tz=timezone.utc):
+                return cls(2100, 1, 1, tzinfo=tz)
+
+        with (
+            patch.object(d, "datetime", Later),
+            patch.object(d, "_send", side_effect=AssertionError("expired send")),
+            patch.object(d.direct, "resolve_direct", side_effect=AssertionError("expired route")),
+        ):
+            self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+            self.state = self.seat.state()
+            self.start = reply.review_start(
+                self.project, self.goal, self.state["scope"], self.identity
+            )
+            self.association = self.hash(self.start)
+            self.assertEqual(self.native_packet()["result"], ANSWER)
+            self.assertTrue(self.confirm(self.disposition(self.receive()))["recorded"])
+            self.assertTrue(self.outcome())
+            self.assertEqual(self.seat.scan(), [])
+        self.assertFalse(watcher.pending(self.project))
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+
+    def test_interrupt_after_send_preserves_receipt_without_resuming_dispatch(self):
+        with (
+            patch.object(d, "_inspect", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.seat.owner.deliver(
+                supervise=True, require_watch=True, watch_grant=lambda *_: self.seat.grant
+            )
+        self.assertTrue(watcher.pending(self.project))
+        self.seat.committed()
+        self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+        self.state = self.seat.state()
+        self.assertTrue(self.state["review_paused"])
+        self.start = reply.review_start(self.project, self.goal, self.state["scope"], self.identity)
+        self.association = self.hash(self.start)
+        self.assertTrue(self.confirm(self.disposition(self.receive()))["recorded"])
+        self.assertTrue(self.outcome())
+        self.assertEqual(self.seat.scan(), [])
+        self.assertFalse(watcher.pending(self.project))
+        self.assertEqual(self.seat.owner.sends, [fixture.PROMPT])
+
     def native_packet(self, check_authority=lambda: None):
         return reply.review_return(
             self.project,
@@ -1639,11 +1692,66 @@ class BoundReview(ReviewFixture):
 class LostReviewAck(ReviewFixture):
     lose_ack = True
 
+    def test_missing_ack_requires_authorized_queue_receipt_and_matching_rechecks(self):
+        self.seat.committed()
+        self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
+        state = self.seat.state()
+        native = d.continuation._native
+        responses = []
+
+        def observe(attempt, operation, **kwargs):
+            data = native(attempt, operation, **kwargs)
+            if operation.get("queueResponseFor"):
+                self.assertEqual(operation["queueResponseFor"], state["review_input"])
+                self.assertEqual(operation["reviewId"], state["review_input"])
+                self.assertEqual(operation["through"], state["reply_proof"]["through"])
+                self.assertNotIn("reviewResult", operation)
+                digest = responses.pop(0)
+                if digest is not None:
+                    data["queueResponseSha256"] = digest
+            return data
+
+        def recover(check=lambda: True):
+            reply.recover_ack(self.project, self.goal, state, check)
+
+        def start():
+            return reply.review_start(self.project, self.goal, state["scope"], self.identity)
+
+        with patch.object(d.continuation, "_native", observe):
+            expected = d._sha("actual successful SDK response")
+            with self.assertRaises(ValueError):
+                recover(lambda: False)
+            for digest in (None, "wrong"):
+                responses.append(digest)
+                with self.assertRaises(ValueError):
+                    recover()
+            steps = iter([True, False])
+            responses.append(expected)
+            with self.assertRaises(ValueError):
+                recover(lambda: next(steps))
+            self.assertEqual(self.seat.state(), state)
+            responses.append(expected)
+            recover()
+            self.assertEqual(state, self.seat.state())
+            revision = state["revision"]
+            recover()
+            self.assertEqual(revision, self.seat.state()["revision"])
+            for digest in (None, d._sha("changed SDK response")):
+                responses.append(digest)
+                with self.assertRaises(ValueError):
+                    start()
+            responses.append(expected)
+            self.assertEqual(start()["send_response_sha256"], expected)
+        self.assertFalse(responses)
+        self.assertEqual(len((self.seat.cli / "requests").read_text().splitlines()), 1)
+
     def test_timeline_cannot_replace_an_acknowledgement(self):
         self.seat.committed()
         self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
         state = self.seat.state()
         self.assertNotIn("review_send_sha256", state)
+        with self.assertRaises(ValueError):
+            self.outcome()
         for _ in range(2):
             with self.assertRaises(ValueError):
                 reply.review_start(self.project, self.goal, state["scope"], self.identity)

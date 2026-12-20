@@ -76,14 +76,37 @@ def pending_review(db, goal):
     if not row:
         return False
     state = json.loads(row[0])
-    return "review_binding" in state and "review_disposition" not in state
+    return (
+        "review_binding" in state
+        and "review_disposition" not in state
+        and "review_supersession" not in state
+    )
 
 
-def retire(project, goal):
+def retire(project, goal, *, interrupted=None):
     with guidance._history(project) as db:
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='supervised' AND type='table'"
         ).fetchone():
+            if interrupted is not None and pending_review(db, goal):
+                # A stopped caller must not wake anyone. Keep only the original
+                # registration for receipt reconciliation under its live grant.
+                row = db.execute(
+                    "SELECT revision,body FROM dispatch JOIN supervised USING(goal) "
+                    "WHERE goal=? AND request=?",
+                    (goal, json.dumps(interrupted)),
+                ).fetchone()
+                if not row:
+                    return
+                state = json.loads(row[1])
+                if state["revision"] != row[0] or state.get("review_paused"):
+                    return
+                state.update(review_paused=True, revision=row[0] + 1)
+                db.execute(
+                    "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
+                    (state["revision"], json.dumps(state, sort_keys=True), goal),
+                )
+                return
             db.execute("DELETE FROM supervised WHERE goal=?", (goal,))
 
 
@@ -130,6 +153,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         db.execute("DELETE FROM supervised WHERE goal=? AND request=?", (goal, raw))
                         continue
                 state = dispatch._read_state(project, goal)
+                if "supersession_intent" in state:
+                    results.append({"goal_id": goal, "status": "owner_reconciliation"})
+                    continue
                 recovery = state.get("recovery") or {}
                 if state.get("phase") not in (
                     "sending",
@@ -162,11 +188,16 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     continue
                 if done:
                     raise ValueError("Settled review without a matching observation.")
+                # A send deadline never authorizes another attempt. A bound
+                # review can still yield a committed original reply afterward.
+                receipt_only = bool(state.get("review_paused"))
                 try:
                     dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
                 except dispatch.DispatchError:
-                    results.append({"goal_id": goal, "status": "expired"})
-                    continue
+                    if not state.get("review_binding"):
+                        results.append({"goal_id": goal, "status": "expired"})
+                        continue
+                    receipt_only = True
                 verify()
 
                 receipt = dispatch._dispatch(
@@ -179,7 +210,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     tuple(request["excluded"]),
                     guard,
                     lease=(project, goal),
-                    supervise=True,
+                    supervise=not receipt_only,
                     watch=request,
                     orphan=goal,
                     authorize=verify,

@@ -116,6 +116,40 @@ class OwnerNotice(fixture.ReviewFixture):
         with self.assertRaises(ValueError):
             retry()
 
+    def test_withdrawal_requires_distinct_authority_for_an_archived_decision(self):
+        audit = self.disposition(self.receive())
+        cp = self.checkpoint(
+            SimpleNamespace(phase="disposed", record=dict(assignment=self.binding)), audit
+        )
+        with self.assertRaises(ValueError):
+            cp.confirm_retired(self.project, self.goal)
+        supervision.retire(self.project, self.goal)
+
+        def authorize(purpose, request):
+            self.assertEqual(purpose, "confirm_retired")
+            self.assertEqual(
+                request["review"]["assignment_sha256"], self.start["assignment_sha256"]
+            )
+            return self.token
+
+        from dataclasses import replace
+
+        denied = replace(cp, authorize=lambda *_: None)
+        with self.assertRaises(ValueError):
+            denied.confirm_retired(self.project, self.goal)
+        with self.assertRaises(ValueError):
+            self.confirm(audit)
+        approved = replace(cp, authorize=authorize)
+        with patch.object(
+            review.Checkpoint, "_run", side_effect=AssertionError("no owner operation")
+        ):
+            self.assertTrue(approved.confirm_retired(self.project, self.goal)["recorded"])
+            self.assertFalse(approved.confirm_retired(self.project, self.goal)["recorded"])
+        self.assertFalse(watcher.pending(self.project))
+        self.assertEqual(self.seat.state()["review_disposition"], self.hash(audit))
+        self.assertEqual(self.seat.state()["retired_confirmation_grant"], self.token)
+        self.assertFalse(self.effects)
+
     def test_decision_recheck_after_retirement_is_passive(self):
         audit = self.disposition(self.receive())
         self.assertTrue(self.outcome())
@@ -170,6 +204,39 @@ class OwnerNotice(fixture.ReviewFixture):
             with self.assertRaises(ValueError):
                 cp.receive_notice(self.project, event, watch_grant=grant)
             self.assertEqual(receive.call_count, 1)
+
+    def test_checkpoint_assignment_recovers_without_notice_or_goal(self):
+        audit = self.disposition(self.receive())
+        self.assertTrue(self.outcome())
+        self.assertEqual(self.sweep(), ["review_notice_queued"])
+        record = dict(
+            assignment=self.binding,
+            association=self.association,
+            evidence=audit["return_evidence_sha256"],
+        )
+        reviewed = SimpleNamespace(
+            phase="received", record=record, handoff=self.archived, receipt=audit["receipt_sha256"]
+        )
+        cp = self.checkpoint(reviewed, audit)
+
+        def resume(key=self.start["assignment_sha256"], *, grant=None):
+            with patch.object(review.Checkpoint, "_run", return_value={"digest": "revision"}):
+                return cp.receive_assignment(
+                    self.project, key, watch_grant=grant or (lambda *_: self.seat.grant)
+                )
+
+        with self.assertRaises(ValueError):
+            resume(d._sha("unrelated"))
+        with self.assertRaises(ValueError):
+            resume(grant=lambda *_: None)
+        before = self.seat.state()
+        self.assertEqual(resume()["receipt_sha256"], reviewed.receipt)
+        self.assertEqual(before, self.seat.state())
+        self.assertTrue(self.confirm(audit)["recorded"])
+        self.assertEqual(self.sweep(), [])
+        with self.assertRaises(ValueError):
+            resume()
+        self.assertEqual(len(self.effects), 1)
 
     def test_advisory_outcome_cannot_hide_pending_notification(self):
         self.assertTrue(self.outcome())
@@ -244,6 +311,45 @@ class OwnerNotice(fixture.ReviewFixture):
         self.assertEqual(self.sweep(), [])
         self.assertFalse(self.effects)
 
+    def test_history_cap_defers_to_owner_without_rescanning(self):
+        original = self.transport
+
+        def limit(attempt, operation=None, *, reserve=None):
+            if operation and operation.get("step") == "owner-notice":
+                self.assertIsNotNone(reserve)
+                return dict(window_exceeded=True)
+            return original(attempt, operation, reserve=reserve)
+
+        self.transport = limit
+        self.assertEqual(self.sweep(), ["review_owner_pull"])
+        self.transport = original
+        self.assertEqual(self.sweep(), [])
+        self.assertFalse(self.offers)
+        self.assertFalse(self.effects)
+        self.assertEqual(self.seat.state()["review_notice"]["status"], "pull_only")
+        self.assertTrue(self.confirm(self.disposition(self.receive()))["recorded"])
+
+    def test_history_cap_after_lost_ack_keeps_send_unconfirmed(self):
+        self.after = lambda: {}
+        self.assertEqual(self.sweep(), ["review_notice_unconfirmed"])
+        original = self.transport
+        pending = self.seat.state()["review_notice"]
+
+        def limit(attempt, operation=None, *, reserve=None):
+            if operation and operation.get("step") == "owner-notice":
+                self.assertIsNone(reserve)
+                return dict(window_exceeded=True)
+            return original(attempt, operation, reserve=reserve)
+
+        self.transport = limit
+        self.assertEqual(self.sweep(), ["review_owner_pull"])
+        self.transport = original
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual(
+            self.seat.state()["review_notice"], dict(pending, status="unconfirmed_pull_only")
+        )
+        self.assertEqual(len(self.effects), 1)
+
     def test_wrong_watch_or_active_sender_prevents_notice(self):
         self.assertEqual(self.sweep(grant=lambda *_: d._sha("different")), ["held"])
         with supervision.owner(self.project, self.goal) as acquired:
@@ -274,6 +380,21 @@ class OwnerNotice(fixture.ReviewFixture):
             self.assertEqual(self.sweep(), ["review_notice_deferred"])
         self.assertNotIn("review_notice", self.seat.state())
         self.assertFalse(self.effects)
+
+    def test_interrupt_suppresses_notification_even_after_sealing(self):
+        with (
+            patch.object(d, "_inspect", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.seat.owner.deliver(
+                supervise=True, require_watch=True, watch_grant=lambda *_: self.seat.grant
+            )
+        self.assertEqual(self.sweep(), [])
+        self.assertFalse(self.offers)
+        self.assertTrue(watcher.pending(self.project))
+        supervision.retire(self.project, self.goal)
+        self.assertFalse(watcher.pending(self.project))
+        self.assertEqual(self.sweep(), [])
 
     def test_stopped_before_release_stays_stopped(self):
         self.before = lambda: supervision.retire(self.project, self.goal)

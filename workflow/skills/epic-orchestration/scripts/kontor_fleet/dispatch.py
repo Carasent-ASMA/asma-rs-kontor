@@ -139,7 +139,7 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
             and type(state.get("revision")) is int
             and state["revision"] == revision
             and state.get("phase")
-            in ("placing", "capacity", "sending", "accepted", "checking", "resuming")
+            in ("placing", "capacity", "sending", "accepted", "checking", "resuming", "superseded")
             and isinstance(state.get("attempts"), list)
             and state["attempts"]
             and all(isinstance(item, dict) for item in state["attempts"]),
@@ -1100,7 +1100,7 @@ def dispatch(
                 review_target=review_target,
             )
         except KeyboardInterrupt:
-            supervision.retire(project, goal)
+            supervision.retire(project, goal, interrupted=request)
             raise
         if require_watch:
             # Native acceptance alone does not establish ongoing supervision.
@@ -1290,6 +1290,7 @@ def _dispatch(
         sorted(excluded),
     ]
     state = _read_state(project, goal, observe)
+    require("supersession_intent" not in state, "Review is undergoing owner reconciliation.")
     # The original caller alone can reconcile a crashed child. An observer
     # can recompute the scope from the public digest but cannot authorize it.
     if initiator is not None:
@@ -1418,7 +1419,8 @@ def _dispatch(
         )
         check_inputs()
         guard()
-        _deadline({"expires_at": attempts[-1]["send_expiry"]})
+        if not (state.get("review_binding") and "terminal_commit_sha256" in proof):
+            _deadline({"expires_at": attempts[-1]["send_expiry"]})
         with guidance._history(project, wait=False) as db:
             _check_pending(db, goal, slot, state)
             _check_watch(db, goal, watch)

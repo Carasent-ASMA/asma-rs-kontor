@@ -87,17 +87,17 @@ def event_id(project, goal, state):
 def reconcile(project, goal, state, request, verify, resolve):
     """One attempt per proven receipt, under the supervisor's original goal lease."""
     notice = state.get("review_notice")
-    if notice and notice["status"] in {"queued", "observed"}:
+    if notice and notice["status"] in {"queued", "observed", "pull_only", "unconfirmed_pull_only"}:
         return None
-    if not state.get("notice_required") or "review_disposition" in state:
+    if (
+        state.get("review_paused")
+        or not state.get("notice_required")
+        or "review_disposition" in state
+    ):
         return None
     binding = state["review_binding"]
     proof = state["reply_proof"]
-    if (
-        not state.get("review_notify")
-        or not state.get("review_send_sha256")
-        or "terminal_commit_sha256" not in proof
-    ):
+    if not state.get("review_notify") or "terminal_commit_sha256" not in proof:
         raise ValueError("Owner notification requires the exact acknowledged and committed turn.")
 
     def authorize():
@@ -108,6 +108,7 @@ def reconcile(project, goal, state, request, verify, resolve):
         return owner
 
     owner = authorize()
+    reply.recover_ack(project, goal, state, authorize)
     delivery = {"agent_id": owner["native_id"]}
     event = event_id(project, goal, state)
     message = (
@@ -128,7 +129,13 @@ def reconcile(project, goal, state, request, verify, resolve):
         if notice != intent:
             raise ValueError("Review notice identity changed.")
         # A lost reply or a crash after reservation allows readback only.
-        if continuation._native(delivery, operation) != {"observed": True}:
+        result = continuation._native(delivery, operation)
+        if result == {"window_exceeded": True}:
+            # No conclusion about the earlier send. Retain the original ID.
+            authorize()
+            _save(project, goal, state, dict(intent, status="unconfirmed_pull_only"))
+            return "review_owner_pull"
+        if result != {"observed": True}:
             return "review_notice_unconfirmed"
         authorize()
         _save(project, goal, state, dict(intent, status="observed"))
@@ -150,6 +157,12 @@ def reconcile(project, goal, state, request, verify, resolve):
         return confirm
 
     result = continuation._native(delivery, operation, reserve=reserve)
+    if result == {"window_exceeded": True} and "review_notice" not in state:
+        # A verified over-limit history cannot be made safe by repeatedly
+        # rescanning. The original owner can still use the assignment digest.
+        authorize()
+        _save(project, goal, state, dict(event=event, status="pull_only"))
+        return "review_owner_pull"
     if state.get("review_notice") != intent:
         raise ValueError("No reserved owner notice.")
     if result == {"withheld": True}:
