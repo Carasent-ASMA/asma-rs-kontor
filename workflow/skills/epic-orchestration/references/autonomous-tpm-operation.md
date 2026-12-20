@@ -52,6 +52,11 @@ project and epic. The command locates its private directory and resolves
 approved source. Existing work retains its plan and profile until the
 current owner explicitly uses `rebind` with authority, the expected
 revision, a new event ID and the plan. Keep prior snapshots available.
+The command publishes a new project selection only after the checkpoint
+accepts the request. A rejected update leaves the previous selection in
+place. If publication stops after writing the checkpoint, inspect the
+original journal before retrying. Its recorded profile remains authoritative.
+The next new assignment refreshes the project selection from its source.
 
 This operation grants no runtime authority. It does not start a watcher,
 send a message or register a job. Only an independently authorized host

@@ -275,6 +275,112 @@ def test_interrupted_initialization_restores_only_the_exact_first_intent(pair, m
     assert t.replace_private == publish
 
 
+@pytest.mark.parametrize("tracked", [False, True])
+def test_refused_rebind_of_an_open_review_cannot_publish_a_fleet_change(pair, tmp_path, tracked):
+    p, _, call = pair
+    root = tmp_path.resolve()
+    if tracked:
+        repo = root / "upstream"
+        config = settings(repo / "config", "SAMPLE2")
+        git(repo, "init", "-q", "-b", "master")
+        git(repo, "add", "config")
+        git(repo, "commit", "-qm", "enroll")
+        git(root, "clone", "-q", str(repo), "consumer")
+        p = Project(root / "consumer/config")
+        p.bind(repo=root / "consumer")
+    else:
+        config = p.config
+    key = "SAMPLE2" if tracked else "SAMPLE"
+    epic = key + "-5"
+    initial = call(p, epic, "init")
+    assignment = root / "assignment.json"
+    assignment.write_text(
+        json.dumps(
+            dict(
+                task=key + "-6",
+                operation="check",
+                generation=1,
+                gate="direct-review",
+                reviewer=dict(native_id=str(uuid.uuid4()), placement_id="review"),
+                request_key="first",
+                input_sha256="a" * 64,
+                original_base_head="1" * 40,
+                original_base_tree="2" * 40,
+                reviewed_head="3" * 40,
+                reviewed_tree="4" * 40,
+                packet_sha256="b" * 64,
+            )
+        )
+    )
+    waiting = call(
+        p,
+        epic,
+        "settle",
+        "--expected-revision",
+        "0",
+        "--expected-digest",
+        initial["digest"],
+        "--event-id",
+        "bind",
+        "--review-bind",
+        str(assignment),
+    )
+    pin = p.selected()
+    fleet = config / "orchestration/fleet.yml"
+    fleet.write_text(fleet.read_text() + "\n# new approved order\n")
+    if tracked:
+        git(repo, "commit", "-qam", "approved change")
+    rejected = call(p, epic, "rebind", "--event-id", "move", "--expected-revision", "1", ok=False)
+    assert "direct review obligation" in rejected["error"]
+    assert call(p, epic)["digest"] == waiting["digest"]
+    assert p.selected() == pin
+    call(p, key + "-7", "init")
+    assert p.selected() != pin
+    assert call(p, epic)["digest"] == waiting["digest"]
+
+
+def test_checkpoint_precedes_selection_and_recovers_after_interruption(pair, monkeypatch):
+    from kontor_fleet import tracking
+
+    p, _, call = pair
+    first = call(p, "SAMPLE-4", "init")
+    prior = p.selected()
+    (p.config / "rules/owner.yml").write_text("schema_version: 1\nprofile_id: successor\n")
+    args = ("rebind", "--event-id", "admit", "--expected-revision", "0")
+
+    def stop(target, candidate):
+        assert target == p.selector and candidate != prior
+        raise SystemExit(91)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tracking, "write_selection", stop)
+        with pytest.raises(SystemExit, match="91"):
+            call(p, "SAMPLE-4", *args)
+    assert p.selected() == prior
+    saved = call(p, "SAMPLE-4")
+    assert saved["checkpoint"]["revision"] == 1
+    assert saved["checkpoint"]["parent_digest"] == first["digest"]
+    replay = call(p, "SAMPLE-4", *args)
+    assert replay["duplicate"] and replay["digest"] == saved["digest"]
+    assert p.selected() == prior
+    next_epic = call(p, "SAMPLE-5", "init")
+    assert p.selected() != prior
+    assert next_epic["checkpoint"]["bindings"] == saved["checkpoint"]["bindings"]
+
+
+def test_failed_init_leaves_the_selected_fleet_untouched(pair, tmp_path):
+    p, _, call = pair
+    pin = p.selected()
+    (p.config / "rules/owner.yml").write_text("schema_version: 1\nprofile_id: later\n")
+    plan = tmp_path.resolve() / "plan.md"
+    plan.write_text("Orchestration: kontor\n")
+    call(p, "SAMPLE-8", "init", ok=False)
+    assert p.selected() == pin
+    plan.write_text("Orchestration: paseo\n")
+    call(p, "SAMPLE-8", "init")
+    assert p.selected() != pin
+
+
 def test_foreign_rebind_cannot_refresh_selector_or_write_into_foreign_journal(pair):
     a, _, call = pair
     call(a, "SAMPLE-21", "init")

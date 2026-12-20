@@ -51,21 +51,30 @@ class Scope:
             self.folder.parent.mkdir(mode=0o700, exist_ok=True)
         _private(self.folder.parent)
 
-    def select(self, request):
-        pin = self.project.current(force=True, validate=self.profile)
-        profile, _ = self.profile(pin)
-        request.profile = str(profile)
-        request.profile_sha256 = owner.digest(_regular(profile))
-        if self.project.retained(pin.name) != pin:
-            raise ValueError("Checkpoint profile changed during selection.")
+    def select(self, request, apply):
+        """A refused checkpoint must never change the fleet for other work."""
+        result = None
+
+        def admit(pin):
+            nonlocal result
+            profile, _ = self.profile(pin)
+            request.profile = str(profile)
+            request.profile_sha256 = owner.digest(_regular(profile))
+            if self.project.retained(pin.name) != pin:
+                raise ValueError("Checkpoint profile changed during selection.")
+            result = apply()
+
+        self.project.current(force=True, before_select=admit)
+        if result is None:
+            raise ValueError("Missing checkpoint publication.")
+        return result
 
     def verify(self, root, request):
-        """Verify the original project under the writer lock before any publication."""
+        """Return true only when a new profile must be selected under the writer lock."""
         if request.command == "init":
             state = owner.pending_initial(root)
             if state is None:
-                self.select(request)
-                return
+                return True
         else:
             state, _ = owner._read_checkpoint_history(root)
         if state["epic"] != self.epic:
@@ -93,7 +102,7 @@ class Scope:
             if request.command == "rebind" and request.event_id not in state["events"]:
                 if request.expected_revision != state["revision"]:
                     raise ValueError("stale expected revision")
-                self.select(request)
-            else:
-                request.profile = str(profile)
-                request.profile_sha256 = state["bindings"]["profile_sha256"]
+                return True
+            request.profile = str(profile)
+            request.profile_sha256 = state["bindings"]["profile_sha256"]
+        return False

@@ -118,24 +118,19 @@ class Project:
             raise SelectionError("This identity belongs to another configuration directory.")
         return value
 
-    def tracker(self, *, validate: Callable[[Path], object] | None = None) -> tracking.Tracker:
+    def tracker(self, *, before_select: Callable[[Path], None] | None = None) -> tracking.Tracker:
         conf = self._profile()
         if conf["source"] != "tracked":
             raise SelectionError("A tracked project is required for delegated supervision.")
 
-        def identity(pin):
-            key = _identity(pin)
-            if validate is not None:
-                validate(pin)
-            return key
-
         return tracking.Tracker(
             self.selector,
-            identity,
+            _identity,
             _fleet,
             conf["branch"],
             conf["config_path"],
             self._profile,
+            before_select=before_select,
         )
 
     def bind(
@@ -206,12 +201,14 @@ class Project:
                 raise
 
     def current(
-        self, *, force: bool = False, validate: Callable[[Path], object] | None = None
+        self, *, force: bool = False, before_select: Callable[[Path], None] | None = None
     ) -> Path:
-        """Check the consuming operation's policy before publishing a new selection."""
+        """Admit the request under the selector lock, before publishing its selection."""
+        if before_select is not None and not force:
+            raise SelectionError("An admission requires a fresh source.")
         source = self._profile()
         if source["source"] == "tracked":
-            tracker = self.tracker(validate=validate)
+            tracker = self.tracker(before_select=before_select)
             if self.selector.is_symlink() or not self.selector.is_file():
                 raise SelectionError("Missing tracked selector.")
             saved = Path(self.selector.read_text().strip())
@@ -238,14 +235,12 @@ class Project:
                     if _identity(stage) != self.identity:
                         raise SelectionError("Changed project identity.")
                     stage.rename(pin)
-            if self.retained(digest) != pin:
-                raise SelectionError("Selection changed during snapshot.")
-            if validate is not None:
-                validate(pin)
-            if files != _read_local(self.config, shared):
+            if self.retained(digest) != pin or files != _read_local(self.config, shared):
                 raise SelectionError("Selection changed during snapshot.")
             if self.selector.is_symlink():
                 raise SelectionError("Linked selection.")
+            if before_select is not None:
+                before_select(pin)
             if not self.selector.exists() or self.selector.read_text().strip() != str(pin):
                 tracking.write_selection(self.selector, pin)
             return pin

@@ -2891,6 +2891,24 @@ def option(arguments: list[str], name: str) -> str | None:
     return None
 
 
+def _apply_locked(root: int, request: argparse.Namespace) -> dict[str, object]:
+    """Run one operation under the checkpoint writer lock."""
+    if request.command == "init":
+        return initialize(root, request)
+    if request.command == "owner-cutover":
+        return owner_cutover(root, request)
+    if request.command == "consumed-ids":
+        return consumed_ids(root, request)
+    _recover_pending_review(
+        root,
+        owner=getattr(request, "owner", None),
+        session=getattr(request, "session", None),
+    )
+    if request.command in {"inspect", "prompt"}:
+        return inspect(root, request)
+    return update(root, request)
+
+
 def main(argv: list[str] | None = None, *, scope=None) -> int:
     """Emit machine JSON; failure never authorizes a runtime effect."""
     arguments = sys.argv[1:] if argv is None else argv
@@ -2937,25 +2955,14 @@ def main(argv: list[str] | None = None, *, scope=None) -> int:
                 os.close(root)
         else:
             with locked(request.state, request.command == "init") as root:
-                if scope is not None:
-                    scope.verify(root, request)
+                select = scope is not None and scope.verify(root, request)
+
+                def apply():
+                    nonlocal state_path
                     state_path = request.state
-                if request.command == "init":
-                    result = initialize(root, request)
-                elif request.command == "owner-cutover":
-                    result = owner_cutover(root, request)
-                elif request.command == "consumed-ids":
-                    result = consumed_ids(root, request)
-                else:
-                    _recover_pending_review(
-                        root,
-                        owner=getattr(request, "owner", None),
-                        session=getattr(request, "session", None),
-                    )
-                    if request.command in {"inspect", "prompt"}:
-                        result = inspect(root, request)
-                    else:
-                        result = update(root, request)
+                    return _apply_locked(root, request)
+
+                result = scope.select(request, apply) if select else apply()
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 0
     except (OSError, ValueError, TypeError, RecursionError) as error:
