@@ -531,6 +531,7 @@ def _supervise(
     pending_until = None
     rechecked = None
     terminal = None
+    just_issued = False
 
     def accept():
         # An observer may correlate new evidence in its private readback only.
@@ -541,6 +542,14 @@ def _supervise(
         if not observe and "initiator" in state:
             authorize()
         receipt = _observe(state, info, rows, check, place, title, accept)
+        checkpoint = state.get("checkpoint_proof")
+        if "checkpoint_proof" in state and (
+            not isinstance(checkpoint, dict)
+            or "reply_proof" in state
+            or receipt["status"] != "reply_candidate"
+            or not continuation.checkpoint(fields, rows[-1])
+        ):
+            return {**receipt, "status": "history_unconfirmed"}
         if "reply_proof" in state:
             # A late change cannot turn an already observed reply into a recovery order.
             receipt.pop("reply_proof", None)
@@ -612,6 +621,16 @@ def _supervise(
             try:
                 proof = reply.proof(state, attempt, place, title, labels, rows, terminal=terminal)
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
+                if checkpoint is not None:
+                    require(
+                        checkpoint["observation"] == proof
+                        and checkpoint["watch"] == recovery["watch"] == state["watch_intent"]
+                        and checkpoint["seq"] == proof["through"]
+                        and checkpoint["history"] == guidance._hash(rows)
+                        and (checkpoint["work"], checkpoint["seq"])
+                        == _guard_work(place, attempt, info, rows, recovery),
+                        "Checkpoint changed.",
+                    )
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 return {**receipt, "status": "history_unconfirmed"}
             if continuation.checkpoint(fields, rows[-1]):
@@ -636,7 +655,29 @@ def _supervise(
         if "reply_proof" in state:
             return {**receipt, "status": "history_unconfirmed"}
         if not enabled:
-            return receipt
+            # Only the watcher that actually issued this continuation may
+            # listen once for its live completion. Never wait on an idle scan
+            # or issue a second effect from the resulting observation.
+            if (
+                just_issued
+                and status == "accepted"
+                and info["placement_unchanged"]
+                and info.get("Status") == "running"
+                and _remaining(place, attempt) > 0
+            ):
+                just_issued = False
+                authorize()
+                terminal = reply.wait(
+                    state, attempt, labels, rows, min(10, _remaining(place, attempt))
+                )
+                if terminal and _remaining(place, attempt) > 0:
+                    authorize()
+                    info, rows = _inspect(place, attempt, labels, title, owner)
+                    continue
+            # A repaired interruption may reach its first requested checkpoint.
+            # Seal the observation for the next scan without planning another send.
+            if not (single and terminal and status == "checkpoint"):
+                return receipt
         if (
             not single
             and status in {"accepted", "uncertain", "resume_unconfirmed", "switch_unconfirmed"}
@@ -696,7 +737,10 @@ def _supervise(
         previous = recovery["attempts"]
         try:
             before = guidance._hash(rows)
-            work, seq = _guard_work(place, attempt, info, rows, recovery, pool)
+            if checkpoint is None:
+                work, seq = _guard_work(place, attempt, info, rows, recovery, pool)
+            else:
+                work, seq = checkpoint["work"], checkpoint["seq"]
             # A different failure or provider can require a different action
             # before the worker has a chance to write another byte.
             route_id = guidance._hash([attempt[k] for k in ("provider", "account", "model")])
@@ -716,6 +760,23 @@ def _supervise(
                 )
             ):
                 return {**receipt, "status": "no_progress"}
+            # Preserve a witnessed turn before slow route or native planning.
+            # This is neither a completed assignment nor permission to send.
+            if (
+                status == "checkpoint"
+                and checkpoint is None
+                and recovery.get("watch")
+                and "terminal_event_sha256" in proof
+            ):
+                require(proof["through"] == seq, "Checkpoint sequence changed.")
+                checkpoint = dict(
+                    observation=proof, watch=recovery["watch"], history=before, work=work, seq=seq
+                )
+                retain(proof, checkpoint=checkpoint)
+            if not enabled:
+                return {**receipt, **state}
+            if checkpoint is not None:
+                authorize()
             # A confirmed capacity failure can change provider only under the
             # original binding. Re-read ownership and history after resolution.
             message = rows[-2 if pool else -1]["text"]
@@ -833,6 +894,8 @@ def _supervise(
                     authorize(lease_only=True)
                 require(previous[-1] is record, "Continuation changed.")
                 previous.pop()
+                if checkpoint is not None:
+                    state["checkpoint_proof"] = checkpoint
                 state.update(phase="accepted", revision=state["revision"] + 1)
                 db.execute(
                     "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
@@ -849,6 +912,7 @@ def _supervise(
                 "Native continuation preconditions changed.",
             )
             previous.append(record)
+            state.pop("checkpoint_proof", None)
             _save(project, goal, state, "resuming")
 
             def confirm():
@@ -886,6 +950,7 @@ def _supervise(
         attempt = _effective(state)
         info, rows = _inspect(place, attempt, labels, title, owner)
         if single:
+            just_issued = reserved
             enabled = False
 
 
@@ -1265,9 +1330,13 @@ def _dispatch(
                 "Original parent changed.",
             )
         check_owner = authorize()
-        if require_watch or orphan is not None:
-            if require_watch:
+        if require_watch or orphan is not None or checkpoint_watch:
+            if orphan is None:
                 require(eligible(), "Watch authorization changed.")
+                require(
+                    state.get("watch_intent") == guidance._hash(watch),
+                    "Use the original watcher enrollment.",
+                )
             if state.get("phase") in ("sending", "accepted", "checking", "resuming"):
                 with guidance._history(project, wait=False) as db:
                     _check_watch(db, goal, watch)
@@ -1289,6 +1358,9 @@ def _dispatch(
         sorted(excluded),
     ]
     state = _read_state(project, goal, observe)
+    # Keep the grant mandatory through both transport confirmations, even
+    # after the reservation consumes the checkpoint in the ledger.
+    checkpoint_watch = "checkpoint_proof" in state
     require("supersession_intent" not in state, "Review is undergoing owner reconciliation.")
     if state.get("review_paused"):
         require(
@@ -1410,7 +1482,8 @@ def _dispatch(
         fleet=policy_hash,
     )
 
-    def retain(proof):
+    def retain(proof, *, checkpoint=None):
+        nonlocal checkpoint_watch
         # A watch remains enrolled until independent settlement. Seal only
         # metadata under the same lease, original grant and exact reservation.
         if observe or "reply_proof" in state or not (state.get("recovery") or {}).get("watch"):
@@ -1428,7 +1501,12 @@ def _dispatch(
         with guidance._history(project, wait=False) as db:
             _check_pending(db, goal, slot, state)
             _check_watch(db, goal, watch)
-            sealed = dict(state, revision=state["revision"] + 1, reply_proof=proof)
+            sealed = dict(state, revision=state["revision"] + 1)
+            if checkpoint is None:
+                sealed["reply_proof"] = proof
+            else:
+                require(state["phase"] == "accepted", "Missing checkpoint input.")
+                sealed["checkpoint_proof"] = checkpoint
             if state["phase"] == "sending":
                 # The original send acknowledgement and terminal observation
                 # were both lost. Save them in one guarded ledger transaction.
@@ -1447,6 +1525,8 @@ def _dispatch(
                 (sealed["revision"], json.dumps(sealed, sort_keys=True), goal),
             )
         state.update(sealed)
+        if checkpoint is not None:
+            checkpoint_watch = True
 
     def check_refusal(attempt):
         # A bare alias can represent a whole managed family, even when

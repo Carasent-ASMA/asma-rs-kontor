@@ -171,6 +171,10 @@ def proof(
     previous = recovery["attempts"]
     active = previous[-1] if previous else attempt
     saved = state.get("reply_proof")
+    if "checkpoint_proof" in state:
+        if saved is not None or review_probe is not None or state.get("review_required"):
+            raise ValueError("A checkpoint cannot supply a final result.")
+        saved = state["checkpoint_proof"]["observation"]
     if review_probe is not None:
         if (
             terminal
