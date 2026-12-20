@@ -351,7 +351,11 @@ def labeled(monkeypatch):
         monkeypatch.setattr(cli, "Project", lambda _, **kw: selected)
         monkeypatch.setattr(cli, "_identity", lambda _: client.project)
         monkeypatch.setattr(cli.watcher, "check_handoff", lambda *_: None)
-        monkeypatch.setattr(cli.watcher.Watcher, "registration", lambda *_: client.grant)
+        def register(worker, pin, binding, host):
+            assert host == client.host
+            return client.grant
+
+        monkeypatch.setattr(cli.watcher.Watcher, "registration", register)
         client.enrollment = True
         monkeypatch.setattr(
             delivery.d.continuation,

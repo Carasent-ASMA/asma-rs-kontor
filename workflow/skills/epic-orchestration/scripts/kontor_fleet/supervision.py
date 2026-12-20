@@ -220,7 +220,10 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
 
                 def verify():
                     check_authority()
-                    grant = (watch_grant or registration)(pin, request["binding"])
+                    grant = (
+                        watch_grant(pin, request["binding"], Path(request["host"]))
+                        if watch_grant else registration(pin, request["binding"])
+                    )
                     if (
                         not grant
                         or request["grant"] != grant

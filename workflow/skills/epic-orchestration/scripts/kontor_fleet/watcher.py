@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 
-from . import direct, dispatch, guidance, supervision, tracking
+from . import direct, dispatch, guidance, project, supervision, tracking
 from .project import Project
 
 _AMENDMENT = "DIRECT-SUPERVISION.json"
@@ -63,6 +63,7 @@ class _Job:
     config: Path
     argv: tuple[str, ...]
     environment: dict = field(repr=False)
+    resolver: Path
 
     def check_loaded(self, *, executing: bool) -> None:
         if executing and (
@@ -97,6 +98,18 @@ class _Job:
             raise ValueError("Expected the registered project worker.")
 
 
+def _check_resolver(host: Path, resolver: Path) -> None:
+    """Recovery invokes bare kontor. A host binding can constrain, never redirect, it."""
+    source = host.parent.resolve(strict=True) / host.name
+    commands = direct._mapping(project._yaml(project._regular(source)).get("project_cli", {}))
+    if "kontor" in commands:
+        expected = guidance._text(commands["kontor"])
+        if expected != "kontor" and (
+            not Path(expected).is_absolute() or not Path(expected).samefile(resolver)
+        ):
+            raise ValueError("Project worker PATH does not match host.project_cli.kontor.")
+
+
 def _project_job(launch: Path, raw: bytes, job: dict, config: Path) -> _Job:
     root = Path(__file__).resolve(strict=True).parent
     entry = root / "__main__.py"
@@ -122,6 +135,9 @@ def _project_job(launch: Path, raw: bytes, job: dict, config: Path) -> _Job:
         raise ValueError("Expected absolute project worker paths.")
     if not all(shutil.which(name, path=env["PATH"]) for name in ("git", "node", "paseo")):
         raise ValueError("Missing project worker dependency.")
+    resolver = shutil.which("kontor", path=env["PATH"])
+    if not resolver:
+        raise ValueError("Missing kontor on the project worker PATH.")
     _owned(entry)
     if not entry.stat().st_size:
         raise ValueError("Missing project worker.")
@@ -134,7 +150,7 @@ def _project_job(launch: Path, raw: bytes, job: dict, config: Path) -> _Job:
         hashlib.sha256(raw).hexdigest(), str(runtime), sys.version,
         hashlib.sha256(runtime.read_bytes()).hexdigest(), files,
     ])
-    return _Job(digest, launch, config, argv, env)
+    return _Job(digest, launch, config, argv, env, Path(resolver))
 
 
 @dataclass(frozen=True)
@@ -416,7 +432,7 @@ class Watcher:
         return {"amendment": str(amendment), "digest": hashlib.sha256(data).hexdigest()}
 
     def read_grant(
-        self, *, executing: bool = False, enrolling: bool = False
+        self, *, executing: bool = False, enrolling: bool = False, host: Path | None = None
     ) -> tuple[dict, str]:
         proof = self._standing()
         amendment = proof.folder / _AMENDMENT
@@ -425,6 +441,8 @@ class Watcher:
         if proof.job:
             if grant.get("job") != proof.job.digest:
                 raise ValueError("Project worker changed.")
+            if host is not None:
+                _check_resolver(host, proof.job.resolver)
         elif self.schema == _JOB_SCHEMA or "job" in grant:
             raise ValueError("Missing project worker.")
         if isinstance(self.tracker, Project):
@@ -462,10 +480,12 @@ class Watcher:
             proof.job.check_loaded(executing=executing)
         return grant, token
 
-    def registration(self, pin: Path, binding: str, *, retained: bool = False) -> str | None:
+    def registration(
+        self, pin: Path, binding: str, host: Path | None = None, *, retained: bool = False
+    ) -> str | None:
         """Enroll only at first dispatch. Retained pins honor subsequent revocation."""
         try:
-            grant, token = self.read_grant(enrolling=not retained)
+            grant, token = self.read_grant(enrolling=not retained, host=host)
             if binding not in grant["bindings"]:
                 return None
             source = self._source(pin, retained=retained)
@@ -493,7 +513,9 @@ class Watcher:
                     return None
             if isinstance(self.tracker, Project) and self._source(pin, retained=retained) != source:
                 return None
-            return token if self.read_grant()[1] == token and self._selected() == current else None
+            if self.read_grant(host=host)[1] == token and self._selected() == current:
+                return token
+            return None
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError, KeyError):
             return None
 
