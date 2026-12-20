@@ -32,6 +32,33 @@ Kickoff binds the contract. The delivery owner installs supported supervision
 before ending its first delivery turn. An absent installation is an unmet setup
 item, not permission to claim autonomous operation or to create another TPM.
 
+## Direct checkpoint commands
+
+Use the portable Kontor workflow from the trusted pack. Select an enrolled
+project by its own configuration folder. Supply the confirmed tracker epic,
+the approved Direct plan and the current owner identity. For example,
+
+```sh
+python3 -m kontor_fleet --config-dir "$CONFIG" checkpoint --epic "$EPIC" init \
+  --plan "$PLAN" --owner "$OWNER" --session "$SESSION" --authority "$REFERENCE"
+python3 -m kontor_fleet --config-dir "$CONFIG" checkpoint --epic "$EPIC" inspect \
+  --owner "$OWNER" --session "$SESSION"
+```
+
+Use `settle` with the expected revision, a stable event ID and the absolute
+data file path to record progress. The checkpoint belongs to the enrolled
+project and epic. The command locates its private directory and resolves
+`project.supervision` from a verified snapshot. A new epic follows the
+approved source. Existing work retains its plan and profile until the
+current owner explicitly uses `rebind` with authority, the expected
+revision, a new event ID and the plan. Keep prior snapshots available.
+
+This operation grants no runtime authority. It does not start a watcher,
+send a message or register a job. Only an independently authorized host
+may verify worker evidence and reconcile the journal with a live delivery.
+Older procedural journals remain with their original reader and owner.
+Never initialize a second checkpoint to take over an active epic.
+
 ## One coordination turn
 
 1. Read the selected surface and current owner. If authority transferred, paused

@@ -11,10 +11,20 @@ from . import direct, dispatch, guidance, watcher
 from .project import Project, _identity
 
 
+class _Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise argparse.ArgumentError(self, "Specify one selector.")
+        setattr(namespace, self.dest, values)
+
+
 def _commands() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__)
-    parser.add_argument("--config-dir", required=True, type=Path)
+    parser = argparse.ArgumentParser(prog="python -m kontor_fleet", description=__doc__, allow_abbrev=False)
+    parser.add_argument("--config-dir", required=True, type=Path, action=_Once)
     commands = parser.add_subparsers(dest="action", required=True)
+    checkpoint = commands.add_parser("checkpoint", allow_abbrev=False, help="Manage one Direct owner checkpoint.")
+    checkpoint.add_argument("--epic", required=True, action=_Once)
+    checkpoint.add_argument("options", nargs=argparse.REMAINDER, metavar="operation")
     bind = commands.add_parser("bind", help="Enroll a project without changing its files.")
     sources = bind.add_mutually_exclusive_group()
     sources.add_argument("--repository", type=Path, help="Follow the approved Git branch.")
@@ -179,6 +189,11 @@ def run(args: argparse.Namespace):
 def main() -> int:
     args = _commands().parse_args()
     try:
+        if args.action == "checkpoint":
+            from . import tpm_supervision
+            from .project_checkpoint import Scope
+
+            return tpm_supervision.main(args.options, scope=Scope(args.config_dir, args.epic))
         result = run(args)
     except (ValueError, KeyError, OSError, sqlite3.Error, direct.yaml.YAMLError):
         print(json.dumps({"status": "held", "operation": args.action}))
