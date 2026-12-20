@@ -121,7 +121,7 @@ class Project:
     def tracker(self, *, before_select: Callable[[Path], None] | None = None) -> tracking.Tracker:
         conf = self._profile()
         if conf["source"] != "tracked":
-            raise SelectionError("A tracked project is required for delegated supervision.")
+            raise SelectionError("Git tracking requires a repository binding.")
 
         return tracking.Tracker(
             self.selector,
@@ -277,6 +277,50 @@ class Project:
         else:
             raise SelectionError("Unknown configuration source.")
         return pin
+
+    def check_watch_state(self) -> None:
+        """An existing supervisor must still refer to the current runtime's ledger."""
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        if (
+            not root.is_absolute()
+            or root.resolve(strict=True) / "kontor/projects" / self.identity != self.state
+        ):
+            raise SelectionError("Project state root changed.")
+        _private(self.state)
+
+    @staticmethod
+    def check_admission(pin: Path) -> None:
+        """Respect explicit project stops before a new grant or enrollment."""
+        project = direct._mapping(_yaml(_regular(pin / ENTRY))["project"])
+        if "capacity" in project:
+            limits = direct._mapping(project["capacity"])
+            for key in ("max_delivery_seats", "max_parallel_tasks", "start_admission"):
+                if type(limits.get(key)) is not int or limits[key] <= 0:
+                    raise SelectionError("Project is not admitting new assignments.")
+            if limits["start_admission"] > limits["max_parallel_tasks"]:
+                raise SelectionError("Invalid project admission limit.")
+
+    def local_watch_origin(self, pin: Path, *, retained: bool) -> str:
+        """Verify a local selection without promoting edits or creating snapshots."""
+        self.check_watch_state()
+        profile = self._profile()
+        if profile.get("source") != "local":
+            raise SelectionError("Expected a local project.")
+        shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
+        if shared is not None and (
+            not shared.is_absolute() or shared.suffix not in {".yaml", ".yml"}
+        ):
+            raise SelectionError("Invalid shared fleet source.")
+        selected = self.selected()
+        if pin != selected and (not retained or self.retained(pin.name) != pin):
+            raise SelectionError("Expected the selected local snapshot.")
+        if (
+            _digest(_read_local(self.config, shared)) != selected.name
+            or self._profile() != profile
+            or self.selected() != selected
+        ):
+            raise SelectionError("Local configuration is not the selected snapshot.")
+        return guidance._hash(profile)
 
     def report(self, pin: Path) -> dict:
         profile = self._profile()

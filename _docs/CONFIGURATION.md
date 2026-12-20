@@ -2796,7 +2796,7 @@ Keep the compatible pack available through settlement. The
 invocation key is never stored, so neither restarting this command nor
 rolling back the pack transfers an outstanding assignment.
 
-An existing watcher can invoke `tick --label LABEL` for a tracked project
+An existing watcher can invoke `tick --label LABEL` for a tracked or local project
 after separate standing authorization, a stopped-job amendment via
 `authorize-recovery`, and readback. Supply the same label with
 `dispatch --label LABEL` to require enrollment. A missing grant, changed
@@ -2805,3 +2805,28 @@ Retry with the original label and inputs. Use `--observe` for readback.
 Omit the label for foreground supervision on a new assignment. Local
 snapshots cannot confer watcher authority. These operations never install
 jobs or expand the scope of earlier work.
+
+### Supervising a local project
+
+Use the project's own configuration directory, private state root and
+independently approved watcher. Confirm the owner, session, standing
+delegation and job before enrolling. One standing directory holds one
+amendment. Sharing a fleet document never shares a watcher.
+
+Check the local files and use `show --sync` before stopping and draining
+the watcher to issue a grant. Inspect the selected snapshot and scope.
+Authorization reads that selection without promoting pending edits. It
+binds the configuration and shared fleet paths, the project identity,
+the selector, the native project and the approved snapshot. Keep that
+snapshot for the life of the grant. A project closed to new assignments
+cannot grant or enroll new work.
+
+New assignments select the current source. A watcher only reads the
+recorded selection. Local changes awaiting selection hold recovery.
+After selection, previously enrolled work keeps its original snapshot.
+An updated fleet can supply eligible resources within the assignment's
+scope. The original role, permissions and provider modes must remain
+allowed. New enrollments cannot add privileges beyond the approved
+snapshot. A changed owner or grant cannot take over older assignments.
+Restore missing inputs or reconcile a stopped project through its owner.
+Do not create a second watcher or replay an uncertain operation.

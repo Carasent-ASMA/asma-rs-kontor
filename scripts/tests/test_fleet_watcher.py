@@ -43,7 +43,7 @@ def publish(world, role="DEV", switch=True, native=None):
 
 
 @pytest.fixture
-def installed(world, tmp_path, monkeypatch):
+def installed(world, tmp_path, monkeypatch, request):
     pin = publish(world)
     home = tmp_path.resolve()
     monkeypatch.delenv("PASEO_AGENT_ID", raising=False)
@@ -76,6 +76,16 @@ def installed(world, tmp_path, monkeypatch):
         )
     )
     adapter = watcher.LaunchAgent(LABEL, worker=worker.name, holder="lead")
+    if getattr(request, "param", None) == "local":
+        import shutil
+
+        from kontor_fleet.project import Project
+        from test_fleet_project import configure
+
+        root = configure(home / "configs", "LOCAL")
+        shutil.copyfile(pin / "orchestration/tooling.yml", root / "orchestration/tooling.yml")
+        project = Project(root)
+        return watcher.Watcher(project, adapter), project.bind()
     return watcher.Watcher(world[0], adapter, schema="example/supervision@1"), pin
 
 
@@ -253,6 +263,7 @@ def interrupted(installed):
         client.doCleanups()
 
 
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
 def test_independent_owner_death_serializes_recovery(installed, interrupted):
     job, _ = installed
     program = """
@@ -297,6 +308,7 @@ with supervision.owner(sys.argv[2], sys.argv[3]) as held:
     assert interrupted.work == "corrected"
 
 
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
 def test_new_generation_never_adopts_historical_assignments(installed, interrupted):
     job, _ = installed
     proof = job.standing()
@@ -308,6 +320,7 @@ def test_new_generation_never_adopts_historical_assignments(installed, interrupt
     assert interrupted.calls == []
 
 
+@pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
 def test_stop_during_native_planning_holds_before_switch(installed, interrupted):
     job, _ = installed
     stop = job.standing().folder / "DISABLED"

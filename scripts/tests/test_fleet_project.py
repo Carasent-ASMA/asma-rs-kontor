@@ -344,6 +344,7 @@ def labeled(monkeypatch):
         selected = SimpleNamespace(
             current=lambda **_: client.root,
             selected=lambda: client.root,
+            _profile=lambda: {"source": "tracked"},
             tracker=lambda: None,
             identity=client.project,
         )
