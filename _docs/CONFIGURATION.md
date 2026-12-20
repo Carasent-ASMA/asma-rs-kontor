@@ -2811,14 +2811,68 @@ planning a continuation. A new supervisor checks the same grant, session,
 turn, history and checkout again. An uncertain send stays reserved. A
 checkpoint never counts as a result.
 
-After issuing a continuation the watcher can listen once for up to ten
-seconds if that exact turn is running. The reserved message identity and
-prompt can start observation while admission is pending. The watcher must
+The issuing watcher listens once while the reserved turn is running.
+It waits up to ten seconds for a resume or twenty seconds for a native
+provider switch, within the assignment deadline. During a switch, the
+destination can take a few seconds to bind its session ID. The watcher
+keeps one subscription open while the same turn, reserved input and
+project labels remain visible. Changed identities invalidate the
+observation. Later scans never wait or resend. The watcher must
 still confirm admission and match the terminal event to the completed turn
 before recording a reply. A later scan needs durable native completion
 evidence for a missed finish. On hosts without that capability,
 an unwitnessed idle reply stays unconfirmed. Keep the assignment for
 reconciliation and verify the outcome independently.
+
+### Running the project worker
+
+For new standalone grants on macOS, use the existing approved user LaunchAgent
+and one immutable installation of the workflow pack. Keep the Python environment
+and the complete `kontor_fleet` directory available through settlement. The job
+owner supplies these exact `ProgramArguments` as separate strings, without a
+`Program` override, shell wrapper or a second scheduler.
+
+```text
+<absolute Python interpreter>
+-I
+-B
+<absolute release>/workflow/skills/epic-orchestration/scripts/kontor_fleet/__main__.py
+--config-dir
+<absolute project configuration folder>
+tick
+--label
+<job label>
+```
+
+The job label must match the plist in the user's LaunchAgents folder. Use
+the project's explicit absolute state root for `XDG_STATE_HOME` in both the CLI and the job.
+Set `PATH` in the job environment to approved absolute directories providing
+`git`, `node` and `paseo`. Do not rely on a login shell or the service manager's default path.
+In the job environment, `AUTONOMY_DELEGATION` names the approved
+`STANDING-RETRY-DELEGATION.json` file. `AUTONOMY_SUPERVISION` names the
+directory with the private `checkpoint.json`. `AUTONOMY_COORDINATOR` must
+match the active checkpoint owner and the delegation's
+`programme_coordinator` holder. The job must already have its own approved
+cadence and scope. This command neither installs the job nor issues standing
+authority.
+
+Run the same interpreter and entry point with the same configuration
+folder for enrollment. While stopped and drained, replace `tick --label LABEL`
+with `authorize-recovery --label LABEL --standing-sha256 DIGEST --binding-key KEY`.
+Use the existing maintenance procedure to read back the amendment, resume
+the approved job and verify its service and runtime before dispatch.
+New enrollments require the loaded job's path, interpreter, arguments
+and all five explicit environment fields to match its installed definition.
+A recovery effect also requires the running job's own process ID and
+matching environment. A manual invocation cannot take over. Idle scans
+use local state without contacting the service manager or a model.
+
+The new `kontor/direct-supervision@2` amendment binds the job definition,
+interpreter and package files. Compatible configuration updates still use
+the project selector. If the runtime or job changes, retain or restore
+the original installation to reconcile pending work. A fresh amendment
+only covers future assignments. Previous amendments and project-specific
+adapters keep their own contracts. Never convert an existing grant.
 
 ### Supervising a local project
 

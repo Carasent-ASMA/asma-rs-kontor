@@ -46,6 +46,10 @@ class NativeReply(unittest.TestCase):
             },
             async fetchAgentTimeline(){
               const doc=load();
+              if (this.callback && !this.starting && doc.starting) {
+                this.starting=true;
+                return doc.starting;
+              }
               if (!this.callback || this.requested) return doc.page;
               this.requested=true;
               if(doc.early) doc.events.forEach(this.callback);
@@ -313,6 +317,90 @@ class NativeReply(unittest.TestCase):
                     track["admission"] = dict(admission, **{key: value})
                     with self.assertRaises(ValueError):
                         observe()
+                self.assert_unresolved()
+
+    def test_transient_change_on_the_saved_row_invalidates_the_event(self):
+        state = self.state()
+        attempt = state["attempts"][-1]
+        attempt["accepted_id"] = "task"
+        for case in ("model", "provider", "labels", "workspace", "permission", "input", "rejected"):
+            with self.subTest(case=case):
+
+                def change(doc):
+                    agent = doc["page"]["agent"]
+                    user = doc["page"]["entries"][2]
+                    if case == "model":
+                        agent["model"] = agent["runtimeInfo"]["model"] = "other"
+                    elif case == "provider":
+                        agent["runtimeInfo"]["provider"] = "other"
+                    elif case == "labels":
+                        agent["labels"] = {}
+                    elif case == "workspace":
+                        agent["workspaceId"] = "other"
+                    elif case == "permission":
+                        agent["pendingPermissions"] = ["hold"]
+                    elif case == "input":
+                        user["item"]["text"] = "other"
+                    else:
+                        user["rejected"] = True
+
+                self.write(READ, answer(), stream=change)
+                event = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 3)
+                self.assertIsNone(event)
+                self.assert_unresolved()
+
+    def test_switch_can_bind_a_late_session_only_to_the_same_running_input(self):
+        state = self.state()
+        attempt = state["attempts"][-1]
+        state["recovery"]["attempts"] = [
+            dict(switch=dict(id="follow"), prompt_hash=d._sha("Continue"))
+        ]
+        for case in (
+            "bound", "epoch", "turn", "mismatch", "permission", "segment", "early",
+            "cwd", "images", "peer", "reused",
+        ):
+            with self.subTest(case=case):
+
+                def start(doc):
+                    page = doc["starting"] = deepcopy(doc["before"])
+                    agent = page["agent"]
+                    agent["runtimeInfo"]["sessionId"] = None
+                    agent["persistence"]["sessionId"] = None
+                    if case == "epoch":
+                        page["epoch"] = "old"
+                    elif case == "turn":
+                        agent["activeTurn"]["turnId"] = page["entries"][-1]["turnId"] = "old"
+                    elif case == "mismatch":
+                        agent["persistence"]["sessionId"] = "other"
+                    elif case == "permission":
+                        agent["pendingPermissions"] = ["hold"]
+                    elif case == "segment":
+                        page["activeSegmentStartSeq"] = 3
+                    elif case == "early":
+                        doc["early"] = True
+                    elif case == "cwd":
+                        agent["cwd"] = "/elsewhere"
+                    elif case == "images":
+                        page["entries"][-1]["item"]["images"] = ["synthetic"]
+                    elif case == "peer":
+                        page["entries"].append(dict(item=PEER))
+                    elif case == "reused":
+                        page["entries"][2]["item"]["messageId"] = "follow"
+
+                self.write(
+                    answer("earlier", "old"),
+                    dict(type="provider_switch"),
+                    dict(type="user_message", text="Continue", messageId="follow"),
+                    answer(),
+                    stream=start,
+                )
+                event = reply.wait(state, attempt, self.a["seat"]["labels"], self.a["rows"], 20)
+                if case == "bound":
+                    self.assertTrue(event)
+                    self.assertEqual(event["input"], "follow")
+                else:
+                    self.assertIsNone(event)
+                self.assertTrue((self.cli / "released").exists())
                 self.assert_unresolved()
 
     def test_durable_return_is_private_scoped_and_independent_of_disposition(self):

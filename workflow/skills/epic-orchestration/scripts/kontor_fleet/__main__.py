@@ -7,8 +7,20 @@ import json
 import sqlite3
 from pathlib import Path
 
-from . import direct, dispatch, guidance, watcher
-from .project import Project, _identity
+# An existing service can run the shipped file without an installed package
+# or an import path inherited from the project.
+if __name__ == "__main__" and not __package__:
+    import sys
+
+    if not sys.flags.isolated or not sys.dont_write_bytecode:
+        raise SystemExit("Run this entry point with -I -B.")
+    sys.path.insert(0, str(Path(__file__).resolve(strict=True).parents[1]))
+    from kontor_fleet.__main__ import main as entry
+
+    raise SystemExit(entry())
+
+from . import direct, dispatch, guidance, watcher  # noqa: E402
+from .project import Project, _identity  # noqa: E402
 
 
 class _Once(argparse.Action):
@@ -113,7 +125,7 @@ def run(args: argparse.Namespace):
     owner = None
     if getattr(args, "label", None) is not None and not observe:
         source = project if project._profile()["source"] == "local" else project.tracker()
-        owner = watcher.Watcher(source, watcher.LaunchAgent(args.label))
+        owner = watcher.Watcher(source, watcher.LaunchAgent(args.label, config=args.config_dir))
     if args.action == "tick":
         return owner.tick()
     if getattr(args, "pin", None):

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -75,18 +76,56 @@ def installed(world, tmp_path, monkeypatch, request):
             )
         )
     )
+    monkeypatch.setattr(watcher, "_job_report", lambda target: report_for(job))
     adapter = watcher.LaunchAgent(LABEL, worker=worker.name, holder="lead")
-    if getattr(request, "param", None) == "local":
-        import shutil
-
+    if getattr(request, "param", None) in ("local", "worker"):
         from kontor_fleet.project import Project
         from test_fleet_project import configure
 
         root = configure(home / "configs", "LOCAL")
         shutil.copyfile(pin / "orchestration/tooling.yml", root / "orchestration/tooling.yml")
         project = Project(root)
-        return watcher.Watcher(project, adapter), project.bind()
+        pin = project.bind()
+        if request.param == "worker":
+            return project_job(project), pin
+        return watcher.Watcher(project, adapter, schema="example/supervision@1"), pin
     return watcher.Watcher(world[0], adapter, schema="example/supervision@1"), pin
+
+
+def report_for(path):
+    job = plistlib.loads(path.read_bytes())
+    command = job["ProgramArguments"]
+    env = "".join(f"\t\t{k} => {v}\n" for k, v in job["EnvironmentVariables"].items())
+    args = "".join(f"\t\t{arg}\n" for arg in command)
+    return (
+        f"gui/{os.getuid()}/{LABEL} = {{\n\tpath = {path}\n\tprogram = {sys.executable}\n"
+        f"\targuments = {{\n{args}\t}}\n\tstate = running\n\tpid = {os.getpid()}\n"
+        "\tdefault environment = {\n\t\tPATH => /default\n\t}\n"
+        f"\tenvironment = {{\n{env}\t}}\n}}\n"
+    )
+
+
+def project_job(project):
+    """A private project job in a fixture home. Never register or start a service."""
+    path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    job = plistlib.loads(path.read_bytes())
+    delegation = Path(job["EnvironmentVariables"]["AUTONOMY_DELEGATION"])
+    delegation.write_text(json.dumps(dict(status="active", holders={"programme_coordinator": "owner"})))
+    tools = Path.home() / "tools"
+    tools.mkdir(exist_ok=True)
+    for name in ("node", "paseo"):
+        (tools / name).touch(mode=0o700)
+    job["EnvironmentVariables"].update(
+        XDG_STATE_HOME=str(Path.home() / ".local/state"),
+        PATH=os.pathsep.join((str(tools), str(Path(shutil.which("git")).parent))),
+    )
+    worker = Path(watcher.__file__).resolve().with_name("__main__.py")
+    job["ProgramArguments"] = [
+        sys.executable, "-I", "-B", str(worker), "--config-dir", str(project.config),
+        "tick", "--label", LABEL,
+    ]
+    path.write_bytes(plistlib.dumps(job))
+    return watcher.Watcher(project, watcher.LaunchAgent(LABEL, config=project.config))
 
 
 def authorize(installed):
@@ -556,6 +595,102 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
         assert ("checkpoint_proof" in state) == (outcome == "checkpoint")
 
 
+@pytest.mark.parametrize("witnessed", ["HANDOFF"], indirect=True)
+@pytest.mark.parametrize("outcome", ["late", "short", "expired", "missing", "revoked", "withheld"])
+def test_only_the_issuing_watcher_waits_for_a_witnessed_switch(installed, witnessed, outcome):
+    job, _ = installed
+    client = witnessed
+    d = delivery.d
+    lose_owner(client)
+    transport = d.continuation._native
+    rows = client.a["rows"]
+    remaining = 60
+
+    def native(attempt, operation, **kwargs):
+        nonlocal remaining
+        step = operation["step"]
+        if step == "switch" and outcome == "withheld":
+            kwargs["reserve"]()()
+            return {"withheld": True}
+        result = transport(attempt, operation, **kwargs)
+        if step == "switch":
+            # The CLI sees the reserved input before native destination admission.
+            rows.pop()
+            client.a["info"]["Status"] = client.a["seat"]["status"] = "running"
+            client.unproven = True
+            remaining = {"short": 6, "expired": 0}.get(outcome, 60)
+        elif step == "proof":
+            result["admission"]["turn"] = d._sha("switched-turn")
+        elif step == "reply" and attempt["provider"] == client.destination:
+            result["mode"] = attempt["mode"]
+        return result
+
+    def finish(state, attempt, labels, history, seconds):
+        (step,) = state["recovery"]["attempts"]
+        target = step["switch"]
+        assert step["reason"] == "handoff" and attempt["provider"] == client.destination
+        assert target["id"] == history[-1]["messageId"] and "accepted_id" not in step
+        assert "admission" not in target
+        # A terminal event fourteen seconds after switching is too late for
+        # the ordinary resume window. Never extend a shorter remaining grant.
+        if seconds < 14:
+            return {}
+        if outcome == "revoked":
+            (job.standing().folder / "DISABLED").touch()
+        client.unproven = outcome == "missing"
+        client.page.update(
+            session=client.session,
+            sid="destination",
+            input=target["id"],
+            prompt=step["prompt_hash"],
+            provider=client.destination,
+            first=step["seq"] + 2,
+            seq=step["seq"] + 3,
+            message="result",
+            turn="switched-turn",
+            last=d._sha("Verified."),
+        )
+        rows.append(dict(type="assistant_message", messageId="result", text="Verified."))
+        client.a["info"]["Status"] = client.a["seat"]["status"] = "idle"
+        return dict(client.page, event=d._sha("switched-event"))
+
+    with (
+        patch.object(d.continuation, "_native", native),
+        patch.object(d, "_remaining", side_effect=lambda *_: remaining),
+        patch.object(d.reply, "wait", side_effect=finish) as wait,
+    ):
+        status = job.tick()[0]["status"]
+        if outcome == "withheld":
+            assert status == "held"
+        elif outcome == "revoked":
+            assert status == "held" and job.tick() == []
+        elif outcome == "late":
+            assert status == "reply_observed" and job.tick() == []
+        else:
+            assert status == "switch_unconfirmed"
+            assert job.tick()[0]["status"] == "switch_unconfirmed"
+        if outcome in ("expired", "withheld"):
+            wait.assert_not_called()
+        else:
+            wait.assert_called_once()
+            assert wait.call_args.args[-1] == min(20, remaining)
+
+    state = d._read_state(client.project, delivery.GOAL, observe=True)
+    assert len(client.sends) == len(client.agents) == 1 and not client.sent
+    assert client.calls.count("switch") == int(outcome != "withheld")
+    if outcome == "withheld":
+        assert "checkpoint_proof" in state and not state["recovery"]["attempts"]
+        return
+    (step,) = state["recovery"]["attempts"]
+    if outcome == "late":
+        proof = state["reply_proof"]
+        assert step["accepted_id"] == proof["input_id"] == step["switch"]["id"]
+        assert step["switch"]["admission"]["turn"] == d._sha(proof["turn_id"])
+        assert proof["terminal_event_sha256"] == d._sha("switched-event")
+    else:
+        assert "reply_proof" not in state and "accepted_id" not in step
+
+
 @pytest.mark.parametrize("installed", ["tracked", "local"], indirect=True)
 def test_independent_owner_death_serializes_recovery(installed, interrupted):
     job, _ = installed
@@ -720,3 +855,207 @@ def test_mismatched_watch_never_rotates_or_retires_work(installed, interrupted, 
         assert db.execute(query).fetchall() == before
     assert outcomes == [dict(goal_id=g, status="held") for g in (delivery.GOAL, "another")]
     assert interrupted.calls == []
+
+
+def test_standalone_cli_keeps_one_project_and_holds_a_changed_runtime(installed, tmp_path, monkeypatch):
+    from test_fleet_local_watch import local_job
+
+    job, pin = local_job(installed, tmp_path / "other")
+    proof = job.standing()
+    path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    service = plistlib.loads(path.read_bytes())
+    command = service["ProgramArguments"]
+    stop = proof.folder / "DISABLED"
+    stop.touch()
+    authorize_command = [
+        *command[:6], "authorize-recovery", "--label", LABEL, "--standing-sha256", proof.digest,
+        "--binding-key", BINDING,
+    ]
+    issued = subprocess.run(authorize_command, capture_output=True, check=True, timeout=15)
+    digest = json.loads(issued.stdout)["digest"]
+    stop.unlink()
+    assert job.registration(pin, BINDING) == digest
+    assert job.read_grant()[0]["schema"] == "kontor/direct-supervision@2"
+    assert not watcher.Watcher(installed[0].tracker, job.standing).registration(pin, BINDING)
+    with monkeypatch.context() as altered:
+        altered.setattr(sys, "version", "different-runtime")
+        assert job.registration(pin, BINDING) is None
+    with patch.object(watcher, "_job_report", return_value=report_for(path).replace("tick", "show")):
+        assert job.registration(pin, BINDING) is None
+    with patch.object(watcher, "_job_report", side_effect=ValueError("unloaded")):
+        assert job.registration(pin, BINDING) is None
+        assert job.tick() == []
+    # Nothing enrolled. The real CLI must not inspect a live service or create a ledger.
+    assert json.loads(subprocess.check_output(command, timeout=15)) == []
+    for field, value in (
+        ("Program", sys.executable),
+        ("ProgramArguments", [*command[:5], str(pin), *command[6:]]),
+        ("ProgramArguments", ["/other/python", *command[1:]]),
+        ("ProgramArguments", [*command[:3], str(proof.folder / "tick.py"), *command[4:]]),
+        ("ProgramArguments", [*command, "--help"]),
+        ("StartInterval", 61),
+    ):
+        path.write_bytes(plistlib.dumps({**service, field: value}))
+        assert job.registration(pin, BINDING) is None
+    path.write_bytes(plistlib.dumps(service))
+    assert job.registration(pin, BINDING) == digest
+
+
+@pytest.mark.parametrize("installed", ["worker"], indirect=True)
+def test_project_worker_only_running_job_recovers_after_owner_loss(installed, witnessed, monkeypatch):
+    from kontor_fleet import __main__ as cli
+
+    job, pin = installed
+    client = witnessed
+    before = lose_owner(client)
+    path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    service = plistlib.loads(path.read_bytes())
+    command = service["ProgramArguments"]
+    args = cli._commands().parse_args(command[4:])
+    digest = job.read_grant()[1]
+    # A manually invoked tick, even through the lower-level recovery function, is not a job.
+    with pytest.raises(ValueError):
+        job.recover(pin, digest)
+    with pytest.raises(ValueError):
+        cli.run(args)
+    monkeypatch.setattr(sys, "orig_argv", command)
+    for key, value in service["EnvironmentVariables"].items():
+        monkeypatch.setenv(key, value)
+    report = report_for(path)
+    with patch.object(watcher, "_job_report") as inspect:
+        for invalid in (
+            "",
+            report.replace("running", "waiting"),
+            report.replace("--config-dir", "--other-root"),
+            report.replace(str(path), "/different/job.plist"),
+            report.replace(sys.executable, "/another/python"),
+            report.replace(f"pid = {os.getpid()}", "pid = 0"),
+            report + f"\tpid = {os.getpid()}\n",
+        ):
+            inspect.return_value = invalid
+            with pytest.raises(ValueError):
+                cli.run(args)
+        assert delivery.d._read_state(client.project, delivery.GOAL, observe=True) == before
+        assert not client.sent and not client.calls.count("switch")
+        inspect.return_value = report
+        cli.run(args)
+        cli.run(args)
+        assert inspect.call_count > 8
+    assert len(client.sent) + client.calls.count("switch") == 1
+    assert len(client.sends) == len(client.agents) == 1
+
+
+def test_existing_standalone_grant_remains_readable_but_cannot_be_issued(installed):
+    adapter, pin = installed
+    legacy = watcher.Watcher(adapter.tracker, adapter.standing)
+    proof = legacy.standing()
+    stop = proof.folder / "DISABLED"
+    stop.touch()
+    with pytest.raises(ValueError, match="project worker"):
+        legacy.authorize(pin, proof.digest, (BINDING,))
+    amendment = proof.folder / "DIRECT-SUPERVISION.json"
+    assert not amendment.exists()
+    # Model a previously issued standalone v1 grant with its original tracked source.
+    authorize(installed)
+    grant = json.loads(amendment.read_bytes())
+    grant["schema"] = "kontor/direct-supervision@1"
+    amendment.write_text(json.dumps(grant))
+    digest = hashlib.sha256(amendment.read_bytes()).hexdigest()
+    assert legacy.registration(pin, BINDING) == digest
+    assert legacy.tick() == []
+    assert hashlib.sha256(amendment.read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("installed", ["worker"], indirect=True)
+def test_project_worker_requires_loaded_authority_and_tools(installed, monkeypatch):
+    job, pin = installed
+    token = authorize(installed)
+    path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    service = plistlib.loads(path.read_bytes())
+    report = report_for(path)
+    with patch.object(watcher, "_job_report", return_value=report) as read:
+        assert job.registration(pin, BINDING) == token
+        for key, value in service["EnvironmentVariables"].items():
+            line = f"\t\t{key} => {value}\n"
+            assert report.count(line) == 1
+            for wrong in ("", line * 2, f"\t\t{key} => stale\n"):
+                read.return_value = report.replace(line, wrong)
+                assert job.registration(pin, BINDING) is None
+        read.return_value = report
+        with monkeypatch.context() as other:
+            other.setattr(sys, "executable", "/different/interpreter")
+            assert job.registration(pin, BINDING) is None
+        (Path.home() / "tools" / "paseo").unlink()
+        assert job.registration(pin, BINDING) is None
+
+
+@pytest.mark.parametrize("installed", ["worker"], indirect=True)
+def test_pending_worker_uses_real_framework_argv(installed, tmp_path):
+    """Run the shipped entry point in a fresh interpreter. Fake only the service report."""
+    job, pin = installed
+    project = job.tracker.identity
+    proof = job.standing()
+    folder = proof.folder
+    path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    service = plistlib.loads(path.read_bytes())
+    package = tmp_path.resolve() / "release" / "kontor_fleet"
+    shutil.copytree(
+        Path(watcher.__file__).resolve().parent, package, ignore=shutil.ignore_patterns("__pycache__")
+    )
+    command = service["ProgramArguments"]
+    command[3] = str(package / "__main__.py")
+    path.write_bytes(plistlib.dumps(service))
+    template = report_for(path).replace(f"\tpid = {os.getpid()}\n", "\tpid = $PID\n")
+    with (package / "watcher.py").open("a") as copy:
+        copy.write(
+            f"\n\ndef _job_report(target):\n    return {template!r}.replace('$PID', str(os.getpid()))\n"
+        )
+
+    env = {**os.environ, **service["EnvironmentVariables"]}
+    stop = folder / "DISABLED"
+    stop.touch()
+    issue = [
+        *command[:6], "authorize-recovery", "--label", LABEL, "--standing-sha256",
+        proof.digest, "--binding-key", BINDING,
+    ]
+    receipt = json.loads(subprocess.check_output(issue, env=env, timeout=15))
+    stop.unlink()
+
+    # One settled assignment still owes private watcher cleanup.
+    goal = delivery.GOAL
+    request = dict(config=str(pin), binding=BINDING, grant=receipt["digest"], goal_id=goal)
+    delivery.d._read_state(project, goal, observe=False)
+    with guidance._history(project) as db:
+        supervision.register(db, goal, request)
+        body = dict(revision=1, recovery=dict(watch=guidance._hash(request)))
+        db.execute("INSERT INTO dispatch VALUES (?,1,?)", (goal, json.dumps(body)))
+        db.execute("INSERT INTO pins VALUES ('pin','test',?,'',0,'','','')", (goal,))
+        db.execute("INSERT INTO results VALUES (1,'pin','intervention','a','b','c')")
+    assert watcher.pending(project)
+    stale = subprocess.run(
+        command, env={**env, "AUTONOMY_COORDINATOR": "stale"}, capture_output=True, timeout=15
+    )
+    assert stale.returncode == 1 and json.loads(stale.stdout)["status"] == "held"
+    assert watcher.pending(project)
+    assert json.loads(subprocess.check_output(command, env=env, timeout=15)) == []
+    assert not watcher.pending(project)
+    assert json.loads(subprocess.check_output(command, env=env, timeout=15)) == []
+
+
+@pytest.mark.parametrize("installed", ["worker"], indirect=True)
+def test_worker_requires_declared_state_and_absolute_tool_paths(installed):
+    job, pin = installed
+    path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    service = plistlib.loads(path.read_bytes())
+    proof = job.standing()
+    (proof.folder / "DISABLED").touch()
+    for key, value in (("XDG_STATE_HOME", None), ("PATH", None), ("PATH", "bin:/other")):
+        env = dict(service["EnvironmentVariables"])
+        if value is None:
+            del env[key]
+        else:
+            env[key] = value
+        path.write_bytes(plistlib.dumps(dict(service, EnvironmentVariables=env)))
+        with pytest.raises(ValueError):
+            job.authorize(pin, proof.digest, (BINDING,))
+    assert not (proof.folder / "DIRECT-SUPERVISION.json").exists()
