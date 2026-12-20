@@ -658,9 +658,12 @@ def _supervise(
             # Only the watcher that actually issued this continuation may
             # listen once for its live completion. Never wait on an idle scan
             # or issue a second effect from the resulting observation.
+            # Native admission can require an idle assistant tail. Listen
+            # against the reserved input now, then prove admission and the
+            # terminal event together on readback before retaining a result.
             if (
                 just_issued
-                and status == "accepted"
+                and status in {"accepted", "resume_unconfirmed", "switch_unconfirmed"}
                 and info["placement_unchanged"]
                 and info.get("Status") == "running"
                 and _remaining(place, attempt) > 0

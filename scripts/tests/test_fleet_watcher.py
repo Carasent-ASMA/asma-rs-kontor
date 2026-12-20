@@ -472,7 +472,9 @@ def test_witnessed_checkpoint_requires_the_same_native_tail(installed, witnessed
 
 
 @pytest.mark.parametrize("witnessed", ["CHECKPOINT"], indirect=True)
-@pytest.mark.parametrize("outcome", ["completed", "timeout", "revoked", "checkpoint"])
+@pytest.mark.parametrize(
+    "outcome", ["completed", "timeout", "revoked", "checkpoint", "late", "missing"]
+)
 def test_watcher_can_witness_its_own_running_continuation_once(installed, witnessed, outcome):
     job, _ = installed
     client = witnessed
@@ -487,6 +489,12 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
     rows = client.a["rows"]
 
     def resume(*args, **kwargs):
+        # The native admission proof requires a finished assistant row.
+        # It cannot succeed while the reserved turn is still running.
+        if not kwargs.get("reserve") and (
+            outcome == "missing" or (outcome == "late" and client.a["info"]["Status"] == "running")
+        ):
+            raise ValueError("Admission unavailable.")
         result = send(*args, **kwargs)
         if kwargs.get("reserve"):
             rows.pop()
@@ -498,7 +506,10 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
     def finish(state, attempt, labels, history, seconds):
         assert 0 < seconds <= 10
         step = state["recovery"]["attempts"][-1]
-        assert step["accepted_id"] == client.reserved_id
+        if outcome in ("late", "missing"):
+            assert step["resume"]["id"] == client.reserved_id and "accepted_id" not in step
+        else:
+            assert step["accepted_id"] == client.reserved_id
         if outcome == "timeout":
             return {}
         if outcome == "revoked":
@@ -525,6 +536,9 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
         status = job.tick()[0]["status"]
         if outcome == "timeout":
             assert status == "accepted" and job.tick()[0]["status"] == "accepted"
+        elif outcome == "missing":
+            assert status == "resume_unconfirmed"
+            assert job.tick()[0]["status"] == "resume_unconfirmed"
         elif outcome == "revoked":
             assert status == "held" and job.tick() == []
         elif outcome == "checkpoint":
@@ -534,7 +548,7 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
         wait.assert_called_once()
     state = d._read_state(client.project, delivery.GOAL, observe=True)
     assert len(client.sent) == 1 and watcher.pending(client.project)
-    if outcome == "completed":
+    if outcome in ("completed", "late"):
         assert state["reply_proof"]["input_id"] == client.reserved_id
         assert state["reply_proof"]["terminal_event_sha256"] == d._sha("resumed")
     else:

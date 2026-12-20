@@ -2812,8 +2812,11 @@ turn, history and checkout again. An uncertain send stays reserved. A
 checkpoint never counts as a result.
 
 After issuing a continuation the watcher can listen once for up to ten
-seconds if that exact turn is running. A later scan needs durable native
-completion evidence for a missed finish. On hosts without that capability,
+seconds if that exact turn is running. The reserved message identity and
+prompt can start observation while admission is pending. The watcher must
+still confirm admission and match the terminal event to the completed turn
+before recording a reply. A later scan needs durable native completion
+evidence for a missed finish. On hosts without that capability,
 an unwitnessed idle reply stays unconfirmed. Keep the assignment for
 reconciliation and verify the outcome independently.
 
