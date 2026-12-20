@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 
-from . import direct, dispatch, guidance, supervision, tracking
+from . import direct, dispatch, guidance, project, supervision, tracking
 from .project import Project
 
 _AMENDMENT = "DIRECT-SUPERVISION.json"
@@ -97,6 +97,25 @@ class _Job:
             raise ValueError("Expected the registered project worker.")
 
 
+def _check_resolver(config: Path, path: str) -> None:
+    """Recovery invokes bare kontor. A host binding can constrain, never redirect, it."""
+    resolver = shutil.which("kontor", path=path)
+    if not resolver:
+        raise ValueError("Missing kontor on the project worker PATH.")
+    host = config / "host.yml"
+    try:
+        host.lstat()
+    except FileNotFoundError:
+        return
+    commands = direct._mapping(project._yaml(project._regular(host)).get("project_cli", {}))
+    if "kontor" in commands:
+        expected = guidance._text(commands["kontor"])
+        if expected != "kontor" and (
+            not Path(expected).is_absolute() or not Path(expected).samefile(resolver)
+        ):
+            raise ValueError("Project worker PATH does not match host.project_cli.kontor.")
+
+
 def _project_job(launch: Path, raw: bytes, job: dict, config: Path) -> _Job:
     root = Path(__file__).resolve(strict=True).parent
     entry = root / "__main__.py"
@@ -122,6 +141,7 @@ def _project_job(launch: Path, raw: bytes, job: dict, config: Path) -> _Job:
         raise ValueError("Expected absolute project worker paths.")
     if not all(shutil.which(name, path=env["PATH"]) for name in ("git", "node", "paseo")):
         raise ValueError("Missing project worker dependency.")
+    _check_resolver(config, env["PATH"])
     _owned(entry)
     if not entry.stat().st_size:
         raise ValueError("Missing project worker.")

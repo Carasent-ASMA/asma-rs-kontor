@@ -113,11 +113,11 @@ def project_job(project):
     delegation.write_text(json.dumps(dict(status="active", holders={"programme_coordinator": "owner"})))
     tools = Path.home() / "tools"
     tools.mkdir(exist_ok=True)
-    for name in ("node", "paseo"):
+    for name in ("git", "node", "paseo", "kontor"):
         (tools / name).touch(mode=0o700)
     job["EnvironmentVariables"].update(
         XDG_STATE_HOME=str(Path.home() / ".local/state"),
-        PATH=os.pathsep.join((str(tools), str(Path(shutil.which("git")).parent))),
+        PATH=str(tools),
     )
     worker = Path(watcher.__file__).resolve().with_name("__main__.py")
     job["ProgramArguments"] = [
@@ -942,6 +942,13 @@ def test_project_worker_only_running_job_recovers_after_owner_loss(installed, wi
         assert delivery.d._read_state(client.project, delivery.GOAL, observe=True) == before
         assert not client.sent and not client.calls.count("switch")
         inspect.return_value = report
+        resolver = Path.home() / "tools/kontor"
+        resolver.chmod(0o600)
+        with pytest.raises(ValueError, match="kontor"):
+            cli.run(args)
+        assert delivery.d._read_state(client.project, delivery.GOAL, observe=True) == before
+        assert not client.sent and not client.calls.count("switch")
+        resolver.chmod(0o700)
         cli.run(args)
         cli.run(args)
         assert inspect.call_count > 8
@@ -968,6 +975,38 @@ def test_existing_standalone_grant_remains_readable_but_cannot_be_issued(install
     assert legacy.registration(pin, BINDING) == digest
     assert legacy.tick() == []
     assert hashlib.sha256(amendment.read_bytes()).hexdigest() == digest
+
+
+@pytest.mark.parametrize("installed", ["worker"], indirect=True)
+def test_project_worker_needs_its_own_kontor_before_enrollment(installed, monkeypatch):
+    job, pin = installed
+    proof = job.standing()
+    amendment = proof.folder / "DIRECT-SUPERVISION.json"
+    stop = proof.folder / "DISABLED"
+    stop.touch()
+    resolver = Path.home() / "tools/kontor"
+    other = resolver.rename(Path.home() / "kontor")
+    monkeypatch.setenv("PATH", str(other.parent) + os.pathsep + os.environ["PATH"])
+    assert shutil.which("kontor") == str(other)
+    with pytest.raises(ValueError, match="kontor"):
+        job.authorize(pin, proof.digest, (BINDING,))
+    assert not amendment.exists()
+    stop.unlink()
+    resolver.symlink_to(other)
+    host = job.tracker.config / "host.yml"
+    host.write_text(f"project_cli:\n  kontor: {other}\n")
+    token = authorize(installed)
+    original = amendment.read_bytes()
+    resolver.unlink()
+    for executable in (False, True):
+        if executable:
+            resolver.touch(mode=0o700)  # Different executable shadows the declared one.
+        assert job.registration(pin, BINDING) is None
+        assert job.registration(pin, BINDING, retained=True) is None
+    resolver.unlink()
+    resolver.symlink_to(other)
+    assert job.registration(pin, BINDING) == token
+    assert amendment.read_bytes() == original
 
 
 @pytest.mark.parametrize("installed", ["worker"], indirect=True)
