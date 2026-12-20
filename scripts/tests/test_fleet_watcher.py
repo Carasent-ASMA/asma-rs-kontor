@@ -329,6 +329,7 @@ def test_closing_admission_preserves_interrupted_work(installed, interrupted):
     closed = job.tracker.current()
     assert closed != original
     assert job.registration(closed, BINDING) is None
+    assert job.registration(closed, BINDING, retained=True) == token
     assert job.registration(original, BINDING, retained=True) == token
     assert job.tick() == [dict(goal_id=delivery.GOAL, status="reply_observed")]
     assert job.tick() == []
