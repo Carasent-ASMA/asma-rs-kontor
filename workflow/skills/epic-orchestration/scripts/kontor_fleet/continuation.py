@@ -238,6 +238,123 @@ try {
   const pluginHash = item => hash(JSON.stringify(item, (_key, value) =>
     value && typeof value==="object" && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])) : value));
+  const reuse=operation?.predecessor!==undefined;
+  if (reuse!==(operation?.nextInput!==undefined) || (reuse &&
+      (!["resume","reply"].includes(operation.step) || !operation.predecessor ||
+       ["reviewId","reviewResult","reviewerSession","queueResponseFor","window","through",
+        "following","closed","pool"].some(k=>Object.hasOwn(operation,k))))) throw Error();
+
+  function sameSeat(a,agent,sid,settled) {
+    const effort=a=>a.effectiveThinkingOptionId??a.thinkingOptionId??null;
+    return a?.id===id && a.provider===agent.provider && a.model===agent.model &&
+      a.persistence?.provider===agent.provider && a.persistence?.sessionId===sid &&
+      a.runtimeInfo?.provider===agent.provider && a.runtimeInfo?.sessionId===sid &&
+      a.runtimeInfo?.model===agent.model && a.workspaceId===agent.workspaceId &&
+      a.cwd===agent.cwd && a.title===agent.title && a.currentModeId===agent.currentModeId &&
+      a.updatedAt===agent.updatedAt && a.usageScopeKey===agent.usageScopeKey && effort(a)===effort(agent) &&
+      settled(a) && !a.archivedAt && !a.lastError && !a.activeTurn && !a.nextTurnPending &&
+      a.waitingOn===0 && a.pendingPermissions?.length===0 &&
+      (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0 &&
+      Object.entries(operation.labels).every(([k,v])=>a.labels?.[k]===v);
+  }
+
+  function sameRecheck(calls,digest) {
+    return pluginHash(calls.map(e=>e.item))===digest &&
+      !calls.some((e,i)=>i && e.seqStart<=calls[i-1].seqEnd);
+  }
+
+  // Reuse is anchored to the last sealed exchange, never to the first READY in
+  // the session. Prove it on both send reads and again on the returned turn.
+  function reuseBoundary(page,agent) {
+    const {predecessor:p,nextInput,labels}=operation, sending=operation.step==="resume";
+    const rows=page.entries, sid=agent.runtimeInfo?.sessionId;
+    const named=s=>typeof s==="string" && !!s.trim();
+    const idle=a=>a.status==="idle" && a.parentAgentId==null && !a.internal && !a.providerUnavailable &&
+      pluginHash(a.labels)===pluginHash(labels);
+    if (!named(labels?.role) || !named(labels.operation) || !named(sid) ||
+        !sameSeat(agent,agent,sid,idle) || !sameSeat(page.agent,agent,sid,idle) ||
+        page.projection!=="projected" || page.direction!=="tail" || page.error!==null ||
+        [page.gap,page.reset,page.staleCursor,page.hasOlder,page.hasNewer].some(v=>v!==false) ||
+        !Array.isArray(page.retirements) || page.retirements.length || page.window.minSeq!==1 ||
+        page.window.maxSeq!==rows.at(-1).seqEnd || page.window.nextSeq!==page.window.maxSeq+1 ||
+        !named(p.turn_id) || !named(p.input_id) || !named(p.message_id) || !named(nextInput) ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(nextInput) ||
+        new Set([p.input_id,p.message_id,nextInput]).size!==3) throw Error();
+
+    // Parallel tools may interleave. Their ordered source ranges must cover
+    // the entire projection exactly once, with no overlap across the anchor.
+    const start=rows.findIndex(e=>e.seqStart===p.first);
+    const end=rows.findIndex(e=>e.seqEnd===p.through);
+    const first=rows[start], last=rows[end], next=rows[end+1];
+    if (start<0 || end<=start || first.item.type!=="user_message" || first.item.images?.length ||
+        first.item.messageId!==p.input_id || hash(first.item.text)!==p.input_sha256 ||
+        (first.item.clientMessageId!=null && first.item.clientMessageId!==p.input_id) ||
+        last.item.type!=="assistant_message" || last.item.messageId!==p.message_id ||
+        hash(last.item.text)!==p.result_sha256 || !Array.isArray(last.turnMetrics) ||
+        !last.turnMetrics.length || pluginHash(last.turnMetrics)!==p.terminal_footer_sha256 ||
+        first.seqEnd>=last.seqStart || !named(first.provider)) throw Error();
+    // A sealed commitment must survive verbatim. An event-only observation
+    // does not acquire a new commitment on a later host.
+    const committed=p.terminal_commit_sha256, rechecked=p.rechecked_sha256;
+    if (committed!==undefined && (!/^[a-f0-9]{64}$/.test(committed) ||
+        last.turnCompletionSha256!==committed || first.item.clientMessageId!==p.input_id))
+      throw Error();
+    const calls=rows.slice(start+1,end).filter(e=>e.item.type==="tool_call");
+    if (calls.some(e=>e.item.status!=="completed" && e.item.status!=="failed") ||
+        (rechecked!==undefined)!==calls.some(e=>e.item.status==="failed") ||
+        (rechecked!==undefined && (committed!==undefined || calls.at(-1).item.status!=="completed" ||
+          !sameRecheck(calls,rechecked)))) throw Error();
+    const spans=[], reserved=[p.input_id,p.message_id,nextInput];
+    for (const [i,e] of rows.entries()) {
+      const item=e.item, ranges=e.sourceSeqRanges, inside=i>=start && i<=end;
+      if (e.rejected || !ranges?.length || ranges[0].startSeq!==e.seqStart ||
+          ranges.at(-1).endSeq!==e.seqEnd ||
+          ranges.some((r,j)=>j && r.startSeq<=ranges[j-1].endSeq) ||
+          (i<start && e.seqEnd>=p.first) || (i>end && e.seqStart<=p.through) ||
+          (e.turnId===p.turn_id)!==inside) throw Error();
+      if (inside && (e.provider!==first.provider || (i!==end && e.turnMetrics!==undefined) ||
+          (i>start && i<end && (e.seqStart<=first.seqEnd || e.seqEnd>=last.seqStart ||
+            !["assistant_message","reasoning","tool_call","todo"].includes(item.type))))) throw Error();
+      // Peer messages and notifications can also carry delivery IDs as tool calls.
+      if (item.agentMessage!==undefined || item.name==="agent_message" ||
+          item.callId?.startsWith("paseo-agent-message:") ||
+          reserved.some(key=>item.callId==="paseo-system:"+key || item.callId==="paseo-change-request:"+key) ||
+          [item.messageId,item.clientMessageId].some(key=>key===p.input_id && e!==first ||
+            key===p.message_id && e!==last || key===nextInput && e!==next)) throw Error();
+      spans.push(...ranges);
+    }
+    let cursor=1;
+    for (const r of spans.sort((a,b)=>a.startSeq-b.startSeq)) {
+      if (r.startSeq!==cursor || !Number.isSafeInteger(r.endSeq) || r.endSeq<cursor) throw Error();
+      cursor=r.endSeq+1;
+    }
+    if (cursor!==page.window.nextSeq) throw Error();
+
+    // A later, independently admitted switch changes the live session. The
+    // first switch out of this segment must still name the sealed source.
+    const switches=rows.filter(e=>e.item.type==="provider_switch");
+    const prior=switches.findLast(e=>e.seqStart<p.first)?.seqStart ?? 0;
+    const moved=switches.find(e=>e.seqStart>p.through);
+    const original=moved?moved.item.fromSessionId:sid;
+    const destination=switches.at(-1)?.item;
+    if (moved && (operation.inputs?.length<3 || rows.at(-1).seqStart<=page.activeSegmentStartSeq ||
+        destination.toProvider!==agent.provider ||
+        destination.toSessionId!=null && destination.toSessionId!==sid)) throw Error();
+    if (page.activeSegmentStartSeq!==(switches.at(-1)?.seqStart ?? 0) ||
+        !named(original) || first.provider!==(moved?moved.item.fromProvider:agent.provider) ||
+        hash(JSON.stringify([instance.serverId,id,original,page.epoch,prior]))!==p.session_sha256)
+      throw Error();
+    if (sending) {
+      // A peer send projects as a tool, not the required attributed user row.
+      if (process.env.PASEO_AGENT_ID || next || operation.messageId!==nextInput || operation.error!==null ||
+          operation.seq!==p.through || operation.session!==p.session_sha256) throw Error();
+    } else if (operation.ready!==p.through || next?.seqStart!==p.through+1 ||
+        next.item.type!=="user_message" || next.item.messageId!==nextInput ||
+        next.item.clientMessageId!==nextInput || !named(next.turnId) ||
+        next.provider!==first.provider || rows.slice(0,end+1).some(e=>e.turnId===next.turnId))
+      throw Error();
+    return start;
+  }
   // Both the running observer and the final admission must prove the same
   // switch against the original reservation and the destination's own record.
   async function switchHandoff(operation,page,agent,sid,accepted,{pool,running=false}) {
@@ -723,6 +840,7 @@ try {
       agent.waitingOn!==0 || agent.pendingPermissions?.length!==0 ||
       queue.held!==false || queue.items?.length!==0 || typeof sid!=="string" ||
       !sid || sid!==agent.persistence?.sessionId) throw Error();
+  const anchor=reuse ? reuseBoundary(page,agent) : 0;
   const evidence = {
     session:hash(JSON.stringify([instance.serverId,id,sid,page.epoch,page.activeSegmentStartSeq])),
     provider:agent.provider,model:agent.model,mode:agent.currentModeId,
@@ -739,7 +857,7 @@ try {
     const named=x=>typeof x==="string" && !!x.trim();
     const peer=i=>i.agentMessage!==undefined || i.name==="agent_message" ||
       i.callId?.startsWith("paseo-agent-message:");
-    const inputs=rows.filter(e=>e.item.type==="user_message");
+    const inputs=rows.slice(anchor).filter(e=>e.item.type==="user_message");
     if (boundary && (!named(boundary.turnId) || boundary.seqStart!==tail.seqEnd+1 ||
         boundary.provider!==agent.provider || !Number.isSafeInteger(boundary.seqStart) ||
         history.slice(rows.length).some(e=>peer(e.item) || e.rejected ||
@@ -750,7 +868,7 @@ try {
     // Dispatch drops reasoning from its CLI view. Restrict the native
     // readiness prefix to the original pair or one same-turn metadata row.
     const probe=rows.slice(0,rows.indexOf(inputs[1])), ready=probe.at(-1);
-    if (!(probe.length===2 || probe.length===3 && probe[1].item.type==="reasoning") ||
+    if (!reuse && (!(probe.length===2 || probe.length===3 && probe[1].item.type==="reasoning") ||
         probe[0]!==inputs[0] || !named(probe[0].turnId) || probe[0].turnId===inputs[1].turnId ||
         ready.item.type!=="assistant_message" || ready.item.text.trim()!=="READY" ||
         ready.seqEnd!==operation.ready || inputs[1].seqStart!==operation.ready+1 ||
@@ -759,7 +877,7 @@ try {
           e.seqStart>e.seqEnd || (i && e.seqStart!==probe[i-1].seqEnd+1) ||
           !e.sourceSeqRanges?.length || e.sourceSeqRanges.at(-1).endSeq!==e.seqEnd ||
           e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
-            !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq))) throw Error();
+            !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq)))) throw Error();
     // A closed snapshot may only confirm the original durable tail. Keep
     // live events, historical windows and continuation admissions idle-only.
     const closed=operation.closed===true;
@@ -769,17 +887,7 @@ try {
     const settled=a=>closed ?
       a.status==="closed" && a.attentionReason==="finished" && !a.providerUnavailable &&
       !a.internal && Array.isArray(a.pendingPermissions) : a.status==="idle";
-    const effort=a=>a.effectiveThinkingOptionId??a.thinkingOptionId??null;
-    const same=a=>a?.id===id && a.provider===agent.provider && a.model===agent.model &&
-      a.persistence?.provider===agent.provider && a.persistence?.sessionId===sid &&
-      a.runtimeInfo?.provider===agent.provider && a.runtimeInfo?.sessionId===sid &&
-      a.runtimeInfo?.model===agent.model && a.workspaceId===agent.workspaceId &&
-      a.cwd===agent.cwd && a.title===agent.title && a.currentModeId===agent.currentModeId &&
-      a.updatedAt===agent.updatedAt && a.usageScopeKey===agent.usageScopeKey && effort(a)===effort(agent) &&
-      settled(a) && !a.archivedAt && !a.lastError && !a.activeTurn && !a.nextTurnPending &&
-      a.waitingOn===0 && a.pendingPermissions?.length===0 &&
-      (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0 &&
-      Object.entries(operation.labels).every(([k,v])=>a.labels?.[k]===v);
+    const same=a=>sameSeat(a,agent,sid,settled);
     if (page.projection!=="projected" || page.direction!==(prefix?"after":earlier?"before":"tail") ||
         [page.gap,page.staleCursor,page.reset,firstPage.hasOlder].some(v=>v!==false) ||
         page.error!==null || page.retirements?.length || head.window?.maxSeq!==head.entries.at(-1)?.seqEnd ||
@@ -801,8 +909,7 @@ try {
     if (rechecked) {
       const calls=segment.filter(e=>e.item.type==="tool_call");
       if (operation.reviewId || operation.commit || operation.through || operation.following ||
-          pluginHash(calls.map(e=>e.item))!==rechecked ||
-          calls.some((e,i)=>i && e.seqStart<=calls[i-1].seqEnd)) throw Error();
+          !sameRecheck(calls,rechecked)) throw Error();
     }
     const spans=[];
     for (const e of segment) {
@@ -990,6 +1097,7 @@ try {
           !fresh.hasNewer && !fresh.hasOlder && fresh.epoch===page.epoch &&
           fresh.activeSegmentStartSeq===page.activeSegmentStartSeq &&
           JSON.stringify(fresh.entries)===JSON.stringify(entries) &&
+          (!reuse || reuseBoundary(fresh,current)===anchor) &&
           current?.id===id && !current.archivedAt && !current.activeTurn &&
           !current.nextTurnPending && current.waitingOn===0 && current.pendingPermissions?.length===0 &&
           current.runtimeInfo?.sessionId===sid && current.persistence?.sessionId===sid &&

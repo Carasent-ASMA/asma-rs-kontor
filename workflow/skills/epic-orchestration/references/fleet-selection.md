@@ -112,7 +112,7 @@ of support, never to the permission tier.
 ### Dispatch a new routine assignment
 
 The placement owner can use the project's installed dispatch command for
-an admitted, vacant team slot in an isolated task workspace. The
+an admitted team slot in an isolated task workspace. The
 `direct_delivery.roles` map in `orchestration/tooling.yml` pairs enabled
 fleet bindings with their exact roles. Its `modes` map selects a supported
 permission mode by native provider. Without that configuration use the
@@ -120,6 +120,22 @@ project's existing placement procedure. Keep the same ownership, capacity,
 budget, role and checkout checks. Supply all contributor vendor exclusions
 for independent work. This command does not admit work, perform a formal
 review, take over a session or grant a provider change by itself.
+
+For ordinary supervised work from the placement owner outside a Paseo
+agent, dispatch can reuse the same idle seat. Both goals must qualify
+for supervision. The preceding assignment must have a verified terminal
+turn, an independent result and a retired watch. A failed independent
+check can lead to a correction. The selected account, model, effort,
+permission mode, role, checkout and placement must still match.
+
+Keep the physical session and its original labels. Reserve the next
+goal with fresh guidance, supervision and a unique message ID. Verify
+the previous turn again at release and check that the new input starts
+the next turn. On a lost acknowledgement observe the reserved operation.
+A busy session, another input or an unverified predecessor requires
+reconciliation. Never create a replacement to evade that check. Existing
+assignments without a recorded seat scope and separately bound formal
+reviews retain their original procedures.
 
 ```sh
 {{ project.cli.command }} fleet dispatch --binding-key KEY --host-file HOST \
