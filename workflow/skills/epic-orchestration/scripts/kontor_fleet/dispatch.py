@@ -916,6 +916,7 @@ def _supervise(
             _save(project, goal, state, "resuming")
 
             def confirm():
+                require(continuation.snapshot(place) == (recovery["checkout"], work), "Work changed.")
                 _release_guarded(project, goal, state, authorize)
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 

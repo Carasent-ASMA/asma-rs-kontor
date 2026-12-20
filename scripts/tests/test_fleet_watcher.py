@@ -406,6 +406,28 @@ def test_witnessed_checkpoint_revoked_after_reservation_never_sends(installed, w
     assert job.tick() == []
 
 
+@pytest.mark.parametrize("witnessed", ["HANDOFF", "CHECKPOINT"], indirect=True)
+def test_witnessed_checkpoint_rechecks_work_after_final_native_read(witnessed):
+    d = delivery.d
+    method = "native_switch" if "KONTOR_HANDOFF" in delivery.PROMPT else "native_resume"
+    original = getattr(d.continuation, method)
+
+    def check(*args, reserve=None):
+        if reserve is None:
+            return original(*args)
+        confirm = reserve()
+        witnessed.work = "another edit during the native read"
+        with pytest.raises(ValueError, match="Work changed"):
+            confirm()
+        return {"withheld": True}
+
+    with patch.object(d.continuation, method, check):
+        assert witnessed.deliver(supervise=True)["reason"] == "changed_before_send"
+    state = d._read_state(witnessed.project, delivery.GOAL, observe=True)
+    assert "checkpoint_proof" in state and not state["recovery"]["attempts"]
+    assert not witnessed.sent and "switch" not in witnessed.calls
+
+
 def test_witnessed_checkpoint_does_not_replay_an_uncertain_reservation(installed, witnessed):
     job, _ = installed
     state = lose_owner(witnessed, "resuming")
