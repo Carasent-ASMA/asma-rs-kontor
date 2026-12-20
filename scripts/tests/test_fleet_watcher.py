@@ -634,9 +634,9 @@ def test_only_the_issuing_watcher_waits_for_a_witnessed_switch(installed, witnes
         assert step["reason"] == "handoff" and attempt["provider"] == client.destination
         assert target["id"] == history[-1]["messageId"] and "accepted_id" not in step
         assert "admission" not in target
-        # A terminal event fourteen seconds after switching is too late for
-        # the ordinary resume window. Never extend a shorter remaining grant.
-        if seconds < 14:
+        # The switched turn can take longer than twenty seconds. Never
+        # extend a shorter remaining grant.
+        if seconds < 22:
             return {}
         if outcome == "revoked":
             (job.standing().folder / "DISABLED").touch()
@@ -676,7 +676,7 @@ def test_only_the_issuing_watcher_waits_for_a_witnessed_switch(installed, witnes
             wait.assert_not_called()
         else:
             wait.assert_called_once()
-            assert wait.call_args.args[-1] == min(20, remaining)
+            assert wait.call_args.args[-1] == min(30, remaining)
 
     state = d._read_state(client.project, delivery.GOAL, observe=True)
     assert len(client.sends) == len(client.agents) == 1 and not client.sent

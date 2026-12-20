@@ -760,7 +760,7 @@ def _supervise(
                 authorize()
                 # The destination starts a fresh provider session. Only the
                 # issuing watcher can spend the extended observation window.
-                window = reply.SWITCH_WAIT if "switch" in recovery["attempts"][-1] else 10
+                window = continuation.SWITCH_WAIT if "switch" in recovery["attempts"][-1] else 10
                 terminal = reply.wait(
                     state, attempt, labels, rows, min(window, _remaining(place, attempt)),
                     place=place, title=title,

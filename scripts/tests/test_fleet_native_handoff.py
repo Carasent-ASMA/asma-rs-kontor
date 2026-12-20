@@ -62,12 +62,14 @@ const data=()=>JSON.parse(fs.readFileSync("observed.json","utf8"));
 export const getSessionInfo=async()=>({sessionId:data().sid,cwd:"/work"});
 export const getSessionMessages=async()=>{
  fs.appendFileSync("provider-reads",".");
+ const first=fs.readFileSync("provider-reads","utf8")===".";
+ if (first && data().lag==="empty") return [];
  return [
-   {type:"user",session_id:data().sid,uuid:"native-message",
+   {type:"user",session_id:data().sid,uuid:!first && data().lag==="rotation"?"other":"native-message",
     message:{role:"user",content:data().blocks.map(text=>({type:"text",text}))}},
    {type:"assistant",session_id:data().sid,
     message:{role:"assistant",model:data().model,content:[{type:"text",text:"done"}]}}
- ].slice(0,data().inputOnly ? 1 : 2);
+ ].slice(0,data().inputOnly || (first && data().lag) ? 1 : 2);
 };
 """
 
@@ -371,6 +373,19 @@ class NativeResume(unittest.TestCase):
     os.environ.get("PASEO_HANDOFF_FORMATTER"), "needs the qualified Paseo formatter"
 )
 class NativeHandoff(unittest.TestCase):
+    def test_switch_transport_tracks_remaining_time_and_reserves_only_readback(self):
+        with (
+            patch.dict(os.environ, PASEO_HOST=""),
+            patch("time.time", return_value=100),
+            patch.object(d.continuation.subprocess, "run") as run,
+        ):
+            run.return_value.stdout = "{}"
+            for seconds, timeout in [(30, 35), (20, 25), (6, 11), (60, 35)]:
+                with self.subTest(seconds=seconds):
+                    operation = dict(step="terminal", switching=True, deadline=(100 + seconds) * 1000)
+                    d.continuation._native(dict(agent_id="id"), operation)
+                    self.assertEqual(run.call_args.kwargs["timeout"], timeout)
+
     def test_first_turn_not_settings_or_acknowledgement(self):
         self.exercise(False)
 
@@ -797,9 +812,25 @@ class NativeHandoff(unittest.TestCase):
           },
           async fetchAgentTimeline() {
             const doc=load();
-            if (!this.callback || this.done) return doc.page;
-            if (fs.readFileSync("provider-reads","utf8")) {
-              this.done=true;
+            if (!this.callback) return doc.page;
+            if (this.done) return this.done;
+            const reads=fs.readFileSync("provider-reads","utf8").length;
+            if (reads && doc.progress) {
+              const next=doc.running.entries.at(-1).seqEnd+1;
+              doc.running.entries.push({seqStart:next,seqEnd:next,provider:"claude",turnId:"next",
+                item:{type:"tool_call",callId:"read",name:"Read",status:"completed"}});
+              const tail=doc.page.entries.at(-1);
+              doc.page.entries.splice(-1,0,doc.running.entries.at(-1));
+              tail.seqStart++;tail.seqEnd++;
+              if (reads>1) {
+                this.done=doc.page;
+                setImmediate(()=>doc.events.forEach(this.callback));
+              }
+              return doc.running;
+            }
+            if (reads) {
+              if (doc.expanding) doc.running.entries.at(-1).seqEnd++;
+              this.done=doc.page;
               if (doc.drift) doc.running.agent.workspaceId="changed";
               if (doc.bound) doc.running.agent.runtimeInfo.sessionId=doc.agent.persistence.sessionId;
               if (doc.early) this.callback(doc.early);
@@ -843,8 +874,12 @@ class NativeHandoff(unittest.TestCase):
         )
         for case, subject, change in (
             ("verified", live, {}),
+            ("empty before progress", observed, dict(lag="empty")),
+            ("input before progress", observed, dict(lag="input")),
+            ("changed provider input ID", observed, dict(lag="rotation")),
             ("slow transcript", observed, dict(inputOnly=True)),
             ("input alone", observed, dict(inputOnly=True)),
+            ("same growing tool", observed, dict(inputOnly=True)),
             ("wrong input", observed, dict(inputOnly=True, blocks=observed["blocks"][::-1])),
             ("rotation before arming", thread["payload"]["event"], dict(sessionId="other")),
             ("rotation while armed", thread["payload"]["event"], dict(sessionId="other")),
@@ -866,9 +901,18 @@ class NativeHandoff(unittest.TestCase):
                     bound=case in ("slow transcript", "wrong input"),
                     early=thread if case == "rotation before arming" else None,
                     events=[event] if case == "rotation before arming" else [thread, event],
-                    queue=[], drift=case == "changed after SDK")))
+                    expanding=case == "same growing tool",
+                    queue=[], progress="lag" in observed, drift=case == "changed after SDK")))
                 history = [row["item"] for row in running["entries"]]
                 terminal = d.reply.wait(state, target, labels, history, 2, place=place, title="Task")
+                if "lag" in observed:
+                    self.assertEqual(reads.read_text(), "..")
+                    if observed["lag"] == "rotation":
+                        self.assertFalse(terminal)
+                    else:
+                        self.assertTrue(terminal)
+                        self.assertEqual(terminal["destination"]["turn"], d._sha("native-message"))
+                    continue
                 self.assertLessEqual(len(reads.read_text()), 1)
                 if case == "slow transcript":
                     self.assertTrue(terminal)

@@ -2812,16 +2812,19 @@ turn, history and checkout again. An uncertain send stays reserved. A
 checkpoint never counts as a result.
 
 The issuing watcher listens once while the reserved turn is running.
-It waits up to ten seconds for a resume or twenty seconds for a native
+It waits up to ten seconds for a resume or thirty seconds for a native
 provider switch, within the assignment deadline. During a switch the
 watcher listens to the running turn before checking the completed reply
 for admission. It can wait for the destination session ID throughout
 that same window while the turn, reserved input and project labels
 remain visible on one subscription. When Claude reports activity before
-its runtime session ID, the watcher can check the saved ID once against
-Claude's own first turn. It verifies the workspace, model, original handoff
-and an answer or tool action, then checks that the same turn is still
-running. The completed turn must have matching runtime and saved IDs
+its runtime session ID, the watcher can check the saved ID against
+Claude's own first turn. If that transcript is incomplete, only a later
+action on the same running turn permits another read within the same
+window. Any observed input ID must stay unchanged. The watcher verifies
+the workspace, model, original handoff and an answer or tool action,
+then checks that the same turn is still running. The completed turn
+must have matching runtime and saved IDs
 and the same independently verified first turn. Changed identities
 invalidate the observation. Later scans never wait or resend. The watcher must
 still confirm admission and match the terminal event to the completed turn
