@@ -278,7 +278,7 @@ class OwnerNotice(unittest.TestCase):
         self.assertFalse(self.native().get("observed"))
         self.assertFalse(self.requests.exists())
 
-    def test_unreleased_notice_timeouts_stop_the_bridge_before_retry(self):
+    def test_unreleased_notice_timeouts_stop_the_bridge_and_return_to_owner(self):
         from unittest.mock import patch
 
         # Delay one native scan on either side of confirm(), never a live host.
@@ -306,7 +306,7 @@ class OwnerNotice(unittest.TestCase):
                 continuation.socket, "socketpair", return_value=(control, gate)
             ):
                 reserve = (lambda: stall) if late else stall
-                self.assertEqual(self.native(reserve), {"withheld": True})
+                self.assertEqual(self.native(reserve), {"scan_timeout": True})
             (self.cli / "scanning").unlink()
             self.assertFalse(self.requests.exists())
         self.write()

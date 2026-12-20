@@ -1291,6 +1291,11 @@ def _dispatch(
     ]
     state = _read_state(project, goal, observe)
     require("supersession_intent" not in state, "Review is undergoing owner reconciliation.")
+    if state.get("review_paused"):
+        require(
+            observe or (orphan is not None and not supervise),
+            "Paused review permits receipt reconciliation only.",
+        )
     # The original caller alone can reconcile a crashed child. An observer
     # can recompute the scope from the public digest but cannot authorize it.
     if initiator is not None:

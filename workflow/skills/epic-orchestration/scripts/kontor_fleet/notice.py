@@ -165,6 +165,10 @@ def reconcile(project, goal, state, request, verify, resolve):
         return "review_owner_pull"
     if state.get("review_notice") != intent:
         raise ValueError("No reserved owner notice.")
+    if result == {"scan_timeout": True}:
+        authorize()
+        _save(project, goal, state, dict(event=event, status="pull_only"))
+        return "review_owner_pull"
     if result == {"withheld": True}:
         # The bridge proved the call never took place. No inference from a timeout.
         _save(project, goal, state, None)

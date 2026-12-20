@@ -99,13 +99,17 @@ class Checkpoint:
             review = self.helper.read_direct_review(root, state)
         return state, digest, review
 
+    def _rollover(self, state):
+        full = len(state["events"]) >= self.helper.MAX_EVENTS
+        if full and "journal" not in state:
+            raise ValueError("Checkpoint requires its qualified journal migration.")
+        return full
+
     def _commit(self, verify, snapshot, assignment, kind, link, body, *args):
         """Stage a canonical capture under lock, then use the owner's normal CAS."""
         state, digest, _ = snapshot
         t = self.helper
-        rollover = len(state["events"]) >= t.MAX_EVENTS
-        if rollover and "journal" not in state:
-            raise ValueError("Checkpoint requires its qualified journal migration.")
+        rollover = self._rollover(state)
         raw = t.encoded(body, t.MAX_SOURCE_BYTES)
         key = t.hash_text(link)
         name = f"direct-review-{kind}-{key}.json"
@@ -296,6 +300,8 @@ class Checkpoint:
                     evidence_sha256=evidence,
                 )
                 t.verify_reconciliation(current.record, capture)
+                self._rollover(checkpoint)
+                raw = t.encoded(capture, t.MAX_SOURCE_BYTES)
                 intent = reply._canonical(capture)
                 verify()
                 with t.locked(str(self.folder)) as root:
@@ -308,7 +314,7 @@ class Checkpoint:
                     except FileNotFoundError:
                         pass
                     else:
-                        if prior != t.encoded(capture, t.MAX_SOURCE_BYTES):
+                        if prior != raw:
                             raise ValueError("Another reconciliation is pending.")
                     # Fence the attempt before touching the owner's journal. A crash
                     # can then only resume the same reconciliation, never delivery.
@@ -408,6 +414,89 @@ class Checkpoint:
                 delivery_effects_allowed=False,
             )
 
+    def cancel_supersession(self, project, goal):
+        """Abandon an unissued reconciliation without permitting further delivery.
+
+        The former token or evidence may no longer be usable. Require fresh
+        permission scoped to that exact intent and affirmative proof that the
+        original review has no staged or committed replacement.
+        """
+        with supervision.owner(project, goal) as acquired:
+            if not acquired:
+                raise ValueError("The original review is still supervised.")
+            state = dispatch._read_state(project, goal, observe=True)
+            binding = state["review_binding"]
+            prior = state.get("cancelled_supersession", {})
+            intent = guidance._sha(state.get("supersession_intent", prior.get("intent")))
+            if (
+                not state.get("review_required")
+                or reply._canonical(self.owner) != binding["owner_sha256"]
+                or "review_supersession" in state
+                or "review_disposition" in state
+            ):
+                raise ValueError("No unresolved attempt for this owner.")
+            check = self._guard(
+                "cancel_supersession",
+                dict(
+                    project=project,
+                    goal_id=goal,
+                    scope=state["scope"],
+                    assignment_id=state["attempts"][-1]["assignment_id"],
+                    review=binding,
+                    intent=intent,
+                ),
+            )
+            t = self.helper
+            key = binding["assignment_sha256"]
+            if not callable(getattr(t, "no_pending_capture", None)):
+                raise ValueError("The owner helper does not support review supersession.")
+            # No owner inspect here. It can finish a pending publication.
+            with t.locked(str(self.folder)) as root:
+                current, _ = self._state(root)
+                review = t.read_direct_review(root, current)
+                assignment = review.record["assignment"]
+                if (
+                    current["epic"] != binding["epic"]
+                    or review.phase not in ("awaiting_association", "waiting")
+                    or assignment["owner"] != self.owner
+                    or reply._canonical(assignment) != key
+                ):
+                    raise ValueError("Owner review changed.")
+                t.no_pending_capture(root, review.record)
+                try:
+                    t.read_at(root, f"direct-review-reconciliation-{key}.json", t.MAX_SOURCE_BYTES)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError("A staged reconciliation still needs its owner.")
+                token = check()
+                if "supersession_intent" not in state:
+                    return dict(recorded=False, delivery_effects_allowed=False)
+                with guidance._history(project, wait=False) as db:
+                    new = dict(
+                        state,
+                        revision=state["revision"] + 1,
+                        review_paused=True,
+                        cancelled_supersession=dict(intent=intent, authority_sha256=token),
+                    )
+                    del new["supersession_intent"]
+                    row = db.execute(
+                        "UPDATE dispatch SET revision=?,body=? WHERE goal=? AND revision=? AND body=? "
+                        "AND EXISTS (SELECT 1 FROM slots WHERE goal=? AND slot=?)",
+                        (
+                            new["revision"],
+                            json.dumps(new, sort_keys=True),
+                            goal,
+                            state["revision"],
+                            json.dumps(state, sort_keys=True),
+                            goal,
+                            state["slot"],
+                        ),
+                    )
+                    if row.rowcount != 1:
+                        raise ValueError("Review changed during cancellation.")
+            return dict(recorded=True, delivery_effects_allowed=False)
+
     def confirm_retired(self, project, goal):
         """Reconcile a decision already in owner custody using separate authority.
 
@@ -496,8 +585,8 @@ class Checkpoint:
         goal = matches[0][0]
         state = dispatch._read_state(project, goal, observe=True)
         if (
-            not state.get("notice_required")
-            or not state.get("review_notify")
+            not state.get("review_required")
+            or (by_event and (not state.get("notice_required") or not state.get("review_notify")))
             or not state.get("reply_proof")
         ):
             raise ValueError("No sealed review for the original owner.")
@@ -513,6 +602,22 @@ class Checkpoint:
 
     def receive(self, project, goal, *, watch_grant):
         """Receive once as the original owner, or reconcile a decision already recorded."""
+        return self._receive(project, goal, watch_grant, None)
+
+    def receive_retired(self, project, goal, *, read_result):
+        """Receive an acknowledged return from authenticated owner custody after withdrawal.
+
+        This permission is independent of the former watch. No runtime lookup,
+        decision, delivery or renewal is permitted through this operation.
+        """
+        if not callable(read_result):
+            raise ValueError("The original return requires an authenticated reader.")
+        with supervision.owner(project, goal) as acquired:
+            if not acquired:
+                raise ValueError("The original review is still supervised.")
+            return self._receive(project, goal, None, read_result)
+
+    def _receive(self, project, goal, watch_grant, archived):
         state = dispatch._read_state(project, goal, observe=True)
         if (
             not state.get("review_required")
@@ -526,19 +631,30 @@ class Checkpoint:
         assignment_id = proof["assignment_id"]
         if reply._canonical(self.owner) != binding["owner_sha256"]:
             raise ValueError("Not the original owner.")
-        check = self._guard(
-            "receive",
-            dict(
-                project=project,
-                goal_id=goal,
-                scope=scope,
-                assignment_id=assignment_id,
-                review=binding,
-            ),
+        ref = dict(
+            project=project, goal_id=goal, scope=scope, assignment_id=assignment_id, review=binding
         )
+        if archived is not None:
+            ref.update(
+                response_sha256=guidance._sha(state.get("review_send_sha256")),
+                reply_sha256=guidance._sha(proof["return_readback_sha256"]),
+                result_sha256=guidance._sha(proof["result_sha256"]),
+            )
+        check = self._guard("receive_retired" if archived is not None else "receive", ref)
 
         def verify():
             check()
+            if archived is not None:
+                with guidance._history(project, wait=False) as db:
+                    row = db.execute(
+                        "SELECT revision,body FROM dispatch JOIN slots USING(goal) "
+                        "WHERE goal=? AND slot=? AND NOT EXISTS "
+                        "(SELECT 1 FROM supervised WHERE goal=?)",
+                        (goal, state["slot"], goal),
+                    ).fetchone()
+                    if not row or row[0] != state["revision"] or json.loads(row[1]) != state:
+                        raise ValueError("Expected the unchanged withdrawn review.")
+                return
             request = reply._registration(project, goal, state["recovery"]["watch"])
             pin = Path(request["config"])
             if (
@@ -550,6 +666,8 @@ class Checkpoint:
 
         t = self.helper
         confirmed = "review_disposition" in state
+        if archived is not None and confirmed:
+            raise ValueError("Use the existing decision.")
         if confirmed:
             # Retired watches cannot authorize a fresh receipt or checkpoint write.
             # Only read back a disposition that both sides already recorded.
@@ -567,6 +685,8 @@ class Checkpoint:
             or review.phase == "disposed"
             or reply._canonical(assignment) != binding["assignment_sha256"]
         ):
+            if archived is not None:
+                raise ValueError("Only the original pending assignment can receive a return.")
             # A successor may own the current pointer. Resolve only the historical
             # operation through the original owner's immutable claims.
             validate = check if confirmed else verify
@@ -586,9 +706,19 @@ class Checkpoint:
             result = reply.confirm_disposition(project, goal, scope, assignment_id, start, read)
             return dict(phase="disposed", **result)
         if review.phase in {"awaiting_association", "waiting"}:
-            reply.recover_ack(project, goal, state, verify)
-            start = reply.review_start(project, goal, scope, assignment_id)
+            if archived is None:
+                reply.recover_ack(project, goal, state, verify)
+                start = reply.review_start(project, goal, scope, assignment_id)
+            else:
+                start = reply._start(state, proof)
             link = reply._canonical(start)
+            if archived is not None:
+                reply._retained(state, goal, scope, assignment_id, start, link)
+                verify()
+                returned = reply._packet(proof, link, archived())
+                verify()
+                # Check the owner's bound before committing even the association.
+                t.encoded(returned, t.MAX_SOURCE_BYTES)
             if review.phase == "awaiting_association":
                 snapshot = self._commit(
                     verify,
@@ -607,9 +737,10 @@ class Checkpoint:
                 or review.record["assignment"] != assignment
             ):
                 raise ValueError("Owner did not commit the original association.")
-            returned = reply.review_return(
-                project, goal, scope, assignment_id, start, link, check_authority=verify
-            )
+            if archived is None:
+                returned = reply.review_return(
+                    project, goal, scope, assignment_id, start, link, check_authority=verify
+                )
             evidence = reply._canonical(returned)
             receipt = t.review_receipt(assignment, link, evidence, returned)
             _, _, review = self._commit(

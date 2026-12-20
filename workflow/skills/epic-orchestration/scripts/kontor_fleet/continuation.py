@@ -966,6 +966,12 @@ def _issue(cli, command, operation, reserve):
                 child.wait(timeout=25)
                 if reply == b"-" and not notice:
                     return {"withheld": True}
+            except TimeoutError:
+                if not unreleased_notice:
+                    raise
+                # The verified stop below is required. A slow read cannot cause
+                # a new reserve and release cycle on each supervision tick.
+                return {"scan_timeout": True}
             except Exception:
                 if not unreleased_notice:
                     raise

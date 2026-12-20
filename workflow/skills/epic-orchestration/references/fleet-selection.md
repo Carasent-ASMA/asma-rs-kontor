@@ -243,7 +243,8 @@ it. A different input, session or continuation cannot inherit the verdict.
 An authorized host can use `review.Checkpoint` with the installed
 checkpoint helper, private checkpoint directory, authenticated owner
 and a verifier. The verifier must check the requested action (`bind`,
-`notify`, `receive`, `confirm_retired` or `supersede`), current owner,
+`notify`, `receive`, `receive_retired`, `confirm_retired`, `supersede` or
+`cancel_supersession`), current owner,
 project and exact assignment. Refuse unknown actions. No action
 automatically authorizes another.
 It returns a stable authorization digest or refuses. Never select a helper
@@ -259,8 +260,9 @@ notice. An unloaded session is eligible only if Paseo reports it finished,
 unarchived and bound to the same persisted session. A busy owner waits.
 After an ambiguous send, reconcile the reserved message with the native
 timeline. Only proof that the call did not occur releases the reservation.
-When the stable history exceeds the 32-page verification window, stop
-scanning it and defer to the owner's checkpoint. Preserve uncertainty
+If the stable history exceeds the 32-page verification window or a
+reserved scan times out before release and the client demonstrably stops,
+defer to the owner's checkpoint without further scans. Preserve uncertainty
 about any outstanding notice.
 
 The owner can run `checkpoint.receive_notice(project, event, watch_grant=...)`
@@ -294,7 +296,16 @@ The deadline limits new sends. Under the original live grant, the watcher
 can retain an independently committed late reply for a bound review.
 Interrupting the local caller suppresses automatic owner notices and
 leaves receipt reconciliation available. Withdrawing the registration
-stops observation. If the owner already recorded a decision, only the
+stops observation. If withdrawal preceded receipt of a sealed, acknowledged
+answer, the authorized owner can call
+`checkpoint.receive_retired(project, goal, read_result=...)` under a new
+permission for this exact owner, operation, assignment and answer. Supply
+an authenticated reader of the original result. Its body must match the
+preserved digest before the owner records the association. If the source
+is unavailable, keep the evidence and hold. This operation cannot reopen
+the watch, contact a provider or make a decision.
+
+If the owner already recorded a decision, only the
 separately authorized `checkpoint.confirm_retired(project, goal)` can
 reconcile its preserved audit after withdrawal. It cannot recover a new
 reply, decide a review or restore a watch.
@@ -307,6 +318,12 @@ to be received. The trusted verifier checks the exact request and returns
 a stable evidence digest. Preserve the full evidence privately. On any
 uncertainty, retain the hold. The helper must reject pending captures and
 received verdicts. Restore the same authorized operation after a crash.
+If an intent became unusable before any owner publication was staged,
+`checkpoint.cancel_supersession(project, goal)` requires separate current
+permission for that intent. Recheck that the original generation is still
+pending and no capture exists. Keep delivery paused and the checkout
+reserved for observation and owner reconciliation. A staged or committed
+operation must be reconciled with the owner and cannot be cancelled here.
 
 Record the non-verdict receipt as `evidence.review_supersession_sha256`
 in an independent adverse or inconclusive outcome for the original attempt.

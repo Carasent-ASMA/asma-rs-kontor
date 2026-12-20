@@ -22,6 +22,7 @@ class Supersede(fixture.ReviewFixture):
             owner=self.owner,
             epic=self.binding["epic"],
             status="active",
+            events={},
             bindings=dict(plan="plan", profile="p"),
         )
         self.record = SimpleNamespace(
@@ -49,6 +50,7 @@ class Supersede(fixture.ReviewFixture):
             verify_reconciliation=lambda *_: None,
             no_pending_capture=lambda *_: None,
             MAX_SOURCE_BYTES=100000,
+            MAX_EVENTS=2,
             encoded=lambda body, size: json.dumps(body, sort_keys=True).encode(),
             read_at=lambda *_: (_ for _ in ()).throw(FileNotFoundError()),
         )
@@ -163,6 +165,53 @@ class Supersede(fixture.ReviewFixture):
             self.close()
         self.assertFalse(self.captures)
         self.assertTrue(watcher.pending(self.project))
+
+    def test_full_unqualified_journal_cannot_leak_a_fence(self):
+        self.current["events"] = {"one": "a", "two": "b"}
+        with self.assertRaisesRegex(ValueError, "journal migration"):
+            self.close()
+        self.assertEqual(self.seat.state(), self.state)
+        self.assertFalse(self.captures)
+
+    def test_prepublication_intent_requires_exact_scope_and_fresh_permission_to_cancel(self):
+        with (
+            patch.object(review.Checkpoint, "_run", return_value={"digest": "current"}),
+            patch.object(review.Checkpoint, "_commit", side_effect=SystemExit),
+            self.assertRaises(SystemExit),
+        ):
+            self.cp.supersede(self.project, self.goal, verify_worker=lambda _: self.stopped)
+        saved = self.seat.state()
+
+        def permission(action, ref):
+            self.assertEqual(action, "cancel_supersession")
+            self.assertEqual(ref["intent"], saved["supersession_intent"])
+            return d._sha("current owner authorization")
+
+        cp = review.Checkpoint(self.cp.helper, self.cp.folder, self.owner, permission)
+
+        def cancel():
+            return cp.cancel_supersession(self.project, self.goal)
+
+        with patch.object(review.Checkpoint, "_run", return_value={"digest": "current"}):
+            with (
+                patch.object(cp.helper, "read_at", return_value=b"staged"),
+                self.assertRaises(ValueError),
+            ):
+                cancel()
+            self.record.phase = "superseded"
+            with self.assertRaises(ValueError):
+                cancel()
+            self.assertEqual(self.seat.state(), saved)
+            self.record.phase = "awaiting_association"
+            self.assertTrue(cancel()["recorded"])
+            self.assertFalse(cancel()["recorded"])
+        updated = self.seat.state()
+        self.assertNotIn("supersession_intent", updated)
+        self.assertTrue(updated["review_paused"])
+        self.assertNotIn("review_supersession", updated)
+        self.assertNotIn("review_disposition", updated)
+        self.assertTrue(self.close()["recorded"])
+        self.assertEqual(self.seat.owner.sends, [PROMPT])
 
     def test_crash_after_owner_record_reconciles_exact_history_only(self):
         with (

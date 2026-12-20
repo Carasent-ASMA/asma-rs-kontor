@@ -116,6 +116,74 @@ class OwnerNotice(fixture.ReviewFixture):
         with self.assertRaises(ValueError):
             retry()
 
+    def test_withdrawn_before_receipt_uses_the_original_verified_archive(self):
+        audit = self.disposition(self.receive())
+        review_state = SimpleNamespace(
+            phase="awaiting_association", record=dict(assignment=self.binding)
+        )
+        cp = self.checkpoint(review_state, audit)
+        calls = []
+        actions = []
+
+        def permit(purpose, query):
+            actions.append(purpose)
+            self.assertEqual(query["assignment_id"], self.identity)
+            self.assertEqual(query["review"]["assignment_sha256"], self.hash(self.binding))
+            return self.token
+
+        cp = review.Checkpoint(cp.helper, cp.folder, cp.owner, permit)
+        cp.helper.review_receipt = lambda *args: audit["receipt_sha256"]
+        cp.helper.encoded = lambda *_: b"checked"
+        cp.helper.MAX_SOURCE_BYTES = 100000
+
+        def settle(check, snap, assignment, kind, key, data, *args):
+            check()
+            calls.append(kind)
+            if kind == "start":
+                self.assertEqual(data, self.start)
+                review_state.phase = "waiting"
+                review_state.record["association"] = self.association
+            else:
+                self.assertEqual(data, self.archived)
+                review_state.phase = "received"
+                review_state.handoff = data
+                review_state.record["evidence"] = self.hash(data)
+                review_state.receipt = audit["receipt_sha256"]
+            return snap
+
+        def recover(source=lambda: fixture.ANSWER):
+            return cp.receive_retired(self.project, self.goal, read_result=source)
+
+        with (
+            patch.object(review.Checkpoint, "_run", return_value={"digest": "revision"}),
+            patch.object(review.Checkpoint, "_commit", side_effect=settle),
+            patch.object(
+                d, "_dispatch", side_effect=AssertionError("no supervisor or provider access")
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                recover()
+            supervision.retire(self.project, self.goal)
+            with self.assertRaises(ValueError):
+                recover(lambda: "a different answer")
+            self.assertFalse(calls)
+            with supervision.owner(self.project, self.goal) as held:
+                self.assertTrue(held)
+                with self.assertRaises(ValueError):
+                    recover()
+            self.assertTrue(self.outcome())
+            first = recover()
+            self.assertEqual(first, recover(self.fail))
+            self.assertEqual(first["receipt_sha256"], audit["receipt_sha256"])
+            self.assertFalse(first["delivery_effects_allowed"])
+            self.assertEqual(calls, ["start", "return"])
+            self.assertEqual(set(actions), {"receive_retired"})
+            self.assertNotIn("review_disposition", self.seat.state())
+            self.assertFalse(watcher.pending(self.project))
+            review_state.phase = "disposed"
+            self.assertTrue(cp.confirm_retired(self.project, self.goal)["recorded"])
+        self.assertEqual(self.seat.owner.sends, [PROMPT])
+
     def test_withdrawal_requires_distinct_authority_for_an_archived_decision(self):
         audit = self.disposition(self.receive())
         cp = self.checkpoint(
@@ -311,6 +379,21 @@ class OwnerNotice(fixture.ReviewFixture):
         self.assertEqual(self.sweep(), [])
         self.assertFalse(self.effects)
 
+    def test_stopped_scan_after_reservation_defers_to_owner_without_rescanning(self):
+        def slow(attempt, operation=None, *, reserve=None):
+            if operation and operation.get("step") == "owner-notice":
+                reserve()
+                return dict(scan_timeout=True)
+            return self.bridge(attempt, operation, reserve=reserve)
+
+        self.transport = slow
+        self.assertEqual(self.sweep(), ["review_owner_pull"])
+        before = self.seat.state()
+        self.assertEqual(before["review_notice"]["status"], "pull_only")
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual(self.seat.state(), before)
+        self.assertFalse(self.effects)
+
     def test_history_cap_defers_to_owner_without_rescanning(self):
         original = self.transport
 
@@ -405,6 +488,14 @@ class OwnerNotice(fixture.ReviewFixture):
 
 
 class EarlierRegistration(fixture.ReviewFixture):
+    def test_unnotified_owner_resolves_the_original_assignment_without_a_send(self):
+        self.observe()
+        cp = review.Checkpoint(None, None, self.binding["owner"], self.fail)
+        with patch.object(review.Checkpoint, "receive") as receive:
+            cp.receive_assignment(self.project, self.hash(self.binding), watch_grant=self.fail)
+            receive.assert_called_once_with(self.project, self.goal, watch_grant=self.fail)
+        self.assertNotIn("review_notice", self.seat.state())
+
     def test_original_registration_cannot_acquire_a_notice(self):
         self.observe()
         self.assertTrue(self.outcome())
