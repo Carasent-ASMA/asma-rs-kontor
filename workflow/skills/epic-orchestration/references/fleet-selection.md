@@ -195,9 +195,11 @@ final assistant row. An idle status, an attached footer or a generic
 `send` completion alone is insufficient. A restarted foreground owner can
 reattach while that turn is running. A watcher that just issued the
 continuation may also listen once for that reserved input. The window
-is at most ten seconds for a resume and twenty for a provider switch,
+is at most ten seconds for a resume and thirty for a provider switch,
 within the existing deadline. A destination may bind its session ID
-late. Verify the same running turn before accepting the event. Passive
+late. After an incomplete first transcript, only new activity on that
+turn warrants another read. Keep the observed input ID and verify
+the same running turn before accepting the event. Passive
 scans never subscribe. A compatible adapter can commit the completion
 digest with the saved terminal metrics. A registered observer may recover
 a missed event from that record. Check the original session, payload,

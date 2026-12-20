@@ -9,10 +9,14 @@ import re
 import socket
 import stat
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
 from . import direct, guidance
+
+# Only the issuing watcher can observe a fresh provider for this long.
+SWITCH_WAIT = 30
 
 
 def snapshot(place: dict) -> tuple[str, str]:
@@ -424,8 +428,8 @@ try {
       // binds a session. Keep one subscription. Only missing information may
       // settle, never a conflicting identity or an event before arming.
       const start=Date.now();
-      if (!Number.isSafeInteger(deadline) || deadline-start>(switching?20000:10000)) throw Error();
-      let anchor,destination,pendingTurn,prefix;
+      if (!Number.isSafeInteger(deadline) || deadline-start>(switching?switchWaitMs:10000)) throw Error();
+      let anchor,destination,pendingTurn,prefix,readThrough=0;
       function snapshot(page,running) {
         const a=page.agent, user=page.entries.findLast(r=>r.item.type==="user_message");
         const turn=user?.turnId;
@@ -459,10 +463,13 @@ try {
         if (!running || !switching || Date.now()>=deadline) throw Error();
         // Some Claude adapters publish persistence before their runtime cache
         // catches up. A saved ID alone is never a live identity.
-        if (routed && live.sessionId==null && provider==="claude" && operation.handoff &&
-            page.entries.some(e=>e.turnId===turn && e.provider===provider && !e.rejected &&
-              e.seqStart>user.seqEnd && ["tool_call","assistant_message"].includes(e.item.type)))
-          return {a,user,turn,verify:true};
+        if (routed && live.sessionId==null && provider==="claude" && operation.handoff) {
+          const action=page.entries.findLast(e=>e.turnId===turn && e.provider===provider && !e.rejected &&
+            e.seqStart>user.seqEnd && ["tool_call","assistant_message"].includes(e.item.type));
+          // An update to one projected tool may extend its end sequence.
+          if (action && Number.isSafeInteger(action.seqStart) && Number.isSafeInteger(action.seqEnd) &&
+              action.seqEnd>=action.seqStart) return {a,user,turn,verify:action.seqStart};
+        }
       }
       let before,bound;
       while (!bound) {
@@ -471,21 +478,23 @@ try {
         before=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",
           timeout:Math.min(5000,ms)});
         bound=snapshot(before,true);
-        if (bound?.verify && !prefix) {
-          // Read only the one enrolled destination, once. The same input must
-          // still be running after the read, with no intervening event.
-          prefix=pluginHash(before.entries.slice(0,before.entries.indexOf(bound.user)+1));
-          ({destination,pendingTurn}=await switchHandoff(operation.handoff,before,bound.a,sid,bound.user,
-                                                       {running:true}));
+        if (prefix && (!bound ||
+            prefix!==pluginHash(before.entries.slice(0,before.entries.indexOf(bound.user)+1)))) throw Error();
+        if (bound?.verify && !destination) {
+          // An SDK transcript may lag the projected tool. Recheck only on
+          // new activity in this turn. Never replace an observed input UUID.
+          if (bound.verify>readThrough) {
+            readThrough=bound.verify;
+            prefix??=pluginHash(before.entries.slice(0,before.entries.indexOf(bound.user)+1));
+            const next=await switchHandoff(operation.handoff,before,bound.a,sid,bound.user,{running:true});
+            if (pendingTurn && pendingTurn!==(next.pendingTurn??next.destination?.turn)) throw Error();
+            pendingTurn??=next.pendingTurn;
+            destination=next.destination;
+          }
+          // Always confirm the same running input after a successful read.
           bound=undefined;
-          continue;
+          if (destination) continue;
         }
-        if (destination && !bound) throw Error();
-        if (prefix && bound &&
-            prefix!==pluginHash(before.entries.slice(0,before.entries.indexOf(bound.user)+1))) throw Error();
-        // An unfinished transcript cannot arm us. Keep waiting for the
-        // original pair of IDs without issuing another provider read.
-        if (bound?.verify && !destination) bound=undefined;
         if (bound) break;
         await new Promise(r=>setTimeout(r,Math.min(250,deadline-Date.now())));
       }
@@ -1093,7 +1102,8 @@ def _issue(cli, command, operation, reserve):
 
 
 def _script(operation):
-    return "const operation=" + json.dumps(operation, allow_nan=False) + ";\n" + _PROVIDER_READ + _READ
+    header = "const operation=" + json.dumps(operation, allow_nan=False) + ";\n"
+    return header + f"const switchWaitMs={SWITCH_WAIT * 1000};\n" + _PROVIDER_READ + _READ
 
 
 def _native(attempt, operation=None, *, reserve=None):
@@ -1105,6 +1115,11 @@ def _native(attempt, operation=None, *, reserve=None):
     try:
         if reserve is not None:
             return _issue(cli, command, operation, reserve)
+        timeout = 25
+        if operation and operation.get("step") == "terminal" and operation.get("switching"):
+            # The extra five seconds only cover final readback and release.
+            remaining = operation["deadline"] / 1000 - time.time()
+            timeout = min(SWITCH_WAIT, max(0, remaining)) + 5
         raw = subprocess.run(
             command,
             cwd=cli,
@@ -1112,7 +1127,7 @@ def _native(attempt, operation=None, *, reserve=None):
             text=True,
             capture_output=True,
             check=True,
-            timeout=25,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         raise ValueError("Native queue or provider session unavailable.") from None
