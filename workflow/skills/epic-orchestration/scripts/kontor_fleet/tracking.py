@@ -147,6 +147,7 @@ class Tracker:
     branch: str
     config_path: str = "config"
     enrollment: Callable[[], dict] | None = None
+    before_select: Callable[[Path], None] | None = None
 
     def bound_profile(self, root: Path) -> dict[str, str]:
         """Recheck project enrollment inside the selector lock and on watched effects."""
@@ -265,6 +266,10 @@ class Tracker:
         dest = self._snapshot(repo, tip, root, profile["project"])
         if self._tip(repo) != tip or _origin(repo) != profile["origin"]:
             raise SelectionError("upstream moved during selection")
+        # Only the final, verified directory may be used for admission.
+        # An earlier temporary snapshot can still be discarded or renamed.
+        if self.before_select is not None:
+            self.before_select(dest)
         if fetch:
             profile["checked"] = str(time.time())
         profile["revision"] = tip
