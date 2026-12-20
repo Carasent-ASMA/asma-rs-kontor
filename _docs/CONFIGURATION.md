@@ -2817,8 +2817,13 @@ provider switch, within the assignment deadline. During a switch the
 watcher listens to the running turn before checking the completed reply
 for admission. It can wait for the destination session ID throughout
 that same window while the turn, reserved input and project labels
-remain visible on one subscription. Changed identities invalidate the
-observation. Later scans never wait or resend. The watcher must
+remain visible on one subscription. When Claude reports activity before
+its runtime session ID, the watcher can check the saved ID once against
+Claude's own first turn. It verifies the workspace, model, original handoff
+and an answer or tool action, then checks that the same turn is still
+running. The completed turn must have matching runtime and saved IDs
+and the same independently verified first turn. Changed identities
+invalidate the observation. Later scans never wait or resend. The watcher must
 still confirm admission and match the terminal event to the completed turn
 before recording a reply. A later scan needs durable native completion
 evidence for a missed finish. On hosts without that capability,

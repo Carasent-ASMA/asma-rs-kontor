@@ -310,6 +310,20 @@ class NativeReply(unittest.TestCase):
                     )
 
                 self.assertEqual(observe()["input_id"], "follow")
+                destination = dict(session=d._sha("provider-session"), turn=d._sha("first-action"))
+                admission["destination"] = destination
+                with patch.dict(terminal, pendingTurn=destination["turn"]):
+                    if kind == "switch":
+                        self.assertEqual(observe()["input_id"], "follow")
+                        terminal["pendingTurn"] = d._sha("different-input")
+                    with self.assertRaisesRegex(ValueError, "Destination changed"):
+                        observe()
+                with patch.dict(terminal, destination=destination):
+                    if kind == "switch":
+                        self.assertEqual(observe()["input_id"], "follow")
+                        admission["destination"] = dict(destination, turn=d._sha("other-action"))
+                    with self.assertRaisesRegex(ValueError, "Destination changed"):
+                        observe()
                 for key, value in (
                     ("first", first + 1),
                     ("turn", d._sha("work-turn")),

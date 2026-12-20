@@ -542,7 +542,7 @@ def test_watcher_can_witness_its_own_running_continuation_once(installed, witnes
             result["turn"] = d._sha("resumed-turn")
         return result
 
-    def finish(state, attempt, labels, history, seconds):
+    def finish(state, attempt, labels, history, seconds, *, place, title):
         assert 0 < seconds <= 10
         step = state["recovery"]["attempts"][-1]
         if outcome in ("late", "missing"):
@@ -627,8 +627,9 @@ def test_only_the_issuing_watcher_waits_for_a_witnessed_switch(installed, witnes
             result["mode"] = attempt["mode"]
         return result
 
-    def finish(state, attempt, labels, history, seconds):
+    def finish(state, attempt, labels, history, seconds, *, place, title):
         (step,) = state["recovery"]["attempts"]
+        assert place["cwd"] == client.a["info"]["Cwd"] and title == delivery.TITLE
         target = step["switch"]
         assert step["reason"] == "handoff" and attempt["provider"] == client.destination
         assert target["id"] == history[-1]["messageId"] and "accepted_id" not in step

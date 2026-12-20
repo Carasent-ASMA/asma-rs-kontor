@@ -40,7 +40,7 @@ def _route(attempt):
     return guidance._hash([attempt[k] for k in fields])
 
 
-def wait(state, attempt, labels, rows, seconds):
+def wait(state, attempt, labels, rows, seconds, place=None, title=None):
     """Observe only a running reserved input, within the existing foreground wait."""
     if seconds <= 0:
         return None
@@ -63,6 +63,8 @@ def wait(state, attempt, labels, rows, seconds):
             model=attempt["model"],
             deadline=int(1000 * (time.time() + min(SWITCH_WAIT if switching else 10, seconds))),
         )
+        if switching and attempt["provider"] == "claude" and place and title:
+            operation["handoff"] = continuation.switch_request(attempt, place, title, active, "proof")
         witness = continuation._native(attempt, operation)
         return {} if witness == {"waiting": True} else witness
     except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration):
@@ -327,6 +329,16 @@ def proof(
         )
         if not terminal or any(terminal[k] != data[k] for k in keys):
             raise ValueError("No matching live completion and saved terminal row.")
+        if "destination" in terminal or "pendingTurn" in terminal:
+            # A partial transcript cannot establish admission, but its input
+            # identity still constrains the independent post-completion read.
+            destination = admission["destination"] if active.get("switch") else None
+            if (
+                not destination
+                or terminal.get("destination", destination) != destination
+                or terminal.get("pendingTurn", destination["turn"]) != destination["turn"]
+            ):
+                raise ValueError("Destination changed after live observation.")
         source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
         if "liveCommit" in operation and "committed" in data:
             source = {"terminal_commit_sha256": guidance._sha(data["committed"])}

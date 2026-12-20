@@ -90,7 +90,7 @@ _PROVIDER_READ = r"""
 // Bound to one destination session. Never enumerate, resume, or send provider work.
 // The caller must separately reconcile the native switch marker, message ID,
 // effective settings and first turn on the same Paseo agent.
-export async function readProviderTurn({provider, sid, cwd, model, blocks}) {
+export async function readProviderTurn({provider, sid, cwd, model, blocks, running=false}) {
   const {createHash} = await import("node:crypto");
   const hash = value => createHash("sha256").update(value, "utf8").digest("hex");
   const valid = text => typeof text === "string" && text.trim().length > 0;
@@ -104,8 +104,10 @@ export async function readProviderTurn({provider, sid, cwd, model, blocks}) {
     if (provider === "claude") {
       const {getSessionInfo, getSessionMessages} = await import("@anthropic-ai/claude-agent-sdk");
       const info = await getSessionInfo(sid, {dir:cwd});
+      if (running && info==null) return null;
       requireMatch(info?.sessionId === sid && info.cwd === cwd && !info.archived);
       const rows = await getSessionMessages(sid, {dir:cwd, limit:32, includeSystemMessages:true});
+      if (running && Array.isArray(rows) && !rows.length) return null;
       const input = rows[0];
       const main = r => r.session_id === sid && r.parent_tool_use_id == null && r.parent_agent_id == null;
       requireMatch(input?.type === "user" && main(input) && input.message?.role === "user");
@@ -170,11 +172,15 @@ export async function readProviderTurn({provider, sid, cwd, model, blocks}) {
         abort();
       }
     }
-    requireMatch(observedModel === model && valid(turn) &&
+    requireMatch(valid(turn) &&
       Array.isArray(first) && first.length === blocks.length &&
       first.every((part, i) => part.type === "text" && part.text === blocks[i] &&
         (part.text_elements === undefined ||
          (Array.isArray(part.text_elements) && part.text_elements.length === 0))));
+    // A live transcript may not have flushed the first action yet. Never
+    // suppress an input mismatch or accept a partial record as admission.
+    if (running && provider==="claude" && observedModel===undefined) return {pendingTurn:hash(turn)};
+    requireMatch(observedModel === model);
     return {blocks:hash(JSON.stringify(first.map(c => c.text))), session:hash(sid),
       turn:hash(turn), model:observedModel, provider};
   } catch {
@@ -205,6 +211,65 @@ try {
   const pluginHash = item => hash(JSON.stringify(item, (_key, value) =>
     value && typeof value==="object" && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(k=>[k,value[k]])) : value));
+  // Both the running observer and the final admission must prove the same
+  // switch against the original reservation and the destination's own record.
+  async function switchHandoff(operation,page,agent,sid,accepted,{pool,running=false}) {
+    const {step, target, source, text, messageId} = operation;
+    const {buildProviderSwitchHandoff, prependHandoffAttachment, renderProviderPromptText} =
+      await import("../server/dist/server/server/agent/provider-switch/handoff-context.js");
+    const proof = step === "proof";
+    const expected = proof ? target : source;
+    const prior = operation.intent;
+    const input = accepted?.item;
+    if (page.hasOlder ||
+        (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) !== 0 ||
+        expected.provider!==agent.provider || expected.model!==agent.model ||
+        expected.mode!==agent.currentModeId ||
+        expected.effort!==(agent.effectiveThinkingOptionId??agent.thinkingOptionId??null) ||
+        source.provider===target.provider || agent.workspaceId!==operation.workspace ||
+        agent.cwd!==operation.cwd || agent.title!==operation.title) throw Error();
+    const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
+    const history=page.entries.slice(0,boundary);
+    const cause=history.at(operation.pool ? -2 : -1)?.item;
+    if (boundary<=0 || history.length>80 || history.at(-1).seqEnd!==operation.seq ||
+        history.findLast(e=>e.item.type==="user_message")?.item.messageId!==operation.priorInput ||
+        cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
+        (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
+    const context=buildProviderSwitchHandoff({rows:history,hasOlder:false,
+      fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
+    if (!context.attachment || context.summary.truncated || !context.summary.includedItems) throw Error();
+    const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
+    const blocks=[context.attachment.text,text];
+    const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),blocks:hash(JSON.stringify(blocks)),
+                    sourceSession:proof?prior.sourceSession:hash(sid),
+                    server:hash(instance.serverId),summary:hash(JSON.stringify(context.summary))};
+    // A plugin appearing or disappearing after planning changes eligibility.
+    if (step==="switch" && !!pool!==Object.hasOwn(prior,"pool")) throw Error();
+    if (pool) intent.pool=pool;
+    if (step!=="plan" && Object.keys(intent).some(k=>intent[k]!==prior[k])) throw Error();
+    if (proof) {
+      const marker=page.entries[boundary].item;
+      const first=page.entries.slice(boundary+1).find(e=>e.item.type==="user_message");
+      if (hash(sid)===intent.sourceSession || marker.type!=="provider_switch" || marker.fromProvider!==source.provider ||
+          marker.fromModel!==source.model || marker.toProvider!==target.provider ||
+          marker.toModel!==target.model || !marker.fromSessionId ||
+          hash(marker.fromSessionId)!==intent.sourceSession ||
+          (marker.toSessionId!=null && marker.toSessionId!==sid) ||
+          marker.context?.includedItems!==context.summary.includedItems ||
+          marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
+          first!==accepted || accepted.rejected || input.messageId!==messageId || input.text!==text ||
+          first.seqStart<=page.activeSegmentStartSeq) throw Error();
+      // Compare the native provider record, not another rendering of the Paseo timeline.
+      const destination = await readProviderTurn({provider:target.provider,sid,cwd:agent.cwd,
+                                                  model:target.model,blocks,running});
+      if (running && (destination===null || destination.pendingTurn)) return destination??{};
+      if (destination.blocks!==intent.blocks || destination.session!==hash(sid) ||
+          destination.session===intent.sourceSession || destination.provider!==target.provider ||
+          destination.model!==target.model) throw Error();
+      return {intent,destination};
+    }
+    return {intent};
+  }
   if (operation?.step==="parent") {
     // Validate the parent without entering its session or reading its messages.
     const parent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
@@ -325,13 +390,20 @@ try {
     // A bounded foreground wait. The stream carries the outcome. A second
     // read must find its newly saved metrics on the exact assistant row.
     const {labels,input,prompt,deadline,switching,provider,model}=operation;
-    let armed=false, invalid=false, outcome, resolve, timer;
+    let armed=false, invalid=false, outcome, resolve, timer, sid, subscription;
     const finished=new Promise(r=>{resolve=r});
     const fail=()=>{invalid=true; resolve()};
-    const subscription=client.subscribeAgentTimeline(id,message=>{
+    subscription=client.subscribeAgentTimeline(id,message=>{
       const p=message.payload, e=p?.event;
-      if (message.type!=="agent_stream" || p?.agentId!==id || !e) return fail();
-      if (e.type==="timeline") {
+      if (message.type!=="agent_stream" || p?.agentId!==id || !e ||
+          (p.subscriptionId!=null && p.subscriptionId!==subscription?.subscriptionId)) return fail();
+      if (e.type==="thread_started") {
+        // A rotation can occur entirely between snapshots. A matching
+        // announcement constrains the session but cannot arm the observer.
+        if (outcome || e.provider!==provider || typeof e.sessionId!=="string" ||
+            !e.sessionId.trim() || (sid!=null && sid!==e.sessionId)) return fail();
+        sid=e.sessionId;
+      } else if (e.type==="timeline") {
         const i=e.item;
         if (outcome || i?.type==="user_message" || i?.type==="provider_switch" ||
             i?.agentMessage!==undefined || i?.name==="agent_message" ||
@@ -340,8 +412,7 @@ try {
         if (!armed || Date.now()>=deadline || outcome || !e.turnId || e.nextTurnPending || !Array.isArray(e.metrics) ||
             !e.metrics.length || e.metrics.some(m=>typeof m?.label!=="string" || typeof m.value!=="string") ||
             !p.timestamp || !Number.isFinite(Date.parse(p.timestamp))) return fail();
-        outcome={turn:e.turnId,provider:e.provider,footer:pluginHash(e.metrics),
-                 timestamp:p.timestamp,subscription:p.subscriptionId};
+        outcome={turn:e.turnId,provider:e.provider,footer:pluginHash(e.metrics),timestamp:p.timestamp};
         resolve();
       } else if (["turn_started","turn_failed","turn_canceled","permission_requested"].includes(e.type))
         fail();
@@ -354,7 +425,7 @@ try {
       // settle, never a conflicting identity or an event before arming.
       const start=Date.now();
       if (!Number.isSafeInteger(deadline) || deadline-start>(switching?20000:10000)) throw Error();
-      let sid,anchor;
+      let anchor,destination,pendingTurn,prefix;
       function snapshot(page,running) {
         const a=page.agent, user=page.entries.findLast(r=>r.item.type==="user_message");
         const turn=user?.turnId;
@@ -382,9 +453,16 @@ try {
         if ((live?.provider!=null && live.provider!==provider) ||
             (saved?.provider!=null && saved.provider!==provider) ||
             (live?.model!=null && live.model!==model)) throw Error();
-        if (sid && live?.sessionId===sid && saved?.sessionId===sid &&
-            live.provider===provider && saved.provider===provider && live.model===model) return {a,user,turn};
+        const routed=sid && saved?.sessionId===sid && live?.provider===provider &&
+          saved.provider===provider && live.model===model;
+        if (routed && live.sessionId===sid) return {a,user,turn};
         if (!running || !switching || Date.now()>=deadline) throw Error();
+        // Some Claude adapters publish persistence before their runtime cache
+        // catches up. A saved ID alone is never a live identity.
+        if (routed && live.sessionId==null && provider==="claude" && operation.handoff &&
+            page.entries.some(e=>e.turnId===turn && e.provider===provider && !e.rejected &&
+              e.seqStart>user.seqEnd && ["tool_call","assistant_message"].includes(e.item.type)))
+          return {a,user,turn,verify:true};
       }
       let before,bound;
       while (!bound) {
@@ -393,6 +471,21 @@ try {
         before=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",
           timeout:Math.min(5000,ms)});
         bound=snapshot(before,true);
+        if (bound?.verify && !prefix) {
+          // Read only the one enrolled destination, once. The same input must
+          // still be running after the read, with no intervening event.
+          prefix=pluginHash(before.entries.slice(0,before.entries.indexOf(bound.user)+1));
+          ({destination,pendingTurn}=await switchHandoff(operation.handoff,before,bound.a,sid,bound.user,
+                                                       {running:true}));
+          bound=undefined;
+          continue;
+        }
+        if (destination && !bound) throw Error();
+        if (prefix && bound &&
+            prefix!==pluginHash(before.entries.slice(0,before.entries.indexOf(bound.user)+1))) throw Error();
+        // An unfinished transcript cannot arm us. Keep waiting for the
+        // original pair of IDs without issuing another provider read.
+        if (bound?.verify && !destination) bound=undefined;
         if (bound) break;
         await new Promise(r=>setTimeout(r,Math.min(250,deadline-Date.now())));
       }
@@ -407,8 +500,7 @@ try {
       if (!outcome) {
         result={waiting:true};
       } else {
-        if (outcome.turn!==turn || outcome.provider!==a.provider ||
-            (outcome.subscription!=null && outcome.subscription!==subscription.subscriptionId)) throw Error();
+        if (outcome.turn!==turn || outcome.provider!==a.provider) throw Error();
         const after=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
         const tail=after.entries.at(-1), item=tail?.item;
         snapshot(after,false);
@@ -417,6 +509,7 @@ try {
             item?.type!=="assistant_message" || !item.messageId || tail.turnId!==turn ||
             tail.provider!==a.provider || pluginHash(tail.turnMetrics)!==outcome.footer) throw Error();
         result={session,input,prompt,turn,first:user.seqStart,provider:a.provider,footer:outcome.footer,
+          destination,pendingTurn,
           seq:tail.seqEnd,message:item.messageId,last:hash(item.text),
           event:pluginHash(["turn_completed",id,session,input,turn,a.provider,outcome.timestamp,outcome.footer])};
       }
@@ -877,57 +970,12 @@ try {
           ack.activeTurnBehavior==="queue") fs.writeSync(operation.gate,"="+pluginHash(ack));
     }
   } else if (operation && operation.step!=="pool") {
-    const {step, target, source, text, messageId} = operation;
-    const {buildProviderSwitchHandoff, prependHandoffAttachment, renderProviderPromptText} =
-      await import("../server/dist/server/server/agent/provider-switch/handoff-context.js");
-    const proof = step === "proof";
-    const expected = proof ? target : source;
-    const prior = operation.intent;
-    if (page.hasOlder || !evidence.started ||
-        (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count ?? 0) !== 0 ||
-        expected.provider!==agent.provider || expected.model!==agent.model ||
-        expected.mode!==evidence.mode || expected.effort!==evidence.effort ||
-        source.provider===target.provider || agent.workspaceId!==operation.workspace ||
-        agent.cwd!==operation.cwd || agent.title!==operation.title) throw Error();
-    const boundary = proof ? page.entries.findIndex(e=>e.seqStart===page.activeSegmentStartSeq) : page.entries.length;
-    const history=page.entries.slice(0,boundary);
-    const cause=history.at(operation.pool ? -2 : -1)?.item;
-    if (boundary<=0 || history.length>80 || history.at(-1).seqEnd!==operation.seq ||
-        history.findLast(e=>e.item.type==="user_message")?.item.messageId!==operation.priorInput ||
-        cause?.type!=="assistant_message" || hash(cause.text)!==operation.last ||
-        (operation.pool && pluginHash(history.at(-1).item)!==operation.pool)) throw Error();
-    const context=buildProviderSwitchHandoff({rows:history,hasOlder:false,
-      fromProvider:source.provider,toProvider:target.provider,agentTitle:agent.title,cwd:agent.cwd});
-    if (!context.attachment || context.summary.truncated || !context.summary.includedItems) throw Error();
-    const composed=renderProviderPromptText(prependHandoffAttachment(text,context.attachment));
-    const blocks=[context.attachment.text,text];
-    const intent = {history:hash(JSON.stringify(history)),composed:hash(composed),blocks:hash(JSON.stringify(blocks)),
-                    sourceSession:proof?prior.sourceSession:hash(sid),
-                    server:hash(instance.serverId),summary:hash(JSON.stringify(context.summary))};
-    // A plugin appearing or disappearing after planning changes eligibility.
-    if (step==="switch" && !!pool!==Object.hasOwn(prior,"pool")) throw Error();
-    if (pool) intent.pool=evidence.pool;
-    if (step!=="plan" && Object.keys(intent).some(k=>intent[k]!==prior[k])) throw Error();
-    if (proof) {
-      const marker=page.entries[boundary].item;
-      const first=page.entries.slice(boundary+1).find(e=>e.item.type==="user_message");
-      if (marker.type!=="provider_switch" || marker.fromProvider!==source.provider ||
-          marker.fromModel!==source.model || marker.toProvider!==target.provider ||
-          marker.toModel!==target.model || !marker.fromSessionId ||
-          hash(marker.fromSessionId)!==intent.sourceSession ||
-          (marker.toSessionId && marker.toSessionId!==sid) ||
-          marker.context?.includedItems!==context.summary.includedItems ||
-          marker.context?.charCount!==context.summary.charCount || marker.context?.truncated!==false ||
-          first!==accepted || accepted.rejected || input.messageId!==messageId || input.text!==text ||
-          first.seqStart<=page.activeSegmentStartSeq) throw Error();
-      // Compare the native provider record, not another rendering of the Paseo timeline.
-      const destination = await readProviderTurn({provider:target.provider,sid,cwd:agent.cwd,
-                                                  model:target.model,blocks});
-      if (destination.blocks!==intent.blocks || destination.session!==hash(sid) ||
-          destination.session===intent.sourceSession || destination.provider!==target.provider ||
-          destination.model!==target.model) throw Error();
-      evidence.admission={marker:page.activeSegmentStartSeq,first:first.seqStart,destination,
-                          turn:hash(first.turnId),composed:intent.composed,session:evidence.session};
+    const {step,target,text,messageId}=operation;
+    if (!evidence.started || (pool && !evidence.pool)) throw Error();
+    const {intent,destination}=await switchHandoff(operation,page,agent,sid,accepted,{pool:pool && evidence.pool});
+    if (step==="proof") {
+      evidence.admission={marker:page.activeSegmentStartSeq,first:accepted.seqStart,destination,
+                          turn:hash(accepted.turnId),composed:intent.composed,session:evidence.session};
     } else {
       if (!["plan","switch"].includes(step) || !client.getLastServerInfoMessage()?.features?.providerSwitching ||
           typeof client.switchAgentProvider!=="function" ||
@@ -1412,8 +1460,8 @@ def native_resume(attempt, place, title, record, *, reserve=None):
     return proof
 
 
-def native_switch(attempt, place, title, record, step, *, reserve=None):
-    """Plan and prove the native handoff from the same pinned source history."""
+def switch_request(attempt, place, title, record, step):
+    """Reconstruct only the operation bound to this reservation."""
     switch = record["switch"]
     message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
     if hashlib.sha256(message.encode()).hexdigest() != record["prompt_hash"]:
@@ -1425,7 +1473,7 @@ def native_switch(attempt, place, title, record, step, *, reserve=None):
             raise ValueError("Missing pool refusal.")
     elif pool is not None or (switch["error"] is None) != (record.get("reason") == "handoff"):
         raise ValueError("Missing switch cause.")
-    operation = dict(
+    return dict(
         step=step,
         cwd=place["cwd"],
         workspace=place["workspace_id"],
@@ -1443,6 +1491,13 @@ def native_switch(attempt, place, title, record, step, *, reserve=None):
         pool=pool,
         intent=switch.get("intent"),
     )
+
+
+def native_switch(attempt, place, title, record, step, *, reserve=None):
+    """Plan and prove the native handoff from the same pinned source history."""
+    operation = switch_request(attempt, place, title, record, step)
+    switch = record["switch"]
+    pool = operation["pool"]
     if reserve is not None:
         if step != "switch":
             raise ValueError("Only a switch may request release.")
