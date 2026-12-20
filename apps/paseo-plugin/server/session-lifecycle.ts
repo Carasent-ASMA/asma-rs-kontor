@@ -9,12 +9,14 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { SummaryPin, SummaryRevision } from "../shared/session-navigator";
 import { readConfig, type KontorPluginConfig } from "./config";
 import { chatFleet } from "./chat-route";
+import { withPublicHostClient } from "./host-connector";
+import { harnessBase, OPENCODE_ROUTE } from "./provider-catalog";
 import { parent, seatBinding } from "./labels";
 import { within } from "./placement";
 import { sourceCatalog } from "./read-sources";
 import { canonicalBindingProblem, discoverCanonical, placement, promotionBindingFor, revisionPin, transferPromotion } from "./session-canonical";
 import { isProtectedLabel, protectedLabels } from "./label-match";
-import { adamLineagePersona, bootstrapPrompt, builtinPrompts, createSessionCreateService, createStateRoot, installedPrompts, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type PromptReader, type ReissuedPersona, type SeatCreateSpec } from "./session-create";
+import { adamLineagePersona, bootstrapPrompt, builtinPrompts, createSessionCreateService, createStateRoot, installedPrompts, createSwitchFile, effectValidityProblem, expectedPlacementProblem, historicalLiveLabelsProblem, historicalPersonaProvenance, readbackDifferences, reconciledCreationReadback, reissuePersona, dsfTakeoverRoute, type OpenCodeTakeoverHost, verifiedHistoricalCreation, type CreateRecord, type LegacyAdamPlacement, type PromptReader, type ReissuedPersona, type SeatCreateSpec } from "./session-create";
 import type { PromptCatalog } from "./session-prompts";
 import { createSessionSummaryService, summaryStateRoot } from "./session-summaries";
 import { summaryPlacementReady } from "./stock-summary-generator";
@@ -786,6 +788,8 @@ export type TakeoverDeps = {
   summaryPlacement: () => Promise<void>;
   /** The host provider snapshot session creation reads; explicit model choices are validated against it. */
   snapshot: (input: { cwd: string }) => Promise<ProviderRouteSnapshot>;
+  /** Host identity and adapter version from the public connector, never from the picker. */
+  openCodeHost?: () => Promise<OpenCodeTakeoverHost | null>;
   /** Durable promotion records, shared with the New-session writer. */
   promotionRoot: string;
   /** One operator configured-source read per assess: profile choices and account-alias catalog share one revision. */
@@ -1389,11 +1393,22 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (route.state !== "selected" || !route.selected || !route.provenance || !route.validity) return answer(route.state === "selected" ? "unknown" : route.state, route.message);
     const selected = route.selected, labels = reconciledLabels ?? first.labels ?? {};
     let persona: ReissuedPersona | null = null;
+    let acceptance: SeatCreateSpec["persona"]["acceptance"];
     if (labels.persona !== undefined) {
+      const dsf = chosenRoute && dsfTakeoverRoute(selected.account, selected.model);
+      const host = dsf ? await deps.openCodeHost?.().catch(() => null) : null;
+      if (dsf && !host) return answer("unknown", "Kontor could not verify the OpenCode host for this replacement. The original session is unchanged.");
       const issued = reissuePersona(labels, selected.account, { desk: workspace.projectCustomName ?? workspace.projectDisplayName ?? "", workspace: (workspace.title ?? workspace.name ?? "").trim(), workspaceId: workspace.id },
-        legacyAdamPlacement ? { legacyAdamPlacement } : undefined, prompts);
+        legacyAdamPlacement ? { legacyAdamPlacement } : undefined, prompts, host ? { model: selected.model, host } : undefined);
       if ("refused" in issued) return answer("refused", issued.refused);
+      if (host && !issued.supported) return answer("refused", "This Paseo version has not been verified for DSF role delivery. Choose Claude or Codex for this replacement. Your original session is unchanged.");
       if (!issued.supported) return answer("refused", "This route only sends the role card as a bootstrap message. Instruction delivery and acceptance are not qualified for that profile, so this session cannot be taken over on it.");
+      if (host) {
+        // Only the system channel carries the expected reply. Preserve the exact role template and handoff text.
+        const reply = "KONTOR-ACCEPTED-" + hash(JSON.stringify([requestId, host.serverId, issued.text])).slice(0, 32);
+        acceptance = { host, reply };
+        issued.text += `\n\nOn the first handoff message only, read the role instructions and summary. Do no work. If you accept the role, reply with exactly ${reply}`;
+      }
       persona = issued;
     }
     if (direct.basis === "orchestrated") limits = [...limits, SUPERVISOR_LIMIT];
@@ -1435,7 +1450,7 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       effectValidity: { route: route.validity, continuity: { observedAt: continuity.observedAt, validUntil: new Date(Date.parse(continuity.observedAt) + 60_000).toISOString() } },
       createWorkspace: null, revalidate: null,
       // A plain session stays plain: no persona, no system prompt.
-      persona: persona ? { text: persona.text, supported: persona.supported } : { text: "", supported: false },
+      persona: persona ? { text: persona.text, supported: persona.supported, ...(acceptance ? { acceptance } : {}) } : { text: "", supported: false },
       bootstrap: bootstrapPrompt(persona?.text ?? "", saved?.text ?? RUNNING_SUMMARY_PREVIEW, persona?.supported ?? true, persona?.messages) + bindingContext,
     };
     if (prepared) {
@@ -1590,6 +1605,28 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
     if (entries === null) return "its handoff summary read failed";
     return onBootstrap ? null : "its handoff summary does not read back";
   }
+  /** A saved prompt alone cannot prove that the provider saw it. Bind the response to the exact handoff turn. */
+  async function acceptedRole(spec: SeatCreateSpec, id: string): Promise<boolean> {
+    const expected = spec.persona.acceptance;
+    const page = await client.agents.ref(id).timeline.refetch({ direction: "tail", limit: SUCCESSOR_BOOTSTRAP_TIMELINE_LIMIT }).catch(() => null);
+    if (!expected || !page || ("error" in page && page.error) || page.agent?.id !== id
+      || page.agent.provider !== spec.provider || page.agent.persistence?.provider !== spec.provider) return false;
+    const agent = await exact(id), handle = agent?.persistence;
+    if (!agent || agent.status !== "idle" || active(agent) || agent.pendingPermissions.length || agent.archivedAt || agent.background
+      || readbackDifferences(agent, { ...spec, workspaceId: spec.workspaceId!, at: "" }).length
+      || !handle?.sessionId || handle.provider !== spec.provider || agent.runtimeInfo?.provider !== spec.provider
+      || handle.sessionId !== agent.runtimeInfo.sessionId || agent.runtimeInfo.model !== spec.model
+      || handle.sessionId !== page.agent.persistence?.sessionId) return false;
+    const prompt = handle.metadata?.systemPrompt;
+    if (typeof prompt !== "string" || (prompt !== spec.persona.text && !prompt.startsWith(spec.persona.text + "\n"))) return false;
+    const index = page.entries.findLastIndex(entry => entry.item.type === "user_message");
+    const bootstrap = page.entries[index];
+    const answer = page.entries.slice(index + 1).findLast(entry => entry.item.type === "assistant_message");
+    return bootstrap?.item.type === "user_message" && bootstrap.item.text === spec.bootstrap
+      && bootstrap.provider === spec.provider && !!bootstrap.turnId
+      && answer?.item.type === "assistant_message" && answer.provider === spec.provider && answer.turnId === bootstrap.turnId
+      && answer.item.text.trim() === expected.reply;
+  }
   /** Null when the successor is created and verified; otherwise the outcome that stops before its task is released. */
   async function afterCreate(record: TakeoverRecord, spec: SeatCreateSpec, created: CreateOutcome): Promise<TakeoverOutcome | null> {
     const named = { requestId: spec.requestId, agentId: created.agentId, title: spec.title };
@@ -1622,6 +1659,8 @@ export function createTakeoverService(client: TakeoverClient, root: string, deps
       if (active(afterWait) || afterWait.pendingPermissions.length)
         return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but it is still executing or waiting for input after its bootstrap turn, so its task was not released.`, named, "none");
     }
+    if (spec.persona.acceptance && !await acceptedRole(spec, created.agentId))
+      return outcome(record, "partial", "verify", "The replacement did not confirm its role instructions on the handoff turn. Its task was not released.", named, "none");
     const promotion = await promotionBindingFor(deps.promotionRoot, record.review.agentId, spec.labels.epic ?? null);
     if (promotion.state === "blocked") return outcome(record, "partial", "verify", `Successor ${created.agentId} was created, but ${promotion.message} Its task was not released.`, named, "none");
     if (promotion.state === "none") return null;
@@ -2031,6 +2070,14 @@ export function installedTakeoverDeps(paseo: PaseoApi, root: string): TakeoverDe
     snapshot: (input) => paseo.providers.snapshot({ cwd: input.cwd }),
     evidence: async ({ mode, cwd, catalog }) => routeHealthFromProviderSnapshot(await paseo.providers.snapshot({ cwd }), mode, catalog),
     publicCli, completeSchedules,
+    openCodeHost: async () => {
+      const self = (await paseo.hosts.list()).self.serverId;
+      const overrides = (await paseo.config.get()).config.providers;
+      if (harnessBase(OPENCODE_ROUTE, overrides) !== OPENCODE_ROUTE) return null;
+      const result = await withPublicHostClient(config.paseoHost ?? "", "kontor-takeover-role", self,
+        async client => client.getLastServerInfoMessage?.()?.version);
+      return result.ok && result.value ? { serverId: result.serverId, version: result.value } : null;
+    },
     background: createBackgroundReader({ exact: async (id) => (await client.agents.ref(id).refresh())?.agent ?? null, revision: lifecycleRevision,
       route: (provider) => verifiedVendorRoute(paseo, provider), stateRoot: join(root, "background-v1") }),
     continuity: (agentId, requestId) => readTakeoverContinuity(client, root, agentId, requestId, { completeSchedules }),
