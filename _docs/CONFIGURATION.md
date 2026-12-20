@@ -2866,9 +2866,10 @@ The job label must match the plist in the user's LaunchAgents folder. Use
 the project's explicit absolute state root for `XDG_STATE_HOME` in both the CLI and the job.
 Set `PATH` in the job environment to approved absolute directories providing
 `git`, `node`, `paseo` and `kontor`. Recovery runs `kontor` by name to select a
-replacement. If `host.yml` sets `project_cli.kontor` to an absolute path, the
-job must find that same executable first. The worker checks its own path
-before authorization, enrollment and recovery. A missing or mismatched
+replacement. The worker checks its own path before authorization. If the
+assignment's host file (`host.yml` or the selected `--host-file`) sets
+`project_cli.kontor` to an absolute path, the job must find that same
+executable first at enrollment and recovery. A missing or mismatched
 executable holds recovery until restored. It does not erase pending work.
 Do not rely on a login shell or the service manager's default path.
 In the job environment, `AUTONOMY_DELEGATION` names the approved

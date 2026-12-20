@@ -189,6 +189,9 @@ def run(args: argparse.Namespace):
             raise ValueError("Selection moved before delivery.")
         watcher.check_handoff(selected, machine, route)
 
+    def registration(selected, binding):
+        return owner.registration(selected, binding, host)
+
     receipt = dispatch.dispatch(
         pin,
         host,
@@ -200,7 +203,7 @@ def run(args: argparse.Namespace):
         before_effect,
         observe=args.observe,
         supervise=not args.observe,
-        watch_grant=owner.registration if owner else None,
+        watch_grant=registration if owner else None,
         require_watch=owner is not None,
     )
     return dict(receipt, snapshot=pin.name)
