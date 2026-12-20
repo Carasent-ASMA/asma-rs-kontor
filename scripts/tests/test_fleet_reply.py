@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 import unittest
 from copy import deepcopy
 from unittest.mock import patch
@@ -29,6 +30,7 @@ def answer(body=ANSWER, name="return"):
 
 class NativeReply(unittest.TestCase):
     def setUp(self):
+        self.paseo = d._paseo
         owner = fixture.Dispatch()
         owner.setUp()
         self.addCleanup(owner.doCleanups)
@@ -40,7 +42,7 @@ class NativeReply(unittest.TestCase):
                 """
             subscribeAgentTimeline(id,callback){
               this.callback=callback;
-              fs.writeFileSync("listening","");
+              fs.appendFileSync("listening",".");
               return {subscriptionId:"sub",ready:Promise.resolve(),
                       release:async()=>fs.writeFileSync("released","")};
             },
@@ -53,7 +55,15 @@ class NativeReply(unittest.TestCase):
               }
               if (!this.callback || this.requested) return doc.page;
               this.requested=true;
-              if(doc.early) doc.events.forEach(this.callback);
+              if(doc.duringInspection) {
+                let polls=0;
+                const interval=setInterval(()=>{
+                  if(!fs.existsSync("inspecting") && ++polls<300) return;
+                  clearInterval(interval);
+                  doc.events.forEach(this.callback);
+                },10);
+              }
+              else if(doc.early) doc.events.forEach(this.callback);
               else setTimeout(()=>doc.events.forEach(this.callback),10);
               return doc.before;
             },""",
@@ -180,8 +190,8 @@ class NativeReply(unittest.TestCase):
         # wait. SDK subscription and both independent page reads use real JS.
         wait = reply.wait
 
-        def observe(*args):
-            result = wait(*args)
+        def observe(*args, **kwargs):
+            result = wait(*args, **kwargs)
             self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
             return result
 
@@ -195,6 +205,86 @@ class NativeReply(unittest.TestCase):
         self.assertEqual(len(self.owner.agents), 1)
         self.assertFalse((self.cli / "requests").exists())
         self.assertNotIn("reply_proof", self.state())
+
+    def during_inspection(self, change=lambda: None):
+        self.write(READ, answer(), stream=lambda doc: doc.update(duringInspection=True))
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "running"
+        inspect = d._inspect
+        listening = self.cli / "listening"
+        inspecting = self.cli / "inspecting"
+        released = self.cli / "released"
+
+        def poll(*args):
+            if listening.exists() and not inspecting.exists():
+                self.assertFalse(released.exists(), "detached before the assignment check")
+                inspecting.touch()
+                limit = time.monotonic() + 3
+                while not released.exists() and time.monotonic() < limit:
+                    time.sleep(0.01)
+                self.assertTrue(released.exists())
+                self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
+                change()
+            return inspect(*args)
+
+        with (
+            patch.object(d.continuation, "FOREGROUND_RECHECK", 0.2),
+            patch.object(d, "_inspect", poll),
+            patch.object(d, "_wait_turn", side_effect=AssertionError("lost live listener")),
+        ):
+            return self.deliver()
+
+    def test_completion_during_foreground_inspection(self):
+        result = self.during_inspection()
+        self.assertEqual(result["status"], "reply_observed")
+        self.assertIn("terminal_event_sha256", self.state()["reply_proof"])
+        self.assertEqual(self.owner.sends, [fixture.PROMPT])
+        self.assertEqual((self.cli / "listening").read_text(), ".")
+        self.assertEqual(self.owner.deliver(observe=True)["reply_proof"], result["reply_proof"])
+
+    def test_revocation_during_foreground_inspection(self):
+        with self.assertRaisesRegex(ValueError, "Watch authorization changed"):
+            self.during_inspection(lambda: setattr(self, "grant", None))
+        self.assertEqual(self.state()["phase"], "accepted")
+        self.assert_unresolved()
+
+    def test_permission_during_foreground_inspection(self):
+        result = self.during_inspection(lambda: self.a["info"].update(PendingPermissions=["hold"]))
+        self.assertEqual(result["status"], "held")
+        self.assert_unresolved()
+
+    def test_interruption_during_foreground_inspection(self):
+        def interrupt():
+            self.a["info"]["Status"] = self.a["seat"]["status"] = "error"
+
+        self.assertEqual(self.during_inspection(interrupt)["status"], "interrupted")
+        self.assert_unresolved()
+
+    def test_lost_foreground_stream_does_not_wait_or_subscribe_again(self):
+        self.write(READ, answer(), stream=lambda doc: doc.update(early=True))
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "running"
+        with patch.object(d, "_wait_turn", side_effect=AssertionError("blind wait")):
+            self.assertEqual(self.deliver()["status"], "history_unconfirmed")
+        self.assertEqual((self.cli / "listening").read_text(), ".")
+        self.assert_unresolved()
+
+    def test_foreground_retries_share_the_inspection_deadline(self):
+        def stall():
+            with patch.object(d.direct, "_query") as query:
+                def slow(*args, timeout):
+                    self.assertLessEqual(timeout, 0.2)
+                    time.sleep(0.25)
+                    raise d.direct.DirectRouteError("timeout")
+
+                query.side_effect = slow
+                try:
+                    self.paseo("inspect", "seat")
+                finally:
+                    query.assert_called_once()
+
+        with self.assertRaisesRegex(ValueError, "Foreground inspection expired"):
+            self.during_inspection(stall)
+        self.assertEqual(d.continuation.read_timeout(60), 60)
+        self.assert_unresolved()
 
     def test_later_peer_and_human_input_never_count_as_the_assigned_reply(self):
         for earlier in ([], [answer("PASS")], [answer("REJECT")]):

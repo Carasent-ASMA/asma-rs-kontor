@@ -37,7 +37,7 @@ def _route(attempt):
     return guidance._hash([attempt[k] for k in fields])
 
 
-def wait(state, attempt, labels, rows, seconds, place=None, title=None):
+def wait(state, attempt, labels, rows, seconds, place=None, title=None, *, recheck=None):
     """Observe only a running reserved input, within the existing foreground wait."""
     if seconds <= 0:
         return None
@@ -65,11 +65,15 @@ def wait(state, attempt, labels, rows, seconds, place=None, title=None):
         )
         if switching and attempt["provider"] == "claude" and place and title:
             operation["handoff"] = continuation.switch_request(attempt, place, title, active, "proof")
-        witness = continuation._native(attempt, operation)
-        return {} if witness == {"waiting": True} else witness
+        if recheck is None or previous or not state["recovery"].get("watch"):
+            witness = continuation._native(attempt, operation)
+            return {} if witness == {"waiting": True} else witness
     except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration):
         # Losing a live stream cannot create permission to retry or infer completion.
         return None
+    # Keep authority and reservation failures outside the transport handler.
+    operation["deadline"] = int(1000 * (time.time() + seconds))
+    return continuation.foreground(attempt, operation, recheck)
 
 
 def before_next_input(state, attempt, place, title, labels, rows, fields, *, probe=None) -> dict:

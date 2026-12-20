@@ -2811,6 +2811,15 @@ planning a continuation. A new supervisor checks the same grant, session,
 turn, history and checkout again. An uncertain send stays reserved. A
 checkpoint never counts as a result.
 
+On the original enrolled input, the foreground supervisor keeps its
+listener attached while checking the current assignment. It rechecks
+the grant, reservation, project, seat and input after each ten-second
+wait. The reads and retries share the next ten seconds or the remaining
+assignment window, whichever ends first. An idle reply can finish
+readback on the same stream. A conflicting input or an interruption
+ends observation. Losing the supervisor closes its listener. A missed
+event still needs an independent committed completion.
+
 The issuing watcher listens once while the reserved turn is running.
 It waits up to ten seconds for a resume or thirty seconds for a native
 provider switch, within the assignment deadline. During a switch the
