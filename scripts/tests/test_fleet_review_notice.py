@@ -1,5 +1,6 @@
 """Exercise owner notifications in the same ledger as the watched assignment."""
 
+import json
 import unittest
 from contextlib import nullcontext
 from copy import deepcopy
@@ -116,6 +117,35 @@ class OwnerNotice(fixture.ReviewFixture):
         with self.assertRaises(ValueError):
             retry()
 
+    def test_over_limit_live_or_archived_result_never_stages_the_association(self):
+        audit = self.disposition(self.receive())
+        pending = SimpleNamespace(
+            phase="awaiting_association", record=dict(assignment=self.binding)
+        )
+        cp = self.checkpoint(pending, audit)
+
+        def bounded(document, limit):
+            data = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            if len(data) > limit:
+                raise ValueError("oversized owner packet")
+            return data
+
+        cp.helper.encoded = bounded
+        cp.helper.MAX_SOURCE_BYTES = len(bounded(self.archived, 100000)) - 1
+        cp.helper.review_receipt = lambda *args: audit["receipt_sha256"]
+        with (
+            patch.object(review.Checkpoint, "_run", return_value={"digest": "revision"}),
+            patch.object(review.Checkpoint, "_commit", side_effect=AssertionError("partial write")),
+        ):
+            with self.assertRaisesRegex(ValueError, "oversized owner packet"):
+                cp.receive(self.project, self.goal, watch_grant=lambda *_: self.seat.grant)
+            self.assertTrue(watcher.pending(self.project))
+            supervision.retire(self.project, self.goal)
+            with self.assertRaisesRegex(ValueError, "oversized owner packet"):
+                cp.receive_retired(self.project, self.goal, read_result=lambda: fixture.ANSWER)
+        self.assertEqual(pending.phase, "awaiting_association")
+        self.assertEqual(self.seat.owner.sends, [PROMPT])
+
     def test_withdrawn_before_receipt_uses_the_original_verified_archive(self):
         audit = self.disposition(self.receive())
         review_state = SimpleNamespace(
@@ -172,6 +202,16 @@ class OwnerNotice(fixture.ReviewFixture):
                 with self.assertRaises(ValueError):
                     recover()
             self.assertTrue(self.outcome())
+
+            # A crash after the association must resume only the missing return.
+            def interrupt(*args):
+                settle(*args)
+                raise SystemExit()
+
+            with patch.object(review.Checkpoint, "_commit", side_effect=interrupt):
+                with self.assertRaises(SystemExit):
+                    recover()
+            self.assertEqual(review_state.phase, "waiting")
             first = recover()
             self.assertEqual(first, recover(self.fail))
             self.assertEqual(first["receipt_sha256"], audit["receipt_sha256"])

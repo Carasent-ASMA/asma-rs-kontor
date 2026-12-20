@@ -173,6 +173,13 @@ class Supersede(fixture.ReviewFixture):
         self.assertEqual(self.seat.state(), self.state)
         self.assertFalse(self.captures)
 
+    def test_ordinary_goal_cannot_cancel_a_review(self):
+        with (
+            patch.object(d, "_read_state", return_value={"review_required": False}),
+            self.assertRaisesRegex(ValueError, "No unresolved attempt"),
+        ):
+            self.cp.cancel_supersession(self.project, self.goal)
+
     def test_prepublication_intent_requires_exact_scope_and_fresh_permission_to_cancel(self):
         with (
             patch.object(review.Checkpoint, "_run", return_value={"digest": "current"}),
@@ -198,6 +205,11 @@ class Supersede(fixture.ReviewFixture):
                 self.assertRaises(ValueError),
             ):
                 cancel()
+            with (
+                patch.object(cp.helper, "no_pending_capture", side_effect=ValueError("pending")),
+                self.assertRaisesRegex(ValueError, "pending"),
+            ):
+                cancel()
             self.record.phase = "superseded"
             with self.assertRaises(ValueError):
                 cancel()
@@ -210,6 +222,8 @@ class Supersede(fixture.ReviewFixture):
         self.assertTrue(updated["review_paused"])
         self.assertNotIn("review_supersession", updated)
         self.assertNotIn("review_disposition", updated)
+        with self.assertRaisesRegex(ValueError, "Paused review"):
+            self.seat.deliver()
         self.assertTrue(self.close()["recorded"])
         self.assertEqual(self.seat.owner.sends, [PROMPT])
 

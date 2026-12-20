@@ -425,16 +425,17 @@ class Checkpoint:
             if not acquired:
                 raise ValueError("The original review is still supervised.")
             state = dispatch._read_state(project, goal, observe=True)
-            binding = state["review_binding"]
-            prior = state.get("cancelled_supersession", {})
-            intent = guidance._sha(state.get("supersession_intent", prior.get("intent")))
+            binding = state.get("review_binding")
             if (
                 not state.get("review_required")
+                or not binding
                 or reply._canonical(self.owner) != binding["owner_sha256"]
                 or "review_supersession" in state
                 or "review_disposition" in state
             ):
                 raise ValueError("No unresolved attempt for this owner.")
+            prior = state.get("cancelled_supersession", {})
+            intent = guidance._sha(state.get("supersession_intent", prior.get("intent")))
             check = self._guard(
                 "cancel_supersession",
                 dict(
@@ -712,13 +713,22 @@ class Checkpoint:
             else:
                 start = reply._start(state, proof)
             link = reply._canonical(start)
-            if archived is not None:
+            if review.phase == "waiting" and review.record["association"] != link:
+                raise ValueError("Different review association.")
+            if archived is None:
+                returned = reply.review_return(
+                    project, goal, scope, assignment_id, start, link, check_authority=verify
+                )
+            else:
                 reply._retained(state, goal, scope, assignment_id, start, link)
                 verify()
                 returned = reply._packet(proof, link, archived())
                 verify()
-                # Check the owner's bound before committing even the association.
-                t.encoded(returned, t.MAX_SOURCE_BYTES)
+            # A sealed reply cannot be replaced. Check the whole return before
+            # publishing either capture, including when reading the live turn.
+            t.encoded(returned, t.MAX_SOURCE_BYTES)
+            evidence = reply._canonical(returned)
+            receipt = t.review_receipt(assignment, link, evidence, returned)
             if review.phase == "awaiting_association":
                 snapshot = self._commit(
                     verify,
@@ -737,12 +747,6 @@ class Checkpoint:
                 or review.record["assignment"] != assignment
             ):
                 raise ValueError("Owner did not commit the original association.")
-            if archived is None:
-                returned = reply.review_return(
-                    project, goal, scope, assignment_id, start, link, check_authority=verify
-                )
-            evidence = reply._canonical(returned)
-            receipt = t.review_receipt(assignment, link, evidence, returned)
             _, _, review = self._commit(
                 verify,
                 snapshot,
