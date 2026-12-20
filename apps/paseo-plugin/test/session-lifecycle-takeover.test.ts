@@ -84,7 +84,8 @@ async function host({ predecessor = agent("agent-1"), others = [] as Agent[], ar
         refresh: async () => id === workspace.id ? workspace : null,
         agents: { create: async (input: { idempotencyKey: string; title: string; labels: Record<string, string>; config: { provider: string; modeId?: string; thinkingOptionId?: string; featureValues?: Record<string, string | boolean> }; prompt?: string }) => {
           effects.create.push(input);
-          const [provider, model] = input.config.provider.split("/");
+          const [provider, ...modelParts] = input.config.provider.split("/");
+          const model = modelParts.join("/");
           const successor = agent(`successor-${++created}`, { title: input.title, labels: input.labels, provider, model, cwd: workspace.workspaceDirectory!, workspaceId: id,
             currentModeId: input.config.modeId, effectiveThinkingOptionId: input.config.thinkingOptionId, status: successorStatus as Agent["status"], lastError: undefined,
             pendingPermissions: successorPendingPermissions,
@@ -3107,7 +3108,7 @@ describe("created and promoted lead refresh under supported takeover", () => {
     const recordLabels = { ...labels, ...opts.recordLabelsExtra };
     const predecessor = agent("agent-history", { title: opts.displayTitle ?? "Operator display name", status: "idle", provider: "claude", model: "opus",
       labels: { ...labels, ...opts.liveLabels }, ...opts.livePatch });
-    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: opts.liveWorkspace ?? workspace, title: null }, targetProvider: "claude" });
+    const h = await host({ predecessor, workspace: { ...WORKSPACE, name: opts.liveWorkspace ?? workspace, title: null }, targetProvider: "claude", features: opts.livePatch?.features });
     const base = { requestId, title, cwd: predecessor.cwd, workspaceId: predecessor.workspaceId!, labels: recordLabels, provider: "claude", model: "opus", effort: "high", modeId: "default", at: "2026-10-25T08:00:00Z" };
     const request = shape === "adam-v1"
       ? { requestId, topic: "Route review", workspaceId: predecessor.workspaceId!, provider: "claude", model: "opus", effort: "high", modeId: "default", title, cwd: predecessor.cwd, labels: recordLabels, at: base.at, ...opts.recordExtra }
@@ -3123,6 +3124,82 @@ describe("created and promoted lead refresh under supported takeover", () => {
     }
     return { h, predecessor, record, requestId, labels };
   }
+  async function dsfTakeover(fault = "") {
+    const opencode = "opencode", model = "deepseek/deepseek-flash", mode = "kontor-epic", effort = "max";
+    const features = [{ type: "toggle" as const, id: "auto_accept", label: "Auto accept", value: true }];
+    const { h, predecessor } = await historicalSeat({ shape: "adam-v1", persistRecord: true, livePatch: {
+      provider: opencode, model, currentModeId: mode, effectiveThinkingOptionId: effort, features, lastError: undefined,
+    }, recordExtra: { provider: opencode, model, modeId: mode, effort }, outcomePatch: { persona: "unverified" } });
+    const snapshot = async () => ({ ...SNAPSHOT, generatedAt: new Date().toISOString(), entries: [{
+      ...SNAPSHOT.entries[0]!, provider: opencode, defaultModeId: mode,
+      modes: [{ id: mode, label: "Epic", colorTier: "safe" }],
+      models: [{ provider: opencode, id: model, label: "Flash", thinkingOptions: [{ id: effort, label: "Max" }] }],
+    }] });
+    h.deps.snapshot = h.client.providers.snapshot = snapshot;
+    h.deps.openCodeHost = async () => fault === "offline" ? null : { serverId: "host", version: fault === "version" ? "0.19.1" : "0.21.6" };
+    const ref = h.client.agents.ref;
+    h.client.agents.ref = id => {
+      const handle = ref(id);
+      if (id === predecessor.id) return handle;
+      const created = h.effects.create.at(-1)!;
+      const prompt = (created.config as { systemPrompt: string }).systemPrompt;
+      const reply = prompt?.match(/KONTOR-ACCEPTED-[a-f0-9]{32}/)?.[0] ?? "";
+      const successor = h.agents.get(id)!;
+      const sessionId = "session-" + id;
+      successor.persistence = { provider: opencode, sessionId, metadata: { systemPrompt: fault === "prompt" ? "different" : prompt + "\nHost footer" } };
+      successor.runtimeInfo = { provider: opencode, sessionId, model: fault === "model" ? "other" : model, modeId: mode, thinkingOptionId: effort };
+      return { ...handle, timeline: { refetch: async () => {
+        const entries = h.timelines.get(id)!;
+        const user = { ...entries[0], provider: opencode, turnId: "bootstrap" };
+        const answer = { item: { type: "assistant_message", text: fault === "reply" ? "ok" : reply },
+          provider: fault === "provider" ? "other" : opencode, turnId: fault === "turn" ? "other" : "bootstrap" };
+        const agent = fault === "session" ? { ...successor, persistence: { ...successor.persistence, sessionId: "other" } } : successor;
+        return { agent, entries: [user, answer, ...entries.slice(1)] } as never;
+      } } };
+    };
+    const review = await h.service.review({ agentId: predecessor.id, bindingKey: null,
+      route: { provider: opencode, model, effort, featureValues: { auto_accept: true } } });
+    return { h, review, predecessor };
+  }
+
+  it("takes over a renamed historical ADAM lead on explicit DSF with verified instructions exactly once", async () => {
+    const { h, review } = await dsfTakeover();
+    expect(review.state, review.message).toBe("ready");
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "succeeded" });
+    expect(await h.apply(review)).toEqual(result);
+    expect(h.effects.create[0]).toMatchObject({ title: "Operator display name",
+      labels: { persona: personaVersion("lsa-ad-hoc", true), "title.auto": originalTitle },
+      config: { provider: "opencode/deepseek/deepseek-flash", modeId: "kontor-epic", thinkingOptionId: "max",
+        featureValues: { auto_accept: true }, systemPrompt: expect.stringContaining(SCOPE_LABEL_RULE) },
+      prompt: expect.stringContaining(SUMMARY) });
+    expect(h.effects.create[0]?.prompt).not.toContain("KONTOR-ACCEPTED-");
+    expect(h.effects.create[0]?.prompt).not.toContain(SCOPE_LABEL_RULE);
+    expect((await h.deps.create.record(review.successor!.requestId))?.outcome?.persona).toBe("supported");
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([1, 1, 1]);
+  });
+  it.each(["offline", "version", "drift"])("keeps the original before DSF retirement on host %s", async fault => {
+    const { h, review } = await dsfTakeover(fault);
+    if (fault === "drift") {
+      expect(review.state, review.message).toBe("ready");
+      h.deps.openCodeHost = async () => ({ serverId: "other", version: "0.21.6" });
+      expect((await h.apply(review)).state).toBe("refused");
+    } else {
+      expect(review.digest).toBeNull();
+      expect(review.state).toBe(fault === "offline" ? "unknown" : "refused");
+      expect(review.message).toContain(fault === "offline" ? "OpenCode host" : "Paseo version");
+    }
+    expect([h.effects.archive.length, h.effects.create.length, h.effects.send.length]).toEqual([0, 0, 0]);
+  });
+  it.each(["prompt", "reply", "turn", "session", "provider", "model"])("holds DSF continuation with a mismatched %s", async fault => {
+    const { h, review } = await dsfTakeover(fault);
+    expect(review.state, review.message).toBe("ready");
+    const result = await h.apply(review);
+    expect(result, result.message).toMatchObject({ state: "partial", phase: "verify" });
+    expect(await h.service.check(review.reviewId)).toEqual(result);
+    expect([h.effects.create.length, h.effects.send.length]).toEqual([1, 0]);
+  });
+
   async function writeLegacyBinding(h: Awaited<ReturnType<typeof host>>, sourceId: string, epic: string,
     opts: { agentId?: string; persona?: string; workspaceId?: string } = {}) {
     await makeDirectory(join(h.createRoot, "promotion-v1"), { recursive: true });

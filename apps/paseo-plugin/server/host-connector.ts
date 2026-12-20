@@ -8,7 +8,7 @@ export type PublicHostClient = {
   connect(): Promise<void>;
   close(): Promise<void>;
   /** Stable daemon identity, read before and after every effect; absent or blank is an unreported identity. */
-  getLastServerInfoMessage?(): { serverId?: string; features?: Record<string, unknown> } | null;
+  getLastServerInfoMessage?(): { serverId?: string; version?: string | null; features?: Record<string, unknown> } | null;
 };
 
 let priming: Promise<void> | null = null;

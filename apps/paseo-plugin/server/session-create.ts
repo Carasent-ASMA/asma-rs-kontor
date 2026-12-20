@@ -19,7 +19,7 @@ import { parent } from "./labels";
 import { isProtectedLabel, protectedLabelDifference, protectedLabels } from "./label-match";
 import { canonicalLeadProblem } from "./session-canonical";
 import { readPinnedSummary, summaryStateRoot } from "./session-summaries";
-import { readProviderCatalog } from "./provider-catalog";
+import { OPENCODE_ROUTE, readProviderCatalog } from "./provider-catalog";
 import type { HostConfigDeps } from "./opencode-config";
 import { readFloor } from "./floor";
 import { DEFAULT_SESSION_PROMPTS_YAML, RETIRED_TEMPLATES } from "./session-prompts-default";
@@ -266,9 +266,16 @@ function reissueHistoricalPersona(
  * issued instructions. The successor and review keep the operator's display title separately.
  */
 export type LegacyAdamPlacement = { epic: string | null };
+/** This adapter is specific to a one-off choice. It never changes New session or the meaning of historical receipts. */
+export type OpenCodeTakeoverHost = { serverId: string; version: string };
+export function dsfTakeoverRoute(provider: string, model: string): boolean {
+  return provider === OPENCODE_ROUTE && model === "deepseek/deepseek-flash";
+}
 export function reissuePersona(labels: Record<string, string>, provider: string, place: { desk: string; workspace: string; workspaceId: string },
-  lineage?: { legacyAdamPlacement: LegacyAdamPlacement }, catalog: PromptCatalog = BUILTIN): ReissuedPersona | { refused: string } {
-  const supported = PERSONA_PROVIDERS.includes(provider);
+  lineage?: { legacyAdamPlacement: LegacyAdamPlacement }, catalog: PromptCatalog = BUILTIN,
+  explicit?: { model: string; host: OpenCodeTakeoverHost }): ReissuedPersona | { refused: string } {
+  const supported = PERSONA_PROVIDERS.includes(provider) || (!!explicit && dsfTakeoverRoute(provider, explicit.model)
+    && !!explicit.host.serverId.trim() && explicit.host.version === "0.21.6");
   for (const key of [labels.epic, labels.ticket]) {
     if (key !== undefined && (!selectedIssue(key) || (catalog.projectKey && !key.startsWith(catalog.projectKey + "-"))))
       return { refused: "The recorded issue is outside this project's prompt binding." };
@@ -365,7 +372,7 @@ export type SeatCreateSpec = {
   /** Re-validates the target at create time; null when it still matches. */
   revalidate: (() => Promise<string | null>) | null;
   folder?: { token: string; verify: () => Promise<void> };
-  persona: { text: string; supported: boolean };
+  persona: { text: string; supported: boolean; acceptance?: { host: OpenCodeTakeoverHost; reply: string } };
   /** A bootstrap-only first message, never a task. */
   bootstrap: string | null;
 };
@@ -843,7 +850,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   function outcome(record: Pick<CreateRecord, "request">, state: CreateOutcome["state"], agentId: string | null, message: string, differences: string[] = []): CreateOutcome {
     return { requestId: record.request.requestId, state, title: record.request.title, agentId, workspaceId: record.request.workspaceId, message, differences,
       ...(typeof record.request.routeNotice === "string" ? { routeNotice: record.request.routeNotice } : {}),
-      persona: personaSupport(record.request.provider), checkedAt: new Date().toISOString() };
+      persona: record.request.takeoverSystemPrompt === true ? "supported" : personaSupport(record.request.provider), checkedAt: new Date().toISOString() };
   }
   function refusedOutcome(requestId: string, title: string, message: string): CreateOutcome {
     return { requestId, state: "refused", title, agentId: null, workspaceId: null, message: `${message} Nothing was created.`, differences: [],
@@ -1078,6 +1085,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     const record: CreateRecord = { request: { requestId, title: spec.title, cwd, workspaceId: workspaceId ?? spec.anchorWorkspaceId,
       labels: spec.labels, provider: spec.provider, model: spec.model, effort: spec.effort, modeId: spec.modeId,
       ...(spec.featureValues && Object.keys(spec.featureValues).length ? { featureValues: spec.featureValues } : {}),
+      ...(spec.persona.acceptance ? { takeoverSystemPrompt: true } : {}),
       ...(plan.sourceSummary ? { sourceSummary: plan.sourceSummary } : {}),
       ...(spec.autoTopic ? { autoTopic: true } : {}),
       ...(spec.folder ? { folderToken: spec.folder.token, projectId: spec.chatProjectId } : {}),

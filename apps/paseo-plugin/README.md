@@ -1475,8 +1475,8 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   write passes the redacted record to the owning authorized writer and claims
   persistence only after readback, and an unpersisted record is reported as
   unsaved. This is prompt policy only; it enables no
-  installation permission or runtime guard. The persona goes in the system
-  prompt for Claude and Codex. For every other provider it is sent as one
+  installation permission or runtime guard. For New session the persona
+  goes in the system prompt for Claude and Codex. For every other provider it is sent as one
   labelled bootstrap prompt with no task; its `persona` label carries
   `+bootstrap`. A supported takeover successor is built from the same
   verified persona label, title and workspace. No stored transcript or
@@ -1617,6 +1617,15 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   default for a legacy hash-only label) and transfers canonical ownership. No
   stored transcript, prompt or creation receipt is rewritten, and the text of
   a legacy hash-only revision is never issued.
+
+  **Explicit DSF takeover.** On Paseo 0.21.6, selecting DeepSeek Flash
+  (`opencode/deepseek/deepseek-flash`) for a single takeover sends the
+  verified role through the system prompt. Kontor checks the paired host and
+  version again before retirement. It checks the stored instructions and the
+  successor's acceptance on the same OpenCode handoff turn before releasing
+  work. A missing or mismatched response leaves the successor on hold.
+  This does not change Auto, provider aliases, new sessions, defaults or
+  the checks for historical creation records.
 
   **Rollout, recovery and rollback limits.** Rollout installs and reloads the
   accepted build, then reads back the installed revision and effective prompt;
