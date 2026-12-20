@@ -352,7 +352,7 @@ try {
       // A fresh destination can expose its running input before the provider
       // binds a session. Keep one subscription. Only missing information may
       // settle, never a conflicting identity or an event before arming.
-      const start=Date.now(), until=Math.min(deadline,start+4000);
+      const start=Date.now();
       if (!Number.isSafeInteger(deadline) || deadline-start>(switching?20000:10000)) throw Error();
       let sid,anchor;
       function snapshot(page,running) {
@@ -384,7 +384,7 @@ try {
             (live?.model!=null && live.model!==model)) throw Error();
         if (sid && live?.sessionId===sid && saved?.sessionId===sid &&
             live.provider===provider && saved.provider===provider && live.model===model) return {a,user,turn};
-        if (!running || !switching || Date.now()>=until) throw Error();
+        if (!running || !switching || Date.now()>=deadline) throw Error();
       }
       let before,bound;
       while (!bound) {
@@ -394,7 +394,7 @@ try {
           timeout:Math.min(5000,ms)});
         bound=snapshot(before,true);
         if (bound) break;
-        await new Promise(r=>setTimeout(r,Math.min(250,until-Date.now())));
+        await new Promise(r=>setTimeout(r,Math.min(250,deadline-Date.now())));
       }
       const {a,user,turn}=bound;
       const session=hash(JSON.stringify([instance.serverId,id,sid,before.epoch,before.activeSegmentStartSeq]));
