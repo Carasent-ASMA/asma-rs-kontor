@@ -742,7 +742,9 @@ def _supervise(
         def withdraw():
             # Only a proven pre-call refusal may remove an intent. Compare
             # the full reservation, revision, slot and lease in one transaction.
-            with guidance._history(project, wait=False) as db:
+            # A busy ledger vetoes release immediately. Only this cleanup of a
+            # known unsent operation can wait for an unrelated writer.
+            with guidance._history(project) as db:
                 _check_pending(db, goal, state["slot"], state)
                 if "initiator" in state:
                     authorize(lease_only=True)

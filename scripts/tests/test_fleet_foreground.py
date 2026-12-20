@@ -491,3 +491,83 @@ def test_spawned_worker_and_original_owner_reconcile_only_a_definitive_crash(
     assert len(local.sent) == int(mode == "crash")
     with supervision.owner(*local.lease) as acquired:
         assert acquired
+
+
+def acceptance_args(local, message, *extra):
+    return cli._commands().parse_args(
+        [
+            "--config-dir",
+            str(local.project.config),
+            "dispatch",
+            "--binding-key",
+            delivery.BINDING,
+            "--host-file",
+            str(local.host),
+            "--excluded-vendor",
+            "excluded",
+            "--assignment",
+            str(local.assignment),
+            "--placement",
+            str(local.place),
+            "--record-acceptance",
+            message,
+            *extra,
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "extra", [["--observe"], ["--guard-dispatch"], ["--label", "job"]]
+)
+def test_acceptance_cannot_be_combined_with_another_mode(local, extra):
+    with pytest.raises(ValueError, match="separate"):
+        cli.run(acceptance_args(local, "input", *extra))
+    assert not local.agents
+
+
+def test_orphaned_guarded_acceptance_requires_a_unique_proven_reply_and_no_live_owner(
+    local,
+):
+    with owner(local) as request:
+        interrupt(local, request)
+        local.drop = "before"
+        assert foreground._deliver(*request)["status"] == "resume_unconfirmed"
+        args = acceptance_args(local, local.reserved_id, "--pin", local.root.name)
+        with pytest.raises(ValueError, match="already has a supervisor"):
+            cli.run(args)
+    before = dispatch._read_state(*local.lease)
+    assert before["phase"] == "resuming"
+    with pytest.raises(ValueError, match="matching"):
+        cli.run(args)
+    local.a["rows"].extend(
+        [
+            dict(type="user_message", text=local.sent[0], messageId=local.reserved_id),
+            dict(type="assistant_message", text="done", messageId="reply"),
+        ]
+    )
+    local.a["info"]["Status"] = local.a["seat"]["status"] = "idle"
+    assert local.deliver(observe=True)["status"] == "reply_observed"
+    with pytest.raises(ValueError, match="matching"):
+        cli.run(acceptance_args(local, "different"))
+    with (
+        patch.object(
+            dispatch.continuation, "native_resume", side_effect=ValueError("no turn")
+        ),
+        pytest.raises(ValueError, match="matching"),
+    ):
+        cli.run(args)
+    assert dispatch._read_state(*local.lease) == before
+    result = cli.run(args)
+    assert result == dict(
+        status="accepted", message_id=local.reserved_id, snapshot=local.root.name
+    )
+    after = dispatch._read_state(*local.lease)
+    assert after["phase"] == "accepted" and after["revision"] == before["revision"] + 1
+    assert after["initiator"] == before["initiator"]
+    assert after["recovery"]["attempts"][-1]["accepted_id"] == local.reserved_id
+    assert cli.run(args) == result
+    with pytest.raises(ValueError, match="initiating caller"):
+        local.deliver(supervise=True)
+    assert dispatch._read_state(*local.lease) == after
+    assert len(local.sent) == len(local.agents) == 1
+    assert local.sends == [delivery.PROMPT]

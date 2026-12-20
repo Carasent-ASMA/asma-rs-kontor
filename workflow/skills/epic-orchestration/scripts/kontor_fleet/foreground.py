@@ -169,6 +169,67 @@ def _protect(fd, *args):
         return dict(_deliver(fd, *args), dispatcher_exit=child.exitcode)
 
 
+def record_acceptance(
+    project, message, pin, host, binding, assignment, placement, unavailable, excluded
+):
+    """Persist only the native acceptance fact after the original caller exits."""
+    require(
+        project._profile()["source"] == "local"
+        and not os.environ.get("PASEO_AGENT_ID")
+        and not os.environ.get("PASEO_HOST")
+        and guidance._config(pin)[0] == project.identity,
+        "Local project required.",
+    )
+    goal = guidance._fields(assignment, guidance._ASSIGNMENT)["goal_id"]
+    lease = project.identity, goal
+    with supervision.owner(*lease) as acquired:
+        require(acquired, "This assignment already has a supervisor.")
+        before = dispatch._read_state(*lease, observe=True)
+        require(
+            before.get("initiator")
+            and before.get("owner_required") is True
+            and before["phase"] in ("resuming", "accepted")
+            and (before.get("recovery") or {}).get("attempts"),
+            "Expected a guarded continuation.",
+        )
+        # Use the passive path even with the lock. It validates the original
+        # scope, prior inputs, reserved message and actual first native turn.
+        receipt = dispatch.dispatch(
+            pin,
+            host,
+            binding,
+            assignment,
+            placement,
+            unavailable,
+            excluded,
+            watcher.check_handoff,
+            observe=True,
+        )
+        step = receipt["recovery"]["attempts"][-1]
+        transport = step.get("switch") or step.get("resume") or {}
+        require(
+            receipt["revision"] == before["revision"]
+            and receipt["scope"] == before["scope"]
+            and receipt["status"] == "reply_observed"
+            and step.get("accepted_id") == transport.get("id") == message
+            and transport.get("admission"),
+            "No matching guarded continuation reply.",
+        )
+        if before["phase"] == "resuming":
+            with guidance._history(project.identity) as db:
+                dispatch._check_pending(db, goal, before["slot"], before)
+                before.update(
+                    recovery=receipt["recovery"],
+                    phase="accepted",
+                    revision=before["revision"] + 1,
+                )
+                db.execute(
+                    "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
+                    (before["revision"], json.dumps(before, sort_keys=True), goal),
+                )
+        return dict(status="accepted", message_id=message, snapshot=pin.name)
+
+
 def run(project, pin, host, binding, assignment, placement, unavailable, excluded):
     """Hold the assignment lease through definitive exit and one reconciliation."""
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)

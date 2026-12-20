@@ -2783,6 +2783,15 @@ with the original files and check the native timeline. Preserve the
 reservation, session and checkout until the owner verifies the outcome.
 Never retry from the receipt alone.
 
+If the caller exited during a continuation, leave an uncertain operation
+reserved. Once observation shows a matching native reply, run
+`dispatch --record-acceptance MESSAGE_ID` with the continuation's message
+ID and the same inputs. Use `--pin` for a retained snapshot. This local
+operation requires the assignment lock. It checks the native evidence
+again and only records acceptance. It cannot send, restart or transfer
+work. Verify the outcome independently before recording `result`.
+If proof is missing, retain the reservation for the runtime owner.
+
 Keep the compatible pack available through settlement. The
 invocation key is never stored, so neither restarting this command nor
 rolling back the pack transfers an outstanding assignment.

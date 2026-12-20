@@ -50,7 +50,14 @@ def _commands() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep the initiating caller alive to recover a crashed local dispatcher.",
     )
-    run.add_argument("--pin", help="Read an earlier admission with --observe only.")
+    run.add_argument(
+        "--record-acceptance",
+        metavar="MESSAGE_ID",
+        help="Record a proven reply to an orphaned guarded continuation without sending.",
+    )
+    run.add_argument(
+        "--pin", help="Read an earlier admission for observation or evidence."
+    )
     finish.add_argument("--pin", help="Verify evidence for the original snapshot.")
     run.add_argument("--label", help="Require enrollment with this authorized watcher.")
     return parser
@@ -61,7 +68,13 @@ def run(args: argparse.Namespace):
     guarded = getattr(args, "guard_dispatch", False)
     if guarded and (observe or args.label is not None or args.pin is not None):
         raise ValueError("Foreground protection requires a new standalone assignment.")
-    project = Project(args.config_dir, create_state=not observe)
+    acceptance = getattr(args, "record_acceptance", None)
+    if acceptance is not None:
+        if not acceptance.strip() or guarded or observe or args.label is not None:
+            raise ValueError(
+                "Recording a guarded receipt is a separate local operation."
+            )
+    project = Project(args.config_dir, create_state=not observe and acceptance is None)
     if args.action == "bind":
         if args.branch != "master" and not args.repository:
             raise ValueError("Branch requires a repository.")
@@ -88,10 +101,10 @@ def run(args: argparse.Namespace):
     if args.action == "tick":
         return owner.tick()
     if getattr(args, "pin", None):
-        if args.action != "result" and not args.observe:
+        if args.action != "result" and not observe and acceptance is None:
             raise ValueError("A historical snapshot cannot grant a new dispatch.")
         pin = project.retained(args.pin)
-    elif observe:
+    elif observe or acceptance is not None:
         pin = project.selected()
     else:
         pin = project.current(force=True)
@@ -109,6 +122,21 @@ def run(args: argparse.Namespace):
             args.binding_key,
             unavailable_accounts=unavailable,
             excluded_vendors=excluded,
+        )
+
+    if acceptance is not None:
+        from .foreground import record_acceptance
+
+        return record_acceptance(
+            project,
+            acceptance,
+            pin,
+            host,
+            args.binding_key,
+            args.assignment,
+            args.placement,
+            unavailable,
+            excluded,
         )
 
     if guarded:
