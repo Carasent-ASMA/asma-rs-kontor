@@ -284,6 +284,14 @@ def _inspect(
         and info.get("ParentAgentId") == owner,
         "Native session mismatch.",
     )
+    if "closed" in (seat.get("status"), info.get("Status")):
+        require(
+            seat.get("status") == info.get("Status") == "closed"
+            and not seat.get("archivedAt")
+            and type(seat.get("waitingOn")) is int
+            and seat["waitingOn"] == 0,
+            "Unconfirmed closed session.",
+        )
     ready = (
         info.get("PendingPermissions") == []
         and all(info.get(key.title()) == attempt[key] for key in ("provider", "model", "mode"))
@@ -505,6 +513,61 @@ def _guard_work(place, attempt, info, rows, recovery, pool=None):
     return work, seq
 
 
+def _closed_reply(
+    project, fields, place, state, labels, check, info, rows, *, sealed=False, read_result=None
+):
+    """Read one registered original exchange. Never persist acceptance on its own."""
+    recovery = state.get("recovery") or {}
+    watch = recovery.get("watch")
+    require(
+        state["phase"] in ("sending", "accepted")
+        and (state["phase"] == "accepted") == ("accepted_id" in state["attempts"][-1])
+        and watch
+        and watch == state.get("watch_intent")
+        and recovery.get("attempts") == []
+        and "checkpoint_proof" not in state
+        and info["Status"] == "closed"
+        and info["placement_unchanged"]
+        and rows
+        and rows[-1].get("type") == "assistant_message"
+        and not any(row.get("type") in ("plugin", "provider_switch") for row in rows)
+        and not guidance._text(rows[-1].get("text")).startswith("[System Error] ")
+        and not continuation.checkpoint(fields, rows[-1])
+        and not continuation.quota_notice(state["attempts"][-1]["provider"], "idle", rows[-1]),
+        "No original closed-session reply.",
+    )
+    # A lost send acknowledgment leaves no accepted_id. Reuse the CLI
+    # correlation on a copy until the SDK proves the same committed turn.
+    title = fields["brief"].splitlines()[0]
+    attempt = dict(state["attempts"][-1])
+    shadow = dict(state, attempts=[*state["attempts"][:-1], attempt])
+    observed = _observe(shadow, info, rows, check, place, title, lambda: None)
+    require(observed["status"] == "accepted", "Unconfirmed original input.")
+    saved = state.get("reply_proof")
+    if sealed:
+        require(
+            saved
+            and rows[-1].get("messageId") == saved["message_id"]
+            and _sha(rows[-1]["text"]) == saved["result_sha256"],
+            "Original review changed.",
+        )
+    request = reply._registration(project, fields["goal_id"], watch)
+    guidance._sha(request.get("grant"))
+    proof = reply.proof(
+        state,
+        attempt,
+        place,
+        title,
+        labels,
+        None if sealed else rows,
+        review_probe=check if sealed else None,
+        read_result=read_result,
+        closed=True,
+    )
+    require(state.get("reply_proof", proof) == proof, "Native reply changed.")
+    return proof
+
+
 def _supervise(
     project,
     fields,
@@ -541,6 +604,26 @@ def _supervise(
     while True:
         if not observe and "initiator" in state:
             authorize()
+        if info.get("Status") == "closed":
+            # Closed is never an idle seat, a trigger or a live event source.
+            try:
+                require(
+                    terminal is None and (not observe or "reply_proof" in state),
+                    "Only the registered observer may recover a missing proof.",
+                )
+                proof = _closed_reply(project, fields, place, state, labels, check, info, rows)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                held = dict(state, status="history_unconfirmed")
+                held.pop("reply_proof", None)
+                return held
+            retain(proof)
+            return dict(
+                state,
+                status="reply_observed",
+                message_id=proof["input_id"],
+                reply_hash=proof["result_sha256"],
+                reply_proof=proof,
+            )
         receipt = _observe(state, info, rows, check, place, title, accept)
         checkpoint = state.get("checkpoint_proof")
         if "checkpoint_proof" in state and (
@@ -1648,20 +1731,34 @@ def _dispatch(
                     state["phase"] == "accepted"
                     and sealed_review == state.get("reply_proof")
                     and info["placement_unchanged"]
-                    and info.get("Status") == "idle"
+                    and info.get("Status") in ("idle", "closed")
                     and not state["recovery"]["attempts"],
                     "Original review changed.",
                 )
-                observed = reply.proof(
-                    state,
-                    attempt,
-                    place,
-                    title,
-                    labels,
-                    None,
-                    review_probe=check,
-                    read_result=read_review_result,
-                )
+                if info["Status"] == "closed":
+                    observed = _closed_reply(
+                        project,
+                        fields,
+                        place,
+                        state,
+                        labels,
+                        check,
+                        info,
+                        rows,
+                        sealed=True,
+                        read_result=read_review_result,
+                    )
+                else:
+                    observed = reply.proof(
+                        state,
+                        attempt,
+                        place,
+                        title,
+                        labels,
+                        None,
+                        review_probe=check,
+                        read_result=read_review_result,
+                    )
                 require(observed == sealed_review, "Recorded review changed.")
                 return dict(status="review_rechecked", reply_proof=observed)
             if state["phase"] in ("sending", "accepted", "checking", "resuming"):

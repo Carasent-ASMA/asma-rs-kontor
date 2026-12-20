@@ -557,7 +557,7 @@ class NativeReply(unittest.TestCase):
         self.assertTrue(watcher.pending(self.project))
         self.assertEqual(self.owner.sends, [fixture.PROMPT])
 
-    def committed(self, *, alter=lambda doc: None):
+    def committed(self, *, alter=lambda doc: None, body=ANSWER):
         sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
         sdk.write_text(
             sdk.read_text().replace(
@@ -599,7 +599,167 @@ class NativeReply(unittest.TestCase):
             )
             alter(document)
 
-        self.write(READ, answer(), alter=inject)
+        self.write(READ, answer(body), alter=inject)
+
+    def closed(self, *, alter=lambda doc: None, body=ANSWER):
+        self.a["info"]["Status"] = self.a["seat"]["status"] = "closed"
+        self.a["seat"]["waitingOn"] = 0
+
+        def finish(doc):
+            for agent in (doc["agent"], doc["page"]["agent"]):
+                agent.update(status="closed", attentionReason="finished")
+            alter(doc)
+
+        self.committed(alter=finish, body=body)
+
+    def test_registered_closed_reply_after_restart_only_seals_the_original_turn(self):
+        self.closed()
+        with (
+            patch.object(reply, "wait", side_effect=AssertionError("subscription")),
+            patch.object(d, "_wait_turn", side_effect=AssertionError("wait")),
+            patch.object(d.continuation, "trigger", side_effect=AssertionError("continuation")),
+            patch.object(d.direct, "resolve_direct", side_effect=AssertionError("placement")),
+        ):
+            self.assertEqual(self.scan()[0]["status"], "reply_observed")
+            state = self.state()
+            proof = state["reply_proof"]
+            self.assertIn("terminal_commit_sha256", proof)
+            self.assertNotIn("terminal_event_sha256", proof)
+            self.assertEqual(state["phase"], "accepted")
+            self.assertEqual(state["attempts"][-1]["accepted_id"], proof["input_id"])
+            self.assertEqual(self.scan(), [])
+            self.assertEqual(self.owner.deliver(observe=True)["reply_proof"], proof)
+            self.assertEqual(self.state(), state)
+        self.assertTrue(watcher.pending(self.project))
+        self.assertEqual(self.owner.sends, [fixture.PROMPT])
+        self.assertFalse((self.cli / "requests").exists())
+        self.assertFalse((self.cli / "listening").exists())
+
+    def test_closed_after_accepted_input_uses_exactly_the_same_identity(self):
+        self.assertEqual(self.scan()[0]["status"], "accepted")
+        accepted = self.state()["attempts"][-1]["accepted_id"]
+        self.closed()
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.state()["reply_proof"]["input_id"], accepted)
+        self.assertEqual(self.owner.sends, [fixture.PROMPT])
+
+    def test_closed_cannot_upgrade_a_live_only_event(self):
+        self.write(READ, answer())
+        self.finish()
+        saved = self.state()
+        self.assertIn("terminal_event_sha256", saved["reply_proof"])
+        self.closed()
+        held = self.owner.deliver(observe=True)
+        self.assertEqual(held["status"], "history_unconfirmed")
+        self.assertNotIn("reply_proof", held)
+        self.assertEqual(self.state(), saved)
+
+    def test_closed_reply_requires_consistent_finished_snapshots_and_commit(self):
+        original = self.state()
+        for change in (
+            lambda doc: doc["agent"].update(status="idle"),
+            lambda doc: doc["page"]["agent"].update(status="idle"),
+            lambda doc: doc["agent"].pop("attentionReason"),
+            lambda doc: doc["page"]["agent"].update(attentionReason="error"),
+            lambda doc: doc["agent"].update(providerUnavailable=True),
+            lambda doc: doc["agent"].update(lastError="failed"),
+            lambda doc: doc["agent"].update(nextTurnPending=True),
+            lambda doc: doc["agent"].update(pendingPermissions=[{}]),
+            lambda doc: doc["page"]["agent"].update(activeTurn={"id": "work"}),
+            lambda doc: doc["page"]["agent"].update(waitingOn=1),
+            lambda doc: doc["agent"].update(backgroundWork={"runningCount": 1}),
+            lambda doc: doc.update(queue=[{"id": "pending"}]),
+            lambda doc: doc.update(held=True),
+            lambda doc: doc["agent"]["persistence"].update(sessionId="different"),
+            lambda doc: doc["page"]["agent"]["runtimeInfo"].update(sessionId="different"),
+            lambda doc: doc["page"]["entries"][-1].pop("turnCompletionSha256"),
+            lambda doc: doc["page"]["entries"][2].update(turnId="another"),
+            lambda doc: doc["page"]["entries"][1]["item"].update(text="changed"),
+            lambda doc: doc["page"]["entries"][3]["item"].update(PEER),
+            lambda doc: doc.update(supported=False),
+        ):
+            with self.subTest(change=change):
+                self.closed(alter=change)
+                self.assertNotEqual(self.scan()[0]["status"], "reply_observed")
+                self.assertEqual(self.state(), original)
+                self.assert_unresolved()
+
+    def test_closed_readback_cannot_repair_missing_authority_or_continue_a_checkpoint(self):
+        self.closed()
+        original = self.state()
+        self.a["seat"]["status"] = "idle"
+        self.assertNotEqual(self.scan()[0]["status"], "reply_observed")
+        self.a["seat"]["status"] = "closed"
+        with patch.object(d.continuation, "checkpoint", return_value=True):
+            self.assertNotEqual(self.scan()[0]["status"], "reply_observed")
+        self.a["seat"]["waitingOn"] = 1
+        self.assertNotEqual(self.scan()[0]["status"], "reply_observed")
+        self.a["seat"]["waitingOn"] = 0
+        self.grant = None
+        self.assertNotEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.state(), original)
+        self.assert_unresolved()
+
+    def test_closed_readback_cannot_adopt_unregistered_work_or_seal_on_revocation(self):
+        self.closed()
+        original = self.state()
+        passive = self.owner.deliver(observe=True)
+        self.assertNotIn("reply_proof", passive)
+        self.assertNotEqual(passive["status"], "reply_observed")
+        prove = reply.proof
+
+        def revoke(*args, **kwargs):
+            proof = prove(*args, **kwargs)
+            self.grant = None
+            return proof
+
+        with patch.object(reply, "proof", revoke):
+            self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertEqual(self.state(), original)
+        self.grant = fixture.DIGEST
+        d.supervision.retire(self.project, self.goal)
+        with patch.object(d.continuation, "_native", side_effect=AssertionError("withdrawn")):
+            self.assertNotEqual(self.deliver()["status"], "reply_observed")
+        self.assertEqual(self.state(), original)
+        self.assertEqual(self.owner.sends, [fixture.PROMPT])
+
+    def test_closed_ordinary_assignment_still_expires(self):
+        self.closed()
+        original = self.state()
+        with (
+            patch.object(d, "_deadline", side_effect=d.DispatchError("expired")),
+            patch.object(d.continuation, "_native", side_effect=AssertionError("late work")),
+        ):
+            self.assertEqual(self.scan()[0]["status"], "expired")
+        self.assertEqual(self.state(), original)
+        self.assert_unresolved()
+
+    def test_closed_readback_rejects_later_inputs_and_unresolved_pool_events(self):
+        self.closed()
+        original = self.state()
+        rows = self.a["rows"]
+        for row in (
+            PEER,
+            dict(type="user_message", messageId="extra", text="later"),
+            dict(type="plugin", pluginId="zerosub"),
+            dict(type="provider_switch"),
+        ):
+            with self.subTest(row=row["type"]):
+                self.a["rows"] = [*rows[:-1], row, rows[-1]]
+                self.assertNotEqual(self.scan()[0]["status"], "reply_observed")
+                self.assertEqual(self.state(), original)
+                self.assert_unresolved()
+
+    def test_closed_readback_requires_the_original_cli_input_and_terminal_row(self):
+        original = self.state()
+        for row, key in ((0, "messageId"), (1, "text"), (2, "text"), (-1, "messageId")):
+            with self.subTest(row=row):
+                self.closed()
+                self.a["rows"] = deepcopy(self.a["rows"])
+                self.a["rows"][row][key] = "changed"
+                self.assertNotEqual(self.scan()[0]["status"], "reply_observed")
+                self.assertEqual(self.state(), original)
+                self.assert_unresolved()
 
     def test_committed_result_after_supervisor_loss_needs_no_second_input(self):
         self.committed()
@@ -1204,8 +1364,24 @@ class BoundReview(ReviewFixture):
         self.assertEqual(self.seat.scan(), [])
         self.assertFalse(watcher.pending(self.project))
 
+    def test_closed_recheck_never_takes_a_different_result(self):
+        self.observe()
+        self.seat.closed()
+        self.assertEqual(self.native_packet()["result"], ANSWER)
+        self.seat.closed(body="A different answer")
+        with self.assertRaises(ValueError):
+            self.native_packet()
+        self.assertEqual(len((self.seat.cli / "requests").read_text().splitlines()), 1)
+
+    def test_closed_bound_reply_preserves_the_separate_late_receipt_rule(self):
+        self.seat.closed()
+        self.receive_expired()
+
     def test_late_committed_reply_can_be_received_without_extending_the_send_window(self):
         self.seat.committed()
+        self.receive_expired()
+
+    def receive_expired(self):
         from datetime import datetime as clock, timezone
 
         class Later(clock):

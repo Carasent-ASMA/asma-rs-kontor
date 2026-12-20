@@ -607,6 +607,15 @@ try {
           !e.sourceSeqRanges?.length || e.sourceSeqRanges.at(-1).endSeq!==e.seqEnd ||
           e.sourceSeqRanges.some((r,j)=>r.startSeq!==(j?e.sourceSeqRanges[j-1].endSeq+1:e.seqStart) ||
             !Number.isSafeInteger(r.endSeq) || r.endSeq<r.startSeq))) throw Error();
+    // A closed snapshot may only confirm the original durable tail. Keep
+    // live events, historical windows and continuation admissions idle-only.
+    const closed=operation.closed===true;
+    if (closed && (prefix || following || later || inputs.length!==2 ||
+        !operation.commit || operation.commit!==operation.inputs[1][1] ||
+        !Array.isArray(queue.items))) throw Error();
+    const settled=a=>closed ?
+      a.status==="closed" && a.attentionReason==="finished" && !a.providerUnavailable &&
+      !a.internal && Array.isArray(a.pendingPermissions) : a.status==="idle";
     const effort=a=>a.effectiveThinkingOptionId??a.thinkingOptionId??null;
     const same=a=>a?.id===id && a.provider===agent.provider && a.model===agent.model &&
       a.persistence?.provider===agent.provider && a.persistence?.sessionId===sid &&
@@ -614,7 +623,7 @@ try {
       a.runtimeInfo?.model===agent.model && a.workspaceId===agent.workspaceId &&
       a.cwd===agent.cwd && a.title===agent.title && a.currentModeId===agent.currentModeId &&
       a.updatedAt===agent.updatedAt && a.usageScopeKey===agent.usageScopeKey && effort(a)===effort(agent) &&
-      a.status==="idle" && !a.archivedAt && !a.lastError && !a.activeTurn && !a.nextTurnPending &&
+      settled(a) && !a.archivedAt && !a.lastError && !a.activeTurn && !a.nextTurnPending &&
       a.waitingOn===0 && a.pendingPermissions?.length===0 &&
       (a.backgroundWork?.runningCount ?? a.backgroundWork?.count ?? 0)===0 &&
       Object.entries(operation.labels).every(([k,v])=>a.labels?.[k]===v);
@@ -669,6 +678,7 @@ try {
       const committed=hash(JSON.stringify(binding));
       if (tail.turnCompletionSha256!==committed) throw Error();
       evidence.committed=committed;
+      if (closed) evidence.attentionReason=agent.attentionReason;
     }
     if (operation.reviewId!==undefined) {
       if (input.clientMessageId!==operation.reviewId || input.messageId!==operation.reviewId)

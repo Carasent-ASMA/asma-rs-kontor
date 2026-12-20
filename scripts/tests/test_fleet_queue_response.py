@@ -201,8 +201,15 @@ class QueueResponse(unittest.TestCase):
 class LostResponse(fixture.ReviewFixture):
     lose_ack = True
 
+    def test_closed_recovery_rechecks_the_same_separate_queue_response(self):
+        self.seat.closed()
+        self.recover_and_recheck()
+
     def test_recover_and_recheck_the_original_sdk_response_without_another_send(self):
         self.seat.committed()
+        self.recover_and_recheck()
+
+    def recover_and_recheck(self):
         self.assertEqual(self.seat.scan()[0]["status"], "reply_observed")
         state = self.seat.state()
         self.assertNotIn("review_send_sha256", state)
