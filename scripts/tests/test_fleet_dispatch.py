@@ -331,8 +331,9 @@ class Dispatch(unittest.TestCase):
                 self.assertEqual(self.deliver()["status"], "interrupted")
                 a["info"]["Status"] = "idle"
                 a["rows"].append(dict(type="assistant_message", text="outcome"))
-                self.assertEqual(self.deliver(observe=True)["reply_hash"], d._sha("outcome"))
-                self.assertEqual(self.deliver()["status"], "reply_observed")
+                # No original session proof was enrolled on this asynchronous call.
+                self.assertEqual(self.deliver(observe=True)["status"], "history_unconfirmed")
+                self.assertEqual(self.deliver()["status"], "history_unconfirmed")
                 self.assertEqual(self.sends, [PROMPT])
                 self.assertEqual(len(self.agents), 2)
                 self.agents.clear()
@@ -763,6 +764,18 @@ class Supervised(unittest.TestCase):
         self.session = d._sha("session")
         self.pending = False
         self.failure = "Connection reset by peer"
+        # Continuation unit fixtures simulate the separate native reply proof.
+        # Test the real projected SDK boundary in test_fleet_reply.py.
+        self.proof = patch.object(
+            d.reply,
+            "proof",
+            lambda *args, **kwargs: dict(result_sha256=d._sha(args[-1][-1]["text"])),
+        )
+        self.proof.start()
+        self.addCleanup(self.proof.stop)
+        wait = patch.object(d.reply, "wait", return_value=None)
+        wait.start()
+        self.addCleanup(wait.stop)
         for key, fn in (
             ("snapshot", lambda *args: ("checkout", self.work)),
             (
@@ -1059,8 +1072,9 @@ class Supervised(unittest.TestCase):
         self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
         self.assertEqual(len(self.sent), 1)
 
-    def test_legacy_reservation_still_correlates_by_unique_prompt(self):
+    def test_legacy_prompt_without_native_admission_only_correlates_acceptance(self):
         self.start()
+        self.proof.stop()
         self.drop = "before"
         result = self.deliver(supervise=True)
         previous = result["recovery"]["attempts"][-1]
@@ -1074,7 +1088,9 @@ class Supervised(unittest.TestCase):
             dict(type="assistant_message", text="done"),
         ])
         self.a["info"]["Status"] = self.a["seat"]["status"] = "idle"
-        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        receipt = self.deliver(supervise=True)
+        self.assertEqual(receipt["status"], "history_unconfirmed")
+        self.assertEqual(receipt["recovery"]["attempts"][-1]["accepted_id"], "original")
         self.assertEqual(len(self.sent), 1)
 
     def test_reserved_checkout_cannot_move_or_acquire_a_second_sender(self):

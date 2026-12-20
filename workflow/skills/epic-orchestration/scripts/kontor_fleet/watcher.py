@@ -184,6 +184,7 @@ class Watcher:
     tracker: tracking.Tracker
     standing: Callable[[], Standing]
     schema: str = _SCHEMA
+    review_target: Callable | None = None
 
     def _standing(self) -> Standing:
         proof = self.standing()
@@ -351,6 +352,7 @@ class Watcher:
             check_handoff,
             authorized,
             watch_grant=partial(self.registration, retained=True),
+            review_target=self.review_target,
         )
 
     def tick(self, *, dry_run: bool = False) -> list[dict]:

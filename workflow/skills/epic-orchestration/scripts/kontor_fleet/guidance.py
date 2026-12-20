@@ -348,6 +348,27 @@ def _reassess(db: sqlite3.Connection, fields: dict, digest: str, payload_hash: s
     }
 
 
+@contextmanager
+def _review_write(db, goal, effect):
+    """Mark just the checked statement inside _history's immediate transaction.
+
+    No marker is committed, including on process loss. This is a compatibility
+    check for older binaries, never a substitute for the caller's validation.
+    """
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_writes'"
+    ).fetchone():
+        yield
+        return
+    if not db.in_transaction:
+        raise GuidanceError("Review write outside assignment transaction.")
+    db.execute("INSERT INTO review_writes VALUES (?,?)", (goal, effect))
+    try:
+        yield
+    finally:
+        db.execute("DELETE FROM review_writes WHERE goal=?", (goal,))
+
+
 def record(config_dir: Path, result: Path) -> dict:
     """Settle once or append an adverse reassessment. Exact retries are no-ops."""
     fields = _fields(result, _RESULT, _REASSESSMENT)
@@ -391,7 +412,26 @@ def record(config_dir: Path, result: Path) -> dict:
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
             ).fetchone():
                 job = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
-                if job and json.loads(job[0]).get("phase") == "resuming":
+                state = json.loads(job[0]) if job else {}
+                if "review_supersession" in state:
+                    if (
+                        state["phase"] != "superseded"
+                        or outcome == "verified"
+                        or state["attempts"][-1]["assignment_id"] != identity
+                        or payload.get("review_supersession_sha256")
+                        != _sha(state["review_supersession"])
+                    ):
+                        raise GuidanceError(
+                            "A superseded review requires its non-verdict evidence."
+                        )
+                elif "review_binding" in state and (
+                    "supersession_intent" in state
+                    or not state.get("review_send_sha256")
+                    or not state.get("reply_proof")
+                    or state["reply_proof"]["assignment_id"] != identity
+                ):
+                    raise GuidanceError("Reconcile the bound review input before settlement.")
+                if state.get("phase") == "resuming":
                     raise GuidanceError("Reconcile the reserved continuation before settlement.")
             # One final observation per stable goal, including a fallback
             # routed to another model, role, or policy in this project.
@@ -408,12 +448,13 @@ def record(config_dir: Path, result: Path) -> dict:
             ).fetchone():
                 raise GuidanceError("Evidence already recorded for a reassessment.")
             try:
-                db.execute(
-                    """INSERT INTO results
-                    (assignment_id, outcome, evidence_hash, payload_hash, request_hash)
-                    VALUES (?,?,?,?,?)""",
-                    (identity, outcome, digest, payload_hash, _hash(fields)),
-                )
+                with _review_write(db, goal, "result"):
+                    db.execute(
+                        """INSERT INTO results
+                        (assignment_id, outcome, evidence_hash, payload_hash, request_hash)
+                        VALUES (?,?,?,?,?)""",
+                        (identity, outcome, digest, payload_hash, _hash(fields)),
+                    )
             except sqlite3.IntegrityError:
                 raise GuidanceError("Evidence already recorded for another assignment.") from None
         return {

@@ -291,7 +291,7 @@ with supervision.owner(sys.argv[2], sys.argv[3]) as held:
     assert interrupted.calls == []
     assert job.tick() == [dict(goal_id=delivery.GOAL, status="reply_observed")]
     assert job.tick() == []
-    assert not watcher.pending(interrupted.project)
+    assert watcher.pending(interrupted.project)  # Unsettled, with no repeated observation.
     assert interrupted.calls == ["plan", "switch", "proof"]
     assert len(interrupted.agents) == len(interrupted.sends) == 1
     assert interrupted.work == "corrected"

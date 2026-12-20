@@ -66,17 +66,87 @@ def register(db, goal, request):
     db.execute("INSERT INTO supervised VALUES (?,?)", (goal, json.dumps(request)))
 
 
-def retire(project, goal):
+def protect_review(db):
+    """Fence older writers in the same transaction as the first bound reservation."""
+    # Do not use executescript here. It commits an open reservation.
+    db.execute("""CREATE TABLE IF NOT EXISTS review_writes (
+        goal TEXT PRIMARY KEY, effect TEXT NOT NULL)""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS bound_result BEFORE INSERT ON results
+        WHEN EXISTS (SELECT 1 FROM pins JOIN dispatch ON goal=goal_id
+                     WHERE assignment_id=NEW.assignment_id
+                     AND json_type(body,'$.review_binding') IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM review_writes
+                                     WHERE goal=goal_id AND effect='result'))
+        BEGIN SELECT RAISE(ABORT,'Review requires checked settlement'); END""")
+    pending = """SELECT 1 FROM dispatch WHERE goal=OLD.goal
+        AND json_type(body,'$.review_binding') IS NOT NULL
+        AND json_type(body,'$.review_disposition') IS NULL
+        AND json_type(body,'$.review_supersession') IS NULL"""
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS bound_slot BEFORE DELETE ON slots
+        WHEN EXISTS ({pending})
+        BEGIN SELECT RAISE(ABORT,'Pending review holds checkout'); END""")
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS bound_watch BEFORE DELETE ON supervised
+        WHEN EXISTS ({pending}) AND NOT EXISTS (
+            SELECT 1 FROM review_writes WHERE goal=OLD.goal AND effect='withdraw')
+        BEGIN SELECT RAISE(ABORT,'Pending review requires explicit withdrawal'); END""")
+
+
+def withdraw(db, goal, *, expected=None):
+    with guidance._review_write(db, goal, "withdraw"):
+        if expected is None:
+            return db.execute("DELETE FROM supervised WHERE goal=?", (goal,)).rowcount
+        return db.execute(
+            "DELETE FROM supervised WHERE goal=? AND request=?", (goal, json.dumps(expected))
+        ).rowcount
+
+
+def pending_review(db, goal):
+    """A guidance outcome cannot dispose of a separately bound formal review."""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+    ).fetchone():
+        return False
+    row = db.execute("SELECT body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+    if not row:
+        return False
+    state = json.loads(row[0])
+    return (
+        "review_binding" in state
+        and "review_disposition" not in state
+        and "review_supersession" not in state
+    )
+
+
+def retire(project, goal, *, interrupted=None):
     with guidance._history(project) as db:
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='supervised' AND type='table'"
         ).fetchone():
-            db.execute("DELETE FROM supervised WHERE goal=?", (goal,))
+            if interrupted is not None and pending_review(db, goal):
+                # A stopped caller must not wake anyone. Keep only the original
+                # registration for receipt reconciliation under its live grant.
+                row = db.execute(
+                    "SELECT revision,body FROM dispatch JOIN supervised USING(goal) "
+                    "WHERE goal=? AND request=?",
+                    (goal, json.dumps(interrupted)),
+                ).fetchone()
+                if not row:
+                    return
+                state = json.loads(row[1])
+                if state["revision"] != row[0] or state.get("review_paused"):
+                    return
+                state.update(review_paused=True, revision=row[0] + 1)
+                db.execute(
+                    "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
+                    (state["revision"], json.dumps(state, sort_keys=True), goal),
+                )
+                return
+            withdraw(db, goal)
 
 
-def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
+def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
-    from . import dispatch
+    from . import dispatch, notice
 
     if os.environ.get("PASEO_AGENT_ID"):
         raise ValueError("A watcher cannot impersonate another placement owner.")
@@ -112,22 +182,22 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                         "SELECT 1 FROM pins JOIN results USING (assignment_id) WHERE goal_id=?",
                         (goal,),
                     ).fetchone()
-                if done:
-                    retire(project, goal)
-                    continue
+                    # Retain only review custody. Never issue work after a result.
+                    if done and not pending_review(db, goal):
+                        db.execute("DELETE FROM supervised WHERE goal=? AND request=?", (goal, raw))
+                        continue
                 state = dispatch._read_state(project, goal)
-                recovery = state.get("recovery") or {}
-                if (
-                    state.get("phase") not in ("sending", "accepted", "checking", "resuming")
-                    or recovery.get("watch") != guidance._hash(request)
-                ):
-                    raise ValueError("Changed direct watch.")
-                try:
-                    dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
-                except dispatch.DispatchError:
-                    retire(project, goal)
-                    results.append({"goal_id": goal, "status": "expired"})
+                if "supersession_intent" in state:
+                    results.append({"goal_id": goal, "status": "owner_reconciliation"})
                     continue
+                recovery = state.get("recovery") or {}
+                if state.get("phase") not in (
+                    "sending",
+                    "accepted",
+                    "checking",
+                    "resuming",
+                ) or recovery.get("watch") != guidance._hash(request):
+                    raise ValueError("Changed direct watch.")
 
                 def verify():
                     check_authority()
@@ -143,6 +213,25 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                     check_handoff(*args)
                     verify()
 
+                if "reply_proof" in state:
+                    # Only an originally bound notice may reach the owner.
+                    # Never issue another assignment after the first reply.
+                    status = notice.reconcile(project, goal, state, request, verify, review_target)
+                    if status:
+                        results.append({"goal_id": goal, "status": status})
+                    continue
+                if done:
+                    raise ValueError("Settled review without a matching observation.")
+                # A send deadline never authorizes another attempt. A bound
+                # review can still yield a committed original reply afterward.
+                receipt_only = bool(state.get("review_paused"))
+                try:
+                    dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
+                except dispatch.DispatchError:
+                    if not state.get("review_binding"):
+                        results.append({"goal_id": goal, "status": "expired"})
+                        continue
+                    receipt_only = True
                 verify()
 
                 receipt = dispatch._dispatch(
@@ -155,18 +244,12 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None):
                     tuple(request["excluded"]),
                     guard,
                     lease=(project, goal),
-                    supervise=True,
+                    supervise=not receipt_only,
                     watch=request,
                     orphan=goal,
                     authorize=verify,
                 )
                 status = receipt["status"]
-                if status in (
-                    "reply_observed",
-                    "later_input",
-                    "no_progress",
-                ):
-                    retire(project, goal)
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):
             status = "held"
         results.append({"goal_id": goal, "status": status})

@@ -1,0 +1,772 @@
+"""Correlate a terminal native reply. Never accept a verdict or deliver a message."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+
+from . import continuation, guidance
+
+
+def peer(item: dict) -> bool:
+    """Paseo can represent a new peer input as a completed tool, even on the same turn."""
+    return (
+        "agentMessage" in item
+        or item.get("name") == "agent_message"
+        or str(item.get("callId", "")).startswith("paseo-agent-message:")
+    )
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _id(value: str) -> str:
+    if len(guidance._text(value)) > 256 or not value.isprintable() or value.strip() != value:
+        raise ValueError("Invalid native reply identity.")
+    return value
+
+
+def _route(attempt):
+    fields = ("account", "provider", "model", "mode", "effort", "nonce")
+    return guidance._hash([attempt[k] for k in fields])
+
+
+def wait(state, attempt, labels, rows, seconds):
+    """Observe only a running reserved input, within the existing foreground wait."""
+    if seconds <= 0:
+        return None
+    try:
+        previous = state["recovery"]["attempts"]
+        active = previous[-1] if previous else attempt
+        transport = active.get("resume") or active.get("switch") or {}
+        expected = _id(active.get("accepted_id", transport.get("id")))
+        user = next(row for row in reversed(rows) if row.get("type") == "user_message")
+        if user.get("messageId") != expected or _digest(user["text"]) != active["prompt_hash"]:
+            return None
+        operation = dict(
+            step="terminal",
+            labels=labels,
+            input=expected,
+            prompt=active["prompt_hash"],
+            deadline=int(1000 * (time.time() + min(10, seconds))),
+        )
+        witness = continuation._native(attempt, operation)
+        return {} if witness == {"waiting": True} else witness
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration):
+        # Losing a live stream cannot create permission to retry or infer completion.
+        return None
+
+
+def before_next_input(state, attempt, place, title, labels, rows, fields, *, probe=None) -> dict:
+    """Match a displaced original exchange and any following input before retaining evidence."""
+    window = None
+    if probe is not None:
+        # A full CLI page may have displaced even the original ready exchange.
+        # Anchor the SDK tail to the CLI and re-read the original page during proof.
+        if not rows:
+            raise ValueError("History has no matching tail.")
+        tail = rows[-1]
+        if tail.get("type") not in ("assistant_message", "user_message") or any(
+            peer(row) for row in rows
+        ):
+            raise ValueError("No matching current tail.")
+        initial = continuation._native(
+            attempt,
+            dict(
+                step="prefix",
+                session=state["recovery"]["session"],
+                tail=[tail["type"], _id(tail["messageId"]), _digest(guidance._text(tail["text"]))],
+                ready=attempt["ready_id"],
+                prompt=attempt["prompt_hash"],
+            ),
+        )
+        rows = initial["rows"]
+        if not isinstance(rows, list) or len(rows) not in (4, 5):
+            raise ValueError("Incomplete original interval.")
+        window = guidance._sha(initial["window"])
+        identity = _id(rows[2]["messageId"])
+        if (
+            rows[0].get("messageId") != attempt["ready_id"]
+            or rows[0].get("text") != probe
+            or rows[1].get("text", "").strip() != "READY"
+            or _digest(guidance._text(rows[2]["text"])) != attempt["prompt_hash"]
+            or attempt.get("accepted_id", identity) != identity
+        ):
+            raise ValueError("Displaced send does not match the reservation.")
+        attempt = dict(attempt, accepted_id=identity)
+    if any(peer(row) for row in rows):
+        raise ValueError("Cannot isolate a peer conversation.")
+    boundary = next(
+        (n for n, row in enumerate(rows) if n > 2 and row.get("type") == "user_message"), None
+    )
+    current = window is not None and len(rows) == 4 and not boundary
+    if not current and (boundary is None or boundary < 4):
+        raise ValueError("No separate native input after the reply.")
+    last = rows[-1] if current else rows[boundary - 1]
+    following = None if current else rows[boundary]
+    ids = [_id(row["messageId"]) for row in (rows[0], rows[2], last, following) if row is not None]
+    if (
+        last.get("type") != "assistant_message"
+        or guidance._text(last["text"]).startswith("[System Error] ")
+        or continuation.checkpoint(fields, last)
+        or continuation.quota_notice(attempt["provider"], "idle", last)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("Ambiguous original reply.")
+    return proof(
+        state,
+        attempt,
+        place,
+        title,
+        labels,
+        rows[:boundary],
+        following=None
+        if current
+        else [
+            _id(following["messageId"]),
+            guidance._sha(following["text"])
+            if window
+            else _digest(guidance._text(following["text"])),
+        ],
+        window=window,
+    )
+
+
+class _QueueReceipt:
+    """Capture a native queue response separately from the immutable reply proof."""
+
+    digest: str | None = None
+
+
+class _ReviewResult:
+    """Keep the selected body out of the evidence returned to dispatch."""
+
+    text: str | None = None
+
+
+def proof(
+    state,
+    attempt,
+    place,
+    title,
+    labels,
+    rows,
+    *,
+    terminal=None,
+    review_probe=None,
+    read_result: _ReviewResult | _QueueReceipt | None = None,
+    following=None,
+    window=None,
+) -> dict:
+    """Compare independent SDK evidence with the CLI and original session reservation."""
+    recovery = state.get("recovery")
+    if not recovery:
+        raise ValueError("Missing session enrollment.")
+    previous = recovery["attempts"]
+    active = previous[-1] if previous else attempt
+    saved = state.get("reply_proof")
+    if review_probe is not None:
+        if (
+            terminal
+            or previous
+            or rows is not None
+            or not saved
+            or "terminal_commit_sha256" not in saved
+        ):
+            raise ValueError("Only a sealed original review has a historical interval.")
+        inputs = [
+            [_id(attempt["ready_id"]), _digest(review_probe)],
+            [_id(saved["input_id"]), guidance._sha(saved["input_sha256"])],
+        ]
+        last_hash = guidance._sha(saved["result_sha256"])
+        last_id = _id(saved["message_id"])
+    else:
+        inputs = [
+            [_id(r["messageId"]), _digest(r["text"])]
+            for r in rows
+            if r.get("type") == "user_message"
+        ]
+        last_hash = _digest(guidance._text(rows[-1]["text"]))
+        last_id = _id(rows[-1].get("messageId"))
+    if not inputs:
+        raise ValueError("No accepted review input.")
+    admission = None
+    if previous:
+        transport = active.get("resume") or active.get("switch")
+        if not transport or transport["id"] != active["accepted_id"]:
+            raise ValueError("Missing continuation identity.")
+        admission = transport["admission"]
+    operation = dict(step="reply", labels=labels, inputs=inputs, ready=recovery["seq"])
+    if review_probe is not None:
+        operation["through"] = saved["through"]
+    if not terminal and (not saved or "terminal_commit_sha256" in saved):
+        if not recovery.get("watch"):
+            raise ValueError("No registered observer for a committed reply.")
+        expected = active["prompt_hash"]
+        if previous and active.get("switch"):
+            expected = guidance._sha(active["switch"]["intent"]["composed"])
+            if admission["composed"] != expected:
+                raise ValueError("Changed native switch handoff.")
+        operation["commit"] = expected
+    if following is not None or window is not None:
+        if previous or saved or terminal or "commit" not in operation:
+            raise ValueError("Only an original committed reply can precede another input.")
+        operation["following"] = following
+        if window is not None:
+            operation["window"] = window
+    if state.get("review_required"):
+        operation["reviewId"] = _id(state["review_input"])
+        if terminal and not previous and not saved and recovery.get("watch"):
+            # A foreground event must agree with an independently committed
+            # original turn when present. Never upgrade an earlier observation.
+            operation["liveCommit"] = active["prompt_hash"]
+    receipt = type(read_result) is _QueueReceipt
+    if receipt or (review_probe is not None and state.get("review_send_recovered")):
+        if review_probe is None or "reviewId" not in operation or "commit" not in operation:
+            raise ValueError("Queue receipts require the original committed review.")
+        operation["queueResponseFor"] = operation["reviewId"]
+    if read_result is not None and not receipt:
+        if (
+            type(read_result) is not _ReviewResult
+            or read_result.text is not None
+            or review_probe is None
+            or "reviewId" not in operation
+        ):
+            raise ValueError("Only a sealed formal review can supply a result.")
+        operation["reviewResult"] = dict(
+            message=last_id,
+            digest=last_hash,
+            committed=guidance._sha(saved["terminal_commit_sha256"]),
+            turn=guidance._sha(saved["turn_readback_sha256"]),
+        )
+    data = continuation._native(attempt, operation)
+    message = _id(data["message"])
+    turn = _id(data["turn"])
+    if (
+        data["session"] != guidance._sha(recovery["session"])
+        or data["status"] != "idle"
+        or data["error"] is not None
+        or data["title"] != _digest(title)
+        or any(data[key] != place[key] for key in ("workspace_id", "cwd"))
+        or any(data[key] != attempt[key] for key in ("provider", "model", "effort", "mode"))
+        or data["input"] != active["accepted_id"]
+        or data["input"] != inputs[-1][0]
+        or data["prompt"] != active["prompt_hash"]
+        or data["prompt"] != inputs[-1][1]
+        or data["last"] != last_hash
+        or last_id != message
+        or message == data["input"]
+        or type(data["first"]) is not int
+        or type(data["seq"]) is not int
+        or not active.get("seq", recovery["seq"]) < data["first"] < data["seq"]
+    ):
+        raise ValueError("Native reply changed.")
+    if previous and (admission["first"], admission["turn"], admission["session"]) != (
+        data["first"],
+        _digest(turn),
+        data["session"],
+    ):
+        raise ValueError("Different continuation turn.")
+    footer = guidance._sha(data["footer"])
+    if "commit" in operation:
+        source = {"terminal_commit_sha256": guidance._sha(data.get("committed"))}
+        if saved is not None and (
+            saved.get("terminal_commit_sha256") != source["terminal_commit_sha256"]
+            or "terminal_event_sha256" in saved
+            or footer != saved.get("terminal_footer_sha256")
+        ):
+            raise ValueError("Saved completion changed.")
+    elif saved is not None:
+        source = {"terminal_event_sha256": guidance._sha(saved.get("terminal_event_sha256"))}
+        if footer != saved.get("terminal_footer_sha256"):
+            raise ValueError("Saved terminal evidence changed.")
+    else:
+        keys = (
+            "session",
+            "input",
+            "prompt",
+            "turn",
+            "provider",
+            "first",
+            "seq",
+            "message",
+            "last",
+            "footer",
+        )
+        if not terminal or any(terminal[k] != data[k] for k in keys):
+            raise ValueError("No matching live completion and saved terminal row.")
+        source = {"terminal_event_sha256": guidance._sha(terminal["event"])}
+        if "liveCommit" in operation and "committed" in data:
+            source = {"terminal_commit_sha256": guidance._sha(data["committed"])}
+    if state.get("review_required"):
+        if data["input"] != state["review_input"]:
+            raise ValueError("A different input cannot answer this review.")
+        source["turn_readback_sha256"] = guidance._sha(data.get("reviewTurn"))
+    # Persist a bounded observation only. No prompt, response or provider data.
+    bound = dict(
+        scope=state["scope"],
+        goal_id=labels["operation"],
+        assignment_id=attempt["assignment_id"],
+        route_sha256=_route(attempt),
+        reviewer=dict(native_id=attempt["agent_id"], session_id=_id(data["sid"])),
+        input_id=data["input"],
+        input_sha256=data["prompt"],
+        turn_id=turn,
+        message_id=message,
+        result_sha256=data["last"],
+        **source,
+        terminal_footer_sha256=footer,
+        session_sha256=data["session"],
+        first=data["first"],
+        through=data["seq"],
+    )
+    observation = dict(bound, return_readback_sha256=guidance._hash(bound))
+    if "queueResponseFor" in operation:
+        digest = guidance._sha(data.get("queueResponseSha256"))
+        if observation != saved or state.get("review_send_sha256", digest) != digest:
+            raise ValueError("Saved queue evidence changed.")
+        if receipt:
+            read_result.digest = digest
+    if read_result is not None and not receipt:
+        text = guidance._text(data.get("result"))
+        if observation != saved or _digest(text) != last_hash:
+            raise ValueError("Native review result changed.")
+        read_result.text = text
+    return observation
+
+
+def _recheck_commit(project: str, goal: str, watch: str, evidence: dict, read_result=None) -> None:
+    """Re-read only the exact registered assignment before returning its result."""
+    from . import dispatch, watcher
+
+    request = _registration(project, goal, watch)
+    if read_result is not None:
+        guidance._sha(request.get("grant"))
+    pin = Path(request["config"])
+    if guidance._config(pin)[0] != project:
+        raise ValueError("Different review project.")
+    current = dispatch._dispatch(
+        pin,
+        Path(request["host"]),
+        request["binding"],
+        Path(request["assignment"]),
+        Path(request["placement"]),
+        tuple(request["unavailable"]),
+        tuple(request["excluded"]),
+        watcher.check_handoff,
+        lease=None,
+        sealed_review=evidence,
+        read_review_result=read_result,
+    )
+    if (
+        current.get("status") != "review_rechecked"
+        or current.get("reply_proof") != evidence
+        or _registration(project, goal, watch) != request
+    ):
+        raise ValueError("Committed native reply no longer confirmed.")
+
+
+def recover_ack(project, goal, state, verify):
+    """Join a separately recorded native queue response to a sealed turn, without a send."""
+    if state.get("review_send_sha256") or not state.get("review_required"):
+        return
+    proof = state["reply_proof"]
+    if (
+        not state.get("review_binding")
+        or "terminal_commit_sha256" not in proof
+        or state["review_input"] != proof["input_id"]
+        or verify() is False
+    ):
+        raise ValueError("Queue response recovery requires the original authorized review.")
+    watch = state["recovery"]["watch"]
+    receipt = _QueueReceipt()
+    _recheck_commit(project, goal, watch, proof, receipt)
+    recovered = dict(
+        state,
+        review_send_sha256=guidance._sha(receipt.digest),
+        review_send_recovered=True,
+        revision=state["revision"] + 1,
+    )
+    start = _start(recovered, proof)
+    _retained(recovered, goal, state["scope"], proof["assignment_id"], start, _canonical(start))
+    if verify() is False:
+        raise ValueError("Review authorization changed.")
+    with guidance._history(project, wait=False) as db:
+        row = db.execute(
+            "SELECT revision,body FROM dispatch JOIN slots USING(goal) WHERE goal=? AND slot=?",
+            (goal, state["slot"]),
+        ).fetchone()
+        if not row or row[0] != state["revision"] or json.loads(row[1]) != state:
+            raise ValueError("Review changed during receipt recovery.")
+        _registered(db, goal, watch)
+        db.execute(
+            "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
+            (recovered["revision"], json.dumps(recovered, sort_keys=True), goal),
+        )
+    state.update(recovered)
+
+
+def _canonical(value: dict) -> str:
+    return _digest(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+
+
+def bind(bind_review, project, goal, scope, place, parent, attempt):
+    """Link the owner's already committed assignment to this native reservation.
+
+    The owner must bind idempotently and read back its initial checkpoint under
+    its own lock. It receives hashes and placement identifiers only.
+    """
+    request = dict(
+        project=project,
+        goal_id=goal,
+        scope=scope,
+        assignment_id=attempt["assignment_id"],
+        epic=place["epic"],
+        task=place["task"],
+        native_id=attempt["agent_id"],
+        input_sha256=attempt["prompt_hash"],
+    )
+    assignment = bind_review(dict(request))
+    if not isinstance(assignment, dict):
+        raise ValueError("Missing review binding.")
+    reviewer = assignment.get("reviewer")
+    owner = assignment.get("owner")
+    if (
+        not isinstance(reviewer, dict)
+        or not isinstance(owner, dict)
+        or any(assignment.get(k) != request[k] for k in ("epic", "task", "input_sha256"))
+        or reviewer.get("native_id") != request["native_id"]
+        or _id(owner.get("native_id")) == reviewer["native_id"]
+        or (parent and parent != owner["native_id"])
+        or type(assignment.get("generation")) is not int
+        or assignment["generation"] < 1
+    ):
+        raise ValueError("Review owner or assignment changed.")
+    _id(owner.get("session_id"))
+    if reviewer.get("session_id") is not None:
+        _id(reviewer["session_id"])
+    return dict(
+        assignment_sha256=_canonical(assignment),
+        request_key=_id(assignment.get("request_key")),
+        placement_id=_id(reviewer.get("placement_id")),
+        session_id=reviewer.get("session_id"),
+        operation=_id(assignment.get("operation")),
+        generation=assignment["generation"],
+        owner_sha256=_canonical(owner),
+        epic=place["epic"],
+    )
+
+
+def send(state, attempt, place, title, ready, prompt, release):
+    """Use the qualified queue directly. The CLI omits the message identity."""
+    from datetime import datetime, timezone
+
+    expiry = datetime.strptime(attempt["send_expiry"], "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc
+    )
+    operation = dict(
+        step="review",
+        cwd=place["cwd"],
+        workspace=place["workspace_id"],
+        title=title,
+        messageId=_id(state["review_input"]),
+        text=prompt,
+        source={k: attempt[k] for k in ("provider", "model", "mode", "effort")},
+        session=guidance._sha(state["recovery"]["session"]),
+        seq=state["recovery"]["seq"],
+        priorInput=attempt["ready_id"],
+        error=None,
+        last=_digest(ready["text"]),
+        reviewerSession=state["review_binding"]["session_id"],
+        expiry=int(expiry.timestamp() * 1000),
+    )
+    if _digest(prompt) != attempt["prompt_hash"]:
+        raise ValueError("Changed formal review input.")
+    result = continuation._native(attempt, operation, reserve=lambda: release)
+    return result
+
+
+def _start(state, evidence):
+    binding = state["review_binding"]
+    if state["review_input"] != evidence["input_id"]:
+        raise ValueError("Mismatched review input.")
+    return dict(
+        source="paseo-direct",
+        assignment_sha256=binding["assignment_sha256"],
+        request_key=binding["request_key"],
+        placement_id=binding["placement_id"],
+        reviewer=evidence["reviewer"],
+        input_id=evidence["input_id"],
+        input_sha256=evidence["input_sha256"],
+        turn_id=evidence["turn_id"],
+        send_response_sha256=guidance._sha(state.get("review_send_sha256")),
+        turn_readback_sha256=guidance._sha(evidence.get("turn_readback_sha256")),
+    )
+
+
+def review_start(project: str, goal: str, scope: str, assignment_id: str) -> dict:
+    """Return an association only from an acknowledged send and independent turn."""
+    from . import dispatch
+
+    state = dispatch._read_state(project, goal, observe=True)
+    if not state.get("review_required") or not state.get("reply_proof"):
+        raise ValueError("No sealed, bound review.")
+    start = _start(state, state["reply_proof"])
+    evidence = _retained(state, goal, scope, assignment_id, start, _canonical(start))
+    _check_source(project, goal, state, evidence)
+    return start
+
+
+def _check_source(project, goal, state, proof, read_result=None):
+    if "terminal_commit_sha256" in proof:
+        _recheck_commit(project, goal, state["recovery"]["watch"], proof, read_result)
+    elif read_result is not None:
+        raise ValueError("Native result retrieval requires a committed turn.")
+    else:
+        _registration(project, goal, state["recovery"]["watch"])
+
+
+def _retained(state, goal, scope, assignment_id, start, association):
+    if not state.get("review_required") or not state.get("review_binding"):
+        raise ValueError("No bound review.")
+    evidence = state.get("reply_proof")
+    if not isinstance(evidence, dict) or state["scope"] != scope:
+        raise ValueError("No matching retained observation.")
+    body = dict(evidence)
+    readback = body.pop("return_readback_sha256", None)
+    sources = {"terminal_event_sha256", "terminal_commit_sha256"}.intersection(body)
+    if len(sources) != 1:
+        raise ValueError("Missing or ambiguous completion evidence.")
+    guidance._sha(body[sources.pop()])
+    guidance._sha(body.get("terminal_footer_sha256"))
+    attempt = state["attempts"][-1]
+    recovery = state.get("recovery") or {}
+    if (
+        state["phase"] != "accepted"
+        or not recovery.get("watch")
+        or readback != guidance._hash(body)
+        or body["goal_id"] != goal
+        or body["scope"] != scope
+        or body["assignment_id"] != assignment_id
+        or attempt["assignment_id"] != assignment_id
+        or body["reviewer"]["native_id"] != attempt["agent_id"]
+        or body["route_sha256"] != _route(attempt)
+        or body["input_id"] != attempt["accepted_id"]
+        or body["input_sha256"] != attempt["prompt_hash"]
+        or body["session_sha256"] != recovery["session"]
+        or recovery["attempts"]
+    ):
+        raise ValueError("Original review input changed.")
+    fields = {
+        "source",
+        "assignment_sha256",
+        "request_key",
+        "reviewer",
+        "placement_id",
+        "input_id",
+        "input_sha256",
+        "turn_id",
+        "send_response_sha256",
+        "turn_readback_sha256",
+    }
+    if not isinstance(start, dict) or start.keys() != fields:
+        raise ValueError("Incomplete review association.")
+    guidance._sha(start["assignment_sha256"])
+    _id(start["request_key"])
+    _id(start["placement_id"])
+    binding = state["review_binding"]
+    if start != _start(state, evidence) or binding["session_id"] not in (
+        None,
+        evidence["reviewer"]["session_id"],
+    ):
+        raise ValueError("Wrong bound review.")
+    if (
+        _canonical(start) != association
+        or start["source"] != "paseo-direct"
+        or any(start[k] != evidence[k] for k in ("reviewer", "input_id", "input_sha256", "turn_id"))
+        or len(
+            {
+                guidance._sha(start["send_response_sha256"]),
+                guidance._sha(start["turn_readback_sha256"]),
+                evidence["return_readback_sha256"],
+            }
+        )
+        != 3
+    ):
+        raise ValueError("No matching review association.")
+
+    return evidence
+
+
+def _packet(evidence, association, result):
+    if _digest(guidance._text(result)) != evidence["result_sha256"]:
+        raise ValueError("Different review result.")
+    return dict(
+        source="paseo-direct",
+        association_sha256=association,
+        result=result,
+        **{
+            k: evidence[k]
+            for k in (
+                "reviewer",
+                "input_id",
+                "turn_id",
+                "message_id",
+                "result_sha256",
+                "return_readback_sha256",
+            )
+        },
+    )
+
+
+def review_return(
+    project: str,
+    goal: str,
+    scope: str,
+    assignment_id: str,
+    start: dict,
+    association: str,
+    read_result: Callable[[], str] | None = None,
+    *,
+    check_authority: Callable[[], bool | None] | None = None,
+) -> dict:
+    """Read the bound reply from a committed native turn or the receiver's own source.
+
+    The native reader requires the owner to check the original grant before
+    and after retrieval. The check must raise or return False on refusal.
+    The receiver owns verification of the association, receipt and disposition.
+    """
+    from . import dispatch
+
+    def observed(result=None):
+        state = dispatch._read_state(project, goal, observe=True)
+        proof = _retained(state, goal, scope, assignment_id, start, association)
+        _check_source(project, goal, state, proof, result)
+        return proof, state["recovery"]["watch"]
+
+    def verify():
+        if not callable(check_authority) or check_authority() is False:
+            raise ValueError("Missing current review authority.")
+
+    verify_grant = read_result is None or check_authority is not None
+    if verify_grant:
+        verify()
+    if read_result is None:
+        result = _ReviewResult()
+        evidence, watch = observed(result)
+        packet = _packet(evidence, association, result.text)
+    else:
+        evidence, watch = observed()
+        packet = _packet(evidence, association, read_result())
+    if observed() != (evidence, watch):
+        raise ValueError("Different review observation.")
+    if verify_grant:
+        verify()
+        _registration(project, goal, watch)
+    return packet
+
+
+def _registration(project: str, goal: str, watch: str) -> dict:
+    path = guidance._state_file(guidance._sha(project), create=False)
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            return _registered(db, goal, watch)
+    except sqlite3.Error as exc:
+        raise ValueError("Cannot confirm the original watch.") from exc
+
+
+def _registered(db, goal, watch):
+    rows = db.execute("SELECT request FROM supervised WHERE goal=?", (goal,)).fetchmany(2)
+    if len(rows) != 1:
+        raise ValueError("No unique current watch.")
+    request = json.loads(rows[0][0])
+    if (
+        not isinstance(request, dict)
+        or request.get("goal_id") != goal
+        or guidance._hash(request) != watch
+    ):
+        raise ValueError("Review watch changed.")
+    return request
+
+
+def confirm_disposition(project, goal, scope, assignment_id, start, read_disposition):
+    """Acknowledge the original owner's durable disposition, never issue a decision.
+
+    The authorized workflow supplies its verified immutable audit and archived
+    return under its own custody rules. Only their digests enter the fleet ledger.
+    """
+    from . import dispatch
+
+    state = dispatch._read_state(project, goal, observe=True)
+    digest = _verified_disposition(state, goal, scope, assignment_id, start, read_disposition)
+    with guidance._history(project, wait=False) as db:
+        row = db.execute("SELECT revision,body FROM dispatch WHERE goal=?", (goal,)).fetchone()
+        if not row:
+            raise ValueError("Missing original assignment.")
+        current = json.loads(row[1])
+        if row[0] != current.get("revision"):
+            raise ValueError("Inconsistent review revision.")
+        # A simultaneous exact confirmation can advance the revision only once.
+        if "review_disposition" in state:
+            if current != state or state["review_disposition"] != digest:
+                raise ValueError("Review already changed.")
+            return dict(recorded=False, disposition_sha256=digest)
+        sealed = dict(state, review_disposition=digest, revision=state["revision"] + 1)
+        if current == sealed:
+            return dict(recorded=False, disposition_sha256=digest)
+        if current != state:
+            raise ValueError("Review already changed.")
+        _registered(db, goal, current["recovery"]["watch"])
+        db.execute(
+            "UPDATE dispatch SET revision=?,body=? WHERE goal=?",
+            (sealed["revision"], json.dumps(sealed, sort_keys=True), goal),
+        )
+    return dict(recorded=True, disposition_sha256=digest)
+
+
+def _verified_disposition(state, goal, scope, assignment_id, start, read_disposition):
+    if not state.get("review_required"):
+        raise ValueError("No bound review.")
+    association = _canonical(start)
+    proof = _retained(state, goal, scope, assignment_id, start, association)
+    record = read_disposition()
+    if not isinstance(record, tuple) or len(record) != 2:
+        raise ValueError("Missing owner records.")
+    audit, returned = record
+    if (
+        not isinstance(audit, dict)
+        or not isinstance(returned, dict)
+        or returned != _packet(proof, association, returned.get("result"))
+    ):
+        raise ValueError("Owner return changed.")
+    binding = state["review_binding"]
+    linked = dict(
+        assignment_sha256=binding["assignment_sha256"],
+        association_sha256=association,
+        return_evidence_sha256=_canonical(returned),
+    )
+    receipt = _canonical(
+        dict(linked, message_id=proof["message_id"], result_sha256=proof["result_sha256"])
+    )
+    decision = audit.get("disposition")
+    if (
+        audit.get("phase") != "disposed"
+        or type(audit.get("generation")) is not int
+        or any(audit.get(k) != binding[k] for k in ("operation", "generation", "epic"))
+        or _canonical(audit.get("owner")) != binding["owner_sha256"]
+        or any(audit.get(k) != v for k, v in linked.items())
+        or audit.get("receipt_sha256") != receipt
+        or not isinstance(decision, dict)
+        or decision.keys() != {"receipt_sha256", "decision", "next_disposition"}
+        or decision["receipt_sha256"] != receipt
+        or decision.get("decision") not in ("accept", "reject")
+    ):
+        raise ValueError("No matching terminal review disposition.")
+    guidance._text(decision.get("next_disposition"))
+    return _canonical(audit)
