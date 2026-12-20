@@ -51,6 +51,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
   const [root, setRoot] = useState<string>();
   const [edit, setEdit] = useState<FolderProject>();
   const [original, setOriginal] = useState<FolderProject>();
+  const [link, setLink] = useState<FolderListing>();
   const [replacement, setReplacement] = useState<FolderListing>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -61,7 +62,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
   const disabled = !available || busy || state.saving;
   const navigate = (next: ProjectMode) => {
     generation.current++;
-    setReplacement(undefined);
+    setLink(undefined); setReplacement(undefined);
     setBusy(false); setError(""); setMode(next); setListing(undefined); setPath("~");
   };
   const save = async (next: Partial<ProjectLibrary>, done: () => void) => {
@@ -83,24 +84,45 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
     navigate("edit");
   };
   const current = !original || projects.some(p => p.id === original.id && p.path === original.path &&
-    p.name === original.name && p.icon === original.icon && p.color === original.color);
-  const saveProject = async () => {
+    p.workspacePath === original.workspacePath && p.name === original.name && p.icon === original.icon && p.color === original.color);
+  const saveProject = async (choice?: "keep" | "root") => {
     if (disabled || !current || !edit?.name.trim() || !edit.path.trim()) return;
     const id = ++generation.current;
     setError(""); setBusy(true);
     try {
       // Verify even an unchanged path. A move can leave an old shortcut at the same address.
       const requested = edit.path;
-      const checked = await read({ hostId, path: requested, action: "verify" });
+      const root = await read({ hostId, path: requested, action: "verify" });
       if (generation.current !== id) return;
-      const value = { ...edit, name: edit.name.trim(), id: checked.aliasId ?? checked.id,
-        path: checked.aliasId ? requested : checked.path };
+      const { workspacePath, ...details } = edit;
+      // Only offer the operator's own previously pinned alias. Never discover or adopt an unrelated workspace.
+      if (!choice && original && !workspacePath && !root.aliasId && original.path !== root.path &&
+          root.matchingIds?.includes(original.id) && root.id !== original.id) {
+        setLink(root);
+        return;
+      }
+      if (link && (root.id !== link.id || root.path !== link.path || root.aliasId)) {
+        setLink(undefined);
+        return setError("The root folder changed. Check the path and save again.");
+      }
+      const native = choice === "root" ? undefined : choice === "keep" ? original?.path : workspacePath;
+      let checked = root;
+      if (native) {
+        checked = await read({ hostId, path: native, action: "verify" });
+        if (generation.current !== id) return;
+        if (root.aliasId || !checked.aliasId || root.id !== checked.id || root.path !== checked.path ||
+            (choice === "keep" && checked.aliasId !== original?.id))
+          return setError("The root and Paseo workspace must point to the same folder.");
+      }
+      const value = { ...details, name: edit.name.trim(), id: checked.aliasId ?? checked.id,
+        path: root.aliasId ? requested : root.path, ...(native ? { workspacePath: native } : {}) };
       const duplicate = projects.find(p => p.id !== original?.id && (checked.matchingIds?.includes(p.id) || p.id === value.id || p.id === checked.id ||
-        p.path === value.path || p.path === checked.path));
+        [value.path, checked.path, native].some(path => path && (p.path === path || p.workspacePath === path))));
       if (duplicate) return setError("This folder is already saved as " + duplicate.name + ".");
       // A name or colour change must not silently approve a replaced folder.
       if (original && original.path === requested && original.id !== value.id &&
           (replacement?.id !== checked.id || replacement.aliasId !== checked.aliasId || replacement.path !== checked.path)) {
+        if (choice === "root") setEdit(details);
         setReplacement(checked);
         return;
       }
@@ -136,7 +158,7 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
   };
   useEffect(() => {
     setBusy(false);
-    setReplacement(undefined);
+    setLink(undefined); setReplacement(undefined);
     return () => { generation.current++; };
   }, [hostId, available]);
   const scan = roots.find(r => r === root) ?? roots[0];
@@ -222,8 +244,10 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
       <TextInput accessibilityLabel="Project name" style={field} editable={!disabled} value={edit.name} maxLength={64} onChangeText={name => setEdit({ ...edit, name })} />
       <Copy colors={colors} small>Root folder</Copy>
       <TextInput accessibilityLabel="Project root folder" style={field} editable={!disabled} value={edit.path}
-        autoCapitalize="none" autoCorrect={false} onChangeText={path => { setReplacement(undefined); setEdit({ ...edit, path }); }} />
-      <Copy colors={colors} muted small>This changes the shortcut on this host. Your files stay where they are.</Copy>
+        autoCapitalize="none" autoCorrect={false} onChangeText={path => { setLink(undefined); setReplacement(undefined); setEdit({ ...edit, path }); }} />
+      {link && original ? <Copy colors={colors}>Keep the existing Paseo workspace at {original.path} for this folder?</Copy>
+        : edit.workspacePath ? <Copy colors={colors} muted small>Paseo workspace · {edit.workspacePath}</Copy>
+        : <Copy colors={colors} muted small>This changes the shortcut on this host. Your files stay where they are.</Copy>}
       <View style={row}>{PROJECT_ICONS.map(icon => <Action key={icon} iconOnly icon={icon} label={icon} small colors={colors}
         disabled={disabled} selected={edit.icon === icon} onPress={() => setEdit({ ...edit, icon })} />)}</View>
       <View style={row}>{PROJECT_COLORS.map(color => <Pressable key={color} accessibilityRole="button" accessibilityLabel={"Color " + color}
@@ -233,8 +257,12 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
         </View>
       </Pressable>)}</View>
       {replacement ? <Copy colors={colors}>The folder at this path has changed. Use {replacement.path} as the new root?</Copy> : null}
-      <Action colors={colors} label={replacement ? "Use new root and save" : original ? "Save project" : "Add and switch"}
-        disabled={disabled || !current || !edit.name.trim() || !edit.path.trim()} onPress={saveProject} />
+      <View style={row}>
+        <Action colors={colors} label={link ? "Keep workspace" : replacement ? "Use new root and save" : original ? "Save project" : "Add and switch"}
+          disabled={disabled || !current || !edit.name.trim() || !edit.path.trim()} onPress={() => saveProject(link ? "keep" : undefined)} />
+        {(link || edit.workspacePath) && !replacement ? <Action colors={colors} label="Use root only"
+          disabled={disabled || !current || !edit.name.trim() || !edit.path.trim()} onPress={() => saveProject("root")} /> : null}
+      </View>
       {original ? <Action label="Remove shortcut…" colors={colors} disabled={disabled} onPress={() => navigate("remove")} /> : null}
     </> : null}
     {available && mode === "remove" && original ? <>

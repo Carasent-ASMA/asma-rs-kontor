@@ -90,6 +90,31 @@ describe("host folder library", () => {
     expect((await inspectFolder("home", two, "verify", library)).matchingIds).toEqual([]);
   });
 
+  it("scopes a direct root and its explicitly linked workspace without crossing project boundaries", async () => {
+    const root = await directory(), path = join(root, "physical"), workspacePath = join(root, "original");
+    await mkdir(path);
+    await symlink(path, workspacePath);
+    const { id, aliasId } = await inspectFolder("home", workspacePath, "verify");
+    const saved = { id: aliasId!, name: "Project", path, workspacePath, icon: "House", color: "#75bb8b" } as const;
+    const library = projectLibrarySchema.parse({ ...emptyProjects("home"), selected: saved.id, projects: [saved] });
+    const nested = { ...saved, name: "Nested", path: workspacePath + "/nested", workspacePath: undefined, id };
+    for (const projects of [[saved, nested], [nested, saved]]) {
+      expect(projectForPath(projects, path + "/child")).toBe(saved);
+      expect(projectForPath(projects, workspacePath + "/child")).toBe(saved);
+      expect(projectForPath(projects, workspacePath + "/nested")).toBe(nested);
+      expect(projectForPath(projects, workspacePath + "-other")).toBeUndefined();
+    }
+    expect((await inspectFolder("home", path, "verify", library)).matchingIds).toEqual([saved.id]);
+    expect(projectLibrarySchema.safeParse({ ...library, projects: [saved, { ...nested, path: workspacePath }] }).success).toBe(false);
+    await expect(verifySelection(async () => library, saved.id)).resolves.toMatchObject({ path, workspacePath });
+    const wrong = async (patch: object) => projectLibrarySchema.parse({ ...library, projects: [{ ...saved, ...patch }] });
+    await expect(verifySelection(() => wrong({ path: root }), saved.id)).rejects.toThrow("selection");
+    await expect(verifySelection(async () => ({ ...library, selected: id, projects: [{ ...saved, id }] }), id)).rejects.toThrow("selection");
+    await rm(workspacePath);
+    await symlink(root, workspacePath);
+    await expect(verifySelection(async () => library, saved.id)).rejects.toThrow("selection");
+  });
+
   it("binds the canonical folder to one host and detects replacement at the same path", async () => {
     const root = await directory(), path = join(root, "garden");
     await mkdir(path);

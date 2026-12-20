@@ -29,7 +29,7 @@ export async function inspectFolder(hostId: string, requested: string, action: "
       ? digest([...identity, requested]) : undefined;
     // Compare saved bindings with this exact target without reading other projects' directories.
     const matchingIds = action === "verify" && library?.hostId === hostId
-      ? library.projects.filter(p => p.id === id || p.id === digest([...identity, p.path])).map(p => p.id)
+      ? library.projects.filter(p => p.id === id || p.id === digest([...identity, p.workspacePath ?? p.path])).map(p => p.id)
       : undefined;
     const children: string[] = [];
     let truncated = false, visits = 0;
@@ -56,8 +56,14 @@ export async function folderIdentity(hostId: string, path: string) {
 export async function verifySelection(read: LibraryReader | undefined, id: string) {
   const library = await read?.();
   const project = selectedProject(library);
-  if (!library || !project || project.id !== id || await folderIdentity(library.hostId, project.path) !== id)
-    throw new Error("The project selection or its folder changed. Select it again before starting a chat.");
+  const changed = "The project selection or folder changed. Open project details and verify the root folder.";
+  if (!library || !project || project.id !== id) throw new Error(changed);
+  const path = project.workspacePath ?? project.path;
+  const verified = await inspectFolder(library.hostId, path, "verify");
+  // An alias ID pins the host, resolved root, device, inode and exact workspace path together.
+  if (project.workspacePath
+    ? verified.path !== project.path || verified.aliasId !== id
+    : (verified.path === path ? verified.id : verified.aliasId) !== id) throw new Error(changed);
   return project;
 }
 
@@ -94,7 +100,7 @@ export function folderPlacement(workspaces: readonly PaseoWorkspace[], path: str
       : { workspace: null, problem: "This desk needs one ready ADHOC workspace in the selected folder." };
   }
   const only = matches[0];
-  if (!only) return { workspace: null, problem: "Open this folder as a workspace in Paseo, then refresh." };
+  if (!only) return { workspace: null, problem: "Open this folder in Paseo or edit the project to use its existing workspace path." };
   if (matches.length !== 1) return { workspace: null, problem: "Multiple workspaces use this folder. Choose a folder with one root workspace." };
   if (!usable(only) || only.projectRootPath !== path || only.parentWorkspaceId)
     return { workspace: null, problem: "Choose a ready project root in Paseo. Child workspaces and worktrees cannot start project chats." };

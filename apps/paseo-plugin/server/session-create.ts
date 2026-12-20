@@ -914,12 +914,13 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     const inventory = workspaces ?? await listWorkspaces();
     // A slow page walk during final dispatch must not outlive the selected folder binding.
     if (!workspaces) await verifySelection(library, id);
-    const { workspace, problem } = folderPlacement(inventory, folder.path);
+    const cwd = folder.workspacePath ?? folder.path;
+    const { workspace, problem } = folderPlacement(inventory, cwd);
     if (!workspace) throw new Error(problem);
     const name = (workspace.title ?? workspace.name).trim();
     const projectId = folderToken(id, workspace);
     if (token !== projectId && !(opening && token === id)) throw new Error("The project workspace changed. Refresh the project before starting.");
-    const desk: DeskInventory = { projectId, project: folder.name, desk: folder.name, cwd: folder.path, kind: "other",
+    const desk: DeskInventory = { projectId, project: folder.name, desk: folder.name, cwd, kind: "other",
       anchorWorkspaceId: workspace.id, lead: { ADHOC: workspace.id, TPM: null, LSA: null } };
     return { desk, name, nativeProjectId: workspace.projectId, adam: isAdamDesk(workspace) };
   }
@@ -933,7 +934,10 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     // paged workspace scan and the fresh provider read spend the RPC deadline in series.
     let selectedPath: string | undefined;
     if (scope.projectId && isFolderProject(scope.projectId)) {
-      try { selectedPath = (await verifySelection(library, folderId(scope.projectId))).path; }
+      try {
+        const folder = await verifySelection(library, folderId(scope.projectId));
+        selectedPath = folder.workspacePath ?? folder.path;
+      }
       catch (error) {
         try { return { ...unavailable(error), pending: await unsettled() }; }
         catch (recordError) { return unavailable(recordError); }
