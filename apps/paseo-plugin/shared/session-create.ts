@@ -227,6 +227,9 @@ export const createOptionsSchema = z.object({
   notes: z.array(z.string()),
   /** The project's configured lead default when the operator saved none; absent or null keeps the Codex default. */
   leadDefault: z.object({ provider: z.string(), model: z.string().nullable() }).nullable().optional(),
+  /** A project-bound proposal for one fresh chat. No path, credential or account identity leaves the server. */
+  chatFleet: z.union([z.object({ problem: id }), z.object({ provider: id, model: id, effort: id.nullable(), modeId: id,
+    pin: z.string().regex(/^[a-f0-9]{64}$/) })]).optional(),
 }).strict();
 export type CreateOptions = z.infer<typeof createOptionsSchema>;
 
@@ -359,7 +362,7 @@ export const createRequestSchema = z.object({
   topic: z.string().max(400).optional(),
   /** Opt in only for a fresh, untitled ad hoc conversation. */
   autoTopic: z.literal(true).optional(),
-  quickChat: z.object({ profile: chatProfile.optional() }).strict().optional(),
+  quickChat: z.object({ profile: chatProfile.optional(), fleetPin: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict().optional(),
   issueKey: z.string().max(200).nullable().optional(),
   /** A source session whose handoff summary the new lead reads before its first task. */
   sourceAgentId: z.string().max(200).nullable().optional(),

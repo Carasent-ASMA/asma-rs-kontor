@@ -490,6 +490,15 @@ export function NewLsaForm({ quickChat = false, quickTarget, hostId, colors, com
     if (targetChanged) return stopChangedChat();
     if (!isCurrent() || currentOptions.current.status !== "ready" || submitted.current || !choice?.desk || !ready || !canOpen ||
       ready.pending || !ready.enabled || !choice.autoTopic || (choice.desk.kind !== "adam" && !isFolderProject(choice.desk.projectId)) || choice.desk.projectId !== ready.catalogProjectId) return;
+    if (!saved && ready.chatFleet && settings.state.status === "ready") {
+      if ("problem" in ready.chatFleet) return chooseModel(ready.chatFleet.problem);
+      const { pin, ...route } = ready.chatFleet;
+      submitted.current = true;
+      const requestId = newRequestId();
+      dispatch({ requestId, role: "LSA", start: AD_HOC, projectId: choice.desk.projectId, autoTopic: true,
+        quickChat: { fleetPin: pin }, ...route }, leadTitle("LSA", null, openingTopic(requestId)));
+      return;
+    }
     const wanted = saved ?? choice.codex;
     const provider = ready.providers.find(p => p.id === wanted?.provider);
     const mode = provider?.modes.find(m => m.id === provider.defaultMode);

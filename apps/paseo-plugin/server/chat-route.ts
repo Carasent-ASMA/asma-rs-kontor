@@ -7,6 +7,7 @@ import { createChoiceProblem, createProviders, type ChatProfile, type CreateRequ
 import type { NewLeadDefault } from "../shared/organization";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import { readConfig } from "./config";
+import { chatApproval, chatProposal } from "./chat-proposal";
 import { boundedRead, sourceCatalog } from "./read-sources";
 import { createTeamsSourceAdapter } from "./teams-source-adapter";
 import { harnessBase, readProviderCatalog } from "./provider-catalog";
@@ -59,11 +60,13 @@ export type ChatDefaults = () => Promise<NewLeadDefault | null>;
 /** Without a saved operator default, a one-tap chat starts on this provider's own catalog default. */
 export const LEAD_FALLBACK = SHIPPED_LEAD;
 
-/** Never reassign a provider/account or translate permissions on a one-tap action.
+/** A project-bound request names its full proposal. Do not translate permissions or
+ * substitute providers on the legacy one-tap path.
  * An unrelated session's refusal is not a health observation for a new chat.
  * `fallback` is the project's configured lead default; a saved operator default still wins. */
 export async function chatRoute(client: CreateClient, cwd: string, input: CreateRequest, defaults: ChatDefaults,
-  fleet = chatFleet, run?: ResolverRun, fallback: { provider: string; model: string | null } = LEAD_FALLBACK): Promise<RouteResult> {
+  fleet = chatFleet, run?: ResolverRun, fallback: { provider: string; model: string | null } = LEAD_FALLBACK,
+  approvalFile?: string): Promise<RouteResult> {
   const saved = await defaults();
   const config = await client.config.get();
   const overrides = config.config.providers;
@@ -72,6 +75,24 @@ export async function chatRoute(client: CreateClient, cwd: string, input: Create
   if (!snapshot.requestId.trim() || !(Date.now() <= validUntil && Date.parse(snapshot.generatedAt) <= Date.now()))
     return { problem: "Provider status is stale or unverified." };
   const catalog = await readProviderCatalog(client, cwd, { snapshot, fresh: false, overrides });
+  if (!saved && input.quickChat && !input.quickChat.fleetPin && approvalFile &&
+    await chatApproval(input.projectId, approvalFile).catch(() => true))
+    return { problem: "Refresh the configured project route before starting this chat." };
+  if (input.quickChat?.fleetPin) {
+    const changed = { problem: "The project route, permissions or saved default changed. No chat was started." };
+    if (saved || input.featureValues || input.quickChat.profile || input.role !== "LSA" || input.start !== "ad-hoc" || !input.autoTopic)
+      return changed;
+    try {
+      const approval = await chatApproval(input.projectId, approvalFile);
+      if (!approval) return changed;
+      const now = await chatProposal(approval, fleet, createProviders(catalog), overrides, run);
+      const { offer, profile } = now;
+      if (!isDeepStrictEqual(offer, { provider: input.provider, modeId: input.modeId, model: input.model,
+        effort: input.effort, pin: input.quickChat.fleetPin }) || Date.now() >= validUntil) return changed;
+      return { model: input.model, effort: input.effort, profile, validUntil: Math.min(now.validUntil, validUntil),
+        notice: `Using ${offer.provider}/${offer.model}${offer.effort ? " · " + offer.effort : ""} from ${profile.chain} for this chat only.` };
+    } catch { return changed; }
+  }
   const providers = createProviders(catalog).filter(p => p.id === input.provider);
   const provider = providers[0];
   if (providers.length !== 1 || !provider || catalog.problemFor(input.provider) || ["unknown", "loading"].includes(provider.status))

@@ -1067,6 +1067,19 @@ describe("New chat", () => {
     expect(model.rpc["sessions.create"]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectId: "prj-adam", quickChat: {} }));
   });
 
+  it.each(["offered", "held", "saved"])("keeps the one-tap chat bound to the host proposal (%s)", async scenario => {
+    const saved = { provider: "codex", model: "gpt-6.1-sol", effort: "xhigh" };
+    if (scenario === "saved") model.settings = ready(saved);
+    const pin = "1".repeat(64), chosen = { provider: "claude", model: "opus", effort: "xhigh", modeId: "auto" };
+    const chatFleet = scenario === "held" ? { problem: "Held for verification." } : { ...chosen, pin };
+    const options = { ...OPTIONS, chatFleet };
+    const f = mount(NewLsaForm, formProps({ quickChat: true, options: { status: "ready", options } }));
+    await settle(); f.render(); f.render(); await settle(); f.render();
+    if (scenario === "held") expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    else expect(model.rpc["sessions.create"]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(
+      scenario === "saved" ? { ...saved, quickChat: {} } : { ...chosen, quickChat: { fleetPin: pin } }));
+  });
+
   it("waits for saved settings, uses the same defaults and opens the verified result once", async () => {
     model.settings = ready({ provider: "codex", model: "gpt-6.1-sol", effort: "xhigh", featureValues: { plan_mode: false } });
     const props = formProps({ quickChat: true });

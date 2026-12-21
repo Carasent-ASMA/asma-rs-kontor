@@ -1296,6 +1296,34 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   hook adds the native session ID where supported. Other providers keep
   the bootstrap path. Greetings and brainstorming can proceed directly.
   Requested work, evidence and handoffs still require the applicable checks.
+- **Project routing for New chat.** A host may opt a specific Adam desk
+  into its activated LSA chain when the operator has no saved New lead
+  default. The operator source in `read-sources.json` must name that
+  exact native `projectId`. Under the same `plugin-config/kontor` folder,
+  `chat-route.json` must be a regular file owned by the host user with
+  no group or other write access. It names the approved host file and
+  each allowed native provider's own default mode. For example, an
+  operator approving one provider could use the following shape.
+
+  ```json
+  {
+    "schemaVersion": 1,
+    "projectId": "prj-example",
+    "hostFile": "/private/example/host.yml",
+    "modes": { "example-provider": "example-mode" }
+  }
+  ```
+
+  The installed project CLI must support `fleet direct`. It proposes the
+  eligible account, provider, model and effort under the selected policy
+  and local funding holds. The plugin verifies the associated seat,
+  policy and host digests, live catalog and approved non-dangerous mode
+  again before dispatch. The creation switch and workspace checks remain
+  in force. A changed or unverified proposal stops automatic creation.
+  The route notice shows the actual provider, model, effort and chain.
+  Removing the file restores ordinary new-chat behavior. Existing chats,
+  ad hoc projects without an Adam desk and manual New lead settings
+  retain their current behavior.
 - **Fallback for this chat.** An unavailable default can use the first
   eligible model on the same account and mode in the activated LSA chain.
   The configured operator source must belong to this state root. Its

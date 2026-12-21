@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListResult, PaseoWorkspace } from "@getpaseo/client";
 import { MutableDaemonConfigSchema } from "@getpaseo/protocol/messages";
 import { BOOTSTRAP_TIMELINE_TAIL_LIMIT, type PromptReader, SUMMARY_DELIVERY_NOT_VERIFIED, adamLineagePersona, createProviders, createSessionCreateService, createSwitchProblem, deskProjects, desksOf, historicalLiveLabelsProblem, historicalPersonaProvenance, personaFor, personaPrompt, personaRevision, personaVersion, readbackDifferences, reconciledCreationReadback, reissuePersona, PERSONA_VERSION, sourceSummary, type CreateClient, type CreateRecord, type JiraSearch } from "../server/session-create";
+import * as proposals from "../server/chat-proposal";
 import { SCOPE_LABEL_RULE } from "./prompt-expectations";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import { builtinCatalog, resolveSessionPrompts, templateVersion, type PromptCatalog } from "../server/session-prompts";
@@ -1877,3 +1878,30 @@ it.each(["equivalent", "different chain", "different policy", "different effort"
       expect(s.create).not.toHaveBeenCalled();
     }
   });
+
+it.each(["stable", "changed", "missing", "lost"])("rechecks project-bound chat creation before dispatch (%s)", async scenario => {
+  const s = await setup();
+  s.live.push(workspace("wks-adam-adhoc", "prj-adam", "DESK • ADAM", "ADHOC"));
+  vi.mocked(s.client.providers.snapshot).mockResolvedValue({ ...SNAPSHOT, generatedAt: new Date().toISOString() });
+  await writeFile(join(dirname(s.switchFile), "chat-route.json"), JSON.stringify({ schemaVersion: 1, projectId: "prj-adam",
+    hostFile: "/fixtures/host.yml", modes: { claude: "default" } }), { mode: 0o600 });
+  const service = createSessionCreateService(s.client, s.stateRoot, s.switchFile, undefined, undefined, undefined, s.host, async () => null);
+  const profile = { bindingKey: "lead", chain: "primary", policyHash: "b".repeat(64) };
+  const offer = { provider: "claude", modeId: "default", model: "opus", effort: "max", pin: "a".repeat(64) };
+  const proposed = { offer, profile, validUntil: Date.now() + 50000 };
+  const proposal = vi.spyOn(proposals, "chatProposal").mockResolvedValueOnce(proposed).mockResolvedValueOnce(proposed)
+    .mockResolvedValue(scenario === "changed" ? { ...proposed, offer: { ...offer, pin: "c".repeat(64) } } : proposed);
+  try {
+    const options = await service.options({ projectId: "prj-adam" });
+    expect(options.chatFleet).toEqual(offer);
+    const input = request({ topic: undefined, autoTopic: true, quickChat: scenario === "missing" ? {} : { fleetPin: offer.pin } });
+    if (scenario === "lost") s.create.mockRejectedValueOnce(new Error("reply lost"));
+    const result = await service.create(input);
+    expect(result.state).toBe(scenario === "stable" ? "verified" : scenario === "lost" ? "unknown" : "refused");
+    if (scenario === "stable" || scenario === "lost") {
+      expect((await service.record(input.requestId))?.request).toMatchObject({ model: "opus", chatProfile: profile });
+      expect((await service.create(input)).state).toBe(result.state);
+      expect(s.create).toHaveBeenCalledTimes(1);
+    } else expect(s.create).not.toHaveBeenCalled();
+  } finally { proposal.mockRestore(); }
+});

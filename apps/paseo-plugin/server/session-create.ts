@@ -14,6 +14,7 @@ import { titleProblem } from "../shared/session-rename";
 import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 import { chatFleet, chatRoute, type ChatDefaults } from "./chat-route";
+import { chatApproval, chatProposal } from "./chat-proposal";
 import { contributeChatTitles, reconciledTitleRequest } from "./chat-title";
 import { parent } from "./labels";
 import { isProtectedLabel, protectedLabelDifference, protectedLabels } from "./label-match";
@@ -815,6 +816,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
   hostConfig: HostConfigDeps = {}, defaults?: ChatDefaults, selectChat = chatRoute, library?: LibraryReader,
   /** The session prompts per Paseo project; the default is the compiled-in revision, so a test never reads host state. */
   readPrompts: PromptReader = builtinPrompts) {
+  const approvalFile = join(dirname(switchFile), "chat-route.json");
   const path = (requestId: string) => join(root, `${requestId}.json`);
   async function readRecord(requestId: string): Promise<CreateRecord | null> {
     try { return recordSchema.parse(JSON.parse(await readFile(path(requestId), "utf8"))); }
@@ -965,6 +967,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
     if ("error" in receipt) return unavailable(receipt.error);
     const { pending } = receipt;
     const projectId = scope.projectId ?? (scope.workspaceId ? workspaces.find((entry) => entry.id === scope.workspaceId)?.projectId : undefined);
+    let adamFolder = false;
     let desks = deskProjects(workspaces), folderProblem: string | null = null, nativeProjectId: string | null = null;
     if (projectId && isFolderProject(projectId)) {
       desks = [];
@@ -972,6 +975,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
         const resolved = await resolveFolder(projectId, workspaces, true), { anchorWorkspaceId: _anchor, ...offered } = resolved.desk;
         desks = [offered];
         nativeProjectId = resolved.nativeProjectId ?? null;
+        adamFolder = resolved.adam;
       } catch (error) { folderProblem = errorText(error); }
     }
     const desk = (projectId && !isFolderProject(projectId) ? desks.find(entry => entry.projectId === projectId) : desks[0]) ?? null;
@@ -999,7 +1003,21 @@ export function createSessionCreateService(client: CreateClient, root: string, s
         issues = result.issues.filter(issue => selectedIssue(issue.key, project));
       }
     }
-    return { enabled: !disabledReason && !folderProblem, disabledReason: disabledReason ?? folderProblem, desks, catalogProjectId: desk?.projectId ?? null, providers,
+    let offer: CreateOptions["chatFleet"];
+    const project = desk && (isFolderProject(desk.projectId) ? adamFolder && nativeProjectId : desk.kind === "adam" && desk.projectId);
+    if (project && role === "LSA" && start === "ad-hoc" && prompts?.current?.templates["lsa-chat"] &&
+      !disabledReason && !pending && defaults) {
+      try {
+        const approval = await chatApproval(project, approvalFile);
+        if (approval && !await defaults()) {
+          const slot = prompts.current.fleetSlots["lsa-chat"];
+          offer = (await chatProposal(approval, id => chatFleet(id, undefined, undefined, slot), providers, config?.config.providers)).offer;
+        }
+      } catch {
+        offer = { problem: "The project chat route could not be verified. Check the fleet, host capabilities and approved operating modes." };
+      }
+    }
+    return { ...(offer ? { chatFleet: offer } : {}), enabled: !disabledReason && !folderProblem, disabledReason: disabledReason ?? folderProblem, desks, catalogProjectId: desk?.projectId ?? null, providers,
       profile: profile ? { name: profile.name, provider: profile.provider, model: profile.model ?? null, modeId: profile.modeId ?? null, effort: profile.thinkingOptionId ?? null } : null,
       issues, jiraProblem, pending, notes, leadDefault: prompts?.current?.leadDefault ?? null };
   }
@@ -1251,11 +1269,12 @@ export function createSessionCreateService(client: CreateClient, root: string, s
         return refusal("Choose an existing, unambiguous Adam desk and ADHOC workspace in New lead.", title);
       checkout = cwd;
       // A private folder has no implicit association with the operator's fleet or role profiles.
-      if (ordinary && original.quickChat?.profile) return refusal("Choose a model for this project in New lead.", title);
+      if (ordinary && (original.quickChat?.profile || original.quickChat?.fleetPin)) return refusal("Choose a model for this project in New lead.", title);
       // A configured seat is resolved by the same fleet resolver; only which eligible seat is read changes.
       // The project's lead default replaces the shipped fallback only; a saved operator default still wins.
       const choose = () => selectChat(client, cwd, original, defaults, ordinary ? noProjectFleet
-        : fleetSlot ? (projectId: string) => chatFleet(projectId, undefined, undefined, fleetSlot) : undefined, undefined, prompts.leadDefault ?? undefined);
+        : fleetSlot ? (projectId: string) => chatFleet(projectId, undefined, undefined, fleetSlot) : undefined, undefined, prompts.leadDefault ?? undefined,
+        ordinary ? undefined : approvalFile);
       const initial = await choose();
       if ("problem" in initial) return { ...refusal(initial.problem, title), profile: initial.profile };
       let selection = initial;
@@ -1263,7 +1282,7 @@ export function createSessionCreateService(client: CreateClient, root: string, s
         other.profile?.bindingKey === initial.profile?.bindingKey && other.profile?.chain === initial.profile?.chain;
       input = { ...original, model: selection.model, effort: selection.effort };
       quick = { validUntil: selection.validUntil, notice: selection.notice, profile: selection.profile,
-        reselect: !initial.profile || ordinary || original.featureValues ? undefined : async () => {
+        reselect: !initial.profile || ordinary || original.featureValues || original.quickChat?.fleetPin ? undefined : async () => {
           const next = await choose();
           if ("problem" in next || !next.notice || !sameProfile(next) || next.model === initial.model ||
             next.effort !== initial.effort || !(Date.now() < next.validUntil)) return null;
