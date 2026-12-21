@@ -275,6 +275,76 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("capacity_pin", recovered)
         self.assertEqual((len(self.agents), self.sends), (2, [PROMPT]))
 
+    def test_legacy_refusals_are_pinned_before_recording_a_second_refusal(self):
+        project = d.guidance._config(self.root)[0]
+        save, start = d._save, d._start
+        self.host.write_text(json.dumps({"provider_accounts": {
+            "one": {"provider": "local", "native_alias": "local"},
+            "two": {"provider": "other", "native_alias": "other"},
+            "three": {"provider": "other", "native_alias": "other"},
+        }}))
+
+        def routes(*args, **kwargs):
+            selected = self.resolve(*args, **kwargs)
+            selected["host_hash"] = d._sha(self.host.read_text())
+            if "two" in kwargs["unavailable_accounts"]:
+                self.assertIn("one", kwargs["unavailable_accounts"])
+                selected["account"] = "three"
+            return selected
+
+        self.enterContext(patch.object(d.direct, "resolve_direct", routes))
+
+        def interrupted_start(*args, **kwargs):
+            start(*args, **kwargs)
+            if len(self.agents) == 2:
+                # Recreate a pre-upgrade placement that predates refusal hashes.
+                snapshot = d._read_state(project, GOAL)
+                snapshot["attempts"][0].pop("refusal_hash")
+                save(project, GOAL, snapshot, "placing")
+                self.agents[1]["rows"][1]["text"] = self.refusal
+                self.agents[1]["info"]["Status"] = self.agents[1]["seat"]["status"] = "error"
+                raise InterruptedError("old writer stopped after placing")
+
+        with patch.object(d, "_start", interrupted_start):
+            with self.assertRaisesRegex(InterruptedError, "old writer"):
+                self.deliver()
+
+        before = d._read_state(project, GOAL)
+        self.assertEqual(before["phase"], "placing")
+        self.assertNotIn("refusal_hash", before["attempts"][0])
+        self.assertFalse(before.get("route_hold_required"))
+
+        def guard(**_):
+            return False
+
+        def stop_at_capacity(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "capacity":
+                raise InterruptedError("stopped after recording refusal")
+
+        with patch.dict(self.agents[0]["rows"][0], messageId="foreign"):
+            with self.assertRaisesRegex(ValueError, "Prior refusal"):
+                self.deliver(route_held=guard)
+        self.assertEqual(d._read_state(project, GOAL), before)
+        with patch.object(d, "_save", stop_at_capacity):
+            with self.assertRaisesRegex(InterruptedError, "recording refusal"):
+                self.deliver(route_held=guard)
+
+        after = d._read_state(project, GOAL)
+        self.assertTrue(after["route_hold_required"])
+        self.assertEqual(after["phase"], "capacity")
+        for attempt, seat in zip(after["attempts"], self.agents, strict=True):
+            self.assertEqual(attempt.get("refusal_hash"), d.guidance._hash(seat["rows"]))
+            self.assertNotIn("capacity_pin", attempt)
+        self.assertEqual((len(self.agents), self.sends), (2, []))
+
+        result = self.deliver(route_held=guard)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual([a["account"] for a in result["attempts"]], ["one", "two", "three"])
+        self.assertEqual((len(self.agents), self.sends), (3, [PROMPT]))
+        self.assertEqual(self.deliver(route_held=guard)["status"], "accepted")
+        self.assertEqual((len(self.agents), self.sends), (3, [PROMPT]))
+
     def test_legacy_reservation_reconciles_without_new_authority(self):
         self.reject = False
         self.lose = "before"

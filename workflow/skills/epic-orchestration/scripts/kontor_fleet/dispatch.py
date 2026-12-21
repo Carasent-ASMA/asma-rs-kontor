@@ -2374,7 +2374,14 @@ def _dispatch(
                 attempt.update(
                     refused_at=datetime.now(timezone.utc).isoformat(), refusal_session=session
                 )
+        # An old placement can itself refuse. Verify all refusals together
+        # before the save binds the hold marker and ends legacy recovery.
+        pin_legacy(attempts)
         _save(project, goal, state, "capacity")
+
+    def pin_legacy(prior, ready=None, reused=None):
+        if legacy_refusals and any("refusal_hash" not in old for old in prior):
+            reconcile(prior, ready, reused, upgrade=True)
 
     def reconcile(prior, ready, reused, *, upgrade=False, destination=None):
         """A late effect on any refused seat cancels the entire new proposal."""
@@ -2677,9 +2684,8 @@ def _dispatch(
                 continue
         _deadline(place)
         prior = attempts[:] if placing else attempts[:-1]
-        if legacy_refusals and any("refusal_hash" not in old for old in prior):
-            reconcile(prior, None if placing else info["Id"],
-                      None if placing else attempt.get("reuse"), upgrade=True)
+        pin_legacy(prior, None if placing else info["Id"],
+                   None if placing else attempt.get("reuse"))
         reopened = {}
         for account, refusal in {a["account"]: a for a in prior}.items():
             if (account in unavailable or refusal["provider"] in outages
