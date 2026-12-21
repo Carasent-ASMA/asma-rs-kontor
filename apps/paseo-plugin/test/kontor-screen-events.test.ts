@@ -13,6 +13,7 @@ import { canonicalGraphSchema, jiraHistorySchema, type ReadSourceSummary, type S
 import { Linking } from "react-native";
 
 const model = vi.hoisted(() => ({
+  organizationSave: vi.fn(async () => true),
   projects: [] as PaseoProject[],
   workspaces: [] as import("@getpaseo/client").PaseoWorkspace[],
   workspaceRefs: [] as { hostId: string; id: string; projectRootPath: string }[],
@@ -37,7 +38,9 @@ const model = vi.hoisted(() => ({
   },
 }));
 vi.mock("react", async (original) => ({
-  ...await original<typeof import("react")>(), useState: <T,>(initial: T | (() => T)) => model.useState(initial),
+  ...await original<typeof import("react")>(),
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
+  useState: <T,>(initial: T | (() => T)) => model.useState(initial),
   useRef: <T,>(initial: T) => model.useState(() => ({ current: initial }))[0],
   useMemo: (factory: () => unknown) => factory(), useCallback: (callback: unknown) => callback,
   useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => { model.effects.push({ effect, deps }); },
@@ -54,7 +57,7 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({
   copyText: (text: string) => model.copyText(text),
 }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: (input: { hostId: string; includeArchived: boolean }) => { model.directoryInputs.push(input); return { state: model.directory ?? { entries: model.entries, status: "ready", live: false, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: input.includeArchived, labelsComplete: true }, refresh: () => {}, retry: model.nativeRetry }; } }));
-vi.mock("../client/use-organization-settings", () => ({ useOrganizationSettings: () => ({ state: { status: "ready", values: model.values, saving: false, saveError: null }, save: async () => true }) }));
+vi.mock("../client/use-organization-settings", () => ({ useOrganizationSettings: () => ({ state: { status: "ready", values: model.values, saving: false, saveError: null }, save: model.organizationSave }) }));
 vi.mock("../client/use-responsibility", () => ({ useResponsibility: () => null }));
 vi.mock("../client/use-kontor-status", () => ({ useKontorStatus: () => model.kontorStatus }));
 vi.mock("../client/use-work-catalog", () => ({ useWorkCatalog: () => ({ read: model.catalog, refresh: () => {} }) }));
@@ -80,6 +83,7 @@ import { historicalPlanProgress } from "../client/page-data";
 import { AnchoredMenu, MenuItem } from "../client/anchored-menu";
 import { DisclosureChevron } from "../client/page-controls";
 import { SessionsScreen } from "../client/sessions-screen";
+import { selectSessionServer, serverName, ServerChoices } from "../client/session-server";
 import { NativeFreshnessPill } from "../client/native-freshness";
 import { KontordBanner } from "../client/kontord-banner";
 import { DEFAULT_PLAN_VIEW, type PlanView } from "../client/plan-reader";
@@ -1247,4 +1251,75 @@ it("supplies capacity reads and session navigation only for the live host direct
   screen.render();
   expect(capacity().directory).toMatchObject([{ id: "native" }]);
   expect(typeof capacity().onOpen).toBe("function");
+});
+
+describe("Kontor project picker server selection", () => {
+  it("preserves the sidebar choice when the normal Kontor entry opens Overview", () => {
+    selectSessionServer("other");
+    try {
+      const screen = mount(false, undefined, { hostId: "main", params: { tab: "Overview", at: "1" } });
+      screen.commit(); screen.render();
+      expect(screen.elements().some(node => node.props.serverId === "other")).toBe(true);
+    } finally { selectSessionServer(undefined); }
+  });
+
+  it.each(["overview", "view", "switch", "Plan"])("honors a local %s request during remote browsing", kind => {
+    const hostId = "local-" + kind;
+    const screen = mount(true, { tab: "Sessions" }, { hostId });
+    try {
+      screen.commit();
+      selectSessionServer("other");
+      screen.render();
+      expect(screen.elements().some(node => node.props.serverId === "other")).toBe(true);
+      screen.props.params = kind === "Plan" ? { tab: "Plan", sourceId: "example" }
+        : kind === "switch" ? { sheet: "switch", at: "1" }
+        : { target: handOffOpen(hostId, kind === "overview" ? { kind } : { kind: "view", status: "running", query: "", membership: "sessions" }) };
+      screen.render(); screen.commit(); screen.render();
+      expect(screen.elements().some(node => node.props.serverId === "other")).toBe(false);
+    } finally { selectSessionServer(undefined); }
+  });
+
+  it("uses the keyboard shortcut root on the remote page too", () => {
+    model.keyboard = { status: "ready", values: { backShortcut: "cmd-backquote" } };
+    const screen = mount(false);
+    try {
+      screen.props.layout = { compact: false, platform: "web" };
+      selectSessionServer("other"); screen.render();
+      const remote = screen.elements().find(node => node.props.serverId === "other");
+      expect(remote?.props.root).toBe(model.shortcut!.root);
+      expect(model.shortcut!.canGoBack()).toBe(true);
+      model.shortcut!.back(); screen.render();
+      expect(screen.elements().some(node => node.props.serverId === "other")).toBe(false);
+    } finally { selectSessionServer(undefined); }
+  });
+
+
+  it("lists servers separately and returns to the same project without navigation or settings writes", () => {
+    model.hosts = [{ serverId: "main", label: "Host", status: "online" }, { serverId: "other", label: "Other", status: "online" }];
+    const screen = mount(true, { tab: "Sessions", projectId: "saved" }, { hostId: "main" });
+    const before = { ...hostNavigation("main").route };
+    model.organizationSave.mockClear();
+    try {
+      screen.openPicker();
+      const choices = screen.elements().find(node => node.type === ServerChoices);
+      expect(choices?.props.selected).toBe("main");
+      (choices!.props.onSelect as (id: string) => void)("other");
+      screen.render();
+      const remote = screen.elements().find(node => node.props.serverId === "other");
+      expect(remote?.props.navigation).toBe(screen.props.navigation);
+      expect(screen.elements().some(node => node.type === SessionsScreen)).toBe(false);
+      (remote!.props.onBack as () => void)();
+      screen.render();
+      expect(screen.picker()?.props.server).toBe("Host");
+      expect(hostNavigation("main").route).toEqual(before);
+      expect(model.organizationSave).not.toHaveBeenCalled();
+      expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+    } finally { selectSessionServer(undefined); }
+  });
+
+  it("distinguishes servers with equal names by their stable id", () => {
+    const hosts = ["one", "two"].map(serverId => ({ serverId, label: "Desk", status: "online" as const }));
+    expect(serverName(hosts, "one", "Desk")).toBe("Desk · one");
+    expect(serverName(hosts, "two", "Desk")).toBe("Desk · two");
+  });
 });

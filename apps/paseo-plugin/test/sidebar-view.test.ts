@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
+vi.mock("react-native", () => ({ Text: "Text", View: "View", Pressable: "Pressable", ScrollView: "ScrollView" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => [], useAgents: () => [], useWorkspaces: () => [] }));
-vi.mock("@getpaseo/plugin/client/react-native", () => ({ useToast: () => ({ error: () => {}, show: () => {} }) }));
+vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", useToast: () => ({ error: () => {}, show: () => {} }) }));
+vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: "ControlHelpProvider" }));
 vi.mock("../client/start-switch-sheet", () => ({ useStartSwitch: () => ({ header: null, body: null, footer: null }) }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: { entries: [] } }) }));
@@ -51,6 +52,22 @@ describe("Kontor sidebar view", () => {
     expect(sidebarHost({ agent: null, workspace: null }, [{ ...HOSTS[0]! }, { ...HOSTS[1]!, status: "offline" }]))
       .toEqual({ hostId: "srv_a", label: "MAIN", status: "offline" });
     expect(sidebarHost({ agent: null, workspace: null }, [])).toBeNull();
+  });
+
+  it("keeps an explicit server selection independent of the focused session and connection order", () => {
+    const active = { agent: REF("agent", "srv_a", "shared"), workspace: null };
+    expect(sidebarHost(active, HOSTS, "srv_b")).toEqual({ hostId: "srv_b", label: "TEST", status: "online" });
+    expect(sidebarHost(active, [HOSTS[0]!], "srv_b")).toEqual({ hostId: "srv_b", label: "srv_b", status: "offline" });
+    expect(sidebarHost({ agent: null, workspace: null }, HOSTS, "srv_a")?.status).toBe("offline");
+  });
+
+  it("opens a shared session id only with the chosen server's native ref", () => {
+    const navigation = NAVIGATION();
+    const local = REF("agent", "srv_a", "shared"), remote = REF("agent", "srv_b", "shared");
+    const open = (ref: typeof local) => screenNavigation("srv_b", navigation, { agents: new Map([["shared", ref]]), workspaces: new Map() });
+    expect(() => open(local).openAgent({ agentId: "shared" })).toThrow("no longer listed");
+    open(remote).openAgent({ agentId: "shared" });
+    expect(navigation.openAgent).toHaveBeenCalledExactlyOnceWith(remote);
   });
 
   it("names a connected host it has no summary for by its id, so the line never claims the wrong host", () => {

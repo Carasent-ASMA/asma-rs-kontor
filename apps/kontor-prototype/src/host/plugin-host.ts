@@ -16,7 +16,7 @@ type SidebarItem = { id: string; title: string; Component: ComponentType<any> };
 export type Pill = { id: string; workspaceId: string; agentId: string; button: PluginButton };
 export type HostRoute =
   | { kind: "screen"; screenId: string; params: Record<string, string> }
-  | { kind: "agent"; agentId: string }
+  | { kind: "agent"; agentId: string; hostId?: string }
   | { kind: "workspace"; workspaceId: string };
 
 const screens = new Map<string, Screen>();

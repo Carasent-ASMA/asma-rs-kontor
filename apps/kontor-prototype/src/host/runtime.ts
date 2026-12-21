@@ -86,10 +86,18 @@ export function simulateUpdate(agentId: string, patch: Partial<FixtureSession["a
   upsert({ ...current, agent: { ...current.agent, ...patch, updatedAt: new Date().toISOString() } });
 }
 
-function listAgents(options: { filter?: { includeArchived?: boolean }; page?: { limit?: number; cursor?: string }; subscribe?: object } = {}) {
-  if (hostStatus !== "online") return Promise.reject(new Error("Prototype host is offline (simulated)."));
+// A second app connection without Kontor. Repeat a native ID to catch navigation by ID alone.
+export const otherServer = HOST_ID === "srv_personal" ? "srv_prototype" : "srv_personal";
+export const remoteSessions = baseSessions().slice(0, 2).map((row, index) => ({
+  ...row, agent: { ...row.agent, title: index ? "Remote planning" : "Remote report" },
+}));
+const remoteObservers = new Set<Observer>();
+
+function listAgents(options: { filter?: { includeArchived?: boolean }; page?: { limit?: number; cursor?: string }; subscribe?: object } = {}, remote = false) {
+  const listeners = remote ? remoteObservers : observers;
+  if (!remote && hostStatus !== "online") return Promise.reject(new Error("Prototype host is offline (simulated)."));
   const includeArchived = options.filter?.includeArchived === true;
-  const all = [...sessions.values()]
+  const all = (remote ? remoteSessions : [...sessions.values()])
     .filter((value) => includeArchived || !value.agent.archivedAt)
     .sort((left, right) => right.agent.updatedAt.localeCompare(left.agent.updatedAt));
   const limit = options.page?.limit ?? 200;
@@ -106,11 +114,11 @@ function listAgents(options: { filter?: { includeArchived?: boolean }; page?: { 
     result.subscriptionId = `sub_${Date.now()}`;
     result.subscription = {
       subscribe(next: Observer) {
-        observer = next; observers.add(next);
+        observer = next; listeners.add(next);
         queueMicrotask(() => next.snapshot?.(result));
-        return () => { if (observer) observers.delete(observer); };
+        return () => { if (observer) listeners.delete(observer); };
       },
-      release() { if (observer) observers.delete(observer); return Promise.resolve(); },
+      release() { if (observer) listeners.delete(observer); return Promise.resolve(); },
     };
   }
   return Promise.resolve(result);
@@ -140,6 +148,9 @@ function refusingProxy(path: string, known: Record<string, unknown>): unknown {
     },
   });
 }
+export const remotePaseo = refusingProxy("remote", {
+  agents: refusingProxy("remote.agents", { list: (options: Parameters<typeof listAgents>[0]) => listAgents(options, true) }),
+}) as PaseoApi;
 export const fakePaseo = refusingProxy("paseo", {
   projects: refusingProxy("paseo.projects", { list: async () => {
     if (hostStatus !== "online") throw new Error("Prototype host is offline (simulated).");

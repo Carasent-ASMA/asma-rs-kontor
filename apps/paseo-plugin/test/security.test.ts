@@ -69,6 +69,7 @@ const clientFiles = [
   "../client/anchored-menu.tsx",
   "../client/graph-page.tsx",
   "../client/kontor-screen.tsx",
+  "../client/session-server.tsx",
   "../client/native-freshness.tsx",
   "../client/navigation-state.ts",
   "../client/organization-row.tsx",

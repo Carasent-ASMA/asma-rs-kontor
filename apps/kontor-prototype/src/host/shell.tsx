@@ -11,7 +11,7 @@ import { hostEvents, subscribeHostEvents, logHostEvent } from "./event-log";
 import type { PluginButtonContentProps, PluginButtonIconProps } from "paseo-sdk/client";
 import { contributedScreen, contributedSidebar, contributedSidebarView, pillsFor, registryVersion, setOpenScreenHandler, subscribeRegistry, type HostRoute, type Pill } from "./plugin-host";
 import { PASEO_HEADER_ROWS_HELP, PASEO_HEADER_ROWS_LABEL, PASEO_HEADER_ROWS_START_OPEN } from "./sidebar-chrome";
-import { fakePaseo, fixtureSessions, HOST_ID, HOST_LABEL, invokeRpc, scenario, setHostStatus, simulateUpdate } from "./runtime";
+import { fakePaseo, fixtureSessions, otherServer, remoteSessions, HOST_ID, HOST_LABEL, invokeRpc, scenario, setHostStatus, simulateUpdate } from "./runtime";
 import { Icon, ToastLayer } from "./sdk-react-native";
 import { PluginPopover, SHEET_BELOW_WIDTH } from "./plugin-popover";
 import { shellColors, themeName } from "./theme";
@@ -67,19 +67,26 @@ export function HostShell() {
   const push = (route: HostRoute) => setStack((current) => [...current, route]);
   const back = () => setStack((current) => current.length > 1 ? current.slice(0, -1) : current);
   const navigation = useMemo(() => ({
-    openAgent: ({ agentId }: { agentId: string }) => { logHostEvent("navigation.openAgent", agentId); push({ kind: "agent", agentId }); },
+    openAgent: ({ agentId, serverId }: { agentId: string; serverId?: string }) => {
+      logHostEvent("navigation.openAgent", agentId);
+      push({ kind: "agent", agentId, hostId: serverId });
+    },
     openWorkspace: ({ workspaceId }: { workspaceId: string }) => { logHostEvent("navigation.openWorkspace", workspaceId); push({ kind: "workspace", workspaceId }); },
   }), []);
   const route = stack[stack.length - 1]!;
   const theme = { colors };
   const hostProps = { theme, host: { id: HOST_ID, label: HOST_LABEL }, layout: { compact, platform: "web" as const }, navigation };
   // Paseo 0.16 hands a sidebar view refs, not ids, and dismisses the compact sidebar after it navigates.
-  const ref = <Kind extends string>(kind: Kind, id: string) => ({ kind, key: JSON.stringify([HOST_ID, id]), hostId: HOST_ID, id });
-  const activeWorkspaceId = route.kind === "workspace" ? route.workspaceId : route.kind === "agent" ? fixtureSessions().find((value) => value.agent.id === route.agentId)?.agent.workspaceId ?? null : null;
+  const activeHost = route.kind === "agent" ? route.hostId ?? HOST_ID : HOST_ID;
+  const ref = <Kind extends string>(kind: Kind, id: string) => ({ kind, key: JSON.stringify([activeHost, id]), hostId: activeHost, id });
+  const activeWorkspaceId = route.kind === "workspace" ? route.workspaceId : route.kind === "agent" && activeHost === HOST_ID ? fixtureSessions().find((value) => value.agent.id === route.agentId)?.agent.workspaceId ?? null : null;
   const SidebarView = KONTOR_SIDEBAR ? contributedSidebarView()?.Component : undefined;
   const sidebarView = SidebarView ? <SidebarView theme={theme} layout={hostProps.layout} dismiss={() => setDrawer(false)}
     active={{ agent: route.kind === "agent" ? ref("agent", route.agentId) : null, workspace: activeWorkspaceId ? ref("workspace", activeWorkspaceId) : null }}
-    navigation={{ openAgent: (agent: { id: string }) => { navigation.openAgent({ agentId: agent.id }); setDrawer(false); }, openWorkspace: (workspace: { id: string }) => { navigation.openWorkspace({ workspaceId: workspace.id }); setDrawer(false); } }} /> : null;
+    navigation={{ openAgent: (agent: { hostId: string; id: string }) => {
+      navigation.openAgent({ agentId: agent.id, serverId: agent.hostId });
+      setDrawer(false);
+    }, openWorkspace: (workspace: { id: string }) => { navigation.openWorkspace({ workspaceId: workspace.id }); setDrawer(false); } }} /> : null;
 
   let body;
   let title = "Kontor";
@@ -87,6 +94,9 @@ export function HostShell() {
     const screen = contributedScreen(route.screenId);
     const Component = screen?.Component;
     body = Component ? <Component key={`${stack.length}:${JSON.stringify(route.params)}`} {...hostProps} params={route.params} /> : <Text style={{ color: colors.foreground, padding: 20 }}>Screen {route.screenId} is not contributed.</Text>;
+  } else if (route.kind === "agent" && route.hostId === otherServer) {
+    title = remoteSessions.find(row => row.agent.id === route.agentId)?.agent.title ?? "Missing remote session";
+    body = <Text testID="remote-session-title" style={{ color: colors.foreground }}>{title}</Text>;
   } else if (route.kind === "agent") {
     const found = fixtureSessions().find((value) => value.agent.id === route.agentId);
     title = found?.agent.title ?? "Session";
@@ -106,7 +116,7 @@ export function HostShell() {
       <Text style={{ color: colors.foreground, fontSize: 11, textDecorationLine: "underline" }}>Host log ({events})</Text>
     </Pressable>
   </View>;
-  // Simulate the native screen contribution picker, never a second plugin-owned host dropdown.
+  // A second connected server does not necessarily contribute the Kontor screen.
   const hostHeader = <View testID="host-header" style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, paddingHorizontal: 6, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
     {compact ? <Pressable testID="host-menu" accessibilityRole="button" accessibilityLabel="Open sidebar (host)" accessibilityState={{ expanded: drawer }} onPress={() => setDrawer(true)} style={{ minWidth: 44, minHeight: 44, alignItems: "center", justifyContent: "center" }}>
       <Icon name="Menu" size={18} color={colors.foreground} />
@@ -115,7 +125,7 @@ export function HostShell() {
       <Icon name="ArrowLeft" size={18} color={colors.foreground} />
     </Pressable> : null}
     <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{title}</Text>
-    {route.kind === "screen" && new URLSearchParams(window.location.search).get("hosts") === "2" ?
+    {route.kind === "screen" && new URLSearchParams(window.location.search).get("hosts") === "2" && new URLSearchParams(window.location.search).get("nativePicker") !== "0" ?
       <Pressable accessibilityRole="button" accessibilityLabel="Switch Paseo host" testID="fixture-host-switch" onPress={() => {
         const next = new URL(window.location.href);
         next.searchParams.set("host", HOST_ID === "srv_personal" ? "work" : "personal");

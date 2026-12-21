@@ -7,7 +7,7 @@
  */
 import { useCallback, useSyncExternalStore } from "react";
 import type { ZodType } from "zod";
-import { currentHostStatus, fakePaseo, fixtureSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, saveHostMonitor, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeSettings } from "./runtime";
+import { currentHostStatus, fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, hostMonitorSnapshot, keyboardSnapshot, saveHostMonitor, saveKeyboard, saveSettings, settingsSnapshot, subscribeHost, subscribeHostMonitor, subscribeKeyboard, subscribeSettings } from "./runtime";
 import { logHostEvent } from "./event-log";
 
 export { usePaseo, useAgent, useWorkspace, useRpc } from "paseo-sdk/client";
@@ -31,17 +31,18 @@ export function useHosts(): readonly HostSummary[] {
 }
 
 export function getPaseoClient(serverId: string) {
+  if (serverId === otherServer && hostsSnapshot().some(host => host.serverId === serverId)) return remotePaseo;
   if (serverId !== HOST_ID) throw new Error(`Unknown prototype host ${serverId}`);
   return fakePaseo;
 }
 
 type FixtureRef<Kind extends string> = { readonly kind: Kind; readonly key: string; readonly hostId: string; readonly id: string };
-const fixtureRef = <Kind extends string>(kind: Kind, id: string): FixtureRef<Kind> => ({ kind, key: JSON.stringify([HOST_ID, id]), hostId: HOST_ID, id });
+const fixtureRef = <Kind extends string>(kind: Kind, id: string, hostId = HOST_ID): FixtureRef<Kind> => ({ kind, key: JSON.stringify([hostId, id]), hostId, id });
 
 /** Paseo interns an entity by host and id; the fixture host builds the same refs from its own rows. */
 export function useAgents(query?: { readonly hosts?: readonly string[] }): readonly FixtureRef<"agent">[] {
-  if (query?.hosts && !query.hosts.includes(HOST_ID)) return [];
-  return fixtureSessions().map((row) => fixtureRef("agent", row.agent.id));
+  return hostsSnapshot().filter(host => !query?.hosts || query.hosts.includes(host.serverId)).flatMap(host =>
+    (host.serverId === HOST_ID ? fixtureSessions() : remoteSessions).map(row => fixtureRef("agent", row.agent.id, host.serverId)));
 }
 
 export function useWorkspaces(query?: { readonly hosts?: readonly string[] }): readonly FixtureRef<"workspace">[] {
