@@ -986,9 +986,10 @@ def _supervise(
         if receipt["status"] == "reply_candidate":
             try:
                 requested = continuation.checkpoint(fields, rows[-1])
-                if requested and not (recovery or {}).get("attempts") and any(
+                if requested and len(rows) == 7 and not (recovery or {}).get("attempts") and any(
                     r.get("status") == "failed" for r in rows[3:]
                 ):
+                    require(info["Status"] == "idle", "Creation check still active.")
                     creation = continuation.created_checkpoint(state, fields, place, rows)
                 proof = reply.proof(
                     state, attempt, place, title, labels, rows, terminal=terminal,

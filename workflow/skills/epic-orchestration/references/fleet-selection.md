@@ -417,7 +417,10 @@ files. Repeated worktree evidence stops recovery with `no_progress`.
 For a watched first checkpoint, a missing-file read can be reconciled
 when the same turn creates the named Python module at the clean checkout
 root and a Python check imports it, asserts against it and exits zero.
-Both native views must agree on the ordered calls and turn. The saved
+Both native views must agree on the ordered calls and turn. The shell
+must identify the original checkout. When OpenCode omits the directory
+from both views, its original session must confirm the exact input,
+ordered tool identities, command, workdir and successful exit. The saved
 bytes must match the only new file. The checkpoint still requires a live
 completion event or a supported durable turn commitment. This evidence
 cannot settle the task, grant a handoff or supply a review decision.

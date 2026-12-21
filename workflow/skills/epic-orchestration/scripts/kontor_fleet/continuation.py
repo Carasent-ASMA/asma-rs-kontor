@@ -10,6 +10,7 @@ import re
 import socket
 import stat
 import subprocess
+import sys
 import time
 import uuid
 from contextvars import ContextVar
@@ -81,6 +82,14 @@ def snapshot(place: dict, *, created: tuple[Path, str] | None = None) -> tuple[s
     data = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
     if created and data != b"?? " + os.fsencode(created[0].relative_to(root)) + b"\0":
         raise ValueError("Expected only the newly created file.")
+    if created:
+        module = created[0].stem
+        if (
+            module in sys.stdlib_module_names or module in sys.builtin_module_names
+            or any(p != created[0] and (p.name == module or p.name.startswith(module + "."))
+                   for p in root.iterdir())
+        ):
+            raise ValueError("Ambiguous module import.")
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
@@ -308,6 +317,29 @@ try {
   function sameRecheck(calls,digest) {
     return pluginHash(calls.map(e=>e.item))===digest &&
       !calls.some((e,i)=>i && e.seqStart<=calls[i-1].seqEnd);
+  }
+
+  async function createdWorkdir(agent,sid,input,calls) {
+    const shell=calls.at(-1).item, detail=shell.detail;
+    if (Object.hasOwn(detail,"cwd")) return detail.cwd===agent.cwd;
+    // OpenCode's projected shell item omits the workdir. Read only the
+    // original provider session and bind its exact call to this turn.
+    if (agent.provider!=="opencode" || !/^ses_[A-Za-z0-9]{10,64}$/.test(sid)) return false;
+    const {data:session}=await openCodeRead("session.get","--param","sessionID="+sid);
+    if (session?.id!==sid || session.location?.directory!==agent.cwd ||
+        session.time?.archived!=null || session.parentID!=null || session.fork || session.revert) return false;
+    const {data}=await openCodeRead("GET","/api/session/"+sid+"/message?limit=16&order=desc");
+    const index=data.findIndex(row=>row.type==="user");
+    if (index<2 || data[0].type!=="idle" || data[index].text!==input.text) return false;
+    const turn=data.slice(1,index).reverse();
+    if (turn.some(row=>row.type!=="assistant" || row.error || row.finish==="error")) return false;
+    const tools=turn.flatMap(row=>row.content.filter(part=>part.type==="tool"));
+    if (tools.length!==calls.length || tools.some((tool,i)=>
+        tool.id!==calls[i].item.callId || tool.name!==calls[i].item.name)) return false;
+    const {state}=tools.at(-1);
+    return state.status==="completed" && state.input.workdir===agent.cwd &&
+      state.input.command===detail.command && state.metadata.exit===0 &&
+      state.metadata.status==="completed" && state.metadata.truncated===false;
   }
 
   // Reuse is anchored to the last sealed exchange, never to the first READY in
@@ -957,6 +989,7 @@ try {
       if (operation.reviewId || (operation.commit && !operation.createdCheckpoint) ||
           operation.through || operation.following ||
           !sameRecheck(calls,rechecked)) throw Error();
+      if (operation.createdCheckpoint && !await createdWorkdir(agent,sid,input,calls)) throw Error();
     }
     const spans=[];
     for (const e of segment) {
@@ -1480,35 +1513,88 @@ def pool_hash(row):
 
 
 def _module_check(command, module):
-    """Recognize a direct assertion against the new module. Never execute tool text."""
+    """Accept a small assertion script, never execute text from a tool trace."""
     if not isinstance(command, str) or len(command) > 16384 or "…[truncated " in command:
         return False
     lines = command.removesuffix("\n").split("\n")
-    if (lines[0] != "python3 -B - <<'PY'" or lines[-1] != "PY" or "PY" in lines[:-1]):
+    if lines[0] != "python3 -B - <<'PY'" or lines[-1] != "PY" or "PY" in lines[:-1]:
         return False
+    names = set()
+
+    def literal(node):
+        match node:
+            case ast.Constant(value=value):
+                return type(value) in (str, int, float, bool, type(None))
+            case ast.Name(id=name):
+                return name in names
+            case ast.List(elts=items) | ast.Tuple(elts=items):
+                return all(map(literal, items))
+            case ast.Dict(keys=keys, values=items):
+                return all(map(literal, keys)) and all(map(literal, items))
+            case ast.Subscript(value=ast.Name(id=name), slice=ast.Slice(upper=ast.Constant(value=n),
+                                                                       lower=None, step=None)):
+                return name in names and type(n) is int
+        return False
+
+    def call(node):
+        return (
+            isinstance(node, ast.Call) and not node.keywords and all(map(literal, node.args))
+            and isinstance(node.func, ast.Attribute) and not node.func.attr.startswith("_")
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == module
+        )
+
+    def message(node, name):
+        return (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+            and not node.keywords and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+        )
+
+    def expected_failure(node):
+        # A partial implementation may explicitly check the remaining gap.
+        return (
+            isinstance(node, ast.Try) and not node.finalbody
+            and len(node.body) == len(node.handlers) == len(node.orelse) == 1
+            and isinstance(node.body[0], ast.Expr) and call(node.body[0].value)
+            and isinstance((handler := node.handlers[0]).type, ast.Name)
+            and handler.type.id == "NotImplementedError" and handler.name is None
+            and len(handler.body) == 1 and isinstance(handler.body[0], ast.Expr)
+            and message(handler.body[0].value, "print")
+            and isinstance(node.orelse[0], ast.Raise) and node.orelse[0].cause is None
+            and message(node.orelse[0].exc, "AssertionError")
+        )
+
     try:
         body = ast.parse("\n".join(lines[1:-1])).body
+        if not body or not isinstance(body[0], ast.Import) or len(body[0].names) != 1:
+            return False
+        name = body[0].names[0]
+        if name.name != module or name.asname is not None:
+            return False
+        asserted = False
+        reserved = {module, "NotImplementedError", "AssertionError", "print"}
+        for statement in body[1:]:
+            match statement:
+                case ast.Assign(targets=[ast.Name(id=target)], value=value) if not asserted:
+                    if target in reserved or target in names or not literal(value):
+                        return False
+                    names.add(target)
+                case ast.Assert(test=test, msg=None):
+                    if isinstance(test, ast.Compare):
+                        if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or not literal(test.comparators[0]):
+                            return False
+                        test = test.left
+                    if not call(test):
+                        return False
+                    asserted = True
+                case _:
+                    return asserted and statement is body[-1] and (
+                        isinstance(statement, ast.Expr) and message(statement.value, "print")
+                        or expected_failure(statement)
+                    )
+        return asserted
     except (SyntaxError, ValueError, RecursionError):
         return False
-    if not body or not isinstance(body[0], ast.Import) or len(body[0].names) != 1:
-        return False
-    name = body[0].names[0]
-    if name.name != module or name.asname is not None:
-        return False
-    for statement in body[1:]:
-        if isinstance(statement, ast.Assert):
-            test = statement.test
-            call = test.left if isinstance(test, ast.Compare) else test
-            return (
-                isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                and isinstance(call.func.value, ast.Name) and call.func.value.id == module
-            )
-        if not isinstance(statement, ast.Assign) or any(
-            isinstance(node, ast.Name) and node.id == module and isinstance(node.ctx, ast.Store)
-            for node in ast.walk(statement)
-        ):
-            return False
-    return False
 
 
 def created_checkpoint(state, fields, place, rows):
@@ -1543,7 +1629,9 @@ def created_checkpoint(state, fields, place, rows):
         or not isinstance(content, str) or not content.strip() or "…[truncated " in content
         or write["detail"] != {"type": "write", "filePath": str(path), "content": content}
         or check["name"] != "shell" or check["status"] != "completed" or check.get("error") is not None
-        or detail["type"] != "shell" or detail.get("cwd", cwd) != cwd
+        or detail["type"] != "shell" or ("cwd" in detail and detail["cwd"] != cwd)
+        or ("cwd" not in detail and not re.fullmatch(r"sh_[A-Za-z0-9]+", meta.get("shellID", "")))
+        or ("cwd" in meta and meta["cwd"] != cwd)
         or meta.get("status") != "completed" or meta.get("truncated") is not False
         or type(meta.get("exit")) is not int or meta["exit"] != 0
         or type(detail.get("exitCode", 0)) is not int or detail.get("exitCode", 0) != 0

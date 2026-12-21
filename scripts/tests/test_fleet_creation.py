@@ -1,5 +1,7 @@
 """Checkpoint after an absent-file probe, with no live network or provider."""
 import json
+import os
+import sys
 import subprocess
 from unittest.mock import patch
 
@@ -25,14 +27,15 @@ def calls(root):
              detail=dict(type="write", filePath=target, content=SOURCE),
              metadata=dict(truncated=False), error=None),
         dict(type="tool_call", callId="three", name="shell", status="completed",
-             detail=dict(type="shell", output="OK\n",
+             detail=dict(type="shell", cwd=str(root), output="OK\n",
                          command="python3 -B - <<'PY'\nimport sample\nassert sample.run() == 1\nPY"),
              metadata=dict(status="completed", truncated=False, exit=0), error=None),
     ]
 
 
 def test_exact_module_and_checkout(tmp_path):
-    root = tmp_path.resolve()
+    root = tmp_path.resolve() / "checkout"
+    root.mkdir()
 
     def git(*args):
         return subprocess.check_output(["git", "-C", root, *args]).decode().strip()
@@ -61,6 +64,8 @@ def test_exact_module_and_checkout(tmp_path):
         (state, dict(review_required=True)), (state, dict(initiator="guarded")),
         (recovery, dict(attempts=[{}])), (recovery, dict(initial="other")),
         (recovery, dict(checkout="other")), (FIELDS, dict(brief="Another task\n" + MARKER)),
+        (read, dict(status="completed")), (write, dict(status="running")),
+        (write, dict(error={"message": "interrupted"})), (check, dict(status="failed")),
         (read["error"], dict(message="Permission denied")), (write, dict(callId="one")),
         (write["detail"], dict(filePath="/other/sample.py")), (write["detail"], dict(content="other")),
         (write["metadata"], dict(truncated=True)), (check, dict(error={"message": "timeout"})),
@@ -79,14 +84,142 @@ def test_exact_module_and_checkout(tmp_path):
                     rows + [native.answer("Done")], rows[:-1] + [native.answer("KONTOR_HANDOFF test-1")]):
         with pytest.raises((KeyError, ValueError)):
             d.continuation.created_checkpoint(state, FIELDS, place, changed)
+    with patch.dict(check["detail"]):
+        del check["detail"]["cwd"]
+        with pytest.raises(ValueError):
+            verify()
     other = root / "foreign"
     other.write_text(SOURCE)
     with pytest.raises(ValueError):
         verify()
-    module.unlink()
+    other = other.rename(tmp_path / "outside")
+    for collision in ("sample", "sample.cpython.so"):
+        folder = root / collision
+        folder.mkdir()
+        # Ignored files are absent from Git status but can shadow an import.
+        (root / ".git/info/exclude").write_text(collision + "/\n")
+        with pytest.raises(ValueError, match="Ambiguous module"):
+            verify()
+        folder.rmdir()
+    builtin = module.rename(root / "time.py")
+    with pytest.raises(ValueError, match="Ambiguous module"):
+        d.continuation.snapshot(place, created=(builtin, SOURCE))
+    builtin.unlink()
     module.symlink_to(other)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="needs reconciliation"):
         verify()
+    module.unlink()
+    module.hardlink_to(other)
+    with pytest.raises(ValueError, match="Created file changed"):
+        verify()
+
+
+@pytest.mark.parametrize("script", [
+    "sample.run = lambda: 1\nassert sample.run() == 1",
+    "globals()['sample'] = 1\nassert sample.run() == 1",
+    "__import__('sys').modules['sample'] = fake\nassert sample.run() == 1",
+    "x = exit()\nassert sample.run() == 1",
+    "assert sample.run() == 2, exit()",
+    "assert sample.run() == exit()",
+    "assert sample.run(exit())",
+    "assert sample.run() == 1\nexit(0)",
+    "assert sample.run() == 1\nassert True",
+    "assert sample.run() == 1\nsample.run = None",
+    "assert sample.run() == 1\ntry:\n    exit()\nexcept Exception:\n    pass",
+])
+def test_reject_unverified_script(script):
+    command = "python3 -B - <<'PY'\nimport sample\n" + script + "\nPY"
+    assert not d.continuation._module_check(command, "sample")
+
+
+def test_partial_script_checks_every_statement():
+    command = """python3 -B - <<'PY'
+import sample
+key = "entry"
+items = [{"key": key, "accepted": True}, {"key": "other"}]
+assert sample.run(key, []) == "empty"
+assert sample.run(key, items[:1]) == "first"
+try:
+    sample.run(key, items)
+except NotImplementedError:
+    print("pending")
+else:
+    raise AssertionError("unexpected")
+PY"""
+    assert d.continuation._module_check(command, "sample")
+    for before, after in (
+        ("NotImplementedError", "Exception"), ("items[:1]", "items[exit()]"),
+        ('print("pending")', "exit()"), ('raise AssertionError("unexpected")', "pass"),
+    ):
+        assert not d.continuation._module_check(command.replace(before, after), "sample")
+
+
+def test_opencode_requires_explicit_matching_workdir(monkeypatch):
+    """Exercise both real SDK comparison and read-only provider command shapes."""
+    client = native.NativeReply()
+    sid = "ses_00000000000000000000000000"
+    monkeypatch.setattr(native, "SESSION", sid)
+    try:
+        client.setUp()
+        client.a["info"]["Provider"] = "opencode"
+        command = client.cli / "opencode"
+        command.write_text("#!" + sys.executable + "\n" + """
+import json, sys
+from pathlib import Path
+data = json.loads(Path("raw.json").read_text())
+sid = "ses_00000000000000000000000000"
+if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
+    print(json.dumps({"data": data["session"]}))
+elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=desc"]:
+    print(json.dumps({"data": data["rows"]}))
+else:
+    sys.exit(1)
+""")
+        command.chmod(0o700)
+        monkeypatch.setenv("PATH", str(client.cli) + os.pathsep + os.environ["PATH"])
+        state, labels, place = client.state(), client.a["seat"]["labels"], client.owner.placement
+        attempt = state["attempts"][-1]
+        attempt.update(accepted_id="task", provider="opencode")
+        client.inputs[2]["text"] = FIELDS["brief"] + "\n\nReturn evidence."
+        attempt["prompt_hash"] = d._sha(client.inputs[2]["text"])
+        state["recovery"]["initial"] = d._sha("")
+        tools = calls(client.owner.cwd)
+        shell = tools[-1]
+        del shell["detail"]["cwd"]
+        shell["metadata"]["shellID"] = "sh_unique"
+        client.write(*tools, native.answer(MARKER))
+        rows = client.a["rows"]
+        terminal = d.reply.wait(state, attempt, labels, rows, 3)
+        assert terminal
+        with patch.object(d.continuation, "snapshot", return_value=("anchor", "partial")):
+            creation = d.continuation.created_checkpoint(state, FIELDS, place, rows)
+        raw = [dict(type="tool", id=t["callId"], name=t["name"]) for t in tools]
+        used = dict(command=shell["detail"]["command"], workdir=place["cwd"])
+        raw[-1]["state"] = dict(status="completed", input=used, metadata=dict(shell["metadata"]))
+        session = dict(id=sid, location=dict(directory=place["cwd"]))
+        user = dict(type="user", text=client.inputs[2]["text"])
+        timeline = [dict(type="idle"), dict(type="assistant", content=raw), user]
+
+        def proof():
+            (client.cli / "raw.json").write_text(json.dumps(dict(session=session, rows=timeline)))
+            return d.reply.proof(state, attempt, place, watch.delivery.TITLE, labels, rows,
+                                 terminal=terminal, creation=creation)
+
+        assert "terminal_event_sha256" in proof()
+        for obj, updates in (
+            (session, dict(id="other")), (session, dict(location=dict(directory="/other"))),
+            (user, dict(text="other")), (raw[0], dict(id="another")),
+            (raw[-1], dict(id="another")), (used, dict(workdir="/other")),
+            (used, dict(command="true")), (raw[-1]["state"]["metadata"], dict(exit=1)),
+        ):
+            with patch.dict(obj, updates), pytest.raises(ValueError):
+                proof()
+        del used["workdir"]
+        with pytest.raises(ValueError):
+            proof()
+        assert not (client.cli / "requests").exists()
+    finally:
+        client.doCleanups()
 
 
 @pytest.mark.parametrize("mode", ["live", "missed", "committed", "changed", "different_turn"])
@@ -138,11 +271,7 @@ def test_native_trace_is_required(mode):
         client.doCleanups()
 
 
-@pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
-@pytest.mark.parametrize("change", ["none", "changed_tool", "changed_work", "race"])
-def test_restart_and_exactly_one_resume(installed, witnessed, change):
-    job, _ = installed
-    client = witnessed
+def prepare(client):
     rows = client.a["rows"]
     rows[3:] = calls(client.cwd)
 
@@ -154,6 +283,19 @@ def test_restart_and_exactly_one_resume(installed, witnessed, change):
 
     # Unwind before the fixture's own snapshot replacement.
     client.enterContext(patch.object(d.continuation, "snapshot", snapshot))
+
+
+@pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
+@pytest.mark.parametrize("change", ["none", "committed", "changed_tool", "changed_work", "race"])
+def test_restart_and_exactly_one_resume(installed, witnessed, change):
+    job, _ = installed
+    client = witnessed
+    prepare(client)
+    rows = client.a["rows"]
+    if change == "committed":
+        rows.append(native.answer(MARKER, "checkpoint"))
+        client.a["info"]["Status"] = client.a["seat"]["status"] = "idle"
+        client.page["committed"] = d._sha("commit")
     if change == "race":
         client.work = "different"
         assert client.deliver(supervise=True)["status"] == "held"
@@ -169,10 +311,47 @@ def test_restart_and_exactly_one_resume(installed, witnessed, change):
     job.tick()
     job.tick()
     after = d._read_state(client.project, watch.delivery.GOAL, observe=True)
-    if change == "none":
+    if change == "committed":
+        assert "terminal_commit_sha256" in state["checkpoint_proof"]["observation"]
+    if change in ("none", "committed"):
         assert len(client.sent) == len(after["recovery"]["attempts"]) == 1
         assert after["recovery"]["attempts"][0]["reason"] == "checkpoint"
         assert "checkpoint_proof" not in after
     else:
         assert not client.sent and state == after
     assert len(client.agents) == len(client.sends) == 1
+
+
+@pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
+@pytest.mark.parametrize("change", ["turn", "history", "work", "reply", "grant", "late"])
+def test_created_checkpoint_rechecks_authority_and_inputs(installed, witnessed, change):
+    prepare(witnessed)
+    watch.assert_changed_evidence_rejected(installed, witnessed, change, [])
+
+
+@pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
+def test_created_checkpoint_revoked(installed, witnessed):
+    prepare(witnessed)
+    watch.assert_revoke_prevents_send(installed, witnessed, [])
+
+
+@pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
+def test_created_checkpoint_expired(installed, witnessed):
+    prepare(witnessed)
+    job, _ = installed
+    state = watch.lose_owner(witnessed)
+    with patch.object(d, "_deadline", side_effect=d.DispatchError("expired")):
+        assert job.tick()[0]["status"] == "expired"
+    assert not witnessed.sent
+    assert d._read_state(witnessed.project, watch.delivery.GOAL, observe=True) == state
+
+
+@pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
+def test_created_checkpoint_uncertain(installed, witnessed):
+    prepare(witnessed)
+    job, _ = installed
+    state = watch.lose_owner(witnessed, "resuming")
+    assert len(state["recovery"]["attempts"]) == 1
+    for _ in range(2):
+        assert job.tick()[0]["status"] == "resume_unconfirmed"
+    assert not witnessed.sent and not witnessed.calls
