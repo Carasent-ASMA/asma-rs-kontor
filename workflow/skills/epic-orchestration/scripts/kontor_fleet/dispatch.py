@@ -258,7 +258,7 @@ def _native(goal: str) -> list[dict]:
     return _rows("ls", "-a", "-g", "--label", "operation=" + goal)
 
 
-def _last_seat(project, state, labels):
+def _last_seat(project, state, labels, seats):
     """A host refresh cannot make a known occupant disappear."""
     with guidance._history(project, wait=False) as db:
         rows = db.execute(
@@ -284,9 +284,15 @@ def _last_seat(project, state, labels):
             physical = (attempt.get("reuse") or {}).get("labels") or dict(
                 labels, operation=goal, attempt=attempt["nonce"], guidance=attempt["level"]
             )
-            if physical.get("role") == labels["role"] and (
-                guidance._hash(physical) == old.get("seat_labels")
-            ):
+            if guidance._hash(physical) != old.get("seat_labels"):
+                # The original fleet digest may have changed too. The
+                # native label set can prove the old role, never vacancy.
+                matches = [s for s in seats if s.get("id") == attempt["agent_id"]]
+                require(len(matches) == 1, "Reconcile the missing legacy occupant.")
+                physical = direct._mapping(matches[0].get("labels"))
+                require(guidance._hash(physical) == old.get("seat_labels"),
+                        "Reconcile changed legacy labels.")
+            if physical.get("role") == labels["role"]:
                 return guidance._text(attempt["agent_id"])
     return None
 
@@ -484,10 +490,11 @@ def _vacant(
     *,
     expected: str = "idle",
     allow_reuse=False,
-    known=None,
+    lookup=None,
 ) -> dict | None:
     candidate = None
     seats = _rows("ls", "-g", "--background")
+    known = lookup(seats) if lookup else None
     if known:
         matches = [seat for seat in seats if seat.get("id") == known]
         require(
@@ -2591,7 +2598,8 @@ def _dispatch(
             _checkout(place)
             seat = _vacant(
                 place, role, {a["agent_id"] for a in attempts},
-                known=_last_seat(project, state, labels) if not attempts and "seat_scope" in state else None,
+                lookup=(lambda seats: _last_seat(project, state, labels, seats))
+                if not attempts and "seat_scope" in state else None,
                 allow_reuse=bool(
                     not attempts and not owner and "seat_scope" in state and watch
                     and state.get("watch_intent") == guidance._hash(watch) and eligible()

@@ -301,6 +301,26 @@ class SettledSeat(unittest.TestCase):
         with patch.dict(self.seat.a["seat"], workspaceId="other"):
             self.assert_blocked()
 
+    def test_missing_legacy_seat_after_both_host_and_policy_change(self):
+        self.legacy_seat()
+        self.host["provider_accounts"]["other"]["native_alias"] = "new"
+        self.owner.host.write_text(json.dumps(self.host))
+        policy = self.owner.root / "orchestration/fleet.yml"
+        policy.write_text("{} # unrelated comment")
+        resolve = d.direct.resolve_direct
+
+        def fresh(*args, **kw):
+            return dict(resolve(*args, **kw), policy_hash=d._sha(policy.read_text()))
+
+        with patch.object(d.direct, "resolve_direct", fresh):
+            physical = self.seat.a["seat"]
+            with patch.dict(physical, workspaceId="another"):
+                self.assert_blocked()
+            with patch.dict(physical, labels=dict(physical["labels"], role="other")):
+                self.assert_blocked()
+            with patch.dict(physical, id="gone"):
+                self.assert_blocked()
+
     def test_retained_host_proves_only_the_original_seat(self):
         self.legacy_seat()
         old = self.owner.root / "retained"
