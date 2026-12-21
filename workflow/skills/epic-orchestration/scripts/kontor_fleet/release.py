@@ -120,14 +120,15 @@ def plan(
     expected_project: str | None = None,
     source_dir: str = SOURCE_DIR,
     priorities: bytes | None = None,
-    previous_priorities: str | None = None,
+    previous_priorities: tuple[str, ...] = (),
 ) -> list[tuple[Path, bytes | None, bytes]]:
     """Preflight the source and plan replacements of published bytes."""
     source = source_documents(repo, revision, source_dir)
     if priorities is not None:
         from .tracking import _FLEET, _priorities
-        _priorities({_FLEET: source["fleet.yml"]}, priorities)
-        source["fleet.yml"] = priorities
+        approved = {_FLEET: source["fleet.yml"]}
+        _priorities(approved, priorities)
+        source["fleet.yml"] = approved[_FLEET]
     tree = repo / source_dir
     source_project = project(source["orchestration.yml"], tree)
     if expected_project is not None and source_project != expected_project:
@@ -150,7 +151,7 @@ def plan(
             old = selections[folder] if name == "orchestration.yml" else read(folder, name)
             if old == wanted:
                 continue
-            installed = name == "fleet.yml" and old is not None and sha(old) == previous_priorities
+            installed = name == "fleet.yml" and old is not None and sha(old) in previous_priorities
             if old is not None and not installed:
                 if history is None:
                     history = {
@@ -200,7 +201,7 @@ def reconcile(
     branch: str = "master",
     config_path: str = "config",
     priorities: bytes | None = None,
-    previous_priorities: str | None = None,
+    previous_priorities: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """Lock writers in path order, preflight every target, then publish or roll back."""
     if merged_source and not expected_revision:

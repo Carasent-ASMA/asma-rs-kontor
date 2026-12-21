@@ -250,6 +250,31 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["status"], "accepted")
         self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
 
+    def test_legacy_refusal_is_reverified_then_pinned_before_a_new_effect(self):
+        project = d.guidance._config(self.root)[0]
+        save = d._save
+
+        def old_writer(*args, **kwargs):
+            if args[3] == "capacity":
+                args[2]["attempts"][-1].pop("refusal_hash")
+                save(*args, **kwargs)
+                raise InterruptedError("old caller")
+            save(*args, **kwargs)
+
+        with patch.object(d, "_save", old_writer), self.assertRaises(InterruptedError):
+            self.deliver()
+        self.assertNotIn("refusal_hash", d._read_state(project, GOAL)["attempts"][0])
+        row = self.agents[0]["rows"][0]
+        with patch.dict(row, messageId="foreign"), self.assertRaises(ValueError):
+            self.deliver()
+        self.assertEqual(len(self.agents), 1)
+        dispatch = self.deliver()
+        self.assertEqual(dispatch["status"], "accepted")
+        recovered = dispatch["attempts"][0]
+        self.assertEqual(recovered["refusal_hash"], d.guidance._hash(self.agents[0]["rows"]))
+        self.assertNotIn("capacity_pin", recovered)
+        self.assertEqual((len(self.agents), self.sends), (2, [PROMPT]))
+
     def test_legacy_reservation_reconciles_without_new_authority(self):
         self.reject = False
         self.lose = "before"
@@ -949,6 +974,72 @@ class RecoveredBalance(unittest.TestCase):
             Dispatch.deliver(self, latest_capacity=self.latest)
         self.assertFalse(self.sends)
         self.assertEqual(len(self.agents), 1)
+
+    def test_extra_top_up_does_not_strand_a_reserved_unsent_restored_seat(self):
+        self.first()
+        self.increase()
+        save = d._save
+
+        def pause(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "sending":
+                self.hold = True
+
+        with patch.object(d, "_save", pause), self.assertRaisesRegex(ValueError, "on hold"):
+            self.deliver()
+        self.assertEqual((len(self.agents), self.sends), (2, []))
+        self.hold = False
+        self.increase()
+        result = self.deliver()
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["attempts"][-1]["capacity_pin"]["generation"], self.proof["generation"])
+        self.assertEqual((len(self.agents), self.sends), (2, [PROMPT]))
+
+    def test_unverified_baseline_cannot_block_eligible_placement(self):
+        self.reject = False
+        self.proof["observed_at"] = "malformed"
+        result = self.deliver()
+        self.assertEqual(result["status"], "accepted")
+        self.assertNotIn("capacity_pin", result["attempts"][0])
+
+    def test_expired_baseline_at_refusal_cannot_reopen_a_route(self):
+        with patch.object(d, "_check_freshness", side_effect=[None, d.DispatchError("stale")]):
+            old = self.first()
+        self.assertNotIn("refused_at", old)
+        self.increase()
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+
+    def test_malformed_reading_on_refused_route_does_not_block_alternative(self):
+        self.host.write_text("provider_accounts: {one: {provider: family, native_alias: local}, "
+                             "two: {provider: family, native_alias: other}}")
+        self.proof["host_hash"] = d._sha(self.host.read_text())
+        self.first()
+        fallback = dict(self.resolve(None, None, BINDING, unavailable_accounts=(),
+                                     excluded_vendors=("excluded",)), account="two", provider="other")
+        with patch.object(d.direct, "resolve_direct", return_value=fallback), patch.object(
+            self, "latest", return_value={"malformed": True}
+        ):
+            self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual((len(self.agents), self.sends), (2, [PROMPT]))
+
+    def test_provider_outage_survives_other_account_balance_increase(self):
+        self.host.write_text("provider_accounts: {one: {provider: family, native_alias: local}, "
+                             "two: {provider: family, native_alias: local}}")
+        self.proof["host_hash"] = d._sha(self.host.read_text())
+        self.first()
+        next_route = dict(self.resolve(None, None, BINDING, unavailable_accounts=(),
+                                       excluded_vendors=("excluded",)), account="two")
+        self.refuse_again = True
+        self.refusal = "[System Error] Provider unavailable"
+        with patch.object(d.direct, "resolve_direct", side_effect=[next_route, ValueError("No route")]), \
+                patch.object(self, "latest", return_value=None), self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.increase()
+        self.refuse_again = False
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.assertEqual((len(self.agents), self.sends), (2, []))
 
     def test_exact_uplift_preserves_every_refusal_and_never_replays_work(self):
         old = self.first()

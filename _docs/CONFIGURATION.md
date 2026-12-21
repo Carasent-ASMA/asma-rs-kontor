@@ -2742,9 +2742,18 @@ A machine adapter using `Tracker` can call `set_priorities` on its enrolled
 selection with a private, absolute YAML file outside the repository and
 replicas. The file may reorder published steps within a chain. Every
 step, binding, model, account and constraint must otherwise match.
-Snapshots retain the Git tree and the separate fleet digest. Replication
-accepts the last installed digest and preserves unrelated local edits.
-Use `set_priorities` with `None` and synchronize before reverting to a
+The tracker renders an immutable snapshot from the published document
+and the approved step permutation. Formatting and comments in the private
+file do not affect its digest. A change to published controls requires
+updating the private copy or restoring published order. New work and
+watcher effects wait for a verified selection. Retained pins stay readable.
+
+Replication records the last accepted digest before updating replicas
+and preserves unrelated local edits. To restore published order offline
+use `set_priorities` with `None` while the local upstream tip still matches
+the enrolled revision. This does not refresh admission authority. If the
+upstream tip has changed, reconcile the release first.
+Synchronize the published selection before reverting to a
 reader that understands only Git snapshots. Keep a compatible reader
 for active assignments with private pins. Check the effective selection,
 each consumer and the activated realm separately.

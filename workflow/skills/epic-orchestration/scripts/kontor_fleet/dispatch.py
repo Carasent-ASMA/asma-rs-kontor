@@ -638,6 +638,17 @@ def _same_capacity(pinned, fresh):
     )
 
 
+def _reserved_capacity(pinned, fresh):
+    """A verified increase can refresh the same unsent seat. Never launch another."""
+    return _same_capacity(pinned, fresh) or (
+        fresh is not None
+        and fresh["scope"] == pinned["scope"]
+        and fresh["previous_generation"] == pinned["generation"]
+        and fresh["proof_id"] != pinned["proof_id"]
+        and _utc(pinned["observed_at"]) < _utc(fresh["generation_at"])
+    )
+
+
 def _effective(state):
     original = state["attempts"][-1]
     for step in reversed((state.get("recovery") or {}).get("attempts", [])):
@@ -1948,6 +1959,7 @@ def _dispatch(
             and (state.get("recovery") or {}).get("watch") == guidance._hash(watch),
             "No orphaned work.",
         )
+    legacy_refusals = not state.get("route_hold_required")
     if state.get("route_hold_required"):
         scope_fields.append("route_hold_v1")
         require(observe or callable(route_held), "No route hold observer for this assignment.")
@@ -2139,6 +2151,14 @@ def _dispatch(
         proof["scope"] = guidance._hash([proof["scope"], settings, watch])
         return proof
 
+    def optional_balance(route):
+        # An invalid collector reading cannot reopen its route, but it must
+        # not prevent an independently eligible provider from being used.
+        try:
+            return balance(route)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            return None
+
     def refusal_session(attempt, rows):
         # The CLI view alone cannot establish that the native queue is empty.
         return guidance._hash(
@@ -2158,6 +2178,9 @@ def _dispatch(
             r"^\[System Error\] Insufficient Balance(?: |$)", rows[1]["text"].strip(), re.I
         ):
             try:
+                # A stale baseline grants no future retry. Placement itself
+                # is covered independently by the current hold checks.
+                _check_freshness(attempt["capacity_pin"])
                 session = refusal_session(attempt, rows)
             except (OSError, ValueError, TypeError, KeyError):
                 pass  # No baseline for reentry. Keep the original exclusion.
@@ -2167,7 +2190,7 @@ def _dispatch(
                 )
         _save(project, goal, state, "capacity")
 
-    def reconcile(prior, ready, reused):
+    def reconcile(prior, ready, reused, *, upgrade=False):
         """A late effect on any refused seat cancels the entire new proposal."""
         ids = {a["agent_id"] for a in prior}
         seats = _native(goal)
@@ -2189,13 +2212,22 @@ def _dispatch(
                 and _probe(seat, events, check) == "capacity"
                 and check_refusal(old, events) == old.get("unsupported")
                 and old.get("refusal_id") == events[0]["messageId"]
-                and old.get("refusal_hash") == guidance._hash(events)
+                and (
+                    old.get("refusal_hash") == guidance._hash(events)
+                    or (upgrade and "refusal_hash" not in old and not {
+                        "capacity_pin", "restored", "unsupported", "refused_at", "refusal_session"
+                    }.intersection(old))
+                )
                 and (
                     "refused_at" not in old
                     or old.get("refusal_session") == refusal_session(old, events)
                 ),
                 "Prior refusal changed or cannot be verified.",
             )
+            if upgrade:
+                # Persist with the next guarded reservation, before its effect.
+                # No reconstructed capacity pin or retroactive retry authority.
+                old.setdefault("refusal_hash", guidance._hash(events))
         _checkout(place)
         _vacant(place, role, ids, ready=ready)
 
@@ -2205,10 +2237,10 @@ def _dispatch(
         proof = None
         check_handoff(path, host, route)
         confirm_hold = check_hold(route)
-        if current.get("restored") or ("capacity_pin" in current and not ready):
+        if current.get("restored"):
             proof = balance(route)
             require(
-                _same_capacity(current["capacity_pin"], proof),
+                _reserved_capacity(current["capacity_pin"], proof),
                 "Capacity evidence changed.",
             )
         if ready:
@@ -2256,13 +2288,13 @@ def _dispatch(
             for key, value in direct._mapping(host_doc["provider_accounts"]).items():
                 if direct._mapping(value).get("native_alias") in aliases:
                     rejected[key] = None
-        return tuple(rejected)
+        return tuple(rejected), aliases
 
     def renew(reason, message):
         switching = reason in _SWITCH_REASONS
         active = _effective(state)
         rejected = set(failed)
-        if attempts[-1].get("restored"):
+        if attempts[-1].get("restored") and attempts[-1]["provider"] not in outages:
             rejected.discard(attempts[-1]["account"])
         rejected.update(unavailable)
         recovery = state["recovery"]
@@ -2348,7 +2380,7 @@ def _dispatch(
         return check_route, target, route["receipt"]["body"]["selected_validity"]["valid_until"]
 
     while True:
-        failed = denied_accounts()
+        failed, outages = denied_accounts()
         placing = state.get("phase") in (None, "capacity")
         if observe and state.get("phase") == "capacity":
             return {**state, "status": "capacity"}
@@ -2442,12 +2474,20 @@ def _dispatch(
                 continue
         _deadline(place)
         prior = attempts[:] if placing else attempts[:-1]
+        if legacy_refusals and any("refusal_hash" not in old for old in prior):
+            reconcile(prior, None if placing else info["Id"],
+                      None if placing else attempt.get("reuse"), upgrade=True)
         reopened = {}
         for account, refusal in {a["account"]: a for a in prior}.items():
-            if account in unavailable or not refusal.get("refused_at"):
+            if (account in unavailable or refusal["provider"] in outages
+                    or not refusal.get("refused_at")):
                 continue
-            fresh_pin = balance(refusal)
-            if _uplift(refusal, fresh_pin, prior):
+            fresh_pin = optional_balance(refusal)
+            retained = (
+                not placing and attempt.get("restored") and account == attempt["account"]
+                and _reserved_capacity(attempt["capacity_pin"], fresh_pin)
+            )
+            if retained or _uplift(refusal, fresh_pin, prior):
                 reopened[account] = (refusal["provider"], refusal["model"], fresh_pin)
         blocked = tuple(k for k in failed if k not in reopened)
 
@@ -2497,7 +2537,7 @@ def _dispatch(
             if not placing:
                 require(
                     attempts[-1].get("restored") is True
-                    and _same_capacity(attempts[-1]["capacity_pin"], proof),
+                    and _reserved_capacity(attempts[-1]["capacity_pin"], proof),
                     "Capacity generation changed.",
                 )
                 attempts[-1]["capacity_pin"] = proof
@@ -2516,7 +2556,7 @@ def _dispatch(
                     "Retained native session changed.",
                 )
             if "capacity_pin" not in attempt:
-                baseline = balance(route)
+                baseline = optional_balance(route)
                 if baseline:
                     attempt["capacity_pin"] = baseline
             attempts.append(attempt)

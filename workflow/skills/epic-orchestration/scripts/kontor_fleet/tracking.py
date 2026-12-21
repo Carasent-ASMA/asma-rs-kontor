@@ -62,6 +62,8 @@ def _priority_file(profile: dict[str, str], root: Path) -> bytes | None:
         return None
     path = Path(profile["shared_fleet"])
     targets = [root, Path(profile["repo"]), *map(Path, json.loads(profile.get("targets", "[]")))]
+    if "consumer" in profile:
+        targets.append(Path(profile["consumer"]))
     info = path.lstat()
     if (
         not path.is_absolute() or path.resolve(strict=True) != path
@@ -74,7 +76,10 @@ def _priority_file(profile: dict[str, str], root: Path) -> bytes | None:
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
             raise SelectionError("Fleet file changed.")
-        return stream.read()
+        data = stream.read(4 * 1024 * 1024 + 1)
+        if len(data) != info.st_size:
+            raise SelectionError("Private fleet changed during read.")
+        return data
 
 
 def _priorities(files: dict[Path, bytes], personal: bytes) -> str:
@@ -82,29 +87,50 @@ def _priorities(files: dict[Path, bytes], personal: bytes) -> str:
     import yaml
     from .direct import _UniqueKeyLoader
 
-    def constraints(data):
+    def parse(data):
         doc = yaml.load(data, Loader=_UniqueKeyLoader)
         if not isinstance(doc, dict) or doc.get("schema_version") != 2:
             raise SelectionError("Expected a version 2 fleet.")
         chains = doc.get("chains")
         if not isinstance(chains, dict) or not chains:
             raise SelectionError("Expected a nonempty fleet.")
-        for chain in chains.values():
-            if not isinstance(chain, list) or not all(
-                isinstance(step, list) and all(isinstance(rung, str) for rung in step)
-                for step in chain
-            ):
-                raise SelectionError("Invalid fleet steps.")
-            chain.sort()
-        return json.dumps(doc, sort_keys=True, allow_nan=False)
+        if not all(
+            isinstance(name, str) and isinstance(chain, list)
+            and all(isinstance(step, list) and all(isinstance(rung, str) for rung in step)
+                    for step in chain)
+            for name, chain in chains.items()
+        ):
+            raise SelectionError("Invalid fleet steps.")
+        constraints = dict(doc, chains={key: sorted(value) for key, value in chains.items()})
+        return doc, json.dumps(constraints, sort_keys=True, allow_nan=False)
 
     try:
-        if constraints(files[_FLEET]) != constraints(personal):
+        source = files[_FLEET].decode("utf-8")
+        approved, fixed = parse(source)
+        requested, proposed = parse(personal)
+        if fixed != proposed:
             raise SelectionError("Shared priorities cannot change published fleet constraints.")
+        # Never install private YAML, even when this parser regards a scalar,
+        # alias or tag as equivalent. Copy only a permutation of approved
+        # steps. Keep every other byte from the verified upstream document.
+        if approved["chains"] != requested["chains"]:
+            chains = {
+                key: [steps[steps.index(step)] for step in requested["chains"][key]]
+                for key, steps in approved["chains"].items()
+            }
+            root = yaml.compose(source, Loader=_UniqueKeyLoader)
+            node, = (v for k, v in root.value if k.value == "chains")
+            text = json.dumps(chains, ensure_ascii=False, separators=(",", ":"))
+            if not node.flow_style:
+                text += "\n"
+            rendered = (source[:node.start_mark.index] + text + source[node.end_mark.index:]).encode()
+            check, actual = parse(rendered)
+            if actual != fixed or check["chains"] != chains:
+                raise SelectionError("Cannot preserve published controls.")
+            files[_FLEET] = rendered
     except (KeyError, TypeError, yaml.YAMLError, RecursionError) as exc:
         raise SelectionError("Invalid fleet input.") from exc
-    files[_FLEET] = personal
-    return hashlib.sha256(personal).hexdigest()
+    return hashlib.sha256(files[_FLEET]).hexdigest()
 
 
 def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -307,7 +333,8 @@ class Tracker:
         ):
             raise SelectionError("unsafe upstream installation")
 
-    def _update(self, root: Path, profile: dict[str, str], *, fetch: bool) -> Path:
+    def _update(self, root: Path, profile: dict[str, str], *, fetch: bool,
+                restore: bool = False) -> Path:
         """Publish a whole validated version at one atomic selection boundary."""
         repo = Path(profile["repo"])
         _git(repo, "check-ref-format", "refs/heads/" + self.branch)
@@ -321,6 +348,8 @@ class Tracker:
         if _origin(repo) != profile["origin"]:
             raise SelectionError("upstream origin changed")
         if not fetch and self._tip(repo) != profile.get("revision"):
+            if restore:
+                raise SelectionError("Tracked tip changed. Reconcile upstream before rollback.")
             fetch = True
         if fetch:
             _git(
@@ -350,7 +379,7 @@ class Tracker:
         if fetch:
             profile["checked"] = str(time.time())
         profile["revision"] = tip
-        if fetch:
+        if fetch or restore:
             _save(root / "follow.json", dict(profile))
         selection = self.selector
         if not selection.exists() or selection.read_text().strip() != str(dest):
@@ -398,7 +427,7 @@ class Tracker:
         with selection_lock(self.selector):
             if os.path.lexists(root / "follow.json"):
                 previous = self.bound_profile(root)
-                if {"shared_fleet", "installed_priorities"}.intersection(previous):
+                if {"shared_fleet", "installed_priorities", "pending_priorities"}.intersection(previous):
                     raise SelectionError("Restore published priorities before replacing enrollment.")
             project = self.project_key(selected)
             for name in json.loads(replicas.get("targets", "[]")):
@@ -434,7 +463,9 @@ class Tracker:
                 profile["shared_fleet"] = str(path)
             else:
                 profile.pop("shared_fleet", None)
-            return self._update(root, profile, fetch=True)
+            # Offline restoration uses the already checked release. Do not
+            # renew freshness or move to a different upstream revision.
+            return self._update(root, profile, fetch=path is not None, restore=path is None)
 
     def refresh(self, selected: Path, *, force: bool = False) -> Path:
         """Only automatic selections follow upstream. A local selection stays local."""
@@ -521,6 +552,7 @@ class Tracker:
             or self._tip(repo) != revision
         ):
             raise SelectionError("Expected the current published project snapshot.")
+        source = _priority_file(profile, root)
         self.verify_pin(selected, profile)
         if verify_project is not None:
             verify_project(repo, revision)
@@ -532,7 +564,7 @@ class Tracker:
             self.bound_profile(root) != profile
             or _origin(repo) != profile["origin"]
             or self._tip(repo) != revision
-            or ("shared_fleet" in profile and _priority_file(profile, root) != (selected / _FLEET).read_bytes())
+            or _priority_file(profile, root) != source
             or not os.path.samestat(latest, selector)
             or latest.st_mode != selector.st_mode
             or latest.st_uid != selector.st_uid
@@ -545,7 +577,7 @@ class Tracker:
     def sync_replicas(self, selected: Path) -> dict[str, object]:
         """Propagate only the five enrolled fleet files at the release boundary."""
         import yaml
-        from .release import reconcile
+        from .release import read, reconcile
 
         root = self._root()
         self._check_root(root)
@@ -570,13 +602,28 @@ class Tracker:
             digest = str(self.selection_report(selected, True)["policy_hash"])
             try:
                 options = {}
+                pending = set(profile.get("pending_priorities", "").split())
+                if "installed_priorities" in profile:
+                    pending.add(profile["installed_priorities"])
                 if "shared_fleet" in profile:
-                    priorities = _priority_file(profile, root)
-                    if priorities is None or hashlib.sha256(priorities).hexdigest() != digest:
+                    # verify_pin checked these bytes against the enrolled file.
+                    priorities = (selected / _FLEET).read_bytes()
+                    if hashlib.sha256(priorities).hexdigest() != digest:
                         raise SelectionError("Priorities changed before replication.")
                     options["priorities"] = priorities
-                if "installed_priorities" in profile:
-                    options["previous_priorities"] = profile["installed_priorities"]
+                if pending:
+                    options["previous_priorities"] = tuple(pending)
+                if ("shared_fleet" in profile
+                        and profile.get("installed_priorities") != digest):
+                    # Publish the accepted digest before the first replica write.
+                    # On a crash retain only past digests still present at a target.
+                    actual = {
+                        hashlib.sha256(data).hexdigest()
+                        for target in targets
+                        if (data := read(target / _FLEET.parent, _FLEET.name)) is not None
+                    } if "pending_priorities" in profile else set()
+                    profile["pending_priorities"] = " ".join(sorted((pending & actual) | {digest}))
+                    _save(root / "follow.json", dict(profile))
                 result = reconcile(
                     repo,
                     targets,
@@ -589,6 +636,7 @@ class Tracker:
                     **options,
                 )
                 if options:
+                    profile.pop("pending_priorities", None)
                     if "shared_fleet" in profile:
                         profile["installed_priorities"] = digest
                     else:
