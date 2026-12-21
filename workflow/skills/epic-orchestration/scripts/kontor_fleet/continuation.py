@@ -119,7 +119,12 @@ def instruction_inventory(root: Path) -> tuple[str, frozenset[bytes]]:
                         or text != os.path.relpath(target, parent)):
                     raise ValueError("Expected a direct external instruction link.")
                 target_info = target.stat()
-                if not (stat.S_ISREG(target_info.st_mode) or stat.S_ISDIR(target_info.st_mode)):
+                directory_link = len(child) == 3 and (
+                    child[1] == "skills" or
+                    (child[1] == "workspace" and name in (".github", "_docs", "instructions"))
+                )
+                expected = stat.S_ISDIR if directory_link else stat.S_ISREG
+                if not expected(target_info.st_mode):
                     raise ValueError("Invalid instruction destination.")
                 value = [text, str(target), identity(target_info)]
             else:

@@ -319,6 +319,51 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["phase"], "accepted")
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_standalone_ticket_requires_a_nonempty_topic(self):
+        del self.placement["epic"]
+        self.placement["ticket_topic"] = ""
+        self.place.write_text(json.dumps(self.placement))
+        with self.assertRaisesRegex(d.guidance.GuidanceError, "Expected a nonempty text field"):
+            self.deliver()
+        self.assertFalse(self.agents)
+
+    def test_standalone_ticket_keeps_instruction_pin_through_watcher_reentry(self):
+        from kontor_fleet import watcher
+
+        self.reject = False
+        self.project_name = "DESK • TICKETS"
+        self.space_name = "TSW • TEST-1 • Write checks"
+        del self.placement["epic"]
+        self.placement.update(ticket_topic="Write checks", instruction_digest=DIGEST)
+        self.place.write_text(json.dumps(self.placement))
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+
+        def transport(*args):
+            if args[0] == "send":
+                self.assertTrue(watcher.pending(project))
+                self.assertFalse(self.sends)
+            return self.paseo(*args)
+
+        with (
+            patch.object(d, "_paseo", transport),
+            patch.object(d.continuation, "instruction_inventory", return_value=(DIGEST, frozenset())),
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.continuation, "snapshot", return_value=("checkout", d._sha(""))),
+            patch.object(d, "_supervise", wraps=d._supervise) as supervise,
+        ):
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            self.assertEqual(receipt["status"], "accepted")
+            supervise.reset_mock()
+            result = d.supervision.sweep(
+                self.root, lambda *_: None, lambda: DIGEST, watch_grant=lambda *_: DIGEST,
+            )
+            self.assertEqual(result, [{"goal_id": GOAL, "status": "accepted"}])
+            supervise.assert_called_once()
+            self.assertEqual(supervise.call_args.args[2], self.placement)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
     def test_standalone_ticket_rejects_duplicate_and_unwatched_instructions(self):
         self.project_name = "DESK • TICKETS"
         self.space_name = "TSW • TEST-1 • Write checks"
@@ -2397,6 +2442,32 @@ class InstructionCheckoutTests(unittest.TestCase):
     def checkout(self, place=None):
         with patch.object(d, "_workspace"):
             d._checkout(place or self.place)
+
+    def test_instruction_link_destinations_match_the_adapter_layout(self):
+        (self.root / "AGENTS.md").unlink()
+        for relative, expected, other in (
+            ("AGENTS.md", "AGENTS.md", "skill"),
+            (".bridge/workspace/.github", "skill", "AGENTS.md"),
+            (".bridge/workspace/_docs", "skill", "AGENTS.md"),
+            ("CLAUDE.md", "AGENTS.md", "skill"),
+            (".claude/skills/help", "skill", "AGENTS.md"),
+            (".bridge/workspace/instructions", "skill", "AGENTS.md"),
+            (".bridge/workspace/README.md", "AGENTS.md", "skill"),
+            (".bridge/workspace/rules/local.mdc", "AGENTS.md", "skill"),
+        ):
+            with self.subTest(relative=relative):
+                path = self.root / relative
+                self.link(relative, self.canonical / other)
+                try:
+                    with self.assertRaisesRegex(ValueError, "Invalid instruction destination"):
+                        d.continuation.instruction_inventory(self.root)
+                    with self.assertRaisesRegex(d.DispatchError, "Cannot verify the assigned checkout"):
+                        self.checkout()
+                finally:
+                    path.unlink()
+                self.link(relative, self.canonical / expected)
+                _, paths = d.continuation.instruction_inventory(self.root)
+                self.assertIn(os.fsencode(relative), paths)
 
     def test_pinned_projection_and_ignored_link(self):
         self.assertIn(b"AGENTS.local.md", self.paths)

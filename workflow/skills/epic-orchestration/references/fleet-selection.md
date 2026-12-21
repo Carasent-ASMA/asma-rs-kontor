@@ -160,8 +160,11 @@ first verify the installed project checker, all generated entries and their
 destinations against the trusted workspace. The placement owner may then
 pin the digest from `continuation.instruction_inventory(root)` as
 `instruction_digest`. This binds instruction files and relative links,
-including destination identity. The referenced skill trees remain governed
-by the project. A changed pin, projection or tracked path blocks launch.
+including destination identity. File links must point to regular files.
+Skill links and workspace links to `.github`, `_docs` and `instructions`
+must point to directories. The pin covers the identity of each linked
+directory. The project governs its contents, which are outside the pin.
+A changed pin, projection or tracked path blocks launch.
 Only the exact untracked instruction entries are excluded from progress.
 Keep the pin through recovery. Omit it for a clean checkout.
 
