@@ -81,17 +81,23 @@ def _probe_text(title):
 
 
 def _workspace(place: dict) -> None:
-    project = place.get("project_name", "ESW • " + place["epic"])
+    topic = place.get("ticket_topic")
+    project = place.get("project_name") or ("DESK • TICKETS" if topic else "ESW • " + place["epic"])
     space = "TSW • " + place["task"]
+    if topic:
+        require(project == "DESK • TICKETS", "Standalone ticket needs the Tickets desk.")
     projects = [r["projectId"] for r in _rows("project", "ls") if r.get("name") == project]
     require(projects == [place["project_id"]], "Project identity changed.")
     rows = [
         r
         for r in _rows("workspace", "ls")
-        if r.get("project") == project and r.get("name") == space
+        if r.get("project") == project and (
+            r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • "))
+        )
     ]
     require(
         len(rows) == 1
+        and rows[0].get("name") == (space + " • " + topic if topic else space)
         and rows[0].get("workspaceId") == place["workspace_id"]
         and rows[0].get("isolation") == "worktree"
         and rows[0].get("cwd") == place["cwd"],
@@ -116,8 +122,15 @@ def _checkout(place: dict) -> None:
     command = ["git", "-C", place["cwd"], "--no-optional-locks"]
     try:
         head = subprocess.check_output(command + ["rev-parse", "HEAD"], timeout=10)
-        dirty = subprocess.check_output(command + ["status", "--porcelain"], timeout=10)
-    except (OSError, subprocess.SubprocessError):
+        if "instruction_digest" in place:
+            data = subprocess.check_output(
+                command + ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
+                timeout=10,
+            )
+            dirty = continuation.work_changes(place, data)
+        else:
+            dirty = subprocess.check_output(command + ["status", "--porcelain"], timeout=10)
+    except (OSError, ValueError, subprocess.SubprocessError):
         raise DispatchError("Cannot verify the assigned checkout.") from None
     require(
         head.decode().strip() == place["commit"] and not dirty,
@@ -1676,15 +1689,30 @@ def _dispatch(
     )
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
+    common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
+    epic, ticket = common | {"epic"}, common | {"ticket_topic"}
     declared = guidance._fields(
-        placement,
-        {"project_id", "workspace_id", "cwd", "commit", "epic", "task", "expires_at"},
+        placement, epic, ticket, epic | {"instruction_digest"}, ticket | {"instruction_digest"}
     )
+    if "instruction_digest" in declared:
+        require(
+            bind_review is None and sealed_review is None and (observe or watch)
+            and re.fullmatch("[0-9a-f]{64}", declared["instruction_digest"]),
+            "Pinned instructions require a watched ordinary placement.",
+        )
     place = declared
+    if "ticket_topic" in place:
+        topic = place["ticket_topic"]
+        require(
+            bind_review is None and sealed_review is None and topic.isprintable()
+            and len(topic) <= 120 and topic.strip() == topic and "•" not in topic,
+            "Invalid standalone ticket placement.",
+        )
+    else:
+        direct._name(place["epic"])
     goal, role = fields["goal_id"], fields["role"]
     for token in (
         role,
-        place["epic"],
         place["task"],
         place["workspace_id"],
         place["project_id"],
@@ -1925,13 +1953,14 @@ def _dispatch(
     require(state.setdefault("slot", slot) == slot, "Checkout reservation changed.")
     attempts = state["attempts"]
     labels = dict(
-        epic=place["epic"],
         task=place["task"],
         role=role,
         orchestration="paseo-direct",
         operation=goal,
         fleet=policy_hash,
     )
+    if "epic" in place:
+        labels["epic"] = place["epic"]
 
     def retain(proof, *, checkpoint=None):
         nonlocal checkpoint_watch

@@ -37,6 +37,186 @@ def read_timeout(seconds):
     return min(seconds, left)
 
 
+def instruction_inventory(root: Path) -> tuple[str, frozenset[bytes]]:
+    """Fingerprint conventional, wholly untracked instruction projections.
+
+    An authorized owner must pin the result only after independently checking
+    the projections against their canonical instructions. This function grants
+    no authority to create, adopt or change a projection.
+    """
+    if any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")):
+        raise ValueError("Inherited Git checkout override.")
+    root = Path(root)
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise ValueError("Expected a canonical checkout.")
+    names = ("AGENTS.md", "AGENTS.local.md", "CLAUDE.md")
+    fixed_dirs = (".agents", ".claude", ".cursor")
+    records, leaves = [], set()
+
+    def identity(info):
+        return [info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    def directory(parts):
+        if len(parts) == 1:
+            return parts[0] in fixed_dirs or bool(re.fullmatch(r"\.[A-Za-z][A-Za-z0-9_-]{0,63}", parts[0]))
+        if len(parts) == 2:
+            return ((parts[0] in (".agents", ".claude") and parts[1] == "skills")
+                    or (parts[0] == ".cursor" and parts[1] == "rules")
+                    or (parts[0] not in fixed_dirs and parts[1] == "workspace"))
+        return (len(parts) == 3 and parts[0] not in fixed_dirs
+                and parts[1:] == ("workspace", "rules"))
+
+    def leaf(parts, link):
+        if len(parts) == 1:
+            return parts[0] in names and link
+        if len(parts) == 3 and parts[0] in (".agents", ".claude") and parts[1] == "skills":
+            return link and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", parts[2]))
+        if len(parts) == 3 and parts[:2] == (".cursor", "rules"):
+            return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.mdc", parts[2]))
+        if len(parts) == 3 and parts[0] not in fixed_dirs and parts[1] == "workspace":
+            return ((link and parts[2] in (".github", "AGENTS.md", "CLAUDE.md",
+                                           "README.md", "UBIQUITOUS_LANGUAGE.md", "_docs", "instructions"))
+                    or (not link and parts[2] == "adapter-manifest.json"))
+        return (len(parts) == 4 and parts[0] not in fixed_dirs
+                and parts[1:3] == ("workspace", "rules")
+                and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.mdc", parts[3])))
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    def walk(fd, parts, selected=None):
+        if selected is None:
+            with os.scandir(fd) as entries:
+                children = sorted(entry.name for entry in entries)
+        else:
+            children = selected
+        for name in children:
+            child = (*parts, name)
+            if len(records) >= 4096:
+                raise ValueError("Instruction inventory exceeds its bound.")
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            relative = Path(*child)
+            if stat.S_ISDIR(info.st_mode):
+                if not directory(child) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise ValueError("Unexpected instruction directory.")
+                child_fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=fd)
+                try:
+                    if identity(os.fstat(child_fd)) != identity(info):
+                        raise ValueError("Instruction directory changed.")
+                    records.append([str(relative), "directory", identity(info)])
+                    walk(child_fd, child)
+                    if identity(os.fstat(child_fd)) != identity(info):
+                        raise ValueError("Instruction directory changed.")
+                finally:
+                    os.close(child_fd)
+                continue
+            link = stat.S_ISLNK(info.st_mode)
+            if not leaf(child, link) or info.st_uid != os.geteuid():
+                raise ValueError("Unexpected instruction entry.")
+            if link:
+                text = os.readlink(name, dir_fd=fd)
+                if os.path.isabs(text):
+                    raise ValueError("Expected a relative instruction link.")
+                parent = root.joinpath(*parts)
+                target = (parent / text).resolve(strict=True)
+                if (target.is_relative_to(root)
+                        or text != os.path.relpath(target, parent)):
+                    raise ValueError("Expected a direct external instruction link.")
+                target_info = target.stat()
+                if not (stat.S_ISREG(target_info.st_mode) or stat.S_ISDIR(target_info.st_mode)):
+                    raise ValueError("Invalid instruction destination.")
+                value = [text, str(target), identity(target_info)]
+            else:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022:
+                    raise ValueError("Expected an owned instruction file.")
+                file_fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(file_fd, "rb") as stream:
+                    if identity(os.fstat(stream.fileno())) != identity(info) or info.st_size > 2097152:
+                        raise ValueError("Instruction file changed or exceeds its bound.")
+                    content = stream.read(2097153)
+                    if len(content) != info.st_size or identity(os.fstat(stream.fileno())) != identity(info):
+                        raise ValueError("Instruction file changed.")
+                value = hashlib.sha256(content).hexdigest()
+            if identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != identity(info):
+                raise ValueError("Instruction entry changed.")
+            records.append([str(relative), "link" if link else "file", identity(info), value])
+            leaves.add(os.fsencode(relative))
+
+    try:
+        root_fd = os.open(root, flags | os.O_DIRECTORY)
+        try:
+            selected = []
+            with os.scandir(root_fd) as entries:
+                top = sorted(entry.name for entry in entries)
+            for name in top:
+                if name in names or name in fixed_dirs:
+                    selected.append(name)
+                elif re.fullmatch(r"\.[A-Za-z][A-Za-z0-9_-]{0,63}", name) and name != ".git":
+                    info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=root_fd)
+                        try:
+                            try:
+                                os.stat("workspace", dir_fd=child_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            selected.append(name)
+                        finally:
+                            os.close(child_fd)
+            if not selected:
+                raise ValueError("No instruction projection.")
+            index = subprocess.check_output(
+                ["git", "--no-optional-locks", "-C", str(root), "ls-files", "-v", "-z"],
+                timeout=10, stderr=subprocess.DEVNULL,
+            )
+            if any(row[:2] != b"H " for row in index.split(b"\0") if row):
+                raise ValueError("Hidden or unresolved index entries are not allowed.")
+            tracked = subprocess.check_output(
+                ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root),
+                 "ls-files", "--cached", "-z", "--", *selected],
+                timeout=10, stderr=subprocess.DEVNULL,
+            )
+            if tracked:
+                raise ValueError("Instruction projections must be untracked.")
+            for name in selected:
+                # Scan through the already-open root without following directory links.
+                info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                if name in names:
+                    if not stat.S_ISLNK(info.st_mode):
+                        raise ValueError("Expected an instruction link.")
+                elif not stat.S_ISDIR(info.st_mode):
+                    raise ValueError("Expected an instruction directory.")
+            walk(root_fd, (), selected)
+        finally:
+            os.close(root_fd)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        raise ValueError("Cannot verify instruction projections.") from None
+    if not leaves:
+        raise ValueError("Empty instruction projection.")
+    encoded = json.dumps(records, ensure_ascii=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest(), frozenset(leaves)
+
+
+def instruction_paths(place: dict) -> frozenset[bytes]:
+    """Return only the exact owner-pinned instruction leaves."""
+    expected = place.get("instruction_digest")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Invalid instruction digest.")
+    digest, leaves = instruction_inventory(Path(place["cwd"]))
+    if digest != expected:
+        raise ValueError("Instruction projections changed.")
+    return leaves
+
+
+def work_changes(place: dict, data: bytes) -> bytes:
+    """Keep tracked changes and every path outside the owner's exact instruction pin."""
+    if "instruction_digest" not in place:
+        return data
+    paths = instruction_paths(place)
+    return b"\0".join(
+        row for row in data.split(b"\0") if not (row.startswith(b"?? ") and row[3:] in paths)
+    )
+
+
 def snapshot(place: dict, *, created: tuple[Path, str] | None = None) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
@@ -81,6 +261,9 @@ def snapshot(place: dict, *, created: tuple[Path, str] | None = None) -> tuple[s
         raise ValueError("Active Git operation.")
     anchor = guidance._hash([location, root.stat().st_dev, root.stat().st_ino])
     data = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+    if "instruction_digest" in place:
+        data = work_changes(place, data)
+        anchor = guidance._hash([anchor, place["instruction_digest"]])
     if created and data != b"?? " + os.fsencode(created[0].relative_to(root)) + b"\0":
         raise ValueError("Expected only the newly created file.")
     if created:
@@ -408,6 +591,8 @@ try {
       write.input.content===calls[1].item.detail.content &&
       state.status==="completed" && state.input.workdir===agent.cwd &&
       state.input.command===detail.command && state.metadata.exit===0 &&
+      Array.isArray(state.content) && state.content.every(p=>p.type==="text" && typeof p.text==="string") &&
+      state.content.map(p=>p.text).join("\n")===detail.output &&
       state.metadata.status==="completed" && state.metadata.truncated===false;
   }
 
@@ -1604,7 +1789,7 @@ def pool_hash(row):
     return hashlib.sha256(item.encode()).hexdigest()
 
 
-def _module_check(command, module):
+def _module_check(command, module, output):
     """Accept a small assertion script, never execute text from a tool trace."""
     if not isinstance(command, str) or len(command) > 16384 or "…[truncated " in command:
         return False
@@ -1683,11 +1868,16 @@ def _module_check(command, module):
                         return False
                     asserted = True
                 case _:
-                    return asserted and statement is body[-1] and (
-                        isinstance(statement, ast.Expr) and message(statement.value, "print")
-                        or expected_failure(statement)
-                    )
-        return asserted
+                    if not asserted or statement is not body[-1]:
+                        return False
+                    if expected_failure(statement):
+                        statement = statement.handlers[0].body[0]
+                    if not isinstance(statement, ast.Expr) or not message(statement.value, "print"):
+                        return False
+                    marker = statement.value.args[0].value
+                    return bool(marker.strip()) and output == marker + "\n"
+        # An import or the call under test can exit zero before the assertion finishes.
+        return False
     except (SyntaxError, ValueError, RecursionError):
         return False
 
@@ -1767,7 +1957,7 @@ def _read_creation(fields, calls, cwd, *, provider=None):
         or meta.get("status") != "completed" or meta.get("truncated") is not False
         or type(meta.get("exit")) is not int or meta["exit"] != 0
         or type(detail.get("exitCode", 0)) is not int or detail.get("exitCode", 0) != 0
-        or not _module_check(detail["command"], path.stem)
+        or not _module_check(detail["command"], path.stem, detail.get("output"))
     ):
         raise ValueError("Incomplete creation evidence.")
     return path, content
@@ -1834,14 +2024,8 @@ with open(p,'xb') as f:
 print('CREATED',hashlib.sha256(data).hexdigest())
 PY"""
     if (write["command"] != expected or write["output"] != f"CREATED {digest}\n"
-            or not _module_check(check["command"], path.stem)):
+            or not _module_check(check["command"], path.stem, check["output"])):
         raise ValueError("Exclusive creation or check not proven.")
-    last = ast.parse("\n".join(check["command"].removesuffix("\n").split("\n")[1:-1])).body[-1]
-    if isinstance(last, ast.Try):
-        last = last.handlers[0].body[0]  # _module_check verified the expected partial failure.
-    output = last.value.args[0].value + "\n" if isinstance(last, ast.Expr) else ""
-    if check["output"] != output:
-        raise ValueError("Module check output changed.")
     return path, data.decode()
 
 

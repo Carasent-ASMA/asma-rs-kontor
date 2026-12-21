@@ -31,7 +31,7 @@ with open(p,'xb') as f:
     os.fsync(f.fileno())
 print('CREATED',hashlib.sha256(data).hexdigest())
 PY"""
-    check = creation.calls(root)[-1]["detail"]["command"].removesuffix("PY") + "print('OK')\nPY"
+    check = creation.calls(root)[-1]["detail"]["command"]
 
     def item(key, cmd, out, fail=False):
         return dict(type="tool_call", name="shell", callId=key, status="failed" if fail else "completed",
@@ -103,6 +103,14 @@ def test_exact_codex_creation(checkout):
                 patch.dict(rows[2], text=brief), patch.dict(attempt, prompt_hash=d._sha(brief)), \
                 pytest.raises(ValueError):
             verify()
+    original = check["detail"]["command"]
+    command = original.replace("print('OK')\n", "")
+    brief = fields["brief"].replace(original, command)
+    assert brief != fields["brief"]
+    with patch.dict(check["detail"], command=command, output=""), patch.dict(fields, brief=brief), \
+            patch.dict(rows[2], text=brief), patch.dict(attempt, prompt_hash=d._sha(brief)), \
+            pytest.raises(ValueError):
+        verify()
     module.write_text("different")
     with pytest.raises(ValueError):
         verify()

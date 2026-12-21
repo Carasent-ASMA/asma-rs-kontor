@@ -149,6 +149,22 @@ in YYYY-MM-DDTHH:MM:SSZ format. Pass `--excluded-vendor` and
 `--unavailable-account` once per exclusion. Save the selected config
 directory with the work order. Never put secrets in the request.
 
+For a standalone ticket confirmed by the placement owner, supply
+`ticket_topic` in place of `epic`. Match the exact `DESK • TICKETS`
+project and its only `TSW • <task> • <ticket_topic>` for that ticket.
+Keep the task label and omit the epic label. A configured project pin
+still applies. This placement cannot authorize an epic review.
+
+For an ordinary watched task that needs untracked instruction adapters,
+first verify the installed project checker, all generated entries and their
+destinations against the trusted workspace. The placement owner may then
+pin the digest from `continuation.instruction_inventory(root)` as
+`instruction_digest`. This binds instruction files and relative links,
+including destination identity. The referenced skill trees remain governed
+by the project. A changed pin, projection or tracked path blocks launch.
+Only the exact untracked instruction entries are excluded from progress.
+Keep the pin through recovery. Omit it for a clean checkout.
+
 The command checks the binding, records intent, asks for readiness and
 verifies the native session before sending the original guided task.
 Only an exact capacity refusal on the readiness exchange with no work or
@@ -417,6 +433,10 @@ files. Repeated worktree evidence stops recovery with `no_progress`.
 For a watched first checkpoint, a missing-file read can be reconciled
 when the same turn creates the named Python module at the clean checkout
 root and a Python check imports it, asserts against it and exits zero.
+End the check with a literal nonempty success message such as
+`print("OK")`. For an expected partial failure, print the message in
+the `NotImplementedError` handler. The complete output must match that
+message and its newline. A zero exit alone can precede the assertion.
 Use `python3 -B -E -` for the here-document to prevent inherited Python
 optimization from disabling assertions. An older invocation without
 `-E` remains unconfirmed. The three ordered calls may include intervening

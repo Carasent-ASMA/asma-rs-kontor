@@ -30,7 +30,7 @@ def calls(root):
              metadata=dict(truncated=False), error=None),
         dict(type="tool_call", callId="three", name="shell", status="completed",
              detail=dict(type="shell", cwd=str(root), output="OK\n",
-                         command="python3 -B -E - <<'PY'\nimport sample\nassert sample.run() == 1\nPY"),
+                         command="python3 -B -E - <<'PY'\nimport sample\nassert sample.run() == 1\nprint('OK')\nPY"),
              metadata=dict(status="completed", truncated=False, exit=0), error=None),
     ]
 
@@ -47,6 +47,29 @@ def checkout(tmp_path):
     git("-c", "user.name=Test", "-c", "user.email=test@example.org",
         "commit", "--allow-empty", "--no-gpg-sign", "-qm", "Base")
     return dict(cwd=str(root), commit=git("rev-parse", "HEAD"))
+
+
+@pytest.mark.parametrize("marker", [True, False])
+def test_early_exit_is_not_a_completed_check(checkout, marker):
+    root = Path(checkout["cwd"])
+    anchor, clean = d.continuation.snapshot(checkout)
+    recovery = dict(watch="registered", checkout=anchor, initial=clean, attempts=[])
+    state = dict(watch_rechecks=True, watch_intent="registered", recovery=recovery)
+    tools = calls(root)
+    source = "def run():\n    raise SystemExit(0)\n"
+    (root / "sample.py").write_text(source)
+    tools[1]["detail"]["content"] = source
+    shell = tools[-1]["detail"]
+    if not marker:
+        shell["command"] = shell["command"].replace("print('OK')\n", "")
+    script = shell["command"].split("\n", 1)[1].removesuffix("PY")
+    result = subprocess.run([sys.executable, "-B", "-E", "-"], input=script, cwd=root,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout == result.stderr == ""
+    shell["output"] = result.stdout
+    rows = [{}, {}, dict(text=FIELDS["brief"]), *tools, native.answer(MARKER)]
+    with pytest.raises(ValueError, match="Incomplete creation evidence"):
+        d.continuation.created_checkpoint(state, FIELDS, checkout, rows)
 
 
 def test_exact_module_and_checkout(tmp_path, checkout):
@@ -82,7 +105,9 @@ def test_exact_module_and_checkout(tmp_path, checkout):
         (check["detail"], dict(cwd="/other")), (check["detail"], dict(exitCode=1)),
         (check["metadata"], dict(exit=False)), (check["metadata"], dict(exit=1)),
         (check["metadata"], dict(truncated=True)), (check["metadata"], dict(status="running")),
-        (check["detail"], dict(command="true")),
+        (check["detail"], dict(command="true")), (check["detail"], dict(output="changed\n")),
+        (check["detail"], dict(output="OK\nunexpected\n")),
+        (check["detail"], dict(command=check["detail"]["command"].replace("'OK'", "''"), output="\n")),
         (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport other\nassert other.ok()\nPY")),
         (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport sample\n# assert sample.run()\nPY")),
         (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport sample\nassert True or sample.run()\nPY")),
@@ -147,8 +172,8 @@ def test_exact_module_and_checkout(tmp_path, checkout):
     "assert sample.run() == 1\ntry:\n    exit()\nexcept Exception:\n    pass",
 ])
 def test_reject_unverified_script(script):
-    command = "python3 -B -E - <<'PY'\nimport sample\n" + script + "\nPY"
-    assert not d.continuation._module_check(command, "sample")
+    command = "python3 -B -E - <<'PY'\nimport sample\n" + script + "\nprint('OK')\nPY"
+    assert not d.continuation._module_check(command, "sample", "OK\n")
 
 
 def test_partial_script_checks_every_statement():
@@ -165,19 +190,20 @@ except NotImplementedError:
 else:
     raise AssertionError("unexpected")
 PY"""
-    assert d.continuation._module_check(command, "sample")
+    assert d.continuation._module_check(command, "sample", "pending\n")
+    assert not d.continuation._module_check(command, "sample", "")
     for before, after in (
         ("NotImplementedError", "Exception"), ("items[:1]", "items[exit()]"),
         ('print("pending")', "exit()"), ('raise AssertionError("unexpected")', "pass"),
     ):
-        assert not d.continuation._module_check(command.replace(before, after), "sample")
+        assert not d.continuation._module_check(command.replace(before, after), "sample", "pending\n")
 
 
 def test_optimization_belongs_to_worker_not_observer(tmp_path, monkeypatch):
     monkeypatch.delenv("PYTHONOPTIMIZE", raising=False)
     env = dict(os.environ, PYTHONOPTIMIZE="1")
     (tmp_path / "sample.py").write_text(SOURCE.replace("return 1", "return 2"))
-    script = "import sample\nassert sample.run() == 1\n"
+    script = "import sample\nassert sample.run() == 1\nprint('OK')\n"
     for flags, expected in (([], 0), (["-E"], 1)):
         result = subprocess.run([sys.executable, "-B", *flags, "-"], cwd=tmp_path,
                                 env=env, input=script, text=True, capture_output=True)
@@ -185,8 +211,8 @@ def test_optimization_belongs_to_worker_not_observer(tmp_path, monkeypatch):
         if expected:
             assert "AssertionError" in result.stderr
     bare = "python3 -B - <<'PY'\n" + script + "PY"
-    assert not d.continuation._module_check(bare, "sample")
-    assert d.continuation._module_check(bare.replace("-B - ", "-B -E - "), "sample")
+    assert not d.continuation._module_check(bare, "sample", "OK\n")
+    assert d.continuation._module_check(bare.replace("-B - ", "-B -E - "), "sample", "OK\n")
 
 
 def test_ignored_cached_code_can_pass_for_different_source(checkout):
@@ -298,7 +324,8 @@ else:
             creation = d.continuation.created_checkpoint(state, FIELDS, place, rows)
         raw = [dict(type="tool", id=t["callId"], name=t["name"]) for t in tools]
         used = dict(command=shell["detail"]["command"], workdir=place["cwd"])
-        raw[-1]["state"] = dict(status="completed", input=used, metadata=dict(shell["metadata"]))
+        raw[-1]["state"] = dict(status="completed", input=used, metadata=dict(shell["metadata"]),
+                                content=[dict(type="text", text=shell["detail"]["output"])])
         path = tools[0]["detail"]["filePath"]
         raw[0]["state"] = dict(status="error", input=dict(path=path), error=tools[0]["error"])
         raw[1]["state"] = dict(status="completed", input=dict(path=path, content=SOURCE))
@@ -349,6 +376,9 @@ else:
             (session, dict(model=dict(model, variant="changed"))),
             (raw[0]["state"], dict(input=dict(path="/other"))),
             (raw[1]["state"], dict(status="error")), (raw[1]["state"]["input"], dict(content="other")),
+            (raw[-1]["state"], dict(content=[])),
+            (raw[-1]["state"]["content"][0], dict(text="changed\n")),
+            (raw[-1]["state"]["content"][0], dict(type="attachment")),
             (raw[-1], dict(id="another")), (used, dict(workdir="/other")),
             (used, dict(command="true")), (raw[-1]["state"]["metadata"], dict(exit=1)),
         ):
