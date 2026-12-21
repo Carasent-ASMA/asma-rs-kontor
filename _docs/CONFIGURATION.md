@@ -2738,6 +2738,17 @@ A tracked binding uses the approved `master` branch by default. Set
 nested directory in that repository. The tracker reads committed Git
 objects without switching a checkout. Unpublished edits stay local.
 
+A machine adapter using `Tracker` can call `set_priorities` on its enrolled
+selection with a private, absolute YAML file outside the repository and
+replicas. The file may reorder published steps within a chain. Every
+step, binding, model, account and constraint must otherwise match.
+Snapshots retain the Git tree and the separate fleet digest. Replication
+accepts the last installed digest and preserves unrelated local edits.
+Use `set_priorities` with `None` and synchronize before reverting to a
+reader that understands only Git snapshots. Keep a compatible reader
+for active assignments with private pins. Check the effective selection,
+each consumer and the activated realm separately.
+
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.
 Only this YAML document replaces its local counterpart in each effective

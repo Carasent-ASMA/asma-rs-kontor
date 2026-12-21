@@ -1190,3 +1190,26 @@ def test_worker_requires_declared_state_and_absolute_tool_paths(installed):
         with pytest.raises(ValueError):
             job.authorize(pin, proof.digest, (BINDING,))
     assert not (proof.folder / "DIRECT-SUPERVISION.json").exists()
+
+
+def test_private_priorities_retain_old_grants_and_refuse_drift(installed, world, tmp_path):
+    worker, previous = installed
+    digest = authorize(installed)
+    tracker, upstream, _, _ = world
+    source = projects._policy(upstream / "config")
+    original = "schema_version: 2\nchains: {work: [[first], [second]]}\n"
+    source.write_text(original)
+    projects._git(upstream, "commit", "-qam", "approved priority order")
+    private = tmp_path / "personal.yml"
+    private.write_text(original.replace("[first], [second]", "[second], [first]"))
+    private.chmod(0o600)
+    current = tracker.set_priorities(previous, private)
+    assert worker.registration(current, BINDING) == digest
+    assert worker.registration(previous, BINDING, retained=True) == digest
+    assert worker.registration(previous, BINDING) is None
+    private.write_text(original)
+    assert worker.registration(current, BINDING) is None
+    fresh = tracker.refresh(current)
+    assert worker.registration(current, BINDING, retained=True) == digest
+    assert worker.registration(fresh, BINDING) == digest
+    assert worker.registration(fresh, "team/other/scope") is None

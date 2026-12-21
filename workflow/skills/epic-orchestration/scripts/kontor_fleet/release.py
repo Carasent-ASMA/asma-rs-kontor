@@ -119,9 +119,15 @@ def plan(
     merged_source: bool = False,
     expected_project: str | None = None,
     source_dir: str = SOURCE_DIR,
+    priorities: bytes | None = None,
+    previous_priorities: str | None = None,
 ) -> list[tuple[Path, bytes | None, bytes]]:
     """Preflight the source and plan replacements of published bytes."""
     source = source_documents(repo, revision, source_dir)
+    if priorities is not None:
+        from .tracking import _FLEET, _priorities
+        _priorities({_FLEET: source["fleet.yml"]}, priorities)
+        source["fleet.yml"] = priorities
     tree = repo / source_dir
     source_project = project(source["orchestration.yml"], tree)
     if expected_project is not None and source_project != expected_project:
@@ -144,7 +150,8 @@ def plan(
             old = selections[folder] if name == "orchestration.yml" else read(folder, name)
             if old == wanted:
                 continue
-            if old is not None:
+            installed = name == "fleet.yml" and old is not None and sha(old) == previous_priorities
+            if old is not None and not installed:
                 if history is None:
                     history = {
                         line.split()[0]
@@ -192,6 +199,8 @@ def reconcile(
     expected_project: str | None = None,
     branch: str = "master",
     config_path: str = "config",
+    priorities: bytes | None = None,
+    previous_priorities: str | None = None,
 ) -> dict[str, object]:
     """Lock writers in path order, preflight every target, then publish or roll back."""
     if merged_source and not expected_revision:
@@ -242,6 +251,8 @@ def reconcile(
             merged_source=merged_source,
             expected_project=expected_project,
             source_dir=f"{config_path}/orchestration",
+            priorities=priorities,
+            previous_priorities=previous_priorities,
         )
         check_release()
         report = {
@@ -285,6 +296,8 @@ def reconcile(
                 merged_source=merged_source,
                 expected_project=expected_project,
                 source_dir=f"{config_path}/orchestration",
+                priorities=priorities,
+                previous_priorities=previous_priorities,
             ):
                 raise ValueError("release verification failed")
             check_release()
