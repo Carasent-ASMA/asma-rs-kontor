@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Text, View } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   useAgents,
   useHosts,
@@ -10,7 +10,9 @@ import {
   type PluginSidebarViewProps,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/react-native";
+import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
+import { ServerChoices, selectSessionServer, serverName, useSessionServer } from "./session-server";
+import { AnchoredMenu } from "./anchored-menu";
 import { ControlHelpProvider } from "./control-help";
 import { recordVisit } from "./recent-sessions";
 import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor, withdrawHandOff, type HandOffTarget, type SessionNavigation } from "./session-actions";
@@ -56,13 +58,13 @@ export function openKontor(openScreen: (input: PluginOpenScreenInput) => void, s
 type OpenKontor = (key: string, handoffHost: string) => string | null;
 
 /**
- * One host at a time: the active session's, else the active workspace's, else the first online host, else the first
- * configured one. The returned label and status let the view say which host's inventory it shows.
+ * Follow the focused session or workspace until the user picks a server. Keep a missing selection
+ * offline so a disconnect never silently redirects the user to a different server.
  */
-export function sidebarHost(active: PluginSidebarViewProps["active"], hosts: readonly PluginHostSummary[]): {
+export function sidebarHost(active: PluginSidebarViewProps["active"], hosts: readonly PluginHostSummary[], selected?: string): {
   hostId: string; label: string; status: PluginHostSummary["status"];
 } | null {
-  const hostId = active.agent?.hostId ?? active.workspace?.hostId ?? (hosts.find((host) => host.status === "online") ?? hosts[0])?.serverId ?? null;
+  const hostId = selected ?? active.agent?.hostId ?? active.workspace?.hostId ?? (hosts.find((host) => host.status === "online") ?? hosts[0])?.serverId ?? null;
   if (!hostId) return null;
   const host = hosts.find((candidate) => candidate.serverId === hostId);
   return { hostId, label: host?.label ?? hostId, status: host?.status ?? "offline" };
@@ -70,26 +72,31 @@ export function sidebarHost(active: PluginSidebarViewProps["active"], hosts: rea
 
 export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor: OpenKontor }) {
   const hosts = useHosts();
-  const host = sidebarHost(props.active, hosts);
+  const host = sidebarHost(props.active, hosts, useSessionServer());
   if (!host) return <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, padding: 12 }}>No Paseo host connected.</Text>;
-  return <HostSidebar key={host.hostId} {...props} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status} />;
+  return <HostSidebar key={host.hostId} {...props} hosts={hosts} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status} />;
 }
 
 /**
  * The third surface of Kontor's Start or switch body, after the screen's sheet and the composer popover: the same state
- * tiles, search, tree and list, row actions and New lead, so the sidebar adds no second session list to keep in step.
+ * tiles, search and session directory. A different server offers native session navigation only.
  * Unlike the popover it has native navigation, so a row opens its session directly and stays put beside the conversation.
- * The line above the body names the host, so two connected hosts never look like one inventory.
+ * The server picker belongs to the sidebar. It never writes the organization or project settings.
  * The session the focused pane shows on this host is a Last visited visit, recorded when the view mounts and whenever
  * that session changes, whatever opened it. While another sidebar view is selected or the sidebar is collapsed this
  * view is not mounted, so nothing is recorded.
  */
-function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor, hostId, hostLabel, hostStatus }: PluginSidebarViewProps & {
-  onOpenKontor: OpenKontor; hostId: string; hostLabel: string; hostStatus: PluginHostSummary["status"];
+function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor, hosts, hostId, hostLabel, hostStatus }: PluginSidebarViewProps & {
+  onOpenKontor: OpenKontor; hosts: readonly PluginHostSummary[]; hostId: string; hostLabel: string; hostStatus: PluginHostSummary["status"];
 }) {
   const directory = useSessionDirectory({ hostId, hostStatus, claimOwner: false });
   const toast = useToast();
-  const [height, setHeight] = useState(0);
+  const root = useRef<View | null>(null);
+  const trigger = useRef<View | null>(null);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const [choosing, setChoosing] = useState(false);
+  const { colors } = theme;
+  const selectable = hosts.some(host => host.serverId !== hostId);
   const agentRefs = useAgents({ hosts: [hostId] });
   const workspaceRefs = useWorkspaces({ hosts: [hostId] });
   const refs = useMemo<SidebarRefs>(() => ({
@@ -105,7 +112,7 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
     if (failure) toast.error(failure); else dismiss();
   };
   const { header, body, footer } = useStartSwitch({
-    sidebar: true, compact: layout.compact, colors: theme.colors, hostId, hostStatus, directory: directory.state, canOpen: true, frameHeight: height,
+    sidebar: true, compact: layout.compact, colors: theme.colors, hostId, hostStatus, directory: directory.state, canOpen: true, frameHeight: size.height,
     currentId: shownId,
     initialScope: active.workspace?.hostId === hostId ? { workspaceId: active.workspace.id } : {},
     onOpen: (entry) => {
@@ -120,11 +127,28 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
     onClose: dismiss,
   });
   return <ControlHelpProvider colors={theme.colors}>
-    <View testID="kontor-sidebar-view" onLayout={(event) => setHeight(event.nativeEvent.layout.height)}
+    <View ref={root} collapsable={false} testID="kontor-sidebar-view" onLayout={({ nativeEvent: { layout: { width, height } } }) => setSize({ width, height })}
       style={{ flex: 1, minHeight: 0, gap: 4, paddingHorizontal: 8, paddingTop: 8, backgroundColor: theme.colors.surface0 }}>
-      <Text testID="kontor-sidebar-host" accessibilityLabel={`Sessions on ${hostLabel} (${hostStatus})`} numberOfLines={1} ellipsizeMode="tail"
-        style={{ flexShrink: 0, color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, paddingHorizontal: 1 }}>{`${hostLabel} · ${hostStatus}`}</Text>
+      {selectable ? <Pressable ref={trigger} testID="kontor-server-switch" accessibilityRole="button"
+        accessibilityLabel={`Switch server, ${serverName(hosts, hostId, hostLabel)}, ${hostStatus}`} accessibilityState={{ expanded: choosing }}
+        onPress={() => setChoosing(open => !open)}
+        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, paddingHorizontal: 9,
+          backgroundColor: pressed || choosing ? colors.surface2 : colors.surface1, borderWidth: 1, borderColor: colors.border, borderRadius: 7 })}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Server</Text>
+        <Text testID="kontor-sidebar-host" numberOfLines={1} ellipsizeMode="middle"
+          style={{ flex: 1, color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{serverName(hosts, hostId, hostLabel)}</Text>
+        <Text style={{ color: hostStatus === "online" ? colors.foregroundMuted : colors.statusWarning, fontSize: 11 }}>{hostStatus}</Text>
+        <Icon name="ChevronDown" size={15} color={colors.foregroundMuted} />
+      </Pressable> : <Text testID="kontor-sidebar-host" accessibilityLabel={`Sessions on ${hostLabel} (${hostStatus})`} numberOfLines={1}
+        style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 1 }}>{`${hostLabel} · ${hostStatus}`}</Text>}
       {header}{body}{footer}
+      {selectable && choosing ? <AnchoredMenu testID="kontor-server-menu" label="Switch server" anchor={trigger} root={root} rootSize={size}
+        placement={{ align: "stretch", width: size.width, maxHeight: 360 }} colors={colors} onClose={() => setChoosing(false)}>
+        <ScrollView keyboardShouldPersistTaps="handled">
+          <ServerChoices hosts={hosts} colors={colors} selected={hostId}
+            onSelect={id => { setChoosing(false); selectSessionServer(id); }} />
+        </ScrollView>
+      </AnchoredMenu> : null}
     </View>
   </ControlHelpProvider>;
 }

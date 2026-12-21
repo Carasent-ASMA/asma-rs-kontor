@@ -15,13 +15,16 @@ const model = vi.hoisted(() => ({
 }));
 
 vi.mock("react", () => ({
+  useRef: (initial: unknown) => harness.current.react.useRef(initial),
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
   useState: (initial: unknown) => harness.current.react.useState(initial),
   useMemo: (factory: () => unknown) => factory(),
   useEffect: (effect: () => (() => void) | void, deps: unknown[]) => harness.current.react.useEffect(effect, deps),
 }));
-vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
+vi.mock("react-native", () => ({ Text: "Text", View: "View", Pressable: "Pressable", ScrollView: "ScrollView" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => model.hosts, useAgents: () => model.agents, useWorkspaces: () => [] }));
-vi.mock("@getpaseo/plugin/client/react-native", () => ({ useToast: () => ({ error: () => {}, show: () => {} }) }));
+vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", useToast: () => ({ error: () => {}, show: () => {} }) }));
+vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: "ControlHelpProvider" }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: { entries: model.entries } }) }));
 vi.mock("../client/start-switch-sheet", () => ({

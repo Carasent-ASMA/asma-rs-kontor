@@ -37,7 +37,9 @@ const model = vi.hoisted(() => ({
   },
 }));
 vi.mock("react", async (original) => ({
-  ...await original<typeof import("react")>(), useState: <T,>(initial: T | (() => T)) => model.useState(initial),
+  ...await original<typeof import("react")>(),
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
+  useState: <T,>(initial: T | (() => T)) => model.useState(initial),
   useRef: <T,>(initial: T) => model.useState(() => ({ current: initial }))[0],
   useMemo: (factory: () => unknown) => factory(), useCallback: (callback: unknown) => callback,
   useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => { model.effects.push({ effect, deps }); },
@@ -80,6 +82,7 @@ import { historicalPlanProgress } from "../client/page-data";
 import { AnchoredMenu, MenuItem } from "../client/anchored-menu";
 import { DisclosureChevron } from "../client/page-controls";
 import { SessionsScreen } from "../client/sessions-screen";
+import { selectSessionServer, serverName, ServerChoices } from "../client/session-server";
 import { NativeFreshnessPill } from "../client/native-freshness";
 import { KontordBanner } from "../client/kontord-banner";
 import { DEFAULT_PLAN_VIEW, type PlanView } from "../client/plan-reader";
@@ -1247,4 +1250,33 @@ it("supplies capacity reads and session navigation only for the live host direct
   screen.render();
   expect(capacity().directory).toMatchObject([{ id: "native" }]);
   expect(typeof capacity().onOpen).toBe("function");
+});
+
+describe("Kontor project picker server selection", () => {
+  it("lists servers separately and returns to the same project without navigation or settings writes", () => {
+    model.hosts = [{ serverId: "main", label: "Host", status: "online" }, { serverId: "other", label: "Other", status: "online" }];
+    const screen = mount(true, { tab: "Sessions", projectId: "saved" }, { hostId: "main" });
+    const before = { ...hostNavigation("main").route };
+    try {
+      screen.openPicker();
+      const choices = screen.elements().find(node => node.type === ServerChoices);
+      expect(choices?.props.selected).toBe("main");
+      (choices!.props.onSelect as (id: string) => void)("other");
+      screen.render();
+      const remote = screen.elements().find(node => node.props.serverId === "other");
+      expect(remote?.props.navigation).toBe(screen.props.navigation);
+      expect(screen.elements().some(node => node.type === SessionsScreen)).toBe(false);
+      (remote!.props.onBack as () => void)();
+      screen.render();
+      expect(screen.picker()?.props.server).toBe("Host");
+      expect(hostNavigation("main").route).toEqual(before);
+      expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
+    } finally { selectSessionServer(undefined); }
+  });
+
+  it("distinguishes servers with equal names by their stable id", () => {
+    const hosts = ["one", "two"].map(serverId => ({ serverId, label: "Desk", status: "online" as const }));
+    expect(serverName(hosts, "one", "Desk")).toBe("Desk · one");
+    expect(serverName(hosts, "two", "Desk")).toBe("Desk · two");
+  });
 });

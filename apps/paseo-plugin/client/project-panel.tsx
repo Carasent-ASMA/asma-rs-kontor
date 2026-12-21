@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useRpc } from "@getpaseo/plugin/client";
+import { ServerChoices, selectSessionServer } from "./session-server";
+import { useHosts, useRpc } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import {
   emptyProjects, PROJECT_COLORS, PROJECT_ICONS, readProjectFolder,
@@ -36,7 +37,7 @@ export function ProjectSettings({ hostLabel, ...props }: Props & { hostLabel: st
   const { colors } = props;
   return <Card title="Organization and projects" colors={colors}>
     <Copy colors={colors}>{hostLabel} · {props.online ? "Online" : "Offline"}</Copy>
-    <Copy colors={colors} muted small>Projects and defaults live on this Paseo host. Switch organizations in Paseo’s host picker when multiple hosts offer Kontor.</Copy>
+    <Copy colors={colors} muted small>Projects and defaults live on this Paseo host. The server picker opens sessions without changing these settings.</Copy>
     <ProjectPanel key={props.hostId} {...props} initial="choose" />
   </Card>;
 }
@@ -44,6 +45,7 @@ export function ProjectSettings({ hostLabel, ...props }: Props & { hostLabel: st
 export function ProjectPanel({ state, hostId, online, colors, initial, onClose, onDesk }: Props & {
   initial: ProjectMode; onClose?(selected?: string): void; onDesk?: () => void;
 }) {
+  const hosts = useHosts();
   const read = useRpc(readProjectFolder);
   const [mode, setMode] = useState(initial);
   const [path, setPath] = useState("~");
@@ -193,6 +195,10 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
         onPress={() => mode === initial ? finish() : navigate(mode === "root" ? "discover" : mode === "remove" ? "edit" : initial)} />
       <Text accessibilityRole="header" style={{ flex: 1, fontSize: 16, fontWeight: "600", color: colors.foreground }}>{titles[mode]}</Text>
     </View> : null}
+    {mode === "choose" && onClose && hosts.length > 1 ? <>
+      <ServerChoices hosts={hosts} selected={hostId} colors={colors} onSelect={id => { onClose(); selectSessionServer(id); }} />
+      <Text accessibilityRole="header" style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600", paddingHorizontal: 10 }}>Projects</Text>
+    </> : null}
     {!available ? <Copy colors={colors}>Connect to this Paseo host and load its project settings first.</Copy> : null}
     {error ? <Text accessibilityRole="alert" style={{ color: colors.foreground }}>{error}</Text> : null}
     {busy ? <Copy colors={colors} muted>Working…</Copy> : null}

@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const harness = await vi.hoisted(async () => {
   const { deferredReact } = await import("./hermes-scoping");
-  return { current: deferredReact() };
+  return { current: deferredReact(), fresh: deferredReact };
 });
 
 const model = vi.hoisted(() => ({
@@ -11,7 +11,17 @@ const model = vi.hoisted(() => ({
   directoryCalls: [] as unknown[],
 }));
 
-vi.mock("react", () => harness.current.react);
+// The sidebar and the bare directory hook are separate mounts, with independent hook state.
+beforeEach(() => { harness.current = harness.fresh(); });
+vi.mock("react", () => ({
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
+  useState: (initial: unknown) => harness.current.react.useState(initial),
+  useRef: (initial: unknown) => harness.current.react.useRef(initial),
+  useCallback: (fn: unknown) => fn,
+  useMemo: (fn: () => unknown) => fn(),
+  useEffect: (fn: () => void, deps: unknown[]) => harness.current.react.useEffect(fn, deps),
+}));
+vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: "AnchoredMenu", MenuItem: "MenuItem" }));
 vi.mock("react-native", () => ({ Text: "Text", View: "View" }));
 vi.mock("@getpaseo/plugin/client", () => ({
   getPaseoClient: model.getPaseoClient,

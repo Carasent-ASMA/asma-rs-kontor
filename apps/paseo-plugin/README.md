@@ -858,6 +858,22 @@ chats show no pill. A row opens its native session while the view stays in
 place at desktop width. On a phone the drawer closes for the session, and
 reopening it shows Kontor again.
 
+**Switch servers.** With two or more servers connected in Paseo, tap
+**All projects** or the current project at the top of Kontor, then tap a
+name under **Servers**. The collapsed control shows the current server.
+The same choices appear in **Switch project**. For a shortcut, tap **Server**
+at the top of the sidebar and choose a name.
+
+The screen and sidebar share the browsing choice for this plugin instance.
+Switching leaves your customer and project settings unchanged. Choose the
+original server or tap **Back to Kontor** to return. A disconnected server
+stays selected until you switch or it reconnects.
+
+You can search and open existing sessions on another connected Paseo
+server even if it does not run Kontor. Creating or managing sessions
+requires the matching Kontor installation. Paseo’s own plugin header
+picker only lists servers that provide the full screen.
+
 **Projects on this host.** Open **All projects** above the sidebar filters,
 or use **Kontor → Settings → Organization and projects**. Add an existing folder
 by browsing the selected host or entering an absolute path or `~/` path.
@@ -874,9 +890,7 @@ folders, Kontor matches the project root of their Paseo workspace on this
 host. This includes linked worktrees on another volume. A project name
 alone never identifies a workspace. All projects restores the complete list.
 Archive checks still use the full inventory. Project filters do not isolate credentials. Use separate Paseo
-hosts for separate organizations and accounts. Paseo offers a host picker
-in the main plugin screen when multiple installations contribute Kontor.
-A sidebar connected to the wrong installation blocks starts.
+hosts for separate organizations and accounts. The server dropdown changes which sessions the sidebar shows.
 
 With shortcuts saved, choose a project when starting from All projects.
 A selected folder needs an existing, unambiguous workspace for New chat

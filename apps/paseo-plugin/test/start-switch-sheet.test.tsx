@@ -93,7 +93,7 @@ import { UNSUPPORTED } from "../shared/session-navigator";
 
 type Element = ReactElement<Record<string, unknown>>;
 /** Function components drawn in place, each on its own hook store, so their controls and labels are visible. */
-const DRAWN = ["SwitchStrip", "StateToolbar", "MorePanel", "DeviceNote", "DenseSessionRow", "SessionActionsMenu", "ActionRow", "OrganizationRowView", "SwitchDetails", "SessionDetailSection"];
+const DRAWN = ["RemoteSessions", "SwitchStrip", "StateToolbar", "MorePanel", "DeviceNote", "DenseSessionRow", "SessionActionsMenu", "ActionRow", "OrganizationRowView", "SwitchDetails", "SessionDetailSection"];
 const drawn = new WeakMap<object, ReactNode>();
 function elements(value: ReactNode): Element[] {
   if (Array.isArray(value)) return value.flatMap(elements);
@@ -1207,9 +1207,44 @@ describe("Start or switch sheet", () => {
     model.rpc["projects.host"] = vi.fn(async () => "host-b");
     const s = sheet({ sidebar: true });
     await settle(); s.render();
-    expect(text(s.tree)).toContain("active host");
+    expect(text(s.tree)).toContain("Open existing sessions only");
     expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+  });
+
+  it("sidebar opens a remote session without exposing local project or session actions", async () => {
+    model.hosts.push({ serverId: "host-b", status: "online", label: "Other" });
+    model.rpc["projects.host"] = vi.fn(async () => "host-a");
+    const remote = sessionEntry("shared", { title: "Remote report" });
+    const s = sheet({ sidebar: true, hostId: "host-b", isListed: id => id === "shared",
+      directory: directory([remote, sessionEntry("archived", { archivedAt: new Date().toISOString() }), sessionEntry("gone")]) });
+    await settle(); s.render();
+    expect(text(s.tree)).toContain("Remote report");
+    expect(byTestId(s.tree, "remote-session-archived")).toBeUndefined();
+    expect(byTestId(s.tree, "remote-session-gone")?.props.disabled).toBe(true);
+    expect(byTestId(s.tree, "kontor-project-switch")).toBeUndefined();
+    expect(byTestId(s.tree, "kontor-switch-new-chat")).toBeUndefined();
+    press(byTestId(s.tree, "remote-session-shared"));
+    expect(s.onOpen).toHaveBeenCalledExactlyOnceWith(remote);
+    expect(model.settings.save).not.toHaveBeenCalled();
+    expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
+    s.props.hostStatus = "offline"; s.render();
+    expect(byTestId(s.tree, "remote-session-shared")?.props.onPress).toBeUndefined();
+  });
+
+  it("keeps the sidebar read-only when the installation disappears or its identity check fails", async () => {
+    model.hosts.push({ serverId: "host-b", status: "online", label: "Other" });
+    model.rpc["projects.host"] = vi.fn(async () => { throw new Error("Offline"); });
+    const s = sheet({ sidebar: true, hostId: "host-b", isListed: () => true });
+    await settle(); s.render();
+    expect(action(s.tree, "Retry Kontor connection")).toBeDefined();
+    model.hosts = model.hosts.filter(host => host.serverId === "host-b");
+    s.render(); await settle(); s.render();
+    expect(byTestId(s.tree, "kontor-switch-new-chat")).toBeUndefined();
+    expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
+    press(byTestId(s.tree, "remote-session-agent-a"));
+    expect(s.onOpen).toHaveBeenCalledTimes(1);
+    expect(model.settings.save).not.toHaveBeenCalled();
   });
 
   it.each(["sessions", "archived", "provider_blocked"])("retains the saved folder ID for the %s handoff", async action => {
