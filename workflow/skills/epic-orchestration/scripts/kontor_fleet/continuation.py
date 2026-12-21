@@ -34,8 +34,8 @@ def read_timeout(seconds):
     return min(seconds, left)
 
 
-def snapshot(place: dict) -> tuple[str, str]:
-    """Read a linked checkout without stashing, resetting or staging anything."""
+def _checkout(place: dict):
+    """Read checkout identity before any inspection of file changes."""
     root = Path(place["cwd"])
     if any(
         os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
@@ -77,6 +77,12 @@ def snapshot(place: dict) -> tuple[str, str]:
     ):
         raise ValueError("Active Git operation.")
     anchor = guidance._hash([location, root.stat().st_dev, root.stat().st_ino])
+    return root, anchor, git
+
+
+def snapshot(place: dict) -> tuple[str, str]:
+    """Read a linked checkout without stashing, resetting or staging anything."""
+    root, anchor, git = _checkout(place)
     data = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
@@ -1789,6 +1795,31 @@ def switch_request(attempt, place, title, record, step):
     )
 
 
+def switch_admission(record, admission):
+    """Validate recorded destination evidence without calling the provider."""
+    switch = record["switch"]
+    proof = direct._mapping(admission)
+    if (
+        type(proof.get("marker")) is not int
+        or type(proof.get("first")) is not int
+        or not record["seq"] < proof["marker"] < proof["first"]
+        or proof.get("composed") != switch["intent"]["composed"]
+    ):
+        raise ValueError("Missing first turn.")
+    destination = direct._mapping(proof.get("destination"))
+    if (
+        destination.get("blocks") != guidance._sha(switch["intent"]["blocks"])
+        or destination.get("model") != switch["target"]["model"]
+        or destination.get("provider") != switch["target"]["provider"]
+        or guidance._sha(destination.get("session")) == switch["intent"]["sourceSession"]
+    ):
+        raise ValueError("Destination provider input mismatch.")
+    guidance._sha(destination.get("turn"))
+    guidance._sha(proof.get("session"))
+    guidance._sha(proof.get("turn"))
+    return proof
+
+
 def native_switch(attempt, place, title, record, step, *, reserve=None):
     """Plan and prove the native handoff from the same pinned source history."""
     operation = switch_request(attempt, place, title, record, step)
@@ -1800,26 +1831,7 @@ def native_switch(attempt, place, title, record, step, *, reserve=None):
         return _native(attempt, operation, reserve=reserve)
     evidence = _native(attempt, operation)
     if step == "proof":
-        proof = direct._mapping(evidence.get("admission"))
-        if (
-            type(proof.get("marker")) is not int
-            or type(proof.get("first")) is not int
-            or not record["seq"] < proof["marker"] < proof["first"]
-            or proof.get("composed") != switch["intent"]["composed"]
-        ):
-            raise ValueError("Missing first turn.")
-        destination = direct._mapping(proof.get("destination"))
-        if (
-            destination.get("blocks") != guidance._sha(switch["intent"]["blocks"])
-            or destination.get("model") != switch["target"]["model"]
-            or destination.get("provider") != switch["target"]["provider"]
-            or guidance._sha(destination.get("session")) == switch["intent"]["sourceSession"]
-        ):
-            raise ValueError("Destination provider input mismatch.")
-        guidance._sha(destination.get("turn"))
-        guidance._sha(proof.get("session"))
-        guidance._sha(proof.get("turn"))
-        return proof
+        return switch_admission(record, evidence.get("admission"))
     keys = ("history", "composed", "blocks", "sourceSession", "server", "summary")
     if pool or "pool" in evidence["intent"]:
         keys += ("pool",)

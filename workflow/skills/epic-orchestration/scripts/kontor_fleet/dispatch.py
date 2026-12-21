@@ -132,6 +132,26 @@ def _deadline(place: dict) -> None:
     require(datetime.now(timezone.utc) < expiry, "Placement window expired.")
 
 
+def _observed_state(rows) -> dict:
+    """Validate the ledger envelope on both passive read surfaces."""
+    require(len(rows) == 1 and isinstance(rows[0][1], str), "No unique pending assignment.")
+    revision, body = rows[0]
+    state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+    require(
+        type(revision) is int
+        and revision > 0
+        and type(state.get("revision")) is int
+        and state["revision"] == revision
+        and state.get("phase")
+        in ("placing", "capacity", "sending", "accepted", "checking", "resuming", "superseded")
+        and isinstance(state.get("attempts"), list)
+        and state["attempts"]
+        and all(isinstance(item, dict) for item in state["attempts"]),
+        "Unknown assignment reservation.",
+    )
+    return state
+
+
 def _read_state(project: str, goal: str, observe: bool = False) -> dict:
     if observe:
         # No writer transaction, schema bootstrap or migration on passive reads.
@@ -152,22 +172,7 @@ def _read_state(project: str, goal: str, observe: bool = False) -> dict:
             raise DispatchError("No pending effect to observe.") from None
         except (OSError, sqlite3.Error):
             raise DispatchError("Cannot read the existing assignment ledger.") from None
-        require(len(rows) == 1 and isinstance(rows[0][1], str), "No unique pending assignment.")
-        revision, body = rows[0]
-        state = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
-        require(
-            type(revision) is int
-            and revision > 0
-            and type(state.get("revision")) is int
-            and state["revision"] == revision
-            and state.get("phase")
-            in ("placing", "capacity", "sending", "accepted", "checking", "resuming", "superseded")
-            and isinstance(state.get("attempts"), list)
-            and state["attempts"]
-            and all(isinstance(item, dict) for item in state["attempts"]),
-            "Unknown assignment reservation.",
-        )
-        return state
+        return _observed_state(rows)
     with guidance._history(project) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS dispatch (
             goal TEXT PRIMARY KEY, revision INTEGER NOT NULL, body TEXT NOT NULL)""")
