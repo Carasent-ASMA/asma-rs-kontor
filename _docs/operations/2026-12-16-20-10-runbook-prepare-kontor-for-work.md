@@ -42,6 +42,42 @@ PROJECT='<absolute path to your project checkout>'
 CONFIG="$PROJECT/config"
 ```
 
+### Join an existing project on a new machine
+
+If the checkout already contains a fleet, keep it. A familiar vendor list or account slot can come from the shared project policy. It tells you which models the project allows. To find out whose login will run a task, check the local mapping and the runtime in step 3.
+
+1. Confirm the configuration folder and revision selected by the project CLI. Set `CONFIG` to the approved editable folder. Keep generated snapshots unchanged. Check both `fleet` and `project.fleet` in `orchestration/orchestration.yml` against the same policy.
+2. Check whether the launcher supplies a separate host file. If it does, inspect that file locally. Otherwise look for `$CONFIG/host.yml`. Preserve existing files and compare them with the [host template](../../config/examples/host.example.yml). Stop if the file is tracked, a link or of uncertain ownership.
+3. **Only if the local file is missing**, use the project's host template. If the Git checkout has no template, the following command creates only `host.yml` from the approved Kontor commit. It requires an ignored destination and refuses to replace an existing path.
+
+```sh
+python3 - "$PACK" "$PACK_REVISION" "$CONFIG" <<'PY'
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+pack, revision, folder = sys.argv[1:]
+if Path(folder).resolve() != Path(folder):
+    sys.exit("Use the absolute configuration path without symlinks.")
+head = subprocess.check_output(["git", "-C", pack, "rev-parse", "HEAD"], text=True)
+if head.strip() != revision:
+    sys.exit("Check the approved Kontor revision.")
+if subprocess.run(["git", "-C", folder, "check-ignore", "-q", "--", "host.yml"]).returncode:
+    sys.exit("Confirm that host.yml is untracked and ignored before continuing.")
+template = subprocess.check_output([
+    "git", "-C", pack, "cat-file", "blob", revision + ":config/examples/host.example.yml"
+])
+os.umask(0o077)
+with (Path(folder) / "host.yml").open("xb") as host:
+    host.write(template)
+PY
+```
+
+Keep the template out of use until you replace its example paths, tools, endpoints and account mappings. Verify the shared settings in step 2 and configure your own routes in step 3. Skip folder creation, policy authoring and workflow rendering when joining a configured project. Pulling new source alone leaves your private file and existing sessions unchanged.
+
+### Start a new project
+
 **For a new folder only**, run this from a Unix shell with `tar` and `mktemp`. It exports the committed [neutral examples](../../config/examples/README.md) for the verified revision. It skips the optional alert files and the watchdog sample, which enables automatic succession. If a step fails, leave the partial folder unselected.
 
 ```sh
@@ -61,7 +97,7 @@ CONFIG="$PROJECT/config"
 )
 ```
 
-**Already configured?** Keep the existing folder and compare it with the [replacement checklist](../../config/examples/README.md#replace-before-use). Preserve machine settings. If the folder is in Git, confirm that `git -C "$CONFIG" check-ignore -v host.yml` names the ignore rule before adding any local values.
+Follow the [replacement checklist](../../config/examples/README.md#replace-before-use). If the folder is in Git, confirm that `git -C "$CONFIG" check-ignore -v host.yml` names the ignore rule before adding any local values.
 
 Pass `--config-dir "$CONFIG"` to the pack commands below. The flag takes precedence over `KONTOR_CONFIG_DIR`. [Record the resolved path locally](../../_docs/SETUP-A-PROJECT.md#72-record-the-resolved-path) and keep credentials in your secret store. YAML contains references only.
 
@@ -87,6 +123,15 @@ A **vendor** makes the model. A **provider** supplies access. A **harness** runs
 1. Sign in through the provider or runtime on the intended host. Confirm that each account can access the chosen model and reasoning effort. Check model-specific credits as well as general account availability.
 2. Allow the provider and harness pair in `project.runtime.matrix`. List logical slots under `domains.<domain>.accounts` in [orchestration/fleet.yml](../../config/examples/orchestration/fleet.yml).
 3. In [host.yml](../../config/examples/host.example.yml), give each enabled slot a `provider_accounts` entry with its provider, harness, native alias, credential reference and `serves` mapping. Set the host’s preference order under `routes`.
+
+### Check whose account will run
+
+For an existing fleet, keep the project's slot names. In your private host file, list only slots you can use under `routes.<domain>`. Give each one a matching `provider_accounts` entry with your own `native_alias`. For example, with only the first login in the example below, use `claude: [claude-primary]` under `routes` and omit the second mapping. Leave both slots in the shared fleet.
+
+1. Use `paseo provider ls --json` and `paseo provider models "$ALIAS" --json` locally, with `ALIAS` set to your native alias. Check that it is enabled and offers the model ID and effort. The [Direct resolver](../../workflow/skills/epic-orchestration/scripts/kontor_fleet/direct.py) requires the same provider and exact model ID. A qualified cross-provider route uses a different [resolution path](../../config/examples/README.md#route-join).
+2. Use the project's Direct preview for an approved role and the intended host file. Compare `policy_hash` and `host_hash` with the SHA-256 digests of the selected files. In the proposal, `account` is the shared slot and `provider` is the local runtime alias. Check both before sending work.
+3. If the alias is unfamiliar or no eligible route remains, pause that launch. Recheck the selected folder, host file, slot spelling and local sign-in. Never copy someone else's host file or credentials. If the shared policy lacks a suitable slot, ask the fleet owner to review it.
+4. For an authorized, harmless test in a fresh session, confirm the actual account, model and effort in the runtime. Keep private details local. A preview alone proves only the proposed route.
 
 ### Example with two accounts
 
@@ -132,8 +177,6 @@ routes:
 Here, `opus-example` is the name in the fleet. Both accounts map it to the same launch ID. The model starts uncalibrated. For a role that requires a different vendor, add another eligible vendor and route. Switching accounts leaves the vendor unchanged.
 
 If the first account lacks credits, check that the second can run the same model at the required effort. Send a harmless test request and confirm which account served it. If you use ZeroSub, [AI capacity](../../apps/paseo-plugin/README.md#ai-capacity) can display its reports. A usage report alone cannot establish that a model will run.
-
-For a different provider or launch ID, follow the [route qualification rules](../../config/examples/README.md#route-join). A qualifying record ties the actual route to the canonical vendor, model and effort. Keep the canonical identity intact.
 
 ## 4. Configure and calibrate the fleet
 

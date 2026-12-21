@@ -500,6 +500,8 @@ settings](CONFIGURATION.md#bootstrap-and-activated-settings).
 
 ### 7.1 Select the folder explicitly
 
+**Joining a project that already has a fleet?** Follow [Join an existing project on a new machine](operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md#join-an-existing-project-on-a-new-machine) to prepare only the private host file and check which local account will run. Skip `project-init` for that folder.
+
 Use one dedicated, editable folder per project and user. For a new folder,
 choose an absent destination under an existing writable directory. Use the
 physical path without symlinks. With the approved Kontor CLI, preview first,
