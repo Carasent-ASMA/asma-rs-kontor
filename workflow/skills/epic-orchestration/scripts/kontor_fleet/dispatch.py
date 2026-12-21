@@ -258,18 +258,37 @@ def _native(goal: str) -> list[dict]:
     return _rows("ls", "-a", "-g", "--label", "operation=" + goal)
 
 
-def _last_seat(project, state):
-    """Missing or edited labels cannot prove that a known occupant is gone."""
+def _last_seat(project, state, labels):
+    """A host refresh cannot make a known occupant disappear."""
     with guidance._history(project, wait=False) as db:
-        row = db.execute(
-            """SELECT json_extract(d.body,'$.attempts[#-1].agent_id')
-               FROM dispatch d JOIN pins p ON d.goal=p.goal_id JOIN results r USING(assignment_id)
-               WHERE json_extract(d.body,'$.seat_scope')=?
-                  OR json_extract(d.body,'$.seat_placement')=?
-               ORDER BY r.sequence DESC LIMIT 1""",
-            (state["seat_scope"], state.get("seat_placement")),
-        ).fetchone()
-    return guidance._text(row[0]) if row else None
+        rows = db.execute(
+            """SELECT d.goal, d.body FROM dispatch d
+               JOIN pins p ON d.goal=p.goal_id JOIN results r USING(assignment_id)
+               WHERE json_extract(d.body,'$.slot')=?
+                 AND json_extract(d.body,'$.seat_scope') IS NOT NULL
+               ORDER BY r.sequence DESC""",
+            (state["slot"],),
+        )
+        for goal, body in rows:
+            old = direct._mapping(json.loads(body, object_pairs_hook=direct._unique))
+            attempt = old["attempts"][-1]
+            if old["seat_scope"] == state["seat_scope"] or (
+                old.get("seat_placement") and old["seat_placement"] == state.get("seat_placement")
+            ):
+                return guidance._text(attempt["agent_id"])
+            if "seat_placement" in old:
+                continue
+            # A legacy checkout may also host other roles. Prove this one
+            # from the original label commitment. This only blocks vacancy,
+            # never grants reuse across a different policy or placement.
+            physical = (attempt.get("reuse") or {}).get("labels") or dict(
+                labels, operation=goal, attempt=attempt["nonce"], guidance=attempt["level"]
+            )
+            if physical.get("role") == labels["role"] and (
+                guidance._hash(physical) == old.get("seat_labels")
+            ):
+                return guidance._text(attempt["agent_id"])
+    return None
 
 
 def _previous(db, slot, agent):
@@ -2572,7 +2591,7 @@ def _dispatch(
             _checkout(place)
             seat = _vacant(
                 place, role, {a["agent_id"] for a in attempts},
-                known=_last_seat(project, state) if not attempts and "seat_scope" in state else None,
+                known=_last_seat(project, state, labels) if not attempts and "seat_scope" in state else None,
                 allow_reuse=bool(
                     not attempts and not owner and "seat_scope" in state and watch
                     and state.get("watch_intent") == guidance._hash(watch) and eligible()

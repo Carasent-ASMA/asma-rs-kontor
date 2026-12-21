@@ -284,7 +284,7 @@ class SettledSeat(unittest.TestCase):
         self.owner.host.write_text(json.dumps(dict(self.host, routes={})))
         self.assert_blocked()
 
-    def test_retained_host_proves_only_the_original_seat(self):
+    def legacy_seat(self):
         self.prepare()
         # Model the previous release's sealed record, which lacks the
         # provider projection. Never edit a live assignment to upgrade it.
@@ -293,6 +293,16 @@ class SettledSeat(unittest.TestCase):
         with d.guidance._history(self.seat.project) as db:
             db.execute("UPDATE dispatch SET body=? WHERE goal=?",
                        (json.dumps(self.previous), fixture.GOAL))
+
+    def test_missing_legacy_seat_is_not_a_vacancy_after_alias_change(self):
+        self.legacy_seat()
+        self.host["provider_accounts"]["other"]["native_alias"] = "new"
+        self.owner.host.write_text(json.dumps(self.host))
+        with patch.dict(self.seat.a["seat"], workspaceId="other"):
+            self.assert_blocked()
+
+    def test_retained_host_proves_only_the_original_seat(self):
+        self.legacy_seat()
         old = self.owner.root / "retained"
         old.write_bytes(self.owner.host.read_bytes())
         self.host["provider_accounts"]["other"]["native_alias"] = "new"
