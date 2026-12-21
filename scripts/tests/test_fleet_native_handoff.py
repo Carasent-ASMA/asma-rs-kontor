@@ -350,6 +350,34 @@ class NativeResume(unittest.TestCase):
         self.assertTrue(self.reserved.exists())
         self.assertFalse(self.requests.exists())
 
+    def test_owner_socket_without_legacy_export_never_falls_back(self):
+        modules = self.cli / "node_modules/@getpaseo"
+        daemon = modules / "server/fixture.js"
+        modern = FILES.replace("export const readLocalCredentialForTarget=()=>undefined;", "")
+        client = modules / "client/fixture.js"
+        client.write_text(CLIENT.replace(
+            "function createHostClient(){",
+            """function createHostClient(target, options){
+  fs.appendFileSync("targets", target+"\\n");
+  if (target!=="/owner.sock" || "localCredential" in options) throw Error();
+""",
+        ))
+        for endpoint in (None, "relative", "/unavailable.sock", "/owner.sock"):
+            daemon.write_text(modern.replace(
+                'serverId:"host"', 'serverId:"host",ownerEndpoint:' + json.dumps(endpoint)
+            ))
+            if endpoint == "/owner.sock":
+                self.call(self.reserve)
+            else:
+                with self.assertRaises(ValueError):
+                    self.call(self.reserve)
+                self.assertFalse(self.reserved.exists())
+                self.assertFalse(self.requests.exists())
+        self.assertEqual((self.cli / "targets").read_text().splitlines(), [
+            "/unavailable.sock", "/owner.sock",
+        ])
+        self.assert_sent_once()
+
     def test_invalid_preflight_neither_reserves_nor_sends(self):
         for target, change in (
             (self.host, dict(queue=[dict(id="queued")])),

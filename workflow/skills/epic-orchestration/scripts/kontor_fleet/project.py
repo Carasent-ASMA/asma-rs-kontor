@@ -245,6 +245,23 @@ class Project:
                 tracking.write_selection(self.selector, pin)
             return pin
 
+    def source_revision(self) -> str:
+        """A final local veto only. Never refresh or publish while releasing an effect."""
+        profile = self._profile()
+        if profile["source"] == "local":
+            shared = Path(profile["shared_fleet"]) if "shared_fleet" in profile else None
+            digest = _digest(_read_local(self.config, shared))
+        else:
+            tracker = self.tracker()
+            root = tracker._root()
+            source = tracker.bound_profile(root)
+            priorities = tracking._priority_file(source, root)
+            digest = guidance._hash([
+                source["revision"], source.get("shared_fleet"),
+                hashlib.sha256(priorities).hexdigest() if priorities is not None else None,
+            ])
+        return guidance._hash([profile, _regular(self.selector).decode("utf-8"), digest])
+
     def selected(self) -> Path:
         """Read the recorded selector without refreshing the source or writing a pin."""
         _private(self.state)

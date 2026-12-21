@@ -780,6 +780,62 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(len(self.agents), 1)
         self.assertFalse(self.sends)
 
+    def test_granted_supervision_holds_ready_seat_until_native_enrollment(self):
+        from kontor_fleet import watcher
+
+        self.reject = False
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+
+        def work(grant=DIGEST):
+            return self.deliver(supervise=True, watch_grant=lambda *_: grant)
+
+        with patch.object(d.continuation, "session", side_effect=ValueError("SDK unavailable")):
+            with self.assertRaisesRegex(ValueError, "Cannot enroll"):
+                work()
+        held = d._read_state(project, GOAL)
+        self.assertEqual(held["phase"], "placing")
+        self.assertEqual(held["attempts"][0]["unissued"]["ready_id"], "probe")
+        self.assertNotIn("recovery", held)
+        self.assertEqual(self.deliver(observe=True)["status"], "ready")
+        self.assertFalse(self.sends)
+        self.assertFalse(watcher.pending(project))
+        with (
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.continuation, "snapshot", return_value=("checkout", d._sha(""))),
+        ):
+            for retry in (self.deliver, lambda: work(None), lambda: work(d._sha("replacement"))):
+                with self.assertRaisesRegex(ValueError, "Cannot enroll"):
+                    retry()
+            self.assertFalse(self.sends)
+            self.assertEqual(work()["status"], "accepted")
+            self.assertEqual(work()["status"], "accepted")
+        sent = d._read_state(project, GOAL)
+        self.assertEqual(sent["recovery"]["watch"], held["watch_intent"])
+        self.assertTrue(watcher.pending(project))
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_unsupervised_handoff_never_acquires_an_available_watch(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with patch.object(d.continuation, "enroll", side_effect=AssertionError):
+            receipt = self.deliver(supervise=False, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertNotIn("watch_intent", receipt)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_supervision_without_a_grant_keeps_foreground_delivery(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with patch.object(d.continuation, "session", side_effect=ValueError("SDK unavailable")):
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: None)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertNotIn("watch_intent", receipt)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
     def test_pre_call_stop_withdraws_only_the_unissued_watch(self):
         self.reject = False
         project = d.guidance._config(self.root)[0]
@@ -1542,6 +1598,34 @@ class Supervised(unittest.TestCase):
         self.assertNotIn(PROMPT, self.sent[0])
         self.assertEqual(self.sends, [PROMPT])
         self.assertEqual(len(self.agents), 1)
+
+    def test_final_handoff_veto_withdraws_only_an_unissued_resume(self):
+        self.start()
+        project = d.guidance._config(self.root)[0]
+        original = d._save
+        changed = False
+
+        def save(*args, **kwargs):
+            nonlocal changed
+            original(*args, **kwargs)
+            if args[3] == "resuming":
+                changed = True
+
+        def confirm():
+            if changed:
+                raise ValueError("Selection moved")
+
+        with patch.object(d, "_save", save), self.assertRaisesRegex(ValueError, "Selection moved"):
+            d.dispatch(
+                self.root, self.host, BINDING, self.assignment, self.place,
+                (), ("excluded",), lambda *_: confirm, supervise=True,
+            )
+        self.assertTrue(changed)
+        self.assertFalse(self.sent)
+        state = d._read_state(project, GOAL)
+        self.assertEqual((state["phase"], state["recovery"]["attempts"]), ("accepted", []))
+        self.assertEqual(self.deliver(supervise=True)["status"], "reply_observed")
+        self.assertEqual(len(self.sent), 1)
 
     def test_new_evidence_after_reservation_holds_before_same_session_send(self):
         self.start()
@@ -2718,6 +2802,12 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.assertEqual(self.sends, [PROMPT])
 
     def _ready_pool(self):
+        # The replacement has a clean checkout and an observable READY
+        # turn. Keep real enrollment, quota checks and the original grant.
+        for name, value in (("session", (DIGEST, 2)), ("snapshot", ("checkout", d._sha("")))):
+            mock = patch.object(d.continuation, name, return_value=value)
+            mock.start()
+            self.addCleanup(mock.stop)
         self.enable_pool()
         self.prepare_config()
         self.refusal = "[System Error] Quota exceeded"

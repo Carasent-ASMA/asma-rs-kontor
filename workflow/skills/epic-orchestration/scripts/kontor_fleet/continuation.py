@@ -255,8 +255,9 @@ export async function readProviderTurn({provider, sid, cwd, model, effort, block
 
 _READ = r"""
 import {createHostClient} from "@getpaseo/client/node";
-import {resolvePaseoHome, readDaemonInstance, readLocalCredentialForTarget,
-        isSameDaemonInstance} from "@getpaseo/server/daemon-files";
+import * as daemonFiles from "@getpaseo/server/daemon-files";
+import {isAbsolute} from "node:path";
+const {resolvePaseoHome, readDaemonInstance, isSameDaemonInstance}=daemonFiles;
 import {createHash} from "node:crypto";
 const id = process.argv[2], home = resolvePaseoHome();
 if (operation?.observer !== undefined) {
@@ -270,10 +271,16 @@ if (operation?.observer !== undefined) {
 const instance = await readDaemonInstance(home);
 if (!instance?.serverId || !/^(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost):\d+$/.test(instance.listen))
   throw Error();
-const client = createHostClient(instance.listen, {
+// Match the local CLI. A failed owner connection must never retry over TCP.
+const owner = instance.ownerEndpoint;
+if (owner != null ? (typeof owner!=="string" || !isAbsolute(owner))
+                  : typeof daemonFiles.readLocalCredentialForTarget!=="function") throw Error();
+const client = createHostClient(owner ?? instance.listen, {
   clientId:"kontor-direct-observe", clientType:"cli", connectTimeoutMs:5000,
   reconnect:{enabled:false},
-  localCredential:()=>readLocalCredentialForTarget(home,instance.listen)??undefined
+  ...(owner == null ? {
+    localCredential:()=>daemonFiles.readLocalCredentialForTarget(home,instance.listen)??undefined
+  } : {})
 });
 try {
   await client.connect();

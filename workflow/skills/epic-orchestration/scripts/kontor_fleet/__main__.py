@@ -146,13 +146,23 @@ def run(args: argparse.Namespace):
     unavailable = tuple(args.unavailable_account)
     excluded = tuple(args.excluded_vendor)
     if args.action == "resolve":
-        return direct.resolve_direct(
+        from .tracking import selection_lock
+
+        proposal = direct.resolve_direct(
             pin,
             host,
             args.binding_key,
             unavailable_accounts=unavailable,
             excluded_vendors=excluded,
         )
+        # Resolution may wait for an eligible account. Verify the original
+        # source without advancing the selector or admitting a different pin.
+        if project._profile()["source"] == "local":
+            project.local_watch_origin(pin, retained=False)
+        else:
+            with selection_lock(project.selector):
+                project.tracker().published_source(pin)
+        return proposal
 
     if acceptance is not None:
         from .foreground import record_acceptance
@@ -185,9 +195,16 @@ def run(args: argparse.Namespace):
         return dict(result, snapshot=pin.name)
 
     def before_effect(selected, machine, route):
+        revision = project.source_revision()
         if project.current() != selected or _identity(selected) != project.identity:
             raise ValueError("Selection moved before delivery.")
         watcher.check_handoff(selected, machine, route)
+
+        def confirm():
+            if revision != project.source_revision():
+                raise ValueError("Selection moved before delivery.")
+
+        return confirm
 
     def registration(selected, binding):
         return owner.registration(selected, binding, host)

@@ -1546,8 +1546,8 @@ def _supervise(
 
             def confirm():
                 require(continuation.snapshot(place) == (recovery["checkout"], work), "Work changed.")
-                confirm_hold()
                 _release_guarded(project, goal, state, authorize)
+                confirm_hold()
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
             try:
@@ -2308,6 +2308,20 @@ def _dispatch(
 
         return confirm
 
+    def check_release(route):
+        # A project handoff may provide a fast final source check. Reuse it
+        # after slow native reads, including both continuation release checks.
+        confirm_selection = check_handoff(path, host, route)
+        confirm_hold = check_hold(route)
+        if confirm_selection is None:
+            return confirm_hold
+
+        def confirm():
+            confirm_hold()
+            confirm_selection()
+
+        return confirm
+
     def balance(route):
         if (
             not callable(latest_capacity)
@@ -2434,8 +2448,7 @@ def _dispatch(
         # Run slow project callbacks before the final native and ownership
         # reads. They may yield while the session or reservation changes.
         proof = None
-        check_handoff(path, host, route)
-        confirm_hold = check_hold(route)
+        confirm_hold = check_release(route)
         if current.get("restored"):
             proof = balance(route)
             # A generation change before placement cancels that proposal.
@@ -2473,7 +2486,6 @@ def _dispatch(
         if ready and review_target is not None:
             _, token = notice.target(review_target, project, goal, state, binding)
             require(token == state["review_notify"], "Notification grant changed before send.")
-        confirm_hold()
         guard()
         if enrolled and not require_watch:
             require(eligible(), "Watch authorization changed.")
@@ -2484,6 +2496,9 @@ def _dispatch(
             _check_pending(db, goal, slot, state)
         if initiator is not None:
             _release_guarded(project, goal, state, authorize)
+        # Ownership and ledger checks can overlap a source edit or route hold.
+        # Leave only the clock checks after the final veto.
+        confirm_hold()
         if proof is not None:
             _check_freshness(proof)
         require(
@@ -2578,8 +2593,7 @@ def _dispatch(
         )
 
         def check_route():
-            check_handoff(path, host, route)
-            confirm_hold = check_hold(route)
+            confirm_hold = check_release(route)
             check_inputs()
             return confirm_hold
 
@@ -2872,13 +2886,16 @@ def _dispatch(
                     state.setdefault("review_notify", token) == token and token != watch["grant"],
                     "Expected a distinct original notification grant.",
                 )
-        if not require_watch or enrolled:
+        # A granted supervised placement cannot fall back to foreground
+        # delivery if enrollment fails or a retry lacks the original grant.
+        needs_watch = require_watch or "watch_intent" in state
+        if not needs_watch or enrolled:
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
         issued = False
 
         def release():
             nonlocal issued
-            require(not require_watch or enrolled, "Cannot enroll this seat for recovery.")
+            require(not needs_watch or enrolled, "Cannot enroll this seat for recovery.")
             before_effect(fresh, attempt, prior, info["Id"], enrolled)
             issued = True
 
