@@ -519,15 +519,50 @@ pub struct PaseoServerInfo {
     /// 0.8.0 baseline pushes it on connect. `None` therefore means a daemon
     /// that made no permission claim;
     /// `Some(empty)` is an explicit denial and must not be collapsed into it.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "declared_permissions",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub permissions: Option<BTreeSet<String>>,
-    /// The advertised feature flags, verbatim.
+    /// The advertised boolean feature flags, verbatim.
     ///
     /// An object of booleans, so "advertised" means *present and
     /// true*: a daemon that reports `projectList: false` has answered the
     /// question, and reading mere presence as support would drive it anyway.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "server_feature_flags")]
     pub features: BTreeMap<String, bool>,
+}
+
+// Only absence selects legacy access. A present value must be a list,
+// including an empty list for denial. Decoding null as None grants access.
+fn declared_permissions<'de, D>(deserializer: D) -> Result<Option<BTreeSet<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    BTreeSet::deserialize(deserializer).map(Some)
+}
+
+// Since 0.20 Paseo also advertises transport codecs here. We do not offer
+// frame_codecs in hello, so validate the list without negotiating a codec
+// or treating it as authority. Every other feature must still be boolean.
+fn server_feature_flags<'de, D>(deserializer: D) -> Result<BTreeMap<String, bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Features {
+        #[serde(default, rename = "frameCodecs")]
+        codecs: Vec<String>,
+        #[serde(flatten)]
+        flags: BTreeMap<String, bool>,
+    }
+
+    let features = Features::deserialize(deserializer)?;
+    if features.codecs.iter().any(String::is_empty) {
+        return Err(serde::de::Error::custom("empty frame codec name"));
+    }
+    Ok(features.flags)
 }
 
 impl PaseoServerInfo {

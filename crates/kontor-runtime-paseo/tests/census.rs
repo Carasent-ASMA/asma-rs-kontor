@@ -221,6 +221,36 @@ async fn the_census_reads_every_page_and_preserves_native_identity_and_metadata(
 }
 
 #[tokio::test]
+async fn only_the_observer_accepts_an_explicitly_unknown_agent_model() {
+    for model in [json!(null), json!(false), json!({"name": "opus"})] {
+        let daemon = Arc::new(RecordedPaseo::new());
+        let page = json!({"nextCursor": null, "prevCursor": null, "hasMore": false});
+        daemon.queue_answer_rpc("project.list.request", project_list());
+        daemon.queue_answer_rpc(
+            "fetch_workspaces_request",
+            json!({"entries": [workspace("ws", "prj_desk", "Main", "/repo")], "pageInfo": page}),
+        );
+        let mut session = agent("agt_model", "Work", "ws", None);
+        session["model"] = model.clone();
+        let sessions = json!({"entries": [{"agent": session}], "pageInfo": page});
+        assert!(
+            serde_json::from_value::<kontor_runtime_paseo::wire::PaseoAgentPage>(sessions.clone())
+                .is_err(),
+            "the operational decoder must still refuse these model values"
+        );
+        daemon.queue_answer_rpc("fetch_agents_request", sessions);
+        let census = census_for(Arc::clone(&daemon), 1).census().await;
+        assert_eq!(census.complete, model.is_null(), "{:?}", census.error);
+        if model.is_null() {
+            assert_eq!(census.sessions.len(), 1);
+            assert_eq!(census.sessions[0].session_id, "agt_model");
+            assert_eq!(census.sessions[0].model, None);
+        }
+        assert!(daemon.mutations().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_missing_continuation_cursor_makes_the_census_incomplete() {
     let daemon = Arc::new(RecordedPaseo::new());
     daemon.queue_answer_rpc(
@@ -299,6 +329,85 @@ async fn the_bounded_page_walk_refuses_to_call_a_truncated_list_complete() {
             .as_deref()
             .is_some_and(|error| error.contains("bounded page walk"))
     );
+}
+
+#[tokio::test]
+async fn paseo_0_22_1_codec_metadata_preserves_the_read_only_census() {
+    // Synthetic status/server_info. The daemon advertises codecs even to
+    // clients that did not offer compression in their hello.
+    let mut identity = json!({
+        "status": "server_info",
+        "serverId": "srv_codec_fixture",
+        "version": "0.22.1",
+        "protocolVersion": 1,
+        "permissions": ["workspace.read"],
+        "features": {
+            "frameCodecs": ["deflate-raw"],
+            "projectList": true,
+            "agentRequestReceipts": false
+        }
+    });
+    let daemon = scripted_daemon();
+    daemon.set_identity(&identity);
+    let census = census_for(Arc::clone(&daemon), 1_000).census().await;
+    assert!(census.complete, "{:?}", census.error);
+    assert_eq!(census.server_version.as_deref(), Some("0.22.1"));
+    assert_eq!(census.sessions.len(), 3);
+    assert_eq!(census.features.get("projectList"), Some(&true));
+    assert_eq!(census.features.get("agentRequestReceipts"), Some(&false));
+    assert_eq!(census.features.len(), 2);
+    assert!(daemon.mutations().is_empty());
+
+    identity["permissions"] = json!([]);
+    let denied = scripted_daemon();
+    denied.set_identity(&identity);
+    let census = census_for(Arc::clone(&denied), 1_000).census().await;
+    assert!(!census.complete);
+    assert!(denied.calls().is_empty());
+}
+
+#[test]
+fn only_an_omitted_permission_field_preserves_legacy_access() {
+    let mut identity = json!({
+        "status": "server_info",
+        "serverId": "srv_permission_fixture",
+        "version": "0.22.1",
+        "features": {"frameCodecs": ["deflate-raw"]}
+    });
+    let legacy: PaseoServerInfo = serde_json::from_value(identity.clone()).expect("omission");
+    assert!(legacy.permissions.is_none());
+    assert!(legacy.permits_workspace_driving());
+
+    for malformed in [
+        json!(null),
+        json!("workspace.read"),
+        json!({"workspace.read": true}),
+        json!(["workspace.read", null]),
+    ] {
+        identity["permissions"] = malformed;
+        assert!(
+            serde_json::from_value::<PaseoServerInfo>(identity.clone()).is_err(),
+            "malformed permissions accepted: {}",
+            identity["permissions"]
+        );
+    }
+    let encoded = serde_json::to_value(&legacy).expect("legacy identity");
+    assert!(encoded.get("permissions").is_none());
+}
+
+#[test]
+fn codec_metadata_never_coerces_malformed_or_unknown_feature_types() {
+    for features in [
+        json!({"frameCodecs": null}),
+        json!({"frameCodecs": true}),
+        json!({"frameCodecs": ["deflate-raw", 1]}),
+        json!({"frameCodecs": [""]}),
+        json!({"agentRequestReceipts": ["deflate-raw"]}),
+        json!({"frameCodecs": ["deflate-raw"], "projectList": "true"}),
+        json!({"other": {"enabled": true}}),
+    ] {
+        assert!(serde_json::from_value::<PaseoServerInfo>(json!({"features": features})).is_err());
+    }
 }
 
 #[tokio::test]
