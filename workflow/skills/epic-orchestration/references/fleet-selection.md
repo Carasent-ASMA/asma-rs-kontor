@@ -128,6 +128,19 @@ turn, an independent result and a retired watch. A failed independent
 check can lead to a correction. The selected account, model, effort,
 permission mode, role, checkout and placement must still match.
 
+A host refresh can preserve an idle session when only the model list
+or native alias of an unrelated provider changed. The current host
+still selects the route. Changes to the same provider, a shared alias,
+a credential binding, a permission or any other host setting require
+reconciliation. A running assignment keeps its original pin.
+
+For a settled assignment from an older release, the placement owner can
+supply the absolute path of the original private host snapshot in the
+optional placement field `previous_host_file`. This evidence can prove
+the old placement only if its exact bytes match the previous commitment.
+Keep the file private. Its presence requires the original idle seat.
+Never select a prior snapshot as the host of a new assignment.
+
 Keep the physical session and its original labels. Reserve the next
 goal with fresh guidance, supervision and a unique message ID. Verify
 the previous turn again at release and check that the new input starts

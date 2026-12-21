@@ -265,8 +265,9 @@ def _last_seat(project, state):
             """SELECT json_extract(d.body,'$.attempts[#-1].agent_id')
                FROM dispatch d JOIN pins p ON d.goal=p.goal_id JOIN results r USING(assignment_id)
                WHERE json_extract(d.body,'$.seat_scope')=?
+                  OR json_extract(d.body,'$.seat_placement')=?
                ORDER BY r.sequence DESC LIMIT 1""",
-            (state["seat_scope"],),
+            (state["seat_scope"], state.get("seat_placement")),
         ).fetchone()
     return guidance._text(row[0]) if row else None
 
@@ -333,16 +334,60 @@ def _previous(db, slot, agent):
     return previous, guidance._hash([holder, goal, revision, assignment, result, outcome, body])
 
 
-def _reuse(project, state, seat, pin):
+def _seat_host(data, pin):
+    """Only unrelated providers' serving lists and aliases may differ."""
+    try:
+        host = direct._mapping(direct.yaml.load(data, Loader=direct._UniqueKeyLoader))
+        accounts = direct._mapping(host["provider_accounts"])
+        selected = direct._mapping(accounts[pin["account"]])
+        family = direct._name(selected["provider"])
+        if direct._name(selected["native_alias"]) != pin["provider"]:
+            return None
+        kept = {}
+        for name, raw in accounts.items():
+            route = direct._mapping(raw)
+            shared = (direct._name(route["provider"]) == family
+                      or direct._name(route["native_alias"]) == pin["provider"])
+            kept[name] = route if shared else {
+                k: v for k, v in route.items() if k not in ("serves", "native_alias")
+            }
+        return guidance._hash(dict(host, provider_accounts=kept))
+    except (KeyError, ValueError, RecursionError, direct.yaml.YAMLError):
+        # No compatibility claim for a partial or non-canonical document.
+        return None
+
+
+def _compatible(previous, state, pin, legacy, scope):
+    if previous["seat_scope"] == state["seat_scope"]:
+        return True
+    current = state.get("seat_host")
+    if not current:
+        return False
+    if previous.get("seat_host"):
+        return (previous.get("seat_placement") == state.get("seat_placement")
+                and previous["seat_host"] == current)
+    # A pre-upgrade scope committed to the entire host. A retained original
+    # can prove that commitment, never select a route or change the grant.
+    if not legacy:
+        return False
+    source = Path(legacy)
+    require(source.is_absolute() and not source.is_symlink() and source.is_file()
+            and source.stat().st_size <= 1024 * 1024, "Require the previous host snapshot.")
+    original = source.read_bytes()
+    return (scope(hashlib.sha256(original).hexdigest()) == previous["seat_scope"]
+            and _seat_host(original, pin) == current)
+
+
+def _reuse(project, state, seat, pin, legacy, scope):
     """Keep the physical identity. No assignment rights or proof transfer with it."""
     with guidance._history(project, wait=False) as db:
         previous, key = _previous(db, state["slot"], seat["id"])
     prior = _effective(previous)
     require(
-        previous["seat_scope"] == state["seat_scope"]
-        and previous["seat_labels"] == guidance._hash(seat["labels"])
+        previous["seat_labels"] == guidance._hash(seat["labels"])
         and prior["agent_id"] == seat["id"]
-        and all(prior[k] == pin[k] for k in ("provider", "account", "model", "effort", "mode")),
+        and all(prior[k] == pin[k] for k in ("provider", "account", "model", "effort", "mode"))
+        and _compatible(previous, state, pin, legacy, scope),
         "Existing seat belongs to a different owner, role or route.",
     )
     proof = previous["reply_proof"]
@@ -1808,11 +1853,10 @@ def _dispatch(
     )
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
-    declared = guidance._fields(
-        placement,
-        {"project_id", "workspace_id", "cwd", "commit", "epic", "task", "expires_at"},
-    )
-    place = declared
+    required = {"project_id", "workspace_id", "cwd", "commit", "epic", "task", "expires_at"}
+    declared = guidance._fields(placement, required, required | {"previous_host_file"})
+    legacy = declared.get("previous_host_file")
+    place = {k: v for k, v in declared.items() if k in required}
     goal, role = fields["goal_id"], fields["role"]
     for token in (
         role,
@@ -1838,7 +1882,7 @@ def _dispatch(
     require(observe or lease == (project, goal), "Assignment owner changed.")
     settings = _policy(path, binding, role)
     modes = settings["modes"]
-    place = _named_place(declared, settings)
+    place = _named_place(place, settings)
     if watch:
         require(
             watch.get("goal_id") == goal and binding in settings.get("watch_bindings", []),
@@ -1997,12 +2041,22 @@ def _dispatch(
     if "seat_scope" in state or (
         not state["revision"] and watch and not owner and not state.get("review_required")
     ):
-        identity = guidance._hash([
-            project, binding, role, owner, host_hash, modes,
-            {k: v for k, v in place.items() if k not in ("expires_at", "commit")},
-        ])
+        def seat_scope(digest):
+            return guidance._hash([
+                project, binding, role, owner, digest, modes,
+                {k: v for k, v in place.items() if k not in ("expires_at", "commit")},
+            ])
+
+        identity = seat_scope(host_hash)
         require(state.setdefault("seat_scope", identity) == identity, "Seat scope changed.")
         scope_fields.append(["kontor/settled-seat@1", identity])
+        if not state["revision"] or "seat_placement" in state:
+            locator = seat_scope(None)
+            require(state.setdefault("seat_placement", locator) == locator, "Seat placement changed.")
+            scope_fields.append(["kontor/seat-placement@1", locator])
+    if legacy:
+        require("seat_placement" in state, "Host reconciliation needs supervised seat reuse.")
+        scope_fields.append(["previous_host_file", legacy])
     # An older reader must not act on a fresh reservation without the lease.
     # Keep existing scope digests intact for retries and passive reconciliation.
     if not state["revision"] or state.get("owner_required") is True:
@@ -2659,8 +2713,12 @@ def _dispatch(
             pin.update(restored=True, capacity_pin=_own_pin(proof))
         if placing:
             attempt = dict(pin, nonce=os.urandom(16).hex())
+            if "seat_placement" in state:
+                state["seat_host"] = _seat_host(host_data, pin)
+            if legacy:
+                require(seat and not attempts, "Previous host evidence requires the settled seat.")
             if seat:
-                reuse = _reuse(project, state, seat, pin)
+                reuse = _reuse(project, state, seat, pin, legacy, seat_scope)
                 attempt.update(reuse=reuse, agent_id=reuse["agent_id"])
                 current, events = _inspect(place, attempt, labels, title, owner)
                 _reuse_ready(current, events, attempt)
