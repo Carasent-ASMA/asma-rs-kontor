@@ -719,7 +719,8 @@ try {
   // ZeroSub owns account changes. A terminal refusal and the live family must
   // agree. Read public metadata only, without triggering a usage refresh.
   const inspectPool = operation?.pool && operation.step!=="proof";
-  const destination = ["plan","switch"].includes(operation?.step) &&
+  const probing = operation?.step==="pool" && operation.readiness!==undefined;
+  const destination = (probing || ["plan","switch"].includes(operation?.step)) &&
       ["claude","codex"].includes(operation?.target?.provider) ? operation.target.provider : null;
   let pool, reset;
   if (inspectPool || destination) {
@@ -1051,6 +1052,17 @@ try {
         row.toFamily!==null || "delivery" in row || "allowLimited" in row ||
         "sameConversation" in row || typeof row.from!=="string" || !row.from || row.from!==row.to ||
         (row.detail!==null && row.detail!==suggestion)) throw Error();
+    if (probing) {
+      // Only a new work-free seat can move before admission. The native
+      // ledger must contain exactly this exchange and the terminal plugin
+      // receipt, without an earlier input, peer instruction or tool effect.
+      if (page.hasOlder!==false || page.hasNewer!==false || page.retirements?.length ||
+          history.length!==3 || history[0]!==accepted || hash(input.text)!==operation.readiness ||
+          input.images?.length || input.files?.length || history.some((e,i)=>
+            e.rejected || e.item.agentMessage!==undefined || e.item.name==="agent_message" ||
+            !Number.isSafeInteger(e.seqStart) || !Number.isSafeInteger(e.seqEnd) ||
+            e.seqStart>e.seqEnd || (i && e.seqStart!==history[i-1].seqEnd+1))) throw Error();
+    }
     const seats=pool.agents.filter(a=>a.agentId===id), seat=seats[0];
     const members=pool.accounts.filter(a=>a.family===family);
     const current=members.find(a=>a.id===seat?.accountId);
@@ -1061,10 +1073,15 @@ try {
                      typeof a.limitedUntil!=="string" || !(Date.parse(a.limitedUntil)>time))) throw Error();
     reset=Math.min(...members.map(a=>Date.parse(a.limitedUntil)));
     if (operation.target && !destination && operation.target.provider!=="opencode") throw Error();
+    if (probing && destination===family) throw Error();
     // Only a digest leaves this process. A change before effect invalidates
     // the plan, even if every account is still limited.
     evidence.pool=hash(JSON.stringify([id,family,seat.accountId,operation.pool,
       members.map(a=>[a.id,a.limitedUntil]).sort()]));
+  }
+  if (probing) {
+    evidence.sourcePool=evidence.pool;
+    evidence.poolReset=reset;
   }
   if (["plan","switch"].includes(operation?.step) && operation.target?.provider==="opencode") {
     // ZeroSub owns the source pool only. OpenCode v2 has a separate
@@ -1386,6 +1403,26 @@ def session(
     else:
         evidence = _native(attempt, dict(step="pool", pool=pool, priorInput=input_id))
         guidance._sha(evidence.get("pool"))
+    return _checked_session(place, attempt, status, last, input_id, evidence)
+
+
+def readiness_pool(place, attempt, status, rows, target):
+    """Read a terminal ZeroSub decision for an exact work-free probe."""
+    first, last, terminal = rows
+    request = dict(step="pool", priorInput=first["messageId"], pool=pool_hash(terminal),
+                   readiness=hashlib.sha256(first["text"].encode()).hexdigest())
+    if target is not None:
+        request["target"] = {"provider": target}
+    evidence = _native(attempt, request)
+    identity = _checked_session(place, attempt, status, last, first["messageId"], evidence)
+    reset = evidence.get("poolReset")
+    if type(reset) is not int or reset <= time.time() * 1000:
+        raise ValueError("Account pool decision expired.")
+    return dict(proof=guidance._hash([identity, guidance._sha(evidence.get("sourcePool"))]),
+                reset=reset)
+
+
+def _checked_session(place, attempt, status, last, input_id, evidence):
     expected_error = None
     if status == "error":
         error = guidance._text(last.get("text")).removeprefix("[System Error] ")

@@ -160,7 +160,15 @@ on Claude or an account in a multi-account
 domain holds the placement. A refusal from one login cannot prove that
 its pool is exhausted. This also applies to single aliases explicitly
 managed by ZeroSub. Wait for the pool owner and reconcile the existing
-seat. The terminal pool check below applies only after task admission.
+seat. For an originally supervised probe with the ZeroSub switch
+binding, wait briefly on the same seat. A terminal owner decision must
+prove that every account in that family is exhausted and no work was
+accepted. Verify the original probe, queue, session, plugin receipt and
+live pool before placing a successor and again before sending work.
+A changed owner decision, late activity or reset blocks the effect.
+Exclude the whole exhausted family. Never switch a reused seat on a
+new probe or retrofit authority to an earlier assignment.
+
 Exclude failed accounts for this goal when advancing. For a work-free
 insufficient-balance refusal, a trusted project collector can restore
 one singleton route to the ordinary fleet order. The original observation
@@ -168,7 +176,13 @@ must identify the same project, policy, host, account, provider, model,
 pool, source, currency and reserve. Require a verified increase first
 observed after the refusal, linked to its original generation, and a
 current reading no older than 60 seconds. Each increase permits at most
-one new readiness attempt. Recheck every refused seat, the original
+one new readiness attempt. Across several observed increases, the collector
+can retain an earlier proven generation while the original goal still owns
+a pending slot. The ledger may only prune this history. A failed probe
+withdraws positive authority. Keep the last reading for comparison only
+until the same trusted collector verifies a new increase. A different
+scope or a manual or reactive change cannot inherit previous authority.
+Recheck every refused seat, the original
 checkout, permissions and active holds before placement and delivery.
 Preserve explicit exclusions and all previous attempts. A catalog change,
 elapsed time or a fresh reading of the same balance cannot release a

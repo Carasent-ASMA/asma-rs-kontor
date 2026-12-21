@@ -610,6 +610,40 @@ class NativeHandoff(unittest.TestCase):
 
         session, seq = read()
         if pooled:
+            def probe(target):
+                return d.continuation.readiness_pool(
+                    place, attempt, "error", [entry["item"] for entry in rows], target
+                )
+
+            with patch.dict(page, hasOlder=False, hasNewer=False):
+                save()
+                stamp = probe(None)
+                self.assertEqual(len(stamp["proof"]), 64)
+                self.assertEqual(stamp["reset"], 4_102_444_799_000)
+                self.assertEqual(probe("claude"), stamp)
+                self.assertEqual(probe("opencode"), stamp)
+                for bad in ("other", "codex"):
+                    with self.assertRaises(ValueError):
+                        probe(bad)
+                for source, change in (
+                    (page, dict(hasOlder=True)),
+                    (page, dict(entries=[rows[0], *rows])),
+                    (rows[0], dict(rejected=True)),
+                    (rows[0]["item"], dict(images=["file"])),
+                    (rows[1], dict(seqEnd=5)),
+                    (rows[2], dict(turnId="stray")),
+                    (members[0], dict(status="ready")),
+                    (seat, dict(waiting="pending")),
+                    (destination, dict(ceilingHit=True)),
+                    (data, dict(continued=True)),
+                ):
+                    with patch.dict(source, **change), self.assertRaises(ValueError):
+                        save()
+                        probe("claude")
+                save(["pending"])
+                with self.assertRaises(ValueError):
+                    probe("claude")
+                self.assertFalse((cli / "switch-calls").exists())
             with patch.dict(
                 data, detail="Or continue on Claude in a new agent from the account button."
             ):

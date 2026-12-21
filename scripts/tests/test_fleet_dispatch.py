@@ -777,7 +777,11 @@ class RecoveredBalance(unittest.TestCase):
 
     def increase(self):
         now = datetime.now(timezone.utc).isoformat()
+        older = []
+        if self.proof and self.proof.get("previous_generation"):
+            older = self.proof.get("ancestors", "").splitlines() + [self.proof["previous_generation"]]
         self.proof = dict(
+            **({"ancestors": "\n".join(older)} if older else {}),
             project="TEST",
             account="one",
             provider="family",
@@ -989,6 +993,7 @@ class RecoveredBalance(unittest.TestCase):
             self.deliver()
         self.assertEqual((len(self.agents), self.sends), (2, []))
         self.hold = False
+        self.increase()
         self.increase()
         result = self.deliver()
         self.assertEqual(result["status"], "accepted")
@@ -1209,6 +1214,53 @@ class RecoveredBalance(unittest.TestCase):
         self.assertEqual(d._read_state(self.project, GOAL)["attempts"], [old])
         self.assertEqual(len(self.agents), 1)
         self.assertFalse(self.sends)
+
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual((len(self.agents), self.sends), (2, [PROMPT]))
+
+    def test_multiple_verified_increases_restore_only_one_attempt(self):
+        self.first()
+        self.increase()
+        self.increase()
+        self.increase()
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual((len(self.agents), self.sends), (2, [PROMPT]))
+
+    def test_second_refusal_needs_its_own_uplift_and_rejects_replay(self):
+        self.first()
+        self.refuse_again = True
+        self.increase()
+        self.increase()
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.refuse_again = False
+        replay = self.proof.copy()
+        self.increase()
+        self.increase()
+        current = self.proof
+        self.proof = replay
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.assertEqual((len(self.agents), self.sends), (2, []))
+        self.proof = current
+        receipt = self.deliver()
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertTrue(all("ancestors" not in seat["capacity_pin"] for seat in receipt["attempts"]))
+        self.assertEqual(self.deliver(), receipt)
+        self.assertEqual((len(self.agents), self.sends), (3, [PROMPT]))
+
+    def test_newer_unrelated_or_invalid_lineage_cannot_reopen_a_refusal(self):
+        self.first()
+        self.increase()
+        self.increase()
+        for lineage in (uuid.uuid4().hex, self.proof["previous_generation"],
+                        self.proof["generation"], "bad", self.proof["ancestors"] + "\n"):
+            with self.subTest(lineage=lineage), patch.dict(self.proof, ancestors=lineage), \
+                    self.assertRaisesRegex(ValueError, "No route"):
+                self.deliver()
+        self.assertEqual((len(self.agents), self.sends), (1, []))
 
     def test_lost_slot_refuses_new_placement(self):
         self.first()
@@ -2569,6 +2621,69 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.assertEqual(self.scan()[0]["status"], "reply_observed")
         self.assertEqual(self.calls.count("switch"), 1)
         self.assertEqual(self.sends, [PROMPT])
+
+    def _ready_pool(self):
+        self.enable_pool()
+        self.prepare_config()
+        self.refusal = "[System Error] Quota exceeded"
+        with patch.object(d, "_inspect", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.deliver(supervise=True)
+        self.a = self.agents[0]
+        self.terminal()
+        self.exhaustion = {"proof": DIGEST, "reset": 4_102_444_800_000}
+
+    def test_expiry_before_effect_revokes_the_exhaustion_proof(self):
+        self._ready_pool()
+        expired = dict(self.exhaustion, reset=1)
+        with patch.object(d.continuation, "readiness_pool", return_value=expired), \
+                self.assertRaisesRegex(ValueError, "decision expired"):
+            self.deliver(supervise=True)
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+    def test_exhausted_work_free_probe_moves_once_after_caller_loss(self):
+        self._ready_pool()
+        with patch.object(d.continuation, "readiness_pool", return_value=self.exhaustion) as pool, \
+                patch.object(d.direct, "resolve_direct", wraps=self.resolve) as resolve:
+            self.assertEqual(self.deliver(supervise=True)["status"], "accepted")
+            self.assertEqual([call.args[-1] for call in pool.call_args_list], [None, "claude", "claude"])
+            self.assertEqual(resolve.call_args.kwargs["unavailable_accounts"], ("one", "same-provider"))
+            self.assertEqual(self.deliver(supervise=True)["status"], "accepted")
+        self.assertEqual(len(self.agents), 2)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_late_account_decision_rechecks_the_original_seat_before_placement(self):
+        self._ready_pool()
+        item = self.a["rows"].pop()
+        with patch.object(d, "_SWITCH_READBACK_SECONDS", 5), \
+                patch.object(d.time, "sleep", side_effect=lambda _: self.a["rows"].append(item)), \
+                patch.object(d.continuation, "readiness_pool", side_effect=[self.exhaustion, {}]), \
+                self.assertRaisesRegex(ValueError, "Prior refusal"):
+            self.deliver(supervise=True)
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+    def test_changed_source_at_send_cannot_create_a_duplicate_or_lose_the_ready_seat(self):
+        self._ready_pool()
+        with patch.object(d.continuation, "readiness_pool", side_effect=[self.exhaustion, self.exhaustion, {}]), \
+                self.assertRaisesRegex(ValueError, "Prior refusal"):
+            self.deliver(supervise=True)
+        self.assertEqual(len(self.agents), 2)
+        self.assertFalse(self.sends)
+        with patch.object(d.continuation, "readiness_pool", return_value=self.exhaustion):
+            self.assertEqual(self.deliver(supervise=True)["status"], "accepted")
+        self.assertEqual(len(self.agents), 2)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_no_pool_transfer_after_unknown_activity_or_without_original_authority(self):
+        self._ready_pool()
+        with self.assertRaises(ValueError):
+            self.deliver()
+        self.a["rows"].insert(1, {"type": "tool_call"})
+        with self.assertRaises(ValueError):
+            self.deliver(supervise=True)
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
 
     def test_managed_single_alias_cannot_skip_pool_at_readiness_or_on_restart(self):
         self.enable_pool()
