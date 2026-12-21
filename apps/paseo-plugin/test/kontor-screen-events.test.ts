@@ -1254,6 +1254,15 @@ it("supplies capacity reads and session navigation only for the live host direct
 });
 
 describe("Kontor project picker server selection", () => {
+  it("preserves the sidebar choice when the normal Kontor entry opens Overview", () => {
+    selectSessionServer("other");
+    try {
+      const screen = mount(false, undefined, { hostId: "main", params: { tab: "Overview", at: "1" } });
+      screen.commit(); screen.render();
+      expect(screen.elements().some(node => node.props.serverId === "other")).toBe(true);
+    } finally { selectSessionServer(undefined); }
+  });
+
   it.each(["overview", "view", "switch", "Plan"])("honors a local %s request during remote browsing", kind => {
     const hostId = "local-" + kind;
     const screen = mount(true, { tab: "Sessions" }, { hostId });

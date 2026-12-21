@@ -150,9 +150,10 @@ function HostScreen(props: PluginScreenProps) {
   useEffect(() => {
     if (bareEntry || props.params.tab === "Overview") showOverview();
   }, [host.id, bareEntry, props.params.tab, props.params.at]);
-  // Explicit requests target this installation. A normal render or stale handoff must not undo a server choice.
+  // Paseo opens Kontor with tab=Overview. Keep the sidebar selection on that normal entry.
+  // A plan, switch sheet or accepted handoff explicitly requests this installation.
   useEffect(() => {
-    if (remote && (props.params.tab === "Overview" || props.params.tab === "Plan" || props.params.sheet === SWITCH_SHEET)) {
+    if (remote && (props.params.tab === "Plan" || props.params.sheet === SWITCH_SHEET)) {
       selectSessionServer(host.id);
     }
   }, [host.id, props.params.tab, props.params.sourceId, props.params.agentId, props.params.sheet, props.params.at]);
