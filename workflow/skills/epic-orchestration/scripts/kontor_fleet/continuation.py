@@ -275,7 +275,18 @@ if (!instance?.serverId || !/^(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost):\d+$/.test
 const owner = instance.ownerEndpoint;
 if (owner != null ? (typeof owner!=="string" || !isAbsolute(owner))
                   : typeof daemonFiles.readLocalCredentialForTarget!=="function") throw Error();
+// A transport close can carry the same reason text as the SDK's timer.
+let observing = operation === null, timedOut = false;
 const client = createHostClient(owner ?? instance.listen, {
+  trace:{
+    isEnabled:()=>observing,
+    beginSection(name, state) {
+      if (name === "paseo.connection.state")
+        timedOut = state?.to === "disconnected" && state.event === "CONNECT_TIMEOUT" &&
+                   state.reasonCode === "connect_timeout";
+    },
+    endSection() {}
+  },
   clientId:"kontor-direct-observe", clientType:"cli", connectTimeoutMs:5000,
   reconnect:{enabled:false},
   ...(owner == null ? {
@@ -283,7 +294,20 @@ const client = createHostClient(owner ?? instance.listen, {
   } : {})
 });
 try {
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (error) {
+    // Only a passive session read may retry a timed-out handshake. Reuse the
+    // same endpoint and the original read budget. Never repeat an operation.
+    if (!observing || !timedOut || client.helloRejection !== null ||
+        client.getConnectionState().status !== "disconnected") throw error;
+    observing = false;
+    const current = await readDaemonInstance(home);
+    if (!current || !isSameDaemonInstance(instance, current) ||
+        current.ownerEndpoint !== owner || current.listen !== instance.listen) throw error;
+    await client.connect();
+  }
+  observing = false;
   if (client.getLastServerInfoMessage()?.serverId !== instance.serverId) throw Error();
   const hash = s => createHash("sha256").update(s).digest("hex");
   // The CLI and SDK may present equivalent plugin fields in different orders.

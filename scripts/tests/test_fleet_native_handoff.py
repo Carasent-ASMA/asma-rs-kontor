@@ -350,6 +350,60 @@ class NativeResume(unittest.TestCase):
         self.assertTrue(self.reserved.exists())
         self.assertFalse(self.requests.exists())
 
+    def test_timeout_reconnects_only_for_an_unissued_read_on_the_same_host(self):
+        modules = self.cli / "node_modules/@getpaseo"
+        daemon = modules / "server/fixture.js"
+        (modules / "client/fixture.js").write_text(CLIENT.replace(
+            "connect:async()=>{},",
+            """
+  helloRejection:load().reject ? {reason:"denied"} : null,
+  getConnectionState:()=>({status:"disconnected",reason:"Connection timed out"}),
+  connect:async()=>{
+    fs.appendFileSync("connects", ".");
+    if (load().always || fs.readFileSync("connects","utf8")===".") {
+      const trace=arguments[1]?.trace;
+      if (!load().noTrace && trace?.isEnabled())
+        trace.beginSection("paseo.connection.state",{
+          to:"disconnected",event:load().event??"CONNECT_TIMEOUT",reasonCode:"connect_timeout"
+        });
+      throw Error(load().problem??"Connection timed out");
+    }
+  },""",
+        ))
+        calls = self.cli / "connects"
+        native = d.continuation
+        ready = dict(self.attempt, ready_id="original")
+        for scenario, changes, count in [
+            ("restored", {}, 2),
+            ("timeout twice", {"always": True}, 2),
+            ("rejected", {"reject": True}, 1),
+            ("other error", {"problem": "denied", "event": "TRANSPORT_ERROR"}, 1),
+            ("close with timeout text", {"event": "TRANSPORT_CLOSE"}, 1),
+            ("unknown cause", {"noTrace": True}, 1),
+            ("replaced", {}, 1),
+            ("send", {}, 1),
+        ]:
+            with self.subTest(scenario=scenario):
+                calls.unlink(missing_ok=True)
+                daemon.write_text(FILES.replace(
+                    "isSameDaemonInstance=()=>true",
+                    "isSameDaemonInstance=()=>" + json.dumps(scenario != "replaced"),
+                ))
+                if scenario == "send":
+                    with self.assertRaises(ValueError):
+                        self.call(self.reserve)
+                else:
+                    (self.cli / "page.json").write_text(json.dumps({**self.host, **changes}))
+                    with patch.object(native, "snapshot", return_value=("checkout", d._sha(""))):
+                        receipt = native.enroll(self.place, ready, self.rows[-1]["item"])
+                    if scenario == "restored":
+                        self.assertEqual((receipt["session"], receipt["seq"]), (self.session, 2))
+                    else:
+                        self.assertIsNone(receipt)
+                self.assertEqual(calls.read_text(), "." * count)
+                self.assertFalse(self.reserved.exists())
+                self.assertFalse(self.requests.exists())
+
     def test_owner_socket_without_legacy_export_never_falls_back(self):
         modules = self.cli / "node_modules/@getpaseo"
         daemon = modules / "server/fixture.js"
