@@ -2239,8 +2239,11 @@ def _dispatch(
         confirm_hold = check_hold(route)
         if current.get("restored"):
             proof = balance(route)
+            # A generation change before placement cancels that proposal.
+            # Only the existing verified ready seat can keep its reservation.
+            sufficient = _reserved_capacity if ready else _same_capacity
             require(
-                _reserved_capacity(current["capacity_pin"], proof),
+                sufficient(current["capacity_pin"], proof),
                 "Capacity evidence changed.",
             )
         if ready:
@@ -2482,11 +2485,9 @@ def _dispatch(
             if (account in unavailable or refusal["provider"] in outages
                     or not refusal.get("refused_at")):
                 continue
-            fresh_pin = optional_balance(refusal)
-            retained = (
-                not placing and attempt.get("restored") and account == attempt["account"]
-                and _reserved_capacity(attempt["capacity_pin"], fresh_pin)
-            )
+            reserved = not placing and attempt.get("restored") and account == attempt["account"]
+            fresh_pin = balance(refusal) if reserved else optional_balance(refusal)
+            retained = reserved and _reserved_capacity(attempt["capacity_pin"], fresh_pin)
             if retained or _uplift(refusal, fresh_pin, prior):
                 reopened[account] = (refusal["provider"], refusal["model"], fresh_pin)
         blocked = tuple(k for k in failed if k not in reopened)
