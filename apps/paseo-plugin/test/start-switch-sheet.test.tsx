@@ -1379,6 +1379,120 @@ describe("Start or switch sheet", () => {
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
+  describe("options recovery", () => {
+    const lost = new Error("No response to plugin.rpc.invoke.request after 60000ms");
+
+    it("retries the mobile sidebar read on the selected folder and opens only the requested form", async () => {
+      model.platform = "ios";
+      const folder = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+      const projectId = folder.id + ":" + "c".repeat(64);
+      model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: {
+        hostId: "host-a", selected: folder.id, projects: [folder], roots: [], ignored: [] } };
+      const read = model.rpc["sessions.create-options"]!;
+      read.mockRejectedValueOnce(lost).mockResolvedValueOnce({ ...OPTIONS, catalogProjectId: projectId,
+        desks: [{ ...OPTIONS.desks[0], kind: "other", projectId, cwd: folder.path }] });
+      const s = sheet({ sidebar: true, compact: true });
+      await settle(); s.render();
+      expect(read.mock.calls).toEqual([[{ projectId: folder.id }], [{ projectId: folder.id }]]);
+      expect(byTestId(s.tree, "kontor-switch-new-chat")?.props.disabled).toBe(false);
+      choose(s, "kontor-switch-new-lead");
+      expect(s.tree.find(n => n.type === NewLsaForm)?.props).toMatchObject({ quickChat: false, options: { status: "ready" } });
+      expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    });
+
+    it("bounds a hung read, ignores its late reply and keeps a pending creation authoritative", async () => {
+      vi.useFakeTimers();
+      try {
+        let late!: (options: CreateOptions) => void;
+        const read = model.rpc["sessions.create-options"]!;
+        read.mockReturnValueOnce(new Promise<CreateOptions>(resolve => { late = resolve; }))
+          .mockResolvedValueOnce({ ...OPTIONS, pending: outcome("unknown") });
+        const s = sheet({ sidebar: true });
+        await vi.advanceTimersByTimeAsync(19_999); s.render();
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(true);
+        await vi.advanceTimersByTimeAsync(1); s.render();
+        expect(read).toHaveBeenCalledTimes(2);
+        late(OPTIONS);
+        await vi.advanceTimersByTimeAsync(60_000); s.render();
+        expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.accessibilityLabel).toBe("Check pending session creation");
+        expect(byTestId(s.tree, "kontor-switch-new-chat")).toBeUndefined();
+        expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("stops after two unanswered reads and allows an explicit refresh without a folder", async () => {
+      vi.useFakeTimers();
+      try {
+        const read = model.rpc["sessions.create-options"]!;
+        read.mockReturnValueOnce(new Promise(() => {})).mockReturnValueOnce(new Promise(() => {}));
+        const s = sheet({ sidebar: true });
+        await vi.advanceTimersByTimeAsync(75_000); s.render();
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(true);
+        expect(text(s.tree)).toContain("did not answer");
+        press(action(s.tree, "Refresh options")); s.render();
+        await vi.advanceTimersByTimeAsync(0); s.render();
+        expect(read).toHaveBeenCalledTimes(3);
+        expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(false);
+        expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("retries only the fallback desk and never changes an explicit selection on recovery", async () => {
+      const read = model.rpc["sessions.create-options"]!;
+      read.mockResolvedValueOnce({ ...OPTIONS, catalogProjectId: null }).mockRejectedValueOnce(lost);
+      const s = sheet({ initialScope: { workspaceId: "wks-opening" } });
+      await settle(); s.render();
+      expect(read.mock.calls).toEqual([[{ workspaceId: "wks-opening" }], [{ projectId: "prj-adam" }], [{ projectId: "prj-adam" }]]);
+      expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(false);
+      expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    });
+
+    it("keeps creation disabled when the retry returns another folder", async () => {
+      const folder = { id: "folder:" + "a".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+      model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: {
+        hostId: "host-a", selected: folder.id, projects: [folder], roots: [], ignored: [] } };
+      const read = model.rpc["sessions.create-options"]!;
+      read.mockRejectedValueOnce(lost);
+      const s = sheet({ sidebar: true });
+      await settle(); s.render();
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(text(s.tree)).toContain("selected folder did not match");
+      expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(true);
+      expect(action(s.tree, "Refresh project")).toBeDefined();
+      expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
+    });
+
+    it("cancels a stalled read on disconnect and reads afresh when the host returns", async () => {
+      vi.useFakeTimers();
+      try {
+        const read = model.rpc["sessions.create-options"]!;
+        read.mockReturnValueOnce(new Promise(() => {}));
+        const s = sheet({ sidebar: true });
+        s.props.hostStatus = "offline"; s.render();
+        await vi.advanceTimersByTimeAsync(45_000); s.render();
+        expect(read).toHaveBeenCalledTimes(1);
+        expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(true);
+        s.props.hostStatus = "online"; s.render();
+        await vi.advanceTimersByTimeAsync(0); s.render();
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(byTestId(s.tree, "kontor-switch-new-lead")?.props.disabled).toBe(false);
+      } finally { model.unmount(); vi.useRealTimers(); }
+    });
+
+    it("does not retry a timeout after the sidebar unmounts", async () => {
+      let reject!: (error: Error) => void;
+      const read = model.rpc["sessions.create-options"]!;
+      read.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+      sheet({ sidebar: true });
+      model.unmount();
+      reject(lost);
+      await settle();
+      expect(read).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("shows New chat immediately without letting a slow options read start a session", async () => {
     let finish!: (value: CreateOptions) => void;
     model.rpc["sessions.create-options"] = vi.fn(() => new Promise<CreateOptions>(resolve => { finish = resolve; }));

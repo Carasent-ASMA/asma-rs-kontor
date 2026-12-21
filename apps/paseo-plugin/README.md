@@ -1123,6 +1123,11 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   Kontor session…** and the chat's composer pill open one switcher: **Start or
   switch session** for **This host**. When creation is enabled, **+ New chat**
   starts a conversation and the arrow beside it opens **New lead** for custom setup.
+  Both controls wait for the host to confirm the current options. If the host
+  times out or gives no answer within 20 seconds, Kontor retries that read once
+  for the same selection. If it still fails, use **Refresh project** or, when
+  no folder is selected, **Refresh options**. This never repeats a request to
+  create a session.
 - **States filter in place.** The strip under the heading has **Last visited**,
   **Last activity**, **Running**, **Questions** and **Errors**, each an icon over
   its count, then **More** and **Kontor** (Building2). Hold or hover a state for
