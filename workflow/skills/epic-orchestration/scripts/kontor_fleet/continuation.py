@@ -1823,7 +1823,6 @@ def switch_admission(record, admission):
 def native_switch(attempt, place, title, record, step, *, reserve=None):
     """Plan and prove the native handoff from the same pinned source history."""
     operation = switch_request(attempt, place, title, record, step)
-    switch = record["switch"]
     pool = operation["pool"]
     if reserve is not None:
         if step != "switch":
