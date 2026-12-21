@@ -38,7 +38,7 @@ const DENIED: Failure = (
 );
 const UNCERTAIN: Failure = (
     ApiErrorCode::Unavailable,
-    "Unconfirmed Teams operation. Check the original result in Teams before any new request",
+    "Unconfirmed Teams operation. Check Teams or local connection and selected chats before any new request",
 );
 
 fn digest(data: &[u8]) -> String {
@@ -89,6 +89,7 @@ pub(super) struct Teams {
     root: PathBuf,
     realm: RealmId,
     serial: tokio::sync::Mutex<()>,
+    keychain: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Teams {
@@ -97,6 +98,7 @@ impl Teams {
             root: root.into(),
             realm,
             serial: tokio::sync::Mutex::new(()),
+            keychain: Default::default(),
         }
     }
 
@@ -109,54 +111,70 @@ impl Teams {
         ))
     }
 
+    // An OS prompt can outlive its caller. Keep the exclusion guard in the
+    // blocking task until the OS actually returns, even after cancellation.
+    async fn with_keychain<T: Send + 'static>(
+        &self,
+        failure: Failure,
+        work: impl FnOnce(keyring::Entry) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let service = self.service()?;
+        let guard = self
+            .keychain
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| KEYCHAIN)?;
+        let task = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let entry = keyring::Entry::new(&service, "connection").map_err(|_| KEYCHAIN)?;
+            work(entry)
+        });
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .map_err(|_| failure)?
+            .map_err(|_| failure)?
+    }
+
     // Use the in-process OS API: do not grant a generic shell utility access.
     async fn load(&self) -> Result<Option<Account>> {
-        let service = self.service()?;
-        tokio::task::spawn_blocking(move || {
-            let entry = keyring::Entry::new(&service, "connection").map_err(|_| KEYCHAIN)?;
-            match entry.get_secret() {
-                Ok(raw) => serde_json::from_slice(&Zeroizing::new(raw))
-                    .map(Some)
-                    .map_err(|_| KEYCHAIN),
-                Err(keyring::Error::NoEntry) => Ok(None),
-                Err(_) => Err(KEYCHAIN),
-            }
+        self.with_keychain(KEYCHAIN, |entry| match entry.get_secret() {
+            Ok(raw) => serde_json::from_slice(&Zeroizing::new(raw))
+                .map(Some)
+                .map_err(|_| KEYCHAIN),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(KEYCHAIN),
         })
         .await
-        .map_err(|_| KEYCHAIN)?
     }
 
     async fn save(&self, account: Option<&Account>) -> Result<()> {
-        let service = self.service()?;
         let data = account
             .map(serde_json::to_vec)
             .transpose()
             .map_err(|_| KEYCHAIN)?
             .map(Zeroizing::new);
-        tokio::task::spawn_blocking(move || {
-            let entry = keyring::Entry::new(&service, "connection").map_err(|_| KEYCHAIN)?;
+        self.with_keychain(UNCERTAIN, move |entry| {
             match data {
                 Some(bytes) => {
-                    entry.set_secret(&bytes).map_err(|_| KEYCHAIN)?;
-                    let check = Zeroizing::new(entry.get_secret().map_err(|_| KEYCHAIN)?);
+                    entry.set_secret(&bytes).map_err(|_| UNCERTAIN)?;
+                    let check = Zeroizing::new(entry.get_secret().map_err(|_| UNCERTAIN)?);
                     if *check != *bytes {
-                        return Err(KEYCHAIN);
+                        return Err(UNCERTAIN);
                     }
                 }
                 None => {
                     match entry.delete_credential() {
                         Ok(()) | Err(keyring::Error::NoEntry) => (),
-                        Err(_) => return Err(KEYCHAIN),
+                        Err(_) => return Err(UNCERTAIN),
                     }
                     if !matches!(entry.get_secret(), Err(keyring::Error::NoEntry)) {
-                        return Err(KEYCHAIN);
+                        return Err(UNCERTAIN);
                     }
                 }
             }
             Ok(())
         })
         .await
-        .map_err(|_| KEYCHAIN)?
     }
 
     async fn run(&self, op: Operation) -> Result<Value> {
@@ -242,17 +260,58 @@ impl Teams {
             Operation::Read(chat) => graph.read(account.resolve(&chat)?).await,
             Operation::Send(body) => {
                 let id = account.resolve(&body.chat)?;
-                let destination = graph.destination(id).await?;
-                confirm(&format!(
-                    "Send once as the connected Teams user?\n{}\n\nMessage (plain text):\n{}",
-                    destination, body.message
-                ))
-                .await?;
-                graph.send(id, &body.message).await
+                send_once(&graph, id, &body.message, confirm).await
             }
             _ => Err(INVALID),
         }
     }
+    async fn execute_with(
+        &self,
+        op: Operation,
+        key: Option<&str>,
+        perform: impl AsyncFnOnce(Operation) -> Result<Value>,
+    ) -> Result<Value> {
+        // One realm lock across refresh, revocation, confirmation and dispatch.
+        let _guard = self.serial.try_lock().map_err(|_| {
+            (
+                ApiErrorCode::Unavailable,
+                "Teams busy. Retry later and keep the original key for writes",
+            )
+        })?;
+        let write = matches!(
+            op,
+            Operation::Connect(_)
+                | Operation::Select(_)
+                | Operation::Remove(_)
+                | Operation::Disconnect
+                | Operation::Send(_)
+        );
+        if !write {
+            return perform(op).await;
+        }
+        let receipt = match receipt::Receipt::begin(&self.root, key.ok_or(INVALID)?, &op)? {
+            receipt::Begin::Replay(value) => return Ok(value),
+            receipt::Begin::Fresh(receipt) => receipt,
+        };
+        let result = perform(op).await;
+        receipt.finish(&result)?;
+        result
+    }
+}
+
+async fn send_once(
+    graph: &graph::Graph<'_>,
+    id: &str,
+    message: &str,
+    approve: impl AsyncFnOnce(&str) -> Result<()>,
+) -> Result<Value> {
+    let destination = graph.destination(id).await?;
+    approve(&format!(
+        "Send once as the connected Teams user?\n{}\n\nMessage (plain text):\n{}",
+        destination, message
+    ))
+    .await?;
+    graph.send(id, message).await
 }
 
 fn validate_message(text: &str) -> Result<()> {
@@ -278,25 +337,30 @@ const text=ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data,$.NSUTF8String
 const answer=app.displayDialog(text,{withTitle:'Kontor · Microsoft Teams',buttons:['Cancel','Approve once'],defaultButton:'Cancel',cancelButton:'Cancel',givingUpAfter:90})
 if(answer.gaveUp || answer.buttonReturned!=='Approve once') throw Error('refused')
 "#;
-    let mut child = tokio::process::Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", SCRIPT])
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| DENIED)?;
-    let mut input = child.stdin.take().ok_or(DENIED)?;
-    input.write_all(body.as_bytes()).await.map_err(|_| DENIED)?;
-    drop(input);
-    let status = tokio::time::timeout(Duration::from_secs(100), child.wait())
-        .await
-        .map_err(|_| DENIED)?
-        .map_err(|_| DENIED)?;
-    if !status.success() {
-        return Err(DENIED);
-    }
-    Ok(())
+    run_script(SCRIPT, body, Duration::from_secs(100)).await
+}
+
+async fn run_script(script: &'static str, body: &str, limit: Duration) -> Result<()> {
+    tokio::time::timeout(limit, async {
+        let mut child = tokio::process::Command::new("/usr/bin/osascript")
+            .args(["-l", "JavaScript", "-e", script])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| DENIED)?;
+        let mut input = child.stdin.take().ok_or(DENIED)?;
+        input.write_all(body.as_bytes()).await.map_err(|_| DENIED)?;
+        drop(input);
+        let status = child.wait().await.map_err(|_| DENIED)?;
+        if !status.success() {
+            return Err(DENIED);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| DENIED)?
 }
 
 #[async_trait::async_trait]
@@ -308,31 +372,7 @@ impl Connector for Teams {
                 "Microsoft Teams currently requires macOS",
             ));
         }
-        // One realm lock across refresh, revocation, confirmation and dispatch.
-        let _guard = self.serial.try_lock().map_err(|_| {
-            (
-                ApiErrorCode::Unavailable,
-                "Teams busy, retry with the same key",
-            )
-        })?;
-        let write = matches!(
-            op,
-            Operation::Connect(_)
-                | Operation::Select(_)
-                | Operation::Remove(_)
-                | Operation::Disconnect
-                | Operation::Send(_)
-        );
-        if !write {
-            return self.run(op).await;
-        }
-        let receipt = match receipt::Receipt::begin(&self.root, key.ok_or(INVALID)?, &op)? {
-            receipt::Begin::Replay(value) => return Ok(value),
-            receipt::Begin::Fresh(receipt) => receipt,
-        };
-        let result = self.run(op).await;
-        receipt.finish(&result)?;
-        result
+        self.execute_with(op, key, |op| self.run(op)).await
     }
 }
 
@@ -347,6 +387,85 @@ mod tests {
             selected: BTreeMap::new(),
         }
     }
+    #[tokio::test]
+    async fn msteams_intent_precedes_confirmation_and_replays_no_external_effect() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let teams = Teams::new(dir.path(), RealmId::generate());
+        let mock = MockServer::start().await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap();
+        let graph = graph::Graph {
+            http: &http,
+            access: SecretString::from("synthetic"),
+            mock: Some(&mock),
+        };
+        for (route, body) in [
+            (
+                "/v1.0/chats/demo",
+                json!({"chatType":"oneOnOne","id":"demo"}),
+            ),
+            (
+                "/v1.0/chats/demo/members",
+                json!({"value":[{"displayName":"Test recipient"}]}),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(route))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(2)
+                .mount(&mock)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/v1.0/chats/demo/messages"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let op = || {
+            Operation::Send(kontor_api::msteams::SendMessage {
+                chat: "selected".into(),
+                message: "message text".into(),
+            })
+        };
+        for (key, decision) in [("decline", Err(DENIED)), ("approve", Ok(()))] {
+            let first = teams
+                .execute_with(op(), Some(key), async |_: Operation| {
+                    send_once(&graph, "demo", "message text", async |prompt: &str| {
+                        assert!(
+                            prompt.contains("Test recipient") && prompt.ends_with("message text")
+                        );
+                        assert!(matches!(
+                            receipt::Receipt::begin(dir.path(), key, &op()),
+                            Err(UNCERTAIN)
+                        ));
+                        decision
+                    })
+                    .await
+                })
+                .await;
+            let replay = teams
+                .execute_with(op(), Some(key), async |_: Operation| {
+                    panic!("replayed effect")
+                })
+                .await;
+            if decision.is_ok() {
+                assert_eq!(first, Err(UNCERTAIN));
+                assert_eq!(replay, Err(UNCERTAIN));
+            } else {
+                assert_eq!(first, Err(DENIED));
+                assert!(matches!(replay, Err((ApiErrorCode::Forbidden, _))));
+            }
+        }
+    }
+
     #[test]
     fn msteams_revocation_and_account_change_fence_old_handles() {
         let mut first = empty();
@@ -362,7 +481,23 @@ mod tests {
     }
     #[test]
     fn msteams_rejects_misleading_or_oversized_confirmation() {
-        for text in ["", "   ", "abc\u{202e}def", "hi\0", &"x".repeat(601)] {
+        for text in [
+            "",
+            "   ",
+            "abc\u{202e}def",
+            "hi\0",
+            "hello\u{e0041}",
+            "a\u{e0100}",
+            "a\u{fe0f}",
+            "x\u{ad}",
+            "x\u{034f}",
+            "x\u{3164}",
+            "x\u{2061}",
+            "x\u{180e}",
+            "x\u{0600}",
+            "x\u{2800}",
+            &"x".repeat(601),
+        ] {
             assert_eq!(validate_message(text), Err(INVALID));
         }
         assert!(validate_message("First line\nSecond line").is_ok());

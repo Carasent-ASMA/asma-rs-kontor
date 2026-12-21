@@ -1414,7 +1414,9 @@ kontor --state-root "$ROOT" --tier operator msteams-chats
 kontor --state-root "$ROOT" --tier operator msteams-read --chat "$HANDLE"
 ```
 
-Discovery lists up to 50 recent conversations. Selection requires local
+Discovery lists up to 50 recent conversations. Use the trusted local CLI
+for setup. Running discovery through an admin client can disclose topics and
+participant names for unselected chats to that client. Selection requires local
 confirmation. Check the exact chat ID in Teams, especially for similar
 names. A member sample may be incomplete and group membership can change.
 The list of selected chats shows labels captured at selection. Use the
@@ -1426,7 +1428,9 @@ with the content type and a truncation indicator. Attachments are omitted.
 
 Draft a reply locally. To propose a send through the CLI, provide plain UTF-8
 text on standard input and review the final dialog on the Mac. Keep it within
-600 bytes and eight lines. The dialog defaults to cancellation and expires.
+600 bytes and eight lines. Use ordinary spaces and line feeds. Kontor rejects
+invisible formatting, tag characters, variation selectors and some joined emoji.
+The dialog defaults to cancellation and expires.
 The MCP equivalent accepts the text directly. Clients cannot pass an approval
 flag. Each approval covers the displayed text and destination once.
 
@@ -1439,8 +1443,10 @@ The connector disables HTTP retries and redirects. It journals a single-use
 intent before dispatch in `msteams-receipts.sqlite3` under the realm root.
 This file holds operation names, digests, timestamps and compact outcomes.
 Keep it with that realm across upgrades. Repeating the same request with
-the same key returns the recorded result or reports uncertainty. If the result
-is uncertain, check the actual conversation in Teams. Never use a new key to
+the same key returns the recorded result or reports uncertainty. A failed
+attempt before dispatch consumes its key and replays as refused. If the result
+is uncertain, check the actual conversation in Teams or verify local changes
+with msteams-status and msteams-chats. Never use a new key to
 retry a send whose outcome is unknown. A new key represents a separate send.
 
 ### Withdraw access
@@ -1453,6 +1459,9 @@ kontor --state-root "$ROOT" --tier admin msteams-disconnect \
 ```
 
 The local Keychain entry is scoped to the realm ID and canonical state root.
+macOS may ask to authorize Keychain access again after a binary upgrade.
+Verify the running application before approving. The caller waits up to 20
+seconds. A pending system prompt can still block further access until resolved.
 Disconnect removes the local renewal credential and all selections. To withdraw
 Microsoft consent as well, revoke the app's access in Microsoft Entra.
 Previously delivered content can remain in provider transcripts. Status reports

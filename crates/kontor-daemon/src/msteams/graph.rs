@@ -57,8 +57,22 @@ fn safe_label(value: &Value) -> String {
 }
 
 pub(super) fn visible(c: char) -> bool {
-    (!c.is_control() || c == '\n')
-        && !matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}')
+    use icu_properties::{
+        CodePointMapData, CodePointSetData,
+        props::{DefaultIgnorableCodePoint, GeneralCategory as Category},
+    };
+    // Only ordinary spaces and LF can be whitespace in an approval. This
+    // also excludes invisible tags, selectors, bidi overrides and fillers.
+    if matches!(c, ' ' | '\n') {
+        return true;
+    }
+    !c.is_whitespace()
+        && c != '\u{2800}'
+        && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
+        && !matches!(
+            CodePointMapData::<Category>::new().get(c),
+            Category::Control | Category::Format | Category::PrivateUse | Category::Unassigned
+        )
 }
 
 fn summary(chat: &Value) -> Result<Value> {
@@ -143,20 +157,33 @@ impl Graph<'_> {
 
     pub(super) async fn destination(&self, id: &str) -> Result<String> {
         let mut endpoint = url(Some(id), false)?;
-        endpoint.query_pairs_mut().append_pair("$expand", "members");
-        let body = self.get(endpoint).await?;
-        let view = summary(&body)?;
-        if view["chat_id"] != id {
+        // The single-chat Graph endpoint does not support $expand.
+        let mut body = self.get(endpoint.clone()).await?;
+        if body["id"] != id {
             return Err(INVALID);
         }
+        endpoint
+            .path_segments_mut()
+            .map_err(|_| INVALID)?
+            .push("members");
+        let mut members = self.get(endpoint).await?;
+        if !members["value"].is_array() {
+            return Err(NETWORK);
+        }
+        body["members"] = members["value"].take();
+        let view = summary(&body)?;
         let sample = view["member_sample"]
             .as_array()
             .ok_or(INVALID)?
             .iter()
             .filter_map(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
             .take(3)
             .collect::<Vec<_>>()
             .join(", ");
+        if sample.is_empty() {
+            return Err(NETWORK);
+        }
         Ok(format!(
             "{} · {}\nMember sample: {}\nID: {}",
             safe_label(&view["kind"]),
@@ -200,7 +227,65 @@ mod tests {
     use super::*;
     #[test]
     fn msteams_rejects_untrusted_display_controls() {
-        assert_eq!(safe_label(&json!("hello\n\u{202e}world")), "helloworld");
+        assert_eq!(
+            safe_label(&json!("hello\n\u{e0041}\u{202e}\u{ad}\u{fe0f}world")),
+            "helloworld"
+        );
+    }
+
+    #[tokio::test]
+    async fn msteams_bounded_stops_at_the_limit() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("abcd"))
+            .mount(&mock)
+            .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = || http.get(mock.uri()).send();
+        assert_eq!(
+            bounded(response().await.unwrap(), 4).await.unwrap(),
+            b"abcd"
+        );
+        assert_eq!(bounded(response().await.unwrap(), 3).await, Err(NETWORK));
+    }
+
+    #[tokio::test]
+    async fn msteams_destination_uses_supported_chat_and_member_routes() {
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let mock = MockServer::start().await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let graph = Graph {
+            http: &http,
+            access: SecretString::from("synthetic"),
+            mock: Some(&mock),
+        };
+        Mock::given(method("GET"))
+            .and(path("/v1.0/chats/19:demo"))
+            .and(|r: &Request| r.url.query().is_none())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"id":"19:demo","chatType":"oneOnOne"})),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1.0/chats/19:demo/members"))
+            .and(|r: &Request| r.url.query().is_none())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"value":[{"displayName":"Test Recipient"}]})),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let text = graph.destination("19:demo").await.unwrap();
+        assert!(text.contains("Test Recipient"));
+        assert!(text.ends_with("ID: 19:demo"));
     }
 
     #[tokio::test]

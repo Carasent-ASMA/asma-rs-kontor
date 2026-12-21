@@ -37,30 +37,8 @@ struct Callback {
     code: Option<String>,
 }
 
-pub(super) async fn sign_in(http: &reqwest::Client, account: &mut Account) -> Result<()> {
-    let verifier = Zeroizing::new(random()?);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let nonce = random()?;
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .map_err(|_| AUTH)?;
-    let redirect = format!(
-        "http://localhost:{}/",
-        listener.local_addr().map_err(|_| AUTH)?.port()
-    );
-    let mut url = authority(account, "authorize")?;
-    url.query_pairs_mut().extend_pairs([
-        ("client_id", account.client.as_str()),
-        ("response_type", "code"),
-        ("redirect_uri", &redirect),
-        ("response_mode", "query"),
-        ("scope", SCOPE),
-        ("state", &nonce),
-        ("code_challenge", &challenge),
-        ("code_challenge_method", "S256"),
-        ("prompt", "select_account"),
-    ]);
-    let (tx, mut rx) = oneshot::channel();
+fn callback_router(nonce: String) -> (Router, oneshot::Receiver<Option<Zeroizing<String>>>) {
+    let (tx, rx) = oneshot::channel();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let app = Router::new().route(
         "/",
@@ -80,27 +58,55 @@ pub(super) async fn sign_in(http: &reqwest::Client, account: &mut Account) -> Re
             }
         }),
     );
-    // Keep state and challenge off the process command line. A local browser
-    // redirect hands the request to the fixed Microsoft authorization origin.
-    let app = app.route(
-        "/start",
-        get(move || async move { axum::response::Redirect::to(url.as_str()) }),
-    );
-    let opened = tokio::process::Command::new("/usr/bin/open")
-        .arg(format!("{redirect}start"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
+    (app, rx)
+}
+
+fn pkce_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+pub(super) async fn sign_in(http: &reqwest::Client, account: &mut Account) -> Result<()> {
+    let verifier = Zeroizing::new(random()?);
+    let challenge = pkce_challenge(&verifier);
+    let nonce = random()?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
         .map_err(|_| AUTH)?;
-    if !opened.success() {
-        return Err(AUTH);
-    }
-    let mut server = std::pin::pin!(async move { axum::serve(listener, app).await });
+    // localhost may resolve to either family. Own both loopback sockets
+    // before opening the browser, or abort without starting a sign-in.
+    let port = listener.local_addr().map_err(|_| AUTH)?.port();
+    let ipv6 = TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port))
+        .await
+        .map_err(|_| AUTH)?;
+    let redirect = format!("http://localhost:{port}/");
+    let mut url = authority(account, "authorize")?;
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", account.client.as_str()),
+        ("response_type", "code"),
+        ("redirect_uri", &redirect),
+        ("response_mode", "query"),
+        ("scope", SCOPE),
+        ("state", &nonce),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("prompt", "select_account"),
+    ]);
+    let (app, mut rx) = callback_router(nonce);
+    // Give the full URL only to the system browser via stdin. There is no
+    // public loopback endpoint disclosing the state or PKCE challenge.
+    const OPEN_BROWSER: &str = r#"
+ObjC.import('AppKit')
+const data=$.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
+const text=$.NSString.alloc.initWithDataEncoding(data,$.NSUTF8StringEncoding)
+if(!$.NSWorkspace.sharedWorkspace.openURL($.NSURL.URLWithString(text))) throw Error('browser unavailable')
+"#;
+    run_script(OPEN_BROWSER, url.as_str(), Duration::from_secs(10))
+        .await
+        .map_err(|_| AUTH)?;
+    let v6app = app.clone();
     let code = tokio::select! {
-        _ = &mut server => return Err(AUTH),
+        _ = axum::serve(listener,app) => return Err(AUTH),
+        _ = axum::serve(ipv6,v6app) => return Err(AUTH),
         _ = tokio::time::sleep(TIMEOUT) => return Err(AUTH),
         c = &mut rx => c.map_err(|_|AUTH)?.ok_or(AUTH)?,
     };
@@ -171,9 +177,12 @@ fn accept(account: &mut Account, bytes: &[u8]) -> Result<SecretString> {
     let access = SecretString::from(tokens.access_token);
     if !tokens.token_type.eq_ignore_ascii_case("Bearer")
         || access.expose_secret().is_empty()
-        || !["Chat.Read", "ChatMessage.Send"]
-            .iter()
-            .all(|required| tokens.scope.split_whitespace().any(|s| s == *required))
+        || !["Chat.Read", "ChatMessage.Send"].iter().all(|required| {
+            tokens
+                .scope
+                .split_whitespace()
+                .any(|s| s.strip_prefix("https://graph.microsoft.com/").unwrap_or(s) == *required)
+        })
     {
         return Err(AUTH);
     }
@@ -190,6 +199,49 @@ fn accept(account: &mut Account, bytes: &[u8]) -> Result<SecretString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn msteams_only_matching_callback_consumes_the_sign_in() {
+        let (app, mut rx) = callback_router("expected".into());
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        for path in ["start", "?state=other&code=ignored", "?code=ignored"] {
+            let reply = http
+                .get(format!("http://{address}/{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert!(reply.headers().get("location").is_none());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        http.get(format!("http://{address}/?state=expected&code=accepted"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap().unwrap().as_str(), "accepted");
+        task.abort();
+    }
+
+    #[test]
+    fn msteams_pkce_matches_rfc7636_appendix_b() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
     #[test]
     fn msteams_renewal_requires_both_scopes_and_rotates_only_on_success() {
         let mut a = Account {
@@ -207,5 +259,13 @@ mod tests {
         assert_eq!(a.refresh, "first");
         assert!(accept(&mut a, &response("Chat.Read ChatMessage.Send")).is_ok());
         assert_eq!(a.refresh, "next");
+        assert!(accept(&mut a, &response(SCOPE)).is_ok());
+        assert!(
+            accept(
+                &mut a,
+                &response("https://untrusted.invalid/Chat.Read ChatMessage.Send")
+            )
+            .is_err()
+        );
     }
 }

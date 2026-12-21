@@ -2753,6 +2753,7 @@ dependencies = [
  "futures",
  "hex",
  "httpdate",
+ "icu_properties",
  "jiff",
  "keyring",
  "kontor-accounts",

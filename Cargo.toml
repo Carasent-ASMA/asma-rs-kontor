@@ -101,6 +101,7 @@ hex = "=0.4.3"
 
 secrecy = "=0.10.3"
 zeroize = "=1.9.0"
+icu_properties = "=2.3.0"
 keyring = "=4.1.6"
 # Entries built with store modifiers (kontor-desktop: Windows Local persistence);
 # existing transitive lockfile version.

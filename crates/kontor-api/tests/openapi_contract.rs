@@ -116,7 +116,17 @@ fn every_session_kind() -> Vec<SessionEventKind> {
 
 #[test]
 fn the_committed_contract_document_is_the_one_this_crate_serves() {
-    pin(contract_path("openapi.json"), &rendered_document());
+    let rendered = rendered_document();
+    let document: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for path in document["paths"].as_object().unwrap().values() {
+        for operation in path.as_object().unwrap().values() {
+            if let Some(id) = operation["operationId"].as_str() {
+                assert!(ids.insert(id), "duplicate OpenAPI operationId {id}");
+            }
+        }
+    }
+    pin(contract_path("openapi.json"), &rendered);
 }
 
 #[test]
