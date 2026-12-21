@@ -133,9 +133,11 @@ scenarios and light/dark appearance. Query parameters:
 Use `?scenario=integrated-review&sidebar=kontor` and open **All projects**.
 Browse the synthetic home folder, add a shortcut or open Project discovery.
 The fixtures keep changes in page memory and do not access the local disk.
-Use `?scenario=integrated-review&hosts=2` for the simulated Paseo host picker
-on the main screen. A single host has no picker. Add `&sidebar=kontor&mismatch=1`
-to the two-host example to see the sidebar block a different installation.
+Use `?scenario=integrated-review&hosts=2` for a second server with a synthetic
+session. Add `&nativePicker=0` to hide the simulated Paseo picker and switch
+through Kontor’s project selector. A single host has no server picker.
+Add `&sidebar=kontor&mismatch=1` to the two-host example to browse existing
+sessions when the installation identity differs. Local commands stay hidden.
 After the build, run `EVIDENCE_DIR=/tmp/kontor-project-check node scripts/project-switch.browser.mjs`
 for the desktop, narrow drawer and host selection cases.
 

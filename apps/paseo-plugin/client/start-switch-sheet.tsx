@@ -1,3 +1,4 @@
+import { selectSessionServer, useSessionServer } from "./session-server";
 import { useSessionFolder } from "./use-session-folder";
 import { isFolderProject, readProjectHost } from "../shared/project-folders";
 import { ProjectChip, ProjectPanel, type ProjectMode } from "./project-panel";
@@ -322,7 +323,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // Once a second server is visible, a disconnect must never turn a foreign sidebar into a local one.
   const [multiServer, setMultiServer] = useState(sidebar && hosts.length > 1);
   useEffect(() => { if (sidebar && hosts.length > 1) setMultiServer(true); }, [sidebar, hosts.length]);
-  const verifySidebar = sidebar && (multiServer || hosts.length !== 1 || hosts[0]?.serverId !== hostId);
+  // The sidebar can remount after the installation disappears, losing its local host history.
+  const pinned = useSessionServer();
+  const verifySidebar = sidebar && (pinned !== undefined || multiServer || hosts.length !== 1 || hosts[0]?.serverId !== hostId);
   const [installation, setInstallation] = useState<string | null>(null);
   const [check, setCheck] = useState(0);
   useEffect(() => {
@@ -638,6 +641,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   }
   if (panel) {
     const content = <ProjectPanel initial={panel} state={organization.state} hostId={hostId} online={hostStatus === "online"} colors={colors}
+      onSelectServer={popover ? undefined : id => { setPanel(null); selectSessionServer(id); }}
       onDesk={!project ? () => { setPanel(null); startNew(); } : undefined}
       onClose={id => {
         setPanel(null);

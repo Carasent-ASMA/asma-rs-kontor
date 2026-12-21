@@ -85,7 +85,8 @@ import { QUICK_FILTER_MEANINGS } from "../client/mobile-quick-filter-options";
 import { startSwitchCounts, type SwitchView } from "../client/session-state-shortcuts";
 import { matchesMembership, matchesQuery, matchesStatus } from "../client/session-view";
 import { Action, IconButton } from "../client/page-controls";
-import { ProjectPanel } from "../client/project-panel";
+import { ProjectChip, ProjectPanel } from "../client/project-panel";
+import { selectSessionServer, ServerChoices } from "../client/session-server";
 import { sessionEntry } from "./session-fixtures";
 import { DEFAULT_RECOVERY_TARGET, type LifecycleRow } from "../shared/session-lifecycle";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
@@ -1188,6 +1189,18 @@ describe("Start or switch sheet", () => {
     expect(model.focusControl).toHaveBeenCalledTimes(2);
   });
 
+  it("requires a verified installation when reopening a pinned server as the only remaining host", async () => {
+    model.hosts = [{ serverId: "host-b", status: "online", label: "B" }];
+    model.rpc["projects.host"] = vi.fn(async () => "host-a");
+    selectSessionServer("host-b");
+    try {
+      const s = sheet({ sidebar: true, hostId: "host-b", isListed: () => true });
+      await settle(); s.render();
+      expect(text(s.tree)).toContain("Open existing sessions only");
+      expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
+    } finally { selectSessionServer(undefined); }
+  });
+
   it("shows a disabled New chat while the multi-host sidebar checks the installation", async () => {
     model.hosts.push({ serverId: "host-b", status: "online", label: "B" });
     let finish!: (value: string) => void;
@@ -1805,6 +1818,23 @@ describe("Start or switch popover from the composer pill", () => {
     const coverage = (tree: Element[]) => byTestId(tree, "kontor-switch-device")?.props.accessibilityLabel;
     expect(coverage(p.tree)).toContain("Opened from Kontor or shown in the focused pane while Kontor's sidebar is visible · this host and app profile only");
     expect(coverage(sheetTree)).toBe(coverage(p.tree));
+  });
+
+  it("keeps the composer project picker on its own host even with two servers", () => {
+    model.hosts.push({ serverId: "host-b", status: "online", label: "Other" });
+    const project = { id: "folder:" + "d".repeat(64), name: "Garden", path: "/work/garden", icon: "House", color: "#75bb8b" };
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, projectLibrary: {
+      hostId: "host-a", selected: null, projects: [project], roots: [], ignored: [],
+    } };
+    const p = pop();
+    press(p.tree.find(node => node.type === ProjectChip));
+    p.render();
+    const panel = p.tree.find(node => node.type === ProjectPanel)!;
+    expect(panel.props).toMatchObject({ hostId: "host-a", initial: "choose" });
+    const rows = model.scoped("composer-project", () =>
+      elements(ProjectPanel(panel.props as Parameters<typeof ProjectPanel>[0])));
+    expect(rows.some(row => row.type === ServerChoices)).toBe(false);
+    expect(model.settings.save).not.toHaveBeenCalled();
   });
 
   it("reads the shared directory without setting its Archived choice", () => {

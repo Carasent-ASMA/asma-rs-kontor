@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { ServerChoices, selectSessionServer } from "./session-server";
+import { ServerChoices } from "./session-server";
 import { useHosts, useRpc } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import {
@@ -42,8 +42,8 @@ export function ProjectSettings({ hostLabel, ...props }: Props & { hostLabel: st
   </Card>;
 }
 
-export function ProjectPanel({ state, hostId, online, colors, initial, onClose, onDesk }: Props & {
-  initial: ProjectMode; onClose?(selected?: string): void; onDesk?: () => void;
+export function ProjectPanel({ state, hostId, online, colors, initial, onClose, onDesk, onSelectServer }: Props & {
+  initial: ProjectMode; onClose?(selected?: string): void; onDesk?: () => void; onSelectServer?(id: string): void;
 }) {
   const hosts = useHosts();
   const read = useRpc(readProjectFolder);
@@ -195,8 +195,8 @@ export function ProjectPanel({ state, hostId, online, colors, initial, onClose, 
         onPress={() => mode === initial ? finish() : navigate(mode === "root" ? "discover" : mode === "remove" ? "edit" : initial)} />
       <Text accessibilityRole="header" style={{ flex: 1, fontSize: 16, fontWeight: "600", color: colors.foreground }}>{titles[mode]}</Text>
     </View> : null}
-    {mode === "choose" && onClose && hosts.length > 1 ? <>
-      <ServerChoices hosts={hosts} selected={hostId} colors={colors} onSelect={id => { onClose(); selectSessionServer(id); }} />
+    {mode === "choose" && onSelectServer && hosts.length > 1 ? <>
+      <ServerChoices hosts={hosts} selected={hostId} colors={colors} onSelect={onSelectServer} />
       <Text accessibilityRole="header" style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600", paddingHorizontal: 10 }}>Projects</Text>
     </> : null}
     {!available ? <Copy colors={colors}>Connect to this Paseo host and load its project settings first.</Copy> : null}

@@ -150,6 +150,12 @@ function HostScreen(props: PluginScreenProps) {
   useEffect(() => {
     if (bareEntry || props.params.tab === "Overview") showOverview();
   }, [host.id, bareEntry, props.params.tab, props.params.at]);
+  // Explicit requests target this installation. A normal render or stale handoff must not undo a server choice.
+  useEffect(() => {
+    if (remote && (props.params.tab === "Overview" || props.params.tab === "Plan" || props.params.sheet === SWITCH_SHEET)) {
+      selectSessionServer(host.id);
+    }
+  }, [host.id, props.params.tab, props.params.sourceId, props.params.agentId, props.params.sheet, props.params.at]);
   // Only an explicit list request replaces the Sessions filters.
   const showView = (view: SwitchView, projectId: string | null = null) => visit({ tab: "Sessions", ...NO_SCOPE, projectId, folderId: view.folderId }, undefined, (next) => {
     const scope = sessionScopeKey(host.id, next);
@@ -177,6 +183,7 @@ function HostScreen(props: PluginScreenProps) {
       return;
     }
     const result = openHandOff({ hostId: host.id, key: props.params.target, entries: directory.state.entries, navigation: props.navigation, onOverview: showOverview, onView: showView });
+    if (result?.ok && remote) selectSessionServer(host.id);
     if (result && !result.ok && result.reason !== "stale") toast.error(result.message);
   }, [props.params.target, props.params.handoffHost]);
   useEffect(() => {
@@ -424,7 +431,7 @@ function HostScreen(props: PluginScreenProps) {
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
     teamsView={readPageView(host.id, route, DEFAULT_TEAMS_VIEW)} onTeamsView={(view) => { writePageView(host.id, route, view); setTeamsViewRevision((revision) => revision + 1); }}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => { writeRouteView(host.id, route, { offset }); }} />;
-  if (remote) return <RemoteServerPage key={remote} serverId={remote} colors={colors} layout={layout}
+  if (remote) return <RemoteServerPage key={remote} root={rootRef} serverId={remote} colors={colors} layout={layout}
     navigation={props.navigation} onSelect={chooseServer} onBack={back} />;
   return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}><KeyboardAvoidingView behavior={layout.platform === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
     <View ref={rootRef} style={{ flex: 1 }} onLayout={(event) => { const { width, height } = event.nativeEvent.layout; if (width !== rootSize.width || height !== rootSize.height) setRootSize({ width, height }); }}>
@@ -457,8 +464,8 @@ function HostScreen(props: PluginScreenProps) {
   </KeyboardAvoidingView></SafeAreaView></ControlHelpProvider>;
 }
 /** Only native Paseo navigation crosses servers. The original project's route and settings stay on its installation. */
-function RemoteServerPage({ serverId, colors, layout, navigation, onSelect, onBack }: Pick<PluginScreenProps, "layout" | "navigation"> & {
-  serverId: string; colors: Colors; onSelect(id: string): void; onBack(): void;
+function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect, onBack }: Pick<PluginScreenProps, "layout" | "navigation"> & {
+  root: React.RefObject<View | null>; serverId: string; colors: Colors; onSelect(id: string): void; onBack(): void;
 }) {
   const hosts = useHosts();
   const host = hosts.find(item => item.serverId === serverId);
@@ -467,7 +474,7 @@ function RemoteServerPage({ serverId, colors, layout, navigation, onSelect, onBa
   const agents = useAgents({ hosts: [serverId] });
   const listed = useMemo(() => new Set(agents.filter(ref => ref.hostId === serverId).map(ref => ref.id)), [agents, serverId]);
   const toast = useToast();
-  const root = useRef<View | null>(null), trigger = useRef<View | null>(null);
+  const trigger = useRef<View | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [expanded, setExpanded] = useState(false);
   return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}>
@@ -476,7 +483,7 @@ function RemoteServerPage({ serverId, colors, layout, navigation, onSelect, onBa
         onLayout={({ nativeEvent: { layout: { width, height } } }) => setSize({ width, height })}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <IconButton colors={colors} icon="ChevronLeft" label="Back to Kontor" onPress={onBack} />
-          <ContextPicker ref={trigger} label="Sessions" server={serverName(hosts, serverId, host?.label ?? serverId)}
+          <ContextPicker ref={trigger} serversOnly label="Sessions" server={serverName(hosts, serverId, host?.label ?? serverId)}
             epicKey={null} projectLabel="" kind={null} sessionScopeLabel={null} compact={layout.compact}
             colors={colors} expanded={expanded} onPress={() => setExpanded(open => !open)} />
           <NativeFreshnessPill state={directory.state} hostStatus={hostStatus} hostLabel={host?.label ?? serverId} colors={colors} />
@@ -498,10 +505,10 @@ function RemoteServerPage({ serverId, colors, layout, navigation, onSelect, onBa
 }
 
 /** A single toolbar control; the project boundary stays distinct from epic/plan identity. */
-function ContextPicker({ label, server, epicKey, projectLabel, kind, sessionScopeLabel, compact, expanded, colors, onPress, ref }: { label: string; server?: string; epicKey: string | null; projectLabel: string; kind: "Project" | "Epic" | "Plan" | null; sessionScopeLabel: string | null; compact: boolean; expanded: boolean; colors: Colors; onPress: () => void; ref?: Ref<View> }) {
+function ContextPicker({ label, server, serversOnly, epicKey, projectLabel, kind, sessionScopeLabel, compact, expanded, colors, onPress, ref }: { label: string; server?: string; serversOnly?: boolean; epicKey: string | null; projectLabel: string; kind: "Project" | "Epic" | "Plan" | null; sessionScopeLabel: string | null; compact: boolean; expanded: boolean; colors: Colors; onPress: () => void; ref?: Ref<View> }) {
   const scope = kind === "Plan" || kind === "Epic" ? [sessionScopeLabel, epicKey, projectLabel].filter(Boolean).join(" · ") : null;
   const detail = [server && `Server · ${server}`, scope].filter(Boolean).join(" · ");
-  return <Pressable ref={ref} testID="kontor-context-picker" accessibilityRole="button" accessibilityLabel={`${kind ? `${kind}: ` : ""}${label}${detail ? `. ${detail}` : ""}`} accessibilityHint={server ? "Choose a server or project" : "Choose a native project, epic or plan. Selection stays when changing views."} accessibilityState={{ expanded }} aria-expanded={expanded} onPress={onPress}
+  return <Pressable ref={ref} testID="kontor-context-picker" accessibilityRole="button" accessibilityLabel={`${kind ? `${kind}: ` : ""}${label}${detail ? `. ${detail}` : ""}`} accessibilityHint={serversOnly ? "Choose a server" : server ? "Choose a server or project" : "Choose a native project, epic or plan. Selection stays when changing views."} accessibilityState={{ expanded }} aria-expanded={expanded} onPress={onPress}
     style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? 180 : 220, minWidth: compact ? 44 : 100, maxWidth: 420, minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, paddingVertical: 5, borderWidth: 1, borderColor: expanded ? colors.accent : colors.border, borderRadius: 6, backgroundColor: colors.surface1 }}>
     <View style={{ flex: 1, minWidth: 0 }}>
       <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{kind ? `${kind}: ` : ""}{label}</Text>

@@ -858,16 +858,21 @@ chats show no pill. A row opens its native session while the view stays in
 place at desktop width. On a phone the drawer closes for the session, and
 reopening it shows Kontor again.
 
-**Switch servers.** With two or more servers connected in Paseo, tap
+**Switch servers.** With two or more servers configured in Paseo, tap
 **All projects** or the current project at the top of Kontor, then tap a
 name under **Servers**. The collapsed control shows the current server.
-The same choices appear in **Switch project**. For a shortcut, tap **Server**
+The same choices appear in **Switch project** on the screen and sidebar.
+The chat composer stays on its own host. For a shortcut, tap **Server**
 at the top of the sidebar and choose a name.
 
 The screen and sidebar share the browsing choice for this plugin instance.
 Switching leaves your customer and project settings unchanged. Choose the
 original server or tap **Back to Kontor** to return. A disconnected server
-stays selected until you switch or it reconnects.
+stays selected until you switch or it reconnects. Before your first choice,
+the sidebar follows the focused session. An explicit choice, including a
+return to the original server, keeps the sidebar on that server for this
+plugin session. Explicit requests to open a local Kontor view return to
+the installation that handles the request.
 
 You can search and open existing sessions on another connected Paseo
 server even if it does not run Kontor. Creating or managing sessions
@@ -890,7 +895,7 @@ folders, Kontor matches the project root of their Paseo workspace on this
 host. This includes linked worktrees on another volume. A project name
 alone never identifies a workspace. All projects restores the complete list.
 Archive checks still use the full inventory. Project filters do not isolate credentials. Use separate Paseo
-hosts for separate organizations and accounts. The server dropdown changes which sessions the sidebar shows.
+hosts for separate organizations and accounts. The server dropdown changes which sessions the sidebar and screen show.
 
 With shortcuts saved, choose a project when starting from All projects.
 A selected folder needs an existing, unambiguous workspace for New chat

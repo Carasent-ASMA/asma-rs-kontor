@@ -13,6 +13,7 @@ import { canonicalGraphSchema, jiraHistorySchema, type ReadSourceSummary, type S
 import { Linking } from "react-native";
 
 const model = vi.hoisted(() => ({
+  organizationSave: vi.fn(async () => true),
   projects: [] as PaseoProject[],
   workspaces: [] as import("@getpaseo/client").PaseoWorkspace[],
   workspaceRefs: [] as { hostId: string; id: string; projectRootPath: string }[],
@@ -56,7 +57,7 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({
   copyText: (text: string) => model.copyText(text),
 }));
 vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: (input: { hostId: string; includeArchived: boolean }) => { model.directoryInputs.push(input); return { state: model.directory ?? { entries: model.entries, status: "ready", live: false, lastUpdatedAt: 1, error: null, staleReason: null, pages: 1, includeArchived: input.includeArchived, labelsComplete: true }, refresh: () => {}, retry: model.nativeRetry }; } }));
-vi.mock("../client/use-organization-settings", () => ({ useOrganizationSettings: () => ({ state: { status: "ready", values: model.values, saving: false, saveError: null }, save: async () => true }) }));
+vi.mock("../client/use-organization-settings", () => ({ useOrganizationSettings: () => ({ state: { status: "ready", values: model.values, saving: false, saveError: null }, save: model.organizationSave }) }));
 vi.mock("../client/use-responsibility", () => ({ useResponsibility: () => null }));
 vi.mock("../client/use-kontor-status", () => ({ useKontorStatus: () => model.kontorStatus }));
 vi.mock("../client/use-work-catalog", () => ({ useWorkCatalog: () => ({ read: model.catalog, refresh: () => {} }) }));
@@ -1253,10 +1254,42 @@ it("supplies capacity reads and session navigation only for the live host direct
 });
 
 describe("Kontor project picker server selection", () => {
+  it.each(["overview", "view", "switch", "Plan"])("honors a local %s request during remote browsing", kind => {
+    const hostId = "local-" + kind;
+    const screen = mount(true, { tab: "Sessions" }, { hostId });
+    try {
+      screen.commit();
+      selectSessionServer("other");
+      screen.render();
+      expect(screen.elements().some(node => node.props.serverId === "other")).toBe(true);
+      screen.props.params = kind === "Plan" ? { tab: "Plan", sourceId: "example" }
+        : kind === "switch" ? { sheet: "switch", at: "1" }
+        : { target: handOffOpen(hostId, kind === "overview" ? { kind } : { kind: "view", status: "running", query: "", membership: "sessions" }) };
+      screen.render(); screen.commit(); screen.render();
+      expect(screen.elements().some(node => node.props.serverId === "other")).toBe(false);
+    } finally { selectSessionServer(undefined); }
+  });
+
+  it("uses the keyboard shortcut root on the remote page too", () => {
+    model.keyboard = { status: "ready", values: { backShortcut: "cmd-backquote" } };
+    const screen = mount(false);
+    try {
+      screen.props.layout = { compact: false, platform: "web" };
+      selectSessionServer("other"); screen.render();
+      const remote = screen.elements().find(node => node.props.serverId === "other");
+      expect(remote?.props.root).toBe(model.shortcut!.root);
+      expect(model.shortcut!.canGoBack()).toBe(true);
+      model.shortcut!.back(); screen.render();
+      expect(screen.elements().some(node => node.props.serverId === "other")).toBe(false);
+    } finally { selectSessionServer(undefined); }
+  });
+
+
   it("lists servers separately and returns to the same project without navigation or settings writes", () => {
     model.hosts = [{ serverId: "main", label: "Host", status: "online" }, { serverId: "other", label: "Other", status: "online" }];
     const screen = mount(true, { tab: "Sessions", projectId: "saved" }, { hostId: "main" });
     const before = { ...hostNavigation("main").route };
+    model.organizationSave.mockClear();
     try {
       screen.openPicker();
       const choices = screen.elements().find(node => node.type === ServerChoices);
@@ -1270,6 +1303,7 @@ describe("Kontor project picker server selection", () => {
       screen.render();
       expect(screen.picker()?.props.server).toBe("Host");
       expect(hostNavigation("main").route).toEqual(before);
+      expect(model.organizationSave).not.toHaveBeenCalled();
       expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
     } finally { selectSessionServer(undefined); }
   });
