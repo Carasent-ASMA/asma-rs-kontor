@@ -81,17 +81,23 @@ def _probe_text(title):
 
 
 def _workspace(place: dict) -> None:
-    project = place.get("project_name", "ESW • " + place["epic"])
+    topic = place.get("ticket_topic")
+    project = place.get("project_name") or ("DESK • TICKETS" if topic else "ESW • " + place["epic"])
     space = "TSW • " + place["task"]
+    if topic:
+        require(project == "DESK • TICKETS", "Standalone ticket needs the Tickets desk.")
     projects = [r["projectId"] for r in _rows("project", "ls") if r.get("name") == project]
     require(projects == [place["project_id"]], "Project identity changed.")
     rows = [
         r
         for r in _rows("workspace", "ls")
-        if r.get("project") == project and r.get("name") == space
+        if r.get("project") == project and (
+            r.get("name") == space or (topic and str(r.get("name")).startswith(space + " • "))
+        )
     ]
     require(
         len(rows) == 1
+        and rows[0].get("name") == (space + " • " + topic if topic else space)
         and rows[0].get("workspaceId") == place["workspace_id"]
         and rows[0].get("isolation") == "worktree"
         and rows[0].get("cwd") == place["cwd"],
@@ -116,8 +122,15 @@ def _checkout(place: dict) -> None:
     command = ["git", "-C", place["cwd"], "--no-optional-locks"]
     try:
         head = subprocess.check_output(command + ["rev-parse", "HEAD"], timeout=10)
-        dirty = subprocess.check_output(command + ["status", "--porcelain"], timeout=10)
-    except (OSError, subprocess.SubprocessError):
+        if "instruction_digest" in place:
+            data = subprocess.check_output(
+                command + ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
+                timeout=10,
+            )
+            dirty = continuation.work_changes(place, data)
+        else:
+            dirty = subprocess.check_output(command + ["status", "--porcelain"], timeout=10)
+    except (OSError, ValueError, subprocess.SubprocessError):
         raise DispatchError("Cannot verify the assigned checkout.") from None
     require(
         head.decode().strip() == place["commit"] and not dirty,
@@ -982,13 +995,20 @@ def _supervise(
             ):
                 pool = continuation.pool_hash(rows[-1])
                 receipt.update(status="interrupted")
+        creation = None
         if receipt["status"] == "reply_candidate":
             try:
                 requested = continuation.checkpoint(fields, rows[-1])
+                if requested and not (recovery or {}).get("attempts") and any(
+                    r.get("status") == "failed" for r in rows[3:]
+                ):
+                    require(info["Status"] == "idle", "Creation check still active.")
+                    creation = continuation.created_checkpoint(state, fields, place, rows)
                 proof = reply.proof(
                     state, attempt, place, title, labels, rows, terminal=terminal,
                     guarded_final=guarded and not requested,
                     issuing_final=issued_event and not requested,
+                    creation=creation,
                 )
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
                 if checkpoint is not None:
@@ -1119,7 +1139,7 @@ def _supervise(
         ):
             return receipt
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message")
-        reason = continuation.trigger(
+        reason = "checkpoint" if creation else continuation.trigger(
             fields,
             info["Status"],
             rows[offset + 1 :],
@@ -1144,6 +1164,8 @@ def _supervise(
                 work, seq = _guard_work(place, attempt, info, rows, recovery, pool)
             else:
                 work, seq = checkpoint["work"], checkpoint["seq"]
+            if creation:
+                require(work == creation.work, "Created file changed during native verification.")
             # A different failure or provider can require a different action
             # before the worker has a chance to write another byte.
             route_id = guidance._hash([attempt[k] for k in ("provider", "account", "model")])
@@ -1169,7 +1191,7 @@ def _supervise(
                 status == "checkpoint"
                 and checkpoint is None
                 and recovery.get("watch")
-                and "terminal_event_sha256" in proof
+                and ("terminal_event_sha256" in proof or creation and "terminal_commit_sha256" in proof)
             ):
                 require(proof["through"] == seq, "Checkpoint sequence changed.")
                 checkpoint = dict(
@@ -1306,13 +1328,19 @@ def _supervise(
                     (state["revision"], json.dumps(state, sort_keys=True), goal),
                 )
 
+        def current_work():
+            # Link count and ignored caches are outside the ordinary Git digest.
+            if creation:
+                return continuation.snapshot(place, created=creation.created)
+            return continuation.snapshot(place)
+
         def reserve():
             nonlocal reserved
             authorize()
             require(
                 not reserved
                 and datetime.now(timezone.utc) < deadline
-                and continuation.snapshot(place) == (recovery["checkout"], work),
+                and current_work() == (recovery["checkout"], work),
                 "Native continuation preconditions changed.",
             )
             previous.append(record)
@@ -1320,7 +1348,7 @@ def _supervise(
             _save(project, goal, state, "resuming")
 
             def confirm():
-                require(continuation.snapshot(place) == (recovery["checkout"], work), "Work changed.")
+                require(current_work() == (recovery["checkout"], work), "Work changed.")
                 _release_guarded(project, goal, state, authorize)
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
@@ -1341,7 +1369,15 @@ def _supervise(
                     attempt, place, title, record, "switch", reserve=reserve
                 )
             else:
-                outcome = continuation.native_resume(attempt, place, title, record, reserve=reserve)
+                options = {}
+                if creation:
+                    options["created"] = continuation.CreatedResume(
+                        checkpoint["observation"], labels, recovery["seq"],
+                        (rows[0]["messageId"], _sha(rows[0]["text"])), creation.trace,
+                    )
+                outcome = continuation.native_resume(
+                    attempt, place, title, record, reserve=reserve, **options
+                )
         except (OSError, ValueError, KeyError, TypeError):
             if not reserved:
                 raise  # No issue permission was given. The next scan starts over.
@@ -1653,15 +1689,30 @@ def _dispatch(
     )
     supervise = supervise and not observe
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
+    common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
+    epic, ticket = common | {"epic"}, common | {"ticket_topic"}
     declared = guidance._fields(
-        placement,
-        {"project_id", "workspace_id", "cwd", "commit", "epic", "task", "expires_at"},
+        placement, epic, ticket, epic | {"instruction_digest"}, ticket | {"instruction_digest"}
     )
+    if "instruction_digest" in declared:
+        require(
+            bind_review is None and sealed_review is None and (observe or watch)
+            and re.fullmatch("[0-9a-f]{64}", declared["instruction_digest"]),
+            "Pinned instructions require a watched ordinary placement.",
+        )
     place = declared
+    if "ticket_topic" in place:
+        topic = place["ticket_topic"]
+        require(
+            bind_review is None and sealed_review is None and topic.isprintable()
+            and len(topic) <= 120 and topic.strip() == topic and "•" not in topic,
+            "Invalid standalone ticket placement.",
+        )
+    else:
+        direct._name(place["epic"])
     goal, role = fields["goal_id"], fields["role"]
     for token in (
         role,
-        place["epic"],
         place["task"],
         place["workspace_id"],
         place["project_id"],
@@ -1902,13 +1953,14 @@ def _dispatch(
     require(state.setdefault("slot", slot) == slot, "Checkout reservation changed.")
     attempts = state["attempts"]
     labels = dict(
-        epic=place["epic"],
         task=place["task"],
         role=role,
         orchestration="paseo-direct",
         operation=goal,
         fleet=policy_hash,
     )
+    if "epic" in place:
+        labels["epic"] = place["epic"]
 
     def retain(proof, *, checkpoint=None):
         nonlocal checkpoint_watch
@@ -2295,13 +2347,16 @@ def _dispatch(
                     state.setdefault("review_notify", token) == token and token != watch["grant"],
                     "Expected a distinct original notification grant.",
                 )
-        if not require_watch or enrolled:
+        # A granted supervised placement cannot fall back to foreground
+        # delivery if enrollment fails or a retry lacks the original grant.
+        needs_watch = require_watch or "watch_intent" in state
+        if not needs_watch or enrolled:
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
         issued = False
 
         def release():
             nonlocal issued
-            require(not require_watch or enrolled, "Cannot enroll this seat for recovery.")
+            require(not needs_watch or enrolled, "Cannot enroll this seat for recovery.")
             check_handoff(path, host, fresh)
             guard()
             if enrolled and not require_watch:

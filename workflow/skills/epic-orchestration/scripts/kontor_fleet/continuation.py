@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import builtins
 import hashlib
 import json
 import os
@@ -9,10 +11,12 @@ import re
 import socket
 import stat
 import subprocess
+import sys
 import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
+from typing import NamedTuple
 
 from . import direct, guidance
 
@@ -34,7 +38,187 @@ def read_timeout(seconds):
     return min(seconds, left)
 
 
-def snapshot(place: dict) -> tuple[str, str]:
+def instruction_inventory(root: Path) -> tuple[str, frozenset[bytes]]:
+    """Fingerprint conventional, wholly untracked instruction projections.
+
+    An authorized owner must pin the result only after independently checking
+    the projections against their canonical instructions. This function grants
+    no authority to create, adopt or change a projection.
+    """
+    if any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")):
+        raise ValueError("Inherited Git checkout override.")
+    root = Path(root)
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise ValueError("Expected a canonical checkout.")
+    names = ("AGENTS.md", "AGENTS.local.md", "CLAUDE.md")
+    fixed_dirs = (".agents", ".claude", ".cursor")
+    records, leaves = [], set()
+
+    def identity(info):
+        return [info.st_dev, info.st_ino, info.st_mode, info.st_uid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    def directory(parts):
+        if len(parts) == 1:
+            return parts[0] in fixed_dirs or bool(re.fullmatch(r"\.[A-Za-z][A-Za-z0-9_-]{0,63}", parts[0]))
+        if len(parts) == 2:
+            return ((parts[0] in (".agents", ".claude") and parts[1] == "skills")
+                    or (parts[0] == ".cursor" and parts[1] == "rules")
+                    or (parts[0] not in fixed_dirs and parts[1] == "workspace"))
+        return (len(parts) == 3 and parts[0] not in fixed_dirs
+                and parts[1:] == ("workspace", "rules"))
+
+    def leaf(parts, link):
+        if len(parts) == 1:
+            return parts[0] in names and link
+        if len(parts) == 3 and parts[0] in (".agents", ".claude") and parts[1] == "skills":
+            return link and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", parts[2]))
+        if len(parts) == 3 and parts[:2] == (".cursor", "rules"):
+            return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.mdc", parts[2]))
+        if len(parts) == 3 and parts[0] not in fixed_dirs and parts[1] == "workspace":
+            return ((link and parts[2] in (".github", "AGENTS.md", "CLAUDE.md",
+                                           "README.md", "UBIQUITOUS_LANGUAGE.md", "_docs", "instructions"))
+                    or (not link and parts[2] == "adapter-manifest.json"))
+        return (len(parts) == 4 and parts[0] not in fixed_dirs
+                and parts[1:3] == ("workspace", "rules")
+                and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.mdc", parts[3])))
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    def walk(fd, parts, selected=None):
+        if selected is None:
+            with os.scandir(fd) as entries:
+                children = sorted(entry.name for entry in entries)
+        else:
+            children = selected
+        for name in children:
+            child = (*parts, name)
+            if len(records) >= 4096:
+                raise ValueError("Instruction inventory exceeds its bound.")
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            relative = Path(*child)
+            if stat.S_ISDIR(info.st_mode):
+                if not directory(child) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise ValueError("Unexpected instruction directory.")
+                child_fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=fd)
+                try:
+                    if identity(os.fstat(child_fd)) != identity(info):
+                        raise ValueError("Instruction directory changed.")
+                    records.append([str(relative), "directory", identity(info)])
+                    walk(child_fd, child)
+                    if identity(os.fstat(child_fd)) != identity(info):
+                        raise ValueError("Instruction directory changed.")
+                finally:
+                    os.close(child_fd)
+                continue
+            link = stat.S_ISLNK(info.st_mode)
+            if not leaf(child, link) or info.st_uid != os.geteuid():
+                raise ValueError("Unexpected instruction entry.")
+            if link:
+                text = os.readlink(name, dir_fd=fd)
+                if os.path.isabs(text):
+                    raise ValueError("Expected a relative instruction link.")
+                parent = root.joinpath(*parts)
+                target = (parent / text).resolve(strict=True)
+                if (target.is_relative_to(root)
+                        or text != os.path.relpath(target, parent)):
+                    raise ValueError("Expected a direct external instruction link.")
+                target_info = target.stat()
+                if not (stat.S_ISREG(target_info.st_mode) or stat.S_ISDIR(target_info.st_mode)):
+                    raise ValueError("Invalid instruction destination.")
+                value = [text, str(target), identity(target_info)]
+            else:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022:
+                    raise ValueError("Expected an owned instruction file.")
+                file_fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(file_fd, "rb") as stream:
+                    if identity(os.fstat(stream.fileno())) != identity(info) or info.st_size > 2097152:
+                        raise ValueError("Instruction file changed or exceeds its bound.")
+                    content = stream.read(2097153)
+                    if len(content) != info.st_size or identity(os.fstat(stream.fileno())) != identity(info):
+                        raise ValueError("Instruction file changed.")
+                value = hashlib.sha256(content).hexdigest()
+            if identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != identity(info):
+                raise ValueError("Instruction entry changed.")
+            records.append([str(relative), "link" if link else "file", identity(info), value])
+            leaves.add(os.fsencode(relative))
+
+    try:
+        root_fd = os.open(root, flags | os.O_DIRECTORY)
+        try:
+            selected = []
+            with os.scandir(root_fd) as entries:
+                top = sorted(entry.name for entry in entries)
+            for name in top:
+                if name in names or name in fixed_dirs:
+                    selected.append(name)
+                elif re.fullmatch(r"\.[A-Za-z][A-Za-z0-9_-]{0,63}", name) and name != ".git":
+                    info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        child_fd = os.open(name, flags | os.O_DIRECTORY, dir_fd=root_fd)
+                        try:
+                            try:
+                                os.stat("workspace", dir_fd=child_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            selected.append(name)
+                        finally:
+                            os.close(child_fd)
+            if not selected:
+                raise ValueError("No instruction projection.")
+            index = subprocess.check_output(
+                ["git", "--no-optional-locks", "-C", str(root), "ls-files", "-v", "-z"],
+                timeout=10, stderr=subprocess.DEVNULL,
+            )
+            if any(row[:2] != b"H " for row in index.split(b"\0") if row):
+                raise ValueError("Hidden or unresolved index entries are not allowed.")
+            tracked = subprocess.check_output(
+                ["git", "--no-optional-locks", "--literal-pathspecs", "-C", str(root),
+                 "ls-files", "--cached", "-z", "--", *selected],
+                timeout=10, stderr=subprocess.DEVNULL,
+            )
+            if tracked:
+                raise ValueError("Instruction projections must be untracked.")
+            for name in selected:
+                # Scan through the already-open root without following directory links.
+                info = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+                if name in names:
+                    if not stat.S_ISLNK(info.st_mode):
+                        raise ValueError("Expected an instruction link.")
+                elif not stat.S_ISDIR(info.st_mode):
+                    raise ValueError("Expected an instruction directory.")
+            walk(root_fd, (), selected)
+        finally:
+            os.close(root_fd)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        raise ValueError("Cannot verify instruction projections.") from None
+    if not leaves:
+        raise ValueError("Empty instruction projection.")
+    encoded = json.dumps(records, ensure_ascii=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest(), frozenset(leaves)
+
+
+def instruction_paths(place: dict) -> frozenset[bytes]:
+    """Return only the exact owner-pinned instruction leaves."""
+    expected = place.get("instruction_digest")
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Invalid instruction digest.")
+    digest, leaves = instruction_inventory(Path(place["cwd"]))
+    if digest != expected:
+        raise ValueError("Instruction projections changed.")
+    return leaves
+
+
+def work_changes(place: dict, data: bytes) -> bytes:
+    """Keep tracked changes and every path outside the owner's exact instruction pin."""
+    if "instruction_digest" not in place:
+        return data
+    paths = instruction_paths(place)
+    return b"\0".join(
+        row for row in data.split(b"\0") if not (row.startswith(b"?? ") and row[3:] in paths)
+    )
+
+
+def snapshot(place: dict, *, created: tuple[Path, str] | None = None) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
     if any(
@@ -78,6 +262,27 @@ def snapshot(place: dict) -> tuple[str, str]:
         raise ValueError("Active Git operation.")
     anchor = guidance._hash([location, root.stat().st_dev, root.stat().st_ino])
     data = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+    if "instruction_digest" in place:
+        data = work_changes(place, data)
+        anchor = guidance._hash([anchor, place["instruction_digest"]])
+    if created and data != b"?? " + os.fsencode(created[0].relative_to(root)) + b"\0":
+        raise ValueError("Expected only the newly created file.")
+    if created:
+        module = created[0].stem
+        if (
+            module in sys.stdlib_module_names or module in sys.builtin_module_names
+            or any(p != created[0] and (p.name == module or p.name.startswith(module + "."))
+                   for p in root.iterdir())
+        ):
+            raise ValueError("Ambiguous module import.")
+        # -B suppresses bytecode writes, not reads. An ignored timestamp cache
+        # can execute old code for a recreated source of the same size.
+        cache = root / "__pycache__"
+        if cache.is_symlink() or cache.exists() and any(
+            p.name.casefold().startswith(module.casefold() + ".")
+            and p.name.casefold().endswith(".pyc") for p in cache.iterdir()
+        ):
+            raise ValueError("Ambiguous cached module.")
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
@@ -97,6 +302,11 @@ def snapshot(place: dict) -> tuple[str, str]:
             file_hash = hashlib.sha256()
             for block in iter(lambda: stream.read(65536), b""):
                 file_hash.update(block)
+            if created and (
+                os.fstat(stream.fileno()).st_nlink != 1
+                or file_hash.digest() != hashlib.sha256(created[1].encode()).digest()
+            ):
+                raise ValueError("Created file changed.")
             digest.update(file_hash.digest())
     if data:
         digest.update(git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"))
@@ -117,6 +327,26 @@ async function openCodeRead(...args) {
   const {stdout} = await promisify(execFile)("opencode", ["api", ...args],
     {timeout:3000, maxBuffer:2*1024*1024, encoding:"utf8"});
   return JSON.parse(stdout);
+}
+async function openCodeSession(sid,cwd) {
+  const raw=await openCodeRead("session.get","--param","sessionID="+sid);
+  // The v2.6 CLI wraps session.get in {data}. Older readers also receive
+  // the direct session. Never fall back from a malformed or mixed envelope.
+  const wrapped=Object.hasOwn(raw,"data");
+  if (wrapped && Object.keys(raw).length!==1) throw Error();
+  const session=wrapped ? raw.data : raw;
+  if (session?.id!==sid || session.location?.directory!==cwd || session.time?.archived!=null ||
+      session.parentID!=null || session.fork || session.revert) throw Error();
+  return session;
+}
+async function openCodeEdge(sid,cursor) {
+  // Some versions return cursors even for the first and last page.
+  // Require an empty terminal page before treating one as a boundary.
+  if (cursor==null) return true;
+  if (typeof cursor!=="string" || !cursor.trim()) return false;
+  const edge=await openCodeRead("GET","/api/session/"+sid+"/message?cursor="+encodeURIComponent(cursor));
+  return Array.isArray(edge?.data) && !edge.data.length &&
+    edge.cursor?.previous===null && edge.cursor.next===null;
 }
 export async function readProviderTurn({provider, sid, cwd, model, effort, blocks, running=false}) {
   const {createHash} = await import("node:crypto");
@@ -157,29 +387,28 @@ export async function readProviderTurn({provider, sid, cwd, model, effort, block
     } else if (provider === "opencode") {
       const matches = ref => ref && valid(ref.providerID) && valid(ref.id) &&
         ref.providerID+"/"+ref.id===model && (ref.variant??null)===(effort??null);
-      const check = info => requireMatch(info?.id===sid && info.location?.directory===cwd &&
-        info.time?.archived==null && info.parentID==null && !info.fork && !info.revert && matches(info.model));
-      const session = () => openCodeRead("session.get", "--param", "sessionID="+sid);
-      check(await session());
+      const check = async () => requireMatch(matches((await openCodeSession(sid,cwd)).model));
+      await check();
       const page = await openCodeRead("GET", "/api/session/"+sid+"/message?limit=16&order=asc");
-      requireMatch(Array.isArray(page?.data) && page.cursor && page.cursor.previous==null);
+      requireMatch(Array.isArray(page?.data) && page.cursor && typeof page.cursor==="object" &&
+        !Array.isArray(page.cursor) && await openCodeEdge(sid,page.cursor.previous));
       const rows = page.data;
       let i=0;
       while (["agent-switched","model-switched"].includes(rows[i]?.type)) {
         if (rows[i].type==="model-switched") requireMatch(matches(rows[i].model));
         i++;
       }
-      if (running && i===rows.length && !page.cursor.next) return null;
+      if (running && i===rows.length && await openCodeEdge(sid,page.cursor.next)) return null;
       const input=rows[i++], answer=rows[i];
       // The v2 adapter combines text segments with a single newline.
       requireMatch(input?.type==="user" && valid(input.id) && input.text===blocks.join("\n") &&
         [input.files,input.skills,input.agents].every(v=>v==null || (Array.isArray(v) && !v.length)));
-      if (running && !answer && !page.cursor.next) return {pendingTurn:hash(input.id)};
+      if (running && !answer && await openCodeEdge(sid,page.cursor.next)) return {pendingTurn:hash(input.id)};
       requireMatch(answer?.type==="assistant" && valid(answer.id) && !answer.error &&
         answer.finish!=="error" && matches(answer.model) && Array.isArray(answer.content) &&
         answer.content.some(part=>part.type==="text" && valid(part.text) ||
           part.type==="tool" && valid(part.id)));
-      check(await session());
+      await check();
       turn=input.id;
       observedModel=model;
       first=blocks.map(text=>({type:"text",text}));
@@ -249,8 +478,9 @@ export async function readProviderTurn({provider, sid, cwd, model, effort, block
 
 _READ = r"""
 import {createHostClient} from "@getpaseo/client/node";
-import {resolvePaseoHome, readDaemonInstance, readLocalCredentialForTarget,
-        isSameDaemonInstance} from "@getpaseo/server/daemon-files";
+import * as daemonFiles from "@getpaseo/server/daemon-files";
+import {isAbsolute} from "node:path";
+const {resolvePaseoHome, readDaemonInstance, isSameDaemonInstance}=daemonFiles;
 import {createHash} from "node:crypto";
 const id = process.argv[2], home = resolvePaseoHome();
 if (operation?.observer !== undefined) {
@@ -264,13 +494,43 @@ if (operation?.observer !== undefined) {
 const instance = await readDaemonInstance(home);
 if (!instance?.serverId || !/^(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost):\d+$/.test(instance.listen))
   throw Error();
-const client = createHostClient(instance.listen, {
+// Match the local CLI. A failed owner connection must never retry over TCP.
+const owner = instance.ownerEndpoint;
+if (owner != null ? (typeof owner!=="string" || !isAbsolute(owner))
+                  : typeof daemonFiles.readLocalCredentialForTarget!=="function") throw Error();
+// A transport close can carry the same reason text as the SDK's timer.
+let observing = operation === null, timedOut = false;
+const client = createHostClient(owner ?? instance.listen, {
+  trace:{
+    isEnabled:()=>observing,
+    beginSection(name, state) {
+      if (name === "paseo.connection.state")
+        timedOut = state?.to === "disconnected" && state.event === "CONNECT_TIMEOUT" &&
+                   state.reasonCode === "connect_timeout";
+    },
+    endSection() {}
+  },
   clientId:"kontor-direct-observe", clientType:"cli", connectTimeoutMs:5000,
   reconnect:{enabled:false},
-  localCredential:()=>readLocalCredentialForTarget(home,instance.listen)??undefined
+  ...(owner == null ? {
+    localCredential:()=>daemonFiles.readLocalCredentialForTarget(home,instance.listen)??undefined
+  } : {})
 });
 try {
-  await client.connect();
+  try {
+    await client.connect();
+  } catch (error) {
+    // Only a passive session read may retry a timed-out handshake. Reuse the
+    // same endpoint and the original read budget. Never repeat an operation.
+    if (!observing || !timedOut || client.helloRejection !== null ||
+        client.getConnectionState().status !== "disconnected") throw error;
+    observing = false;
+    const current = await readDaemonInstance(home);
+    if (!current || !isSameDaemonInstance(instance, current) ||
+        current.ownerEndpoint !== owner || current.listen !== instance.listen) throw error;
+    await client.connect();
+  }
+  observing = false;
   if (client.getLastServerInfoMessage()?.serverId !== instance.serverId) throw Error();
   const hash = s => createHash("sha256").update(s).digest("hex");
   // The CLI and SDK may present equivalent plugin fields in different orders.
@@ -300,6 +560,41 @@ try {
   function sameRecheck(calls,digest) {
     return pluginHash(calls.map(e=>e.item))===digest &&
       !calls.some((e,i)=>i && e.seqStart<=calls[i-1].seqEnd);
+  }
+
+  async function createdWorkdir(agent,sid,input,last,calls) {
+    const shell=calls.at(-1).item, detail=shell.detail;
+    if (Object.hasOwn(detail,"cwd")) return detail.cwd===agent.cwd;
+    // OpenCode's projected shell item omits the workdir. Read only the
+    // original provider session and bind its exact call to this turn.
+    if (agent.provider!=="opencode" || !/^ses_[A-Za-z0-9]{10,64}$/.test(sid)) return false;
+    const matches = m => m && m.providerID+"/"+m.id===agent.model &&
+      (m.variant??null)===(agent.effectiveThinkingOptionId??agent.thinkingOptionId??null);
+    if (!matches((await openCodeSession(sid,agent.cwd)).model)) return false;
+    const {data}=await openCodeRead("GET","/api/session/"+sid+"/message?limit=16&order=desc");
+    const index=data.findIndex(row=>row.type==="user");
+    const user=data[index], reply=data[1];
+    if (index<2 || data[0].type!=="idle" || data[0].outcome!=="succeeded" ||
+        user.text!==input.text || user.metadata?.paseoClientMessageId!==input.messageId ||
+        reply.id!==last.messageId || reply.finish!=="stop" ||
+        reply.content.filter(p=>p.type==="text").map(p=>p.text).join("\n")!==last.text) return false;
+    const turn=data.slice(1,index).reverse();
+    if (turn.some(row=>row.type!=="assistant" || row.error || row.finish==="error" ||
+        row.agent!==agent.currentModeId || !matches(row.model))) return false;
+    const tools=turn.flatMap(row=>row.content.filter(part=>part.type==="tool"));
+    if (tools.length!==calls.length || tools.some((tool,i)=>
+        tool.id!==calls[i].item.callId || tool.name!==calls[i].item.name)) return false;
+    const [read,write,state]=tools.map(t=>t.state);
+    const target=calls[0].item.detail.filePath;
+    return read.status==="error" && read.input.path===target &&
+      pluginHash(read.error)===pluginHash(calls[0].item.error) &&
+      write.status==="completed" && write.input.path===target &&
+      write.input.content===calls[1].item.detail.content &&
+      state.status==="completed" && state.input.workdir===agent.cwd &&
+      state.input.command===detail.command && state.metadata.exit===0 &&
+      Array.isArray(state.content) && state.content.every(p=>p.type==="text" && typeof p.text==="string") &&
+      state.content.map(p=>p.text).join("\n")===detail.output &&
+      state.metadata.status==="completed" && state.metadata.truncated===false;
   }
 
   // Reuse is anchored to the last sealed exchange, never to the first READY in
@@ -890,7 +1185,9 @@ try {
             (!tail.turnId || tail.turnId===accepted.turnId),
     error:agent.lastError?hash(agent.lastError):null
   };
-  if (operation?.step==="reply") {
+  // The two resume reads use this same validator for a created checkpoint.
+  // The final read also requires the exact entries captured before reservation.
+  function verifyReply(page,head,firstPage,agent) {
     // The logs CLI omits native provider, turn and sequence provenance.
     const rows=interval, segment=rows.slice(rows.indexOf(accepted));
     const named=x=>typeof x==="string" && !!x.trim();
@@ -942,13 +1239,16 @@ try {
         rows.some(e=>e!==accepted && e.item.messageId===input.messageId ||
                      e!==tail && e.item.messageId===last.messageId ||
                      e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
-    // A live foreground reply can contain a previously failed shell check.
-    // Verify the exact CLI tool sequence and never pair overlapping attempts.
+    // A reconciled failure requires the same non-overlapping CLI tool trace.
     const rechecked=operation.rechecked;
+    const calls=rechecked && segment.filter(e=>e.item.type==="tool_call");
     if (rechecked) {
-      const calls=segment.filter(e=>e.item.type==="tool_call");
-      if (operation.reviewId || operation.commit || operation.through || operation.following ||
-          !sameRecheck(calls,rechecked)) throw Error();
+      // Creation also binds progress messages. CLI logs omit reasoning.
+      const trace=operation.createdCheckpoint ?
+        segment.slice(1,-1).filter(e=>e.item.type!=="reasoning") : calls;
+      if (operation.reviewId || (operation.commit && !operation.createdCheckpoint) ||
+          operation.through || operation.following ||
+          !sameRecheck(trace,rechecked)) throw Error();
     }
     const spans=[];
     for (const e of segment) {
@@ -1026,6 +1326,18 @@ try {
           evidence.message!==expected.message || evidence.last!==expected.digest) throw Error();
       evidence.result=last.text;
     }
+    if (operation.step==="resume" &&
+        Object.entries(operation.original).some(([key,value])=>evidence[key]!==value)) throw Error();
+    return calls;
+  }
+  async function verifyOriginalReply() {
+    const calls=verifyReply(page,head,firstPage,agent);
+    if (operation.createdCheckpoint && (!calls || !await createdWorkdir(agent,sid,input,last,calls)))
+      throw Error();
+    return calls;
+  }
+  if (operation?.step==="reply") {
+    await verifyOriginalReply();
     console.log(JSON.stringify(evidence));
     return;
   }
@@ -1124,6 +1436,9 @@ try {
           entries.filter(e=>e.item.type==="user_message").length!==1 ||
           entries.some(e=>!["user_message","reasoning","assistant_message"].includes(e.item.type))))
         throw Error();
+      const created=step==="resume" && operation.createdCheckpoint;
+      const originalEntries=JSON.stringify(entries);
+      const calls=created ? await verifyOriginalReply() : null;
       // The caller commits the exact intent before admitting this single call.
       // EOF on the private socket means the supervisor disappeared. Do nothing.
       gate("?");
@@ -1131,6 +1446,9 @@ try {
       // intervening work. Only this pre-call branch can prove non-delivery.
       let ready=false;
       try {
+        // OpenCode can take two reads to confirm the original workdir.
+        // Sample the live queue and seat afterwards, then require identical entries.
+        if (created && !await createdWorkdir(agent,sid,input,last,calls)) throw Error();
         const [fresh,seat,inbox,daemon]=await Promise.all([
           client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000}),
           client.fetchAgent({agentId:id,timeout:5000}),
@@ -1141,7 +1459,7 @@ try {
           !fresh.error && !fresh.reset && !fresh.gap && !fresh.staleCursor &&
           !fresh.hasNewer && !fresh.hasOlder && fresh.epoch===page.epoch &&
           fresh.activeSegmentStartSeq===page.activeSegmentStartSeq &&
-          JSON.stringify(fresh.entries)===JSON.stringify(entries) &&
+          JSON.stringify(fresh.entries)===originalEntries &&
           (!reuse || reuseBoundary(fresh,current)===anchor) &&
           current?.id===id && !current.archivedAt && !current.activeTurn &&
           !current.nextTurnPending && current.waitingOn===0 && current.pendingPermissions?.length===0 &&
@@ -1153,7 +1471,8 @@ try {
           current.status===evidence.status && (current.lastError?hash(current.lastError):null)===evidence.error &&
           (current.backgroundWork?.runningCount ?? current.backgroundWork?.count ?? 0)===0 &&
           inbox.held===false && inbox.items?.length===0;
-      } catch { /* no send on an inconclusive final read */ }
+        if (ready && created) verifyReply(fresh,fresh,fresh,current);
+      } catch { ready=false; } // An inconclusive final read never releases the call.
       if (ready) gate("+");
       if (!ready || Date.now()>=operation.expiry) {
         fs.writeSync(operation.gate,"-");
@@ -1471,6 +1790,283 @@ def pool_hash(row):
     return hashlib.sha256(item.encode()).hexdigest()
 
 
+def _data_module(source: str) -> bool:
+    """Only a data-only module can leave the check script in sole control of stdout."""
+    # A module can otherwise print the expected line and exit zero during
+    # import or in the call under test. Never run the worker's source here.
+    if len(source) > 65536 or any(re.search(r"coding[:=]", line) for line in source.splitlines()[:2]):
+        return False
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if not all(isinstance(n, (ast.Assign, ast.FunctionDef)) for n in tree.body):
+        return False
+    pure = {"bool", "dict", "enumerate", "float", "frozenset", "int", "len", "list",
+            "set", "str", "tuple", "type", "NotImplementedError"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            if n.id.startswith("__") or n.id in vars(builtins) and n.id not in pure:
+                return False
+        elif isinstance(n, ast.FunctionDef):
+            if n.name.startswith("__") or n.decorator_list:
+                return False
+        elif isinstance(n, ast.Attribute):
+            if n.attr != "keys" or not isinstance(n.ctx, ast.Load):
+                return False
+        elif not isinstance(n, (
+            ast.Module, ast.arguments, ast.arg, ast.keyword, ast.Call, ast.Assign, ast.Return,
+            ast.If, ast.For, ast.Raise, ast.BoolOp, ast.boolop, ast.Compare, ast.cmpop,
+            ast.Subscript, ast.Constant, ast.Tuple, ast.Dict, ast.List, ast.Load, ast.Store,
+        )):
+            return False
+    return True
+
+
+def _module_check(command, module, output):
+    """Accept a small assertion script, never execute text from a tool trace."""
+    if not isinstance(command, str) or len(command) > 16384 or "…[truncated " in command:
+        return False
+    lines = command.removesuffix("\n").split("\n")
+    if any(re.search(r"coding[:=]", line) for line in lines[1:3]):
+        return False
+    if lines[-1] != "PY" or "PY" in lines[:-1]:
+        return False
+    # The observer cannot attest to the worker's PYTHONOPTIMIZE setting.
+    if lines[0] != "python3 -B -E - <<'PY'":
+        return False
+    names = set()
+
+    def literal(node):
+        match node:
+            case ast.Constant(value=value):
+                return type(value) in (str, int, float, bool, type(None))
+            case ast.Name(id=name):
+                return name in names
+            case ast.List(elts=items) | ast.Tuple(elts=items):
+                return all(map(literal, items))
+            case ast.Dict(keys=keys, values=items):
+                return all(map(literal, keys)) and all(map(literal, items))
+            case ast.Subscript(value=ast.Name(id=name), slice=ast.Slice(upper=ast.Constant(value=n),
+                                                                       lower=None, step=None)):
+                return name in names and type(n) is int
+        return False
+
+    def call(node):
+        return (
+            isinstance(node, ast.Call) and not node.keywords and all(map(literal, node.args))
+            and isinstance(node.func, ast.Attribute) and not node.func.attr.startswith("_")
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == module
+        )
+
+    def message(node, name):
+        return (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name
+            and not node.keywords and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+        )
+
+    def expected_failure(node):
+        # A partial implementation may explicitly check the remaining gap.
+        return (
+            isinstance(node, ast.Try) and not node.finalbody
+            and len(node.body) == len(node.handlers) == len(node.orelse) == 1
+            and isinstance(node.body[0], ast.Expr) and call(node.body[0].value)
+            and isinstance((handler := node.handlers[0]).type, ast.Name)
+            and handler.type.id == "NotImplementedError" and handler.name is None
+            and len(handler.body) == 1 and isinstance(handler.body[0], ast.Expr)
+            and message(handler.body[0].value, "print")
+            and isinstance(node.orelse[0], ast.Raise) and node.orelse[0].cause is None
+            and message(node.orelse[0].exc, "AssertionError")
+        )
+
+    try:
+        body = ast.parse("\n".join(lines[1:-1])).body
+        if not body or not isinstance(body[0], ast.Import) or len(body[0].names) != 1:
+            return False
+        name = body[0].names[0]
+        if name.name != module or name.asname is not None:
+            return False
+        asserted = False
+        reserved = {module, "NotImplementedError", "AssertionError", "print"}
+        for statement in body[1:]:
+            match statement:
+                case ast.Assign(targets=[ast.Name(id=target)], value=value) if not asserted:
+                    if target in reserved or target in names or not literal(value):
+                        return False
+                    names.add(target)
+                case ast.Assert(test=test, msg=None):
+                    if isinstance(test, ast.Compare):
+                        if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or not literal(test.comparators[0]):
+                            return False
+                        test = test.left
+                    if not call(test):
+                        return False
+                    asserted = True
+                case _:
+                    if not asserted or statement is not body[-1]:
+                        return False
+                    if expected_failure(statement):
+                        statement = statement.handlers[0].body[0]
+                    if not isinstance(statement, ast.Expr) or not message(statement.value, "print"):
+                        return False
+                    marker = statement.value.args[0].value
+                    return bool(marker.strip()) and output == marker + "\n"
+        # An import or the call under test can exit zero before the assertion finishes.
+        return False
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+
+
+class Creation(NamedTuple):
+    trace: str
+    work: str
+    created: tuple[Path, str]  # Local only. Never persist or send the source.
+
+
+def created_checkpoint(state, fields, place, rows) -> Creation:
+    """Reconcile one missing read, exact creation and successful check on a clean seat."""
+    recovery = state.get("recovery") or {}
+    if (
+        len(rows) < 7 or not _requested(fields, rows[-1], "KONTOR_CHECKPOINT")
+        or fields["brief"] not in rows[2]["text"]
+        or state.get("watch_rechecks") is not True or "initiator" in state
+        or state.get("review_required") or state.get("review_binding")
+        or not recovery.get("watch") or recovery["watch"] != state.get("watch_intent")
+        or recovery["attempts"] or recovery["initial"] != hashlib.sha256(b"").hexdigest()
+    ):
+        raise ValueError("Not an original watched checkpoint.")
+    trace = rows[3:-1]
+    calls = []
+    for row in trace:
+        if row.get("type") == "tool_call":
+            calls.append(row)
+        elif (
+            row.get("type") != "assistant_message" or not isinstance(row.get("text"), str)
+            or not row["text"].strip() or row["text"].startswith("[System Error] ")
+            or "…[truncated " in row["text"]
+        ):
+            raise ValueError("Unexpected checkpoint input.")
+    if len(calls) != 3:
+        raise ValueError("Expected exactly three tool calls.")
+    if (
+        any(not isinstance(row["callId"], str)
+            or not row["callId"].strip() for row in calls)
+        or len({row["callId"] for row in calls}) != 3
+    ):
+        raise ValueError("Expected distinct native calls.")
+    if calls[0].get("name") == "shell":
+        path, content = _codex_creation(state, fields, rows[2], calls, place["cwd"])
+    else:
+        attempts = state.get("attempts") or []
+        provider = attempts[-1]["provider"] if attempts else None
+        path, content = _read_creation(fields, calls, place["cwd"], provider=provider)
+    if not _data_module(content):
+        raise ValueError("Incomplete creation evidence.")
+    anchor, work = snapshot(place, created=(path, content))
+    if anchor != recovery["checkout"]:
+        raise ValueError("Created file belongs to a different checkout.")
+    return Creation(pool_hash(trace), work, (path, content))
+
+
+def _read_creation(fields, calls, cwd, *, provider=None):
+    read, write, check = calls
+    path = Path(read["detail"]["filePath"])
+    content, detail, meta = write["detail"]["content"], check["detail"], check["metadata"]
+    if (
+        not path.is_absolute() or str(path.parent) != cwd
+        or not re.fullmatch(r"[A-Za-z_]\w*\.py", path.name, re.ASCII)
+        or not re.search(r"(?<![\w./-])" + re.escape(path.name) + r"(?![\w/-]|\.\w)", fields["brief"])
+        or read["name"] != "read" or read["status"] != "failed"
+        or read["detail"] != {"type": "read", "filePath": str(path)}
+        or read["error"] != {"type": "tool.execution", "message": f"File not found: {path}"}
+        or write["name"] != "write" or write["status"] != "completed" or write.get("error") is not None
+        or write["metadata"].get("truncated") is not False
+        or not isinstance(content, str) or not content.strip() or "…[truncated " in content
+        or write["detail"] != {"type": "write", "filePath": str(path), "content": content}
+        or check["name"] != "shell" or check["status"] != "completed" or check.get("error") is not None
+        or detail["type"] != "shell" or ("cwd" in detail and detail["cwd"] != cwd)
+        # The projected OpenCode shell may omit both cwd and shellID. Only
+        # createdWorkdir can prove that command's directory from the same
+        # provider turn and tool call before checkpoint or continuation.
+        or ("cwd" not in detail and provider != "opencode")
+        or ("shellID" in meta and not re.fullmatch(r"sh_[A-Za-z0-9]+", meta["shellID"]))
+        or ("cwd" in meta and meta["cwd"] != cwd)
+        or meta.get("status") != "completed" or meta.get("truncated") is not False
+        or type(meta.get("exit")) is not int or meta["exit"] != 0
+        or type(detail.get("exitCode", 0)) is not int or detail.get("exitCode", 0) != 0
+        or not _module_check(detail["command"], path.stem, detail.get("output"))
+    ):
+        raise ValueError("Incomplete creation evidence.")
+    return path, content
+
+
+def _codex_creation(state, fields, request, calls, cwd):
+    """Accept only the assigned, exclusive Python creation recipe. Never run a tool transcript."""
+    attempt = state["attempts"][-1]
+    if (attempt["provider"] != "codex" or "reuse" in attempt
+            or request["messageId"] != attempt["accepted_id"]
+            or hashlib.sha256(request["text"].encode()).hexdigest() != attempt["prompt_hash"]
+            or not _missing_shell_read(calls[0], cwd)):
+        raise ValueError("Unbound Codex lookup.")
+
+    # This provider reports shell completions in detail, without OpenCode metadata.
+    # Require the exact ordered commands from the original brief, including the
+    # expected failing lookup. A substitute for a requested successful probe is not evidence.
+    brief = "\n" + fields["brief"] + "\n"
+    cursor = 0
+    for i, row in enumerate(calls):
+        detail = row["detail"]
+        command = detail["command"]
+        if (set(row) != {"type", "callId", "name", "status", "detail", "error"}
+                or row["name"] != "shell" or detail["type"] != "shell" or detail["cwd"] != cwd
+                or set(detail) != {"type", "command", "cwd", "output", "exitCode"}
+                or (i and (row["status"] != "completed" or row["error"] is not None
+                           or type(detail["exitCode"]) is not int or detail["exitCode"] != 0))
+                or not isinstance(command, str) or len(command) > 16384):
+            raise ValueError("Unexpected Codex shell evidence.")
+        token = "\n" + command + "\n"
+        at = brief.find(token)
+        if at < cursor or brief.find(token, at + 1) >= 0:
+            raise ValueError("Expected one ordered command in the assignment.")
+        cursor = at + len(token) - 1
+
+    read, write, check = (row["detail"] for row in calls)
+    match = re.fullmatch(r"ls -ld ([A-Za-z_]\w*\.py)", read["command"], re.ASCII)
+    if not match:
+        raise ValueError("Expected a single module lookup.")
+    path = Path(cwd) / match[1]
+    # Reconstruct the complete exclusive write from one bounded bytes literal.
+    # The caller separately proves the only changed file has exactly those bytes.
+    prefix = f"""python3 -I -B - <<'PY'
+import os,stat,hashlib
+assert os.getcwd()=={cwd!r}
+p={path.name!r}
+data="""
+    literal = write["command"].removeprefix(prefix).partition("\n")[0]
+    if not literal.startswith(("b'", 'b"')):
+        raise ValueError("Missing creation payload.")
+    try:
+        data = ast.literal_eval(literal)
+    except (SyntaxError, ValueError, RecursionError):
+        raise ValueError("Invalid creation payload.") from None
+    if not isinstance(data, bytes) or not data.strip() or "…[truncated " in data.decode():
+        raise ValueError("Incomplete creation payload.")
+    digest = hashlib.sha256(data).hexdigest()
+    expected = f"""{prefix}{data!r}
+assert hashlib.sha256(data).hexdigest()=={digest!r}
+with open(p,'xb') as f:
+    assert f.write(data)==len(data)
+    f.flush()
+    os.fsync(f.fileno())
+print('CREATED',hashlib.sha256(data).hexdigest())
+PY"""
+    if (write["command"] != expected or write["output"] != f"CREATED {digest}\n"
+            or not _module_check(check["command"], path.stem, check["output"])):
+        raise ValueError("Exclusive creation or check not proven.")
+    return path, data.decode()
+
+
 def _failed_read(row: dict) -> bool:
     """Recognize a completed lookup of a missing file, never an arbitrary shell failure."""
     detail, error = row.get("detail"), row.get("error")
@@ -1679,7 +2275,17 @@ def instruction(receipt: dict, nonce: str) -> str:
     )
 
 
-def native_resume(attempt, place, title, record, *, reserve=None):
+class CreatedResume(NamedTuple):
+    """Transient evidence for the two pre-send reads. Never part of the reservation."""
+
+    observation: dict
+    labels: dict
+    ready: int
+    probe: tuple[str, str]
+    trace: str
+
+
+def native_resume(attempt, place, title, record, *, reserve=None, created: CreatedResume | None = None):
     """Send once through the SDK or prove the reserved input on the same turn history."""
     resume = record["resume"]
     message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
@@ -1706,6 +2312,35 @@ def native_resume(attempt, place, title, record, *, reserve=None):
         last=guidance._sha(resume["last"]),
         expiry=resume["expiry"],
     )
+    if created is not None:
+        prior = created.observation
+        committed = "terminal_commit_sha256" in prior
+        if (
+            not reserve or record["reason"] != "checkpoint"
+            or committed == ("terminal_event_sha256" in prior)
+            or prior["input_id"] != resume["prior_input"]
+            or prior["input_sha256"] != attempt["prompt_hash"]
+            or prior["result_sha256"] != resume["last"]
+            or prior["session_sha256"] != resume["session"]
+            or prior["through"] != record["seq"]
+        ):
+            raise ValueError("Changed creation checkpoint.")
+        original = dict(
+            first=prior["first"], turn=prior["turn_id"], message=prior["message_id"],
+            footer=guidance._sha(prior["terminal_footer_sha256"]),
+        )
+        operation.update(
+            createdCheckpoint=True, rechecked=guidance._sha(created.trace),
+            ready=created.ready, labels=created.labels, original=original,
+            inputs=[created.probe, [prior["input_id"], prior["input_sha256"]]],
+        )
+        if committed:
+            operation["commit"] = guidance._sha(prior["input_sha256"])
+            original["committed"] = guidance._sha(prior["terminal_commit_sha256"])
+        else:
+            # A witnessed event retains its own authority. Never upgrade it
+            # to a commitment or downgrade a previously committed observation.
+            guidance._sha(prior["terminal_event_sha256"])
     if reserve:
         return _native(attempt, operation, reserve=reserve)
     proof = direct._mapping(_native(attempt, operation).get("admission"))

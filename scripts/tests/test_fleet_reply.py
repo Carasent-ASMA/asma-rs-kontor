@@ -952,7 +952,7 @@ class NativeReply(unittest.TestCase):
         self.assertTrue(watcher.pending(self.project))
         self.assertEqual(self.owner.sends, [fixture.PROMPT])
 
-    def committed(self, *, alter=lambda doc: None, body=ANSWER):
+    def committed(self, *, alter=lambda doc: None, body=ANSWER, tools=(READ,)):
         sdk = self.cli / "node_modules/@getpaseo/client/fixture.js"
         sdk.write_text(
             sdk.read_text().replace(
@@ -966,7 +966,7 @@ class NativeReply(unittest.TestCase):
             agent = document["agent"]
             page = document["page"]
             page["retirements"] = []
-            entry, _, tail = page["entries"][-3:]
+            entry, tail = page["entries"][2], page["entries"][-1]
             item = entry["item"]
             item["clientMessageId"] = item["messageId"]
             binding = [
@@ -994,7 +994,7 @@ class NativeReply(unittest.TestCase):
             )
             alter(document)
 
-        self.write(READ, answer(body), alter=inject)
+        self.write(*tools, answer(body), alter=inject)
 
     def closed(self, *, alter=lambda doc: None, body=ANSWER):
         self.a["info"]["Status"] = self.a["seat"]["status"] = "closed"

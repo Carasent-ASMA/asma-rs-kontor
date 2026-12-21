@@ -116,6 +116,8 @@ if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
     print(json.dumps(data["info"]))
 elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=asc"]:
     print(json.dumps(data["page"]))
+elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?cursor=edge%2Ftoken"]:
+    print(json.dumps(data["edge"]))
 else:
     sys.exit(1)
 """
@@ -130,6 +132,7 @@ const info={id:sid, location:{directory:cwd}, time:{created:1}, model:ref};
 const input={type:"user", text:"context\ncontinue", id:"first"};
 const answer={type:"assistant", id:"second", model:ref, content:[{type:"text",text:"ok"}]};
 const request={sid,cwd,provider:"opencode",model:"vendor/demo-flash",effort:"max",blocks:["context","continue"]};
+const boundary={data:[],cursor:{previous:null,next:null}};
 const proof=(data, overrides={}, cursor={}, args={})=>{
   writeFileSync("evidence.json", JSON.stringify({sid,info:{...info,...overrides},page:{data,cursor}}));
   return readProviderTurn({...request,...args});
@@ -137,6 +140,19 @@ const proof=(data, overrides={}, cursor={}, args={})=>{
 const result=await proof([input,answer]);
 assert.equal(result.model,request.model);
 assert.equal(result.provider,request.provider);
+// Captured CLI v2.6.4 structure, without provider identifiers or session text.
+const envelope={data:info}, cursors={previous:"edge/token",next:"edge/token"};
+const wrapped=(data, raw=envelope, cursor=cursors, args={}, edge=boundary)=>{
+  writeFileSync("evidence.json",JSON.stringify({sid,info:raw,page:{data,cursor},edge}));
+  return readProviderTurn({...request,...args});
+};
+assert.deepEqual(await wrapped([input,answer]),result);
+assert.equal((await wrapped([input],envelope,cursors,{running:true})).pendingTurn,result.turn);
+for(const raw of [{data:null},{data:{...info,id:"other"}},{...info,data:info},{error:"failed",data:info}])
+  await assert.rejects(wrapped([input,answer],raw));
+for(const edge of [{...boundary,data:[input]}, {data:[]}, {data:[],cursor:{previous:"more",next:null}}])
+  await assert.rejects(wrapped([input,answer],envelope,cursors,{},edge));
+await assert.rejects(wrapped([input,answer],envelope,{previous:"unreadable"}));
 assert.equal((await proof([input],{}, {},{running:true})).pendingTurn,result.turn);
 for (const rows of [
   [input], [answer,input], [input,input,answer], [{...input,text:"continue"},answer],
@@ -349,6 +365,88 @@ class NativeResume(unittest.TestCase):
             self.call(decline)
         self.assertTrue(self.reserved.exists())
         self.assertFalse(self.requests.exists())
+
+    def test_timeout_reconnects_only_for_an_unissued_read_on_the_same_host(self):
+        modules = self.cli / "node_modules/@getpaseo"
+        daemon = modules / "server/fixture.js"
+        (modules / "client/fixture.js").write_text(CLIENT.replace(
+            "connect:async()=>{},",
+            """
+  helloRejection:load().reject ? {reason:"denied"} : null,
+  getConnectionState:()=>({status:"disconnected",reason:"Connection timed out"}),
+  connect:async()=>{
+    fs.appendFileSync("connects", ".");
+    if (load().always || fs.readFileSync("connects","utf8")===".") {
+      const trace=arguments[1]?.trace;
+      if (!load().noTrace && trace?.isEnabled())
+        trace.beginSection("paseo.connection.state",{
+          to:"disconnected",event:load().event??"CONNECT_TIMEOUT",reasonCode:"connect_timeout"
+        });
+      throw Error(load().problem??"Connection timed out");
+    }
+  },""",
+        ))
+        calls = self.cli / "connects"
+        native = d.continuation
+        ready = dict(self.attempt, ready_id="original")
+        for scenario, changes, count in [
+            ("restored", {}, 2),
+            ("timeout twice", {"always": True}, 2),
+            ("rejected", {"reject": True}, 1),
+            ("other error", {"problem": "denied", "event": "TRANSPORT_ERROR"}, 1),
+            ("close with timeout text", {"event": "TRANSPORT_CLOSE"}, 1),
+            ("unknown cause", {"noTrace": True}, 1),
+            ("replaced", {}, 1),
+            ("send", {}, 1),
+        ]:
+            with self.subTest(scenario=scenario):
+                calls.unlink(missing_ok=True)
+                daemon.write_text(FILES.replace(
+                    "isSameDaemonInstance=()=>true",
+                    "isSameDaemonInstance=()=>" + json.dumps(scenario != "replaced"),
+                ))
+                if scenario == "send":
+                    with self.assertRaises(ValueError):
+                        self.call(self.reserve)
+                else:
+                    (self.cli / "page.json").write_text(json.dumps({**self.host, **changes}))
+                    with patch.object(native, "snapshot", return_value=("checkout", d._sha(""))):
+                        receipt = native.enroll(self.place, ready, self.rows[-1]["item"])
+                    if scenario == "restored":
+                        self.assertEqual((receipt["session"], receipt["seq"]), (self.session, 2))
+                    else:
+                        self.assertIsNone(receipt)
+                self.assertEqual(calls.read_text(), "." * count)
+                self.assertFalse(self.reserved.exists())
+                self.assertFalse(self.requests.exists())
+
+    def test_owner_socket_without_legacy_export_never_falls_back(self):
+        modules = self.cli / "node_modules/@getpaseo"
+        daemon = modules / "server/fixture.js"
+        modern = FILES.replace("export const readLocalCredentialForTarget=()=>undefined;", "")
+        client = modules / "client/fixture.js"
+        client.write_text(CLIENT.replace(
+            "function createHostClient(){",
+            """function createHostClient(target, options){
+  fs.appendFileSync("targets", target+"\\n");
+  if (target!=="/owner.sock" || "localCredential" in options) throw Error();
+""",
+        ))
+        for endpoint in (None, "relative", "/unavailable.sock", "/owner.sock"):
+            daemon.write_text(modern.replace(
+                'serverId:"host"', 'serverId:"host",ownerEndpoint:' + json.dumps(endpoint)
+            ))
+            if endpoint == "/owner.sock":
+                self.call(self.reserve)
+            else:
+                with self.assertRaises(ValueError):
+                    self.call(self.reserve)
+                self.assertFalse(self.reserved.exists())
+                self.assertFalse(self.requests.exists())
+        self.assertEqual((self.cli / "targets").read_text().splitlines(), [
+            "/unavailable.sock", "/owner.sock",
+        ])
+        self.assert_sent_once()
 
     def test_invalid_preflight_neither_reserves_nor_sends(self):
         for target, change in (

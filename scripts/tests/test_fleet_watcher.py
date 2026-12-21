@@ -318,8 +318,9 @@ def witnessed(enrolled, request, monkeypatch):
     """A live completion on a host without a durable turn commitment."""
     client = enrolled
     d = delivery.d
-    marker = "KONTOR_" + getattr(request, "param", "HANDOFF") + " " + delivery.GOAL
-    brief = delivery.TITLE + "\n" + marker
+    kind = getattr(request, "param", "HANDOFF")
+    marker = "KONTOR_" + ("CHECKPOINT" if kind == "CREATED" else kind) + " " + delivery.GOAL
+    brief = delivery.TITLE + ("\nCreate sample.py." if kind == "CREATED" else "") + "\n" + marker
     fields = json.loads(client.assignment.read_text())
     client.assignment.write_text(json.dumps(dict(fields, brief=brief)))
     monkeypatch.setattr(delivery, "PROMPT", brief + "\n\nReturn evidence.")
@@ -353,7 +354,7 @@ def witnessed(enrolled, request, monkeypatch):
     def native(attempt, operation, **kwargs):
         if operation["step"] != "reply":
             return transport(attempt, operation, **kwargs)
-        if "commit" in operation:
+        if "commit" in operation and "committed" not in client.page:
             raise ValueError("No committed completion on this host.")
         # Match the native reader's veto on unreconciled failed tools.
         if "rechecked" not in operation and any(
@@ -417,6 +418,10 @@ def test_witnessed_checkpoint_survives_owner_loss(installed, witnessed):
 
 @pytest.mark.parametrize("change", ["turn", "history", "work", "reply", "grant", "late"])
 def test_witnessed_checkpoint_does_not_follow_changed_evidence(installed, witnessed, change):
+    assert_changed_evidence_rejected(installed, witnessed, change, ["plan"])
+
+
+def assert_changed_evidence_rejected(installed, witnessed, change, expected_calls):
     job, _ = installed
     state = lose_owner(witnessed)
     if change == "turn":
@@ -435,10 +440,14 @@ def test_witnessed_checkpoint_does_not_follow_changed_evidence(installed, witnes
         witnessed.a["rows"].append(dict(type="user_message", messageId="other", text="New"))
     assert job.tick()[0]["status"] in ("held", "history_unconfirmed")
     assert delivery.d._read_state(witnessed.project, delivery.GOAL, observe=True) == state
-    assert witnessed.calls == ["plan"] and not witnessed.sent
+    assert witnessed.calls == expected_calls and not witnessed.sent
 
 
 def test_witnessed_checkpoint_revoked_after_reservation_never_sends(installed, witnessed):
+    assert_revoke_prevents_send(installed, witnessed, ["plan"])
+
+
+def assert_revoke_prevents_send(installed, witnessed, expected_calls):
     job, _ = installed
     d = delivery.d
     save = d._save
@@ -453,7 +462,7 @@ def test_witnessed_checkpoint_revoked_after_reservation_never_sends(installed, w
         witnessed.deliver(supervise=True)
     state = d._read_state(witnessed.project, delivery.GOAL, observe=True)
     assert "checkpoint_proof" in state and not state["recovery"]["attempts"]
-    assert witnessed.calls == ["plan"] and not witnessed.sent
+    assert witnessed.calls == expected_calls and not witnessed.sent
     assert job.tick() == []
 
 
