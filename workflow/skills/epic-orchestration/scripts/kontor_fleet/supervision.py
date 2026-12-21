@@ -145,6 +145,28 @@ def retire(project, goal, *, interrupted=None):
             withdraw(db, goal)
 
 
+def _shared_window(db):
+    """Budget only. The lease holder still checks every reservation afresh."""
+    from . import dispatch
+
+    busy = False
+    for (body,) in db.execute("SELECT body FROM supervised LEFT JOIN dispatch USING(goal)"):
+        try:
+            state = json.loads(body)
+            # Bound reviews can receive late replies. A sealed reply may
+            # still owe an owner notice. Neither is an expired ordinary job.
+            if not state.get("review_binding") and "reply_proof" not in state:
+                dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
+        except dispatch.DispatchError:
+            continue
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+            pass  # Missing or malformed data cannot establish expiry.
+        if busy:
+            return True
+        busy = True
+    return False
+
+
 def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
     from . import dispatch, notice
@@ -162,6 +184,8 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         ).fetchone():
             return []
         jobs = db.execute("SELECT goal, request FROM supervised ORDER BY rowid").fetchall()
+        if len(jobs) > 1 and _shared_window(db):
+            scan_until = None
     results = []
     for goal, raw in jobs:
         try:
@@ -273,7 +297,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     supervise=not receipt_only,
                     watch=request,
                     orphan=goal,
-                    scan_until=scan_until if len(jobs) == 1 else None,
+                    scan_until=scan_until,
                     authorize=verify,
                 )
                 status = receipt["status"]
