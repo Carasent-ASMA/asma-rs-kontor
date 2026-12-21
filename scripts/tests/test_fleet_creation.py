@@ -154,6 +154,13 @@ PY"""
         assert not d.continuation._module_check(command.replace(before, after), "sample")
 
 
+def test_known_optimized_interpreter_cannot_establish_a_bare_assert(monkeypatch):
+    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
+    bare = "python3 -B - <<'PY'\nimport sample\nassert sample.run() == 1\nPY"
+    assert not d.continuation._module_check(bare, "sample")
+    assert d.continuation._module_check(bare.replace("-B - ", "-B -E - "), "sample")
+
+
 def test_opencode_requires_explicit_matching_workdir(monkeypatch):
     """Exercise both real SDK comparison and read-only provider command shapes."""
     client = native.NativeReply()
@@ -169,7 +176,7 @@ from pathlib import Path
 data = json.loads(Path("raw.json").read_text())
 sid = "ses_00000000000000000000000000"
 if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
-    print(json.dumps({"data": data["session"]}))
+    print(json.dumps(data["response"]))
 elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=desc"]:
     print(json.dumps({"data": data["rows"]}))
 else:
@@ -200,12 +207,19 @@ else:
         user = dict(type="user", text=client.inputs[2]["text"])
         timeline = [dict(type="idle"), dict(type="assistant", content=raw), user]
 
-        def proof():
-            (client.cli / "raw.json").write_text(json.dumps(dict(session=session, rows=timeline)))
+        # v2.6.4 session.get wraps the session. Older clients return it directly.
+        def proof(response=None):
+            if response is None:
+                response = {"data": session}
+            (client.cli / "raw.json").write_text(json.dumps(dict(response=response, rows=timeline)))
             return d.reply.proof(state, attempt, place, watch.delivery.TITLE, labels, rows,
                                  terminal=terminal, creation=creation)
 
         assert "terminal_event_sha256" in proof()
+        assert proof(session) == proof()
+        for invalid in ({"data": None}, dict(session, data=session), {"data": session, "error": "failed"}):
+            with pytest.raises(ValueError):
+                proof(invalid)
         for obj, updates in (
             (session, dict(id="other")), (session, dict(location=dict(directory="/other"))),
             (user, dict(text="other")), (raw[0], dict(id="another")),
@@ -214,7 +228,11 @@ else:
         ):
             with patch.dict(obj, updates), pytest.raises(ValueError):
                 proof()
-        del used["workdir"]
+        with patch.dict(used):
+            del used["workdir"]
+            with pytest.raises(ValueError):
+                proof()
+        command.write_text("#!" + sys.executable + "\nraise SystemExit(1)\n")
         with pytest.raises(ValueError):
             proof()
         assert not (client.cli / "requests").exists()

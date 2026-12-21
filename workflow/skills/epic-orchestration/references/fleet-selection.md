@@ -417,6 +417,9 @@ files. Repeated worktree evidence stops recovery with `no_progress`.
 For a watched first checkpoint, a missing-file read can be reconciled
 when the same turn creates the named Python module at the clean checkout
 root and a Python check imports it, asserts against it and exits zero.
+Use `python3 -B -E -` for the here-document to prevent inherited Python
+optimization from disabling assertions. A known optimized environment
+cannot qualify an older check that omits `-E`.
 Both native views must agree on the ordered calls and turn. The shell
 must identify the original checkout. When OpenCode omits the directory
 from both views, its original session must confirm the exact input,

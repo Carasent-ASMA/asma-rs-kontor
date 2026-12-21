@@ -135,6 +135,26 @@ async function openCodeRead(...args) {
     {timeout:3000, maxBuffer:2*1024*1024, encoding:"utf8"});
   return JSON.parse(stdout);
 }
+async function openCodeSession(sid,cwd) {
+  const raw=await openCodeRead("session.get","--param","sessionID="+sid);
+  // The v2.6 CLI wraps session.get in {data}. Older readers also receive
+  // the direct session. Never fall back from a malformed or mixed envelope.
+  const wrapped=Object.hasOwn(raw,"data");
+  if (wrapped && Object.keys(raw).length!==1) throw Error();
+  const session=wrapped ? raw.data : raw;
+  if (session?.id!==sid || session.location?.directory!==cwd || session.time?.archived!=null ||
+      session.parentID!=null || session.fork || session.revert) throw Error();
+  return session;
+}
+async function openCodeEdge(sid,cursor) {
+  // Some versions return cursors even for the first and last page.
+  // Require an empty terminal page before treating one as a boundary.
+  if (cursor==null) return true;
+  if (typeof cursor!=="string" || !cursor.trim()) return false;
+  const edge=await openCodeRead("GET","/api/session/"+sid+"/message?cursor="+encodeURIComponent(cursor));
+  return Array.isArray(edge?.data) && !edge.data.length &&
+    edge.cursor?.previous===null && edge.cursor.next===null;
+}
 export async function readProviderTurn({provider, sid, cwd, model, effort, blocks, running=false}) {
   const {createHash} = await import("node:crypto");
   const hash = value => createHash("sha256").update(value, "utf8").digest("hex");
@@ -174,29 +194,28 @@ export async function readProviderTurn({provider, sid, cwd, model, effort, block
     } else if (provider === "opencode") {
       const matches = ref => ref && valid(ref.providerID) && valid(ref.id) &&
         ref.providerID+"/"+ref.id===model && (ref.variant??null)===(effort??null);
-      const check = info => requireMatch(info?.id===sid && info.location?.directory===cwd &&
-        info.time?.archived==null && info.parentID==null && !info.fork && !info.revert && matches(info.model));
-      const session = () => openCodeRead("session.get", "--param", "sessionID="+sid);
-      check(await session());
+      const check = async () => requireMatch(matches((await openCodeSession(sid,cwd)).model));
+      await check();
       const page = await openCodeRead("GET", "/api/session/"+sid+"/message?limit=16&order=asc");
-      requireMatch(Array.isArray(page?.data) && page.cursor && page.cursor.previous==null);
+      requireMatch(Array.isArray(page?.data) && page.cursor && typeof page.cursor==="object" &&
+        !Array.isArray(page.cursor) && await openCodeEdge(sid,page.cursor.previous));
       const rows = page.data;
       let i=0;
       while (["agent-switched","model-switched"].includes(rows[i]?.type)) {
         if (rows[i].type==="model-switched") requireMatch(matches(rows[i].model));
         i++;
       }
-      if (running && i===rows.length && !page.cursor.next) return null;
+      if (running && i===rows.length && await openCodeEdge(sid,page.cursor.next)) return null;
       const input=rows[i++], answer=rows[i];
       // The v2 adapter combines text segments with a single newline.
       requireMatch(input?.type==="user" && valid(input.id) && input.text===blocks.join("\n") &&
         [input.files,input.skills,input.agents].every(v=>v==null || (Array.isArray(v) && !v.length)));
-      if (running && !answer && !page.cursor.next) return {pendingTurn:hash(input.id)};
+      if (running && !answer && await openCodeEdge(sid,page.cursor.next)) return {pendingTurn:hash(input.id)};
       requireMatch(answer?.type==="assistant" && valid(answer.id) && !answer.error &&
         answer.finish!=="error" && matches(answer.model) && Array.isArray(answer.content) &&
         answer.content.some(part=>part.type==="text" && valid(part.text) ||
           part.type==="tool" && valid(part.id)));
-      check(await session());
+      await check();
       turn=input.id;
       observedModel=model;
       first=blocks.map(text=>({type:"text",text}));
@@ -325,9 +344,7 @@ try {
     // OpenCode's projected shell item omits the workdir. Read only the
     // original provider session and bind its exact call to this turn.
     if (agent.provider!=="opencode" || !/^ses_[A-Za-z0-9]{10,64}$/.test(sid)) return false;
-    const {data:session}=await openCodeRead("session.get","--param","sessionID="+sid);
-    if (session?.id!==sid || session.location?.directory!==agent.cwd ||
-        session.time?.archived!=null || session.parentID!=null || session.fork || session.revert) return false;
+    await openCodeSession(sid,agent.cwd);
     const {data}=await openCodeRead("GET","/api/session/"+sid+"/message?limit=16&order=desc");
     const index=data.findIndex(row=>row.type==="user");
     if (index<2 || data[0].type!=="idle" || data[index].text!==input.text) return false;
@@ -1517,7 +1534,14 @@ def _module_check(command, module):
     if not isinstance(command, str) or len(command) > 16384 or "…[truncated " in command:
         return False
     lines = command.removesuffix("\n").split("\n")
-    if lines[0] != "python3 -B - <<'PY'" or lines[-1] != "PY" or "PY" in lines[:-1]:
+    if lines[-1] != "PY" or "PY" in lines[:-1]:
+        return False
+    # -E disables PYTHONOPTIMIZE. A known optimized environment cannot
+    # establish an assertion with the unqualified historical invocation.
+    if lines[0] != "python3 -B -E - <<'PY'" and (
+        lines[0] != "python3 -B - <<'PY'" or sys.flags.optimize
+        or os.environ.get("PYTHONOPTIMIZE") not in (None, "", "0")
+    ):
         return False
     names = set()
 

@@ -116,6 +116,8 @@ if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
     print(json.dumps(data["info"]))
 elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=asc"]:
     print(json.dumps(data["page"]))
+elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?cursor=edge%2Ftoken"]:
+    print(json.dumps(data["edge"]))
 else:
     sys.exit(1)
 """
@@ -130,6 +132,7 @@ const info={id:sid, location:{directory:cwd}, time:{created:1}, model:ref};
 const input={type:"user", text:"context\ncontinue", id:"first"};
 const answer={type:"assistant", id:"second", model:ref, content:[{type:"text",text:"ok"}]};
 const request={sid,cwd,provider:"opencode",model:"vendor/demo-flash",effort:"max",blocks:["context","continue"]};
+const boundary={data:[],cursor:{previous:null,next:null}};
 const proof=(data, overrides={}, cursor={}, args={})=>{
   writeFileSync("evidence.json", JSON.stringify({sid,info:{...info,...overrides},page:{data,cursor}}));
   return readProviderTurn({...request,...args});
@@ -137,6 +140,19 @@ const proof=(data, overrides={}, cursor={}, args={})=>{
 const result=await proof([input,answer]);
 assert.equal(result.model,request.model);
 assert.equal(result.provider,request.provider);
+// Captured CLI v2.6.4 structure, without provider identifiers or session text.
+const envelope={data:info}, cursors={previous:"edge/token",next:"edge/token"};
+const wrapped=(data, raw=envelope, cursor=cursors, args={}, edge=boundary)=>{
+  writeFileSync("evidence.json",JSON.stringify({sid,info:raw,page:{data,cursor},edge}));
+  return readProviderTurn({...request,...args});
+};
+assert.deepEqual(await wrapped([input,answer]),result);
+assert.equal((await wrapped([input],envelope,cursors,{running:true})).pendingTurn,result.turn);
+for(const raw of [{data:null},{data:{...info,id:"other"}},{...info,data:info},{error:"failed",data:info}])
+  await assert.rejects(wrapped([input,answer],raw));
+for(const edge of [{...boundary,data:[input]}, {data:[]}, {data:[],cursor:{previous:"more",next:null}}])
+  await assert.rejects(wrapped([input,answer],envelope,cursors,{},edge));
+await assert.rejects(wrapped([input,answer],envelope,{previous:"unreadable"}));
 assert.equal((await proof([input],{}, {},{running:true})).pendingTurn,result.turn);
 for (const rows of [
   [input], [answer,input], [input,input,answer], [{...input,text:"continue"},answer],
