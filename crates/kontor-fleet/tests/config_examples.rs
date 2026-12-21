@@ -1198,13 +1198,16 @@ fn the_neutral_fleet_example_is_schema_2_and_names_no_real_account() {
     }
 
     let parsed = read("config/examples/orchestration/fleet.yml");
-    let allowed = [
-        "claude-primary",
-        "claude-secondary",
-        "codex-primary",
-        "cursor",
-        "opencode",
-    ];
+    let allowed = ["opencode-deepseek", "opencode-meta"];
+    assert_eq!(map(&parsed["models"], "models").len(), 2);
+    assert_eq!(map(&parsed["domains"], "domains").len(), 2);
+    for (key, id) in [
+        ("deepseek-flash", "deepseek/deepseek-flash"),
+        ("muse-ember", "meta/muse-ember-1.1"),
+    ] {
+        assert_eq!(parsed["models"][key]["id"].as_str(), Some(id));
+        assert_eq!(parsed["models"][key]["calibrated"].as_bool(), Some(false));
+    }
     let domains = map(required(&parsed, "domains", "fleet"), "fleet.domains");
     for (name, domain) in domains {
         let name = name.as_str().expect("a domain name");
@@ -1816,8 +1819,8 @@ fn route_snapshot(
 
 #[test]
 fn the_same_fleet_resolves_under_two_different_hosts() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
-    let first = read("config/examples/host.example.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
+    let first = read("tests/fixtures/config/host-multi-provider.yml");
     let second = read("tests/fixtures/config/host-alternate.yml");
 
     let first_route = resolve_on_host(&fleet, &first, "claude", "opus-example", "xhigh");
@@ -1864,8 +1867,8 @@ fn the_same_fleet_resolves_under_two_different_hosts() {
     // PIN-001: the snapshot is bound to the placement. A later host edit
     // changes the new placement's host-route hash, never the frozen canonical
     // fields or the old snapshot.
-    let fleet_text = text("config/examples/orchestration/fleet.yml");
-    let first_text = text("config/examples/host.example.yml");
+    let fleet_text = text("tests/fixtures/config/fleet-multi-provider.yml");
+    let first_text = text("tests/fixtures/config/host-multi-provider.yml");
     let frozen = route_snapshot(
         &first_route,
         &fleet_text,
@@ -1898,7 +1901,7 @@ fn the_same_fleet_resolves_under_two_different_hosts() {
 }
 
 const PROJECT: &str = "config/examples/orchestration/orchestration.yml";
-const QUALIFICATIONS: &str = "config/examples/orchestration/route-qualifications.yml";
+const QUALIFICATIONS: &str = "tests/fixtures/config/route-qualifications-multi-provider.yml";
 
 fn project() -> Value {
     read(PROJECT)["project"].clone()
@@ -1910,11 +1913,11 @@ const VERIFY_BINDING: &str = "team/01936f5a-0000-7000-8000-000000000001/verify";
 
 #[test]
 fn the_same_fleet_resolves_through_a_different_provider_route() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let opencode_route = resolve_binding(
         &fleet,
-        &read("config/examples/host.example.yml"),
+        &read("tests/fixtures/config/host-multi-provider.yml"),
         &qualifications,
         &project(),
         OPEN_BINDING,
@@ -1952,7 +1955,7 @@ fn the_same_fleet_resolves_through_a_different_provider_route() {
 
 #[test]
 fn an_unqualified_cross_provider_route_is_refused() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let mut host = read("tests/fixtures/config/host-cross-provider.yml");
     host["provider_accounts"]["opencode"]
@@ -1988,7 +1991,7 @@ fn an_unqualified_cross_provider_route_is_refused() {
 
 #[test]
 fn qualification_activation_and_records_are_hash_bound() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let cross = read("tests/fixtures/config/host-cross-provider.yml");
 
     let base = qualifications();
@@ -2071,7 +2074,7 @@ fn qualification_activation_and_records_are_hash_bound() {
 
 #[test]
 fn qualification_binds_canonical_identity_and_route_model_id() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let cross = read("tests/fixtures/config/host-cross-provider.yml");
     assert!(
@@ -2126,7 +2129,7 @@ fn qualification_binds_canonical_identity_and_route_model_id() {
 
 #[test]
 fn a_route_that_does_not_serve_the_model_is_refused() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let mut host = read("tests/fixtures/config/host-cross-provider.yml");
     let mut serves = Mapping::new();
@@ -2144,9 +2147,9 @@ fn a_route_that_does_not_serve_the_model_is_refused() {
 
 #[test]
 fn a_same_provider_remap_without_qualification_is_refused() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
-    let mut host = read("config/examples/host.example.yml");
+    let mut host = read("tests/fixtures/config/host-multi-provider.yml");
     host["provider_accounts"]["opencode"]["serves"]["open-example"] =
         Value::String("unproven-route-model".to_owned());
     assert_eq!(
@@ -2158,7 +2161,7 @@ fn a_same_provider_remap_without_qualification_is_refused() {
 
 #[test]
 fn an_incompatible_route_falls_through_the_configured_chain() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let cross = read("tests/fixtures/config/host-cross-provider.yml");
 
@@ -2183,7 +2186,7 @@ fn an_incompatible_route_falls_through_the_configured_chain() {
     // silently take the fallback.
     let direct = resolve_binding(
         &fleet,
-        &read("config/examples/host.example.yml"),
+        &read("tests/fixtures/config/host-multi-provider.yml"),
         &qualifications,
         &project(),
         FALLBACK_BINDING,
@@ -2197,7 +2200,7 @@ fn an_incompatible_route_falls_through_the_configured_chain() {
 
 #[test]
 fn a_chain_with_no_compatible_route_is_refused_without_substitution() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let mut host = read("tests/fixtures/config/host-cross-provider.yml");
     host["routes"]["codex"] = Value::Sequence(vec![]);
@@ -2226,7 +2229,7 @@ fn independent_vendor(
 
 #[test]
 fn vendor_independence_skips_the_partners_vendor_on_a_cross_provider_route() {
-    let mut fleet = read("config/examples/orchestration/fleet.yml");
+    let mut fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let cross = read("tests/fixtures/config/host-cross-provider.yml");
 
@@ -2262,9 +2265,9 @@ fn vendor_independence_skips_the_partners_vendor_on_a_cross_provider_route() {
 
 #[test]
 fn vendor_independence_falls_through_the_chain_without_relaxing_the_vendor() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
-    let mut host = read("config/examples/host.example.yml");
+    let mut host = read("tests/fixtures/config/host-multi-provider.yml");
     host["routes"]["claude"] = Value::Sequence(vec![]);
 
     let implement = resolve_binding(
@@ -2295,7 +2298,7 @@ fn vendor_independence_falls_through_the_chain_without_relaxing_the_vendor() {
 
 #[test]
 fn vendor_independence_is_refused_when_no_route_remains() {
-    let mut fleet = read("config/examples/orchestration/fleet.yml");
+    let mut fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
     let mut host = read("tests/fixtures/config/host-cross-provider.yml");
     for domain in ["claude", "codex", "cursor"] {
@@ -2336,6 +2339,7 @@ fn the_project_runtime_matrix_allows_every_host_route() {
     let pairs = runtime_pairs(project);
     for relative in [
         "config/examples/host.example.yml",
+        "tests/fixtures/config/host-multi-provider.yml",
         "tests/fixtures/config/host-alternate.yml",
         "tests/fixtures/config/host-cross-provider.yml",
     ] {
@@ -2361,9 +2365,9 @@ fn the_project_runtime_matrix_allows_every_host_route() {
 
 #[test]
 fn placement_refuses_a_route_outside_the_project_matrix() {
-    let fleet = read("config/examples/orchestration/fleet.yml");
+    let fleet = read("tests/fixtures/config/fleet-multi-provider.yml");
     let qualifications = qualifications();
-    let mut host = read("config/examples/host.example.yml");
+    let mut host = read("tests/fixtures/config/host-multi-provider.yml");
     host["provider_accounts"]["opencode"]["harness"] = Value::String("unlisted-harness".to_owned());
     assert_eq!(
         resolve_binding(&fleet, &host, &qualifications, &project(), OPEN_BINDING),

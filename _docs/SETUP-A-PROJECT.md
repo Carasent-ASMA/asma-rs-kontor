@@ -500,6 +500,8 @@ settings](CONFIGURATION.md#bootstrap-and-activated-settings).
 
 ### 7.1 Select the folder explicitly
 
+**Joining a project that already has a fleet?** Follow [Join an existing project on a new machine](operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md#join-an-existing-project-on-a-new-machine) to prepare only the private host file and check which local account will run. Skip `project-init` for that folder.
+
 Use one dedicated, editable folder per project and user. For a new folder,
 choose an absent destination under an existing writable directory. Use the
 physical path without symlinks. With the approved Kontor CLI, preview first,
@@ -507,20 +509,34 @@ then create the folder.
 
 ```sh
 kontor --tier operator project-init --config-dir "$CONFIG" --preview true
-kontor --tier operator project-init --config-dir "$CONFIG"
+kontor --tier operator project-init --config-dir "$CONFIG" --interactive true
 ```
+
+The second command asks for project and host values in a terminal. Press
+Enter to skip an unavailable model account. Supply credential references
+only. Type `:quit` or decline the final save to cancel without creating the
+folder. A saved walkthrough reports `body.setup.answers_saved: true`.
+Omit `--interactive true` for the scriptable copy of the examples.
 
 The preview writes nothing. For a fresh destination, expect
 `body.status` to change from `would_create` to `created`. The starter writes
 the embedded examples and an editable, Git-ignored `host.yml` based on
-`host.example.yml`. It omits `paseo-supervision.yml`, `attention.yml` and
-`attention.env`. The optional watchdog sample enables up to five concurrent
-successions. Review [seat supervision](CONFIGURATION.md#seat-supervision)
+`host.example.yml`. The three opt-in samples go under `optional/` in
+the destination. Leave them there. The watchdog sample enables automatic
+recovery if installed as a live policy. Review [seat supervision](CONFIGURATION.md#seat-supervision)
 before enabling it. The TPM cadence is independent.
+
+**Finish setup.** Follow `body.setup.steps` and the [copied README](../config/examples/README.md#finish-setup-in-this-folder)
+to choose project values, sign in privately and prove access. The example
+fleet contains DeepSeek Flash and Meta Muse Ember through OpenCode. Both
+start uncalibrated. Other fleet providers are commented examples. A
+successful copy or repeat inspection says nothing about account readiness.
 
 **Existing installations** keep their current folder. A repeat on a complete
 starter reports `existing` and lists default and edited files in `body.files`
-with their hashes. The starter refuses partial, unrecognized or unsafe trees
+with their hashes. Older starters can lack the three optional files. A repeat
+reports them as missing and leaves the folder untouched. The starter
+refuses partial, unrecognized or unsafe trees
 without overlaying them. A customized project may legitimately contain extra
 files. Inspect it in place and use the migration checks in §7.3. For a
 source-only installation, the [pinned archive procedure](../_docs/operations/2026-12-16-20-10-runbook-prepare-kontor-for-work.md#1-select-one-configuration-folder)

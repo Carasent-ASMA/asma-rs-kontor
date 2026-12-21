@@ -58,53 +58,38 @@ runtime:
 # `routes` below, and as a key here. `native_alias` is this host's own runtime
 # account id; the shared fleet policy never names it. `serves` maps a
 # canonical fleet model to the model id this route actually launches.
+# Replace the example aliases with verified local names. Use the ordinary
+# opencode alias only after confirming both vendor sign-ins and model access.
+# A credential is a reference. Never enter the value in this file.
 provider_accounts:
-  claude-primary:
-    provider: claude
-    native_alias: laptop-claude-1
-    harness: paseo
-    credential: keychain:kontor-example/claude-primary
-    serves:
-      opus-example: claude-opus-example
-  claude-secondary:
-    provider: claude
-    native_alias: laptop-claude-2
-    harness: paseo
-    credential: keychain:kontor-example/claude-secondary
-    serves:
-      opus-example: claude-opus-example
-  codex-primary:
-    provider: codex
-    native_alias: laptop-codex-1
-    harness: paseo
-    credential: keychain:kontor-example/codex-primary
-    serves:
-      sol-example: gpt-example
-  cursor:
-    provider: cursor
-    native_alias: laptop-cursor-1
-    harness: paseo
-    credential: keychain:kontor-example/cursor
-    serves:
-      grok-example: grok-example
-  opencode:
+  opencode-deepseek:
     provider: opencode
-    native_alias: laptop-open-model-1
+    native_alias: example-opencode
     harness: opencode
-    credential: keychain:kontor-example/opencode
-    serves:
-      open-example: example/model
+    credential: keychain:kontor-example/deepseek
+    serves: {deepseek-flash: deepseek/deepseek-flash}
+    efforts: [max]  # Optional restriction to verified runtime efforts.
+  opencode-meta:
+    provider: opencode
+    native_alias: example-opencode
+    harness: opencode
+    credential: keychain:kontor-example/meta
+    serves: {muse-ember: meta/muse-ember-1.1}
+    efforts: [max]
+  # Optional slot. Also enable its domain, model and chain in fleet.yml.
+  # claude-example:
+  #   provider: claude
+  #   native_alias: example-claude
+  #   harness: paseo
+  #   credential: keychain:kontor-example/claude
+  #   serves: {claude-example: claude-example}
+  #   efforts: [xhigh]
 
-# Route order and availability: a fleet domain maps to the logical slots this
-# host enables, in preference order. A slot omitted here is unavailable on this
-# host. A slot present in the fleet domain but not here is skipped, then the
-# policy descends to its next step. The canonical model id, effort and vendor
-# never change with the mapping.
+# Only enable slots available on this machine. Order them within each domain.
 routes:
-  claude: [claude-primary, claude-secondary]
-  codex: [codex-primary]
-  cursor: [cursor]
-  opencode: [opencode]
+  deepseek: [opencode-deepseek]
+  meta: [opencode-meta]
+  # claude: [claude-example]
 
 keychain:
   service_prefix: kontor-example

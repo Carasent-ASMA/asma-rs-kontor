@@ -1862,8 +1862,9 @@ claimable rather than assumed.
 ## Fleet configuration (`fleet.yml`)
 
 [`config/examples/orchestration/fleet.yml`](../config/examples/orchestration/fleet.yml)
-is the neutral schema-version-2 example: placeholder accounts, synthetic model
-ids and no real account. The runtime tests use
+is the schema-version-2 starter. It gives OpenCode two example routes,
+DeepSeek Flash and Meta Muse Ember. Slots are placeholders. Neither model
+starts calibrated. The runtime tests use
 `tests/fixtures/config/fleet.yml` instead, so they pass without the owner's
 fleet. Author the project's policy at `orchestration/fleet.yml` in the
 selected folder. Replace the placeholders and keep host-specific routes and
@@ -2719,7 +2720,9 @@ remaining exclusion into policy is outside this capability checkpoint.
 Choose an existing parent on the intended volume. Initialize an unused
 destination once with `kontor --tier operator project-init --config-dir "$CONFIG"`.
 Review the generated project identity, logical roots, host mapping and policy
-before use. The example identities and providers are placeholders.
+before use. Follow the copied README and `body.setup.steps`. Sign in using
+your own tools and keep only credential references in the folder. The
+alert and watchdog samples under `optional/` stay inactive.
 Keep unrelated projects in separate folders. No shared parent is needed.
 
 The portable project commands run from the trusted pack with Python and

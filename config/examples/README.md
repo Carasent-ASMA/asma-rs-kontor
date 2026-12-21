@@ -6,14 +6,69 @@ in your Kontor CLI.
 
 ```sh
 kontor --tier operator project-init --config-dir "$CONFIG" --preview true
-kontor --tier operator project-init --config-dir "$CONFIG"
+kontor --tier operator project-init --config-dir "$CONFIG" --interactive true
 ```
 
-The starter includes `host.yml` and omits the alert and watchdog samples.
-It preserves existing folders. See [first start](../../_docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly)
-for the file states and migration procedure. Replace the synthetic settings
-before selecting the folder. Nothing is connected, activated or authorized
-by creating it.
+For the guided path, run the second command in a terminal. The walkthrough
+asks for the project key, GitHub repository, base branch, Jira hostname,
+checkout and CLI paths, and a private data directory. For each OpenCode
+route, enter the verified local alias or press Enter to omit the account.
+Use a reference such as `env:MODEL_KEY` or `keychain:project/model`.
+Sign in and store the actual values separately. Never type a secret here.
+
+Type `:quit` or decline the final save to cancel before writing. On save,
+the walkthrough fills `orchestration/orchestration.yml`, `tracker/jira.yml`
+and `host.yml` in one new folder. It leaves governed publication unconfigured.
+Check `body.setup.answers_saved` and finish the checklist below. For an
+unattended copy of the examples, omit `--interactive true`. Preview and
+interactive setup are separate invocations.
+
+The new folder contains all shipped configuration examples and a private
+`host.yml`. An existing folder stays unchanged. The files under `optional/`
+are inactive. Creating the folder connects no account and starts no service.
+
+## Finish setup in this folder
+
+Follow `body.setup.steps` from the command output with this checklist. The
+checklist always appears on successful inspection. Kontor cannot infer
+readiness from edited files. If you use the Kontor AI team, give it the
+folder path and the outcome. Enter credentials yourself in the provider's
+sign-in flow or a private secret store. Share only redacted results.
+
+1. **Identify your project.** Set the project key, resource roots,
+   repositories, branch, tracker site and authorities in
+   `orchestration/orchestration.yml`. Match `tracker/jira.yml`, ticket
+   fields and workflow. Check team IDs, role bindings and the selected
+   packs. Replace every example ID or hash before using it.
+2. **Configure this machine.** Edit `host.yml` privately. Set paths, tools,
+   endpoints and the project CLI. If using Git, verify that `host.yml` is
+   ignored and untracked. Keep the template free of personal details.
+3. **Choose a fleet.** The example uses DeepSeek Flash and Meta Muse Ember
+   via OpenCode. Check the model IDs and effort in your local catalog.
+   Match each slot to your verified alias under `provider_accounts` and
+   list it under `routes`. Remove unavailable accounts. Review the runtime
+   allowlist, optional committee presets and `packs/session-prompts.yml`
+   lead default separately. A preset needing distinct providers needs more
+   than one provider even if your two models have different vendors.
+4. **Connect only services you use.** Sign in to your tracker, forge and
+   model providers using their own tools. Check each vendor login in
+   OpenCode. Point the tracker credential alias and each host credential
+   reference at your own store. Keep private keys outside the checkout.
+   Never paste credentials into YAML, command arguments or chat.
+5. **Verify before work.** Run `kontor git-policy --config-dir "$CONFIG"`,
+   read a known issue and check the intended repository. For Paseo, run
+   `paseo provider ls --json` and `paseo provider models opencode --json`.
+   Verify a harmless trial on each route. Both examples begin uncalibrated.
+   Test reviewers against a known defect before marking a model calibrated.
+   Preview the builder and reviewer with the actual builder vendor excluded
+   for review. If a required route is missing, pause that role. Verify the
+   effective account and model again on the first authorized session.
+6. **Select deliberately.** Pass this folder explicitly to the intended
+   tools. Keep alerts, automatic recovery and publication inactive until
+   separately approved. Leave the files in `optional/` as examples.
+
+See [first start](../../_docs/SETUP-A-PROJECT.md#71-select-the-folder-explicitly)
+for file states and migration.
 
 Links beginning with `../../_docs/` apply in the pack checkout only. When
 reading a copied README, open `_docs/SETUP-A-PROJECT.md` §7.1 and
@@ -62,9 +117,9 @@ may sit anywhere on the machine and have any name.
   host.example.yml             committed host schema example
   host.yml                     this machine only; git-ignored, never committed
   quota-signals.yml            optional vendor refusal wording
-  paseo-supervision.yml        optional watchdog policy (shipped example enabled)
-  attention.yml                optional alert policy in the selected folder
-  attention.env                alert environment sample only
+  optional/paseo-supervision.yml  inactive watchdog example
+  optional/attention.yml          inactive alert example
+  optional/attention.env          alert environment sample only
   .gitignore                   ignores host.yml
 ```
 
@@ -72,7 +127,7 @@ may sit anywhere on the machine and have any name.
 `orchestration/tpm-supervision.yml`, the `autonomous_tpm_v1` cadence profile.
 Keep the complete cadence profile. The schema test checks its top-level and
 nested keys. Separately, the daemon reads optional `paseo-supervision.yml`
-at the selected folder root. The shipped schema 2 example sets
+at the selected folder root. The schema 2 example in `optional/` sets
 `watchdog.enabled: true` and `recovery.max_concurrent_successions: 5`.
 For a fresh opt-out leave the file absent or supply a reviewed disabled
 policy before startup. Configured startup refuses the legacy state-root
@@ -223,9 +278,8 @@ preserves vendor independence, the placement is refused.
 `project.runtime.matrix` is an allowlist of provider/harness pairs, so a host
 route pair absent from it is refused before placement. A native alias or working
 provider changes only in `host.yml` and never requires a fleet edit.
-`tests/fixtures/config/host-alternate.yml` shows a second alias/order mapping and
-`tests/fixtures/config/host-cross-provider.yml` shows the same fleet through a
-different provider/harness route.
+The test fixtures under `tests/fixtures/config/` illustrate a separate
+multi-provider policy and a qualified cross-provider route.
 
 A placement records its resolved slot, native alias, provider, harness,
 route-native model id, qualification, canonical model, effort, vendor, policy

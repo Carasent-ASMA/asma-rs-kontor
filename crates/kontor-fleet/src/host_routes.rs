@@ -480,13 +480,13 @@ fn selector(value: &str) -> bool {
 mod tests {
     use super::*;
     use kontor_core::spec::{ModelRef, ProviderRef};
-    const FLEET: &str = include_str!("../../../config/examples/orchestration/fleet.yml");
-    const HOST: &str = include_str!("../../../config/examples/host.example.yml");
+    const FLEET: &str = include_str!("../../../tests/fixtures/config/fleet-multi-provider.yml");
+    const HOST: &str = include_str!("../../../tests/fixtures/config/host-multi-provider.yml");
     const ALTERNATE: &str = include_str!("../../../tests/fixtures/config/host-alternate.yml");
     const CROSS: &str = include_str!("../../../tests/fixtures/config/host-cross-provider.yml");
     const PROJECT: &str = include_str!("../../../config/examples/orchestration/orchestration.yml");
     const QUALIFICATIONS: &str =
-        include_str!("../../../config/examples/orchestration/route-qualifications.yml");
+        include_str!("../../../tests/fixtures/config/route-qualifications-multi-provider.yml");
 
     fn rung(slot: &str, model: &str, effort: EffortLevel) -> ModelRung {
         ModelRung {

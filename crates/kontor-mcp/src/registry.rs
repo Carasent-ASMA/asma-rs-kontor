@@ -7308,6 +7308,12 @@ pub static REGISTRY: &[ToolSpec] = &[
                 ArgType::Bool,
                 "Report differences from embedded defaults without writing.",
             ),
+            opt(
+                "interactive",
+                Place::Body,
+                ArgType::Bool,
+                "Walk through local setup in a terminal for a new folder. Enter references only.",
+            ),
         ],
         about: "Set up a project from embedded defaults. Preserve existing edits. No realm, credentials or network needed.",
     },
