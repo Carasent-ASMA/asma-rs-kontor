@@ -6,10 +6,11 @@ from unittest.mock import patch
 
 import pytest
 
-from kontor_fleet import dispatch as d
 import test_fleet_creation as creation
 import test_fleet_reply as native
 
+# Use the same checkout as the fixture, even with an older CLI on sys.path.
+d = creation.d
 checkout = creation.checkout
 MARKER, SOURCE = creation.MARKER, creation.SOURCE
 
@@ -47,6 +48,8 @@ PY"""
 
 
 def test_exact_codex_creation(checkout):
+    scripts = Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts"
+    assert Path(d.__file__).resolve() == scripts / "kontor_fleet/dispatch.py"
     root = Path(checkout["cwd"])
     anchor, clean = d.continuation.snapshot(checkout)
     fields, tools = shell_trace(root)
