@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import json
 import os
@@ -1789,11 +1790,46 @@ def pool_hash(row):
     return hashlib.sha256(item.encode()).hexdigest()
 
 
+def _data_module(source: str) -> bool:
+    """Only a data-only module can leave the check script in sole control of stdout."""
+    # A module can otherwise print the expected line and exit zero during
+    # import or in the call under test. Never run the worker's source here.
+    if len(source) > 65536 or any(re.search(r"coding[:=]", line) for line in source.splitlines()[:2]):
+        return False
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if not all(isinstance(n, (ast.Assign, ast.FunctionDef)) for n in tree.body):
+        return False
+    pure = {"bool", "dict", "enumerate", "float", "frozenset", "int", "len", "list",
+            "set", "str", "tuple", "type", "NotImplementedError"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name):
+            if n.id.startswith("__") or n.id in vars(builtins) and n.id not in pure:
+                return False
+        elif isinstance(n, ast.FunctionDef):
+            if n.name.startswith("__") or n.decorator_list:
+                return False
+        elif isinstance(n, ast.Attribute):
+            if n.attr != "keys" or not isinstance(n.ctx, ast.Load):
+                return False
+        elif not isinstance(n, (
+            ast.Module, ast.arguments, ast.arg, ast.keyword, ast.Call, ast.Assign, ast.Return,
+            ast.If, ast.For, ast.Raise, ast.BoolOp, ast.boolop, ast.Compare, ast.cmpop,
+            ast.Subscript, ast.Constant, ast.Tuple, ast.Dict, ast.List, ast.Load, ast.Store,
+        )):
+            return False
+    return True
+
+
 def _module_check(command, module, output):
     """Accept a small assertion script, never execute text from a tool trace."""
     if not isinstance(command, str) or len(command) > 16384 or "…[truncated " in command:
         return False
     lines = command.removesuffix("\n").split("\n")
+    if any(re.search(r"coding[:=]", line) for line in lines[1:3]):
+        return False
     if lines[-1] != "PY" or "PY" in lines[:-1]:
         return False
     # The observer cannot attest to the worker's PYTHONOPTIMIZE setting.
@@ -1925,6 +1961,8 @@ def created_checkpoint(state, fields, place, rows) -> Creation:
         attempts = state.get("attempts") or []
         provider = attempts[-1]["provider"] if attempts else None
         path, content = _read_creation(fields, calls, place["cwd"], provider=provider)
+    if not _data_module(content):
+        raise ValueError("Incomplete creation evidence.")
     anchor, work = snapshot(place, created=(path, content))
     if anchor != recovery["checkout"]:
         raise ValueError("Created file belongs to a different checkout.")

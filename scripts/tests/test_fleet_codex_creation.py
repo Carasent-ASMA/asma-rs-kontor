@@ -15,8 +15,8 @@ checkout = creation.checkout
 MARKER, SOURCE = creation.MARKER, creation.SOURCE
 
 
-def shell_trace(root):
-    data = SOURCE.encode()
+def shell_trace(root, source=SOURCE):
+    data = source.encode()
     digest = hashlib.sha256(data).hexdigest()
     missing = "ls -ld sample.py"
     create = f"""python3 -I -B - <<'PY'
@@ -45,6 +45,20 @@ PY"""
     ]
     brief = "\n".join([creation.FIELDS["brief"], missing, create, check])
     return dict(creation.FIELDS, brief=brief), calls
+
+
+def test_codex_rejects_self_reported_success(checkout):
+    root = Path(checkout["cwd"])
+    anchor, clean = d.continuation.snapshot(checkout)
+    source = 'print("OK")\nraise SystemExit(0)\n'
+    fields, tools = shell_trace(root, source)
+    (root / "sample.py").write_text(source)
+    recovery = dict(watch="registered", checkout=anchor, initial=clean, attempts=[])
+    attempt = dict(provider="codex", accepted_id="input", prompt_hash=d._sha(fields["brief"]))
+    state = dict(watch_intent="registered", watch_rechecks=True, recovery=recovery, attempts=[attempt])
+    rows = [{}, {}, dict(type="user_message", messageId="input", text=fields["brief"]), *tools, native.answer(MARKER)]
+    with pytest.raises(ValueError, match="Incomplete creation evidence"):
+        d.continuation.created_checkpoint(state, fields, checkout, rows)
 
 
 def test_exact_codex_creation(checkout):

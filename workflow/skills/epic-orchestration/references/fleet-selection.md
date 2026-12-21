@@ -436,7 +436,11 @@ root and a Python check imports it, asserts against it and exits zero.
 End the check with a literal nonempty success message such as
 `print("OK")`. For an expected partial failure, print the message in
 the `NotImplementedError` handler. The complete output must match that
-message and its newline. A zero exit alone can precede the assertion.
+message and its newline. A module can also print that line and exit
+early. This exception therefore covers only simple data transformations
+written as assignments and functions with a small set of built-ins.
+Imports, output, dynamic attribute access and unsupported syntax leave
+the checkpoint unconfirmed. The observer never runs the module.
 Use `python3 -B -E -` for the here-document to prevent inherited Python
 optimization from disabling assertions. An older invocation without
 `-E` remains unconfirmed. The three ordered calls may include intervening

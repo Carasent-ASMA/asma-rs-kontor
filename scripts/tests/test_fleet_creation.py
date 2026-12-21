@@ -72,6 +72,31 @@ def test_early_exit_is_not_a_completed_check(checkout, marker):
         d.continuation.created_checkpoint(state, FIELDS, checkout, rows)
 
 
+@pytest.mark.parametrize("source", [
+    'print("OK")\nraise SystemExit(0)\n',
+    'import os\nos.write(1, b"OK\\n")\nos._exit(0)\n',
+    'def run():\n    print("OK")\n    raise SystemExit(0)\n',
+    'def run():\n    import os\n    print("OK", flush=True)\n    os._exit(0)\n',
+    'def run():\n    f = print\n    f("OK")\n    raise SystemExit\n',
+])
+def test_module_cannot_report_its_own_success(checkout, source):
+    root = Path(checkout["cwd"])
+    anchor, clean = d.continuation.snapshot(checkout)
+    state = dict(watch_rechecks=True, watch_intent="registered",
+                 recovery=dict(watch="registered", checkout=anchor, initial=clean, attempts=[]))
+    (root / "sample.py").write_text(source)
+    tools = calls(root)
+    tools[1]["detail"]["content"] = source
+    detail = tools[-1]["detail"]
+    script = detail["command"].split("\n", 1)[1].removesuffix("PY")
+    result = subprocess.run([sys.executable, "-B", "-E", "-"], input=script, cwd=root,
+                            capture_output=True, text=True, check=True)
+    assert result.stdout == detail["output"] == "OK\n" and not result.stderr
+    rows = [{}, {}, dict(text=FIELDS["brief"]), *tools, native.answer(MARKER)]
+    with pytest.raises(ValueError):
+        d.continuation.created_checkpoint(state, FIELDS, checkout, rows)
+
+
 def test_exact_module_and_checkout(tmp_path, checkout):
     root = tmp_path.resolve() / "checkout"
     place = checkout
