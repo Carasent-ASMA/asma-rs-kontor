@@ -140,7 +140,7 @@ def test_native_trace_is_required(mode):
 
 @pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
 @pytest.mark.parametrize("change", ["none", "changed_tool", "changed_work", "race"])
-def test_restart_and_exactly_one_resume(installed, witnessed, change, monkeypatch):
+def test_restart_and_exactly_one_resume(installed, witnessed, change):
     job, _ = installed
     client = witnessed
     rows = client.a["rows"]
@@ -152,7 +152,8 @@ def test_restart_and_exactly_one_resume(installed, witnessed, change, monkeypatc
             return "checkout", "partial"
         return "checkout", client.work
 
-    monkeypatch.setattr(d.continuation, "snapshot", snapshot)
+    # Unwind before the fixture's own snapshot replacement.
+    client.enterContext(patch.object(d.continuation, "snapshot", snapshot))
     if change == "race":
         client.work = "different"
         assert client.deliver(supervise=True)["status"] == "held"
