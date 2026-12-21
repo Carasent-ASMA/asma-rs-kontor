@@ -1197,7 +1197,8 @@ class ConfigRefusalRenderTests(PackCase):
                 }
                 additions = {
                     Path(name): (REPO_ROOT / "workflow/skills" / name).read_bytes()
-                    for name in ("pr-review/scripts/review_evidence.py", "kontor-product-ux/SKILL.md")
+                    for name in ("pr-review/scripts/review_evidence.py",
+                                 "pr-review/scripts/draft_recovery.py", "kontor-product-ux/SKILL.md")
                 }
                 expected_files = 51 + len(decisions) + len(fleet_files) + len(additions)
                 self.assertIn(
