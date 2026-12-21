@@ -265,8 +265,9 @@ vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t },
   View: "View",
 }));
 
+const fleetRead = vi.hoisted(() => vi.fn());
 vi.mock("@getpaseo/plugin/client", () => ({
-  useRpc: () => async () => { throw new Error("Lifecycle RPC unavailable in this fixture"); },
+  useRpc: (rpc?: { name: string }) => rpc?.name === "capacity.session-status" ? fleetRead : async () => { throw new Error("Lifecycle RPC unavailable in this fixture"); },
   getPaseoClient: directory.getClient,
   useHosts: () => [
     { serverId: "host-a", status: "online" },
@@ -584,6 +585,7 @@ describe("SessionsScreen toolbar events", () => {
     clearSessionViews({ work: "all", status: "current" });
     harness.reset();
     directory.inputs = [];
+    fleetRead.mockReset();
     directory.getClient.mockReset();
     directory.getClient.mockImplementation(() => { throw new Error("No host in the sessions-screen event test"); });
     directory.state = {
@@ -1760,6 +1762,42 @@ describe("SessionsScreen toolbar events", () => {
     expect(screen.status()).toMatchObject({ "Native session ID": "lead" });
     expect(screen.status()).not.toHaveProperty("Fleet wait and recovery");
     expect(screen.lines()).toContain("Native project ID: prj_desk");
+  });
+
+  it("reads a supervised session once, without consulting an earlier goal label or opening ordinary chats", async () => {
+    const observedAt = "2026-12-21T01:10:50Z";
+    const agent = sessionEntry("supervised", { labels: { orchestration: "paseo-direct", operation: "old-goal" } });
+    const screen = renderDetails([agent, sessionEntry("ordinary")]);
+    fleetRead.mockImplementation(async scope => ({ ...scope, status: "ok",
+      data: { observedAt, phase: "accepted", recovery: "switch", reason: "pool_exhausted", revision: "a".repeat(64) } }));
+    screen.open("ordinary");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fleetRead).not.toHaveBeenCalled();
+    (screen.dialog()!.props.onClose as () => void)(); harness.flush();
+    screen.open("supervised");
+    await vi.advanceTimersByTimeAsync(1); harness.flush();
+    expect(screen.status()["Fleet wait and recovery"]).toBe("Account pool exhausted · new provider input accepted · observed " + observedAt);
+    expect(fleetRead).toHaveBeenCalledExactlyOnceWith({ hostId: "host-a", agentId: agent.id, workspaceId: agent.workspaceId,
+      projectId: agent.projectKey, updatedAt: agent.updatedAt });
+    directory.state = { ...(directory.state as object), entries: [{ ...agent, updatedAt: observedAt }] };
+    harness.flush(); await vi.advanceTimersByTimeAsync(1); harness.flush();
+    expect(screen.status()["Fleet wait and recovery"]).toBe("Unavailable in this session snapshot.");
+    expect(fleetRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a late fleet response after navigation and rejects another project's response", async () => {
+    const labels = { orchestration: "paseo-direct" };
+    const screen = renderDetails([sessionEntry("first", { labels }), sessionEntry("next", { labels })]);
+    let finish = () => {};
+    const data = { observedAt: "2026-12-21T01:10:50Z", recovery: "pending", reason: "handoff", phase: "resuming", revision: "c".repeat(64) };
+    fleetRead.mockImplementationOnce(scope => new Promise(resolve => {
+      finish = () => resolve({ ...scope, status: "ok", data });
+    })).mockImplementationOnce(async scope => ({ ...scope, projectId: "different", status: "ok", data }));
+    screen.open("first"); await vi.advanceTimersByTimeAsync(1);
+    (screen.dialog()!.props.onClose as () => void)(); harness.flush();
+    screen.open("next"); finish(); await vi.advanceTimersByTimeAsync(1); harness.flush();
+    expect(fleetRead).toHaveBeenCalledTimes(2);
+    expect(screen.status()["Fleet wait and recovery"]).toBe("Unavailable in this session snapshot.");
   });
 
   it("reports native parentage and independent declared associations in desk Details", () => {

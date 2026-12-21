@@ -12,7 +12,7 @@ const signals = {
   unknown: "Unknown",
 };
 
-export function sessionRowDetails(entry: DirectoryEntry, labelsComplete = false) {
+export function sessionRowDetails(entry: DirectoryEntry, labelsComplete = false, fleet: string | null = null) {
   // Native desk placement is already shown beside its role. Other projects also need exact IDs.
   const desk = entry.projectKey && nativeDesk(entry.projectName) !== null;
   const direct = entry.catalogCopyAt === undefined && !entry.archivedAt;
@@ -29,7 +29,7 @@ export function sessionRowDetails(entry: DirectoryEntry, labelsComplete = false)
     ...(refusal ? [{ label: "Provider signal", value: signals[refusal] + " · session snapshot" }] : []),
     // An idle seat can be reused with its original labels. They cannot identify the current goal or a recovery.
     ...(labelsComplete && entry.catalogCopyAt === undefined && entry.labels.orchestration === "paseo-direct"
-      ? [{ label: "Fleet wait and recovery", value: "Unavailable in this session snapshot." }] : []),
+      ? [{ label: "Fleet wait and recovery", value: fleet ?? "Unavailable in this session snapshot." }] : []),
     { label: "Background work", value: backgroundWorkDetail(entry) },
     { label: "Archive membership", value: entry.archivedAt === null ? "Not archived" : `Archived · ${entry.archivedAt}` },
     { label: "Attention", value: attentionLabel(entry) ?? "None recorded" },

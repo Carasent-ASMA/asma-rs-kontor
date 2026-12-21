@@ -1,4 +1,5 @@
 import { Capacity } from "./ai-capacity";
+import { useFleetStatus } from "./fleet-status";
 import { backgroundUnavailable, sessionStateCounts, type SessionStateCount } from "./session-state-counts";
 import { providerBlockedView, type ProviderRefusalReads } from "./provider-blocked-filter";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
@@ -3143,6 +3144,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
   const detailsEntry = detailsId === null || detailsWhereRef.current !== detailsWhere ? null : inFolder.find((entry) => entry.id === detailsId) ?? null;
   const detailsWork = detailsEntry ? sessionWork(detailsEntry) : { task: null, pr: null };
   const detailsLabelsComplete = state.labelsComplete === true;
+  const fleetStatus = useFleetStatus(host.id, hostOnline && state.live && !showBanner && detailsLabelsComplete ? detailsEntry : null);
   const closeDetails = () => {
     const target = detailsReturn();
     setDetailsId(null);
@@ -3181,7 +3183,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           <SessionTimeLines entry={detailsEntry} freshness={{ live: timesLive, readAt: state.lastUpdatedAt }} colors={colors} />
         </SessionDetailSection>
         <SessionDetailSection title="Role and placement" values={sessionDetailLines(detailsEntry, mappings, detailsLabelsComplete ? planFallbackNote(workstreamSources, workstreamReads, declaredScope(detailsEntry, mappings).epic, detailsEntry.projectKey, preferences.planAssociations[detailsEntry.id]) : null, detailsLabelsComplete ? derivedSource(detailsEntry) : null, detailsLabelsComplete)} colors={colors} />
-        <SessionDetailSection title="Native status and availability" values={sessionRowDetails(detailsEntry, detailsLabelsComplete)} colors={colors} />
+        <SessionDetailSection title="Native status and availability" values={sessionRowDetails(detailsEntry, detailsLabelsComplete, fleetStatus)} colors={colors} />
         {detailsWork.task || detailsWork.pr ? <SessionDetailSection title="Task and pull request" colors={colors} values={[
           ...(detailsWork.task ? [{ label: "Task", value: detailsWork.task }] : []), ...(detailsWork.pr ? [{ label: "Pull request", value: detailsWork.pr }] : [])]} /> : null}
         {retirement?.projections.get(detailsEntry.id) ? <SessionRetirementDetails projection={retirement.projections.get(detailsEntry.id)!} colors={colors} /> : null}
