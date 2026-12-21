@@ -129,8 +129,8 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def _reference(root: Path, value: object) -> Path:
-    """Resolve existing YAML files relative to the explicitly selected folder."""
+def _relative_yaml(value: object) -> Path:
+    """Share the project path grammar with unpublished Git snapshots."""
     if not isinstance(value, str) or not value.strip():
         raise DirectRouteError("Missing project YAML reference.")
     relative = Path(value)
@@ -142,7 +142,12 @@ def _reference(root: Path, value: object) -> Path:
         or relative.suffix not in {".yml", ".yaml"}
     ):
         raise DirectRouteError("Expected a project-relative YAML reference.")
-    resolved = (root / relative).resolve(strict=True)
+    return relative
+
+
+def _reference(root: Path, value: object) -> Path:
+    """Resolve existing YAML files relative to the explicitly selected folder."""
+    resolved = (root / _relative_yaml(value)).resolve(strict=True)
     if not resolved.is_relative_to(root) or not resolved.is_file():
         raise DirectRouteError("Expected a contained project YAML file.")
     return resolved

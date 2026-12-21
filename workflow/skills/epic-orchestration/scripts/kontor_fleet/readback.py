@@ -133,6 +133,7 @@ def session_status(watcher, selected: Path, project_id, workspace_id, agent_id, 
     project = guidance._config(selected)[0]
     _check(watcher._selected() == selected)
     state, request = _snapshot(project, slot)
+    _check(bool(state["attempts"]))
     attempt = state["attempts"][-1]
     _check(attempt["agent_id"] == agent_id)
     pin = Path(request["config"])

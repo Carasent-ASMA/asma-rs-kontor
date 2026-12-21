@@ -145,7 +145,8 @@ def _observed_state(rows) -> dict:
         and state.get("phase")
         in ("placing", "capacity", "sending", "accepted", "checking", "resuming", "superseded")
         and isinstance(state.get("attempts"), list)
-        and state["attempts"]
+        # A veto before the first native placement removes the sole proposal.
+        and (state["attempts"] or state["phase"] == "capacity")
         and all(isinstance(item, dict) for item in state["attempts"]),
         "Unknown assignment reservation.",
     )

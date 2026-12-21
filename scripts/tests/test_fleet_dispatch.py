@@ -973,6 +973,31 @@ class RecoveredBalance(unittest.TestCase):
         self.assertEqual(len(self.agents), 1)
         self.assertEqual(self.sends, [PROMPT])
 
+    def test_observe_first_placement_veto_before_any_native_effect(self):
+        self.reject = False
+        save = d._save
+
+        def veto(*args):
+            save(*args)
+            if args[3] == "placing":
+                self.hold = True
+
+        with patch.object(d, "_save", veto), self.assertRaisesRegex(ValueError, "on hold"):
+            self.deliver()
+        state = d._read_state(self.project, GOAL)
+        self.assertEqual((state["phase"], state["attempts"]), ("capacity", []))
+        with patch.object(d, "_paseo", side_effect=AssertionError("native call during observation")):
+            self.assertEqual(self.deliver(observe=True)["status"], "capacity")
+        self.assertEqual(d._read_state(self.project, GOAL), state)
+        self.assertFalse(self.agents or self.sends)
+        for phase in ("sending", "placing", "accepted", "checking", "resuming", "superseded"):
+            with self.subTest(phase=phase), self.assertRaisesRegex(ValueError, "Unknown assignment"):
+                d._observed_state([(state["revision"], json.dumps(dict(state, phase=phase)))])
+        self.hold = False
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
     def test_veto_revision_must_be_readable_and_current_at_send(self):
         self.first()
         self.increase()

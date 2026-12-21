@@ -82,7 +82,26 @@ def _priority_file(profile: dict[str, str], root: Path) -> bytes | None:
         return data
 
 
-def _priorities(files: dict[Path, bytes], personal: bytes) -> str:
+def _declared_fleet(files: dict[Path, bytes]) -> Path:
+    """Select the priority input from the same verified tree as its policy."""
+    from . import direct
+
+    try:
+        source = files[Path("orchestration/orchestration.yml")]
+        entry = direct._mapping(direct.yaml.load(source, Loader=direct._UniqueKeyLoader))
+        project = direct._mapping(entry.get("project"))
+        name = entry.get("fleet")
+        if entry.get("schema_version") != 1 or project.get("fleet", name) != name:
+            raise SelectionError("Inconsistent project configuration.")
+        path = direct._relative_yaml(name)
+        if path not in files:
+            raise SelectionError("Missing declared fleet.")
+        return path
+    except (KeyError, direct.DirectRouteError, direct.yaml.YAMLError) as exc:
+        raise SelectionError("Invalid fleet reference.") from exc
+
+
+def _priorities(files: dict[Path, bytes], personal: bytes, fleet: Path = _FLEET) -> str:
     """Allow reordering approved steps. Never change bindings or eligibility."""
     import yaml
     from .direct import _UniqueKeyLoader
@@ -105,7 +124,7 @@ def _priorities(files: dict[Path, bytes], personal: bytes) -> str:
         return doc, json.dumps(constraints, sort_keys=True, allow_nan=False)
 
     try:
-        source = files[_FLEET].decode("utf-8")
+        source = files[fleet].decode("utf-8")
         approved, fixed = parse(source)
         requested, proposed = parse(personal)
         if fixed != proposed:
@@ -127,10 +146,10 @@ def _priorities(files: dict[Path, bytes], personal: bytes) -> str:
             check, actual = parse(rendered)
             if actual != fixed or check["chains"] != chains:
                 raise SelectionError("Cannot preserve published controls.")
-            files[_FLEET] = rendered
+            files[fleet] = rendered
     except (KeyError, TypeError, yaml.YAMLError, RecursionError) as exc:
         raise SelectionError("Invalid fleet input.") from exc
-    return hashlib.sha256(files[_FLEET]).hexdigest()
+    return hashlib.sha256(files[fleet]).hexdigest()
 
 
 def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -276,10 +295,11 @@ class Tracker:
         files = _blobs(repo, tree)
         if retained:
             from .project import _regular
-            personal = _regular(pin / _FLEET) if digest else None
+            personal = _regular(pin / _declared_fleet(files)) if digest else None
         else:
             personal = _priority_file(profile, pin.parent)
-        if digest != (_priorities(files, personal) if personal is not None else None):
+        expected = _priorities(files, personal, _declared_fleet(files)) if personal is not None else None
+        if digest != expected:
             raise SelectionError("Selected fleet changed. Synchronize the selection.")
         self.verify_snapshot(pin, files, profile["project"])
 
@@ -289,7 +309,9 @@ class Tracker:
         """Keep validated config trees by content, including all prior versions."""
         tree = self.tree(repo, revision)
         files = _blobs(repo, tree)
-        dest = root / (tree if personal is None else tree + "." + _priorities(files, personal))
+        if personal is not None:
+            tree += "." + _priorities(files, personal, _declared_fleet(files))
+        dest = root / tree
         if not dest.exists():
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 draft = Path(tmp) / "config"
@@ -607,6 +629,8 @@ class Tracker:
                     pending.add(profile["installed_priorities"])
                 if "shared_fleet" in profile:
                     # verify_pin checked these bytes against the enrolled file.
+                    if self.fleet_path(selected) != selected / _FLEET:
+                        raise SelectionError("Five-file replication requires orchestration/fleet.yml.")
                     priorities = (selected / _FLEET).read_bytes()
                     if hashlib.sha256(priorities).hexdigest() != digest:
                         raise SelectionError("Priorities changed before replication.")

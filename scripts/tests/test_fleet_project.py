@@ -553,3 +553,71 @@ def test_required_watch_scope_rejects_a_reader_without_the_marker(labeled, monke
     with pytest.raises(ValueError, match="original assignment"):
         labeled.run_cli(observe=True)
     assert len(labeled.agents) == 1 and not labeled.sends
+
+
+@pytest.mark.parametrize("relative,decoy", [
+    ("orchestration/fleet.yml", False), ("settings/current.yaml", False),
+    ("settings/current.yaml", True),
+])
+def test_priority_snapshot_uses_declared_file_and_retains_history(projects, tmp_path, relative, decoy):
+    from kontor_fleet import project, tracking
+
+    upstream = tmp_path / "origin"
+    config = shutil.copytree(projects[0], upstream / "config")
+    entry = config / "orchestration/orchestration.yml"
+    entry.write_text(entry.read_text().replace("orchestration/fleet.yml", relative))
+    policy = (
+        "schema_version: 2\ndomains: {d: {provider: local}}\n"
+        "models: {a: {id: a}, b: {id: b}}\n"
+        "chains: {review: [[a], [b]]}\nbindings: {work: review}\n"
+    )
+    standard = config / "orchestration/fleet.yml"
+    if not decoy:
+        standard.unlink()
+    else:
+        standard.write_text(policy)
+    (config / relative).parent.mkdir(exist_ok=True)
+    (config / relative).write_text(policy)
+    git(upstream, "init", "-q", "-b", "master")
+    git(upstream, "add", "config")
+    git(upstream, "commit", "-qm", "approved")
+    repo = tmp_path / "checkout"
+    git(tmp_path, "clone", "-q", str(upstream), str(repo))
+    root = repo / "config"
+    private = tmp_path / "private.yml"
+    private.write_text(policy.replace("[a], [b]", "[b], [a]"))
+    private.chmod(0o600)
+
+    machine = tracking.Tracker(tmp_path / "machine/selector", project._identity, _fleet, "master")
+    target = shutil.copytree(root, tmp_path / "replica")
+    initial = machine.follow(repo, root, targets=json.dumps([str(target)]))
+    new = machine.set_priorities(initial, private)
+    assert yaml.safe_load(_fleet(new).read_bytes())["chains"]["review"] == [["b"], ["a"]]
+    if relative != "orchestration/fleet.yml":
+        result = machine.sync_replicas(new)
+        assert result["status"] == "held" and "Five-file" in result["reason"]
+        assert _fleet(target).read_text() == policy
+    if decoy:
+        assert (new / "orchestration/fleet.yml").read_text() == policy
+        assert (target / "orchestration/fleet.yml").read_text() == policy
+    assert _fleet(initial).read_text() == _fleet(root).read_text() == policy
+
+    bound = Project(root)
+    original = bound.bind(repo=repo)
+    tracker = bound.tracker()
+    with pytest.raises(SelectionError):
+        tracker.set_priorities(original, private)
+    pin = tracker.follow(repo, root, shared_fleet=str(private))
+    assert pin.name == new.name and bound.selected() == pin
+    assert bound.report(pin)["shared_fleet"] is True
+    assert bound.report(original)["shared_fleet"] is False
+    assert bound.report(root)["shared_fleet"] is False
+    private.write_text(policy)
+    assert bound.retained(pin.name) == pin and bound.retained(original.name) == original
+    for invalid in ("../" + pin.name, pin.name + ".x", pin.name.upper()):
+        with pytest.raises(SelectionError):
+            bound.retained(invalid)
+    _fleet(pin).chmod(0o600)
+    _fleet(pin).write_text(policy)
+    with pytest.raises(SelectionError):
+        bound.retained(pin.name)
