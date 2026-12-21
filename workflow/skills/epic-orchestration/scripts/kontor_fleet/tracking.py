@@ -52,6 +52,104 @@ def write_selection(target: Path, path: Path) -> None:
 
 
 _MAX_AGE = 300
+_PIN = re.compile(r"([a-f0-9]{40}(?:[a-f0-9]{24})?)(?:\.([a-f0-9]{64}))?")
+_FLEET = Path("orchestration/fleet.yml")
+
+
+def _priority_file(profile: dict[str, str], root: Path) -> bytes | None:
+    """One explicitly enrolled, operator-owned source, never a derived replica."""
+    if "shared_fleet" not in profile:
+        return None
+    path = Path(profile["shared_fleet"])
+    targets = [root, Path(profile["repo"]), *map(Path, json.loads(profile.get("targets", "[]")))]
+    if "consumer" in profile:
+        targets.append(Path(profile["consumer"]))
+    info = path.lstat()
+    if (
+        not path.is_absolute() or path.resolve(strict=True) != path
+        or path.suffix not in {".yml", ".yaml"} or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 4 * 1024 * 1024
+        or info.st_nlink != 1 or any(path.is_relative_to(target) for target in targets)
+        or path.parent.stat().st_mode & 0o022
+    ):
+        raise SelectionError("Expected a private fleet file outside the source and replicas.")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise SelectionError("Fleet file changed.")
+        data = stream.read(4 * 1024 * 1024 + 1)
+        if len(data) != info.st_size:
+            raise SelectionError("Private fleet changed during read.")
+        return data
+
+
+def _declared_fleet(files: dict[Path, bytes]) -> Path:
+    """Select the priority input from the same verified tree as its policy."""
+    from . import direct
+
+    try:
+        source = files[Path("orchestration/orchestration.yml")]
+        entry = direct._mapping(direct.yaml.load(source, Loader=direct._UniqueKeyLoader))
+        project = direct._mapping(entry.get("project"))
+        name = entry.get("fleet")
+        if entry.get("schema_version") != 1 or project.get("fleet", name) != name:
+            raise SelectionError("Inconsistent project configuration.")
+        path = direct._relative_yaml(name)
+        if path not in files:
+            raise SelectionError("Missing declared fleet.")
+        return path
+    except (KeyError, direct.DirectRouteError, direct.yaml.YAMLError) as exc:
+        raise SelectionError("Invalid fleet reference.") from exc
+
+
+def _priorities(files: dict[Path, bytes], personal: bytes, fleet: Path = _FLEET) -> str:
+    """Allow reordering approved steps. Never change bindings or eligibility."""
+    import yaml
+    from .direct import _UniqueKeyLoader
+
+    def parse(data):
+        doc = yaml.load(data, Loader=_UniqueKeyLoader)
+        if not isinstance(doc, dict) or doc.get("schema_version") != 2:
+            raise SelectionError("Expected a version 2 fleet.")
+        chains = doc.get("chains")
+        if not isinstance(chains, dict) or not chains:
+            raise SelectionError("Expected a nonempty fleet.")
+        if not all(
+            isinstance(name, str) and isinstance(chain, list)
+            and all(isinstance(step, list) and all(isinstance(rung, str) for rung in step)
+                    for step in chain)
+            for name, chain in chains.items()
+        ):
+            raise SelectionError("Invalid fleet steps.")
+        constraints = dict(doc, chains={key: sorted(value) for key, value in chains.items()})
+        return doc, json.dumps(constraints, sort_keys=True, allow_nan=False)
+
+    try:
+        source = files[fleet].decode("utf-8")
+        approved, fixed = parse(source)
+        requested, proposed = parse(personal)
+        if fixed != proposed:
+            raise SelectionError("Shared priorities cannot change published fleet constraints.")
+        # Never install private YAML, even when this parser regards a scalar,
+        # alias or tag as equivalent. Copy only a permutation of approved
+        # steps. Keep every other byte from the verified upstream document.
+        if approved["chains"] != requested["chains"]:
+            chains = {
+                key: [steps[steps.index(step)] for step in requested["chains"][key]]
+                for key, steps in approved["chains"].items()
+            }
+            root = yaml.compose(source, Loader=_UniqueKeyLoader)
+            node, = (v for k, v in root.value if k.value == "chains")
+            text = json.dumps(chains, ensure_ascii=False, separators=(",", ":"))
+            if not node.flow_style:
+                text += "\n"
+            rendered = (source[:node.start_mark.index] + text + source[node.end_mark.index:]).encode()
+            check, actual = parse(rendered)
+            if actual != fixed or check["chains"] != chains:
+                raise SelectionError("Cannot preserve published controls.")
+            files[fleet] = rendered
+    except (KeyError, TypeError, yaml.YAMLError, RecursionError) as exc:
+        raise SelectionError("Invalid fleet input.") from exc
+    return hashlib.sha256(files[fleet]).hexdigest()
 
 
 def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -185,11 +283,35 @@ class Tracker:
             raise SelectionError("project configuration must be a directory")
         return tree
 
-    def _snapshot(self, repo: Path, revision: str, root: Path, project: str) -> Path:
+    def verify_pin(self, pin: Path, profile: dict[str, str], *, retained: bool = False) -> None:
+        """Verify the Git base and a separately pinned optional fleet without refreshing."""
+        match = _PIN.fullmatch(pin.name)
+        if pin.parent != self._root() or not match or pin.is_symlink():
+            raise SelectionError("Invalid release snapshot.")
+        repo = Path(profile["repo"])
+        tree, digest = match.groups()
+        if not retained and self.tree(repo, profile["revision"]) != tree:
+            raise SelectionError("Published selection changed.")
+        files = _blobs(repo, tree)
+        if retained:
+            from .project import _regular
+            personal = _regular(pin / _declared_fleet(files)) if digest else None
+        else:
+            personal = _priority_file(profile, pin.parent)
+        expected = _priorities(files, personal, _declared_fleet(files)) if personal is not None else None
+        if digest != expected:
+            raise SelectionError("Selected fleet changed. Synchronize the selection.")
+        self.verify_snapshot(pin, files, profile["project"])
+
+    def _snapshot(
+        self, repo: Path, revision: str, root: Path, project: str, personal: bytes | None = None
+    ) -> Path:
         """Keep validated config trees by content, including all prior versions."""
         tree = self.tree(repo, revision)
-        dest = root / tree
         files = _blobs(repo, tree)
+        if personal is not None:
+            tree += "." + _priorities(files, personal, _declared_fleet(files))
+        dest = root / tree
         if not dest.exists():
             with tempfile.TemporaryDirectory(dir=root) as tmp:
                 draft = Path(tmp) / "config"
@@ -233,7 +355,8 @@ class Tracker:
         ):
             raise SelectionError("unsafe upstream installation")
 
-    def _update(self, root: Path, profile: dict[str, str], *, fetch: bool) -> Path:
+    def _update(self, root: Path, profile: dict[str, str], *, fetch: bool,
+                restore: bool = False) -> Path:
         """Publish a whole validated version at one atomic selection boundary."""
         repo = Path(profile["repo"])
         _git(repo, "check-ref-format", "refs/heads/" + self.branch)
@@ -247,6 +370,8 @@ class Tracker:
         if _origin(repo) != profile["origin"]:
             raise SelectionError("upstream origin changed")
         if not fetch and self._tip(repo) != profile.get("revision"):
+            if restore:
+                raise SelectionError("Tracked tip changed. Reconcile upstream before rollback.")
             fetch = True
         if fetch:
             _git(
@@ -263,7 +388,10 @@ class Tracker:
         before = profile.get("revision")
         if before and before != tip:
             _git(repo, "merge-base", "--is-ancestor", before, tip)
-        dest = self._snapshot(repo, tip, root, profile["project"])
+        personal = _priority_file(profile, root)
+        dest = self._snapshot(repo, tip, root, profile["project"], personal)
+        if personal != _priority_file(profile, root):
+            raise SelectionError("Priorities changed during selection.")
         if self._tip(repo) != tip or _origin(repo) != profile["origin"]:
             raise SelectionError("upstream moved during selection")
         # Only the final, verified directory may be used for admission.
@@ -273,7 +401,7 @@ class Tracker:
         if fetch:
             profile["checked"] = str(time.time())
         profile["revision"] = tip
-        if fetch:
+        if fetch or restore:
             _save(root / "follow.json", dict(profile))
         selection = self.selector
         if not selection.exists() or selection.read_text().strip() != str(dest):
@@ -319,6 +447,10 @@ class Tracker:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._check_root(root)
         with selection_lock(self.selector):
+            if os.path.lexists(root / "follow.json"):
+                previous = self.bound_profile(root)
+                if {"shared_fleet", "installed_priorities", "pending_priorities"}.intersection(previous):
+                    raise SelectionError("Restore published priorities before replacing enrollment.")
             project = self.project_key(selected)
             for name in json.loads(replicas.get("targets", "[]")):
                 self._check_target(Path(name), root, repo, project)
@@ -337,19 +469,37 @@ class Tracker:
                 fetch=True,
             )
 
+    def set_priorities(self, selected: Path, path: Path | None) -> Path:
+        """Update only the enrolled machine's optional priorities. None restores defaults."""
+        root = self._root()
+        self._check_root(root)
+        with selection_lock(self.selector):
+            if (
+                self.enrollment is not None or selected.parent != root
+                or Path(self.selector.read_text().strip()) != selected
+                or not _PIN.fullmatch(selected.name)
+            ):
+                raise SelectionError("Expected the enrolled machine selection.")
+            profile = self.bound_profile(root)
+            if path is not None:
+                profile["shared_fleet"] = str(path)
+            else:
+                profile.pop("shared_fleet", None)
+            # Offline restoration uses the already checked release. Do not
+            # renew freshness or move to a different upstream revision.
+            return self._update(root, profile, fetch=path is not None, restore=path is None)
+
     def refresh(self, selected: Path, *, force: bool = False) -> Path:
         """Only automatic selections follow upstream. A local selection stays local."""
         root = self._root()
         if selected.parent != root:
             return selected
-        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", selected.name):
+        if not _PIN.fullmatch(selected.name):
             raise SelectionError("invalid upstream snapshot name")
         self._check_root(root)
         with selection_lock(self.selector):
             saved = Path(self.selector.read_text().strip())
-            if saved.parent != root or not re.fullmatch(
-                r"[a-f0-9]{40}(?:[a-f0-9]{24})?", saved.name
-            ):
+            if saved.parent != root or not _PIN.fullmatch(saved.name):
                 raise SelectionError("machine selection changed")
             profile = self.bound_profile(root)
             age = time.time() - float(profile["checked"])
@@ -362,7 +512,8 @@ class Tracker:
                 # A read during a network outage may retain the last verified pin.
                 # New assignments and explicit sync require fresh upstream evidence.
                 previous = self._snapshot(
-                    Path(profile["repo"]), profile["revision"], root, profile["project"]
+                    Path(profile["repo"]), profile["revision"], root, profile["project"],
+                    _priority_file(profile, root),
                 )
                 if previous != saved:
                     raise
@@ -385,6 +536,8 @@ class Tracker:
             profile = self.bound_profile(self._root())
             if Path(self.selector.read_text().strip()) != selected:
                 raise SelectionError("selection advanced during handoff")
+            if "shared_fleet" in profile:
+                result["shared_fleet"] = profile["shared_fleet"]
             result.update(
                 source="origin/" + self.branch,
                 revision=profile["revision"],
@@ -419,10 +572,10 @@ class Tracker:
             or repo.resolve(strict=True) != repo
             or _origin(repo) != profile["origin"]
             or self._tip(repo) != revision
-            or selected.name != self.tree(repo, revision)
         ):
             raise SelectionError("Expected the current published project snapshot.")
-        self.verify_snapshot(selected, _blobs(repo, selected.name), profile["project"])
+        source = _priority_file(profile, root)
+        self.verify_pin(selected, profile)
         if verify_project is not None:
             verify_project(repo, revision)
         # Snapshot verification reads every policy file. Recheck the live
@@ -433,6 +586,7 @@ class Tracker:
             self.bound_profile(root) != profile
             or _origin(repo) != profile["origin"]
             or self._tip(repo) != revision
+            or _priority_file(profile, root) != source
             or not os.path.samestat(latest, selector)
             or latest.st_mode != selector.st_mode
             or latest.st_uid != selector.st_uid
@@ -445,7 +599,7 @@ class Tracker:
     def sync_replicas(self, selected: Path) -> dict[str, object]:
         """Propagate only the five enrolled fleet files at the release boundary."""
         import yaml
-        from .release import reconcile
+        from .release import read, reconcile
 
         root = self._root()
         self._check_root(root)
@@ -462,14 +616,38 @@ class Tracker:
                 or profile.get("config_path", "config") != self.config_path
                 or _origin(repo) != profile["origin"]
                 or self._tip(repo) != profile["revision"]
-                or selected.name != self.tree(repo, profile["revision"])
             ):
                 raise SelectionError("upstream changed before release")
-            self.verify_snapshot(selected, _blobs(repo, selected.name), profile["project"])
+            self.verify_pin(selected, profile)
             for target in targets:
                 self._check_target(target, root, repo, profile["project"])
             digest = str(self.selection_report(selected, True)["policy_hash"])
             try:
+                options = {}
+                pending = set(profile.get("pending_priorities", "").split())
+                if "installed_priorities" in profile:
+                    pending.add(profile["installed_priorities"])
+                if "shared_fleet" in profile:
+                    # verify_pin checked these bytes against the enrolled file.
+                    if self.fleet_path(selected) != selected / _FLEET:
+                        raise SelectionError("Five-file replication requires orchestration/fleet.yml.")
+                    priorities = (selected / _FLEET).read_bytes()
+                    if hashlib.sha256(priorities).hexdigest() != digest:
+                        raise SelectionError("Priorities changed before replication.")
+                    options["priorities"] = priorities
+                if pending:
+                    options["previous_priorities"] = tuple(pending)
+                if ("shared_fleet" in profile
+                        and profile.get("installed_priorities") != digest):
+                    # Publish the accepted digest before the first replica write.
+                    # On a crash retain only past digests still present at a target.
+                    actual = {
+                        hashlib.sha256(data).hexdigest()
+                        for target in targets
+                        if (data := read(target / _FLEET.parent, _FLEET.name)) is not None
+                    } if "pending_priorities" in profile else set()
+                    profile["pending_priorities"] = " ".join(sorted((pending & actual) | {digest}))
+                    _save(root / "follow.json", dict(profile))
                 result = reconcile(
                     repo,
                     targets,
@@ -479,7 +657,16 @@ class Tracker:
                     expected_project=profile["project"],
                     branch=self.branch,
                     config_path=self.config_path,
+                    **options,
                 )
+                if options:
+                    profile.pop("pending_priorities", None)
+                    if "shared_fleet" in profile:
+                        profile["installed_priorities"] = digest
+                    else:
+                        profile.pop("installed_priorities", None)
+                    _save(root / "follow.json", dict(profile))
+                    self.verify_pin(selected, profile)
                 if "realm_id" in profile:
                     from .replica import replicate
 

@@ -207,3 +207,150 @@ def test_snapshot_verification_rechecks_source_at_return(world, monkeypatch, cha
     monkeypatch.setattr(tracking.Tracker, "verify_snapshot", delayed)
     with pytest.raises(tracking.SelectionError, match="changed during verification"):
         tracker.published_source(selected)
+
+
+def test_priorities_keep_published_controls_and_preserve_private_edits(world, tmp_path):
+    import json
+    import shutil
+
+    tracker, upstream, repo, _ = world
+    policy = b"schema_version: 2\nchains: {review: [[a], [b]]}\nrules: {independent: true}\n"
+    _policy(upstream / "config").write_bytes(policy)
+    _git(upstream, "commit", "-qam", "approve routes")
+    replica = tmp_path / "installation"
+    shutil.copytree(upstream / "config", replica)
+    consumer = repo / "config"
+    first = tracker.follow(
+        repo, consumer, consumer=str(consumer), targets=json.dumps([str(replica)])
+    )
+    private = tmp_path / "private.yml"
+    change = policy.replace(b"[a], [b]", b"[b], [a]")
+    private.write_bytes(change)
+    private.chmod(0o600)
+    selected = tracker.set_priorities(first, private)
+    assert selected != first and tracker.consumer_fleet_dir(consumer) == selected
+    with pytest.raises(tracking.SelectionError, match="Restore"):
+        tracker.follow(repo, consumer)
+    assert tracker.published_source(selected)[0] == repo.resolve()
+    rendered = _policy(selected).read_bytes()
+    assert _policy(first).read_bytes() == policy
+    assert yaml.safe_load(rendered) == yaml.safe_load(change)
+    assert tracker.sync_replicas(selected)["changes"][0]["after"] == tracking.hashlib.sha256(rendered).hexdigest()
+    assert _policy(replica).read_bytes() == rendered
+    assert tracker.sync_replicas(selected)["changes"] == []
+    private.write_bytes(change + b"# update\n")
+    assert tracker.refresh(selected) == selected
+    private.write_bytes(policy)
+    with pytest.raises(tracking.SelectionError):
+        tracker.published_source(selected)
+    fresh = tracker.refresh(selected)
+    assert selected != fresh and _policy(selected).read_bytes() == rendered
+    assert tracker.sync_replicas(fresh)["changes"]
+    assert _policy(replica).read_bytes() == policy
+    _policy(replica).write_bytes(b"local: true\n")
+    assert tracker.sync_replicas(fresh)["status"] == "held"
+    assert _policy(replica).read_bytes() == b"local: true\n"
+    _policy(replica).write_bytes(policy)
+    for bad in (change.replace(b"true", b"1"), change.replace(b"[b]", b"[other]"),
+                change + b"schema_version: 2\n"):
+        private.write_bytes(bad)
+        with pytest.raises(ValueError):
+            tracker.refresh(fresh)
+        assert tracker.selector.read_text().strip() == str(fresh)
+    private.unlink()
+    private.symlink_to(_policy(first))
+    with pytest.raises(tracking.SelectionError):
+        tracker.refresh(fresh)
+    checked = tracker.bound_profile(first.parent)["checked"]
+    upstream.rename(tmp_path / "offline")
+    restored = tracker.set_priorities(fresh, None)
+    assert tracker.bound_profile(first.parent)["checked"] == checked
+    assert restored == first and tracker.sync_replicas(restored)["changes"] == []
+    assert _policy(replica).read_bytes() == policy
+    assert _policy(tmp_path / "offline" / "config").read_bytes() == policy
+    profile = tracker.bound_profile(first.parent)
+    assert not {"shared_fleet", "installed_priorities"}.intersection(profile)
+    tracker.verify_pin(selected, profile, retained=True)
+    _policy(selected).chmod(0o600)
+    _policy(selected).write_bytes(policy)
+    with pytest.raises(tracking.SelectionError):
+        tracker.verify_pin(selected, profile, retained=True)
+
+@pytest.mark.parametrize("expression", ["yes", "on", "!!bool true", "&flag true", "true"])
+def test_priorities_never_install_private_scalars_or_aliases(expression):
+    approved = (b"schema_version: 2\nchains:\n  lead: [[a], [b]]\n"
+                b"rules: {independent: true, count: 1000, enabled: true}\n")
+    proposed = ("schema_version: 2\nchains: {lead: [[b], [a]]}\nrules: {independent: "
+                + expression + ", count: 1_000, enabled: "
+                + ("*flag" if expression.startswith("&") else "true") + "}\n").encode()
+    files = {tracking._FLEET: approved}
+    digest = tracking._priorities(files, proposed)
+    rendered = files[tracking._FLEET]
+    assert rendered.split(b"rules:")[1] == approved.split(b"rules:")[1]
+    assert yaml.safe_load(rendered)["chains"]["lead"] == [["b"], ["a"]]
+    assert tracking._priorities(files, rendered) == digest
+    for variant in (b"01750", b"!!int 1000"):
+        candidate = {tracking._FLEET: approved}
+        tracking._priorities(candidate, proposed.replace(b"1_000", variant))
+        assert candidate[tracking._FLEET] == rendered
+    merged = proposed.replace(b"rules: {", b"rules: {<<: {")[:-2] + b"}}\n"
+    with pytest.raises(ValueError):
+        tracking._priorities({tracking._FLEET: approved}, merged)
+
+
+def test_untrusted_priority_sources_stay_private(world, tmp_path):
+    import os
+    tracker, _, repo, _ = world
+    private = tmp_path / "source.yml"
+    private.write_text("source")
+    private.chmod(0o600)
+    profile = dict(shared_fleet=str(private), repo=str(repo))
+    root = tracker._root()
+    assert tracking._priority_file(profile, root) == b"source"
+    for key, value in (("consumer", str(tmp_path)), ("repo", str(tmp_path)),
+                       ("targets", tracking.json.dumps([str(tmp_path)]))):
+        with pytest.raises(ValueError):
+            tracking._priority_file({**profile, key: value}, root)
+    for mode in (0o644, 0o620):
+        private.chmod(mode)
+        with pytest.raises(ValueError):
+            tracking._priority_file(profile, root)
+    private.chmod(0o600)
+    os.link(private, tmp_path / "alias.yml")
+    with pytest.raises(ValueError):
+        tracking._priority_file(profile, root)
+    (tmp_path / "alias.yml").unlink()
+    private.write_bytes(b"x" * (4 * 1024 * 1024 + 1))
+    with pytest.raises(ValueError):
+        tracking._priority_file(profile, root)
+
+
+def test_pending_replica_digest_survives_loss_of_publisher(world, tmp_path, monkeypatch):
+    import json
+    import shutil
+    from kontor_fleet import release
+    tracker, upstream, repo, _ = world
+    approved = b"schema_version: 2\nchains: {lead: [[a], [b]]}\n"
+    _policy(upstream / "config").write_bytes(approved)
+    _git(upstream, "commit", "-qam", "publish routes")
+    replica = tmp_path / "installed"
+    shutil.copytree(upstream / "config", replica)
+    first = tracker.follow(repo, repo / "config", targets=json.dumps([str(replica)]))
+    private = tmp_path / "source.yml"
+    private.write_bytes(approved.replace(b"[a], [b]", b"[b], [a]"))
+    private.chmod(0o600)
+    active = tracker.set_priorities(first, private)
+    reconcile = release.reconcile
+
+    def stop(*args, **kwargs):
+        reconcile(*args, **kwargs)
+        raise InterruptedError("caller lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(release, "reconcile", stop)
+        assert tracker.sync_replicas(active)["status"] == "held"
+    assert _policy(replica).read_bytes() == _policy(active).read_bytes()
+    assert tracker.set_priorities(active, None) == first
+    assert tracker.sync_replicas(first)["changes"]
+    assert _policy(replica).read_bytes() == approved
+    assert "pending_priorities" not in tracker.bound_profile(first.parent)

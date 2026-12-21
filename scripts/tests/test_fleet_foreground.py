@@ -254,8 +254,8 @@ def test_historical_dispatch_keeps_its_original_non_delegated_retry(local):
     assert local.sends == [delivery.PROMPT] and len(local.sent) == 1
 
 
-def test_standalone_cli_guards_new_local_dispatch_only_once(local):
-    args = cli._commands().parse_args(
+def dispatch_args(local, *extra):
+    return cli._commands().parse_args(
         [
             "--config-dir",
             str(local.project.config),
@@ -270,9 +270,50 @@ def test_standalone_cli_guards_new_local_dispatch_only_once(local):
             str(local.host),
             "--excluded-vendor",
             "excluded",
-            "--guard-dispatch",
+            *extra,
         ]
     )
+
+
+@pytest.mark.parametrize("phase", ["placing", "sending", "resuming"])
+def test_source_change_during_final_reservation_check_blocks_effect(local, phase):
+    args = dispatch_args(local)
+    if phase == "resuming":
+        with patch.object(local, "deliver", lambda **_: cli.run(args)):
+            local.start()
+
+    policy = local.project.config / "orchestration/tooling.yml"
+    original = policy.read_bytes()
+    changed = original.replace(b"team/example/make: DEV", b"team/example/make: OTHER")
+    assert changed != original
+    pending = dispatch._check_pending
+
+    def revoke(db, goal, slot, state):
+        pending(db, goal, slot, state)
+        if state["phase"] == phase:
+            policy.write_bytes(changed)
+
+    with (
+        patch.object(dispatch, "_check_pending", revoke),
+        pytest.raises(ValueError, match="Selection moved"),
+    ):
+        cli.run(args)
+    assert policy.read_bytes() == changed
+    assert len(local.agents) == int(phase != "placing")
+    assert local.sends == ([delivery.PROMPT] if phase == "resuming" else [])
+    if phase == "resuming":
+        assert not local.sent and not dispatch._read_state(*local.lease)["recovery"]["attempts"]
+
+    policy.write_bytes(original)
+    expected = "reply_observed" if phase == "resuming" else "accepted"
+    assert cli.run(args)["status"] == expected
+    assert len(local.agents) == 1 and local.sends == [delivery.PROMPT]
+    if phase == "resuming":
+        assert len(local.sent) == 1
+
+
+def test_standalone_cli_guards_new_local_dispatch_only_once(local):
+    args = dispatch_args(local, "--guard-dispatch")
     with (
         patch.object(foreground, "_protect", initial),
         patch.object(dispatch.continuation, "enroll", return_value=None),

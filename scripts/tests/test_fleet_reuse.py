@@ -40,15 +40,32 @@ def guidance(request):
 
 @unittest.skipUnless(shutil.which("node"), "needs Node for the qualified client bridge")
 class SettledSeat(unittest.TestCase):
+    host = {
+        "provider_accounts": {
+            "one": {"provider": "primary", "native_alias": "local", "serves": {"a": "a/b"}},
+            "other": {"provider": "secondary", "native_alias": "old", "serves": {"b": "b/c"}},
+        },
+        "routes": {"primary": ["one"], "secondary": ["other"]},
+    }
+
     def setUp(self):
         # Keep the real pins, result, lease and watch tables. Only routing and
         # guidance evaluation are synthetic, along with the CLI and SDK host.
         self.account = "one"
         resolve = fixture.Dispatch.resolve
+        configure = fixture.Dispatch.setUp
+        self.host = deepcopy(self.host)
+
+        def enroll(owner):
+            configure(owner)
+            owner.host.write_text(json.dumps(self.host))
+
+        self.enterContext(patch.object(fixture.Dispatch, "setUp", enroll))
 
         def route(owner, *args, **kwargs):
             result = resolve(owner, *args, **kwargs)
-            return dict(result, binding_key=fixture.BINDING, account=self.account)
+            return dict(result, binding_key=fixture.BINDING, account=self.account,
+                        host_hash=d._sha(owner.host.read_text()))
 
         self.enterContext(patch.object(d.guidance, "_evaluate", guidance))
         seat = self.seat = bridge.NativeReply()
@@ -240,6 +257,99 @@ class SettledSeat(unittest.TestCase):
             return evidence
 
         with patch.object(d.continuation, "session", retire_slot):
+            self.assert_blocked()
+
+    def test_unrelated_host_alias_preserves_the_verified_seat(self):
+        self.prepare()
+        self.host["provider_accounts"]["other"].update(native_alias="new", serves={"b": "b/d"})
+        self.owner.host.write_text(json.dumps(self.host))
+        self.seat.deliver()
+        self.assertEqual(self.next_state()["attempts"][0]["agent_id"], self.seat.a["info"]["Id"])
+        self.assertEqual(self.seat.state(), self.previous)
+        self.assertEqual(len(self.owner.agents), 1)
+
+    def test_host_authority_or_shared_alias_change_requires_reconciliation(self):
+        self.prepare()
+        for account, changes in (
+            ("one", {"credential": "different"}),
+            ("other", {"native_alias": "local"}),
+            ("other", {"provider": "primary"}),
+            ("other", {"credential": "different"}),
+        ):
+            with self.subTest(account=account, changes=changes):
+                value = deepcopy(self.host)
+                value["provider_accounts"][account].update(changes)
+                self.owner.host.write_text(json.dumps(value))
+                self.assert_blocked()
+        self.owner.host.write_text(json.dumps(dict(self.host, routes={})))
+        self.assert_blocked()
+
+    def legacy_seat(self):
+        self.prepare()
+        # Model the previous release's sealed record, which lacks the
+        # provider projection. Never edit a live assignment to upgrade it.
+        for key in ("seat_host", "seat_placement"):
+            self.previous.pop(key)
+        with d.guidance._history(self.seat.project) as db:
+            db.execute("UPDATE dispatch SET body=? WHERE goal=?",
+                       (json.dumps(self.previous), fixture.GOAL))
+
+    def test_missing_legacy_seat_is_not_a_vacancy_after_alias_change(self):
+        self.legacy_seat()
+        self.host["provider_accounts"]["other"]["native_alias"] = "new"
+        self.owner.host.write_text(json.dumps(self.host))
+        with patch.dict(self.seat.a["seat"], workspaceId="other"):
+            self.assert_blocked()
+
+    def test_missing_legacy_seat_after_both_host_and_policy_change(self):
+        self.legacy_seat()
+        self.host["provider_accounts"]["other"]["native_alias"] = "new"
+        self.owner.host.write_text(json.dumps(self.host))
+        policy = self.owner.root / "orchestration/fleet.yml"
+        policy.write_text("{} # unrelated comment")
+        resolve = d.direct.resolve_direct
+
+        def fresh(*args, **kw):
+            return dict(resolve(*args, **kw), policy_hash=d._sha(policy.read_text()))
+
+        with patch.object(d.direct, "resolve_direct", fresh):
+            physical = self.seat.a["seat"]
+            with patch.dict(physical, workspaceId="another"):
+                self.assert_blocked()
+            with patch.dict(physical, labels=dict(physical["labels"], role="other")):
+                self.assert_blocked()
+            with patch.dict(physical, id="gone"):
+                self.assert_blocked()
+
+    def test_retained_host_proves_only_the_original_seat(self):
+        self.legacy_seat()
+        old = self.owner.root / "retained"
+        old.write_bytes(self.owner.host.read_bytes())
+        self.host["provider_accounts"]["other"]["native_alias"] = "new"
+        self.owner.host.write_text(json.dumps(self.host))
+        self.assert_blocked()
+        self.owner.place.write_text(json.dumps(dict(self.owner.placement,
+                                                   previous_host_file=str(old))))
+        original = old.read_bytes()
+        old.write_bytes(original + b" ")
+        self.assert_blocked()
+        old.write_bytes(original)
+        with patch.dict(self.seat.a["seat"], workspaceId="other"):
+            self.assert_blocked()
+        with patch.dict(self.host, routes={}):
+            self.owner.host.write_text(json.dumps(self.host))
+            self.assert_blocked()
+        self.owner.host.write_text(json.dumps(self.host))
+        self.seat.deliver()
+        self.assertEqual(self.next_state()["attempts"][0]["agent_id"], self.seat.a["info"]["Id"])
+        self.assertEqual(self.seat.state(), self.previous)
+        self.assertEqual(len(self.owner.agents), 1)
+
+    def test_unrelated_host_update_cannot_hide_a_missing_occupant(self):
+        self.prepare()
+        self.host["provider_accounts"]["other"]["native_alias"] = "new"
+        self.owner.host.write_text(json.dumps(self.host))
+        with patch.dict(self.seat.a["seat"], workspaceId="other"):
             self.assert_blocked()
 
     def test_same_provider_but_different_account(self):

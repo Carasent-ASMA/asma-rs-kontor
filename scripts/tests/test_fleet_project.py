@@ -74,7 +74,9 @@ def test_separate_projects_and_selective_sharing(projects, tmp_path):
     initial = x.bind(shared=shared)
     other = y.bind()
     assert initial != other and x.identity != y.identity and not (initial / "host.yml").exists()
+    revision = x.source_revision()
     shared.write_bytes(shared.read_bytes() + b"\n# approved revision\n")
+    assert x.selected() == initial and x.source_revision() != revision
     changed = x.current()
     assert changed != initial and _fleet(changed).read_bytes() == shared.read_bytes()
     assert x.retained(initial.name) == initial
@@ -84,6 +86,31 @@ def test_separate_projects_and_selective_sharing(projects, tmp_path):
         x.current()
     assert Path(x.selector.read_text().strip()) == changed and y.current() == other
     assert not shared.exists()
+
+
+def test_resolve_refuses_an_edit_after_initial_selection(projects, tmp_path, monkeypatch):
+    from kontor_fleet import __main__ as cli
+
+    config = projects[0]
+    shared = tmp_path / "shared.yml"
+    shutil.copyfile(_fleet(config), shared)
+    project = Project(config)
+    pin = project.bind(shared=shared)
+    current = Project.current
+
+    def select(*args, **kwargs):
+        result = current(*args, **kwargs)
+        shared.write_bytes(shared.read_bytes() + b"# drift")
+        return result
+
+    monkeypatch.setattr(Project, "current", select)
+    monkeypatch.setattr(cli.direct, "resolve_direct", lambda *_a, **_kw: {"proposal_only": True})
+    args = cli._commands().parse_args([
+        "--config-dir", str(config), "resolve", "--binding-key", "team/t/work",
+    ])
+    with pytest.raises(SelectionError, match="not the selected snapshot"):
+        cli.run(args)
+    assert project.selected() == pin
 
 
 def test_shared_policy_follows_one_edit_in_both_projects(projects, tmp_path):
@@ -343,6 +370,7 @@ def labeled(monkeypatch):
         client.project = cli.guidance._config(client.root)[0]
         selected = SimpleNamespace(
             current=lambda **_: client.root,
+            source_revision=lambda: delivery.DIGEST,
             selected=lambda: client.root,
             _profile=lambda: {"source": "tracked"},
             tracker=lambda: None,
@@ -446,6 +474,25 @@ def test_unlabeled_foreground_does_not_acquire_a_later_grant(labeled):
         labeled.run_cli()
     assert not watcher.pending(labeled.project)
     assert len(labeled.agents) == len(labeled.sends) == 1
+
+
+def test_standalone_rechecks_source_after_final_native_read(labeled, monkeypatch):
+    from kontor_fleet import __main__ as cli, dispatch
+
+    project = cli.Project(labeled.root)
+    inspect = dispatch._inspect
+
+    def change(*args):
+        result = inspect(*args)
+        if dispatch._read_state(labeled.project, "test-1")["phase"] == "sending":
+            project.source_revision = lambda: "changed"
+        return result
+
+    monkeypatch.setattr(dispatch, "_inspect", change)
+    with pytest.raises(ValueError, match="Selection moved"):
+        labeled.run_cli(label=None)
+    assert len(labeled.agents) == 1 and not labeled.sends
+    assert labeled.run_cli(observe=True)["status"] == "ready"
 
 
 def test_label_holds_if_watch_disappears_after_reservation(labeled, monkeypatch):
@@ -553,3 +600,81 @@ def test_required_watch_scope_rejects_a_reader_without_the_marker(labeled, monke
     with pytest.raises(ValueError, match="original assignment"):
         labeled.run_cli(observe=True)
     assert len(labeled.agents) == 1 and not labeled.sends
+
+
+@pytest.mark.parametrize("relative,decoy", [
+    ("orchestration/fleet.yml", False), ("settings/current.yaml", False),
+    ("settings/current.yaml", True),
+])
+def test_priority_snapshot_uses_declared_file_and_retains_history(projects, tmp_path, relative, decoy):
+    from kontor_fleet import project, tracking
+
+    upstream = tmp_path / "origin"
+    config = shutil.copytree(projects[0], upstream / "config")
+    entry = config / "orchestration/orchestration.yml"
+    entry.write_text(entry.read_text().replace("orchestration/fleet.yml", relative))
+    policy = (
+        "schema_version: 2\ndomains: {d: {provider: local}}\n"
+        "models: {a: {id: a}, b: {id: b}}\n"
+        "chains: {review: [[a], [b]]}\nbindings: {work: review}\n"
+    )
+    standard = config / "orchestration/fleet.yml"
+    if not decoy:
+        standard.unlink()
+    else:
+        other = policy.replace("b: {id: b}", "b: {id: b}, c: {id: c}").replace("[b]]", "[b], [c]]")
+        standard.write_text(other)
+    (config / relative).parent.mkdir(exist_ok=True)
+    (config / relative).write_text(policy)
+    git(upstream, "init", "-q", "-b", "master")
+    git(upstream, "add", "config")
+    git(upstream, "commit", "-qm", "approved")
+    repo = tmp_path / "checkout"
+    git(tmp_path, "clone", "-q", str(upstream), str(repo))
+    root = repo / "config"
+    private = tmp_path / "private.yml"
+    private.write_text(policy.replace("[a], [b]", "[b], [a]"))
+    private.chmod(0o600)
+
+    machine = tracking.Tracker(tmp_path / "machine/selector", project._identity, _fleet, "master")
+    target = shutil.copytree(root, tmp_path / "replica")
+    initial = machine.follow(repo, root, targets=json.dumps([str(target)]))
+    if decoy:
+        # Only the decoy would permit the extra step.
+        private.write_text(other.replace("[a], [b]", "[b], [a]"))
+        with pytest.raises(SelectionError, match="cannot change published fleet constraints"):
+            machine.set_priorities(initial, private)
+        assert machine.selector.read_text().strip() == str(initial)
+        private.write_text(policy.replace("[a], [b]", "[b], [a]"))
+    new = machine.set_priorities(initial, private)
+    assert yaml.safe_load(_fleet(new).read_bytes())["chains"]["review"] == [["b"], ["a"]]
+    if relative != "orchestration/fleet.yml":
+        result = machine.sync_replicas(new)
+        assert result["status"] == "held" and "Five-file" in result["reason"]
+        assert _fleet(target).read_text() == policy
+    if decoy:
+        assert (new / "orchestration/fleet.yml").read_text() == other
+        assert (target / "orchestration/fleet.yml").read_text() == other
+    assert _fleet(initial).read_text() == _fleet(root).read_text() == policy
+
+    bound = Project(root)
+    original = bound.bind(repo=repo)
+    tracker = bound.tracker()
+    with pytest.raises(SelectionError):
+        tracker.set_priorities(original, private)
+    pin = tracker.follow(repo, root, shared_fleet=str(private))
+    assert pin.name == new.name and bound.selected() == pin
+    assert bound.report(pin)["shared_fleet"] is True
+    assert bound.report(original)["shared_fleet"] is False
+    assert bound.report(root)["shared_fleet"] is False
+    revision = bound.source_revision()
+    private.write_text(policy)
+    assert bound.selected() == pin and bound.source_revision() != revision
+    assert bound.retained(pin.name) == pin and bound.retained(original.name) == original
+    for invalid in ("../" + pin.name, pin.name + ".x", pin.name.upper()):
+        with pytest.raises(SelectionError):
+            bound.retained(invalid)
+    _fleet(pin).chmod(0o600)
+    _fleet(pin).write_text(policy)
+    with pytest.raises(SelectionError):
+        bound.retained(pin.name)

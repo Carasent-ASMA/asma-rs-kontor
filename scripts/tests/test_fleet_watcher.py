@@ -800,6 +800,24 @@ with supervision.owner(sys.argv[2], sys.argv[3]) as held:
     assert interrupted.work == "corrected"
 
 
+def test_watcher_rechecks_consumer_veto_before_switch(installed, interrupted):
+    job, pin = installed
+    calls = []
+
+    def held(**fields):
+        calls.append(fields)
+        return True
+
+    assert job.tick(route_held=held) == [dict(goal_id=delivery.GOAL, status="held")]
+    assert calls == [dict(config_dir=pin, account="two", provider="claude", model_id="a/b")]
+    assert interrupted.calls == []
+    assert watcher.pending(interrupted.project)
+    assert job.tick(route_held=lambda **_: False) == [
+        dict(goal_id=delivery.GOAL, status="reply_observed")
+    ]
+    assert interrupted.calls == ["plan", "switch", "proof"]
+
+
 @pytest.mark.parametrize("installed", ["local"], indirect=True)
 def test_closing_admission_preserves_interrupted_work(installed, interrupted):
     import yaml
@@ -1172,3 +1190,26 @@ def test_worker_requires_declared_state_and_absolute_tool_paths(installed):
         with pytest.raises(ValueError):
             job.authorize(pin, proof.digest, (BINDING,))
     assert not (proof.folder / "DIRECT-SUPERVISION.json").exists()
+
+
+def test_private_priorities_retain_old_grants_and_refuse_drift(installed, world, tmp_path):
+    worker, previous = installed
+    digest = authorize(installed)
+    tracker, upstream, _, _ = world
+    source = projects._policy(upstream / "config")
+    original = "schema_version: 2\nchains: {work: [[first], [second]]}\n"
+    source.write_text(original)
+    projects._git(upstream, "commit", "-qam", "approved priority order")
+    private = tmp_path / "personal.yml"
+    private.write_text(original.replace("[first], [second]", "[second], [first]"))
+    private.chmod(0o600)
+    current = tracker.set_priorities(previous, private)
+    assert worker.registration(current, BINDING) == digest
+    assert worker.registration(previous, BINDING, retained=True) == digest
+    assert worker.registration(previous, BINDING) is None
+    private.write_text(original)
+    assert worker.registration(current, BINDING) is None
+    fresh = tracker.refresh(current)
+    assert worker.registration(current, BINDING, retained=True) == digest
+    assert worker.registration(fresh, BINDING) == digest
+    assert worker.registration(fresh, "team/other/scope") is None

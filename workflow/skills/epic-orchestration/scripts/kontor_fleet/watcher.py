@@ -353,12 +353,12 @@ class Watcher:
             or tracking._origin(repo) != profile["origin"]
             or selected.parent != root
             or pin.parent != root
-            or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", pin.name)
             or (not retained and pin != selected)
-            or selected.name != self.tracker.tree(repo, profile["revision"])
         ):
             raise ValueError("Watcher requires the published project selection.")
-        self.tracker.verify_snapshot(pin, tracking._blobs(repo, pin.name), profile["project"])
+        self.tracker.verify_pin(selected, profile)
+        if pin != selected:
+            self.tracker.verify_pin(pin, profile, retained=True)
         return profile["origin"]
 
     def _source(self, pin: Path, *, retained: bool = False) -> dict:
@@ -518,7 +518,7 @@ class Watcher:
         except (OSError, ValueError, RuntimeError, TypeError, AttributeError, KeyError):
             return None
 
-    def recover(self, pin: Path, digest: str) -> list[dict]:
+    def recover(self, pin: Path, digest: str, *, route_held=None) -> list[dict]:
         """Bind a sweep to the selected project and recheck authority before each effect."""
 
         def authorized() -> dict:
@@ -541,9 +541,10 @@ class Watcher:
             active_digest,
             watch_grant=partial(self.registration, retained=True),
             review_target=self.review_target,
+            route_held=route_held,
         )
 
-    def tick(self, *, dry_run: bool = False) -> list[dict]:
+    def tick(self, *, dry_run: bool = False, route_held=None) -> list[dict]:
         """Run once from the existing scheduler. Idle means no Git or provider calls."""
         if dry_run:
             return []
@@ -553,4 +554,4 @@ class Watcher:
         grant, digest = self.read_grant()
         if not pending(grant["project"]):
             return []
-        return self.recover(self._selected(), digest)
+        return self.recover(self._selected(), digest, route_held=route_held)

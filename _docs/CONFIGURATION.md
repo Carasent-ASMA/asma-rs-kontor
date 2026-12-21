@@ -2741,6 +2741,34 @@ A tracked binding uses the approved `master` branch by default. Set
 nested directory in that repository. The tracker reads committed Git
 objects without switching a checkout. Unpublished edits stay local.
 
+A machine adapter using `Tracker` can call `set_priorities` on its enrolled
+selection with a private, absolute YAML file outside the repository and
+replicas. The file may reorder published steps within a chain. Every
+step, binding, model, account and constraint must otherwise match.
+The tracker renders an immutable snapshot from the published document
+and the approved step permutation. Formatting and comments in the private
+file do not affect its digest. A change to published controls requires
+updating the private copy or restoring published order. New work and
+watcher effects wait for a verified selection. Retained pins stay readable.
+
+The selector reads the fleet path declared in the approved project.
+A retained selection verifies the original Git tree and the digest of
+the rendered fleet, even after the private file changes. A veto before
+the first placement leaves a capacity reservation with no native seat.
+
+The five-file replica installer requires `orchestration/fleet.yml`.
+For other fleet paths, priority selection still works locally. Replication
+of private priorities stops before changing the target. Replication records
+the last accepted digest before updating replicas and preserves unrelated
+local edits. To restore published order offline
+use `set_priorities` with `None` while the local upstream tip still matches
+the enrolled revision. This does not refresh admission authority. If the
+upstream tip has changed, reconcile the release first.
+Synchronize the published selection before reverting to a
+reader that understands only Git snapshots. Keep a compatible reader
+for active assignments with private pins. Check the effective selection,
+each consumer and the activated realm separately.
+
 For an independent local folder use `bind` alone. To consume a common
 fleet, pass `--shared-fleet "$FLEET_FILE"` when binding that local project.
 Only this YAML document replaces its local counterpart in each effective
