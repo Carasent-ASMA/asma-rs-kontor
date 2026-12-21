@@ -297,6 +297,7 @@ pub struct ApiParts {
 }
 
 struct Inner {
+    teams_chat: std::sync::OnceLock<Arc<dyn crate::msteams::Connector>>,
     realm: RealmMetadata,
     /// One SQLite connection, serialized.
     ///
@@ -334,6 +335,15 @@ impl std::fmt::Debug for ApiState {
 }
 
 impl ApiState {
+    /// Attach the realm's Microsoft Teams connector once during composition.
+    pub fn attach_teams_chat(&self, connector: Arc<dyn crate::msteams::Connector>) {
+        assert!(self.0.teams_chat.set(connector).is_ok());
+    }
+
+    pub(crate) fn teams_chat(&self) -> Option<&dyn crate::msteams::Connector> {
+        self.0.teams_chat.get().map(Arc::as_ref)
+    }
+
     /// Read canonical history and make any epoch it allocated durable *first*.
     ///
     /// The single seam every history read goes through — the API timeline and
@@ -901,6 +911,7 @@ impl ApiState {
     pub fn new(parts: ApiParts) -> Self {
         let realm = parts.store.realm_metadata().clone();
         Self(Arc::new(Inner {
+            teams_chat: std::sync::OnceLock::new(),
             realm,
             store: Mutex::new(parts.store),
             credentials: parts.credentials,

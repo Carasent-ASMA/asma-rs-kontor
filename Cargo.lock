@@ -2746,6 +2746,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "axum",
+ "base64 0.22.1",
  "clap",
  "directories",
  "fs4",
@@ -2753,6 +2754,7 @@ dependencies = [
  "hex",
  "httpdate",
  "jiff",
+ "keyring",
  "kontor-accounts",
  "kontor-api",
  "kontor-catalog",
@@ -2784,8 +2786,10 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

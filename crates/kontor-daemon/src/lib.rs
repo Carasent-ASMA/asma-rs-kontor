@@ -53,6 +53,7 @@ pub mod github_publication;
 pub mod jira_sync;
 pub mod lock;
 pub mod logging;
+mod msteams;
 pub mod orchestration;
 mod project_branch;
 mod project_paths;
@@ -891,6 +892,7 @@ impl Daemon {
             applications: applications.clone(),
             catalog: catalog.clone(),
         });
+        state.attach_teams_chat(Arc::new(msteams::Teams::new(&config.state_root, realm_id)));
         applications.attach(state.clone());
         info!(
             realm_id = %realm_id,
