@@ -236,8 +236,8 @@ continuation may also listen once for that reserved input. A new
 non-review watch that alone needs time in a scan can keep that listener
 for a same-session resume through the first sixty seconds of the scan,
 rechecking ownership, authority and the input throughout. A retained
-expired watch with no bound review or sealed reply still reports expiry
-without shortening this window. Other resumes have at most ten seconds.
+expired watch with no bound review or sealed reply is checked after a
+sole active job and still reports expiry. Other resumes have at most ten seconds.
 Provider switches have at most thirty. All remain within the original
 deadline. A destination may bind its session ID
 late. After an incomplete first transcript, only new activity on that
