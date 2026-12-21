@@ -418,15 +418,18 @@ For a watched first checkpoint, a missing-file read can be reconciled
 when the same turn creates the named Python module at the clean checkout
 root and a Python check imports it, asserts against it and exits zero.
 Use `python3 -B -E -` for the here-document to prevent inherited Python
-optimization from disabling assertions. A known optimized environment
-cannot qualify an older check that omits `-E`.
-Both native views must agree on the ordered calls and turn. The shell
-must identify the original checkout. When OpenCode omits the directory
-from both views, its original session must confirm the exact input,
+optimization from disabling assertions. An older invocation without
+`-E` remains unconfirmed. The three ordered calls may include intervening
+assistant progress messages. Both native views must agree on that
+transcript and the turn. The shell must identify the original checkout.
+When OpenCode omits the directory from both views, its original
+session must confirm the exact input,
 ordered tool identities, command, workdir and successful exit. The saved
-bytes must match the only new file. The checkpoint still requires a live
-completion event or a supported durable turn commitment. This evidence
-cannot settle the task, grant a handoff or supply a review decision.
+bytes must match the only new file. At observation, reservation and final
+release, it must still have one link and no competing cached bytecode.
+The checkpoint still requires a live completion event or a supported
+durable turn commitment. This evidence cannot settle the task, grant
+a handoff or supply a review decision.
 
 The qualified local Paseo client must confirm the same provider
 session, started turn, empty queue and absence of pending permissions.

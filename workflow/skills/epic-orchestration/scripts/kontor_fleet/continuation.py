@@ -15,6 +15,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
+from typing import NamedTuple
 
 from . import direct, guidance
 
@@ -90,6 +91,14 @@ def snapshot(place: dict, *, created: tuple[Path, str] | None = None) -> tuple[s
                    for p in root.iterdir())
         ):
             raise ValueError("Ambiguous module import.")
+        # -B suppresses bytecode writes, not reads. An ignored timestamp cache
+        # can execute old code for a recreated source of the same size.
+        cache = root / "__pycache__"
+        if cache.is_symlink() or cache.exists() and any(
+            p.name.casefold().startswith(module.casefold() + ".")
+            and p.name.casefold().endswith(".pyc") for p in cache.iterdir()
+        ):
+            raise ValueError("Ambiguous cached module.")
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
@@ -1003,9 +1012,12 @@ try {
     const rechecked=operation.rechecked;
     if (rechecked) {
       const calls=segment.filter(e=>e.item.type==="tool_call");
+      // Creation also binds progress messages. CLI logs omit reasoning.
+      const trace=operation.createdCheckpoint ?
+        segment.slice(1,-1).filter(e=>e.item.type!=="reasoning") : calls;
       if (operation.reviewId || (operation.commit && !operation.createdCheckpoint) ||
           operation.through || operation.following ||
-          !sameRecheck(calls,rechecked)) throw Error();
+          !sameRecheck(trace,rechecked)) throw Error();
       if (operation.createdCheckpoint && !await createdWorkdir(agent,sid,input,calls)) throw Error();
     }
     const spans=[];
@@ -1536,12 +1548,8 @@ def _module_check(command, module):
     lines = command.removesuffix("\n").split("\n")
     if lines[-1] != "PY" or "PY" in lines[:-1]:
         return False
-    # -E disables PYTHONOPTIMIZE. A known optimized environment cannot
-    # establish an assertion with the unqualified historical invocation.
-    if lines[0] != "python3 -B -E - <<'PY'" and (
-        lines[0] != "python3 -B - <<'PY'" or sys.flags.optimize
-        or os.environ.get("PYTHONOPTIMIZE") not in (None, "", "0")
-    ):
+    # The observer cannot attest to the worker's PYTHONOPTIMIZE setting.
+    if lines[0] != "python3 -B -E - <<'PY'":
         return False
     names = set()
 
@@ -1621,11 +1629,17 @@ def _module_check(command, module):
         return False
 
 
-def created_checkpoint(state, fields, place, rows):
+class Creation(NamedTuple):
+    trace: str
+    work: str
+    created: tuple[Path, str]  # Local only. Never persist or send the source.
+
+
+def created_checkpoint(state, fields, place, rows) -> Creation:
     """Reconcile one missing read, exact creation and successful check on a clean seat."""
     recovery = state.get("recovery") or {}
     if (
-        len(rows) != 7 or not _requested(fields, rows[-1], "KONTOR_CHECKPOINT")
+        len(rows) < 7 or not _requested(fields, rows[-1], "KONTOR_CHECKPOINT")
         or fields["brief"] not in rows[2]["text"]
         or state.get("watch_rechecks") is not True or "initiator" in state
         or state.get("review_required") or state.get("review_binding")
@@ -1633,13 +1647,25 @@ def created_checkpoint(state, fields, place, rows):
         or recovery["attempts"] or recovery["initial"] != hashlib.sha256(b"").hexdigest()
     ):
         raise ValueError("Not an original watched checkpoint.")
-    calls = rows[3:-1]
+    trace = rows[3:-1]
+    calls = []
+    for row in trace:
+        if row.get("type") == "tool_call":
+            calls.append(row)
+        elif (
+            row.get("type") != "assistant_message" or not isinstance(row.get("text"), str)
+            or not row["text"].strip() or row["text"].startswith("[System Error] ")
+            or "…[truncated " in row["text"]
+        ):
+            raise ValueError("Unexpected checkpoint input.")
+    if len(calls) != 3:
+        raise ValueError("Expected exactly three tool calls.")
     read, write, check = calls
     path = Path(read["detail"]["filePath"])
     cwd = place["cwd"]
     content, detail, meta = write["detail"]["content"], check["detail"], check["metadata"]
     if (
-        any(row["type"] != "tool_call" or not isinstance(row["callId"], str)
+        any(not isinstance(row["callId"], str)
             or not row["callId"].strip() for row in calls)
         or len({row["callId"] for row in calls}) != 3
         or not path.is_absolute() or str(path.parent) != cwd
@@ -1665,7 +1691,7 @@ def created_checkpoint(state, fields, place, rows):
     anchor, work = snapshot(place, created=(path, content))
     if anchor != recovery["checkout"]:
         raise ValueError("Created file belongs to a different checkout.")
-    return pool_hash(calls), work
+    return Creation(pool_hash(trace), work, (path, content))
 
 
 def _failed_read(row: dict) -> bool:

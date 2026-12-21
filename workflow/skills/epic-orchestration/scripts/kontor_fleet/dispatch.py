@@ -986,7 +986,7 @@ def _supervise(
         if receipt["status"] == "reply_candidate":
             try:
                 requested = continuation.checkpoint(fields, rows[-1])
-                if requested and len(rows) == 7 and not (recovery or {}).get("attempts") and any(
+                if requested and not (recovery or {}).get("attempts") and any(
                     r.get("status") == "failed" for r in rows[3:]
                 ):
                     require(info["Status"] == "idle", "Creation check still active.")
@@ -1152,7 +1152,7 @@ def _supervise(
             else:
                 work, seq = checkpoint["work"], checkpoint["seq"]
             if creation:
-                require(work == creation[1], "Created file changed during native verification.")
+                require(work == creation.work, "Created file changed during native verification.")
             # A different failure or provider can require a different action
             # before the worker has a chance to write another byte.
             route_id = guidance._hash([attempt[k] for k in ("provider", "account", "model")])
@@ -1315,13 +1315,19 @@ def _supervise(
                     (state["revision"], json.dumps(state, sort_keys=True), goal),
                 )
 
+        def current_work():
+            # Link count and ignored caches are outside the ordinary Git digest.
+            if creation:
+                return continuation.snapshot(place, created=creation.created)
+            return continuation.snapshot(place)
+
         def reserve():
             nonlocal reserved
             authorize()
             require(
                 not reserved
                 and datetime.now(timezone.utc) < deadline
-                and continuation.snapshot(place) == (recovery["checkout"], work),
+                and current_work() == (recovery["checkout"], work),
                 "Native continuation preconditions changed.",
             )
             previous.append(record)
@@ -1329,7 +1335,7 @@ def _supervise(
             _save(project, goal, state, "resuming")
 
             def confirm():
-                require(continuation.snapshot(place) == (recovery["checkout"], work), "Work changed.")
+                require(current_work() == (recovery["checkout"], work), "Work changed.")
                 _release_guarded(project, goal, state, authorize)
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 

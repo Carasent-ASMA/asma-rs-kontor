@@ -281,7 +281,7 @@ def proof(
     if creation:
         # The dispatch owner separately checks the worktree and binds the whole
         # history at a checkpoint. This never repairs a final result or review.
-        operation.update(createdCheckpoint=True, rechecked=creation[0])
+        operation.update(createdCheckpoint=True, rechecked=creation.trace)
     if reuse := attempt.get("reuse"):
         if (review_probe or following or window or len(inputs) < 2
                 or inputs[1][0] != reuse["message_id"]):

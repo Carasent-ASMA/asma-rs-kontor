@@ -1,8 +1,10 @@
 """Checkpoint after an absent-file probe, with no live network or provider."""
 import json
 import os
-import sys
+import py_compile
 import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -28,12 +30,13 @@ def calls(root):
              metadata=dict(truncated=False), error=None),
         dict(type="tool_call", callId="three", name="shell", status="completed",
              detail=dict(type="shell", cwd=str(root), output="OK\n",
-                         command="python3 -B - <<'PY'\nimport sample\nassert sample.run() == 1\nPY"),
+                         command="python3 -B -E - <<'PY'\nimport sample\nassert sample.run() == 1\nPY"),
              metadata=dict(status="completed", truncated=False, exit=0), error=None),
     ]
 
 
-def test_exact_module_and_checkout(tmp_path):
+@pytest.fixture
+def checkout(tmp_path):
     root = tmp_path.resolve() / "checkout"
     root.mkdir()
 
@@ -43,7 +46,12 @@ def test_exact_module_and_checkout(tmp_path):
     git("init", "-q", "-b", "test")
     git("-c", "user.name=Test", "-c", "user.email=test@example.org",
         "commit", "--allow-empty", "--no-gpg-sign", "-qm", "Base")
-    place = dict(cwd=str(root), commit=git("rev-parse", "HEAD"))
+    return dict(cwd=str(root), commit=git("rev-parse", "HEAD"))
+
+
+def test_exact_module_and_checkout(tmp_path, checkout):
+    root = tmp_path.resolve() / "checkout"
+    place = checkout
     anchor, clean = d.continuation.snapshot(place)
     recovery = dict(watch="current", checkout=anchor, initial=clean, attempts=[])
     state = dict(watch_rechecks=True, watch_intent="current", recovery=recovery)
@@ -57,7 +65,9 @@ def test_exact_module_and_checkout(tmp_path):
     with pytest.raises(ValueError):
         verify()
     module.write_text(SOURCE)
-    assert verify() == (d.continuation.pool_hash(tools), d.continuation.snapshot(place)[1])
+    assert verify() == d.continuation.Creation(
+        d.continuation.pool_hash(tools), d.continuation.snapshot(place)[1], (module, SOURCE)
+    )
     read, write, check = tools
     for obj, updates in (
         (state, dict(watch_intent="foreign")), (state, dict(watch_rechecks=False)),
@@ -73,9 +83,9 @@ def test_exact_module_and_checkout(tmp_path):
         (check["metadata"], dict(exit=False)), (check["metadata"], dict(exit=1)),
         (check["metadata"], dict(truncated=True)), (check["metadata"], dict(status="running")),
         (check["detail"], dict(command="true")),
-        (check["detail"], dict(command="python3 -B - <<'PY'\nimport other\nassert other.ok()\nPY")),
-        (check["detail"], dict(command="python3 -B - <<'PY'\nimport sample\n# assert sample.run()\nPY")),
-        (check["detail"], dict(command="python3 -B - <<'PY'\nimport sample\nassert True or sample.run()\nPY")),
+        (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport other\nassert other.ok()\nPY")),
+        (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport sample\n# assert sample.run()\nPY")),
+        (check["detail"], dict(command="python3 -B -E - <<'PY'\nimport sample\nassert True or sample.run()\nPY")),
         (check["detail"], dict(command=check["detail"]["command"] + "\ntrue\nPY")),
     ):
         with patch.dict(obj, updates), pytest.raises(ValueError):
@@ -84,6 +94,12 @@ def test_exact_module_and_checkout(tmp_path):
                     rows + [native.answer("Done")], rows[:-1] + [native.answer("KONTOR_HANDOFF test-1")]):
         with pytest.raises((KeyError, ValueError)):
             d.continuation.created_checkpoint(state, FIELDS, place, changed)
+    for extra in (
+        dict(type="user_message", messageId="other", text="New request"),
+        dict(check, callId="extra"), dict(type="plugin"), native.answer("[System Error] error"),
+    ):
+        with pytest.raises(ValueError):
+            d.continuation.created_checkpoint(state, FIELDS, place, rows[:5] + [extra] + rows[5:])
     with patch.dict(check["detail"]):
         del check["detail"]["cwd"]
         with pytest.raises(ValueError):
@@ -128,12 +144,12 @@ def test_exact_module_and_checkout(tmp_path):
     "assert sample.run() == 1\ntry:\n    exit()\nexcept Exception:\n    pass",
 ])
 def test_reject_unverified_script(script):
-    command = "python3 -B - <<'PY'\nimport sample\n" + script + "\nPY"
+    command = "python3 -B -E - <<'PY'\nimport sample\n" + script + "\nPY"
     assert not d.continuation._module_check(command, "sample")
 
 
 def test_partial_script_checks_every_statement():
-    command = """python3 -B - <<'PY'
+    command = """python3 -B -E - <<'PY'
 import sample
 key = "entry"
 items = [{"key": key, "accepted": True}, {"key": "other"}]
@@ -154,11 +170,47 @@ PY"""
         assert not d.continuation._module_check(command.replace(before, after), "sample")
 
 
-def test_known_optimized_interpreter_cannot_establish_a_bare_assert(monkeypatch):
-    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
-    bare = "python3 -B - <<'PY'\nimport sample\nassert sample.run() == 1\nPY"
+def test_optimization_belongs_to_worker_not_observer(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONOPTIMIZE", raising=False)
+    env = dict(os.environ, PYTHONOPTIMIZE="1")
+    (tmp_path / "sample.py").write_text(SOURCE.replace("return 1", "return 2"))
+    script = "import sample\nassert sample.run() == 1\n"
+    for flags, expected in (([], 0), (["-E"], 1)):
+        result = subprocess.run([sys.executable, "-B", *flags, "-"], cwd=tmp_path,
+                                env=env, input=script, text=True, capture_output=True)
+        assert result.returncode == expected
+        if expected:
+            assert "AssertionError" in result.stderr
+    bare = "python3 -B - <<'PY'\n" + script + "PY"
     assert not d.continuation._module_check(bare, "sample")
     assert d.continuation._module_check(bare.replace("-B - ", "-B -E - "), "sample")
+
+
+def test_ignored_cached_code_can_pass_for_different_source(checkout):
+    root = Path(checkout["cwd"])
+    (root / ".git/info/exclude").write_text("__pycache__\n")
+    module = root / "sample.py"
+    module.write_text(SOURCE)
+    stamp = module.stat().st_mtime_ns
+    py_compile.compile(str(module), doraise=True,
+                       invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+    changed = SOURCE.replace("return 1", "return 2")
+    module.unlink()
+    module.write_text(changed)
+    os.utime(module, ns=(stamp, stamp))
+    # -B prevents writes. The child can still import old code from the cache.
+    subprocess.run([sys.executable, "-B", "-E", "-"], cwd=root, check=True,
+                   input="import sample\nassert sample.run() == 1\n", text=True)
+    with pytest.raises(ValueError, match="cache"):
+        d.continuation.snapshot(checkout, created=(module, changed))
+    cache = root / "__pycache__"
+    entry, = cache.glob("sample.*.pyc")
+    entry.rename(cache / "other.cpython.pyc")
+    d.continuation.snapshot(checkout, created=(module, changed))
+    outside = cache.rename(root.parent / "other")
+    cache.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="cache"):
+        d.continuation.snapshot(checkout, created=(module, changed))
 
 
 def test_opencode_requires_explicit_matching_workdir(monkeypatch):
@@ -240,7 +292,9 @@ else:
         client.doCleanups()
 
 
-@pytest.mark.parametrize("mode", ["live", "missed", "committed", "changed", "different_turn"])
+@pytest.mark.parametrize("mode", [
+    "live", "missed", "committed", "changed", "different_turn", "progress", "changed_progress",
+])
 def test_native_trace_is_required(mode):
     client = native.NativeReply()
     try:
@@ -252,6 +306,8 @@ def test_native_trace_is_required(mode):
         attempt["prompt_hash"] = d._sha(client.inputs[2]["text"])
         state["recovery"]["initial"] = d._sha("")
         tools = calls(client.owner.cwd)
+        if mode in ("progress", "changed_progress"):
+            tools.insert(2, native.answer("Checking the file.", "progress"))
 
         def change(doc):
             first = doc["page"]["entries"][3]
@@ -259,6 +315,8 @@ def test_native_trace_is_required(mode):
                 first["item"]["callId"] = "another"
             elif mode == "different_turn":
                 first["turnId"] = "different"
+            elif mode == "changed_progress":
+                doc["page"]["entries"][5]["item"]["text"] = "Changed transcript."
 
         if mode == "committed":
             client.committed(body=MARKER, tools=tools)
@@ -276,9 +334,9 @@ def test_native_trace_is_required(mode):
             return d.reply.proof(state, attempt, place, watch.delivery.TITLE, labels, rows,
                                  terminal=terminal, creation=creation)
 
-        if mode in ("live", "committed"):
+        if mode in ("live", "committed", "progress"):
             result = proof()
-            assert ("terminal_event_sha256" if mode == "live" else "terminal_commit_sha256") in result
+            assert ("terminal_commit_sha256" if mode == "committed" else "terminal_event_sha256") in result
             assert "sample.py" not in json.dumps(result)
         else:
             with pytest.raises(ValueError):
@@ -304,12 +362,16 @@ def prepare(client):
 
 
 @pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
-@pytest.mark.parametrize("change", ["none", "committed", "changed_tool", "changed_work", "race"])
+@pytest.mark.parametrize("change", [
+    "none", "committed", "changed_tool", "changed_work", "race", "progress", "changed_progress",
+])
 def test_restart_and_exactly_one_resume(installed, witnessed, change):
     job, _ = installed
     client = witnessed
     prepare(client)
     rows = client.a["rows"]
+    if change in ("progress", "changed_progress"):
+        rows.insert(5, native.answer("Checking the file.", "progress"))
     if change == "committed":
         rows.append(native.answer(MARKER, "checkpoint"))
         client.a["info"]["Status"] = client.a["seat"]["status"] = "idle"
@@ -322,6 +384,8 @@ def test_restart_and_exactly_one_resume(installed, witnessed, change):
     state = watch.lose_owner(client)
     assert state["checkpoint_proof"]["work"] == "partial"
     assert not state["recovery"]["attempts"] and "reply_proof" not in state
+    if change == "changed_progress":
+        rows[5]["text"] = "A different message."
     if change == "changed_tool":
         rows[3]["callId"] = "other"
     if change == "changed_work":
@@ -331,7 +395,7 @@ def test_restart_and_exactly_one_resume(installed, witnessed, change):
     after = d._read_state(client.project, watch.delivery.GOAL, observe=True)
     if change == "committed":
         assert "terminal_commit_sha256" in state["checkpoint_proof"]["observation"]
-    if change in ("none", "committed"):
+    if change in ("none", "committed", "progress"):
         assert len(client.sent) == len(after["recovery"]["attempts"]) == 1
         assert after["recovery"]["attempts"][0]["reason"] == "checkpoint"
         assert "checkpoint_proof" not in after
@@ -373,3 +437,54 @@ def test_created_checkpoint_uncertain(installed, witnessed):
     for _ in range(2):
         assert job.tick()[0]["status"] == "resume_unconfirmed"
     assert not witnessed.sent and not witnessed.calls
+
+
+@pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
+def test_legacy_worker_assertion_cannot_admit_a_resume(installed, witnessed):
+    prepare(witnessed)
+    check = witnessed.a["rows"][-1]["detail"]
+    check["command"] = check["command"].replace("-B -E -", "-B -")
+    assert witnessed.deliver(supervise=True)["status"] == "history_unconfirmed"
+    job, _ = installed
+    job.tick()
+    state = d._read_state(witnessed.project, watch.delivery.GOAL, observe=True)
+    assert not witnessed.sent and not state["recovery"]["attempts"]
+    assert "checkpoint_proof" not in state and "reply_proof" not in state
+
+
+@pytest.mark.parametrize("witnessed", ["CREATED"], indirect=True)
+@pytest.mark.parametrize("boundary", ["reservation", "release"])
+def test_creation_still_requires_a_single_link_at_release(witnessed, boundary):
+    prepare(witnessed)
+    module = witnessed.cwd / "sample.py"
+    module.write_text(SOURCE)
+    other = witnessed.cwd.parent / "outside"
+    original = d.continuation.snapshot
+
+    def snapshot(place, *, created=None):
+        if created and module.stat().st_nlink != 1:
+            raise ValueError("Created file changed.")
+        return original(place, created=created)
+
+    def check(*args, reserve):
+        if boundary == "reservation":
+            other.hardlink_to(module)
+            reserve()
+            pytest.fail("Reserved after a second link appeared.")
+        confirm = reserve()
+        other.hardlink_to(module)
+        with pytest.raises(ValueError, match="Created file changed"):
+            confirm()
+        return {"withheld": True}
+
+    with patch.object(d.continuation, "snapshot", snapshot), patch.object(
+        d.continuation, "native_resume", check
+    ):
+        if boundary == "reservation":
+            with pytest.raises(ValueError, match="Created file changed"):
+                witnessed.deliver(supervise=True)
+        else:
+            assert witnessed.deliver(supervise=True)["reason"] == "changed_before_send"
+    state = d._read_state(witnessed.project, watch.delivery.GOAL, observe=True)
+    assert "checkpoint_proof" in state and not state["recovery"]["attempts"]
+    assert not witnessed.sent
