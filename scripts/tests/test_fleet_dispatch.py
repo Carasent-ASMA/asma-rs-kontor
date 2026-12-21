@@ -121,7 +121,7 @@ class Dispatch(unittest.TestCase):
         if args[:2] == ("workspace", "ls"):
             return [
                 dict(
-                    name="TSW • TEST-1",
+                    name=getattr(self, "space_name", "TSW • TEST-1"),
                     project=getattr(self, "project_name", "ESW • TEST-2"),
                     workspaceId="w",
                     isolation="worktree",
@@ -297,6 +297,59 @@ class Dispatch(unittest.TestCase):
             self.assertEqual(d._read_state(project, GOAL), state)
         self.assertEqual(self.deliver()["phase"], "accepted")
         self.assertEqual(self.sends, [PROMPT])
+
+    def test_standalone_ticket_matches_only_its_named_desk_workspace(self):
+        self.reject = False
+        del self.placement["epic"]
+        self.placement["ticket_topic"] = "Write checks"
+        self.place.write_text(json.dumps(self.placement))
+        expected = "TSW • TEST-1 • Write checks"
+        for self.project_name, self.space_name in (
+            ("ESW • TEST-2", expected), ("DESK • TICKETS", "TSW • TEST-1"),
+            ("DESK • TICKETS", expected + " again"), ("DESK • ADAM", expected),
+        ):
+            with self.assertRaises(ValueError):
+                self.deliver()
+            self.assertFalse(self.agents)
+        self.project_name, self.space_name = "DESK • TICKETS", expected
+        self.assertEqual(self.deliver()["status"], "accepted")
+        labels = self.agents[0]["seat"]["labels"]
+        self.assertEqual(labels["task"], "TEST-1")
+        self.assertNotIn("epic", labels)
+        self.assertEqual(self.deliver()["phase"], "accepted")
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_standalone_ticket_rejects_duplicate_and_unwatched_instructions(self):
+        self.project_name = "DESK • TICKETS"
+        self.space_name = "TSW • TEST-1 • Write checks"
+        del self.placement["epic"]
+        self.placement["ticket_topic"] = "Write checks"
+        self.place.write_text(json.dumps(self.placement))
+        rows = self.paseo("workspace", "ls")
+        rows.append(dict(rows[0], name="TSW • TEST-1 • Other", workspaceId="second"))
+        with patch.object(d, "_rows", side_effect=[self.paseo("project", "ls"), rows]):
+            with self.assertRaisesRegex(ValueError, "Workspace identity"):
+                d._workspace(self.placement)
+        self.placement["instruction_digest"] = DIGEST
+        self.place.write_text(json.dumps(self.placement))
+        with self.assertRaisesRegex(ValueError, "watched ordinary"):
+            self.deliver(supervise=True)
+        self.assertFalse(self.agents)
+
+    def test_standalone_ticket_cannot_move_from_a_pinned_project(self):
+        self.project_name = "DESK • TICKETS"
+        self.space_name = "TSW • TEST-1 • Write checks"
+        self.placement["ticket_topic"] = "Write checks"
+        self.place.write_text(json.dumps(self.placement))
+        with self.assertRaises(ValueError):
+            self.deliver()  # Both an epic and a desk topic.
+        del self.placement["epic"]
+        self.place.write_text(json.dumps(self.placement))
+        file = self.root / "orchestration/tooling.yml"
+        file.write_text(file.read_text() + "  paseo_project: {id: p, name: Local engineering}\n")
+        with self.assertRaises(ValueError):
+            self.deliver()
+        self.assertFalse(self.agents)
 
     def test_configured_native_project_keeps_workspace_and_task_fences(self):
         self.project_name = "Local engineering"
@@ -682,6 +735,62 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["status"], "uncertain")
         self.assertEqual(len(self.agents), 1)
         self.assertFalse(self.sends)
+
+    def test_granted_supervision_holds_ready_seat_until_native_enrollment(self):
+        from kontor_fleet import watcher
+
+        self.reject = False
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+
+        def work(grant=DIGEST):
+            return self.deliver(supervise=True, watch_grant=lambda *_: grant)
+
+        with patch.object(d.continuation, "session", side_effect=ValueError("SDK unavailable")):
+            with self.assertRaisesRegex(ValueError, "Cannot enroll"):
+                work()
+        held = d._read_state(project, GOAL)
+        self.assertEqual(held["phase"], "placing")
+        self.assertEqual(held["attempts"][0]["unissued"]["ready_id"], "probe")
+        self.assertNotIn("recovery", held)
+        self.assertEqual(self.deliver(observe=True)["status"], "ready")
+        self.assertFalse(self.sends)
+        self.assertFalse(watcher.pending(project))
+        with (
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.continuation, "snapshot", return_value=("checkout", d._sha(""))),
+        ):
+            for retry in (self.deliver, lambda: work(None), lambda: work(d._sha("replacement"))):
+                with self.assertRaisesRegex(ValueError, "Cannot enroll"):
+                    retry()
+            self.assertFalse(self.sends)
+            self.assertEqual(work()["status"], "accepted")
+            self.assertEqual(work()["status"], "accepted")
+        sent = d._read_state(project, GOAL)
+        self.assertEqual(sent["recovery"]["watch"], held["watch_intent"])
+        self.assertTrue(watcher.pending(project))
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_unsupervised_handoff_never_acquires_an_available_watch(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with patch.object(d.continuation, "enroll", side_effect=AssertionError):
+            receipt = self.deliver(supervise=False, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertNotIn("watch_intent", receipt)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_supervision_without_a_grant_keeps_foreground_delivery(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with patch.object(d.continuation, "session", side_effect=ValueError("SDK unavailable")):
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: None)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertNotIn("watch_intent", receipt)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
 
     def test_pre_call_stop_withdraws_only_the_unissued_watch(self):
         self.reject = False
@@ -2243,3 +2352,128 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
             (step,) = result["recovery"]["attempts"]
             self.assertEqual(step["reason"], "handoff")
             self.assertIsNone(step["switch"]["error"])
+
+
+class InstructionCheckoutTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name).resolve()
+        self.root = self.base / "checkout"
+        self.root.mkdir()
+        self.canonical = self.base / "canonical"
+        self.canonical.mkdir()
+        (self.canonical / "AGENTS.md").write_text("Canonical instructions.\n")
+        (self.canonical / "skill").mkdir()
+        (self.canonical / "skill" / "SKILL.md").write_text("Skill.\n")
+        self.git("init", "-q", "--template=")
+        (self.root / "tracked.txt").write_text("original\n")
+        (self.root / ".gitignore").write_text("AGENTS.local.md\n.cursor/rules/ignored*\n")
+        self.git("add", "tracked.txt", ".gitignore")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        self.link("AGENTS.md", self.canonical / "AGENTS.md")
+        self.link("AGENTS.local.md", self.canonical / "AGENTS.md")
+        self.link(".agents/skills/example", self.canonical / "skill")
+        (self.root / ".cursor/rules").mkdir(parents=True)
+        (self.root / ".cursor/rules/example.mdc").write_text("Rule.\n")
+        (self.root / ".bridge/workspace").mkdir(parents=True)
+        (self.root / ".bridge/workspace/adapter-manifest.json").write_text("{}\n")
+        digest, self.paths = d.continuation.instruction_inventory(self.root)
+        self.place = {"cwd": str(self.root), "commit": self.git("rev-parse", "HEAD").decode().strip(),
+                      "instruction_digest": digest}
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(self.root), *args],
+            stderr=subprocess.DEVNULL,
+        )
+
+    def link(self, relative, destination):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(os.path.relpath(destination, path.parent))
+
+    def checkout(self, place=None):
+        with patch.object(d, "_workspace"):
+            d._checkout(place or self.place)
+
+    def test_pinned_projection_and_ignored_link(self):
+        self.assertIn(b"AGENTS.local.md", self.paths)
+        self.assertEqual(d.continuation.instruction_paths(self.place), self.paths)
+        self.checkout()
+        anchor, clean = d.continuation.snapshot(self.place)
+        self.assertEqual(clean, hashlib.sha256(b"").hexdigest())
+        (self.root / "task.py").write_text("work")
+        after, changed = d.continuation.snapshot(self.place)
+        self.assertEqual(anchor, after)
+        self.assertNotEqual(clean, changed)
+        (self.root / "task.py").unlink()
+        self.assertEqual((anchor, clean), d.continuation.snapshot(self.place))
+        legacy = dict(self.place)
+        del legacy["instruction_digest"]
+        with self.assertRaises(d.DispatchError):
+            self.checkout(legacy)
+
+    def test_changed_instruction_bytes_or_target(self):
+        (self.root / ".cursor/rules/example.mdc").write_text("Changed.\n")
+        with self.assertRaises(ValueError):
+            d.continuation.snapshot(self.place)
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_changed_external_identity(self):
+        (self.canonical / "AGENTS.md").write_text("Changed.\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_replaced_link(self):
+        (self.root / "AGENTS.md").unlink()
+        self.link("AGENTS.md", self.canonical / "skill")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_nested_symlink_and_extra_source(self):
+        path = self.root / ".agents/skills/example"
+        path.unlink()
+        path.mkdir()
+        (path / "nested").symlink_to(self.canonical)
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+        path.joinpath("nested").unlink()
+        path.rmdir()
+        self.link(".agents/skills/example", self.canonical / "skill")
+        (self.root / ".agents/skills/extra.py").write_text("untrusted\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_ignored_extra_is_rejected(self):
+        (self.root / ".cursor/rules/ignored.py").write_text("untrusted\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_tracked_and_unrelated_untracked_changes(self):
+        (self.root / "tracked.txt").write_text("changed\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+        (self.root / "tracked.txt").write_text("original\n")
+        (self.root / "extra.py").write_text("untrusted\n")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_hidden_index_and_tracked_projection(self):
+        self.git("update-index", "--assume-unchanged", "tracked.txt")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+        self.git("update-index", "--no-assume-unchanged", "tracked.txt")
+        self.git("add", "-f", ".cursor/rules/example.mdc")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+
+    def test_hardlink_and_invalid_digest(self):
+        path = self.root / ".cursor/rules/example.mdc"
+        os.link(path, self.base / "shared")
+        with self.assertRaises(d.DispatchError):
+            self.checkout()
+        with self.assertRaises(ValueError):
+            d.continuation.instruction_paths(dict(self.place, instruction_digest="bad"))
