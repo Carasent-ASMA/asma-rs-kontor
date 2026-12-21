@@ -104,6 +104,9 @@ def test_exact_module_and_checkout(tmp_path, checkout):
         del check["detail"]["cwd"]
         with pytest.raises(ValueError):
             verify()
+        for provider in ("codex", "claude"):
+            with patch.dict(state, attempts=[dict(provider=provider)]), pytest.raises(ValueError):
+                verify()
     other = root / "foreign"
     other.write_text(SOURCE)
     with pytest.raises(ValueError):
@@ -213,7 +216,26 @@ def test_ignored_cached_code_can_pass_for_different_source(checkout):
         d.continuation.snapshot(checkout, created=(module, changed))
 
 
-def test_opencode_requires_explicit_matching_workdir(monkeypatch):
+def resume_intent(state, labels, rows, proof, creation):
+    created = d.continuation.CreatedResume(
+        proof, labels, state["recovery"]["seq"],
+        (rows[0]["messageId"], d._sha(rows[0]["text"])), creation.trace,
+    )
+    resume = dict(
+        id="62b5b1e1-ad2a-4479-98c8-999cb2eef45a", session=proof["session_sha256"],
+        prior_input=proof["input_id"], last=proof["result_sha256"], error=None,
+        expiry=4102444800000,
+    )
+    message = d.continuation.instruction({"message_id": resume["prior_input"]}, "nonce")
+    record = dict(resume=resume, nonce="nonce", seq=proof["through"],
+                  prompt_hash=d._sha(message), reason="checkpoint")
+    return created, record
+
+
+@pytest.mark.parametrize("projected,arrival", [
+    (False, None), (True, None), (True, "empty"), (True, "queued"),
+])
+def test_opencode_requires_explicit_matching_workdir(monkeypatch, projected, arrival):
     """Exercise both real SDK comparison and read-only provider command shapes."""
     client = native.NativeReply()
     sid = "ses_00000000000000000000000000"
@@ -230,6 +252,12 @@ sid = "ses_00000000000000000000000000"
 if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
     print(json.dumps(data["response"]))
 elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=desc"]:
+    if Path("reserved").exists():
+        # A new message arrives while the provider corroborates the workdir.
+        if data["arrival"] == "queued":
+            page = Path("page.json")
+            page.write_text(json.dumps(dict(json.loads(page.read_text()), queue=[{"id": "new"}])))
+        Path("corroborated").touch(exist_ok=False)
     print(json.dumps({"data": data["rows"]}))
 else:
     sys.exit(1)
@@ -238,14 +266,30 @@ else:
         monkeypatch.setenv("PATH", str(client.cli) + os.pathsep + os.environ["PATH"])
         state, labels, place = client.state(), client.a["seat"]["labels"], client.owner.placement
         attempt = state["attempts"][-1]
-        attempt.update(accepted_id="task", provider="opencode")
+        client.a["info"]["Model"] = "fixture/example"
+        attempt.update(accepted_id="task", provider="opencode", model="fixture/example")
         client.inputs[2]["text"] = FIELDS["brief"] + "\n\nReturn evidence."
         attempt["prompt_hash"] = d._sha(client.inputs[2]["text"])
         state["recovery"]["initial"] = d._sha("")
         tools = calls(client.owner.cwd)
         shell = tools[-1]
         del shell["detail"]["cwd"]
-        shell["metadata"]["shellID"] = "sh_unique"
+        if projected:
+            # The current SDK publishes a local owner socket and omits both
+            # the legacy export and the optional shell ID.
+            modules = client.cli / "node_modules/@getpaseo"
+            daemon = modules / "server/fixture.js"
+            daemon.write_text(daemon.read_text().replace(
+                'serverId:"host"', 'serverId:"host",ownerEndpoint:"/tmp/fixture.sock"'
+            ).replace("export const readLocalCredentialForTarget=()=>undefined;", ""))
+            sdk = modules / "client/fixture.js"
+            sdk.write_text(sdk.read_text().replace(
+                "function createHostClient(){",
+                'function createHostClient(target,options){'
+                'if(target!=="/tmp/fixture.sock" || "localCredential" in options) throw Error();',
+            ))
+        else:
+            shell["metadata"]["shellID"] = "sh_unique"
         client.write(*tools, native.answer(MARKER))
         rows = client.a["rows"]
         terminal = d.reply.wait(state, attempt, labels, rows, 3)
@@ -255,19 +299,43 @@ else:
         raw = [dict(type="tool", id=t["callId"], name=t["name"]) for t in tools]
         used = dict(command=shell["detail"]["command"], workdir=place["cwd"])
         raw[-1]["state"] = dict(status="completed", input=used, metadata=dict(shell["metadata"]))
-        session = dict(id=sid, location=dict(directory=place["cwd"]))
-        user = dict(type="user", text=client.inputs[2]["text"])
-        timeline = [dict(type="idle"), dict(type="assistant", content=raw), user]
+        path = tools[0]["detail"]["filePath"]
+        raw[0]["state"] = dict(status="error", input=dict(path=path), error=tools[0]["error"])
+        raw[1]["state"] = dict(status="completed", input=dict(path=path, content=SOURCE))
+        model = dict(providerID="fixture", id="example", variant=attempt["effort"])
+        session = dict(id=sid, location=dict(directory=place["cwd"]), model=model)
+        user = dict(type="user", text=client.inputs[2]["text"], metadata=dict(paseoClientMessageId="task"))
+        answer = dict(type="assistant", content=[dict(type="text", text=MARKER)], model=model,
+                      agent=attempt["mode"], finish="stop", id="return")
+        actions = dict(answer, id="actions", content=raw, finish="tool-calls")
+        timeline = [dict(type="idle", outcome="succeeded"), answer, actions, user]
 
         # v2.6.4 session.get wraps the session. Older clients return it directly.
         def proof(response=None):
             if response is None:
                 response = {"data": session}
-            (client.cli / "raw.json").write_text(json.dumps(dict(response=response, rows=timeline)))
+            raw_page = dict(response=response, rows=timeline, arrival=arrival)
+            (client.cli / "raw.json").write_text(json.dumps(raw_page))
             return d.reply.proof(state, attempt, place, watch.delivery.TITLE, labels, rows,
                                  terminal=terminal, creation=creation)
 
-        assert "terminal_event_sha256" in proof()
+        observed = proof()
+        assert "terminal_event_sha256" in observed
+        if arrival:
+            created, record = resume_intent(state, labels, rows, observed, creation)
+            result = d.continuation.native_resume(
+                attempt, place, watch.delivery.TITLE, record, created=created,
+                reserve=lambda: (client.cli / "reserved").touch(exist_ok=False),
+            )
+            assert (client.cli / "corroborated").exists()
+            requests = client.cli / "requests"
+            if arrival == "queued":
+                assert result == {"withheld": True}
+                assert not requests.exists()
+            else:
+                request, = requests.read_text().splitlines()
+                assert json.loads(request)["options"]["messageId"] == record["resume"]["id"]
+            return
         assert proof(session) == proof()
         for invalid in ({"data": None}, dict(session, data=session), {"data": session, "error": "failed"}):
             with pytest.raises(ValueError):
@@ -275,6 +343,12 @@ else:
         for obj, updates in (
             (session, dict(id="other")), (session, dict(location=dict(directory="/other"))),
             (user, dict(text="other")), (raw[0], dict(id="another")),
+            (user, dict(metadata=dict(paseoClientMessageId="probe"))), (user, dict(metadata={})),
+            (timeline[0], dict(outcome="failed")), (answer["content"][0], dict(text="other")),
+            (actions, dict(agent="other")), (actions, dict(model=dict(model, variant="changed"))),
+            (session, dict(model=dict(model, variant="changed"))),
+            (raw[0]["state"], dict(input=dict(path="/other"))),
+            (raw[1]["state"], dict(status="error")), (raw[1]["state"]["input"], dict(content="other")),
             (raw[-1], dict(id="another")), (used, dict(workdir="/other")),
             (used, dict(command="true")), (raw[-1]["state"]["metadata"], dict(exit=1)),
         ):
@@ -466,7 +540,8 @@ def test_creation_still_requires_a_single_link_at_release(witnessed, boundary):
             raise ValueError("Created file changed.")
         return original(place, created=created)
 
-    def check(*args, reserve):
+    def check(*args, reserve, created):
+        assert created.observation["through"] == args[3]["seq"]
         if boundary == "reservation":
             other.hardlink_to(module)
             reserve()
@@ -488,3 +563,94 @@ def test_creation_still_requires_a_single_link_at_release(witnessed, boundary):
     state = d._read_state(witnessed.project, watch.delivery.GOAL, observe=True)
     assert "checkpoint_proof" in state and not state["recovery"]["attempts"]
     assert not witnessed.sent
+
+
+@pytest.mark.parametrize("witness,change", [
+    ("committed", "none"), ("event", "none"),
+    ("committed", "receipt"), ("committed", "capability"), ("committed", "command"),
+    ("event", "trace"), ("event", "input"), ("event", "turn"), ("event", "footer"),
+    ("committed", "final_capability"), ("committed", "final_receipt"),
+    ("event", "final_trace"), ("event", "final_seat"),
+])
+def test_created_resume_binds_both_sdk_reads(witness, change):
+    """Two reads agreeing with each other cannot replace a witnessed checkpoint."""
+    client = native.NativeReply()
+    try:
+        client.setUp()
+        state, labels, place = client.state(), client.a["seat"]["labels"], client.owner.placement
+        attempt = state["attempts"][-1]
+        client.inputs[2]["text"] = FIELDS["brief"] + "\n\nReturn evidence."
+        attempt.update(accepted_id="task", prompt_hash=d._sha(client.inputs[2]["text"]))
+        state["recovery"]["initial"] = d._sha("")
+        tools = calls(client.owner.cwd)
+        title = watch.delivery.TITLE
+        if witness == "committed":
+            client.committed(body=MARKER, tools=tools)
+        else:
+            client.write(*tools, native.answer(MARKER))
+        rows = client.a["rows"]
+        terminal = None
+        if witness == "event":
+            terminal = d.reply.wait(state, attempt, labels, rows, 3)
+            assert terminal
+        with patch.object(d.continuation, "snapshot", return_value=("anchor", "partial")):
+            creation = d.continuation.created_checkpoint(state, FIELDS, place, rows)
+        proof = d.reply.proof(state, attempt, place, title, labels, rows,
+                              terminal=terminal, creation=creation)
+        created, record = resume_intent(state, labels, rows, proof, creation)
+        resume = record["resume"]
+        path = client.cli / "page.json"
+        original = path.read_text()
+
+        def alter(kind):
+            doc = json.loads(original)
+            entries = doc["page"]["entries"]
+            if kind == "receipt":
+                del entries[-1]["turnCompletionSha256"]
+            elif kind == "capability":
+                doc["supported"] = False
+            elif kind == "command":
+                entries[-2]["item"]["detail"]["command"] = "other"
+            elif kind == "trace":
+                entries[-2]["item"]["metadata"]["exit"] = 1
+            elif kind == "input":
+                entries[2]["item"]["text"] = "other"
+            elif kind == "turn":
+                for entry in entries[2:]:
+                    entry["turnId"] = "substituted"
+            elif kind == "footer":
+                entries[-1]["turnMetrics"][0]["value"] = "other"
+            elif kind == "seat":
+                doc["page"]["agent"]["runtimeInfo"]["sessionId"] = "other"
+            else:
+                assert kind == "none"
+            path.write_text(json.dumps(doc))
+
+        reserved = client.cli / "reserved"
+
+        def reserve():
+            reserved.touch(exist_ok=False)
+            if change.startswith("final_"):
+                alter(change.removeprefix("final_"))
+
+        def issue():
+            return d.continuation.native_resume(
+                attempt, place, title, record, reserve=reserve, created=created
+            )
+
+        requests = client.cli / "requests"
+        if change == "none":
+            issue()
+            request, = requests.read_text().splitlines()
+            assert json.loads(request)["reserved"]
+            assert json.loads(request)["options"]["messageId"] == resume["id"]
+        elif change.startswith("final_"):
+            assert issue() == {"withheld": True}
+            assert reserved.exists() and not requests.exists()
+        else:
+            alter(change)
+            with pytest.raises(ValueError, match="Native continuation unavailable"):
+                issue()
+            assert not reserved.exists() and not requests.exists()
+    finally:
+        client.doCleanups()

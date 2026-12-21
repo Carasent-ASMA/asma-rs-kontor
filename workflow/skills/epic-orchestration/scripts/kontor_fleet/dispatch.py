@@ -1356,7 +1356,15 @@ def _supervise(
                     attempt, place, title, record, "switch", reserve=reserve
                 )
             else:
-                outcome = continuation.native_resume(attempt, place, title, record, reserve=reserve)
+                options = {}
+                if creation:
+                    options["created"] = continuation.CreatedResume(
+                        checkpoint["observation"], labels, recovery["seq"],
+                        (rows[0]["messageId"], _sha(rows[0]["text"])), creation.trace,
+                    )
+                outcome = continuation.native_resume(
+                    attempt, place, title, record, reserve=reserve, **options
+                )
         except (OSError, ValueError, KeyError, TypeError):
             if not reserved:
                 raise  # No issue permission was given. The next scan starts over.

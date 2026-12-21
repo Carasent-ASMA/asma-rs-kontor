@@ -796,7 +796,7 @@ class Supervised(unittest.TestCase):
         grace.start()
         self.addCleanup(grace.stop)
 
-        def send(attempt, place, title, record, *, reserve=None):
+        def send(attempt, place, title, record, *, reserve=None, created=None):
             if reserve is None:
                 return dict(first=record["seq"] + 1, turn=DIGEST, session=self.session)
             reserve()

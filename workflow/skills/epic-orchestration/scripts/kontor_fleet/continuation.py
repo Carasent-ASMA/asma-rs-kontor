@@ -294,8 +294,9 @@ export async function readProviderTurn({provider, sid, cwd, model, effort, block
 
 _READ = r"""
 import {createHostClient} from "@getpaseo/client/node";
-import {resolvePaseoHome, readDaemonInstance, readLocalCredentialForTarget,
-        isSameDaemonInstance} from "@getpaseo/server/daemon-files";
+import * as daemonFiles from "@getpaseo/server/daemon-files";
+import {isAbsolute} from "node:path";
+const {resolvePaseoHome, readDaemonInstance, isSameDaemonInstance}=daemonFiles;
 import {createHash} from "node:crypto";
 const id = process.argv[2], home = resolvePaseoHome();
 if (operation?.observer !== undefined) {
@@ -309,10 +310,16 @@ if (operation?.observer !== undefined) {
 const instance = await readDaemonInstance(home);
 if (!instance?.serverId || !/^(?:tcp:\/\/)?(?:127\.0\.0\.1|localhost):\d+$/.test(instance.listen))
   throw Error();
-const client = createHostClient(instance.listen, {
+// Match the local CLI. A failed owner connection must never retry over TCP.
+const owner = instance.ownerEndpoint;
+if (owner != null ? (typeof owner!=="string" || !isAbsolute(owner))
+                  : typeof daemonFiles.readLocalCredentialForTarget!=="function") throw Error();
+const client = createHostClient(owner ?? instance.listen, {
   clientId:"kontor-direct-observe", clientType:"cli", connectTimeoutMs:5000,
   reconnect:{enabled:false},
-  localCredential:()=>readLocalCredentialForTarget(home,instance.listen)??undefined
+  ...(owner == null ? {
+    localCredential:()=>daemonFiles.readLocalCredentialForTarget(home,instance.listen)??undefined
+  } : {})
 });
 try {
   await client.connect();
@@ -347,23 +354,35 @@ try {
       !calls.some((e,i)=>i && e.seqStart<=calls[i-1].seqEnd);
   }
 
-  async function createdWorkdir(agent,sid,input,calls) {
+  async function createdWorkdir(agent,sid,input,last,calls) {
     const shell=calls.at(-1).item, detail=shell.detail;
     if (Object.hasOwn(detail,"cwd")) return detail.cwd===agent.cwd;
     // OpenCode's projected shell item omits the workdir. Read only the
     // original provider session and bind its exact call to this turn.
     if (agent.provider!=="opencode" || !/^ses_[A-Za-z0-9]{10,64}$/.test(sid)) return false;
-    await openCodeSession(sid,agent.cwd);
+    const matches = m => m && m.providerID+"/"+m.id===agent.model &&
+      (m.variant??null)===(agent.effectiveThinkingOptionId??agent.thinkingOptionId??null);
+    if (!matches((await openCodeSession(sid,agent.cwd)).model)) return false;
     const {data}=await openCodeRead("GET","/api/session/"+sid+"/message?limit=16&order=desc");
     const index=data.findIndex(row=>row.type==="user");
-    if (index<2 || data[0].type!=="idle" || data[index].text!==input.text) return false;
+    const user=data[index], reply=data[1];
+    if (index<2 || data[0].type!=="idle" || data[0].outcome!=="succeeded" ||
+        user.text!==input.text || user.metadata?.paseoClientMessageId!==input.messageId ||
+        reply.id!==last.messageId || reply.finish!=="stop" ||
+        reply.content.filter(p=>p.type==="text").map(p=>p.text).join("\n")!==last.text) return false;
     const turn=data.slice(1,index).reverse();
-    if (turn.some(row=>row.type!=="assistant" || row.error || row.finish==="error")) return false;
+    if (turn.some(row=>row.type!=="assistant" || row.error || row.finish==="error" ||
+        row.agent!==agent.currentModeId || !matches(row.model))) return false;
     const tools=turn.flatMap(row=>row.content.filter(part=>part.type==="tool"));
     if (tools.length!==calls.length || tools.some((tool,i)=>
         tool.id!==calls[i].item.callId || tool.name!==calls[i].item.name)) return false;
-    const {state}=tools.at(-1);
-    return state.status==="completed" && state.input.workdir===agent.cwd &&
+    const [read,write,state]=tools.map(t=>t.state);
+    const target=calls[0].item.detail.filePath;
+    return read.status==="error" && read.input.path===target &&
+      pluginHash(read.error)===pluginHash(calls[0].item.error) &&
+      write.status==="completed" && write.input.path===target &&
+      write.input.content===calls[1].item.detail.content &&
+      state.status==="completed" && state.input.workdir===agent.cwd &&
       state.input.command===detail.command && state.metadata.exit===0 &&
       state.metadata.status==="completed" && state.metadata.truncated===false;
   }
@@ -956,7 +975,9 @@ try {
             (!tail.turnId || tail.turnId===accepted.turnId),
     error:agent.lastError?hash(agent.lastError):null
   };
-  if (operation?.step==="reply") {
+  // The two resume reads use this same validator for a created checkpoint.
+  // The final read also requires the exact entries captured before reservation.
+  function verifyReply(page,head,firstPage,agent) {
     // The logs CLI omits native provider, turn and sequence provenance.
     const rows=interval, segment=rows.slice(rows.indexOf(accepted));
     const named=x=>typeof x==="string" && !!x.trim();
@@ -1010,15 +1031,14 @@ try {
                      e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
     // A reconciled failure requires the same non-overlapping CLI tool trace.
     const rechecked=operation.rechecked;
+    const calls=rechecked && segment.filter(e=>e.item.type==="tool_call");
     if (rechecked) {
-      const calls=segment.filter(e=>e.item.type==="tool_call");
       // Creation also binds progress messages. CLI logs omit reasoning.
       const trace=operation.createdCheckpoint ?
         segment.slice(1,-1).filter(e=>e.item.type!=="reasoning") : calls;
       if (operation.reviewId || (operation.commit && !operation.createdCheckpoint) ||
           operation.through || operation.following ||
           !sameRecheck(trace,rechecked)) throw Error();
-      if (operation.createdCheckpoint && !await createdWorkdir(agent,sid,input,calls)) throw Error();
     }
     const spans=[];
     for (const e of segment) {
@@ -1096,6 +1116,18 @@ try {
           evidence.message!==expected.message || evidence.last!==expected.digest) throw Error();
       evidence.result=last.text;
     }
+    if (operation.step==="resume" &&
+        Object.entries(operation.original).some(([key,value])=>evidence[key]!==value)) throw Error();
+    return calls;
+  }
+  async function verifyOriginalReply() {
+    const calls=verifyReply(page,head,firstPage,agent);
+    if (operation.createdCheckpoint && (!calls || !await createdWorkdir(agent,sid,input,last,calls)))
+      throw Error();
+    return calls;
+  }
+  if (operation?.step==="reply") {
+    await verifyOriginalReply();
     console.log(JSON.stringify(evidence));
     return;
   }
@@ -1194,6 +1226,9 @@ try {
           entries.filter(e=>e.item.type==="user_message").length!==1 ||
           entries.some(e=>!["user_message","reasoning","assistant_message"].includes(e.item.type))))
         throw Error();
+      const created=step==="resume" && operation.createdCheckpoint;
+      const originalEntries=JSON.stringify(entries);
+      const calls=created ? await verifyOriginalReply() : null;
       // The caller commits the exact intent before admitting this single call.
       // EOF on the private socket means the supervisor disappeared. Do nothing.
       gate("?");
@@ -1201,6 +1236,9 @@ try {
       // intervening work. Only this pre-call branch can prove non-delivery.
       let ready=false;
       try {
+        // OpenCode can take two reads to confirm the original workdir.
+        // Sample the live queue and seat afterwards, then require identical entries.
+        if (created && !await createdWorkdir(agent,sid,input,last,calls)) throw Error();
         const [fresh,seat,inbox,daemon]=await Promise.all([
           client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000}),
           client.fetchAgent({agentId:id,timeout:5000}),
@@ -1211,7 +1249,7 @@ try {
           !fresh.error && !fresh.reset && !fresh.gap && !fresh.staleCursor &&
           !fresh.hasNewer && !fresh.hasOlder && fresh.epoch===page.epoch &&
           fresh.activeSegmentStartSeq===page.activeSegmentStartSeq &&
-          JSON.stringify(fresh.entries)===JSON.stringify(entries) &&
+          JSON.stringify(fresh.entries)===originalEntries &&
           (!reuse || reuseBoundary(fresh,current)===anchor) &&
           current?.id===id && !current.archivedAt && !current.activeTurn &&
           !current.nextTurnPending && current.waitingOn===0 && current.pendingPermissions?.length===0 &&
@@ -1223,7 +1261,8 @@ try {
           current.status===evidence.status && (current.lastError?hash(current.lastError):null)===evidence.error &&
           (current.backgroundWork?.runningCount ?? current.backgroundWork?.count ?? 0)===0 &&
           inbox.held===false && inbox.items?.length===0;
-      } catch { /* no send on an inconclusive final read */ }
+        if (ready && created) verifyReply(fresh,fresh,fresh,current);
+      } catch { ready=false; } // An inconclusive final read never releases the call.
       if (ready) gate("+");
       if (!ready || Date.now()>=operation.expiry) {
         fs.writeSync(operation.gate,"-");
@@ -1660,15 +1699,30 @@ def created_checkpoint(state, fields, place, rows) -> Creation:
             raise ValueError("Unexpected checkpoint input.")
     if len(calls) != 3:
         raise ValueError("Expected exactly three tool calls.")
-    read, write, check = calls
-    path = Path(read["detail"]["filePath"])
-    cwd = place["cwd"]
-    content, detail, meta = write["detail"]["content"], check["detail"], check["metadata"]
     if (
         any(not isinstance(row["callId"], str)
             or not row["callId"].strip() for row in calls)
         or len({row["callId"] for row in calls}) != 3
-        or not path.is_absolute() or str(path.parent) != cwd
+    ):
+        raise ValueError("Expected distinct native calls.")
+    if calls[0].get("name") == "shell":
+        path, content = _codex_creation(state, fields, rows[2], calls, place["cwd"])
+    else:
+        attempts = state.get("attempts") or []
+        provider = attempts[-1]["provider"] if attempts else None
+        path, content = _read_creation(fields, calls, place["cwd"], provider=provider)
+    anchor, work = snapshot(place, created=(path, content))
+    if anchor != recovery["checkout"]:
+        raise ValueError("Created file belongs to a different checkout.")
+    return Creation(pool_hash(trace), work, (path, content))
+
+
+def _read_creation(fields, calls, cwd, *, provider=None):
+    read, write, check = calls
+    path = Path(read["detail"]["filePath"])
+    content, detail, meta = write["detail"]["content"], check["detail"], check["metadata"]
+    if (
+        not path.is_absolute() or str(path.parent) != cwd
         or not re.fullmatch(r"[A-Za-z_]\w*\.py", path.name, re.ASCII)
         or not re.search(r"(?<![\w./-])" + re.escape(path.name) + r"(?![\w/-]|\.\w)", fields["brief"])
         or read["name"] != "read" or read["status"] != "failed"
@@ -1680,7 +1734,11 @@ def created_checkpoint(state, fields, place, rows) -> Creation:
         or write["detail"] != {"type": "write", "filePath": str(path), "content": content}
         or check["name"] != "shell" or check["status"] != "completed" or check.get("error") is not None
         or detail["type"] != "shell" or ("cwd" in detail and detail["cwd"] != cwd)
-        or ("cwd" not in detail and not re.fullmatch(r"sh_[A-Za-z0-9]+", meta.get("shellID", "")))
+        # The projected OpenCode shell may omit both cwd and shellID. Only
+        # createdWorkdir can prove that command's directory from the same
+        # provider turn and tool call before checkpoint or continuation.
+        or ("cwd" not in detail and provider != "opencode")
+        or ("shellID" in meta and not re.fullmatch(r"sh_[A-Za-z0-9]+", meta["shellID"]))
         or ("cwd" in meta and meta["cwd"] != cwd)
         or meta.get("status") != "completed" or meta.get("truncated") is not False
         or type(meta.get("exit")) is not int or meta["exit"] != 0
@@ -1688,10 +1746,79 @@ def created_checkpoint(state, fields, place, rows) -> Creation:
         or not _module_check(detail["command"], path.stem)
     ):
         raise ValueError("Incomplete creation evidence.")
-    anchor, work = snapshot(place, created=(path, content))
-    if anchor != recovery["checkout"]:
-        raise ValueError("Created file belongs to a different checkout.")
-    return Creation(pool_hash(trace), work, (path, content))
+    return path, content
+
+
+def _codex_creation(state, fields, request, calls, cwd):
+    """Accept only the assigned, exclusive Python creation recipe. Never run a tool transcript."""
+    attempt = state["attempts"][-1]
+    if (attempt["provider"] != "codex" or "reuse" in attempt
+            or request["messageId"] != attempt["accepted_id"]
+            or hashlib.sha256(request["text"].encode()).hexdigest() != attempt["prompt_hash"]
+            or not _missing_shell_read(calls[0], cwd)):
+        raise ValueError("Unbound Codex lookup.")
+
+    # This provider reports shell completions in detail, without OpenCode metadata.
+    # Require the exact ordered commands from the original brief, including the
+    # expected failing lookup. A substitute for a requested successful probe is not evidence.
+    brief = "\n" + fields["brief"] + "\n"
+    cursor = 0
+    for i, row in enumerate(calls):
+        detail = row["detail"]
+        command = detail["command"]
+        if (set(row) != {"type", "callId", "name", "status", "detail", "error"}
+                or row["name"] != "shell" or detail["type"] != "shell" or detail["cwd"] != cwd
+                or set(detail) != {"type", "command", "cwd", "output", "exitCode"}
+                or (i and (row["status"] != "completed" or row["error"] is not None
+                           or type(detail["exitCode"]) is not int or detail["exitCode"] != 0))
+                or not isinstance(command, str) or len(command) > 16384):
+            raise ValueError("Unexpected Codex shell evidence.")
+        token = "\n" + command + "\n"
+        at = brief.find(token)
+        if at < cursor or brief.find(token, at + 1) >= 0:
+            raise ValueError("Expected one ordered command in the assignment.")
+        cursor = at + len(token) - 1
+
+    read, write, check = (row["detail"] for row in calls)
+    match = re.fullmatch(r"ls -ld ([A-Za-z_]\w*\.py)", read["command"], re.ASCII)
+    if not match:
+        raise ValueError("Expected a single module lookup.")
+    path = Path(cwd) / match[1]
+    # Reconstruct the complete exclusive write from one bounded bytes literal.
+    # The caller separately proves the only changed file has exactly those bytes.
+    prefix = f"""python3 -I -B - <<'PY'
+import os,stat,hashlib
+assert os.getcwd()=={cwd!r}
+p={path.name!r}
+data="""
+    literal = write["command"].removeprefix(prefix).partition("\n")[0]
+    if not literal.startswith(("b'", 'b"')):
+        raise ValueError("Missing creation payload.")
+    try:
+        data = ast.literal_eval(literal)
+    except (SyntaxError, ValueError, RecursionError):
+        raise ValueError("Invalid creation payload.") from None
+    if not isinstance(data, bytes) or not data.strip() or "…[truncated " in data.decode():
+        raise ValueError("Incomplete creation payload.")
+    digest = hashlib.sha256(data).hexdigest()
+    expected = f"""{prefix}{data!r}
+assert hashlib.sha256(data).hexdigest()=={digest!r}
+with open(p,'xb') as f:
+    assert f.write(data)==len(data)
+    f.flush()
+    os.fsync(f.fileno())
+print('CREATED',hashlib.sha256(data).hexdigest())
+PY"""
+    if (write["command"] != expected or write["output"] != f"CREATED {digest}\n"
+            or not _module_check(check["command"], path.stem)):
+        raise ValueError("Exclusive creation or check not proven.")
+    last = ast.parse("\n".join(check["command"].removesuffix("\n").split("\n")[1:-1])).body[-1]
+    if isinstance(last, ast.Try):
+        last = last.handlers[0].body[0]  # _module_check verified the expected partial failure.
+    output = last.value.args[0].value + "\n" if isinstance(last, ast.Expr) else ""
+    if check["output"] != output:
+        raise ValueError("Module check output changed.")
+    return path, data.decode()
 
 
 def _failed_read(row: dict) -> bool:
@@ -1902,7 +2029,17 @@ def instruction(receipt: dict, nonce: str) -> str:
     )
 
 
-def native_resume(attempt, place, title, record, *, reserve=None):
+class CreatedResume(NamedTuple):
+    """Transient evidence for the two pre-send reads. Never part of the reservation."""
+
+    observation: dict
+    labels: dict
+    ready: int
+    probe: tuple[str, str]
+    trace: str
+
+
+def native_resume(attempt, place, title, record, *, reserve=None, created: CreatedResume | None = None):
     """Send once through the SDK or prove the reserved input on the same turn history."""
     resume = record["resume"]
     message = instruction({"message_id": attempt["accepted_id"]}, record["nonce"])
@@ -1929,6 +2066,35 @@ def native_resume(attempt, place, title, record, *, reserve=None):
         last=guidance._sha(resume["last"]),
         expiry=resume["expiry"],
     )
+    if created is not None:
+        prior = created.observation
+        committed = "terminal_commit_sha256" in prior
+        if (
+            not reserve or record["reason"] != "checkpoint"
+            or committed == ("terminal_event_sha256" in prior)
+            or prior["input_id"] != resume["prior_input"]
+            or prior["input_sha256"] != attempt["prompt_hash"]
+            or prior["result_sha256"] != resume["last"]
+            or prior["session_sha256"] != resume["session"]
+            or prior["through"] != record["seq"]
+        ):
+            raise ValueError("Changed creation checkpoint.")
+        original = dict(
+            first=prior["first"], turn=prior["turn_id"], message=prior["message_id"],
+            footer=guidance._sha(prior["terminal_footer_sha256"]),
+        )
+        operation.update(
+            createdCheckpoint=True, rechecked=guidance._sha(created.trace),
+            ready=created.ready, labels=created.labels, original=original,
+            inputs=[created.probe, [prior["input_id"], prior["input_sha256"]]],
+        )
+        if committed:
+            operation["commit"] = guidance._sha(prior["input_sha256"])
+            original["committed"] = guidance._sha(prior["terminal_commit_sha256"])
+        else:
+            # A witnessed event retains its own authority. Never upgrade it
+            # to a commitment or downgrade a previously committed observation.
+            guidance._sha(prior["terminal_event_sha256"])
     if reserve:
         return _native(attempt, operation, reserve=reserve)
     proof = direct._mapping(_native(attempt, operation).get("admission"))
