@@ -58,6 +58,9 @@ export const SWITCH_SHEET = "switch";
 /** Six states, Filter and Kontor in Paseo's 320-wide desktop sidebar: 8 tiles of 34 and 7 gaps of 4 take 300 of its 304. */
 export const SIDEBAR_TILE = 34;
 const MATCHES_SHOWN = 20;
+// Leave room for the host's 15 s provider refresh, but recover before Paseo's 60 s RPC timeout.
+const OPTIONS_READ_MS = 20_000;
+const OPTIONS_TIMEOUT = "The host did not answer. Refresh to try again.";
 
 export type CreateOptionsState =
   | { readonly status: "offline" }
@@ -91,13 +94,32 @@ export function useCreateOptions(online: boolean, initial: CreateScope = {}): { 
   useEffect(() => {
     if (!online) { setState({ status: "offline" }); return; }
     let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     setState({ status: "loading" });
+    // Only repeat the unanswered read, with its exact scope. A late answer loses the race
+    // and cannot replace a newer selection or start a session.
+    async function readOptions(input: CreateScope): Promise<CreateOptions> {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const deadline = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(OPTIONS_TIMEOUT)), OPTIONS_READ_MS);
+          });
+          return await Promise.race([read(input), deadline]);
+        } catch (error) {
+          const message = errorText(error);
+          if (!live || (message !== OPTIONS_TIMEOUT && !/no response to plugin\.rpc\.invoke\.request|timed out|timeout/i.test(message))) throw error;
+          if (attempt > 0) throw new Error(OPTIONS_TIMEOUT);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
     async function load() {
-      const options = await read(scope);
+      const options = await readOptions(scope);
       // Only the opening workspace/project is a hint. Explicit desk choices must never fall back.
       if (live && !target && revision === 0 && (scope.workspaceId || scope.projectId) && options.enabled && !options.pending
         && options.catalogProjectId === null && options.desks[0]) {
-        return read({ projectId: options.desks[0].projectId });
+        return readOptions({ projectId: options.desks[0].projectId });
       }
       if (target && options.enabled && !options.pending && (options.desks.length !== 1 ||
           !options.catalogProjectId?.startsWith(target + ":") || options.desks[0]?.projectId !== options.catalogProjectId))
@@ -105,7 +127,7 @@ export function useCreateOptions(online: boolean, initial: CreateScope = {}): { 
       return options;
     }
     load().then((options) => { if (live) setState({ status: "ready", options }); }, (error: unknown) => { if (live) setState({ status: "error", message: errorText(error) }); });
-    return () => { live = false; };
+    return () => { live = false; clearTimeout(timer); };
   }, [online, revision, scope, target]);
   return { state: bound === target ? state : { status: "loading" }, refresh: (next) => {
     setScope(target ? { ...clean(next), projectId: target } : clean(next ?? initial)); setRevision((value) => value + 1); } };
@@ -115,6 +137,7 @@ export function useCreateOptions(online: boolean, initial: CreateScope = {}): { 
 export function createAvailability(state: CreateOptionsState): string | null {
   if (state.status === "offline") return "New lead: host offline. Nothing can be created until it reconnects.";
   if (state.status === "loading") return null;
+  if (state.status === "error" && state.message === OPTIONS_TIMEOUT) return OPTIONS_TIMEOUT;
   if (state.status === "error") return `New lead unavailable: Kontor could not read this host's options (${state.message}).`;
   return state.options.enabled ? null : state.options.disabledReason;
 }
@@ -572,6 +595,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       {saved.unreadable ? <Text style={muted}>Saved entries from an earlier version could not be read and are left untouched.</Text> : null}
       {persistence ? <Text style={muted}>{persistence}</Text> : null}
       {unavailable && !project ? <Text testID="kontor-switch-create-status" style={muted}>{unavailable}</Text> : null}
+      {!project && connected && create.state.status === "error" ? <Action small label="Refresh options" colors={colors} onPress={() => create.refresh()} /> : null}
     </View>
   </>;
   const list = { testID: "kontor-switch-list", role: "list", accessibilityLabel: `${quickFilterLabel(status)} sessions${query.trim() ? ` matching ${query.trim()}` : ""}` } as const;
