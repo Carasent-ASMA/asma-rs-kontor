@@ -3181,7 +3181,7 @@ export function SessionsScreen({ host, layout, navigation, theme, directory, org
           <SessionTimeLines entry={detailsEntry} freshness={{ live: timesLive, readAt: state.lastUpdatedAt }} colors={colors} />
         </SessionDetailSection>
         <SessionDetailSection title="Role and placement" values={sessionDetailLines(detailsEntry, mappings, detailsLabelsComplete ? planFallbackNote(workstreamSources, workstreamReads, declaredScope(detailsEntry, mappings).epic, detailsEntry.projectKey, preferences.planAssociations[detailsEntry.id]) : null, detailsLabelsComplete ? derivedSource(detailsEntry) : null, detailsLabelsComplete)} colors={colors} />
-        <SessionDetailSection title="Native status and availability" values={sessionRowDetails(detailsEntry)} colors={colors} />
+        <SessionDetailSection title="Native status and availability" values={sessionRowDetails(detailsEntry, detailsLabelsComplete)} colors={colors} />
         {detailsWork.task || detailsWork.pr ? <SessionDetailSection title="Task and pull request" colors={colors} values={[
           ...(detailsWork.task ? [{ label: "Task", value: detailsWork.task }] : []), ...(detailsWork.pr ? [{ label: "Pull request", value: detailsWork.pr }] : [])]} /> : null}
         {retirement?.projections.get(detailsEntry.id) ? <SessionRetirementDetails projection={retirement.projections.get(detailsEntry.id)!} colors={colors} /> : null}

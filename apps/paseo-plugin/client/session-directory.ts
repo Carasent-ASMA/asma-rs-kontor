@@ -98,6 +98,8 @@ export type DirectoryEntry = {
   readonly workspaceId: string | null;
   /** A display hint only. The review must read the same blocked revision. */
   readonly providerBlocked?: boolean;
+  /** A category only. Provider messages may contain private account information. */
+  readonly providerSignal?: NonNullable<ReturnType<typeof refusalKind>>;
   readonly provider: string;
   readonly model: string | null;
   /** The permission mode the session runs with, as Paseo reports it; null when it reports none. */
@@ -376,9 +378,13 @@ export function toDirectoryEntry(
 ): DirectoryEntry {
   const { agent, project } = entry;
   const title = text(agent.title) ?? "Untitled session";
-  const workspaceName = text(project?.workspaceName) ?? previous?.workspaceName ?? null;
-  const projectName = text(project?.projectName) ?? previous?.projectName ?? null;
-  const projectKey = text(project?.projectKey) ?? previous?.projectKey ?? null;
+  // Some incremental updates omit project metadata. Never splice a previous placement into a moved session.
+  const samePlace = agent.id === previous?.id && !!agent.workspaceId && agent.workspaceId === previous.workspaceId &&
+    (!project || text(project.projectKey) === previous.projectKey) ? previous : null;
+  const workspaceName = text(project?.workspaceName) ?? samePlace?.workspaceName ?? null;
+  const projectName = text(project?.projectName) ?? samePlace?.projectName ?? null;
+  const projectKey = text(project?.projectKey) ?? samePlace?.projectKey ?? null;
+  const signal = !agent.archivedAt && (agent.status === "error" || agent.status === "running") ? refusalKind(agent) : null;
   const cwd = agent.cwd || previous?.cwd || "";
   const labels = agent.labels ?? {};
   const pendingPermissionCount = agent.pendingPermissions?.length ?? 0;
@@ -398,7 +404,7 @@ export function toDirectoryEntry(
     id: agent.id,
     title,
     status: agent.status,
-    ...(!agent.archivedAt && (agent.status === "error" || agent.status === "running") && refusalKind(agent) ? { providerBlocked: true } : {}),
+    ...(signal ? { providerBlocked: true, providerSignal: signal } : {}),
     requiresAttention: agent.requiresAttention === true,
     attentionReason,
     attentionTimestamp: agent.attentionTimestamp ?? null,

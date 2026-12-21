@@ -2,11 +2,34 @@ import { Text } from "react-native";
 import type { SessionProjection } from "../shared/session-lifecycle";
 import type { Colors } from "./page-controls";
 import type { DirectoryEntry } from "./session-directory";
+import { nativeDesk } from "./session-organization";
 import { attentionLabel, backgroundWorkDetail, earlierErrorLabel, sessionAvailabilityLabel } from "./session-view";
 
-export function sessionRowDetails(entry: DirectoryEntry) {
+const signals = {
+  quota: "Quota, rate limit or billing",
+  auth: "Authentication or access",
+  unavailable: "Provider unavailable",
+  unknown: "Unknown",
+};
+
+export function sessionRowDetails(entry: DirectoryEntry, labelsComplete = false) {
+  // Native desk placement is already shown beside its role. Other projects also need exact IDs.
+  const desk = entry.projectKey && nativeDesk(entry.projectName) !== null;
+  const direct = entry.catalogCopyAt === undefined && !entry.archivedAt;
+  const refusal = direct && (entry.status === "error" || entry.status === "running") && entry.providerSignal;
   return [
+    { label: "Native session ID", value: entry.id },
+    ...(!desk ? [
+      { label: "Native project", value: entry.projectName?.trim() || "Unavailable" },
+      { label: "Native project ID", value: entry.projectKey || "Unavailable" },
+      { label: "Native workspace ID", value: entry.workspaceId || "Unavailable" },
+    ] : []),
     { label: "Native status", value: entry.status },
+    ...(direct && entry.pendingPermissionCount > 0 ? [{ label: "Wait reason", value: `Permission requested (${entry.pendingPermissionCount} pending)` }] : []),
+    ...(refusal ? [{ label: "Provider signal", value: signals[refusal] + " · session snapshot" }] : []),
+    // An idle seat can be reused with its original labels. They cannot identify the current goal or a recovery.
+    ...(labelsComplete && entry.catalogCopyAt === undefined && entry.labels.orchestration === "paseo-direct"
+      ? [{ label: "Fleet wait and recovery", value: "Unavailable in this session snapshot." }] : []),
     { label: "Background work", value: backgroundWorkDetail(entry) },
     { label: "Archive membership", value: entry.archivedAt === null ? "Not archived" : `Archived · ${entry.archivedAt}` },
     { label: "Attention", value: attentionLabel(entry) ?? "None recorded" },

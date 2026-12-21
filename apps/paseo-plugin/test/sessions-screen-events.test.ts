@@ -1618,7 +1618,9 @@ describe("SessionsScreen toolbar events", () => {
       .map(({ label, value }) => `${label}: ${value}`);
     const close = () => walk(dialog()!.props.header).find((element) => element.props.label === "Close")!;
     const open = (id: string) => perform(row(id), "details");
-    return { openAgent, save, row, menu, dialog, times, usage, lines, close, open };
+    const status = () => Object.fromEntries((content().find(line => line.type === SessionDetailSection && line.props.title === "Native status and availability")!.props.values as { label: string; value: string }[])
+      .map(({ label, value }) => [label, value]));
+    return { openAgent, save, row, menu, dialog, times, usage, lines, status, close, open };
   }
 
   const placeEntries = () => [
@@ -1732,6 +1734,32 @@ describe("SessionsScreen toolbar events", () => {
     expect((menuOf(result).props.entry as { title: string }).title).toBe(placeEntries()[0]!.title);
     perform(result, "details");
     expect(screen.dialog()).toBeDefined();
+  });
+
+  it("distinguishes identical workspace and task names by native identity without promoting a previous goal", () => {
+    const labels = { task: "ASMA-1234", role: "QA", orchestration: "paseo-direct", operation: "previous-goal" };
+    const work = (id: string, name: string) => sessionEntry(id, { projectKey: "prj-" + id, projectName: name, workspaceId: "ws-" + id,
+      workspaceName: "Same name", title: "QA • ASMA-1234 • Review", labels });
+    const screen = renderDetails([
+      { ...work("alpha", "ASMA Modules"), status: "error" as const, providerSignal: "quota" as const },
+      { ...work("beta", "Espeland Architectura"), pendingPermissionCount: 2, needsInput: true },
+      sessionEntry("lead", { projectKey: "prj_desk", projectName: "DESK • ADAM", workspaceId: "wks_desk" }),
+    ]);
+    screen.open("alpha");
+    expect(screen.status()).toMatchObject({ "Native session ID": "alpha", "Native project": "ASMA Modules",
+      "Native project ID": "prj-alpha", "Native workspace ID": "ws-alpha", "Provider signal": "Quota, rate limit or billing · session snapshot",
+      "Fleet wait and recovery": "Unavailable in this session snapshot." });
+    expect(JSON.stringify(screen.status())).not.toMatch(/previous-goal|Wait reason/);
+    (screen.dialog()!.props.onClose as () => void)(); harness.flush();
+    screen.open("beta");
+    expect(screen.status()).toMatchObject({ "Native session ID": "beta", "Native project": "Espeland Architectura",
+      "Native project ID": "prj-beta", "Native workspace ID": "ws-beta", "Wait reason": "Permission requested (2 pending)" });
+    expect(screen.status()).not.toHaveProperty("Provider signal");
+    (screen.dialog()!.props.onClose as () => void)(); harness.flush();
+    screen.open("lead");
+    expect(screen.status()).toMatchObject({ "Native session ID": "lead" });
+    expect(screen.status()).not.toHaveProperty("Fleet wait and recovery");
+    expect(screen.lines()).toContain("Native project ID: prj_desk");
   });
 
   it("reports native parentage and independent declared associations in desk Details", () => {
