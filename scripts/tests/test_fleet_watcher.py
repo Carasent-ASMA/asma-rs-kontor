@@ -318,8 +318,9 @@ def witnessed(enrolled, request, monkeypatch):
     """A live completion on a host without a durable turn commitment."""
     client = enrolled
     d = delivery.d
-    marker = "KONTOR_" + getattr(request, "param", "HANDOFF") + " " + delivery.GOAL
-    brief = delivery.TITLE + "\n" + marker
+    kind = getattr(request, "param", "HANDOFF")
+    marker = "KONTOR_" + ("CHECKPOINT" if kind == "CREATED" else kind) + " " + delivery.GOAL
+    brief = delivery.TITLE + ("\nCreate sample.py." if kind == "CREATED" else "") + "\n" + marker
     fields = json.loads(client.assignment.read_text())
     client.assignment.write_text(json.dumps(dict(fields, brief=brief)))
     monkeypatch.setattr(delivery, "PROMPT", brief + "\n\nReturn evidence.")

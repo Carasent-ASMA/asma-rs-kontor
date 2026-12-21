@@ -228,6 +228,7 @@ def proof(
     terminal=None,
     guarded_final=False,
     issuing_final=False,
+    creation=None,
     review_probe=None,
     read_result: _ReviewResult | _QueueReceipt | None = None,
     following=None,
@@ -277,6 +278,10 @@ def proof(
             raise ValueError("Missing continuation identity.")
         admission = transport["admission"]
     operation = dict(step="reply", labels=labels, inputs=inputs, ready=recovery["seq"])
+    if creation:
+        # The dispatch owner separately checks the worktree and binds the whole
+        # history at a checkpoint. This never repairs a final result or review.
+        operation.update(createdCheckpoint=True, rechecked=creation[0])
     if reuse := attempt.get("reuse"):
         if (review_probe or following or window or len(inputs) < 2
                 or inputs[1][0] != reuse["message_id"]):

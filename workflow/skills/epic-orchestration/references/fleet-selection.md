@@ -414,6 +414,14 @@ the brief and request that exact reply after saving partial work. A
 `checkpoint` is unfinished. One such continuation requires changed
 files. Repeated worktree evidence stops recovery with `no_progress`.
 
+For a watched first checkpoint, a missing-file read can be reconciled
+when the same turn creates the named Python module at the clean checkout
+root and a Python check imports it, asserts against it and exits zero.
+Both native views must agree on the ordered calls and turn. The saved
+bytes must match the only new file. The checkpoint still requires a live
+completion event or a supported durable turn commitment. This evidence
+cannot settle the task, grant a handoff or supply a review decision.
+
 The qualified local Paseo client must confirm the same provider
 session, started turn, empty queue and absence of pending permissions.
 The original route must still be eligible and the checkout, timeline

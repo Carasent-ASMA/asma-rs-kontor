@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -34,7 +35,7 @@ def read_timeout(seconds):
     return min(seconds, left)
 
 
-def snapshot(place: dict) -> tuple[str, str]:
+def snapshot(place: dict, *, created: tuple[Path, str] | None = None) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
     if any(
@@ -78,6 +79,8 @@ def snapshot(place: dict) -> tuple[str, str]:
         raise ValueError("Active Git operation.")
     anchor = guidance._hash([location, root.stat().st_dev, root.stat().st_ino])
     data = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+    if created and data != b"?? " + os.fsencode(created[0].relative_to(root)) + b"\0":
+        raise ValueError("Expected only the newly created file.")
     digest = hashlib.sha256(data)
     for row in data.split(b"\0"):
         if not row:
@@ -97,6 +100,11 @@ def snapshot(place: dict) -> tuple[str, str]:
             file_hash = hashlib.sha256()
             for block in iter(lambda: stream.read(65536), b""):
                 file_hash.update(block)
+            if created and (
+                os.fstat(stream.fileno()).st_nlink != 1
+                or file_hash.digest() != hashlib.sha256(created[1].encode()).digest()
+            ):
+                raise ValueError("Created file changed.")
             digest.update(file_hash.digest())
     if data:
         digest.update(git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z"))
@@ -942,12 +950,12 @@ try {
         rows.some(e=>e!==accepted && e.item.messageId===input.messageId ||
                      e!==tail && e.item.messageId===last.messageId ||
                      e.seqStart<accepted.seqStart && e.turnId===accepted.turnId)) throw Error();
-    // A live foreground reply can contain a previously failed shell check.
-    // Verify the exact CLI tool sequence and never pair overlapping attempts.
+    // A reconciled failure requires the same non-overlapping CLI tool trace.
     const rechecked=operation.rechecked;
     if (rechecked) {
       const calls=segment.filter(e=>e.item.type==="tool_call");
-      if (operation.reviewId || operation.commit || operation.through || operation.following ||
+      if (operation.reviewId || (operation.commit && !operation.createdCheckpoint) ||
+          operation.through || operation.following ||
           !sameRecheck(calls,rechecked)) throw Error();
     }
     const spans=[];
@@ -1469,6 +1477,83 @@ def pool_hash(row):
         row, sort_keys=True, allow_nan=False, ensure_ascii=False, separators=(",", ":")
     )
     return hashlib.sha256(item.encode()).hexdigest()
+
+
+def _module_check(command, module):
+    """Recognize a direct assertion against the new module. Never execute tool text."""
+    if not isinstance(command, str) or len(command) > 16384 or "…[truncated " in command:
+        return False
+    lines = command.removesuffix("\n").split("\n")
+    if (lines[0] != "python3 -B - <<'PY'" or lines[-1] != "PY" or "PY" in lines[:-1]):
+        return False
+    try:
+        body = ast.parse("\n".join(lines[1:-1])).body
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if not body or not isinstance(body[0], ast.Import) or len(body[0].names) != 1:
+        return False
+    name = body[0].names[0]
+    if name.name != module or name.asname is not None:
+        return False
+    for statement in body[1:]:
+        if isinstance(statement, ast.Assert):
+            test = statement.test
+            call = test.left if isinstance(test, ast.Compare) else test
+            return (
+                isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name) and call.func.value.id == module
+            )
+        if not isinstance(statement, ast.Assign) or any(
+            isinstance(node, ast.Name) and node.id == module and isinstance(node.ctx, ast.Store)
+            for node in ast.walk(statement)
+        ):
+            return False
+    return False
+
+
+def created_checkpoint(state, fields, place, rows):
+    """Reconcile one missing read, exact creation and successful check on a clean seat."""
+    recovery = state.get("recovery") or {}
+    if (
+        len(rows) != 7 or not _requested(fields, rows[-1], "KONTOR_CHECKPOINT")
+        or fields["brief"] not in rows[2]["text"]
+        or state.get("watch_rechecks") is not True or "initiator" in state
+        or state.get("review_required") or state.get("review_binding")
+        or not recovery.get("watch") or recovery["watch"] != state.get("watch_intent")
+        or recovery["attempts"] or recovery["initial"] != hashlib.sha256(b"").hexdigest()
+    ):
+        raise ValueError("Not an original watched checkpoint.")
+    calls = rows[3:-1]
+    read, write, check = calls
+    path = Path(read["detail"]["filePath"])
+    cwd = place["cwd"]
+    content, detail, meta = write["detail"]["content"], check["detail"], check["metadata"]
+    if (
+        any(row["type"] != "tool_call" or not isinstance(row["callId"], str)
+            or not row["callId"].strip() for row in calls)
+        or len({row["callId"] for row in calls}) != 3
+        or not path.is_absolute() or str(path.parent) != cwd
+        or not re.fullmatch(r"[A-Za-z_]\w*\.py", path.name, re.ASCII)
+        or not re.search(r"(?<![\w./-])" + re.escape(path.name) + r"(?![\w/-]|\.\w)", fields["brief"])
+        or read["name"] != "read" or read["status"] != "failed"
+        or read["detail"] != {"type": "read", "filePath": str(path)}
+        or read["error"] != {"type": "tool.execution", "message": f"File not found: {path}"}
+        or write["name"] != "write" or write["status"] != "completed" or write.get("error") is not None
+        or write["metadata"].get("truncated") is not False
+        or not isinstance(content, str) or not content.strip() or "…[truncated " in content
+        or write["detail"] != {"type": "write", "filePath": str(path), "content": content}
+        or check["name"] != "shell" or check["status"] != "completed" or check.get("error") is not None
+        or detail["type"] != "shell" or detail.get("cwd", cwd) != cwd
+        or meta.get("status") != "completed" or meta.get("truncated") is not False
+        or type(meta.get("exit")) is not int or meta["exit"] != 0
+        or type(detail.get("exitCode", 0)) is not int or detail.get("exitCode", 0) != 0
+        or not _module_check(detail["command"], path.stem)
+    ):
+        raise ValueError("Incomplete creation evidence.")
+    anchor, work = snapshot(place, created=(path, content))
+    if anchor != recovery["checkout"]:
+        raise ValueError("Created file belongs to a different checkout.")
+    return pool_hash(calls), work
 
 
 def _failed_read(row: dict) -> bool:

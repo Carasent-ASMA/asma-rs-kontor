@@ -982,13 +982,19 @@ def _supervise(
             ):
                 pool = continuation.pool_hash(rows[-1])
                 receipt.update(status="interrupted")
+        creation = None
         if receipt["status"] == "reply_candidate":
             try:
                 requested = continuation.checkpoint(fields, rows[-1])
+                if requested and not (recovery or {}).get("attempts") and any(
+                    r.get("status") == "failed" for r in rows[3:]
+                ):
+                    creation = continuation.created_checkpoint(state, fields, place, rows)
                 proof = reply.proof(
                     state, attempt, place, title, labels, rows, terminal=terminal,
                     guarded_final=guarded and not requested,
                     issuing_final=issued_event and not requested,
+                    creation=creation,
                 )
                 require(state.get("reply_proof", proof) == proof, "Native reply changed.")
                 if checkpoint is not None:
@@ -1119,7 +1125,7 @@ def _supervise(
         ):
             return receipt
         offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message")
-        reason = continuation.trigger(
+        reason = "checkpoint" if creation else continuation.trigger(
             fields,
             info["Status"],
             rows[offset + 1 :],
@@ -1144,6 +1150,8 @@ def _supervise(
                 work, seq = _guard_work(place, attempt, info, rows, recovery, pool)
             else:
                 work, seq = checkpoint["work"], checkpoint["seq"]
+            if creation:
+                require(work == creation[1], "Created file changed during native verification.")
             # A different failure or provider can require a different action
             # before the worker has a chance to write another byte.
             route_id = guidance._hash([attempt[k] for k in ("provider", "account", "model")])
@@ -1169,7 +1177,7 @@ def _supervise(
                 status == "checkpoint"
                 and checkpoint is None
                 and recovery.get("watch")
-                and "terminal_event_sha256" in proof
+                and ("terminal_event_sha256" in proof or creation and "terminal_commit_sha256" in proof)
             ):
                 require(proof["through"] == seq, "Checkpoint sequence changed.")
                 checkpoint = dict(
