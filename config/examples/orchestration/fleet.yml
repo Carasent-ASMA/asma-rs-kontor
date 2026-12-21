@@ -1,106 +1,72 @@
-# Neutral fleet policy example. Copy it into a selected config folder and
-# replace the placeholder accounts, model ids and seat ids with the project's
-# own values. Leadership bindings use the verified Core Team revision hash.
-# These example capabilities and calibration flags describe synthetic models.
-# Check each real model, its vendor, effort and capabilities before selection.
-#
-# Accounts are aliases only. Never put a credential, a provider home or an
-# email address in this file: a published policy refuses all three, and the
-# account mapping belongs in the installation's Git-ignored host.yml.
+# Local starter only. Confirm both model IDs, access and effort before use.
+# Keep account identities, provider homes and credentials outside this file.
+# The two vendors share OpenCode. They do not give provider redundancy.
 schema_version: 2
 
-# A domain is one failure domain: accounts that go down together.
 domains:
-  claude:
-    provider: claude
-    accounts: [claude-primary, claude-secondary]
-  codex:
-    provider: codex
-    accounts: [codex-primary]
-  cursor:
-    provider: cursor
-    accounts: [cursor]
-  opencode:
+  deepseek:
     provider: opencode
-    accounts: [opencode]
-    model_prefix: "example/"
+    accounts: [opencode-deepseek]
+    model_prefix: "deepseek/"
+  meta:
+    provider: opencode
+    accounts: [opencode-meta]
+    model_prefix: "meta/"
+  # Optional examples. Add a matching host route and an approved chain step.
+  # claude: {provider: claude, accounts: [claude-example]}
+  # codex: {provider: codex, accounts: [codex-example]}
+  # cursor: {provider: cursor, accounts: [cursor-example]}
 
-# For providers that do not work at all. Quota exhaustion needs no entry.
 unavailable:
   domains: []
   accounts: []
 
+# Keep calibration and visual capabilities off until the relevant trials pass.
 models:
-  opus-example:
-    domain: claude
-    id: claude-opus-example
-    vendor: anthropic
-    efforts: [low, medium, high, xhigh, max]
-    vision: true
-    calibrated: true
-  sol-example:
-    domain: codex
-    id: gpt-example
-    vendor: openai
-    efforts: [low, medium, high, xhigh, max]
-    vision: true
-    calibrated: true
-  grok-example:
-    permission_eligible: true # Eligibility alone grants no permission.
-    domain: cursor
-    id: grok-example
-    vendor: xai
-    efforts: [low, high, xhigh]
-    vision: true
-    calibrated: true
-  open-example:
-    domain: opencode
-    id: example/model
-    vendor: example
-    efforts: [low, high, max]
+  deepseek-flash:
+    domain: deepseek
+    id: deepseek/deepseek-flash
+    vendor: deepseek
+    efforts: [max]
     vision: false
     calibrated: false
+  muse-ember:
+    domain: meta
+    id: meta/muse-ember-1.1
+    vendor: meta
+    efforts: [max]
+    vision: false
+    calibrated: false
+  # claude-example: {domain: claude, id: claude-example, vendor: anthropic, efforts: [xhigh], calibrated: false}
+  # codex-example: {domain: codex, id: gpt-example, vendor: openai, efforts: [xhigh], calibrated: false}
+  # cursor-example: {domain: cursor, id: grok-example, vendor: xai, efforts: [xhigh], calibrated: false}
 
-# A chain is an ordered list of steps. Every model on every account of one
-# domain is tried before placement descends to the next step.
+# The reviewer must exclude the vendor that actually implemented the change.
 chains:
-  claude-first:
-    - [opus-example@xhigh]
-    - [sol-example@xhigh]
-    - [grok-example@high]
-  codex-first:
-    - [sol-example@xhigh]
-    - [opus-example@xhigh]
-    - [grok-example@high]
-  independent-review:
-    - [sol-example@xhigh]
-    - [opus-example@xhigh]
-    - [grok-example@high]
-    - [open-example@max]
-  # A fallback chain: if the lightweight route cannot serve the pinned effort,
-  # placement descends to the next policy step rather than substituting a route.
-  open-fallback:
-    - [open-example@low]
-    - [sol-example@xhigh]
-  open-route:
-    - [open-example@max]
+  build:
+    - [deepseek-flash@max]
+    - [muse-ember@max]
+  review:
+    - [muse-ember@max]
+    - [deepseek-flash@max]
+    # - [claude-example@xhigh]
+    # - [codex-example@xhigh]
+    # - [cursor-example@xhigh]
 
 # Bindings name chains. Replace the team, committee, advisor and leadership
 # ids with the ids the project publishes; leadership keys name a pinned Core
 # Team revision hash, not a role code.
 bindings:
-  team/01936f5a-0000-7000-8000-000000000001/scope: codex-first
-  team/01936f5a-0000-7000-8000-000000000001/implement: claude-first
-  team/01936f5a-0000-7000-8000-000000000001/verify: independent-review
-  team/01936f5a-0000-7000-8000-000000000001/audit: codex-first
-  team/01936f5a-0000-7000-8000-000000000001/fallback: open-fallback
-  team/01936f5a-0000-7000-8000-000000000001/open: open-route
-  committee/01991c00-0000-7000-8000-000000000001/reviewer-a: independent-review
-  committee/01991c00-0000-7000-8000-000000000001/reviewer-b: claude-first
-  committee/01991c00-0000-7000-8000-000000000001/judge: codex-first
-  advisor/01a02d00-0000-7000-8000-00000000ad01: codex-first
-  leadership/0000000000000000000000000000000000000000000000000000000000000000/lsa: codex-first
-  leadership/0000000000000000000000000000000000000000000000000000000000000000/tpm: claude-first
+  team/01936f5a-0000-7000-8000-000000000001/scope: build
+  team/01936f5a-0000-7000-8000-000000000001/implement: build
+  team/01936f5a-0000-7000-8000-000000000001/verify: review
+  team/01936f5a-0000-7000-8000-000000000001/audit: review
+  committee/01991c00-0000-7000-8000-000000000001/reviewer-a: review
+  committee/01991c00-0000-7000-8000-000000000001/reviewer-b: build
+  committee/01991c00-0000-7000-8000-000000000001/judge: review
+  advisor/01a02d00-0000-7000-8000-00000000ad01: review
+  leadership/0000000000000000000000000000000000000000000000000000000000000000/lsa: review
+  leadership/0000000000000000000000000000000000000000000000000000000000000000/tpm: build
 
 rules:
   # Verdict seats skip models not marked calibrated: true.
@@ -116,9 +82,4 @@ rules:
     team/01936f5a-0000-7000-8000-000000000001/verify: team/01936f5a-0000-7000-8000-000000000001/implement
     team/01936f5a-0000-7000-8000-000000000001/audit: team/01936f5a-0000-7000-8000-000000000001/implement
 
-# Behavioral plan-mode exceptions for fleet-origin consultations are opt-in.
-# Exact account slot + symbolic model + effort + plan; no provider-wide grant.
-# Publish and activate before use. This grants no OS/filesystem containment.
 consultation_permissions: []
-# Example entry (after independent risk acceptance):
-#   - {account: cursor, model: grok-example, effort: xhigh, mode: plan}

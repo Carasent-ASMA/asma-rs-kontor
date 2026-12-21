@@ -14,15 +14,21 @@ use serde_json::{Value, json};
 
 use crate::output::{self, ExitClass};
 
+mod walkthrough;
+
 macro_rules! examples {
     ($($name:literal),+ $(,)?) => {
         &[$(($name, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),
             "/../../config/examples/", $name)) as &[u8]),)+
-            ("host.yml", include_bytes!("../../../../config/examples/host.example.yml"))]
+            ("host.yml", include_bytes!("../../../../config/examples/host.example.yml")),
+            ("optional/attention.env", include_bytes!("../../../../config/examples/attention.env")),
+            ("optional/attention.yml", include_bytes!("../../../../config/examples/attention.yml")),
+            ("optional/paseo-supervision.yml", include_bytes!("../../../../config/examples/paseo-supervision.yml"))]
     };
 }
 
-// SETUP-A-PROJECT §7.1 excludes the opt-in watchdog and both alert samples.
+// The daemon reads alert and watchdog policy at the root. Keep these opt-in
+// samples below optional/ so copying the whole starter cannot enable them.
 const FILES: &[(&str, &[u8])] = examples![
     ".gitignore",
     "README.md",
@@ -53,12 +59,33 @@ const FILES: &[(&str, &[u8])] = examples![
 pub(super) fn run(tool: &'static ToolSpec, arguments: &Value) -> ExitClass {
     let path = Path::new(arguments["config_dir"].as_str().unwrap_or_default());
     let preview = arguments["preview"] == true;
-    match initialize(path, preview) {
+    let interactive = arguments["interactive"] == true;
+    if preview && interactive {
+        return output::emit_local(
+            tool.name,
+            "invalid_request",
+            "project_init_preview_only",
+            "preview first, then run the walkthrough separately",
+        );
+    }
+    match initialize(path, preview, interactive) {
         Ok(body) => output::emit(&Envelope {
             tool: tool.name.to_owned(),
             status: if body["code"].is_null() { 200 } else { 409 },
             body,
         }),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => output::emit_local(
+            tool.name,
+            "invalid_request",
+            "project_init_cancelled",
+            "setup cancelled before saving",
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => output::emit_local(
+            tool.name,
+            "invalid_request",
+            "project_init_terminal_required",
+            "run the walkthrough in a terminal",
+        ),
         Err(_) => output::emit_local(
             tool.name,
             "invalid_request",
@@ -78,7 +105,7 @@ fn directory(parent: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     .into())
 }
 
-fn initialize(path: &Path, preview: bool) -> io::Result<Value> {
+fn initialize(path: &Path, preview: bool, interactive: bool) -> io::Result<Value> {
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let mut base = File::open(if path.is_absolute() { "/" } else { "." })?;
@@ -96,7 +123,12 @@ fn initialize(path: &Path, preview: bool) -> io::Result<Value> {
             if preview {
                 None
             } else {
-                created = install(parent, &base, name)?;
+                let edits = if interactive {
+                    walkthrough::terminal()?
+                } else {
+                    walkthrough::Edits::new()
+                };
+                created = install(parent, &base, name, &edits)?;
                 Some(directory(&base, name)?)
             }
         }
@@ -125,7 +157,10 @@ fn initialize(path: &Path, preview: bool) -> io::Result<Value> {
         "would_create"
     } else if observed.is_empty() || unknown != 0 {
         "unrecognized"
-    } else if observed.len() != FILES.len() {
+    } else if FILES
+        .iter()
+        .any(|(file, _)| !file.starts_with("optional/") && !observed.contains_key(*file))
+    {
         "incomplete"
     } else if created {
         "created"
@@ -136,11 +171,31 @@ fn initialize(path: &Path, preview: bool) -> io::Result<Value> {
         json!({"status": status, "preview": preview, "files": files, "unknown_count": unknown});
     if matches!(status, "unrecognized" | "incomplete") {
         body["code"] = "ensure_mismatch".into();
+    } else {
+        // Setup is a human checklist. File presence or edits cannot prove readiness.
+        body["setup"] = json!({
+            "required": true,
+            "answers_saved": interactive && created,
+            "guide": "README.md",
+            "steps": [
+                "Confirm project identity, repositories, tracker and roles in orchestration/, tracker/ and packs/.",
+                "Set local paths, tools and endpoints in the private host.yml.",
+                "Choose models and role bindings in orchestration/fleet.yml. Match slots to verified local aliases in host.yml.",
+                "Sign in privately to providers, tracker and forge. Store only references in configuration.",
+                "Check access, calibrate reviewers and verify independent routes before selecting this folder for work.",
+                "Leave optional/ samples inactive unless separately authorized."
+            ]
+        });
     }
     Ok(body)
 }
 
-fn install(parent: &Path, base: &File, name: &std::ffi::OsStr) -> io::Result<bool> {
+fn install(
+    parent: &Path,
+    base: &File,
+    name: &std::ffi::OsStr,
+    edits: &walkthrough::Edits,
+) -> io::Result<bool> {
     let stage = tempfile::Builder::new()
         .prefix(".kontor-init-")
         .tempdir_in(parent)?;
@@ -162,7 +217,7 @@ fn install(parent: &Path, base: &File, name: &std::ffi::OsStr) -> io::Result<boo
             .create_new(true)
             .mode(0o600)
             .open(file)?;
-        output.write_all(bytes)?;
+        output.write_all(edits.get(relative).map_or(*bytes, Vec::as_slice))?;
     }
     match renameat_with(&holder, "project", base, name, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(true),

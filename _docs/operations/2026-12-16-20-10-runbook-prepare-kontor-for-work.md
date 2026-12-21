@@ -78,7 +78,9 @@ Keep the template out of use until you replace its example paths, tools, endpoin
 
 ### Start a new project
 
-**For a new folder only**, run this from a Unix shell with `tar` and `mktemp`. It exports the committed [neutral examples](../../config/examples/README.md) for the verified revision. It skips the optional alert files and the watchdog sample, which enables automatic succession. If a step fails, leave the partial folder unselected.
+For a new folder, use [project-init](../SETUP-A-PROJECT.md#71-select-the-folder-explicitly) and complete the checklist in the copied README. Confirm your own accounts and keep credentials in your secret store.
+
+**Source-only alternative for a new folder.** This Unix example needs `tar` and `mktemp`. It exports the [examples](../../config/examples/README.md) from the verified revision. It moves the alert and watchdog samples into an inactive folder before the configuration is used. If a step fails, leave the partial folder unselected.
 
 ```sh
 (
@@ -89,10 +91,11 @@ Keep the template out of use until you replace its example paths, tools, endpoin
   archive=$(mktemp)
   trap 'rm -f "$archive"' EXIT
   git -C "$PACK" -c tar.umask=0077 archive --format=tar -o "$archive" \
-    "$PACK_REVISION:config/examples" .gitignore README.md host.example.yml \
-    orchestration packs tracker forge quota-signals.yml
+    "$PACK_REVISION:config/examples"
   mkdir "$CONFIG"
   tar -xf "$archive" -C "$CONFIG"
+  mkdir "$CONFIG/optional"
+  mv "$CONFIG/attention.env" "$CONFIG/attention.yml" "$CONFIG/paseo-supervision.yml" "$CONFIG/optional/"
   cp "$CONFIG/host.example.yml" "$CONFIG/host.yml"
 )
 ```
@@ -126,7 +129,7 @@ A **vendor** makes the model. A **provider** supplies access. A **harness** runs
 
 ### Check whose account will run
 
-For an existing fleet, keep the project's slot names. In your private host file, list only slots you can use under `routes.<domain>`. Give each one a matching `provider_accounts` entry with your own `native_alias`. For example, with only the first login in the example below, use `claude: [claude-primary]` under `routes` and omit the second mapping. Leave both slots in the shared fleet.
+For an existing fleet, keep the project's slot names. In your private host file, list only slots you can use under `routes.<domain>`. Give each one a matching `provider_accounts` entry with your own `native_alias`. For example, if only DeepSeek is available, keep `deepseek: [opencode-deepseek]` and omit the Meta mapping. Leave the shared fleet intact. Independent verification will need another eligible vendor.
 
 1. Use `paseo provider ls --json` and `paseo provider models "$ALIAS" --json` locally, with `ALIAS` set to your native alias. Check that it is enabled and offers the model ID and effort. The [Direct resolver](../../workflow/skills/epic-orchestration/scripts/kontor_fleet/direct.py) requires the same provider and exact model ID. A qualified cross-provider route uses a different [resolution path](../../config/examples/README.md#route-join).
 2. Use the project's Direct preview for an approved role and the intended host file. Compare `policy_hash` and `host_hash` with the SHA-256 digests of the selected files. In the proposal, `account` is the shared slot and `provider` is the local runtime alias. Check both before sending work.
@@ -135,48 +138,30 @@ For an existing fleet, keep the project's slot names. In your private host file,
 
 ### Example with two accounts
 
-These are excerpts from the example files. Replace the synthetic model IDs, aliases and credential references. With one account, omit the second account entry and remove its slot from both lists. With two, map each slot to a distinct working login.
+The starter shows two vendor sign-ins through OpenCode. After you verify the ordinary local `opencode` alias, the corresponding entries in your private `host.yml` can look like this. Replace the store references. If your installation uses separate aliases, set each one explicitly.
 
 ```yaml
-# orchestration/fleet.yml
-domains:
-  claude:
-    provider: claude
-    accounts: [claude-primary, claude-secondary]
-
-models:
-  opus-example:
-    domain: claude
-    id: claude-opus-example
-    vendor: anthropic
-    efforts: [xhigh]
-    vision: false
-    calibrated: false
-```
-
-```yaml
-# host.yml
 provider_accounts:
-  claude-primary:
-    provider: claude
-    harness: paseo
-    native_alias: laptop-claude-1
-    credential: keychain:kontor-example/claude-primary
-    serves: {opus-example: claude-opus-example}
-  claude-secondary:
-    provider: claude
-    harness: paseo
-    native_alias: laptop-claude-2
-    credential: keychain:kontor-example/claude-secondary
-    serves: {opus-example: claude-opus-example}
-
+  opencode-deepseek:
+    provider: opencode
+    harness: opencode
+    native_alias: opencode
+    credential: keychain:kontor-example/deepseek
+    serves: {deepseek-flash: deepseek/deepseek-flash}
+    efforts: [max]
+  opencode-meta:
+    provider: opencode
+    harness: opencode
+    native_alias: opencode
+    credential: keychain:kontor-example/meta
+    serves: {muse-ember: meta/muse-ember-1.1}
+    efforts: [max]
 routes:
-  claude: [claude-primary, claude-secondary]
+  deepseek: [opencode-deepseek]
+  meta: [opencode-meta]
 ```
 
-Here, `opus-example` is the name in the fleet. Both accounts map it to the same launch ID. The model starts uncalibrated. For a role that requires a different vendor, add another eligible vendor and route. Switching accounts leaves the vendor unchanged.
-
-If the first account lacks credits, check that the second can run the same model at the required effort. Send a harmless test request and confirm which account served it. If you use ZeroSub, [AI capacity](../../apps/paseo-plugin/README.md#ai-capacity) can display its reports. A usage report alone cannot establish that a model will run.
+The two vendors share one provider. An OpenCode outage can affect both. A role that requires a different provider needs another approved route. Additional fleet examples are commented out. Enable one only after verifying its model, provider, local slot and permissions.
 
 ## 4. Configure and calibrate the fleet
 
@@ -220,29 +205,9 @@ In a [fleet chain](../../_docs/CONFIGURATION.md#fleet-configuration-fleetyml), a
 
 ### Worked example with a builder and reviewer
 
-This example uses the [neutral fleet](../../config/examples/orchestration/fleet.yml) and the two Claude slots from step 3. The model names and team ID are placeholders. Replace them with your tested routes and team ID. Merge the entries below into the existing sections, preserving the other bindings and rules. Reset example calibration flags until your own trials pass. On Paseo-direct, verify the actual route at launch. For pinned routing with `kontord`, follow the activation checks in step 6.
+The [example fleet](../../config/examples/orchestration/fleet.yml) prefers DeepSeek Flash for implementation and Meta Muse Ember for verification. Replace the sample team ID with the project's ID. Both models start uncalibrated. Until a reviewer passes the trials below, the verification route should be refused.
 
-```yaml
-chains:
-  build:
-    - [opus-example@xhigh]
-    - [sol-example@xhigh]
-  review:
-    - [sol-example@xhigh]
-    - [grok-example@high]
-
-bindings:
-  team/01936f5a-0000-7000-8000-000000000001/implement: build
-  team/01936f5a-0000-7000-8000-000000000001/verify: review
-
-rules:
-  calibration_required:
-    - team/01936f5a-0000-7000-8000-000000000001/verify
-  independent_of:
-    team/01936f5a-0000-7000-8000-000000000001/verify: team/01936f5a-0000-7000-8000-000000000001/implement
-```
-
-Suppose the primary Claude account runs out of credits. If the secondary account can still run `opus-example`, the first review choice remains `sol-example`. If both accounts are unavailable and `sol-example` builds the change, the reviewer must skip that vendor. The next candidate is `grok-example`, provided it qualifies. Test both cases before relying on this chain.
+If DeepSeek implements, exclude its vendor when requesting verification. If Ember implements after a fallback, exclude Meta instead. Keep the verdict pending if there is no qualified alternative. Confirm the actual route at launch. For pinned routing with `kontord`, follow the activation checks in step 6.
 
 The example uses two steps for clarity. The [full design recommendations](../reference/2026-09-04-23-35-reference-recommended-teams-and-seats.md#4-chain-composition-principles) suggest four distinct budgets across at least three platforms and reserve verdicts for the first two steps. Confirm which restrictions your project enforces.
 

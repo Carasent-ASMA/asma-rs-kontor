@@ -325,7 +325,7 @@ class NeutralExampleTests(unittest.TestCase):
 
     def test_the_neutral_fleet_holds_only_placeholder_accounts(self) -> None:
         text = read(EXAMPLES / "orchestration" / "fleet.yml")
-        for alias in ("claude-primary", "claude-secondary", "codex-primary"):
+        for alias in ("opencode-deepseek", "opencode-meta"):
             self.assertIn(alias, text)
         for owner_alias in (
             "claude" + "-work",
