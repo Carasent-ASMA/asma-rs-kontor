@@ -67,7 +67,7 @@ export async function verifySelection(read: LibraryReader | undefined, id: strin
   return project;
 }
 
-const projectName = (w: PaseoWorkspace) => (w.projectCustomName ?? w.projectDisplayName).trim();
+const projectName = (w: PaseoWorkspace) => (w.projectCustomName ?? w.projectDisplayName ?? "").trim();
 const workspaceName = (w: PaseoWorkspace) => (w.title ?? w.name).trim();
 export function isAdamDesk(w: PaseoWorkspace) {
   const desk = deskName(projectName(w));
@@ -77,8 +77,9 @@ export function isAdamDesk(w: PaseoWorkspace) {
 // An ESW project can contain an ordinary root checkout. An ESW workspace is still reserved.
 const reserved = /^(?:DESK|PSW|QSW|ECP|TSW|ASW|CSW|TSC|RSW)(?:$|[\s•·])/i;
 const epicWorkspace = /^ESW(?:$|[\s•·])/i;
-function usable(w: PaseoWorkspace) {
-  return w.id.trim() && w.projectId.trim() && projectName(w) && workspaceName(w) && w.projectRootPath
+type BoundWorkspace = PaseoWorkspace & { projectId: string };
+function usable(w: PaseoWorkspace): w is BoundWorkspace {
+  return !!w.id.trim() && !!w.projectId?.trim() && !!projectName(w) && !!workspaceName(w) && !!w.projectRootPath
     && !w.internal && !w.background && !w.worktreeSlug && !w.gitRuntime?.isPaseoOwnedWorktree
     && ["directory", "checkout", "local_checkout"].includes(w.workspaceKind)
     && (!w.setupStatus || w.setupStatus === "completed");
@@ -87,7 +88,7 @@ function usable(w: PaseoWorkspace) {
 /** Prefer the adopted Adam lead on this checkout. The desk's project root can be elsewhere.
  * Outside a desk, require one ordinary workspace at its own project root. A worker's cwd alone is insufficient. */
 export function folderPlacement(workspaces: readonly PaseoWorkspace[], path: string):
-  { workspace: PaseoWorkspace; problem: null } | { workspace: null; problem: string } {
+  { workspace: BoundWorkspace; problem: null } | { workspace: null; problem: string } {
   const active = workspaces.filter(w => !w.archivingAt);
   const matches = active.filter(w => w.workspaceDirectory === path);
   const adam = matches.filter(w => isAdamDesk(w) && (isLeadWorkspace(workspaceName(w)) || isAdamWorkspace(workspaceName(w))));

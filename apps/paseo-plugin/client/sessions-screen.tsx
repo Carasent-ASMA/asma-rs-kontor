@@ -1503,7 +1503,7 @@ function Banner({
   );
 }
 
-type SessionsScreenProps = PluginScreenProps & {
+type SessionsScreenProps = Pick<PluginScreenProps, "host" | "layout" | "navigation" | "theme" | "params"> & {
   folder?: import("./use-session-folder").SessionFolder;
   directory?: ReturnType<typeof useSessionDirectory>;
   /** Opens New lead with a source and its saved revision pinned; absent where this screen has no New lead. */

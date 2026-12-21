@@ -76,6 +76,15 @@ async function fixture() {
 }
 
 describe("legacy summary container dry-run reconcile (ASMA-8580)", () => {
+  it("withholds both the occupant query and closeout for an unbound workspace", async () => {
+    const f = await fixture();
+    await f.container();
+    Object.assign(f.workspaces[0]!, { projectId: null, projectRootPath: null });
+    const report = await f.run();
+    expect(report.rows[0]).toMatchObject({ projectId: null, projectRoot: null, occupants: null, closeout: null });
+    expect(f.reads.some(item => item.startsWith("agents:"))).toBe(false);
+  });
+
   it("proposes the supported closeout only for a complete, cleaned, saved container holding only its archived helper", async () => {
     const f = await fixture();
     const ok = await f.container();

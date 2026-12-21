@@ -1314,7 +1314,10 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   }
   ```
 
-  The installed project CLI must support `fleet direct`. It proposes the
+  The installed project CLI must support `fleet direct --read-only`.
+  The options screen reads the current published selection without a
+  fetch or replica sync. A stale selection or ambiguous account for the
+  proposed provider and model holds creation. The CLI proposes the
   eligible account, provider, model and effort under the selected policy
   and local funding holds. The plugin verifies the associated seat,
   policy and host digests, live catalog and approved non-dangerous mode

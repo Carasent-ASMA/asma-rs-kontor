@@ -13,9 +13,9 @@ const HELPER_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 export interface SummaryContainerRow {
   workspaceId: string;
-  projectId: string;
+  projectId: string | null;
   directory: string;
-  projectRoot: string;
+  projectRoot: string | null;
   helperId: string;
   job: string | null;
   jobState: Job["state"] | "unknown";
@@ -96,8 +96,10 @@ export async function reconcileSummaryContainers(paseo: PaseoApi, root: string, 
       if (!bound) holds.push("The helper's own readback does not bind this workspace and project.");
     }
     let occupants: SummaryContainerRow["occupants"] = null;
-    try {
-      const listed = await allPages(cursor => paseo.agents.list({ filter: { projectKeys: [workspace.projectId], includeArchived: true, includeBackground: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) } }));
+    const { projectId, projectRootPath } = workspace;
+    if (!projectId?.trim() || !projectRootPath?.trim()) holds.push("Missing native project identity or root.");
+    else try {
+      const listed = await allPages(cursor => paseo.agents.list({ filter: { projectKeys: [projectId], includeArchived: true, includeBackground: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) } }));
       occupants = listed.map(entry => entry.agent).filter(agent => agent.workspaceId === workspace.id || agent.cwd === directory)
         .map(agent => ({ agentId: agent.id, own: agent.id === helperId && agent.workspaceId === workspace.id, archived: !!agent.archivedAt }));
     } catch { holds.push("Its occupants could not be read."); }
@@ -111,7 +113,7 @@ export async function reconcileSummaryContainers(paseo: PaseoApi, root: string, 
     let terminals: number | null = null;
     try { terminals = (await paseo.workspaces.ref(workspace.id).terminals.list()).entries.length; } catch { holds.push("Its terminals could not be read."); }
     if (terminals) holds.push(`${terminals} terminal(s) open.`);
-    rows.push({ workspaceId: workspace.id, projectId: workspace.projectId, directory, projectRoot: workspace.projectRootPath, helperId,
+    rows.push({ workspaceId: workspace.id, projectId, directory, projectRoot: projectRootPath, helperId,
       job: owner?.file ?? null, jobState: job?.state ?? "unknown", cleaned: job?.cleaned ?? null, summarySaved, occupants, terminals, holds,
       closeout: holds.length ? null : `paseo workspace archive ${workspace.id} --json${host ? ` --host ${host}` : ""}` });
   }

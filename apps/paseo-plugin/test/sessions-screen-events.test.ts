@@ -495,7 +495,7 @@ function renderScreen(organization?: Parameters<typeof SessionsScreen>[0]["organ
       params: {},
       organization,
       ...native,
-    } as PluginScreenProps),
+    }),
   );
   const list = findByTestID(tree, "sessions-list");
   const fullToolbar = walk(tree).find((element) => element.props.testID === "sessions-full-toolbar");
@@ -780,7 +780,7 @@ describe("SessionsScreen toolbar events", () => {
       host: { id: "host-a", label: "srv_host-a" }, layout: { compact: true, platform: "ios" },
       navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
       theme: { colors } as PluginTheme, params: {}, workspaces: [{ id: "w-empty", name: "Empty desk", projectKey: null, projectName: null }],
-    } as PluginScreenProps));
+    }));
     const renderItem = findByTestID(harness.current(), "sessions-list").props.renderItem as (info: { item: unknown }) => ElementLike;
     const rendered = (row: GroupRow) => { const view = unwrapPulseProvider(renderItem({ item: row })) as ElementLike & { type: (props: Record<string, unknown>) => ElementLike }; return view.type(view.props); };
     const counts = (tree: ElementLike) => walk(tree).filter((element) => (element.props.style as { fontVariant?: string[] } | undefined)?.fontVariant?.includes("tabular-nums")).map(textOf);
@@ -798,7 +798,7 @@ describe("SessionsScreen toolbar events", () => {
       host: { id: "host-a", label: "srv_host-a" }, layout: { compact: false, platform: "web" },
       navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
       theme: { colors } as PluginTheme, params: {}, workspaceNote,
-    } as PluginScreenProps));
+    }));
     let tree = render("Empty workspaces from the workspace list read 10:00:00");
     expect(findByTestID(tree, "sessions-list").props.ListFooterComponent).toBeNull();
     expect(textOf(findByTestID(tree, "sessions-options-count"))).toContain(". Empty workspaces from the workspace list read 10:00:00.");
@@ -836,7 +836,7 @@ describe("SessionsScreen toolbar events", () => {
           },
           theme: { colors } as PluginTheme,
           params: {},
-        } as PluginScreenProps),
+        }),
       );
 
     render();
@@ -1508,7 +1508,7 @@ describe("SessionsScreen toolbar events", () => {
           navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
           theme: { colors } as PluginTheme,
           params: {},
-        } as PluginScreenProps),
+        }),
       );
     });
     // host-b reads the same sessions and shows the same session in its tree, so only the host differs.
@@ -2455,7 +2455,7 @@ describe("SessionsScreen mobile filter page", () => {
       navigation: { openAgent: () => undefined, openBrowser: () => undefined, openWorkspace: () => undefined },
       theme: { colors } as PluginTheme,
       params: {},
-    } as PluginScreenProps));
+    }));
     expect(fullToolbarShown()).toBe(true);
     expect(findByTestID(harness.current(), "sessions-slim-toolbar-slot").props.accessibilityElementsHidden).toBe(true);
     expect(findByTestID(screen(), "sessions-slim-search").props.accessibilityState).toBeUndefined();

@@ -11,7 +11,7 @@ import type { SourceRead } from '../shared/read-sources';
 const model = vi.hoisted(() => ({ sources: [] as unknown[], snapshots: {} as Record<string, unknown>, errors: {} as Record<string, string>, reads: {} as Record<string, SourceRead>, available: true, sourceError: null as string | null, details: false }));
 vi.mock('react', async (original) => ({ ...await original<typeof import('react')>(), useContext: () => null, useMemo: (factory: () => unknown) => factory(), useCallback: (value: unknown) => value, useEffect() {}, useRef: (current: unknown) => ({ current }), useState: (initial: unknown) => [typeof initial === 'boolean' ? model.details : typeof initial === 'function' ? initial() : initial, () => {}] }));
 vi.mock('react-native', () => ({ Easing: { linear: (t: number) => t }, ActivityIndicator: 'ActivityIndicator', ScrollView: 'ScrollView', SafeAreaView: 'SafeAreaView', KeyboardAvoidingView: 'KeyboardAvoidingView', View: 'View', Text: 'Text', Pressable: 'Pressable' }));
-vi.mock('@getpaseo/plugin/client', () => ({ useHosts: () => [{ serverId: 'qa-settings-host', status: 'online' }], useRpc: () => async () => null, useSettings: () => ({ status: 'loading', saving: false, saveError: null }) }));
+vi.mock('@getpaseo/plugin/client', () => ({ useWorkspaces: () => [], useHosts: () => [{ serverId: 'qa-settings-host', status: 'online' }], useRpc: () => async () => null, useSettings: () => ({ status: 'loading', saving: false, saveError: null }) }));
 vi.mock('@getpaseo/plugin/client/react-native', () => ({ TextInput: 'TextInput', ScrollView: 'ScrollView', FlatList: 'FlatList', Icon: 'Icon', Modal: Object.assign(() => null, { Content: () => null }), useToast: () => ({ error() {} }) }));
 vi.mock('../client/use-responsibility', () => ({ useResponsibility: () => null }));
 vi.mock('../client/use-kontor-status', () => ({ useKontorStatus: () => null }));
@@ -61,14 +61,14 @@ function labels(node: ReactNode): string[] {
   return [...own, ...labels(node.props.children as ReactNode)];
 }
 function settingsLabels() {
-  const props: PluginScreenProps = { host: { id: 'qa-settings-host', label: 'QA' }, params: {}, layout: { compact: true, platform: 'ios' }, theme: { colors: {} } as PluginScreenProps['theme'] };
+  const props: PluginScreenProps = { ...{ openScreen: vi.fn() }, host: { id: 'qa-settings-host', label: 'QA' }, params: {}, layout: { compact: true, platform: 'ios' }, theme: { colors: {} } as PluginScreenProps['theme'] };
   navigate(props.host.id, { tab: 'Settings' });
   const outer = KontorScreen(props);
   const page = elements((outer.type as (props: PluginScreenProps) => ReactNode)(outer.props as PluginScreenProps)).find((element) => element.type === OrganizationSettingsPage)!;
   return labels(OrganizationSettingsPage(page.props as Parameters<typeof OrganizationSettingsPage>[0])).join('\n');
 }
 function settingsText(selected = "") {
-  const props: PluginScreenProps = { host: { id: 'qa-settings-host', label: 'QA' }, params: {}, layout: { compact: true, platform: 'ios' }, theme: { colors: {} } as PluginScreenProps['theme'] };
+  const props: PluginScreenProps = { ...{ openScreen: vi.fn() }, host: { id: 'qa-settings-host', label: 'QA' }, params: {}, layout: { compact: true, platform: 'ios' }, theme: { colors: {} } as PluginScreenProps['theme'] };
   navigate(props.host.id, { tab: 'Settings' });
   const outer = KontorScreen(props);
   const host = outer.type as (props: PluginScreenProps) => ReactNode;

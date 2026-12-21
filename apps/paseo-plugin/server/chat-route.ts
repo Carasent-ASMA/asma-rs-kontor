@@ -7,7 +7,7 @@ import { createChoiceProblem, createProviders, type ChatProfile, type CreateRequ
 import type { NewLeadDefault } from "../shared/organization";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import { readConfig } from "./config";
-import { chatApproval, chatProposal } from "./chat-proposal";
+import { chatApproval, chatHoldReason, chatProposal } from "./chat-proposal";
 import { boundedRead, sourceCatalog } from "./read-sources";
 import { createTeamsSourceAdapter } from "./teams-source-adapter";
 import { harnessBase, readProviderCatalog } from "./provider-catalog";
@@ -85,13 +85,13 @@ export async function chatRoute(client: CreateClient, cwd: string, input: Create
     try {
       const approval = await chatApproval(input.projectId, approvalFile);
       if (!approval) return changed;
-      const now = await chatProposal(approval, fleet, createProviders(catalog), overrides, run);
+      const now = await chatProposal(approval, fleet, createProviders(catalog), overrides, catalog.problemFor, run);
       const { offer, profile } = now;
       if (!isDeepStrictEqual(offer, { provider: input.provider, modeId: input.modeId, model: input.model,
         effort: input.effort, pin: input.quickChat.fleetPin }) || Date.now() >= validUntil) return changed;
       return { model: input.model, effort: input.effort, profile, validUntil: Math.min(now.validUntil, validUntil),
         notice: `Using ${offer.provider}/${offer.model}${offer.effort ? " · " + offer.effort : ""} from ${profile.chain} for this chat only.` };
-    } catch { return changed; }
+    } catch (error) { return { problem: chatHoldReason(error) }; }
   }
   const providers = createProviders(catalog).filter(p => p.id === input.provider);
   const provider = providers[0];

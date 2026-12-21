@@ -14,7 +14,7 @@ import { titleProblem } from "../shared/session-rename";
 import { resolveAsmaCommand } from "./asma-cli";
 import { readConfig } from "./config";
 import { chatFleet, chatRoute, type ChatDefaults } from "./chat-route";
-import { chatApproval, chatProposal } from "./chat-proposal";
+import { chatApproval, chatHoldReason, chatProposal } from "./chat-proposal";
 import { contributeChatTitles, reconciledTitleRequest } from "./chat-title";
 import { parent } from "./labels";
 import { isProtectedLabel, protectedLabelDifference, protectedLabels } from "./label-match";
@@ -1010,11 +1010,13 @@ export function createSessionCreateService(client: CreateClient, root: string, s
       try {
         const approval = await chatApproval(project, approvalFile);
         if (approval && !await defaults()) {
+          if (!catalog) throw new Error("Missing provider catalog.");
           const slot = prompts.current.fleetSlots["lsa-chat"];
-          offer = (await chatProposal(approval, id => chatFleet(id, undefined, undefined, slot), providers, config?.config.providers)).offer;
+          offer = (await chatProposal(approval, id => chatFleet(id, undefined, undefined, slot),
+            providers, config?.config.providers, catalog.problemFor)).offer;
         }
-      } catch {
-        offer = { problem: "The project chat route could not be verified. Check the fleet, host capabilities and approved operating modes." };
+      } catch (error) {
+        offer = { problem: chatHoldReason(error) };
       }
     }
     return { ...(offer ? { chatFleet: offer } : {}), enabled: !disabledReason && !folderProblem, disabledReason: disabledReason ?? folderProblem, desks, catalogProjectId: desk?.projectId ?? null, providers,

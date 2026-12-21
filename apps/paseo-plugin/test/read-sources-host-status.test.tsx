@@ -15,7 +15,7 @@ const model = vi.hoisted(() => ({
 }));
 vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useContext: () => null, useId: () => "source-help", useState: (initial: unknown) => [typeof initial === "function" ? initial() : initial, vi.fn()], useRef: (current: unknown) => ({ current }), useMemo: (factory: () => unknown) => factory(), useCallback: (callback: unknown) => callback, useEffect: () => {} }));
 vi.mock("react-native", () => ({ Easing: { linear: (t: number) => t }, SafeAreaView: "SafeAreaView", KeyboardAvoidingView: "KeyboardAvoidingView", ScrollView: "ScrollView", Text: "Text", View: "View", Pressable: "Pressable", Linking: { openURL: vi.fn() } }));
-vi.mock("@getpaseo/plugin/client", () => ({ useHosts: () => [{ serverId: "source-host", label: "Host", status: model.status }], useRpc: () => model.rpc, useSettings: () => ({ status: "loading", saving: false, saveError: null }) }));
+vi.mock("@getpaseo/plugin/client", () => ({ useWorkspaces: () => [], useHosts: () => [{ serverId: "source-host", label: "Host", status: model.status }], useRpc: () => model.rpc, useSettings: () => ({ status: "loading", saving: false, saveError: null }) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Modal: Object.assign(() => null, { Content: () => null }), TextInput: "TextInput", ScrollView: "ScrollView", FlatList: "FlatList", Icon: "Icon", useToast: () => ({ error: vi.fn() }) }));
 vi.mock("@tanstack/react-query", () => ({ useQuery: (options: typeof model.queryOptions) => { if (options?.queryKey[0] !== "kontor-read-source-summaries") return { data: undefined, isError: false, isFetching: false, refetch: model.refetch }; model.queryOptions = options; return { data: model.data, isError: model.error !== null, error: model.error, isFetching: false, refetch: model.refetch }; } }));
 vi.mock("../client/use-responsibility", () => ({ useResponsibility: () => null }));
@@ -54,7 +54,7 @@ function text(node: ReactNode): string {
 }
 function screen(tab: "Delivery" | "Decisions" | "Plan" | "Overview" | "Search") {
   navigate("source-host", { tab, projectId: null, epicKey: null, sourceId: tab === "Plan" ? "canonical" : null, originAgentId: null });
-  const props: PluginScreenProps = { host: { id: "source-host", label: "Host" }, params: {}, layout: { compact: true, platform: "ios" }, theme: { colors: {} } as PluginScreenProps["theme"] };
+  const props: PluginScreenProps = { ...{ openScreen: vi.fn() }, host: { id: "source-host", label: "Host" }, params: {}, layout: { compact: true, platform: "ios" }, theme: { colors: {} } as PluginScreenProps["theme"] };
   const outer = KontorScreen(props); const tree = (outer.type as (props: PluginScreenProps) => ReactNode)(props);
   const nodes = elements(tree);
   const pill = nodes.find((node) => node.type === NativeFreshnessPill)!;
@@ -162,7 +162,7 @@ describe("summary-present exact reads are Reading, never unavailable before they
   it("shows Reading on Graph rather than claiming no canonical graph", () => {
     model.data = { ...model.data!, sources: [planSource], reads: { canonical: planSummary } };
     navigate("source-host", { tab: "Graph", projectId: null, epicKey: null, sourceId: "canonical", originAgentId: null });
-    const props: PluginScreenProps = { host: { id: "source-host", label: "Host" }, params: {}, layout: { compact: true, platform: "ios" }, theme: { colors: {} } as PluginScreenProps["theme"] };
+    const props: PluginScreenProps = { ...{ openScreen: vi.fn() }, host: { id: "source-host", label: "Host" }, params: {}, layout: { compact: true, platform: "ios" }, theme: { colors: {} } as PluginScreenProps["theme"] };
     const tree = (KontorScreen(props).type as (props: PluginScreenProps) => ReactNode)(props);
     const page = elements(tree).find((node) => node.type === GraphPage)!;
     const visible = text(GraphPage(page.props as Parameters<typeof GraphPage>[0]));
@@ -178,7 +178,7 @@ describe("project source scope across the actual page router", () => {
     const other: SourceRead = { ...plan, source: { ...plan.source, id: "other", epic: "ASMA-2" } };
     model.entries = [sessionEntry("labelled", { projectKey: "project", labels: { epic: "ASMA-1" } }), sessionEntry("unlabelled", { projectKey: "project", title: "ASMA-2" })];
     model.data = { sources: [plan.source, ownDelivery.source, other.source], reads: { canonical: plan, delivery: ownDelivery, other }, diagnostics: [], teamsSnapshots: {}, teamsErrors: {}, teamsBindingDiagnostics: [] };
-    const props: PluginScreenProps = { host: { id: "source-host", label: "Host" }, params: {}, layout: { compact: true, platform: "ios" }, theme: { colors: {} } as PluginScreenProps["theme"] };
+    const props: PluginScreenProps = { ...{ openScreen: vi.fn() }, host: { id: "source-host", label: "Host" }, params: {}, layout: { compact: true, platform: "ios" }, theme: { colors: {} } as PluginScreenProps["theme"] };
     for (const tab of ["Overview", "Plan", "Board", "Graph", "Delivery"] as const) {
       navigate("source-host", { tab, projectId: "project", epicKey: null, sourceId: tab === "Plan" || tab === "Board" || tab === "Graph" ? "canonical" : null, originAgentId: null });
       const outer = KontorScreen(props);
