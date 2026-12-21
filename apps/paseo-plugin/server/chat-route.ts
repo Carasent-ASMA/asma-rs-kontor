@@ -79,7 +79,7 @@ export async function chatRoute(client: CreateClient, cwd: string, input: Create
     await chatApproval(input.projectId, approvalFile).catch(() => true))
     return { problem: "Refresh the configured project route before starting this chat." };
   if (input.quickChat?.fleetPin) {
-    const changed = { problem: "The project route, permissions or saved default changed. No chat was started." };
+    const changed = { problem: "The project route, permissions or saved default could not be verified." };
     if (saved || input.featureValues || input.quickChat.profile || input.role !== "LSA" || input.start !== "ad-hoc" || !input.autoTopic)
       return changed;
     try {
