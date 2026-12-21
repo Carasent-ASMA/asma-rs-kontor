@@ -194,6 +194,31 @@ def test_exact_live_observations_and_selected_bytes(catalog: Catalog) -> None:
     }
 
 
+def test_local_veto_only_removes_exact_routes_and_is_reread(catalog: Catalog) -> None:
+    calls = []
+
+    def held(*, config_dir, account, provider, model_id):
+        assert config_dir == catalog.folder
+        calls.append((account, provider, model_id))
+        return account == "codex-primary"
+
+    catalog.rung = {"provider": "opencode-deep", "model": "deep/green", "effort": "max"}
+    result = resolve_direct(catalog.folder, catalog.host, KEY, route_held=held)
+    assert result["account"] == "opencode-deep"
+    assert "codex-primary" in result["unavailable_accounts"]
+    assert calls.count(("opencode-deep", "opencode", "deep/green")) == 2
+    assert "codex" not in catalog.queries
+    calls.clear()
+
+    def changed(**fields):
+        return held(**fields) or calls.count(("opencode-deep", "opencode", "deep/green")) > 1
+
+    with pytest.raises(DirectRouteError, match="on hold"):
+        resolve_direct(catalog.folder, catalog.host, KEY, route_held=changed)
+    with pytest.raises(DirectRouteError):
+        resolve_direct(catalog.folder, catalog.host, KEY, route_held=lambda **_: None)
+
+
 @pytest.mark.parametrize(
     "scenario", ["disabled", "unknown", "duplicate", "exhausted", "excluded"]
 )

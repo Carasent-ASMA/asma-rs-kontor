@@ -8,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
@@ -93,7 +95,7 @@ class Dispatch(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def resolve(self, path, host, binding, *, unavailable_accounts, excluded_vendors):
+    def resolve(self, path, host, binding, *, unavailable_accounts, excluded_vendors, route_held=None):
         self.assertEqual(excluded_vendors, ("excluded",))
         self.assertEqual(binding, BINDING)
         return dict(
@@ -156,7 +158,7 @@ class Dispatch(unittest.TestCase):
             if self.lose == "place":
                 raise d.direct.DirectRouteError("timeout")
             return {"agentId": identity}
-        a = self.agents[-1]
+        a = next(a for a in self.agents if a["info"]["Id"] == args[1])
         self.assertEqual(args[1], a["info"]["Id"])
         if args[0] == "wait":
             return {}
@@ -729,6 +731,439 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(len(self.agents), 1)
 
 
+class RecoveredBalance(unittest.TestCase):
+    """Exercise the real ledger and native refusal sequence using an isolated collector."""
+
+    guide = Dispatch.guide
+
+    def setUp(self):
+        Dispatch.setUp(self)
+        self.host.write_text("provider_accounts: {one: {provider: family, native_alias: local}}")
+        self.fleet = self.root / "orchestration/fleet.yml"
+        self.fleet.write_text("domains: {example: {provider: family, accounts: [one]}}")
+        self.project = d.guidance._config(self.root)[0]
+        self.proof = None
+        self.increase()
+        self.hold = False
+        self.refuse_again = False
+        native = patch.object(d.continuation, "session", return_value=(DIGEST, 2))
+        self.native_session = native.start()
+        self.addCleanup(native.stop)
+
+    def increase(self):
+        now = datetime.now(timezone.utc).isoformat()
+        self.proof = dict(
+            project="TEST",
+            account="one",
+            provider="family",
+            native_alias="local",
+            model_id="a/b",
+            policy_hash=d._sha(self.fleet.read_text()),
+            host_hash=d._sha(self.host.read_text()),
+            source="local_observer",
+            scope="provider_singleton",
+            pool="example",
+            currency="USD",
+            reserve="1.00",
+            generation=uuid.uuid4().hex,
+            proof_id=uuid.uuid4().hex,
+            previous_generation=self.proof["generation"] if self.proof else "",
+            generation_at=now,
+            observed_at=now,
+        )
+
+    def resolve(self, *args, **kwargs):
+        if "one" in kwargs["unavailable_accounts"]:
+            raise d.direct.DirectRouteError("No route")
+        return dict(
+            Dispatch.resolve(self, *args, **kwargs),
+            policy_hash=d._sha(self.fleet.read_text()),
+            host_hash=d._sha(self.host.read_text()),
+        )
+
+    def paseo(self, *args):
+        result = Dispatch.paseo(self, *args)
+        if args[0] == "run" and self.refuse_again:
+            self.agents[-1]["rows"][1]["text"] = self.refusal
+            self.agents[-1]["info"]["Status"] = self.agents[-1]["seat"]["status"] = "error"
+        return result
+
+    def latest(self, **fields):
+        self.assertEqual(
+            fields, dict(config_dir=self.root, account="one", provider="family", model_id="a/b")
+        )
+        return self.proof
+
+    def deliver(self, **kw):
+        return Dispatch.deliver(
+            self, latest_capacity=self.latest, route_held=lambda **_: self.hold, **kw
+        )
+
+    def first(self):
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+        return d._read_state(self.project, GOAL)["attempts"][0]
+
+    def test_slow_observers_finish_before_final_native_and_slot_checks(self):
+        for restored in (False, True):
+            for observer in ("handoff", "hold", "balance"):
+                if observer == "balance" and not restored:
+                    continue
+                for drift in ("permission", "slot", "prior" if restored else "owner"):
+                    with self.subTest(restored=restored, observer=observer, drift=drift):
+                        self.agents.clear()
+                        self.sends.clear()
+                        self.reject = restored
+                        os.environ["XDG_STATE_HOME"] = str(
+                            self.root / f"{restored}-{observer}-{drift}"
+                        )
+                        if restored:
+                            self.first()
+                            self.increase()
+
+                        def interrupt(stage):
+                            if stage != observer or d._read_state(self.project, GOAL).get(
+                                "phase"
+                            ) != "sending":
+                                return
+                            if drift == "permission":
+                                self.agents[-1]["info"]["PendingPermissions"] = ["pending"]
+                            elif drift == "slot":
+                                with d.guidance._history(self.project) as db:
+                                    db.execute("DELETE FROM slots WHERE goal=?", (GOAL,))
+                            elif drift == "prior":
+                                self.agents[0]["rows"].append(dict(type="tool_call"))
+                            else:
+                                self.agents[-1]["info"]["ParentAgentId"] = "other"
+
+                        def veto(**kw):
+                            interrupt("hold")
+                            return False
+
+                        def proof(**kw):
+                            interrupt("balance")
+                            return self.latest(**kw)
+
+                        with self.assertRaises(ValueError):
+                            d.dispatch(
+                                self.root, self.host, BINDING, self.assignment, self.place,
+                                (), ("excluded",), lambda *_: interrupt("handoff"),
+                                latest_capacity=proof, route_held=veto,
+                            )
+                        self.assertFalse(self.sends)
+
+    def test_new_hold_during_native_inspection_preserves_ready_seat(self):
+        self.reject = False
+        inspect = d._inspect
+
+        def delay(*args, **kw):
+            result = inspect(*args, **kw)
+            if d._read_state(self.project, GOAL)["phase"] == "sending":
+                self.hold = True
+            return result
+
+        with patch.object(d, "_inspect", delay), self.assertRaisesRegex(ValueError, "on hold"):
+            self.deliver()
+        self.assertTrue(self.hold)
+        self.assertFalse(self.sends)
+        self.assertEqual(d._read_state(self.project, GOAL)["phase"], "placing")
+        self.hold = False
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(len(self.agents), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_veto_revision_must_be_readable_and_current_at_send(self):
+        self.first()
+        self.increase()
+        inspect = d._inspect
+        version = DIGEST
+
+        def veto(**_):
+            return False
+
+        def deliver():
+            return Dispatch.deliver(self, route_held=veto, latest_capacity=self.latest)
+
+        veto.revision = lambda: version
+
+        def delay(*args, **kw):
+            nonlocal version
+            result = inspect(*args, **kw)
+            if d._read_state(self.project, GOAL)["phase"] == "sending":
+                version = "a" * 64
+            return result
+
+        with patch.object(d, "_inspect", delay), self.assertRaisesRegex(ValueError, "hold"):
+            deliver()
+        self.assertFalse(self.sends)
+        for version in [None, False, "", "v1", "0" * 65]:
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "hold"):
+                deliver()
+        self.assertFalse(self.sends)
+        version = "b" * 64
+        self.assertEqual(deliver()["status"], "accepted")
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(len(self.agents), 2)
+
+    def test_ready_reservation_requires_its_original_veto_on_restart(self):
+        self.reject = False
+        save = d._save
+
+        def stop(*args, **kwargs):
+            save(*args, **kwargs)
+            if args[3] == "sending":
+                self.hold = True
+
+        with patch.object(d, "_save", stop), self.assertRaisesRegex(ValueError, "on hold"):
+            self.deliver()
+        self.assertEqual(Dispatch.deliver(self, observe=True)["status"], "ready")
+        with self.assertRaisesRegex(ValueError, "route hold"):
+            Dispatch.deliver(self)
+        self.assertFalse(self.sends)
+        self.hold = False
+        self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(len(self.agents), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_hold_imposed_while_reading_balance_stops_work(self):
+        self.first()
+        self.increase()
+        original = self.latest
+
+        def observe(**fields):
+            if d._read_state(self.project, GOAL)["phase"] == "sending":
+                self.hold = True
+            return original(**fields)
+
+        with patch.object(self, "latest", observe), self.assertRaisesRegex(ValueError, "on hold"):
+            self.deliver()
+        self.assertTrue(self.hold)
+        self.assertFalse(self.sends)
+
+    def test_proof_reader_alone_cannot_restore_a_route(self):
+        self.first()
+        self.increase()
+        with self.assertRaisesRegex(ValueError, "route hold"):
+            Dispatch.deliver(self, latest_capacity=self.latest)
+        self.assertFalse(self.sends)
+        self.assertEqual(len(self.agents), 1)
+
+    def test_exact_uplift_preserves_every_refusal_and_never_replays_work(self):
+        old = self.first()
+        self.assertNotIn("reserve", old["capacity_pin"])
+        self.assertEqual(old["capacity_pin"]["generation"], self.proof["generation"])
+        self.refuse_again = True
+        self.increase()
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.refuse_again = False
+        previous = d._read_state(self.project, GOAL)["attempts"]
+        self.assertEqual(previous[0], old)
+        self.assertEqual(len(previous), 2)
+        self.proof.update(
+            proof_id=uuid.uuid4().hex, observed_at=datetime.now(timezone.utc).isoformat()
+        )
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.increase()
+        self.assertEqual(self.deliver(observe=True)["status"], "capacity")
+        self.assertEqual(len(self.agents), 2)
+        self.lose = "send"
+        result = self.deliver()
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["attempts"][:-1], previous)
+        self.assertEqual(len({a["nonce"] for a in result["attempts"]}), 3)
+        self.increase()
+        self.assertEqual(self.deliver(), result)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(len(self.agents), 3)
+
+    def test_foreign_stale_same_or_unlinked_observation_never_releases(self):
+        old = self.first()
+        self.increase()
+        now = datetime.now(timezone.utc)
+        stale = (now - timedelta(seconds=61)).isoformat()
+        for change in [
+            *(
+                {key: "other"}
+                for key in (
+                    "project",
+                    "account",
+                    "provider",
+                    "model_id",
+                    "source",
+                    "native_alias",
+                    "host_hash",
+                    "policy_hash",
+                    "pool",
+                    "scope",
+                )
+            ),
+            dict(generation=old["capacity_pin"]["generation"]),
+            dict(proof_id=old["capacity_pin"]["proof_id"]),
+            dict(previous_generation=""),
+            dict(previous_generation=uuid.uuid4().hex),
+            dict(currency="EUR"),
+            dict(reserve="2"),
+            dict(unexpected="field"),
+            dict(generation_at=old["refused_at"]),
+            dict(generation_at=stale, observed_at=stale),
+            dict(observed_at=(now + timedelta(minutes=2)).isoformat()),
+        ]:
+            with self.subTest(change=change), patch.dict(self.proof, change):
+                with self.assertRaises(ValueError):
+                    self.deliver()
+        self.hold = True
+        with self.assertRaisesRegex(ValueError, "on hold"):
+            self.deliver()
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+    def test_unscoped_or_non_balance_refusal_stays_excluded(self):
+        self.refusal = "[System Error] Quota exceeded"
+        self.assertNotIn("refused_at", self.first())
+        self.increase()
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.assertEqual(len(self.agents), 1)
+
+    def test_no_retroactive_baseline_or_inferred_release(self):
+        self.proof = None
+        self.assertNotIn("capacity_pin", self.first())
+        self.increase()
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.assertEqual(len(self.agents), 1)
+
+    def test_missing_initial_queue_evidence_cannot_be_added_later(self):
+        self.native_session.side_effect = ValueError("unconfirmed queue")
+        self.assertNotIn("refused_at", self.first())
+        self.native_session.side_effect = None
+        self.increase()
+        with self.assertRaisesRegex(ValueError, "No route"):
+            self.deliver()
+        self.assertEqual(len(self.agents), 1)
+
+    def test_restored_seat_is_active_during_initial_and_subsequent_supervision(self):
+        self.first()
+        self.increase()
+        supervise = d._supervise
+
+        def verify(*args, **kwargs):
+            # Test the same-provider renewal used by an immediate interruption.
+            renew = args[-2]
+            check = renew("transport", "[System Error] Connection reset by peer")[0]
+            check()
+            return supervise(*args, **kwargs)
+
+        with (
+            patch.object(d, "_supervise", verify),
+            patch.object(d.continuation, "enroll", return_value={"attempts": []}),
+        ):
+            self.assertEqual(self.deliver(supervise=True)["status"], "accepted")
+            self.assertEqual(self.deliver(supervise=True)["status"], "accepted")
+        self.assertEqual(len(self.agents), 2)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_recheck_after_send_reservation_preserves_ready_seat_on_veto(self):
+        old = self.first()
+        self.increase()
+        save = d._save
+
+        def hold(*args, **kw):
+            save(*args, **kw)
+            if args[3] == "sending":
+                self.hold = True
+
+        with patch.object(d, "_save", hold), self.assertRaisesRegex(ValueError, "on hold"):
+            self.deliver()
+        reserved = d._read_state(self.project, GOAL)
+        self.assertEqual(reserved["phase"], "placing")
+        self.assertEqual(reserved["attempts"][0], old)
+        self.assertEqual(len(self.agents), 2)
+        self.assertFalse(self.sends)
+        self.hold = False
+        later = datetime.now(timezone.utc) + timedelta(seconds=120)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return later
+
+        with patch.object(d, "datetime", Clock):
+            with self.assertRaisesRegex(ValueError, "Stale capacity"):
+                self.deliver()
+            self.proof.update(proof_id=uuid.uuid4().hex, observed_at=later.isoformat())
+            self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(len(self.agents), 2)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_proof_is_rechecked_after_reserving_the_recovered_placement(self):
+        old = self.first()
+        self.increase()
+        save = d._save
+
+        def change(*args, **kw):
+            save(*args, **kw)
+            if args[3] == "placing":
+                self.increase()
+
+        with (
+            patch.object(d, "_save", change),
+            self.assertRaisesRegex(ValueError, "Capacity evidence"),
+        ):
+            self.deliver()
+        self.assertEqual(d._read_state(self.project, GOAL)["attempts"], [old])
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+    def test_lost_slot_refuses_new_placement(self):
+        self.first()
+        self.increase()
+        with d.guidance._history(self.project) as db:
+            db.execute("DELETE FROM slots WHERE goal=?", (GOAL,))
+        with self.assertRaisesRegex(ValueError, "holds this checkout"):
+            self.deliver()
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+    def test_late_change_on_prior_seat_stops_the_new_placement(self):
+        old = self.first()
+        self.increase()
+        self.native_session.return_value = (DIGEST, 3)
+        with self.assertRaisesRegex(ValueError, "Prior refusal"):
+            self.deliver()
+        self.native_session.return_value = (DIGEST, 2)
+        a = self.agents[0]
+        for target, changes in (
+            (a["rows"][0], dict(messageId="other")),
+            (a["rows"][1], dict(text="[System Error] Rate limit exceeded")),
+            (a["info"], dict(PendingPermissions=["pending"])),
+            (a["info"], dict(ParentAgentId="another")),
+            (a["seat"]["labels"], dict(task="different")),
+        ):
+            with (
+                self.subTest(changes=changes),
+                patch.dict(target, changes),
+                self.assertRaises(ValueError),
+            ):
+                self.deliver()
+        save = d._save
+
+        def late(*args, **kw):
+            save(*args, **kw)
+            if args[3] == "placing":
+                a["rows"].append(dict(type="tool_call", callId="new"))
+
+        with patch.object(d, "_save", late), self.assertRaises(ValueError):
+            self.deliver()
+        self.assertEqual(d._read_state(self.project, GOAL)["attempts"], [old])
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+
 class ReadBudget(unittest.TestCase):
     def test_late_read_can_settle_without_replaying_an_effect(self):
         for action in ["run", "send", "logs", "inspect", "project", "workspace", "ls"]:
@@ -1253,10 +1688,16 @@ class NativeRecovery(unittest.TestCase):
             + "  watch_bindings: [team/example/make]\n  native_switch_bindings: [team/example/make]\n"
         )
         self.host.write_text(
-            "provider_accounts: {one: {native_alias: "
+            "provider_accounts: {one: {provider: "
+            + self.source
+            + ", native_alias: "
             + self.source
             + "}, same-provider: {native_alias: "
             + self.source
+            + "}, two: {native_alias: "
+            + self.destination
+            + ", provider: "
+            + self.destination
             + "}}"
         )
 
@@ -1584,6 +2025,101 @@ class NativeRecovery(unittest.TestCase):
         self.assertEqual(self.sends, [PROMPT])
         self.assertEqual(self.scan(), [])
 
+    def test_switch_withdrawn_when_hold_changes_during_inspection(self):
+        held = False
+
+        def veto(**_):
+            return held
+
+        def sweep():
+            result = d.supervision.sweep(self.root, lambda *_: None, lambda: None, route_held=veto)
+            return result[0]["status"]
+
+        with patch.object(self, "deliver", partial(self.deliver, require_watch=True, route_held=veto)):
+            self.start()
+        inspect = d._inspect
+
+        def delay(*args, **kw):
+            nonlocal held
+            result = inspect(*args, **kw)
+            if d._read_state(self.project, GOAL)["phase"] == "checking":
+                held = True
+            return result
+
+        with patch.object(d, "_inspect", delay):
+            self.assertEqual(sweep(), "held")
+        self.assertTrue(held)
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        held = False
+        self.assertEqual(sweep(), "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+
+    def test_final_project_veto_after_native_read_withdraws_switch(self):
+        held = False
+
+        def sweep():
+            return d.supervision.sweep(
+                self.root, lambda *_: None, lambda: None, route_held=lambda **_: held
+            )[0]["status"]
+
+        self.start()
+        native = d.continuation.native_switch
+
+        def hold(*args, reserve=None):
+            nonlocal held
+            if reserve is None:
+                return native(*args)
+            confirm = reserve()
+            held = True
+            with self.assertRaisesRegex(ValueError, "on hold"):
+                confirm()
+            return {"withheld": True}
+
+        with patch.object(d.continuation, "native_switch", hold):
+            self.assertEqual(sweep(), "held")
+        self.assertTrue(held)
+        self.assertNotIn("switch", self.calls)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        held = False
+        self.assertEqual(sweep(), "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_required_watch_and_route_veto_both_survive_restart(self):
+        def clear(**_):
+            return False
+
+        with patch.object(self, "deliver", partial(self.deliver, require_watch=True, route_held=clear)):
+            self.start()
+        self.assertEqual(self.deliver(observe=True)["status"], "interrupted")
+        with self.assertRaisesRegex(ValueError, "route hold"):
+            self.deliver(supervise=True, require_watch=True)
+        with self.assertRaisesRegex(ValueError, "original watcher"):
+            self.deliver(supervise=True, route_held=clear)
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+
+        def sweep(veto):
+            result = d.supervision.sweep(self.root, lambda *_: None, lambda: None, route_held=veto)
+            return result[0]["status"]
+
+        original = self.assignment.read_bytes()
+
+        def change(**_):
+            if d._read_state(self.project, GOAL)["phase"] == "checking":
+                self.assignment.write_bytes(original.replace(b"Implement", b"Alter"))
+            return False
+
+        self.assertEqual(sweep(change), "held")
+        self.assertNotEqual(self.assignment.read_bytes(), original)
+        self.assertEqual(d._read_state(self.project, GOAL)["recovery"]["attempts"], [])
+        self.assertNotIn("switch", self.calls)
+        self.assignment.write_bytes(original)
+        self.assertEqual(sweep(clear), "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+        self.assertEqual(self.sends, [PROMPT])
+
     def test_watcher_rechecks_original_assignment_after_the_last_handoff(self):
         self.start()
 
@@ -1897,6 +2433,51 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
                 data={"family": self.source},
             )
         )
+
+    def test_provider_outage_at_readiness_skips_unavailable_alias_once(self):
+        self.source, self.destination = "claude", "codex"
+        self.enable_pool()
+        self.prepare_config()
+        self.refusal = "[System Error] Provider unavailable (request_id: exact)"
+        with patch.object(d.direct, "resolve_direct", wraps=self.resolve) as resolve:
+            self.assertEqual(self.deliver()["status"], "accepted")
+            self.assertEqual(resolve.call_args.kwargs["unavailable_accounts"], ("one", "same-provider"))
+            self.assertEqual(self.deliver()["status"], "accepted")
+        self.assertEqual(len(self.agents), 2)
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_retired_model_at_readiness_cannot_loop_on_another_account(self):
+        self.enable_pool()
+        self.prepare_config()
+        self.refusal = "[System Error] Model retired"
+
+        def resolve(*args, **kwargs):
+            route = self.resolve(*args, **kwargs)
+            if kwargs["unavailable_accounts"]:
+                veto = kwargs["route_held"]
+                fields = dict(config_dir=self.root, account="same-provider", provider=self.source)
+                self.assertTrue(veto(**fields, model_id="a/b"))
+                self.assertFalse(veto(**fields, model_id="other"))
+                raise d.direct.DirectRouteError("No supported route")
+            return route
+
+        with patch.object(d.direct, "resolve_direct", resolve):
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "No supported route"):
+                    self.deliver()
+        self.assertEqual(len(self.agents), 1)
+        self.assertFalse(self.sends)
+
+    def test_pooled_provider_outage_is_not_an_account_limit(self):
+        self.source, self.destination = "claude", "codex"
+        self.enable_pool()
+        self.start()
+        self.assertEqual(self.scan()[0]["status"], "held")
+        self.assertFalse(self.calls)
+        self.a["rows"][-1]["text"] = "[System Error] Provider unavailable"
+        self.assertEqual(self.scan()[0]["status"], "reply_observed")
+        self.assertEqual(self.calls.count("switch"), 1)
+        self.assertEqual(self.sends, [PROMPT])
 
     def test_managed_single_alias_cannot_skip_pool_at_readiness_or_on_restart(self):
         self.enable_pool()

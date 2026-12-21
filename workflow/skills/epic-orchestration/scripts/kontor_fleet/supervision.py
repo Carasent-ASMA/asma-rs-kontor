@@ -145,7 +145,7 @@ def retire(project, goal, *, interrupted=None):
             withdraw(db, goal)
 
 
-def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
+def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None, route_held=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
     from . import dispatch, notice
 
@@ -275,6 +275,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     orphan=goal,
                     scan_until=scan_until if len(jobs) == 1 else None,
                     authorize=verify,
+                    route_held=route_held,
                 )
                 status = receipt["status"]
         except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError):

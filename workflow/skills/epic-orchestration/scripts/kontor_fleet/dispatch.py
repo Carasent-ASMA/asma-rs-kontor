@@ -544,7 +544,7 @@ def _probe(info: dict, rows: list[dict], check: str) -> str:
     if info.get("Status") == "idle" and reply == "READY":
         return "ready"
     if info.get("Status") == "error" and re.fullmatch(
-        r"\[System Error\] (Insufficient Balance|Quota exceeded|Rate limit exceeded)"
+        r"\[System Error\] (Insufficient Balance|Quota exceeded|Rate limit exceeded|Provider unavailable|Model retired)"
         r"(?: \(request_id: [A-Za-z0-9_-]+\))?",
         reply,
         re.IGNORECASE,
@@ -553,17 +553,89 @@ def _probe(info: dict, rows: list[dict], check: str) -> str:
     raise DispatchError("No verified capacity refusal. Reconcile this seat.")
 
 
-def _pooled(attempt, policy, *, usage=True):
+def _pooled(attempt, policy):
     # Native capability lists cannot attest exhaustion of a shared account
     # family. Retain its owner's fence until that evidence is available.
     for raw in direct._mapping(policy.get("domains", {})).values():
         domain = direct._mapping(raw)
         accounts = direct._names(domain.get("accounts", []))
         if attempt["account"] in accounts and (
-            domain.get("provider") == "claude" or (usage and len(accounts) > 1)
+            domain.get("provider") == "claude" or len(accounts) > 1
         ):
             return True
     return attempt["provider"] == "claude"
+
+
+def _utc(value: str) -> datetime:
+    if not isinstance(value, str) or not value.endswith("+00:00"):
+        raise DispatchError("Expected a UTC observation.")
+    stamp = datetime.fromisoformat(value)
+    require(stamp.isoformat() == value, "Invalid observation time.")
+    return stamp
+
+
+def _check_freshness(proof):
+    observed = _utc(proof["observed_at"])
+    require(
+        _utc(proof["generation_at"]) <= observed
+        and 0 <= (datetime.now(timezone.utc) - observed).total_seconds() <= direct.MAX_AGE,
+        "Stale capacity evidence.",
+    )
+
+
+def _capacity(proof, expected: dict) -> dict:
+    """Bind a collector observation to its route without retaining financial data."""
+    proof = direct._mapping(proof)
+    material = {"pool", "currency", "reserve", "source"}
+    changing = {"proof_id", "generation", "previous_generation", "observed_at", "generation_at"}
+    require(
+        set(proof) == set(expected) | material | changing
+        and all(type(v) is str for v in proof.values())
+        and all(proof[k] == v for k, v in expected.items())
+        and all(proof[k].strip() for k in material)
+        and re.fullmatch(r"[A-Z]{3}", proof["currency"])
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:E[+-]?[0-9]+)?", proof["reserve"])
+        and all(re.fullmatch(r"[0-9a-f]{32}", proof[k]) for k in ("proof_id", "generation"))
+        and re.fullmatch(r"(?:[0-9a-f]{32})?", proof["previous_generation"])
+        and len({proof["proof_id"], proof["generation"], proof["previous_generation"]}) == 3,
+        "Invalid capacity evidence.",
+    )
+    _check_freshness(proof)
+    return dict(
+        scope=guidance._hash({k: proof[k] for k in set(proof) - changing}),
+        **{k: proof[k] for k in changing},
+    )
+
+
+def _uplift(previous, fresh, attempts):
+    """Only an increase first witnessed after this exact refusal can reopen it."""
+    if fresh is None or not previous.get("refused_at"):
+        return False
+    old = previous["capacity_pin"]
+    return (
+        fresh["scope"] == old["scope"]
+        and fresh["previous_generation"] == old["generation"]
+        and _utc(old["observed_at"]) <= _utc(previous["refused_at"]) < _utc(fresh["generation_at"])
+        and all(
+            fresh["generation"] != a["capacity_pin"]["generation"]
+            and fresh["proof_id"] != a["capacity_pin"]["proof_id"]
+            for a in attempts
+            if a["account"] == previous["account"]
+        )
+    )
+
+
+def _same_capacity(pinned, fresh):
+    """A read-only refresh can confirm a reserved generation, never replace it."""
+    return fresh == pinned or (
+        fresh is not None
+        and all(
+            fresh[k] == pinned[k]
+            for k in ("scope", "generation", "generation_at", "previous_generation")
+        )
+        and fresh["proof_id"] != pinned["proof_id"]
+        and _utc(fresh["observed_at"]) > _utc(pinned["observed_at"])
+    )
 
 
 def _effective(state):
@@ -1276,7 +1348,7 @@ def _supervise(
         _save(project, goal, state, "checking")
         try:
             authorize()
-            route()
+            confirm_hold = route()
             recheck()
             authorize()
             require(_remaining(place, attempt) > 0, "Expired continuation.")
@@ -1308,19 +1380,20 @@ def _supervise(
 
         def reserve():
             nonlocal reserved
-            authorize()
             require(
-                not reserved
-                and datetime.now(timezone.utc) < deadline
-                and continuation.snapshot(place) == (recovery["checkout"], work),
+                not reserved and continuation.snapshot(place) == (recovery["checkout"], work),
                 "Native continuation preconditions changed.",
             )
+            confirm_hold()
+            authorize()
+            require(datetime.now(timezone.utc) < deadline, "Expired continuation.")
             previous.append(record)
             state.pop("checkpoint_proof", None)
             _save(project, goal, state, "resuming")
 
             def confirm():
                 require(continuation.snapshot(place) == (recovery["checkout"], work), "Work changed.")
+                confirm_hold()
                 _release_guarded(project, goal, state, authorize)
                 require(datetime.now(timezone.utc) < deadline, "Continuation expired.")
 
@@ -1506,6 +1579,8 @@ def dispatch(
     require_watch=False,
     bind_review=None,
     review_target=None,
+    latest_capacity=None,
+    route_held=None,
 ):
     """Optionally bind an existing review owner after readiness, before any work send."""
     if review_target is not None:
@@ -1522,6 +1597,7 @@ def dispatch(
             "A formal review requires a supervised reservation.",
         )
     args = (path, host, binding, assignment, placement, unavailable, excluded, check_handoff)
+    observers = dict(latest_capacity=latest_capacity, route_held=route_held)
     if observe:
         return _dispatch(*args, lease=None)
     require(not require_watch or supervise, "Watcher enrollment requires supervision.")
@@ -1535,7 +1611,7 @@ def dispatch(
             "watch_bindings", []
         ):
             require(not require_watch, "Binding is not enabled for watcher enrollment.")
-            return _dispatch(*args, lease=lease, supervise=supervise)
+            return _dispatch(*args, lease=lease, supervise=supervise, **observers)
 
         registration = watch_grant or supervision.registration
         request = dict(
@@ -1574,6 +1650,7 @@ def dispatch(
                 require_watch=require_watch,
                 bind_review=bind_review,
                 review_target=review_target,
+                **observers,
             )
         except KeyboardInterrupt:
             supervision.retire(project, goal, interrupted=request)
@@ -1643,6 +1720,8 @@ def _dispatch(
     read_review_result=None,
     bind_review=None,
     review_target=None,
+    latest_capacity=None,
+    route_held=None,
 ) -> dict:
     """Deliver one assignment or reconcile the original native turn."""
     observe = lease is None
@@ -1869,6 +1948,9 @@ def _dispatch(
             and (state.get("recovery") or {}).get("watch") == guidance._hash(watch),
             "No orphaned work.",
         )
+    if state.get("route_hold_required"):
+        scope_fields.append("route_hold_v1")
+        require(observe or callable(route_held), "No route hold observer for this assignment.")
     # Previously captured pins retain their original expiry. New admissions
     # can renew the UTC window only, with the same owner and exact work.
     if state.get("scope") != guidance._hash(scope_fields):
@@ -1878,6 +1960,16 @@ def _dispatch(
         state.setdefault("scope", scope) == scope,
         "Use the original assignment, owner and pin.",
     )
+    if (
+        not observe
+        and callable(route_held)
+        and not state.get("route_hold_required")
+        and state.get("phase") in (None, "placing", "capacity")
+    ):
+        # Bind the veto when reserving new work. Older readers cannot match
+        # this scope and issue a retained ready seat without its project hold.
+        state["route_hold_required"] = True
+        scope = state["scope"] = guidance._hash([*scope_fields, "route_hold_v1"])
     if not state["revision"] and supervise:
         # Bind the upper bound at original placement, including retries that
         # later return from a readiness probe or capacity refusal.
@@ -1956,7 +2048,15 @@ def _dispatch(
         if checkpoint is not None:
             checkpoint_watch = True
 
-    def check_refusal(attempt):
+    def check_refusal(attempt, rows):
+        # _probe already requires the exact work-free readiness exchange.
+        # An unsupported provider or model is independent of quota. Keep
+        # that distinction across retries and all later route decisions.
+        error = rows[1]["text"].strip().casefold()
+        if error.startswith("[system error] provider unavailable"):
+            return "provider"
+        if error.startswith("[system error] model retired"):
+            return "model"
         # A bare alias can represent a whole managed family, even when
         # only one account name is mapped in the project's fleet.
         require(
@@ -1968,10 +2068,203 @@ def _dispatch(
             "Account pool exhaustion unproven.",
         )
 
+    def route_fields(route):
+        doc = direct._mapping(direct.yaml.load(host_data, Loader=direct._UniqueKeyLoader))
+        account = route["account"]
+        source = direct._mapping(direct._mapping(doc["provider_accounts"])[account])
+        require(source.get("native_alias") == route["provider"], "Native alias changed.")
+        return dict(
+            account=account, provider=direct._name(source["provider"]), model_id=route["model"]
+        )
+
+    def check_hold(route):
+        """Reconfirm the veto after native reads without a second catalog lookup."""
+        if route_held is None:
+            return lambda: None
+        fields = route_fields(route)
+
+        def verify():
+            require(
+                route_held(config_dir=path, **fields) is False,
+                "Selected route is on hold.",
+            )
+
+        revision = getattr(route_held, "revision", None)
+        if revision is None:
+            verify()
+            return verify
+
+        def sample():
+            require(callable(revision), "Missing route hold observer.")
+            value = revision()
+            require(
+                type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value),
+                "Invalid route hold revision.",
+            )
+            return value
+
+        # Capture before the veto, never after it. A change during either
+        # observation invalidates the proposal, even if the route was clear.
+        before = sample()
+        verify()
+
+        def confirm():
+            require(sample() == before, "Route hold state changed.")
+
+        return confirm
+
+    def balance(route):
+        if (
+            not callable(latest_capacity)
+            or not callable(route_held)
+            or route["provider"] in _POOL_PROVIDERS
+        ):
+            return None
+        identity = route_fields(route)
+        value = latest_capacity(config_dir=path, **identity)
+        if value is None:
+            return None
+        root = direct._mapping(direct.yaml.load(entry, Loader=direct._UniqueKeyLoader))
+        proof = _capacity(
+            value,
+            dict(
+                **identity,
+                native_alias=route["provider"],
+                scope="provider_singleton",
+                project=direct._name(direct._mapping(root["project"])["key"]),
+                host_hash=host_hash,
+                policy_hash=policy_hash,
+            ),
+        )
+        proof["scope"] = guidance._hash([proof["scope"], settings, watch])
+        return proof
+
+    def refusal_session(attempt, rows):
+        # The CLI view alone cannot establish that the native queue is empty.
+        return guidance._hash(
+            continuation.session(place, attempt, "error", rows[1], rows[0]["messageId"])
+        )
+
+    def refuse(attempt, info, rows):
+        cause = check_refusal(attempt, rows)
+        if cause:
+            attempt["unsupported"] = cause
+        attempt.update(
+            agent_id=info["Id"],
+            refusal_id=rows[0]["messageId"],
+            refusal_hash=guidance._hash(rows),
+        )
+        if "capacity_pin" in attempt and re.match(
+            r"^\[System Error\] Insufficient Balance(?: |$)", rows[1]["text"].strip(), re.I
+        ):
+            try:
+                session = refusal_session(attempt, rows)
+            except (OSError, ValueError, TypeError, KeyError):
+                pass  # No baseline for reentry. Keep the original exclusion.
+            else:
+                attempt.update(
+                    refused_at=datetime.now(timezone.utc).isoformat(), refusal_session=session
+                )
+        _save(project, goal, state, "capacity")
+
+    def reconcile(prior, ready, reused):
+        """A late effect on any refused seat cancels the entire new proposal."""
+        ids = {a["agent_id"] for a in prior}
+        seats = _native(goal)
+        expected = ids | ({ready} if ready and not reused else set())
+        require(
+            len(ids) == len(prior)
+            and (not ready or ready not in ids)
+            and len(expected) == len(seats)
+            and {s.get("id") for s in seats} == expected,
+            "Existing operation needs reconciliation.",
+        )
+        for old in prior:
+            tags = dict(labels, attempt=old["nonce"], guidance=old["level"])
+            seat, events = _inspect(place, old, tags, title, owner)
+            require(
+                "ready_id" not in old
+                and "accepted_id" not in old
+                and "send_expiry" not in old
+                and _probe(seat, events, check) == "capacity"
+                and check_refusal(old, events) == old.get("unsupported")
+                and old.get("refusal_id") == events[0]["messageId"]
+                and old.get("refusal_hash") == guidance._hash(events)
+                and (
+                    "refused_at" not in old
+                    or old.get("refusal_session") == refusal_session(old, events)
+                ),
+                "Prior refusal changed or cannot be verified.",
+            )
+        _checkout(place)
+        _vacant(place, role, ids, ready=ready)
+
+    def before_effect(route, current, prior, ready=None, enrolled=None):
+        # Run slow project callbacks before the final native and ownership
+        # reads. They may yield while the session or reservation changes.
+        proof = None
+        check_handoff(path, host, route)
+        confirm_hold = check_hold(route)
+        if current.get("restored") or ("capacity_pin" in current and not ready):
+            proof = balance(route)
+            require(
+                _same_capacity(current["capacity_pin"], proof),
+                "Capacity evidence changed.",
+            )
+        if ready:
+            guard()
+            if enrolled and not require_watch:
+                require(eligible(), "Watch authorization changed.")
+        reused = current.get("reuse")
+        reconcile(prior, ready, reused)
+        if reused:
+            _same_checkout(place, reused)
+        if ready:
+            seat, events = _inspect(place, current, labels, title, owner)
+            require(
+                seat["placement_unchanged"]
+                and (_reuse_ready(seat, events, current) if reused
+                     else _probe(seat, events, check)) == "ready"
+                and events[0]["messageId"] == current["ready_id"]
+                and guidance._hash(events) == readiness["history"],
+                "Readiness or placement changed before work input.",
+            )
+        if ready and review_target is not None:
+            _, token = notice.target(review_target, project, goal, state, binding)
+            require(token == state["review_notify"], "Notification grant changed before send.")
+        confirm_hold()
+        guard()
+        if enrolled and not require_watch:
+            require(eligible(), "Watch authorization changed.")
+        check_inputs()
+        with guidance._history(project, wait=False) as db:
+            if enrolled:
+                _check_watch(db, goal, watch)
+            _check_pending(db, goal, slot, state)
+        if initiator is not None:
+            _release_guarded(project, goal, state, authorize)
+        if proof is not None:
+            _check_freshness(proof)
+        _deadline({"expires_at": route["receipt"]["body"]["selected_validity"]["valid_until"]})
+        _deadline(place)
+
+    def denied_accounts():
+        rejected = dict.fromkeys(a["account"] for a in attempts if a.get("refusal_id"))
+        aliases = {a["provider"] for a in attempts if a.get("unsupported") == "provider"}
+        if aliases:
+            host_doc = direct._mapping(direct.yaml.load(host_data, Loader=direct._UniqueKeyLoader))
+            for key, value in direct._mapping(host_doc["provider_accounts"]).items():
+                if direct._mapping(value).get("native_alias") in aliases:
+                    rejected[key] = None
+        return tuple(rejected)
+
     def renew(reason, message):
         switching = reason in _SWITCH_REASONS
         active = _effective(state)
-        rejected = set(unavailable + failed)
+        rejected = set(failed)
+        if attempts[-1].get("restored"):
+            rejected.discard(attempts[-1]["account"])
+        rejected.update(unavailable)
         recovery = state["recovery"]
         for step in recovery["attempts"]:
             if "switch" in step:
@@ -1995,13 +2288,12 @@ def _dispatch(
                     and binding in settings.get("zerosub_exhaustion_bindings", []),
                     "No original pool recovery binding.",
                 )
-            elif reason == "capacity":
+            elif reason == "capacity" and not (outage or retired):
                 require(
-                    not _pooled(active, definition, usage=not (outage or retired))
+                    not _pooled(active, definition)
                     and not (
                         recovery.get("zerosub")
                         and active["provider"] in _POOL_PROVIDERS
-                        and not (outage or retired)
                     ),
                     "Account pool exhaustion unproven.",
                 )
@@ -2023,6 +2315,7 @@ def _dispatch(
             binding,
             unavailable_accounts=tuple(sorted(rejected)),
             excluded_vendors=excluded,
+            route_held=route_held,
         )
         require(
             route["policy_hash"] == policy_hash
@@ -2037,7 +2330,9 @@ def _dispatch(
 
         def check_route():
             check_handoff(path, host, route)
+            confirm_hold = check_hold(route)
             check_inputs()
+            return confirm_hold
 
         target = None
         if switching:
@@ -2053,7 +2348,7 @@ def _dispatch(
         return check_route, target, route["receipt"]["body"]["selected_validity"]["valid_until"]
 
     while True:
-        failed = tuple(a["account"] for a in attempts if a.get("refusal_id"))
+        failed = denied_accounts()
         placing = state.get("phase") in (None, "capacity")
         if observe and state.get("phase") == "capacity":
             return {**state, "status": "capacity"}
@@ -2143,22 +2438,40 @@ def _dispatch(
             if observe:
                 return {**state, "status": status}
             if status == "capacity":
-                check_refusal(attempt)
-                attempt.update(agent_id=info["Id"], refusal_id=rows[0]["messageId"])
-                _save(project, goal, state, "capacity")
+                refuse(attempt, info, rows)
                 continue
         _deadline(place)
+        prior = attempts[:] if placing else attempts[:-1]
+        reopened = {}
+        for account, refusal in {a["account"]: a for a in prior}.items():
+            if account in unavailable or not refusal.get("refused_at"):
+                continue
+            fresh_pin = balance(refusal)
+            if _uplift(refusal, fresh_pin, prior):
+                reopened[account] = (refusal["provider"], refusal["model"], fresh_pin)
+        blocked = tuple(k for k in failed if k not in reopened)
+
+        def veto(*, config_dir, account, provider, model_id):
+            if any(old.get("unsupported") == "model" and old["model"] == model_id for old in prior):
+                return True
+            if account in reopened and reopened[account][1] != model_id:
+                return True
+            return route_held is not None and route_held(
+                config_dir=config_dir, account=account, provider=provider, model_id=model_id
+            ) is not False
+
         route = direct.resolve_direct(
             path,
             host,
             binding,
-            unavailable_accounts=unavailable + failed,
+            unavailable_accounts=unavailable + blocked,
             excluded_vendors=excluded,
+            route_held=veto,
         )
         require(
             route["policy_hash"] == policy_hash
             and route["host_hash"] == host_hash
-            and route["account"] not in failed,
+            and route["account"] not in unavailable + blocked,
             "Fleet or host changed. Reconcile this pin.",
         )
         mode = modes.get(route["provider"])
@@ -2178,6 +2491,17 @@ def _dispatch(
             mode=mode,
             **{k: guide[k] for k in ("assignment_id", "prompt_hash", "level")},
         )
+        if route["account"] in reopened:
+            alias, model, proof = reopened[route["account"]]
+            require((route["provider"], route["model"]) == (alias, model), "Different capacity route.")
+            if not placing:
+                require(
+                    attempts[-1].get("restored") is True
+                    and _same_capacity(attempts[-1]["capacity_pin"], proof),
+                    "Capacity generation changed.",
+                )
+                attempts[-1]["capacity_pin"] = proof
+            pin.update(restored=True, capacity_pin=proof)
         if placing:
             attempt = dict(pin, nonce=os.urandom(16).hex())
             if seat:
@@ -2191,11 +2515,16 @@ def _dispatch(
                     == (reuse["anchor"]["session_sha256"], reuse["anchor"]["through"]),
                     "Retained native session changed.",
                 )
+            if "capacity_pin" not in attempt:
+                baseline = balance(route)
+                if baseline:
+                    attempt["capacity_pin"] = baseline
             attempts.append(attempt)
         else:
             attempt = attempts[-1]
             require(
-                all(attempt[key] == value for key, value in pin.items()),
+                attempt.get("restored") == pin.get("restored")
+                and all(attempt[key] == value for key, value in pin.items()),
                 "A reserved placement changed. Reconcile its native identity.",
             )
         labels.update(attempt=attempt["nonce"], guidance=attempt["level"])
@@ -2210,13 +2539,15 @@ def _dispatch(
                 state["seat_labels"] = guidance._hash(attempt.get("reuse", {}).get("labels", labels))
                 state["seat_title"] = attempt.get("reuse", {}).get("title", _sha(title))
             _save(project, goal, state, "placing")
-            if initiator is not None:
-                with guidance._history(project, wait=False) as db:
-                    _check_pending(db, goal, slot, state)
-                _release_guarded(project, goal, state, authorize)
-                _deadline(place)
-                route_window = route["receipt"]["body"]["selected_validity"]
-                _deadline({"expires_at": route_window["valid_until"]})
+            try:
+                if "reuse" not in attempt:
+                    before_effect(route, attempt, prior)
+            except Exception:
+                # This proposal demonstrably never reached the native client.
+                # A process loss or any later failure leaves the reservation intact.
+                attempts.pop()
+                _save(project, goal, state, "capacity")
+                raise
             if "reuse" not in attempt:
                 _start(path, place, attempt, labels, title, check)
         info, rows = _inspect(place, attempt, labels, title, owner)
@@ -2228,9 +2559,7 @@ def _dispatch(
                    else _probe(info, rows, check))
         attempt["agent_id"] = info["Id"]
         if outcome == "capacity":
-            check_refusal(attempt)
-            attempt["refusal_id"] = rows[0]["messageId"]
-            _save(project, goal, state, "capacity")
+            refuse(attempt, info, rows)
             continue
         _checkout(place)
         _vacant(place, role, {a["agent_id"] for a in attempts[:-1]}, ready=info["Id"])
@@ -2240,8 +2569,9 @@ def _dispatch(
             path,
             host,
             binding,
-            unavailable_accounts=unavailable + failed,
+            unavailable_accounts=unavailable + blocked,
             excluded_vendors=excluded,
+            route_held=veto,
         )
         for key in (
             "account",
@@ -2302,48 +2632,7 @@ def _dispatch(
         def release():
             nonlocal issued
             require(not require_watch or enrolled, "Cannot enroll this seat for recovery.")
-            check_handoff(path, host, fresh)
-            guard()
-            if enrolled and not require_watch:
-                require(eligible(), "Watch authorization changed.")
-            _checkout(place)
-            if "reuse" in attempt:
-                _same_checkout(place, attempt["reuse"])
-            expected = {a["agent_id"] for a in attempts}
-            seats = _native(goal)
-            require(
-                len(expected) == len(attempts)
-                and len(seats) == len(attempts) - int("reuse" in attempt)
-                and {s.get("id") for s in seats}
-                == (expected - {info["Id"]} if "reuse" in attempt else expected),
-                "Ambiguous placement.",
-            )
-            _vacant(place, role, expected - {info["Id"]}, ready=info["Id"])
-            latest, events = _inspect(place, attempt, labels, title, owner)
-            require(
-                latest["placement_unchanged"]
-                and (_reuse_ready(latest, events, attempt) if "reuse" in attempt
-                     else _probe(latest, events, check)) == "ready"
-                and events[0]["messageId"] == readiness["ready_id"]
-                and guidance._hash(events) == readiness["history"],
-                "Readiness or placement changed before work input.",
-            )
-            if enrolled:
-                guard()
-                if not require_watch:
-                    require(eligible(), "Watch authorization changed.")
-            if review_target is not None:
-                _, token = notice.target(review_target, project, goal, state, binding)
-                require(token == state["review_notify"], "Notification grant changed before send.")
-            check_inputs()
-            with guidance._history(project, wait=False) as db:
-                if enrolled:
-                    _check_watch(db, goal, watch)
-                _check_pending(db, goal, slot, state)
-            if initiator is not None:
-                _release_guarded(project, goal, state, authorize)
-            _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
-            _deadline(place)
+            before_effect(fresh, attempt, prior, info["Id"], enrolled)
             issued = True
 
         try:
