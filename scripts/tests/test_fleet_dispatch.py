@@ -683,6 +683,62 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(len(self.agents), 1)
         self.assertFalse(self.sends)
 
+    def test_granted_supervision_holds_ready_seat_until_native_enrollment(self):
+        from kontor_fleet import watcher
+
+        self.reject = False
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+
+        def work(grant=DIGEST):
+            return self.deliver(supervise=True, watch_grant=lambda *_: grant)
+
+        with patch.object(d.continuation, "session", side_effect=ValueError("SDK unavailable")):
+            with self.assertRaisesRegex(ValueError, "Cannot enroll"):
+                work()
+        held = d._read_state(project, GOAL)
+        self.assertEqual(held["phase"], "placing")
+        self.assertEqual(held["attempts"][0]["unissued"]["ready_id"], "probe")
+        self.assertNotIn("recovery", held)
+        self.assertEqual(self.deliver(observe=True)["status"], "ready")
+        self.assertFalse(self.sends)
+        self.assertFalse(watcher.pending(project))
+        with (
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.continuation, "snapshot", return_value=("checkout", d._sha(""))),
+        ):
+            for retry in (self.deliver, lambda: work(None), lambda: work(d._sha("replacement"))):
+                with self.assertRaisesRegex(ValueError, "Cannot enroll"):
+                    retry()
+            self.assertFalse(self.sends)
+            self.assertEqual(work()["status"], "accepted")
+            self.assertEqual(work()["status"], "accepted")
+        sent = d._read_state(project, GOAL)
+        self.assertEqual(sent["recovery"]["watch"], held["watch_intent"])
+        self.assertTrue(watcher.pending(project))
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_unsupervised_handoff_never_acquires_an_available_watch(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with patch.object(d.continuation, "enroll", side_effect=AssertionError):
+            receipt = self.deliver(supervise=False, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertNotIn("watch_intent", receipt)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_supervision_without_a_grant_keeps_foreground_delivery(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with patch.object(d.continuation, "session", side_effect=ValueError("SDK unavailable")):
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: None)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertNotIn("watch_intent", receipt)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
     def test_pre_call_stop_withdraws_only_the_unissued_watch(self):
         self.reject = False
         project = d.guidance._config(self.root)[0]

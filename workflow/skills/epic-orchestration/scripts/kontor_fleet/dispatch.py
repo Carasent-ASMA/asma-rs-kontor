@@ -2318,13 +2318,16 @@ def _dispatch(
                     state.setdefault("review_notify", token) == token and token != watch["grant"],
                     "Expected a distinct original notification grant.",
                 )
-        if not require_watch or enrolled:
+        # A granted supervised placement cannot fall back to foreground
+        # delivery if enrollment fails or a retry lacks the original grant.
+        needs_watch = require_watch or "watch_intent" in state
+        if not needs_watch or enrolled:
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
         issued = False
 
         def release():
             nonlocal issued
-            require(not require_watch or enrolled, "Cannot enroll this seat for recovery.")
+            require(not needs_watch or enrolled, "Cannot enroll this seat for recovery.")
             check_handoff(path, host, fresh)
             guard()
             if enrolled and not require_watch:
