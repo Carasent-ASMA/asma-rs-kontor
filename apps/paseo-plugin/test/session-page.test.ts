@@ -1,5 +1,8 @@
 import type { PaseoAgentListOptions } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { once, type EventEmitter } from "node:events";
+import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toDirectoryEntry, type AgentDirectoryPage, type DirectoryClient } from "../client/session-directory";
 import { joinInstallations } from "../client/installations";
@@ -93,6 +96,26 @@ describe("the session list page this server's own Kontor sends", () => {
   it("reads through a connection that tells Paseo it can show sessions without a project", async () => {
     await serve()(asked);
     expect(openLocal).toHaveBeenCalledExactlyOnceWith({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } });
+  });
+
+  it("really sends that to Paseo when it connects", async () => {
+    const { openLocal: open } = await vi.importActual<typeof import("../server/capacity-host")>("../server/capacity-host");
+    // The socket library Paseo's own client uses; the plugin does not depend on it itself.
+    const { WebSocketServer } = createRequire(realpathSync("node_modules/@getpaseo/client/package.json"))("ws") as {
+      WebSocketServer: new (options: object) => EventEmitter & { address(): { port: number }; clients: Set<{ terminate(): void }>; close(): void } };
+    const paseo = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(paseo, "listening");
+    vi.stubEnv("KONTOR_PLUGIN_PASEO_HOST", `127.0.0.1:${paseo.address().port}`);
+    const hello = new Promise<unknown>((resolve) => paseo.on("connection", (socket: EventEmitter) => socket.once("message", (data) => resolve(JSON.parse(String(data))))));
+    const client = open({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } })!;
+    client.connect().catch(() => {});
+    try { expect(await hello).toMatchObject({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } }); }
+    finally { vi.unstubAllEnvs(); await client.close().catch(() => {}); paseo.clients.forEach((socket) => socket.terminate()); paseo.close(); }
+  });
+
+  it("leaves the list to Paseo when the host's client library is missing", async () => {
+    vi.mocked(openLocal).mockImplementationOnce(() => { throw new Error("Cannot find module"); });
+    expect(await serve()(asked)).toBeNull();
   });
 
   it("leaves the list to Paseo when it has no connection of its own to this server", async () => {
