@@ -461,6 +461,16 @@ describe("host provider eligibility", () => {
     expect(provider!.defaultModel).toBe("opus");
   });
 
+  it("keeps the operator's shown models in their picked order, dropping ids the route no longer offers", () => {
+    const [provider] = createProviders({ entries: [{ provider: "claude", enabled: true, status: "ready",
+      models: [{ id: "opus-5-5", label: "Opus 5.5" }, { id: "fable-5-2", label: "Fable 5.2" }, { id: "haiku-5-5", label: "Haiku 5.5" }],
+      shownModels: ["haiku-5-5", "gone", "opus-5-5", "haiku-5-5"] }] });
+    expect(provider!.models.map((model) => model.id)).toEqual(["opus-5-5", "fable-5-2", "haiku-5-5"]);
+    expect(provider!.shownModels).toEqual(["haiku-5-5", "opus-5-5"]);
+    const [unpicked] = createProviders({ entries: [{ provider: "claude", enabled: true, status: "ready", models: [{ id: "opus-5-5", label: "Opus 5.5" }] }] });
+    expect(unpicked).not.toHaveProperty("shownModels");
+  });
+
   it("preserves native operating mode metadata and exact IDs without inventing permission tiers", () => {
     const modes = [
       { id: "build", label: "Build", description: "Tools follow configured permissions.", icon: "Bot", colorTier: "moderate" },

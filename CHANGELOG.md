@@ -75,6 +75,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A lead started from a ticket now gets the ticket role card instead of the
   epic one (ASMA-9561).
+- The Kontor model picker lists the models the operator picked in Paseo's own
+  picker (`shownModels`) first, in their picked order, and folds the route's
+  remaining models under `All models (N)`; the fold opens by default when the
+  chosen model is folded (ASMA-9735).
 
 ## [0.3.0] - 2026-12-13
 

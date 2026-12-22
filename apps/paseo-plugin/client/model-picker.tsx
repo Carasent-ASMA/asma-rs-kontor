@@ -21,6 +21,23 @@ const ROW_GAP = 2, GROUP_GAP = 8;
 /** Whole model rows listed at first, and added by each press of more. */
 export const MODEL_BATCH = 6;
 
+type ModelRow = { readonly model: CreateProvider["models"][number]; readonly alias: string; readonly isCodex: boolean };
+type ModelPartition = { readonly provider: CreateProvider; readonly route: string; readonly primary: readonly ModelRow[]; readonly folded: readonly ModelRow[]; readonly matched: boolean };
+
+/**
+ * Splits a route's browsed rows into the models the operator picked in Paseo's own model picker (the host's
+ * `shownModels`, in that order) and the rest. Picked models that this route no longer offers, or none at all,
+ * leave every row in the primary list and report `matched: false`, so the route keeps its batch as before.
+ */
+function partitionShownModels(shownModels: readonly string[] | undefined, rows: readonly ModelRow[]): { primary: ModelRow[]; folded: ModelRow[]; matched: boolean } {
+  if (!shownModels?.length) return { primary: [...rows], folded: [], matched: false };
+  const byId = new Map(rows.map((row) => [row.model.id, row]));
+  const primary = [...new Set(shownModels)].flatMap((modelId) => { const row = byId.get(modelId); return row ? [row] : []; });
+  if (!primary.length) return { primary: [...rows], folded: [], matched: false };
+  const picked = new Set(primary.map((row) => row.model.id));
+  return { primary, folded: rows.filter((row) => !picked.has(row.model.id)), matched: true };
+}
+
 /** One model with its settings, as Use hands it back. `featureValues` holds only the listed settings the operator set; `modeId` is null when the source operating mode is inherited. */
 export type PickedModel = { readonly provider: string; readonly model: string; readonly effort: string | null; readonly modeId: string | null; readonly featureValues: FeatureValues };
 export type ModelSettings = { readonly features: readonly CreateFeature[]; readonly problem: string | null };
@@ -55,8 +72,10 @@ export function featureLabels(features: readonly CreateFeature[], values: Featur
 /**
  * Model & settings: the chosen model and its effort levels first, then the vendors whose models this host's available
  * routes offer, the browsed vendor's models under those routes, and the modes and settings the host lists for
- * the chosen model. The list starts with a short batch of whole rows and more adds the next batch below them; a search
- * matches every row, shown or not. The picker scrolls as one page: its own scroller only where the surface around it
+ * the chosen model. Models the operator picked in Paseo's own picker (`shownModels`) lead their route in that order,
+ * with its other models folded under All models (N); the fold opens by default when the chosen model is folded. A
+ * route without shown models starts with a short batch of whole rows and more adds the next batch below them; a search
+ * matches every row, shown or folded. The picker scrolls as one page: its own scroller only where the surface around it
  * does not scroll already. Choosing another model keeps the effort and settings it also offers and says which it drops. Only a
  * caller that may change the new-lead default passes `defaults`; without it the choice is this operation's only. Make
  * default saves on Use; Reset clears the saved default at once and starts from the Codex default's own settings. A
@@ -104,6 +123,8 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   const [browsing, setBrowsing] = useState<Vendor | null>(null);
   // How many rows the list shows, in list order; another vendor or search starts again from the first batch.
   const [revealed, setRevealed] = useState(MODEL_BATCH);
+  // Folds the operator opened by hand per route; unset follows whether the chosen model sits in the fold.
+  const [openFolds, setOpenFolds] = useState<Readonly<Record<string, boolean>>>({});
   // Mode stays one line until opened, so Make default and Reset stay in reach.
   const [open, setOpen] = useState<"permissions" | null>(null);
   // The note's details stay folded until asked for, apart from Mode, so neither one closes the other.
@@ -154,16 +175,31 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   const vendors = new Map<Vendor, number>();
   for (const entry of available) for (const option of ordered(entry)) vendors.set(modelVendor(option.id), (vendors.get(modelVendor(option.id)) ?? 0) + 1);
   const shownVendor = browsing !== null && vendors.has(browsing) ? browsing : [...vendors.keys()][0] ?? null;
-  // The list holds the browsed vendor's models under the routes that offer them; a search narrows within that vendor.
-  const groups = available.map((entry) => ({ provider: entry, route: routeLabel(entry.id, entry.label),
-    rows: ordered(entry).map((option) => ({ model: option, alias: modelAlias(option.id), isCodex: codex?.provider === entry.id && codex.model === option.id }))
+  // The list holds the browsed vendor's models under the routes that offer them; a search narrows within that vendor
+  // and matches every row, shown or folded. Without a search, the models the operator picked in Paseo's own model
+  // picker lead each route in their picked order, and the rest fold under All models (N), as Paseo's picker does.
+  const groups: ModelPartition[] = available.map((entry) => {
+    const route = routeLabel(entry.id, entry.label);
+    const rows: ModelRow[] = ordered(entry).map((option) => ({ model: option, alias: modelAlias(option.id), isCodex: codex?.provider === entry.id && codex.model === option.id }))
       .filter((row) => modelVendor(row.model.id) === shownVendor
-        && tokens.every((token) => `${row.model.label} ${row.model.id} ${row.alias} ${routeLabel(entry.id, entry.label)} ${entry.label}`.toLocaleLowerCase().includes(token))) }))
-    .filter((group) => group.rows.length);
+        && tokens.every((token) => `${row.model.label} ${row.model.id} ${row.alias} ${routeLabel(entry.id, entry.label)} ${entry.label}`.toLocaleLowerCase().includes(token)));
+    const { primary: picked, folded, matched } = tokens.length ? { primary: rows, folded: [], matched: false } : partitionShownModels(entry.shownModels, rows);
+    // The choice the picker opened with still leads its route (board B2); the other shown models keep their picked order.
+    const primary = [...picked].sort((a, b) => leads(entry.id, a.model.id) - leads(entry.id, b.model.id));
+    return { provider: entry, route, primary, folded, matched };
+  }).filter((group) => group.primary.length || group.folded.length);
   const rowHeight = tall ? 52 : 44;
   let budget = revealed;
-  const shown = groups.map((group) => { const rows = group.rows.slice(0, budget); budget -= rows.length; return { ...group, rows }; }).filter((group) => group.rows.length);
-  const hidden = Math.max(0, groups.reduce((sum, group) => sum + group.rows.length, 0) - revealed);
+  const shown = groups.map((group) => {
+    if (group.matched) {
+      const selected = pick?.provider === group.provider.id && group.folded.some((row) => row.model.id === pick.model);
+      const foldOpen = group.folded.length > 0 && (Object.hasOwn(openFolds, group.provider.id) ? openFolds[group.provider.id]! : selected);
+      return { ...group, visible: group.primary, foldOpen };
+    }
+    const visible = group.primary.slice(0, budget); budget -= visible.length;
+    return { ...group, visible, foldOpen: false };
+  }).filter((group) => group.visible.length);
+  const hidden = Math.max(0, groups.filter((group) => !group.matched).reduce((sum, group) => sum + group.primary.length, 0) - revealed);
   // The settings this model lists keep their values; the rest are dropped, and said. Values wait for the list to be read.
   const listed = settings ? settings.problem ? [] : settings.features : null;
   const values = listed && pick ? keptFeatureValues(listed, pick.featureValues, [...seen.current.values()]) : null;
@@ -215,6 +251,20 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
     <Choices bare layout="list" label="Mode" colors={colors} tall={tall} selected={pick?.modeId ?? null} onSelect={(next) => { patch({ modeId: next }); restoreModeFocus.current = true; setOpen(null); }}
       options={provider.modes.map((entry) => ({ id: entry.id, label: modeLabel(entry), note: entry.description, icon: entry.icon ?? "ShieldCheck" }))} />
   </Disclosure> : null;
+  const renderRow = (group: ModelPartition, row: ModelRow) => {
+    const checked = group.provider.id === pick?.provider && row.model.id === pick.model;
+    return <Pressable key={row.model.id} testID={`kontor-model-row-${group.provider.id}/${row.model.id}`} accessibilityRole="radio" aria-checked={checked} accessibilityState={{ checked }}
+      accessibilityLabel={`${row.model.label}, ${row.model.id}, ${group.route}${row.isCodex ? ", Codex default" : ""}`} {...NO_PRESS_DELAY} {...(Platform.OS === "web" ? spaceActivates(() => choose(group.provider, row.model)) : {})} onPress={() => choose(group.provider, row.model)}
+      style={({ pressed }: { pressed: boolean }) => ({ minHeight: rowHeight, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 8, borderRadius: 6, ...pressFeedback(colors, pressed, checked) })}>
+      <VendorMark vendor={modelVendor(row.model.id)} colors={colors} size={20} />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{row.model.label}</Text>
+        <Text numberOfLines={1} style={muted}>{group.route}{row.isCodex ? " · Codex default" : ""}</Text>
+      </View>
+      <Text style={{ color: colors.foreground, fontSize: 11, paddingHorizontal: 6, paddingVertical: 2, borderWidth: 1, borderColor: colors.border, borderRadius: 4 }}>{row.alias}</Text>
+      <Icon name={checked ? "CircleCheck" : "Circle"} size={18} color={checked ? readableInk(colors.accent, colors) : colors.foregroundMuted} />
+    </Pressable>;
+  };
   const body = <>
     <View>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>Model & settings</Text>
@@ -246,7 +296,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
           // The browsed tab is outlined, never in the accent the selected model wears; the selected model's vendor carries its check.
           const selected = vendor === shownVendor, holds = !!model && modelVendor(model.id) === vendor;
           return <Pressable key={vendor} testID={`kontor-model-vendor-${vendor}`} accessibilityRole="tab" aria-selected={selected} accessibilityState={{ selected }}
-            accessibilityLabel={`${vendorName(vendor)}, ${count} ${count === 1 ? "model" : "models"}${holds ? ", has the selected model" : ""}`} {...NO_PRESS_DELAY} onPress={() => { setBrowsing(vendor); setRevealed(MODEL_BATCH); }}
+            accessibilityLabel={`${vendorName(vendor)}, ${count} ${count === 1 ? "model" : "models"}${holds ? ", has the selected model" : ""}`} {...NO_PRESS_DELAY} onPress={() => { setBrowsing(vendor); setRevealed(MODEL_BATCH); setOpenFolds({}); }}
             style={({ pressed }: { pressed: boolean }) => ({ minWidth: 56, maxWidth: 76, minHeight: tall ? 48 : 44, alignItems: "center", justifyContent: "center", gap: 3, paddingHorizontal: 6, borderRadius: 8,
               borderWidth: selected ? 2 : 1, borderColor: selected ? colors.foreground : colors.border, ...pressFeedback(colors, pressed, selected) })}>
             <VendorMark vendor={vendor} colors={colors} size={20} />
@@ -258,7 +308,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
       </View>
     </ScrollView>
     {/* The search names the vendor being browsed, so the list below reads as browsing, not as the choice above. */}
-    <TextInput testID="kontor-model-search" accessibilityLabel={shownVendor ? `Search ${vendorName(shownVendor)} models` : "Search models"} placeholder={shownVendor ? `Search ${vendorName(shownVendor)} models…` : "Search models…"} value={query} onChangeText={(next: string) => { setQuery(next); setRevealed(MODEL_BATCH); }} maxLength={200}
+    <TextInput testID="kontor-model-search" accessibilityLabel={shownVendor ? `Search ${vendorName(shownVendor)} models` : "Search models"} placeholder={shownVendor ? `Search ${vendorName(shownVendor)} models…` : "Search models…"} value={query} onChangeText={(next: string) => { setQuery(next); setRevealed(MODEL_BATCH); setOpenFolds({}); }} maxLength={200}
       placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 13, minHeight: tall ? 44 : 34, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }} />
     {/* The list has no scroller of its own: it shows whole rows, and more adds the next batch below them, so the
         settings after it stay in reach on the picker's one scroll. */}
@@ -278,20 +328,15 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
         </Pressable> : null}
         {shown.length ? shown.map((group) => <View key={group.provider.id} style={{ gap: ROW_GAP }}>
           <Text style={{ ...muted, fontWeight: "600" }}>{group.provider.label}</Text>
-          {group.rows.map((row) => {
-            const checked = group.provider.id === pick?.provider && row.model.id === pick.model;
-            return <Pressable key={row.model.id} testID={`kontor-model-row-${group.provider.id}/${row.model.id}`} accessibilityRole="radio" aria-checked={checked} accessibilityState={{ checked }}
-              accessibilityLabel={`${row.model.label}, ${row.model.id}, ${group.route}${row.isCodex ? ", Codex default" : ""}`} {...NO_PRESS_DELAY} {...(Platform.OS === "web" ? spaceActivates(() => choose(group.provider, row.model)) : {})} onPress={() => choose(group.provider, row.model)}
-              style={({ pressed }: { pressed: boolean }) => ({ minHeight: rowHeight, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 8, borderRadius: 6, ...pressFeedback(colors, pressed, checked) })}>
-              <VendorMark vendor={modelVendor(row.model.id)} colors={colors} size={20} />
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{row.model.label}</Text>
-                <Text numberOfLines={1} style={muted}>{group.route}{row.isCodex ? " · Codex default" : ""}</Text>
-              </View>
-              <Text style={{ color: colors.foreground, fontSize: 11, paddingHorizontal: 6, paddingVertical: 2, borderWidth: 1, borderColor: colors.border, borderRadius: 4 }}>{row.alias}</Text>
-              <Icon name={checked ? "CircleCheck" : "Circle"} size={18} color={checked ? readableInk(colors.accent, colors) : colors.foregroundMuted} />
-            </Pressable>;
-          })}
+          {group.visible.map((row) => renderRow(group, row))}
+          {group.folded.length ? <Pressable testID={`kontor-model-fold-${group.provider.id}`} accessibilityRole="button" aria-expanded={group.foldOpen}
+            accessibilityState={{ expanded: group.foldOpen }} accessibilityLabel={`${group.provider.label}: All models (${group.folded.length})`} {...NO_PRESS_DELAY}
+            onPress={() => setOpenFolds((folds) => ({ ...folds, [group.provider.id]: !group.foldOpen }))}
+            style={({ pressed }: { pressed: boolean }) => ({ minHeight: rowHeight, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, borderRadius: 6, ...pressFeedback(colors, pressed, false) })}>
+            <Icon name={group.foldOpen ? "ChevronDown" : "ChevronRight"} size={16} color={colors.foregroundMuted} />
+            <Text style={{ ...muted, fontWeight: "600" }}>{`All models (${group.folded.length})`}</Text>
+          </Pressable> : null}
+          {group.foldOpen ? group.folded.map((row) => renderRow(group, row)) : null}
         </View>) : <Text style={muted}>{tokens.length && shownVendor ? `No ${vendorName(shownVendor)} model matches “${query.trim()}”.` : "No available provider lists a model."}</Text>}
       </View>
       {hidden ? <Pressable testID="kontor-model-more" accessibilityRole="button" accessibilityLabel={`Show ${Math.min(hidden, MODEL_BATCH)} more ${tokens.length ? "matching " : ""}models, ${hidden} not shown`}
