@@ -18,7 +18,7 @@ Every review identifies the desk and the configured merge behavior:
 | `blocking` | A real defect or risk that must be fixed before merge. | Yes |
 | `should fix` | A confirmed actionable problem owned by the reviewing side. | Yes, until resolved |
 | `question` | A real doubt, but you cannot show a failing case. Ask, do not claim. | No |
-| `pre-existing` | A problem that already exists on the base branch. | No, never |
+| `pre-existing` | An inherited problem the change neither worsens nor newly exposes. | No |
 | `nit` | A small style or taste point. Off by default; use only when asked. | No |
 
 ## Finding format
@@ -42,7 +42,9 @@ Rules:
 - For `blocking` or `should fix`, explain the user impact or violated contract
   in the problem/proof fields. A preference, speculative improvement or an
   extra test without a concrete uncovered behavior is not a confirmed defect.
-  Keep optional polish advisory; never relabel a proven defect to get a pass.
+  Keep optional wording in the review's advisory notes. Include it in an
+  existing correction batch when useful, without a separate correction or
+  re-review solely for polish. Never relabel a proven defect to get a pass.
 - Verify existing findings and link/reuse their IDs instead of posting
   duplicates. Do not omit an issue because another reviewer found it.
 - The deciding seat groups sightings of the same proven root cause before
@@ -95,6 +97,13 @@ the facts say `still_needed: flagged`, then correction/evidence links and all
 finding dispositions, unresolved actionable findings first. Questions and
 unchanged pre-existing issues do not block by themselves. If the change worsens
 or newly exposes an existing defect, review that effect as an in-scope finding.
+Keep desk preparation, inherited administrative work and external obligations
+separate from defect findings. If a required approval, check or decision is
+still missing, record it as pending acceptance evidence with its owner and
+resume condition. Consolidate reserved questions in one brief for the owner.
+Keep a proven in-scope finding open while its correction depends on a decision.
+Link each answer and record its applicable scope, head, base and criteria.
+Earlier approval does not cover revised scope by implication.
 
 ## The scheduled follow-up comments
 

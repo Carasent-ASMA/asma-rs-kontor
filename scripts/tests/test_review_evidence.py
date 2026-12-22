@@ -73,6 +73,30 @@ class PortableReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing review evidence"):
             self.rules.review_progress(self.entry, head, self.base)
 
+    def test_informational_findings_do_not_create_reviewable_corrections(self):
+        reviewed = self.commit("broken behavior")
+        evidence = self.rules.review_progress(self.entry, reviewed, self.base)
+        self.entry["review_budget"]["rounds"].append(
+            dict(id="initial", head=reviewed, base=self.base, progress=evidence))
+        self.rules.record_findings(self.entry, [
+            dict(problem="broken behavior", file="value", label="blocking"),
+            dict(problem="unchanged admin duty", file="admin", label="pre-existing"),
+            dict(problem="pending owner choice", file="decision", label="question"),
+        ], reviewed, confirmed=True)
+
+        admin_change = self.commit("admin edit", "admin")
+        decision_change = self.commit("decision note", "decision")
+        for head in (admin_change, decision_change):
+            with self.assertRaisesRegex(ValueError, "relevant to the open findings"):
+                self.rules.review_progress(self.entry, head, self.base)
+
+        correction = self.commit("fixed behavior")
+        self.assertEqual(self.rules.review_progress(self.entry, correction, self.base)["basis"],
+                         "changed work")
+        self.entry["feedback_awaiting"] = {"ids": ["new-failure-evidence"]}
+        self.assertEqual(self.rules.review_progress(self.entry, admin_change, self.base)["basis"],
+                         "new feedback")
+
     def test_repeated_finding_requires_new_evidence_and_preserves_author_edits(self):
         head = self.commit("repair", "file[0]")
         finding = dict(problem="rounding", file="file[0]", label="blocking",

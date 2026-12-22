@@ -20,6 +20,15 @@ must identify a required behavior the existing evidence does not establish,
 not a coverage target or every imaginable variation. Reuse valid proof; ask
 for more only where a change or a specific gap makes it necessary.
 
+For a documentation-only Medium PR, normally consolidate findings in one
+complete review and independently recheck the correction batch once. Verify
+changed dependency chains, routes, links, published locations and other
+affected contracts. Reuse unaffected proof where the desk confirms delta
+eligibility. Another blocking finding needs evidence of new or uncured
+material impact at the current revision. Keep mandatory tests, approvals and
+acceptance evidence pending when missing. Meet the recorded review coverage
+when delta reuse is ineligible.
+
 Missing permissions, dependencies, room preparation or publication metadata
 are desk delivery gaps. Report their owner and next action separately from PR
 defects. They may leave acceptance pending, but do not invent an author finding
