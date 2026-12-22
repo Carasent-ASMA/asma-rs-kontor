@@ -385,7 +385,7 @@ describe("SessionDirectory", () => {
     vi.useRealTimers();
   });
 
-  it("applies the bootstrap page provisionally and keeps the inventory count unknown until the walk completes", async () => {
+  it("shows the walk's first page provisionally and keeps the inventory count unknown until the walk completes", async () => {
     const rows = Array.from({ length: 60 }, (_, index) => entry(`bootstrap-${index}`));
     const fake = fakeDirectory([rows.slice(0, 40), rows.slice(40)]);
     const held = fake.holdNextPage();
@@ -395,7 +395,6 @@ describe("SessionDirectory", () => {
     const directory = new SessionDirectory({
       client: () => fake.client,
       includeArchived: false,
-      bootstrapLimit: 25,
       onChange: (state) => {
         latest = state;
         states.push(state);
@@ -413,7 +412,7 @@ describe("SessionDirectory", () => {
     await starting;
 
     const provisional = states.find(
-      (state) => state.entries.length === 25 && state.lastUpdatedAt === null,
+      (state) => state.entries.length === 40 && state.lastUpdatedAt === null,
     );
     expect(provisional).toMatchObject({
       status: "loading",
@@ -423,7 +422,7 @@ describe("SessionDirectory", () => {
       inventoryComplete: false,
     });
     expect(new Set(provisional!.entries.map((item) => item.id))).toEqual(
-      new Set(rows.slice(0, 25).map((item) => item.agent.id)),
+      new Set(rows.slice(0, 40).map((item) => item.agent.id)),
     );
 
     held.release();
@@ -488,6 +487,25 @@ describe("SessionDirectory", () => {
     expect(latest.entries.map((item) => item.id)).toEqual(["agent-a"]);
     expect(vi.getTimerCount()).toBe(0);
 
+    await directory.dispose();
+  });
+
+  it("shows a retry's first page as loading, without the failure of the attempt before it", async () => {
+    vi.useFakeTimers();
+    const fake = fakeDirectory([[entry("agent-a")], [entry("agent-b")]]);
+    fake.failAlways();
+    const states: DirectoryState[] = [];
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: false, retryDelayMs: 100, onChange: (state) => { states.push(state); } });
+    await directory.start();
+    expect(states.at(-1)).toMatchObject({ status: "error", error: "daemon unavailable", entries: [] });
+
+    fake.recover();
+    await vi.advanceTimersByTimeAsync(150);
+    const firstPage = states.filter((state) => state.entries.length === 1);
+    expect(firstPage.length).toBeGreaterThan(0);
+    for (const state of firstPage) expect(state).toMatchObject({ status: "loading", error: null, live: false, inventoryComplete: false, lastUpdatedAt: null });
+    expect(states.at(-1)).toMatchObject({ status: "ready", inventoryComplete: true });
+    expect(states.at(-1)!.entries).toHaveLength(2);
     await directory.dispose();
   });
 

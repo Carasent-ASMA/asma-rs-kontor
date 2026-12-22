@@ -27,8 +27,8 @@ type RegisteredPill = {
  * The host owns the pill's styling, spacing, touch target, ordering and the
  * popover or bottom sheet; this module supplies the icon, label and body.
  *
- * Pills follow the host's one shared session directory. The first bootstrap
- * page registers them at the first round-trip; only a complete inventory walk
+ * Pills follow the host's one shared session directory. The first page of a
+ * new list registers them already; only a complete inventory walk
  * may remove a pill it no longer lists. All registrations are removed on
  * cleanup, and a late state after cleanup registers nothing.
  */

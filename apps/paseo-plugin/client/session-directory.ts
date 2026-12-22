@@ -213,8 +213,6 @@ export interface SessionDirectoryOptions {
   readonly client: () => DirectoryClient;
   readonly includeArchived: boolean;
   readonly onChange: (state: DirectoryState) => void;
-  /** Rows of the first subscription page shown while a cold directory walks; default 1 keeps the minimal page. */
-  readonly bootstrapLimit?: number;
   /** Delay before retrying a directory that has never completed a walk; default 500 ms. */
   readonly retryDelayMs?: number;
   /** Maximum exponential retry delay; default 30 s. */
@@ -513,12 +511,14 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 /**
  * Reads every page of the native agent directory. The loop never stops on a
  * visible page count and rejects a repeated or malformed cursor instead of
- * returning a silently partial inventory.
+ * returning a silently partial inventory. `onFirstPage` gets the first page's
+ * rows while more are still to be read.
  */
 export async function collectDirectory(
   client: DirectoryClient,
   includeArchived: boolean,
   signal?: AbortSignal,
+  onFirstPage?: (entries: readonly DirectoryEntry[]) => void,
 ): Promise<CollectedDirectory> {
   const entries = new Map<string, DirectoryEntry>();
   const seenCursors = new Set<string>();
@@ -566,6 +566,7 @@ export async function collectDirectory(
     }
     seenCursors.add(nextCursor);
     cursor = nextCursor;
+    if (pages === 1) onFirstPage?.([...entries.values()]);
   }
 }
 
@@ -634,10 +635,6 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
   let pendingOverflow = false;
   let hostOnline = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
-  const bootstrapLimit = Math.min(
-    DIRECTORY_PAGE_LIMIT,
-    Math.max(1, Math.floor(options.bootstrapLimit ?? 1)),
-  );
   const initialRetryDelay = Math.max(
     0,
     options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
@@ -814,6 +811,16 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
         options.client(),
         includeArchived,
         controller.signal,
+        // The page is evidence, not a completed inventory: a cold directory shows it now, as "loading" (also after a
+        // failed attempt) and with lastUpdatedAt null, until the full walk finishes.
+        (firstPage) => {
+          if (runGeneration !== generation || runEpoch !== readEpoch || disposed) return;
+          if (entries.size > 0 || lastUpdatedAt !== null || firstPage.length === 0) return;
+          for (const entry of firstPage) entries.set(entry.id, entry);
+          status = "loading";
+          error = null;
+          emit();
+        },
       );
     } catch (refreshError) {
       if (runGeneration !== generation || runEpoch !== readEpoch || disposed) {
@@ -928,9 +935,6 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
       subscriptionId: string;
       subscription: OwnedSubscription<PaseoAgentListResult>;
     };
-    // Only a cold directory hydrates from a larger first page. Every later
-    // subscription keeps the minimal page; its rows come from the walk instead.
-    const hydrationLimit = entries.size === 0 ? bootstrapLimit : 1;
     const controller = new AbortController();
     subscriptionAbort = controller;
     try {
@@ -938,7 +942,8 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
         options.client().agents.list({
           filter: filterOptions(includeArchived),
           sort: AGENT_SORT,
-          page: { limit: hydrationLimit },
+          // The minimal page: every row comes from the walk.
+          page: { limit: 1 },
           subscribe: {},
           signal: controller.signal,
           timeout: DIRECTORY_REQUEST_TIMEOUT_MS,
@@ -979,22 +984,6 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
 
     subscription = result.subscription;
     subscriptionActive = true;
-    // The page is evidence, not a completed inventory: render it now, keep the
-    // status "loading" and lastUpdatedAt null until the full walk finishes.
-    if (
-      hydrationLimit > 1 &&
-      result.entries.length > 0 &&
-      entries.size === 0 &&
-      lastUpdatedAt === null
-    ) {
-      for (const entry of result.entries) {
-        if (!includeArchived && (entry.agent.archivedAt ?? null) !== null) {
-          continue;
-        }
-        entries.set(entry.agent.id, toDirectoryEntry(entry));
-      }
-      emit();
-    }
     let snapshots = 0;
     try {
       unsubscribe = result.subscription.subscribe({

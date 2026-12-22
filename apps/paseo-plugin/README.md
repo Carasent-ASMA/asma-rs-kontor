@@ -994,6 +994,16 @@ reconcile any late workspace with the operator before trying another start.
   subscription's bootstrap page is one row, since the walk reads every row. A
   workspace and project read under 30 s old is reused with its own read time.
   Plugin cleanup releases the subscriptions.
+- **Light list pages.** A native session record also carries its whole provider
+  options and resume data, which can reach megabytes, and a phone cannot react to
+  touch while it decrypts them. Kontor therefore reads a server's list through
+  that server's own `sessions.page` call, which returns only the fields a row
+  shows. The call reads Paseo over a local connection that says it can show
+  sessions without a project, as the app does; Paseo leaves them out for the
+  plugin's own connection. Paseo still sends the live updates, and the whole list
+  of a server whose Kontor is missing, older than the call or without such a
+  connection. While a new list loads, its first page is shown as an incomplete
+  read.
 - **Metadata-first source reads.** One `sources.summaries` request on the
   existing 30-second source cadence returns the configured catalog, workstream
   registry, per-source status, revision, read and modification times, frontmatter

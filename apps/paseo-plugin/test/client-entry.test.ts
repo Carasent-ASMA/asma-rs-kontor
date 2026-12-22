@@ -48,6 +48,9 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({
 }));
 
 import { HostMonitorFooterItem } from "../client/host-monitor/footer";
+import type { DirectoryClient } from "../client/session-directory";
+import { sessionPageClient } from "../client/session-pages";
+import { readSessionPage } from "../shared/session-page";
 import contribute, {
   BACK_COMMAND_ID,
   HOST_MONITOR_FOOTER_ID,
@@ -223,6 +226,18 @@ describe("Kontor client entry", () => {
     const choose = (id: string) => { state.selection = id; for (const listener of [...listeners]) listener(); };
     return { client, state, choose, listeners };
   }
+
+  it("reads the session list through its own server's plugin calls until it is removed", async () => {
+    const none = () => () => undefined, page = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+    const rpc = vi.fn(async (contract: { name: string }, _input: unknown) => contract.name === "sessions.page" ? page : "host-a");
+    const native = { agents: { list: vi.fn(async () => "native") } } as unknown as DirectoryClient;
+    const cleanup = contribute({ rpc, addScreen: none, addSidebarHeaderItem: none, addSlashCommand: none, addSidebarView: none,
+      addSidebarFooterItem: none, addCommandCenterItem: none } as unknown as PluginClientContext);
+    expect(await sessionPageClient("host-a", native).agents.list({ page: { limit: 200 } })).toBe(page);
+    expect(rpc).toHaveBeenLastCalledWith(readSessionPage, { hostId: "host-a", includeArchived: false, limit: 200 });
+    cleanup();
+    expect(await sessionPageClient("host-a", native).agents.list({ page: { limit: 200 } })).toBe("native");
+  });
 
   it("registers the sidebar view under its own id as well as the older ones, and removes all on cleanup", () => {
     const { client, state, listeners } = sidebarClient("default");

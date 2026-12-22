@@ -6,6 +6,7 @@ import {
   SessionDirectory,
   type DirectoryState,
 } from "./session-directory";
+import { sessionPageClient } from "./session-pages";
 
 export type HostStatus = PluginHostSummary["status"];
 
@@ -40,8 +41,6 @@ type DirectoryBinding = {
   readonly listener: DirectoryListener;
   record: RetainedDirectory | null;
 };
-
-export const BOOTSTRAP_LIMIT = 25;
 
 /**
  * One live directory per host, kept across screen remounts. Opening a session
@@ -139,9 +138,8 @@ function retain(hostId: string, includeArchived: boolean, claimOwner = true): Re
     connection: null,
     connectionToken: 0,
     directory: new SessionDirectory({
-      client: () => getPaseoClient(hostId),
+      client: () => sessionPageClient(hostId, getPaseoClient(hostId)),
       includeArchived,
-      bootstrapLimit: BOOTSTRAP_LIMIT,
       onChange: (next) => {
         record.state = next;
         if (

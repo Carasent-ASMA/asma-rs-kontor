@@ -27,6 +27,9 @@ import { forgetWorkspaceDirectories, useWorkspaceDirectory } from "../client/use
 import type { AgentDirectoryPage, DirectoryState } from "../client/session-directory";
 import { sessionEntry } from "./session-fixtures";
 import { startSwitchCounts } from "../client/session-state-shortcuts";
+import { joinInstallations } from "../client/installations";
+import { sessionPageEntry } from "../server/session-page";
+import type { SessionPageInput } from "../shared/session-page";
 
 type Observer = {
   snapshot: (snapshot: unknown) => void;
@@ -44,12 +47,12 @@ const sessions = (count: number) => Array.from({ length: count }, (_, index) => 
 /** A fictional host: offset cursors over `rows`, one owned subscription per subscribe call. */
 function fakeHost(hostId: string, rows: AgentDirectoryPage[]) {
   const host = {
-    rows, calls: [] as PaseoAgentListOptions[], observers: [] as Observer[], released: 0, gate: null as Promise<void> | null, subscribeGate: null as Promise<void> | null,
+    rows, calls: [] as PaseoAgentListOptions[], observers: [] as Observer[], released: 0, gate: null as Promise<void> | null, gateFrom: 0, subscribeGate: null as Promise<void> | null,
     workspaces: vi.fn(async () => ({ entries: [{ id: `${hostId}-wks` }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } })),
     projects: vi.fn(async () => ({ projects: [{ projectId: `${hostId}-prj` }] })),
     get subscribes() { return host.calls.filter((call) => call.subscribe); },
     get walks() { return host.calls.filter((call) => !call.subscribe); },
-    holdWalk() { let release!: () => void; host.gate = new Promise((resolve) => { release = resolve; }); return () => { host.gate = null; release(); }; },
+    holdWalk(from = 0) { host.gateFrom = from; let release!: () => void; host.gate = new Promise((resolve) => { release = resolve; }); return () => { host.gate = null; release(); }; },
     holdSubscribe() { let release!: () => void; host.subscribeGate = new Promise((resolve) => { release = resolve; }); return () => { host.subscribeGate = null; release(); }; },
   };
   const list = async (options: PaseoAgentListOptions = {}) => {
@@ -58,7 +61,7 @@ function fakeHost(hostId: string, rows: AgentDirectoryPage[]) {
     const start = Number(options.page?.cursor ?? 0), end = start + (options.page?.limit ?? 200);
     const result = { requestId: "fixture", entries: visible.slice(start, end),
       pageInfo: { hasMore: end < visible.length, nextCursor: end < visible.length ? String(end) : null, prevCursor: null } };
-    if (!options.subscribe) { if (host.gate) await host.gate; return result; }
+    if (!options.subscribe) { if (host.gate && start >= host.gateFrom) await host.gate; return result; }
     if (host.subscribeGate) await host.subscribeGate;
     const snapshot = { ...result, subscriptionId: `sub-${host.calls.length}` } as PaseoAgentListResult & { subscriptionId: string };
     return { ...snapshot, subscription: {
@@ -177,7 +180,7 @@ describe("returning to Kontor reuses the host's live session directory", () => {
     kontor(); await settle();
     expect(kontor().state).toMatchObject({ status: "ready", live: true, inventoryComplete: true });
     expect(kontor().state.entries).toHaveLength(450);
-    expect(host.subscribes.map((call) => call.page)).toEqual([{ limit: 25 }]);
+    expect(host.subscribes.map((call) => call.page)).toEqual([{ limit: 1 }]);
     expect(host.walks.map((call) => call.page)).toEqual([
       { limit: 200 },
       { limit: 200 },
@@ -316,9 +319,9 @@ describe("returning to Kontor reuses the host's live session directory", () => {
     expect(host.walks).toHaveLength(4);
   });
 
-  it("renders the 25-row bootstrap as an incomplete read while the remaining pages load", async () => {
+  it("renders the walk's first page as an incomplete read while the remaining pages load", async () => {
     const host = fakeHost("host-a", sessions(450));
-    const release = host.holdWalk();
+    const release = host.holdWalk(200);
 
     kontor();
     await settle();
@@ -330,15 +333,33 @@ describe("returning to Kontor reuses the host's live session directory", () => {
       lastUpdatedAt: null,
       inventoryComplete: false,
     });
-    expect(provisional.state.entries).toHaveLength(25);
-    expect(host.subscribes.map((call) => call.page)).toEqual([{ limit: 25 }]);
-    expect(host.walks).toHaveLength(2);
+    expect(provisional.state.entries).toHaveLength(200);
+    expect(host.subscribes.map((call) => call.page)).toEqual([{ limit: 1 }]);
 
     release();
     await settle();
     expect(kontor().state).toMatchObject({ status: "ready", live: true, inventoryComplete: true });
     expect(kontor().state.entries).toHaveLength(450);
     expect(host.subscribes).toHaveLength(1);
+  });
+
+  it("reads every page through this server's own Kontor and only the live updates from Paseo", async () => {
+    const host = fakeHost("host-a", sessions(450));
+    const read = vi.fn(async ({ limit, cursor }: SessionPageInput) => {
+      const start = Number(cursor ?? 0), end = start + limit, more = end < host.rows.length;
+      return { entries: host.rows.slice(start, end).map(sessionPageEntry), pageInfo: { hasMore: more, nextCursor: more ? String(end) : null } };
+    });
+    const leave = joinInstallations("host-a", { show() {}, hide() {}, open() {}, readPage: read });
+    try {
+      kontor(); await settle();
+      expect(kontor().state).toMatchObject({ status: "ready", live: true, inventoryComplete: true });
+      expect(kontor().state.entries).toHaveLength(450);
+      expect(read).toHaveBeenLastCalledWith({ hostId: "host-a", includeArchived: false, limit: 200, cursor: "400" });
+      expect(host.walks).toEqual([]);
+      expect(host.subscribes.map((call) => call.page)).toEqual([{ limit: 1 }]);
+      host.observers.at(-1)!.update({ type: "agent_update", payload: { kind: "upsert", ...agent("s-1", null, "Renamed live") } as PaseoAgentUpdate });
+      expect(kontor().state.entries.find((entry) => entry.id === "s-1")?.title).toBe("Renamed live");
+    } finally { leave(); }
   });
 
   it("shows native updates that arrived while Kontor was closed", async () => {
