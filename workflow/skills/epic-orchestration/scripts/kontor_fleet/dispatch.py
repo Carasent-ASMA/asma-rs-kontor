@@ -463,6 +463,24 @@ def _vacant(
     return candidate
 
 
+def _parent_input(row, owner):
+    """Read Paseo's structured delivery, never the rendered tool text."""
+    message = direct._mapping(row.get("agentMessage"))
+    sender = direct._mapping(message.get("sender"))
+    match = re.fullmatch(
+        r"paseo-agent-message:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})",
+        guidance._text(row.get("callId")),
+    )
+    require(
+        match and row.get("type") == "tool_call" and row.get("name") == "agent_message"
+        and row.get("status") == "completed" and row.get("error") is None
+        and message.get("event") == "message" and sender.get("id") == owner
+        and sender.get("serverId") is None,
+        "Unconfirmed parent delivery.",
+    )
+    return dict(type="parent_input", messageId=match[1], text=guidance._text(message.get("text")))
+
+
 def _inspect(
     place: dict, attempt: dict, labels: dict, title: str, owner: str | None
 ) -> tuple[dict, list[dict]]:
@@ -526,6 +544,22 @@ def _inspect(
     info["full_log_page"] = len(timeline["items"]) == 1000
     rows = [direct._mapping(row) for row in timeline["items"]]
     rows = [row for row in rows if row.get("type") != "reasoning"]
+    require(all(r.get("type") != "parent_input" for r in rows), "Unexpected input type.")
+    # Only a prospective watched placement can reserve a parent delivery.
+    # Never infer a new reservation while reconciling work already sent.
+    if (attempt.get("parent_probe") and "ready_id" not in attempt
+            and "parent_input" not in attempt and rows and reply.peer(rows[0])):
+        attempt["parent_input"] = dict(owner=owner, id=str(uuid.uuid4()))
+    if parent := attempt.get("parent_input"):
+        require(owner and owner == parent["owner"] and not reuse, "Parent changed.")
+        rows = [_parent_input(r, owner) if reply.peer(r) else r for r in rows]
+        require(
+            rows and rows[0]["type"] == "parent_input"
+            and (len(rows) < 3 or (
+                rows[2]["type"] == "parent_input" and rows[2]["messageId"] == parent["id"]
+            )),
+            "Unexpected parent delivery.",
+        )
     if reuse:
         rows = _interval(rows, reuse["anchor"])
     if "unissued" in attempt:
@@ -547,19 +581,19 @@ def _probe(info: dict, rows: list[dict], check: str) -> str:
     """Only an exact failed, work-free readiness exchange may exclude an account."""
     require(
         len(rows) == 2
-        and rows[0].get("type") == "user_message"
+        and rows[0].get("type") in reply.INPUT_TYPES
         and rows[0].get("text") == check
         and guidance._text(rows[0].get("messageId"))
         and rows[1].get("type") == "assistant_message",
         "Placement is not settled.",
     )
-    reply = guidance._text(rows[1].get("text")).strip()
-    if info.get("Status") == "idle" and reply == "READY":
+    answer = guidance._text(rows[1].get("text")).strip()
+    if info.get("Status") == "idle" and answer == "READY":
         return "ready"
     if info.get("Status") == "error" and re.fullmatch(
         r"\[System Error\] (Insufficient Balance|Quota exceeded|Rate limit exceeded)"
         r"(?: \(request_id: [A-Za-z0-9_-]+\))?",
-        reply,
+        answer,
         re.IGNORECASE,
     ):
         return "capacity"
@@ -630,7 +664,7 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
         item = rows[index]
         identity = item.get("messageId")
         if (
-            item.get("type") != "user_message"
+            item.get("type") not in reply.INPUT_TYPES
             or not isinstance(identity, str)
             or not identity.strip()
             or identity in seen
@@ -645,7 +679,7 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
             # idle. Never let that mask a conflicting CLI read, even if the
             # next page again ends with the expected input.
             if record is resumes[-1] and any(
-                row.get("type") in ("user_message", "provider_switch") for row in rows[index + 1 :]
+                row.get("type") in (*reply.INPUT_TYPES, "provider_switch") for row in rows[index + 1 :]
             ):
                 receipt.update(status="later_input")
                 return None
@@ -706,7 +740,7 @@ def _correlate(state, rows, receipt, place, title, accept, *, running):
             receipt.update(state)
         seen.add(identity)
         cursor = index + 1
-    if any(row.get("type") == "user_message" for row in rows[cursor:]):
+    if any(row.get("type") in reply.INPUT_TYPES for row in rows[cursor:]):
         receipt.update(status="later_input")
         return None
     return rows[cursor:]
@@ -973,7 +1007,7 @@ def _supervise(
             and receipt["status"] in ("accepted", "interrupted", "reply_candidate")
         ):
             offset = next(
-                i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message"
+                i for i in reversed(range(len(rows))) if rows[i]["type"] in reply.INPUT_TYPES
             )
             if any(
                 row.get("type") == "plugin" and row.get("pluginId") == "zerosub"
@@ -1131,7 +1165,7 @@ def _supervise(
             or _remaining(place, attempt) <= 0
         ):
             return receipt
-        offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] == "user_message")
+        offset = next(i for i in reversed(range(len(rows))) if rows[i]["type"] in reply.INPUT_TYPES)
         reason = continuation.trigger(
             fields,
             info["Status"],
@@ -1375,7 +1409,7 @@ def _supervise(
 def _observe(state, info, rows, check, place, title, accept) -> dict:
     """Accepted is not completed. Never infer non-delivery from a missing callback."""
     attempt = state["attempts"][-1]
-    sends = [item for item in rows if item.get("type") == "user_message"]
+    sends = [item for item in rows if item.get("type") in reply.INPUT_TYPES]
     receipt = {**state, "status": "uncertain"}
     if (
         len(sends) >= 2
@@ -1865,6 +1899,11 @@ def _dispatch(
     ):
         state["watch_rechecks"] = True
         scope_fields.append("kontor/watch-rechecks@1")
+    if state.get("parent_delivery") or (
+        not state["revision"] and watch and owner and not state.get("review_required")
+    ):
+        state["parent_delivery"] = True
+        scope_fields.append("kontor/parent-delivery@1")
     # Only new watched ordinary assignments may offer their settled seat.
     # Bind placement and delegation independently of the next goal's prompt.
     if "seat_scope" in state or (
@@ -2209,6 +2248,8 @@ def _dispatch(
         )
         if placing:
             attempt = dict(pin, nonce=os.urandom(16).hex())
+            if state.get("parent_delivery"):
+                attempt["parent_probe"] = True
             if seat:
                 reuse = _reuse(project, state, seat, pin)
                 attempt.update(reuse=reuse, agent_id=reuse["agent_id"])
@@ -2380,7 +2421,10 @@ def _dispatch(
 
         try:
             try:
-                if bind_review is not None:
+                if bind_review is not None or "parent_input" in attempt:
+                    if "parent_input" in attempt:
+                        require(enrolled and owner and watch and bind_review is None,
+                                "Parent work requires the original watch.")
                     result = reply.send(
                         state, attempt, place, title, rows[-1], guide["prompt"], release
                     )
@@ -2388,8 +2432,8 @@ def _dispatch(
                     # Lost replies and process exits remain reserved.
                     if result == {"withheld": True}:
                         issued = False
-                        raise DispatchError("Review no longer ready.")
-                    if "send_response_sha256" in result:
+                        raise DispatchError("Seat no longer ready.")
+                    if bind_review is not None and "send_response_sha256" in result:
                         state["review_send_sha256"] = guidance._sha(result["send_response_sha256"])
                         _save(project, goal, state, "sending")
                 elif "reuse" in attempt:

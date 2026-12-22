@@ -12,6 +12,8 @@ from pathlib import Path
 
 from . import continuation, guidance
 
+INPUT_TYPES = ("user_message", "parent_input")
+
 
 def peer(item: dict) -> bool:
     """Paseo can represent a new peer input as a completed tool, even on the same turn."""
@@ -46,7 +48,7 @@ def wait(state, attempt, labels, rows, seconds, place=None, title=None, *, reche
         active = previous[-1] if previous else attempt
         transport = active.get("resume") or active.get("switch") or {}
         expected = _id(active.get("accepted_id", transport.get("id")))
-        user = next(row for row in reversed(rows) if row.get("type") == "user_message")
+        user = next(row for row in reversed(rows) if row.get("type") in INPUT_TYPES)
         if user.get("messageId") != expected or _digest(user["text"]) != active["prompt_hash"]:
             return None
         switching = bool(active.get("switch"))
@@ -165,7 +167,7 @@ class _ReviewResult:
 
 def _rechecked_tools(rows, cwd):
     """Bind a repaired shell failure to a distinct later pass in this turn."""
-    start = max(i for i, row in enumerate(rows) if row["type"] == "user_message")
+    start = max(i for i, row in enumerate(rows) if row["type"] in INPUT_TYPES)
     calls = [row for row in rows[start + 1 :] if row["type"] == "tool_call"]
     if not any(row.get("status") == "failed" for row in calls):
         return None
@@ -264,7 +266,7 @@ def proof(
         inputs = [
             [_id(r["messageId"]), _digest(r["text"])]
             for r in rows
-            if r.get("type") == "user_message"
+            if r.get("type") in INPUT_TYPES
         ]
         last_hash = _digest(guidance._text(rows[-1]["text"]))
         last_id = _id(rows[-1].get("messageId"))
@@ -601,12 +603,13 @@ def send(state, attempt, place, title, ready, prompt, release):
     expiry = datetime.strptime(attempt["send_expiry"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
     )
+    parent = attempt.get("parent_input")
     operation = dict(
-        step="review",
+        step="resume" if parent else "review",
         cwd=place["cwd"],
         workspace=place["workspace_id"],
         title=title,
-        messageId=_id(state["review_input"]),
+        messageId=_id(parent["id"] if parent else state["review_input"]),
         text=prompt,
         source={k: attempt[k] for k in ("provider", "model", "mode", "effort")},
         session=guidance._sha(state["recovery"]["session"]),
@@ -614,11 +617,12 @@ def send(state, attempt, place, title, ready, prompt, release):
         priorInput=attempt["ready_id"],
         error=None,
         last=_digest(ready["text"]),
-        reviewerSession=state["review_binding"]["session_id"],
         expiry=int(expiry.timestamp() * 1000),
     )
+    if not parent:
+        operation["reviewerSession"] = state["review_binding"]["session_id"]
     if _digest(prompt) != attempt["prompt_hash"]:
-        raise ValueError("Changed formal review input.")
+        raise ValueError("Changed assignment input.")
     result = continuation._native(attempt, operation, reserve=lambda: release)
     return result
 
