@@ -30,7 +30,7 @@ const USAGE = `usage: install.mjs --config-dir DIR --paseo-project ID... [--revi
   --paseo-home     the Paseo home to install into (default $PASEO_HOME or ~/.paseo)
   --paseo-command  the Paseo CLI (default paseo; on Windows the installed desktop Paseo.exe)`;
 
-export async function main(argv, env = process.env) {
+export async function main(argv, env = process.env, platform = process.platform) {
   let values;
   try {
     ({ values } = parseArgs({ args: argv, strict: true, options: {
@@ -49,8 +49,10 @@ export async function main(argv, env = process.env) {
   try { plan = await prompts.planSetup(root, defaults.DEFAULT_SESSION_PROMPTS_YAML, input, defaults.PREVIOUS_DEFAULT_REVISIONS); }
   catch (error) { return failed("plan", error, prompts, "Nothing was installed or changed."); }
   const { text: _text, ...planned } = plan;
-  const command = values["paseo-command"] ?? defaultPaseoCommand(env), pluginDir = resolve(here, "..");
-  const paseo = async (args) => parseAnswer((await promisify(execFile)(command, [...args, "--json", "--home", paseoHome], { timeout: 300_000, maxBuffer: 4 << 20 })).stdout);
+  const command = values["paseo-command"] ?? defaultPaseoCommand(env, platform), pluginDir = resolve(here, "..");
+  // An inherited ELECTRON_RUN_AS_NODE would make the desktop executable run `plugin` as a script instead of the CLI.
+  const options = { timeout: 300_000, maxBuffer: 4 << 20, env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined } };
+  const paseo = async (args) => parseAnswer((await promisify(execFile)(command, [...args, "--json", "--home", paseoHome], options)).stdout);
   let configured;
   try {
     const listed = await paseo(["plugin", "ls"]);

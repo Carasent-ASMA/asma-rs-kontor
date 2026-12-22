@@ -105,7 +105,8 @@ when both are set.
 The plugin installer (`install.mjs`), `session-prompts.mjs` and selected
 config-folder/session-prompt loading are supported natively on Windows with
 Node, without WSL2 or `kontord`. Run the installer and prompt commands with
-Node on Windows, using an absolute Windows path for the selected config folder:
+Node 24 or newer on Windows, using an absolute Windows path for the selected
+config folder:
 
 ```powershell
 node "<checkout>\apps\paseo-plugin\scripts\install.mjs" --config-dir "<absolute config folder>" --paseo-project <paseo project id>

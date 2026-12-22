@@ -77,9 +77,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prompts instead of refusing every file as changed while it was being read.
   This is tested in simulation, not yet on a live Windows host. `kontord` and
   the `kontor` CLI run on Windows through WSL2 (ASMA-9723).
-- On Windows, a new chat gets its suggested name. The plugin now runs Paseo's
-  commands through the desktop `Paseo.exe` instead of the `paseo` script, which
-  it could not start (ASMA-9723).
+- On Windows, a new chat gets its suggested name, and Kontor can stop a source
+  session and rename an archived one. The plugin now runs Paseo's commands
+  through the desktop `Paseo.exe` instead of the `paseo` script, which it could
+  not start (ASMA-9723).
 - On Windows, `install.mjs` finds the desktop `Paseo.exe` by itself and reads
   its answer after the startup line it prints, instead of stopping with
   `spawn paseo ENOENT` or a JSON error (ASMA-9723).
