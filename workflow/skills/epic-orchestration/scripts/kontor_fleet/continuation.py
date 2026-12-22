@@ -526,7 +526,7 @@ try {
           i.status!=="completed" || i.error!=null || m?.event!=="message" ||
           m.sender?.id!==parent.owner || m.sender.serverId!=null ||
           typeof m.text!=="string" || !m.text.trim()) throw Error();
-      return {...e,item:{type:"parent_input",messageId:match[1],text:m.text}};
+      return {...e,item:{type:"parent_input",messageId:match[1],text:m.text} };
     });
     const [probe,work]=entries.filter(isInput);
     if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
