@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, win32 } from "node:path";
 
 export const DEFAULT_MCP_COMMAND = "kontor-mcp";
 export const DEFAULT_CLI_COMMAND = "kontor";
@@ -90,6 +90,14 @@ function listenHost(paseoHome: string): string | null {
   return `${host === "0.0.0.0" || host === "[::ffff:0:0]" ? "127.0.0.1" : host === "[::]" ? "[::1]" : host}:${port}`;
 }
 
+/**
+ * On Windows `paseo` is only a `.cmd`/`.ps1` shim, which a shell-free `execFile` cannot start. The desktop app's own
+ * `Paseo.exe` runs this plugin and accepts the same public CLI arguments, so it is the default there.
+ */
+function defaultPaseoCommand({ platform, execPath }: Pick<NodeJS.Process, "platform" | "execPath">): string {
+  return platform === "win32" && win32.basename(execPath).toLowerCase() === "paseo.exe" ? execPath : "paseo";
+}
+
 function positiveInteger(value: string | undefined, fallback: number): number {
   if (!value) {
     return fallback;
@@ -105,7 +113,10 @@ function positiveInteger(value: string | undefined, fallback: number): number {
  * `observer`: the plugin floor adds a read surface for seat context, never a
  * `kontord` write credential.
  */
-export function readConfig(env: NodeJS.ProcessEnv = process.env): KontorPluginConfig {
+export function readConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  host: Pick<NodeJS.Process, "platform" | "execPath"> = process,
+): KontorPluginConfig {
   const home = homeOf(env);
   const paseoHome = env.PASEO_HOME?.trim();
   const stateRoot =
@@ -117,7 +128,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): KontorPluginCo
     stateRoot,
     mcpCommand: env.KONTOR_PLUGIN_MCP_COMMAND?.trim() || DEFAULT_MCP_COMMAND,
     cliCommand: env.KONTOR_PLUGIN_CLI_COMMAND?.trim() || DEFAULT_CLI_COMMAND,
-    paseoCommand: env.KONTOR_PLUGIN_PASEO_COMMAND?.trim() || "paseo",
+    paseoCommand: env.KONTOR_PLUGIN_PASEO_COMMAND?.trim() || defaultPaseoCommand(host),
     paseoHome: configuredPaseoHome,
     paseoHost: env.KONTOR_PLUGIN_PASEO_HOST?.trim() || listenHost(configuredPaseoHome || join(home, ".paseo")),
     mcpEnabled: env.KONTOR_PLUGIN_MCP !== "off",

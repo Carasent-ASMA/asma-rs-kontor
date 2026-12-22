@@ -56,6 +56,17 @@ describe("readConfig", () => {
     expect(config.labelReadTimeoutMs).toBe(250);
   });
 
+  it("defaults to the desktop executable on Windows, where the paseo shim cannot be started without a shell", () => {
+    const exe = "C:\\Users\\test\\AppData\\Local\\Programs\\Paseo\\Paseo.exe";
+    const command = (platform: NodeJS.Platform, execPath: string, configured?: string) =>
+      readConfig({ HOME: "/Users/test", KONTOR_PLUGIN_PASEO_COMMAND: configured }, { platform, execPath }).paseoCommand;
+    expect(command("win32", exe)).toBe(exe);
+    expect(command("win32", exe, "D:\\tools\\paseo.exe")).toBe("D:\\tools\\paseo.exe");
+    expect(command("win32", "C:\\Program Files\\nodejs\\node.exe")).toBe("paseo");
+    expect(command("darwin", "/Applications/Paseo.app/Contents/MacOS/Paseo")).toBe("paseo");
+    expect(command("linux", "/opt/Paseo/paseo.exe")).toBe("paseo");
+  });
+
   it("carries no credential setting", () => {
     const config = readConfig({ HOME: "/Users/test" });
     expect(Object.keys(config)).not.toContain("credentialTier");
