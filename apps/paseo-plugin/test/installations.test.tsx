@@ -10,7 +10,7 @@ const runtime = await vi.hoisted(async () => {
   const renderer = createRequire(resolve(process.env.RENDERER_PACKAGE_JSON ?? "../kontor-prototype/package.json"));
   const tools = createRequire(resolve(process.env.JSDOM_PACKAGE_JSON ?? "../console/package.json"));
   return { React: renderer("react"), createRoot: renderer("react-dom/client").createRoot, JSDOM: tools("jsdom").JSDOM,
-    hosts: [] as { serverId: string; label: string; status: string }[], listed: (_hostId: string) => {} };
+    hosts: [] as { serverId: string; label: string; status: string }[], listed: (_hostId: string) => {}, started: [] as string[] };
 });
 vi.mock("react", () => ({ ...runtime.React, default: runtime.React }));
 vi.mock("react/jsx-runtime", async () => ({ jsx: (type: never, { key, ...props }: Record<string, unknown>, id?: string) => runtime.React.createElement(type, { ...props, key: id ?? key }),
@@ -24,7 +24,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({ SidebarRow: ({ onPress }: { onPre
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null, useToast: () => ({ error() {}, show() {} }) }));
 vi.mock("../client/anchored-menu", () => ({ AnchoredMenu: () => null, MenuItem: () => null }));
 vi.mock("../client/control-help", () => ({ ControlHelpProvider: ({ children }: { children: ReactNode }) => children }));
-vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: { entries: [] } }), startHostDirectory() {}, disposeRetainedDirectories() {} }));
+vi.mock("../client/use-session-directory", () => ({ useSessionDirectory: () => ({ state: { entries: [] } }), startHostDirectory(hostId: string) { runtime.started.push(hostId); }, disposeRetainedDirectories() {} }));
 vi.mock("../client/use-workspace-directory", () => ({ forgetWorkspaceDirectories() {} }));
 vi.mock("../client/start-switch-sheet", () => ({ SWITCH_SHEET: "switch",
   useStartSwitch: ({ hostId, onOverview }: { hostId: string; onOverview(): void }) => {
@@ -81,7 +81,7 @@ async function install(serverId: string, answer: () => Promise<string> = async (
 }
 
 beforeEach(async () => {
-  paseo = []; frames = []; listed = []; runtime.listed = hostId => { listed.push(`${drawn()?.serverId}:${hostId}`); }; redraw = () => undefined;
+  paseo = []; frames = []; listed = []; runtime.started = []; runtime.listed = hostId => { listed.push(`${drawn()?.serverId}:${hostId}`); }; redraw = () => undefined;
   runtime.hosts = [{ serverId: "srv_a", label: "Mac", status: "online" }, { serverId: "srv_b", label: "Desktop", status: "online" }];
   dom = new runtime.JSDOM("<!doctype html><div id='root'></div>");
   vi.stubGlobal("window", dom.window); vi.stubGlobal("document", dom.window.document); vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -172,6 +172,12 @@ it("keeps listing from the first installation while a server has no Kontor or an
   expect([drawn()?.serverId, page()]).toEqual(["srv_a", expect.stringContaining("sessions of srv_b")]);
 });
 
+it("starts every server's own session list, though Paseo draws only one Kontor row", async () => {
+  await install("srv_a"); await install("srv_b"); await settle();
+  // Kontor's composer pills wait for this list; srv_b's row is never drawn here.
+  expect([...new Set(runtime.started)].sort()).toEqual(["srv_a", "srv_b"]);
+});
+
 it("never leaves the sidebar empty while the drawing installation has not learned its server, and asks again after a failure", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const answer = vi.fn<() => Promise<string>>().mockRejectedValueOnce(new Error("offline")).mockResolvedValue("srv_a");
@@ -190,6 +196,7 @@ it("a stopped Kontor neither asks again nor joins on a late answer", async () =>
   const a = await install("srv_a"), b = await install("srv_b", () => new Promise(resolve => { reply = resolve; })), c = await install("srv_c", failing), d = await install("srv_d", pending);
   await act(() => { b.stop(); c.stop(); d.stop(); reply("srv_b"); refuse(new Error("offline")); });
   await act(() => vi.advanceTimersByTimeAsync(60_000));
+  expect(runtime.started).not.toContain("srv_b");
   await act(() => a.select("srv_b"));
   expect([failing.mock.calls.length, pending.mock.calls.length, drawn()?.serverId]).toEqual([1, 1, "srv_a"]);
 });
