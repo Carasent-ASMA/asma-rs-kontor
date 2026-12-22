@@ -91,7 +91,7 @@ function listenHost(paseoHome: string): string | null {
 }
 
 /**
- * On Windows `paseo` is only a `.cmd`/`.ps1` shim, which a shell-free `execFile` cannot start. The desktop app's own
+ * On Windows `paseo` is only a `.cmd`/`.ps1` shim, which cannot be started without a shell. The desktop app's own
  * `Paseo.exe` runs this plugin and accepts the same public CLI arguments, so it is the default there.
  */
 function defaultPaseoCommand({ platform, execPath }: Pick<NodeJS.Process, "platform" | "execPath">): string {
