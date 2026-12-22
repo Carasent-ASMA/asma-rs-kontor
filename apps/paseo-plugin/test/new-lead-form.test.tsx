@@ -55,6 +55,7 @@ const text = (tree: Element[]) => tree.filter((node) => node.type === "Text").ma
 const byTestId = (tree: Element[], id: string) => tree.find((node) => node.props.testID === id);
 const byLabel = (tree: Element[], label: string) => tree.find((node) => node.props.accessibilityLabel === label);
 const press = (node: Element | undefined) => (node!.props.onPress as () => void)();
+const modelRows = (tree: Element[]) => tree.filter((node) => String(node.props.testID ?? "").startsWith("kontor-model-row-")).map((node) => String(node.props.testID).slice("kontor-model-row-".length));
 /** A Disclosure's own line, the button that opens it; the Disclosure element carries the same testID. */
 const opener = (tree: Element[], id: string) => tree.find((node) => node.props.testID === id && node.props.accessibilityRole === "button");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -441,6 +442,54 @@ describe("New lead form", () => {
 });
 
 describe("Model & settings", () => {
+  const SHOWN: CreateProvider = { ...CLAUDE, shownModels: ["claude-opus-5-6", "claude-fable-5-2", "claude-haiku-5-5"],
+    models: [
+      { id: "claude-opus-5-5", label: "Opus 5.5", efforts: [], defaultEffort: null },
+      { id: "claude-fable-5-2", label: "Fable 5.2", efforts: [], defaultEffort: null },
+      { id: "claude-opus-5-6", label: "Opus 5.6", efforts: [], defaultEffort: null },
+      { id: "claude-haiku-5-5", label: "Haiku 5.5", efforts: [], defaultEffort: null },
+      { id: "claude-haiku-4-5", label: "Haiku 4.5", efforts: [], defaultEffort: null },
+    ] };
+
+  it("lists the operator's shown models first and folds the rest under All models (N), as Paseo's picker does", () => {
+    const p = mount(ModelPicker, pickerProps({ providers: [SHOWN], value: null }));
+    const fold = () => byTestId(p.tree, "kontor-model-fold-claude");
+    expect(modelRows(p.tree)).toEqual(["claude/claude-opus-5-6", "claude/claude-fable-5-2", "claude/claude-haiku-5-5"]);
+    expect(fold()?.props).toMatchObject({ accessibilityRole: "button", accessibilityLabel: "All models (2)", "aria-expanded": false, accessibilityState: { expanded: false } });
+    expect(text(elements(fold()!.props.children as ReactNode))).toBe("All models (2)");
+    expect(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-5")).toBeUndefined();
+    expect(byTestId(p.tree, "kontor-model-more")).toBeUndefined();
+    press(fold()); p.render();
+    expect(modelRows(p.tree)).toEqual(["claude/claude-opus-5-6", "claude/claude-fable-5-2", "claude/claude-haiku-5-5", "claude/claude-opus-5-5", "claude/claude-haiku-4-5"]);
+    expect(byTestId(p.tree, "kontor-model-fold-claude")?.props["aria-expanded"]).toBe(true);
+    press(byTestId(p.tree, "kontor-model-fold-claude")); p.render();
+    expect(modelRows(p.tree)).toEqual(["claude/claude-opus-5-6", "claude/claude-fable-5-2", "claude/claude-haiku-5-5"]);
+  });
+
+  it("opens the fold by default when the chosen model is folded, and keeps it checked", () => {
+    const p = mount(ModelPicker, pickerProps({ providers: [SHOWN], value: { provider: "claude", model: "claude-opus-5-5", effort: null, modeId: "default", featureValues: {} } }));
+    expect(modelRows(p.tree)).toEqual(["claude/claude-opus-5-6", "claude/claude-fable-5-2", "claude/claude-haiku-5-5", "claude/claude-opus-5-5", "claude/claude-haiku-4-5"]);
+    expect(byTestId(p.tree, "kontor-model-fold-claude")?.props["aria-expanded"]).toBe(true);
+    expect(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-5")?.props["aria-checked"]).toBe(true);
+    press(byTestId(p.tree, "kontor-model-fold-claude")); p.render();
+    expect(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-5")).toBeUndefined();
+  });
+
+  it("searches folded rows too, and choosing a shown model still hands back its route choice", async () => {
+    const onUse = vi.fn();
+    const p = mount(ModelPicker, pickerProps({ providers: [SHOWN], value: null, onUse }));
+    const search = (query: string) => { (byTestId(p.tree, "kontor-model-search")!.props.onChangeText as (value: string) => void)(query); p.render(); };
+    search("Haiku 4.5");
+    expect(modelRows(p.tree)).toEqual(["claude/claude-haiku-4-5"]);
+    expect(byTestId(p.tree, "kontor-model-fold-claude")).toBeUndefined();
+    search("");
+    expect(byTestId(p.tree, "kontor-model-fold-claude")?.props["aria-expanded"]).toBe(false);
+    press(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-6")); p.render(); await settle(); p.render();
+    expect(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-6")?.props["aria-checked"]).toBe(true);
+    press(byTestId(p.tree, "kontor-model-use"));
+    expect(onUse).toHaveBeenCalledExactlyOnceWith({ provider: "claude", model: "claude-opus-5-6", effort: null, modeId: "default", featureValues: {} });
+  });
+
   it("leads with the choice it opened with and keeps that order while picking (board B2)", () => {
     const rows = (p: { tree: Element[] }) => p.tree.filter((node) => String(node.props.testID ?? "").startsWith("kontor-model-row-")).map((node) => String(node.props.testID).slice(17));
     const vendors = (p: { tree: Element[] }) => p.tree.filter((node) => String(node.props.testID ?? "").startsWith("kontor-model-vendor-")).map((node) => String(node.props.testID).slice(20));

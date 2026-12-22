@@ -107,6 +107,8 @@ export const createProviderSchema = z.object({
   id, label: z.string(), available: z.boolean(), note: z.string().nullable(), persona: z.enum(["supported", "unverified"]),
   status: z.enum(["ready", "loading", "error", "unavailable", "disabled", "unknown"]),
   models: z.array(z.object({ id, label: z.string(), efforts: z.array(z.object({ id, label: z.string() })), defaultEffort: z.string().nullable() })),
+  /** The host's user-picked models for this route, in display order; absent when the operator picked none. */
+  shownModels: z.array(id).optional(),
   defaultModel: z.string().nullable(),
   modes: z.array(z.object({ id, label: z.string(), dangerous: z.boolean(), description: z.string().nullable().optional(), icon: z.string().nullable().optional(), colorTier: z.string().nullable().optional() })),
   defaultMode: z.string().nullable(),
@@ -116,6 +118,8 @@ export type CreateProvider = z.infer<typeof createProviderSchema>;
 /** One provider as the host's snapshot lists it: only the fields New lead reads. */
 export type ProviderSnapshotEntry = {
   provider: string; label?: string | null; enabled?: boolean | null; status?: string | null; error?: string | null; defaultModeId?: string | null;
+  /** The host's user-picked models for this route, in display order; absent when the operator picked none. */
+  shownModels?: readonly string[] | null;
   models?: readonly { id: string; label: string; isDefault?: boolean | null; isSelectable?: boolean | null; defaultThinkingOptionId?: string | null;
     thinkingOptions?: readonly { id: string; label: string; isDefault?: boolean | null }[] | null }[] | null;
   modes?: readonly { id: string; label: string; description?: string | null; icon?: string | null; colorTier?: string | null }[] | null;
@@ -127,6 +131,8 @@ export function createProviders(snapshot: { entries: readonly ProviderSnapshotEn
     const selectable = (entry.models ?? []).filter((model) => model.isSelectable !== false);
     const models = selectable.map((model) => ({ id: model.id, label: model.label, efforts: (model.thinkingOptions ?? []).map((option) => ({ id: option.id, label: option.label })),
       defaultEffort: model.defaultThinkingOptionId ?? model.thinkingOptions?.find((option) => option.isDefault)?.id ?? null }));
+    // Paseo publishes the operator's shown models ahead of all models; only ids this route still offers carry over.
+    const shownModels = [...new Set(entry.shownModels ?? [])].filter((shownId) => models.some((model) => model.id === shownId));
     const status: CreateProvider["status"] = entry.enabled === false ? "disabled" : entry.enabled !== true ? "unknown"
       : ["ready", "loading", "error", "unavailable"].includes(entry.status ?? "") ? entry.status as CreateProvider["status"] : "unknown";
     let note: string | null = null;
@@ -136,6 +142,7 @@ export function createProviders(snapshot: { entries: readonly ProviderSnapshotEn
     else if (!models.length) note = "No selectable model on this host.";
     return { id: entry.provider, label: entry.label ?? entry.provider, available: note === null, status, note,
       persona: PERSONA_PROVIDERS.includes(entry.provider) ? "supported" as const : "unverified" as const, models,
+      ...(shownModels.length ? { shownModels } : {}),
       defaultModel: selectable.find((model) => model.isDefault)?.id ?? null,
       modes: (entry.modes ?? []).map((mode) => ({ id: mode.id, label: mode.label, dangerous: mode.colorTier === "dangerous", description: mode.description, icon: mode.icon, colorTier: mode.colorTier })),
       defaultMode: entry.defaultModeId ?? null };
