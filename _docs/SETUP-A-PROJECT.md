@@ -52,6 +52,41 @@ You need:
 - a secret store for the tracker and forge credentials. This runbook creates
   references only; it never handles the values.
 
+### Windows hosts: WSL2 CLI, native Paseo plugin
+
+`kontord` and the `kontor` CLI are supported on Windows only through WSL2.
+There is no native Windows build or release binary. Install WSL2 with a Linux
+distribution, install the pinned Rust toolchain and Node/pnpm inside it, and
+run the CLI, daemon and `pack.py` commands from the WSL2 shell:
+
+```sh
+wsl --install -d Ubuntu
+# In the WSL2 shell, from the pinned Kontor checkout:
+rustup show active-toolchain
+python3 -B scripts/pack.py --config-dir "$CONFIG" check "$PROJECT"
+kontor git-policy --config-dir "$CONFIG"
+```
+
+Select the config folder inside WSL2 with an absolute path as WSL2 sees it
+(for example a folder under the WSL2 home or `/mnt/<drive>/<path>`) through
+`--config-dir` or `KONTOR_CONFIG_DIR`. The flag wins when both are set.
+
+The native Windows Paseo plugin is supported without WSL2 or `kontord`. Run
+its installer and prompt commands with Node on Windows, using an absolute
+Windows path for the selected config folder:
+
+```sh
+node "<checkout>/apps/paseo-plugin/scripts/install.mjs" --config-dir "<absolute config folder>" --paseo-project <paseo project id>
+node "<checkout>/apps/paseo-plugin/scripts/session-prompts.mjs" preview --config-dir "<absolute config folder>"
+```
+
+A private, git-ignored folder (for example a repository-ignored `configs/`
+directory copied from the latest shared `config/` plus machine-local files such
+as `host.yml`) is a valid explicit selection. Tracked `config/` remains the
+shared project policy; a private selection is a local machine choice and does
+not replace it. The [Windows support decision](decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01)
+records the boundary and the cross-platform `readBounded` fix.
+
 Use absolute paths for the session. Set `PACK_REVISION` to the full commit ID
 from the project's approved pack pin, independently of the checkout.
 
@@ -570,6 +605,11 @@ The rules are:
   Setting up the direct option does not require `kontord`.
 - The Kontor Paseo plugin reads its session prompts from the same folder, in
   `packs/session-prompts.yml`. §9.1 installs the plugin and activates them.
+  On Windows, `kontord` and the `kontor` CLI use a WSL2-visible absolute path;
+  the native Windows plugin uses a Windows absolute path such as
+  `D:/work/project-configs`. A private git-ignored folder is valid there too;
+  tracked `config/` remains the shared project policy. See
+  [Windows hosts](#windows-hosts-wsl2-cli-native-paseo-plugin).
 - Relative config references (`fleet`, `core_team`, `project.team_pack`,
   `project.fleet`, `project.supervision`, `project.tracker.spec`,
   `project.pr_desk.settings`) resolve from the selected folder root.
@@ -1065,7 +1105,10 @@ node "$PACK/apps/paseo-plugin/scripts/install.mjs" --config-dir "$CONFIG" --pase
 
 It plans first and refuses before any effect. It then installs the plugin
 through `paseo plugin install`, and finally seeds, validates, activates and
-binds the project's prompts.
+binds the project's prompts. The installer and prompt commands run natively on
+Windows with Node; they do not require `kontord` or WSL2, and they read the
+selected folder through the cross-platform `readBounded` protection in
+`server/session-prompts.ts` ([Windows support](decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01)).
 
 - **Folders with shipped content.** A folder copied in §7.1 holds the shipped
   default, and it activates without review. So does a folder that has no

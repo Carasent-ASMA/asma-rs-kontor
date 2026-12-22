@@ -2737,6 +2737,22 @@ paseo plugin ls --json
 Rerun the same command after every upgrade. It keeps custom files, the active
 revision and existing bindings.
 
+### Windows hosts
+
+The plugin, `install.mjs` and `session-prompts.mjs` are supported natively on
+Windows with Node. Select the config folder explicitly with an absolute Windows
+path through `--config-dir` or `KONTOR_CONFIG_DIR`. A private, git-ignored
+folder is valid; tracked `config/` remains the shared project policy.
+`kontord` and the `kontor` CLI are not supported natively on Windows and run
+only through WSL2.
+
+The prompt reader `readBounded` in `server/session-prompts.ts` keeps its
+regular-file, size bound, symlink/no-follow and swap protections on Windows
+when `O_NOFOLLOW` is undefined and path `lstat()` reports device `0` while the
+opened handle reports the volume serial. POSIX keeps `O_NOFOLLOW` and strict
+device/inode identity. See the
+[Windows support decision](../../_docs/decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01).
+
 - **State.** The prompts state lives under
   `<Paseo home>/plugin-state/kontor/session-prompts-v1/`. The Paseo home is
   `--paseo-home`, else `$PASEO_HOME`, else `~/.paseo`.

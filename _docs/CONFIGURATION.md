@@ -64,6 +64,12 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   referenced file or invalid YAML is refused by name.
 - The same selected YAML source serves Paseo-direct and `kontord`-governed work.
   Setting up the direct option does not require `kontord`.
+- On Windows, `kontord` and the `kontor` CLI are supported only through WSL2
+  and use the absolute config path visible inside WSL2. The native Windows
+  Paseo plugin is supported without `kontord` and uses an absolute Windows
+  path. A private, git-ignored folder is a valid selection; tracked `config/`
+  remains the shared project policy. See
+  [Windows support](decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01).
 
 ### Daemon startup
 
@@ -861,6 +867,15 @@ node apps/paseo-plugin/scripts/session-prompts.mjs rollback --config-dir "$CONFI
   folder and the Paseo home may themselves be reached through a symlink. A
   created `packs/session-prompts.yml` is owner-only; a refreshed one keeps its
   mode.
+- **Windows.** The installer and prompt commands run natively on Windows with
+  an absolute `--config-dir` or `KONTOR_CONFIG_DIR` selection; WSL2 is not
+  required for the plugin. The `readBounded` file reader in
+  `apps/paseo-plugin/server/session-prompts.ts` keeps its regular-file, size,
+  symlink/no-follow and swap checks when `O_NOFOLLOW` is undefined on Windows
+  and path `lstat()` reports device `0` while the opened handle reports the
+  volume serial; POSIX `O_NOFOLLOW` and device/inode checks remain strict.
+  `kontord` and the `kontor` CLI still require WSL2
+  ([Windows support](decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01)).
 - **`activate`** needs two values: the revision that `preview` printed and the
   active revision you read. If either has changed since, it refuses.
 - **Bindings.** Each Paseo project is bound to exactly one project key. An

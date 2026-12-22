@@ -3,9 +3,9 @@
 // Self-contained on purpose: it imports only node: modules and `yaml`, so the operator command
 // (scripts/session-prompts.mjs) loads this exact file with Node's type stripping and cannot drift from the plugin.
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "node:fs/promises";
-import { isAbsolute, join, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parseDocument } from "yaml";
 
@@ -213,18 +213,36 @@ export function launchSummary(resolved: ResolvedPrompts) {
 // The selected folder: project identity, references and the governed projection
 // ---------------------------------------------------------------------------------------------------------------
 
-/** One bounded regular file, refusing symlinks and a swap between check and read. */
+/**
+ * Whether a path lstat and the opened handle describe the same file. Windows path stat can report
+ * dev 0 while the handle reports the volume serial; there the exact inode, size and modification time
+ * must still agree, and any other device mismatch refuses on every platform.
+ */
+function sameEntry(pathInfo: BigIntStats, opened: BigIntStats): boolean {
+  if (pathInfo.ino !== opened.ino) return false;
+  if (pathInfo.dev === opened.dev) return true;
+  return process.platform === "win32" && pathInfo.dev === 0n
+    && pathInfo.size === opened.size && pathInfo.mtimeNs === opened.mtimeNs;
+}
+/**
+ * One bounded regular file, refusing symlinks and a swap between check and read. O_NOFOLLOW is
+ * undefined on Windows; there the pre-open regular-file lstat, the post-open path lstat and the
+ * handle identity check stand in.
+ */
 async function readBounded(path: string, limit: number, what: string): Promise<Buffer> {
-  const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+  const info = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") refuse(what, "does not exist");
     return refuse(what, "cannot be read");
   });
   if (!info.isFile()) refuse(what, "must be a regular file, not a symlink");
-  if (info.size > limit) refuse(what, `exceeds ${Math.round(limit / 1024)} KiB`);
-  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => refuse(what, "cannot be read"));
+  if (info.size > BigInt(limit)) refuse(what, `exceeds ${Math.round(limit / 1024)} KiB`);
+  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  const handle = await open(path, constants.O_RDONLY | noFollow).catch(() => refuse(what, "cannot be read"));
   try {
-    const opened = await handle.stat();
-    if (opened.ino !== info.ino || opened.dev !== info.dev) refuse(what, "changed while it was being read");
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || !sameEntry(info, opened)) refuse(what, "changed while it was being read");
+    const current = await lstat(path, { bigint: true }).catch(() => refuse(what, "changed while it was being read"));
+    if (!current.isFile() || !sameEntry(current, opened)) refuse(what, "changed while it was being read");
     const buffer = Buffer.alloc(limit + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     if (bytesRead > limit) refuse(what, `exceeds ${Math.round(limit / 1024)} KiB`);
@@ -274,7 +292,9 @@ async function reference(root: string, value: unknown, where: string): Promise<s
     || value.split("/").some((part) => part === "" || part === "." || part === ".."))
     return refuse(where, "must be a relative path inside the config folder");
   const resolved = await realpath(join(root, value)).catch(() => refuse(where, `names ${value}, which does not exist`));
-  if (!resolved.startsWith(root + sep)) refuse(where, "escapes the config folder");
+  const insideRoot = relative(root, resolved);
+  if (!insideRoot || insideRoot === ".." || insideRoot.startsWith(`..${sep}`) || isAbsolute(insideRoot))
+    refuse(where, "escapes the config folder");
   return resolved;
 }
 function yamlValue(textValue: string, what: string): unknown {

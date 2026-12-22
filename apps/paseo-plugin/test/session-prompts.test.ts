@@ -810,6 +810,20 @@ describe("fixed path containment", () => {
     expect(existsSync(state)).toBe(false);
   });
 
+  it("keeps relative references inside the selected folder, refusing traversal and escaping symlinks", async () => {
+    const { root, state } = await scratch();
+    const exm = await folder(root, "exm"), outside = join(root, "outside.yml");
+    await writeFile(outside, "seats: []\n");
+    const entry = join(exm, "orchestration", "orchestration.yml"), original = await readFile(entry, "utf8");
+    const reference = async (value: string) => writeFile(entry, original.replace("core_team: orchestration/teams/core-team.yml", `core_team: ${value}`));
+    await reference("../outside.yml");
+    await expect(preview({ configDir: exm })).rejects.toThrow("core_team: must be a relative path inside the config folder");
+    await reference("orchestration/teams/outside.yml");
+    await symlink(outside, join(exm, "orchestration", "teams", "outside.yml"));
+    await expect(preview({ configDir: exm })).rejects.toThrow("core_team: escapes the config folder");
+    expect(existsSync(state)).toBe(false);
+  });
+
   it("creates the file owner-only in an ordinary empty or absent packs directory and keeps a refreshed file's mode", async () => {
     const { root, state } = await scratch();
     const empty = await bare(root, "empty", "EMP"), absent = await bare(root, "absent", "ABS");
