@@ -44,7 +44,7 @@ import { contextPlanSources, resolveContextPlan, refreshContextSource } from "./
 import { NativeFreshnessPill } from "./native-freshness";
 import { useSessionDirectory } from "./use-session-directory";
 import { selectSessionServer, serverName, ServerChoices, useSessionServer } from "./session-server";
-import { RemoteSessions, StartSwitchSheet, SWITCH_SHEET } from "./start-switch-sheet";
+import { StartSwitchSheet, SWITCH_SHEET, useStartSwitch } from "./start-switch-sheet";
 import type { LeadSource } from "./new-lead-source";
 import { switchViewPatch, type SwitchView } from "./session-state-shortcuts";
 import { configureRecentStorage } from "./recent-sessions";
@@ -477,6 +477,14 @@ function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect
   const trigger = useRef<View | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [expanded, setExpanded] = useState(false);
+  const { header, body } = useStartSwitch({ sidebar: true, otherServer: true, compact: layout.compact, colors, hostId: serverId, hostStatus,
+    directory: directory.state, canOpen: !!navigation, isListed: id => listed.has(id), frameHeight: size.height, onOverview: onBack, onClose: onBack,
+    onOpen: entry => {
+      const result = openSessionById({ entries: directory.state.entries, id: entry.id, serverId, navigation });
+      if (!result.ok) toast.error(result.message);
+    },
+    // Another server offers neither creation nor Kontor's own Sessions page.
+    onOpenCreated: outcome => openCreatedSession({ outcome, serverId, navigation }), onShowView: () => undefined });
   return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}>
     <KeyboardAvoidingView behavior={layout.platform === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
       <View ref={root} collapsable={false} style={{ flex: 1, paddingHorizontal: 8, paddingTop: 4, gap: 8 }}
@@ -488,11 +496,7 @@ function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect
             colors={colors} expanded={expanded} onPress={() => setExpanded(open => !open)} />
           <NativeFreshnessPill state={directory.state} hostStatus={hostStatus} hostLabel={host?.label ?? serverId} colors={colors} />
         </View>
-        <RemoteSessions colors={colors} hostStatus={hostStatus} directory={directory.state} canOpen={!!navigation}
-          isListed={id => listed.has(id)} onOpen={entry => {
-            const result = openSessionById({ entries: directory.state.entries, id: entry.id, serverId, navigation });
-            if (!result.ok) toast.error(result.message);
-          }} />
+        {header}{body}
         {expanded ? <AnchoredMenu testID="kontor-context-menu" anchor={trigger} root={root} rootSize={size} colors={colors}
           label="Switch server" placement={{ align: layout.compact ? "stretch" : "start", width: 380, maxHeight: 380 }} onClose={() => setExpanded(false)}>
           <ScrollView keyboardShouldPersistTaps="handled">

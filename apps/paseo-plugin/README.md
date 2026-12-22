@@ -880,9 +880,12 @@ return to the original server, keeps the sidebar on that server for this
 app session. Explicit requests to open a local Kontor view return to
 the installation that handles the request.
 
-You can search and open existing sessions on another connected Paseo
-server even if it does not run Kontor. Creating or managing sessions
-requires the matching Kontor installation. Paseo’s own plugin header
+Another connected Paseo server shows the usual session list: state
+filters, search, newest activity first, and each session's state, age and
+model. This works even if that server does not run Kontor. You can open
+its sessions, copy their IDs and read their details. Starting or changing
+sessions there, Favorites, token totals, projects and the layout choice
+belong to the original server and stay off. Paseo’s own plugin header
 picker only lists servers that provide the full screen.
 
 **Projects on this host.** Open **All projects** above the sidebar filters,
