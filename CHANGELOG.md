@@ -80,7 +80,7 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - On Windows, a new chat gets its suggested name, and Kontor can stop a source
   session and rename an archived one. The plugin now runs Paseo's commands
   through the desktop `Paseo.exe` instead of the `paseo` script, which it could
-  not start (ASMA-9723).
+  not start. A complete takeover is not yet tested on Windows (ASMA-9723).
 - On Windows, `install.mjs` finds the desktop `Paseo.exe` by itself and reads
   its answer after the startup line it prints, instead of stopping with
   `spawn paseo ENOENT` or a JSON error (ASMA-9723).

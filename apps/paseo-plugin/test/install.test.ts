@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -55,7 +55,8 @@ const reloaded = (home: string) => ["plugin", "reload", "kontor", "--json", "--h
 
 describe("plugin installation entry point", () => {
   it("defaults to the installed desktop executable on Windows only, and to paseo when it is absent", async () => {
-    const local = await mkdtemp(join(tmpdir(), "kontor-install-")); dirs.push(local);
+    // Beside the installed packages, so a relative path to it also exists when the temporary folder is on another drive.
+    const local = await mkdtemp(join(PLUGIN, "node_modules", ".kontor-install-")); dirs.push(local);
     expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "win32")).toBe("paseo");
     const app = join(local, "Programs", "Paseo");
     await mkdir(app, { recursive: true });
@@ -63,8 +64,11 @@ describe("plugin installation entry point", () => {
     expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "win32")).toBe(join(app, "Paseo.exe"));
     expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "darwin")).toBe("paseo");
     expect(defaultPaseoCommand({}, "win32")).toBe("paseo");
+    expect(existsSync(join(relative(process.cwd(), app), "Paseo.exe"))).toBe(true);
+    expect(defaultPaseoCommand({ LOCALAPPDATA: relative(process.cwd(), local) }, "win32")).toBe("paseo");
   });
 
+  // A simulation for macOS and Linux: like the other cases with the fake CLI, it needs a script the system can start.
   it("installs on Windows through the desktop executable without --paseo-command, past its startup line and an inherited ELECTRON_RUN_AS_NODE", async () => {
     const s = await scene({ startupLine: "\r\n12:00:00.000 > [desktop] app startup { version: '0.22.3' }\n" });
     const app = join(s.root, "Programs", "Paseo");
