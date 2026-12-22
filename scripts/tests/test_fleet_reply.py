@@ -24,6 +24,13 @@ PEER = dict(
 READ = dict(type="tool_call", name="Read", callId="read", status="completed")
 
 
+def delivery(parent, text, identity):
+    return dict(
+        PEER, callId="paseo-agent-message:" + identity,
+        agentMessage=dict(event="message", sender=dict(id=parent), text=text),
+    )
+
+
 def answer(body=ANSWER, name="return"):
     return dict(type="assistant_message", text=body, messageId=name)
 
@@ -285,6 +292,64 @@ class NativeReply(unittest.TestCase):
             self.during_inspection(stall)
         self.assertEqual(d.continuation.read_timeout(60), 60)
         self.assert_unresolved()
+
+    def test_watched_parent_work_requires_both_native_inputs_and_real_completion(self):
+        # A native peer delivery uses the queue UUID as its call ID suffix.
+        # Never infer a review decision or a durable completion from it.
+        state = self.state()
+        attempt = state["attempts"][-1]
+        parent = "00000000-0000-4000-8000-000000000041"
+        probe = "00000000-0000-4000-8000-000000000042"
+        work = "00000000-0000-4000-8000-000000000043"
+        self.a["info"]["ParentAgentId"] = parent
+        labels = self.a["seat"]["labels"]
+        labels.update({"paseo.parent-agent-id": parent, "paseo.parent-server-id": "host"})
+        check = self.inputs[0]["text"]
+        attempt.update(ready_id=probe, parent_input={"owner": parent, "id": work})
+
+        def inspect():
+            return d._inspect(self.owner.placement, attempt, labels, fixture.TITLE, parent)
+
+        self.inputs[0] = delivery(parent, check, probe)
+        self.inputs[2] = delivery(parent, fixture.PROMPT, work)
+        self.write(answer())
+        info, rows = inspect()
+        self.assertEqual(d._probe(info, rows[:2], check), "ready")
+        result = d._observe(state, info, rows, check, self.owner.placement, fixture.TITLE, lambda: None)
+        self.assertEqual(result["status"], "reply_candidate")
+        self.assertEqual(attempt["accepted_id"], work)
+        event = reply.wait(state, attempt, labels, rows, 3)
+        self.assertTrue(event)
+        proof = reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows,
+                            terminal=event)
+        self.assertEqual(proof["input_id"], work)
+        self.assertNotIn("terminal_commit_sha256", proof)
+        with self.assertRaises(ValueError):
+            reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows)
+        self.write(answer(), alter=lambda doc: doc["page"]["agent"]["labels"].update(
+            {"paseo.parent-server-id": "other"}
+        ))
+        with self.assertRaises(ValueError):
+            reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows,
+                        terminal=event)
+        for alter in (
+            lambda m: m["agentMessage"]["sender"].update(id="other"),
+            lambda m: m.update(type="parent_input", messageId=work, text=fixture.PROMPT),
+            lambda m: (m.clear(), m.update(type="user_message", messageId=work, text=fixture.PROMPT)),
+            lambda m: m["agentMessage"].update(event="finished"),
+            lambda m: m.update(callId="paseo-agent-message:" + probe),
+            lambda m: m.update(status="failed"),
+        ):
+            with self.subTest(alter=alter):
+                self.write(answer())
+                alter(self.a["rows"][2])
+                with self.assertRaises(ValueError):
+                    inspect()
+                self.inputs[2] = delivery(parent, fixture.PROMPT, work)
+                self.write(answer(), alter=lambda doc: alter(doc["page"]["entries"][2]["item"]))
+                with self.assertRaises(ValueError):
+                    reply.proof(state, attempt, self.owner.placement, fixture.TITLE, labels, rows,
+                                terminal=event)
 
     def test_later_peer_and_human_input_never_count_as_the_assigned_reply(self):
         for earlier in ([], [answer("PASS")], [answer("REJECT")]):
@@ -1512,6 +1577,60 @@ class NativeReply(unittest.TestCase):
               }""",
             )
         )
+
+
+class ParentDelivery(unittest.TestCase):
+    def test_native_queue_lost_ack_reconciles_once_under_existing_watch(self):
+        owner = fixture.Dispatch()
+        owner.setUp()
+        self.addCleanup(owner.doCleanups)
+        self.cli = fake_cli(self)
+        owner.reject = False
+        config = owner.root / "orchestration/tooling.yml"
+        config.write_text(config.read_text() + "  watch_bindings: [team/example/make]\n")
+        parent = "00000000-0000-4000-8000-000000000041"
+        probe = "00000000-0000-4000-8000-000000000042"
+
+        def paseo(*args):
+            result = owner.paseo(*args)
+            if args[0] == "run":
+                self.a = owner.agents[-1]
+                self.a["seat"]["labels"].update(
+                    {"paseo.parent-agent-id": parent, "paseo.parent-server-id": "host"}
+                )
+                self.inputs = [delivery(parent, args[-1], probe), self.a["rows"][1]]
+                NativeReply.write(self, alter=lambda doc: doc.update(loseAck=True))
+            return result
+
+        def run():
+            return owner.deliver(supervise=True, require_watch=True,
+                                 watch_grant=lambda *_: fixture.DIGEST)
+
+        with (
+            patch.dict(d.os.environ, PASEO_AGENT_ID=parent),
+            patch.object(d, "_paseo", paseo),
+            patch.object(d.supervision, "parent_identity", return_value=fixture.DIGEST),
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+        ):
+            self.assertEqual(run()["status"], "uncertain")
+            state = d._read_state(d.guidance._config(owner.root)[0], fixture.GOAL)
+            self.assertEqual(state["phase"], "sending")
+            self.assertEqual(state["recovery"]["watch"], state["watch_intent"])
+            work = state["attempts"][-1]["parent_input"]["id"]
+            log = self.cli / "requests"
+            request = json.loads(log.read_text())
+            self.assertEqual(request["options"], dict(
+                sourceAgentId=parent, messageId=work, activeTurnBehavior="queue"
+            ))
+            self.assertEqual(request["text"], fixture.PROMPT)
+            self.assertEqual(run()["status"], "uncertain")
+            self.a["rows"].append(delivery(parent, request["text"], work))
+            self.assertEqual(run()["status"], "accepted")
+            self.a["rows"].append(delivery(parent, "another task", probe))
+            self.assertEqual(run()["status"], "later_input")
+            self.assertEqual(log.read_text().count("\n"), 1)
+            self.assertEqual(len(owner.agents), 1)
+            self.assertFalse(owner.sends)
 
 
 class ReviewFixture(unittest.TestCase):

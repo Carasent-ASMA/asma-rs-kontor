@@ -502,6 +502,38 @@ try {
        ["reviewId","reviewResult","reviewerSession","queueResponseFor","window","through",
         "following","closed","pool"].some(k=>Object.hasOwn(operation,k))))) throw Error();
 
+  const isInput=e=>e.item.type==="user_message" || e.item.type==="parent_input";
+  const parent=operation?.parentInput;
+  function checkParent(a) {
+    if (parent && (!parent.owner || a?.labels?.["paseo.parent-agent-id"]!==parent.owner ||
+        a.labels["paseo.parent-server-id"]!==instance.serverId ||
+        (a.parentAgentId!=null && a.parentAgentId!==parent.owner))) throw Error();
+  }
+  async function readTimeline(...args) {
+    const page=await client.fetchAgentTimeline(...args);
+    if (page.entries.some(e=>e.item.type==="parent_input")) throw Error();
+    if (!parent) return page;
+    checkParent(page.agent);
+    if (reuse || operation.step==="review" || operation.reviewId!==undefined) throw Error();
+    // Keep native turn and source ranges. A peer has no clientMessageId and
+    // cannot establish a committed reply just by delivering a message.
+    const entries=page.entries.map(e=>{
+      const i=e.item, m=i.agentMessage;
+      if (m===undefined && i.name!=="agent_message" &&
+          !i.callId?.startsWith("paseo-agent-message:")) return e;
+      const match=/^paseo-agent-message:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(i.callId);
+      if (!match || e.rejected || i.type!=="tool_call" || i.name!=="agent_message" ||
+          i.status!=="completed" || i.error!=null || m?.event!=="message" ||
+          m.sender?.id!==parent.owner || m.sender.serverId!=null ||
+          typeof m.text!=="string" || !m.text.trim()) throw Error();
+      return {...e,item:{type:"parent_input",messageId:match[1],text:m.text}};
+    });
+    const [probe,work]=entries.filter(isInput);
+    if (probe?.item.type!=="parent_input" || probe.item.messageId!==parent.probe ||
+        (work && (work.item.type!=="parent_input" || work.item.messageId!==parent.id))) throw Error();
+    return {...page,entries};
+  }
+
   function sameSeat(a,agent,sid,settled) {
     const effort=a=>a.effectiveThinkingOptionId??a.thinkingOptionId??null;
     return a?.id===id && a.provider===agent.provider && a.model===agent.model &&
@@ -710,7 +742,7 @@ try {
       let cursor, snapshot, seen=false;
       for (let n=1;n<=pageLimit;n++) {
         const direction=cursor?"before":"tail";
-        const page=await client.fetchAgentTimeline(id,{direction,cursor,limit:1000,projection:"projected",timeout:5000});
+        const page=await readTimeline(id,{direction,cursor,limit:1000,projection:"projected",timeout:5000});
         const {agent,window,epoch,activeSegmentStartSeq:segment,entries}=page;
         const key=pluginHash([epoch,window,segment,agent?.provider,agent?.updatedAt]);
         if (!owner(agent) || page.agentId!==id || !named(epoch) || !Number.isSafeInteger(segment) ||
@@ -830,7 +862,7 @@ try {
           deadline-start>(switching?switchWaitMs:10000))) throw Error();
       let anchor,destination,pendingTurn,prefix,readThrough=0;
       function snapshot(page,running) {
-        const a=page.agent, user=page.entries.findLast(r=>r.item.type==="user_message");
+        const a=page.agent, user=page.entries.findLast(isInput);
         const turn=user?.turnId;
         const key=JSON.stringify([page.epoch,page.activeSegmentStartSeq,turn,user?.seqStart,
           a?.workspaceId,a?.cwd,a?.title,a?.currentModeId,a?.effectiveThinkingOptionId??a?.thinkingOptionId]);
@@ -874,7 +906,7 @@ try {
       while (!bound) {
         const ms=deadline-Date.now();
         if (invalid || ms<=0) throw Error();
-        before=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",
+        before=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",
           timeout:Math.min(5000,ms)});
         bound=snapshot(before,true);
         if (prefix && (!bound ||
@@ -909,7 +941,7 @@ try {
         result={waiting:true};
       } else {
         if (outcome.turn!==turn || outcome.provider!==a.provider) throw Error();
-        const after=await client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
+        const after=await readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000});
         const tail=after.entries.at(-1), item=tail?.item;
         snapshot(after,false);
         const now=await readDaemonInstance(home);
@@ -967,7 +999,7 @@ try {
       !/^[a-f0-9]{64}$/.test(operation.commit) || operation.commit!==operation.inputs[1][1])) throw Error();
   const requested=responseFor!==undefined &&
     client.getLastServerInfoMessage()?.features?.committedQueueResponse===true;
-  const fetchPage=(direction,cursor)=>client.fetchAgentTimeline(id,{
+  const fetchPage=(direction,cursor)=>readTimeline(id,{
     direction,limit:1000,projection:"projected",timeout:5000,...(cursor?{cursor}:{}),
     ...(requested?{queueResponseFor:responseFor}:{})
   });
@@ -1083,9 +1115,10 @@ try {
   const tail = interval.at(-1);
   const reply = inspectPool ? history.at(-2) : tail;
   const last = reply?.item;
-  const accepted = interval.findLast(e=>e.item.type==="user_message");
+  const accepted = interval.findLast(isInput);
   const input = accepted?.item;
   const agent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
+  checkParent(agent);
   const queue = await client.listAgentQueue(id,{timeout:5000});
   const now = await readDaemonInstance(home);
   const sid = agent?.runtimeInfo?.sessionId;
@@ -1115,7 +1148,7 @@ try {
     const named=x=>typeof x==="string" && !!x.trim();
     const peer=i=>i.agentMessage!==undefined || i.name==="agent_message" ||
       i.callId?.startsWith("paseo-agent-message:");
-    const inputs=rows.slice(anchor).filter(e=>e.item.type==="user_message");
+    const inputs=rows.slice(anchor).filter(isInput);
     if (boundary && (!named(boundary.turnId) || boundary.seqStart!==tail.seqEnd+1 ||
         boundary.provider!==agent.provider || !Number.isSafeInteger(boundary.seqStart) ||
         history.slice(rows.length).some(e=>peer(e.item) || e.rejected ||
@@ -1311,7 +1344,7 @@ try {
         evidence.model!==source.model || evidence.mode!==source.mode ||
         evidence.effort!==source.effort || !Number.isSafeInteger(seq)) throw Error();
     const entries=page.entries, prior=entries.findIndex(e=>e.seqEnd===seq);
-    const earlier=entries.slice(0,prior+1).findLast(e=>e.item.type==="user_message");
+    const earlier=entries.slice(0,prior+1).findLast(isInput);
     // A projected tool can span a concurrent tool's start. Only the
     // causal input and reply boundaries must be strictly ordered.
     const valid=e=>e && !e.rejected && Number.isSafeInteger(e.seqStart) &&
@@ -1330,7 +1363,7 @@ try {
           accepted.seqStart<=seq || accepted.seqEnd>=tail.seqStart ||
           (tail.turnId!==accepted.turnId &&
             (tail.turnId!=null || agent.status!=="error" || !last.text.startsWith("[System Error] "))) ||
-          entries.filter(e=>e.item.type==="user_message" && e.item.messageId===messageId).length!==1)
+          entries.filter(e=>isInput(e) && e.item.messageId===messageId).length!==1)
         throw Error();
       evidence.admission={first:accepted.seqStart,turn:hash(accepted.turnId),session:evidence.session};
     } else {
@@ -1338,6 +1371,11 @@ try {
           evidence.status!==(operation.error===null?"idle":"error") ||
           !Number.isFinite(operation.expiry) || Date.now()>=operation.expiry ||
           typeof client.sendAgentMessage!=="function") throw Error();
+      if (parent && messageId===parent.id &&
+          (process.env.PASEO_AGENT_ID!==parent.owner || priorInput!==parent.probe ||
+           last.text.trim()!=="READY" || entries.filter(isInput).length!==1 ||
+           entries.some(e=>!["parent_input","reasoning","assistant_message"].includes(e.item.type))))
+        throw Error();
       if (step==="review" && (process.env.PASEO_AGENT_ID || last.text.trim()!=="READY" ||
           (operation.reviewerSession && operation.reviewerSession!==sid) ||
           entries.filter(e=>e.item.type==="user_message").length!==1 ||
@@ -1351,11 +1389,12 @@ try {
       let ready=false;
       try {
         const [fresh,seat,inbox,daemon]=await Promise.all([
-          client.fetchAgentTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000}),
+          readTimeline(id,{direction:"tail",limit:1000,projection:"projected",timeout:5000}),
           client.fetchAgent({agentId:id,timeout:5000}),
           client.listAgentQueue(id,{timeout:5000}),readDaemonInstance(home)
         ]);
         const current=seat?.agent;
+        checkParent(current);
         ready=daemon && isSameDaemonInstance(instance,daemon) && fresh.agentId===id &&
           !fresh.error && !fresh.reset && !fresh.gap && !fresh.staleCursor &&
           !fresh.hasNewer && !fresh.hasOlder && fresh.epoch===page.epoch &&
@@ -1384,7 +1423,7 @@ try {
       if (step==="review" && ack?.messageId===messageId && ack.deliveryStatus==="queued" &&
           ack.activeTurnBehavior==="queue") fs.writeSync(operation.gate,"="+pluginHash(ack));
     }
-  } else if (operation && operation.step!=="pool") {
+  } else if (operation && !["pool","session"].includes(operation.step)) {
     const {step,target,text,messageId}=operation;
     if (!evidence.started || (pool && !evidence.pool)) throw Error();
     const {intent,destination}=await switchHandoff(operation,page,agent,sid,accepted,{pool:pool && evidence.pool});
@@ -1520,6 +1559,13 @@ def _client(attempt):
     return cli, ["node", "--input-type=module", "-", attempt["agent_id"]]
 
 
+def _with_parent(attempt, operation):
+    if parent := attempt.get("parent_input"):
+        return {**(operation or {"step": "session"}),
+                "parentInput": dict(parent, probe=attempt["ready_id"])}
+    return operation
+
+
 def foreground(attempt, operation, recheck):
     """Keep one read-only stream through the owner's periodic assignment checks."""
     caller = _caller_listener.get()
@@ -1528,7 +1574,7 @@ def foreground(attempt, operation, recheck):
     cli, command = _client(attempt)
     owner, listener = socket.socketpair()
     with owner, listener:
-        script = _script(dict(operation, observer=listener.fileno())).encode()
+        script = _script(_with_parent(attempt, dict(operation, observer=listener.fileno()))).encode()
         until = time.monotonic() + max(0, operation["deadline"] / 1000 - time.time())
         with subprocess.Popen(
             command, cwd=cli, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1574,6 +1620,7 @@ def foreground(attempt, operation, recheck):
 
 
 def _native(attempt, operation=None, *, reserve=None):
+    operation = _with_parent(attempt, operation)
     cli, command = _client(attempt)
     try:
         if reserve is not None:
