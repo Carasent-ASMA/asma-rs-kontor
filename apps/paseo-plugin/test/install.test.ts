@@ -1,20 +1,22 @@
 import { execFile } from "node:child_process";
-import { chmod, cp, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error The installer is a plain ES module script without declarations.
 import { main } from "../scripts/install.mjs";
+// @ts-expect-error A plain ES module without declarations.
+import { defaultPaseoCommand, parseAnswer } from "../scripts/paseo-command.mjs";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import { activate, loadPromptCatalog, preview, promptsRoot } from "../server/session-prompts";
 
 const PLUGIN = resolve(__dirname, "..");
 const EXAMPLES = join(PLUGIN, "..", "..", "config", "examples");
 const dirs: string[] = [];
-afterEach(async () => { for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
+afterEach(async () => { vi.unstubAllEnvs(); for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true }); });
 
 type Outcome = { code: number; document: Record<string, unknown> & { ok: boolean } };
 /**
@@ -22,7 +24,7 @@ type Outcome = { code: number; document: Record<string, unknown> & { ok: boolean
  * keeps its configured plugins like Paseo 0.21.6: `ls` lists them, `install` refuses a configured id, `reload` restarts
  * it, and both answer the plugin record with the status the scene sets, `failed` included, in successful JSON.
  */
-async function scene({ installerExit = 0, status = "running", error = null as string | null, configuredAt = null as string | null } = {}) {
+async function scene({ installerExit = 0, status = "running", error = null as string | null, configuredAt = null as string | null, startupLine = "" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "kontor-install-")); dirs.push(root);
   const config = join(root, "config"), home = join(root, "paseo"), log = join(root, "installer.log"), installer = join(root, "fake-paseo");
   const plugins = join(root, "fake-plugins.json");
@@ -31,8 +33,9 @@ async function scene({ installerExit = 0, status = "running", error = null as st
   await writeFile(installer, `#!/usr/bin/env node
 const fs = require("node:fs"), args = process.argv.slice(2), state = ${JSON.stringify(plugins)};
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (process.env.ELECTRON_RUN_AS_NODE) { process.stderr.write("Cannot find module plugin\\n"); process.exit(1); }
 const list = fs.existsSync(state) ? JSON.parse(fs.readFileSync(state, "utf8")) : [];
-const answer = (value) => process.stdout.write(JSON.stringify(value));
+const answer = (value) => process.stdout.write(${JSON.stringify(startupLine)} + JSON.stringify(value));
 if (args[1] === "ls") return answer(list);
 if (${installerExit}) { process.stderr.write("fake install refused\\n"); process.exit(${installerExit}); }
 if (args[1] === "install" && list.some((plugin) => plugin.id === "kontor")) { process.stderr.write("Plugin ID kontor is already configured\\n"); process.exit(1); }
@@ -51,6 +54,41 @@ const supported = (home: string) => ["plugin", "install", PLUGIN, "--json", "--h
 const reloaded = (home: string) => ["plugin", "reload", "kontor", "--json", "--home", home];
 
 describe("plugin installation entry point", () => {
+  it("defaults to the installed desktop executable on Windows only, and to paseo when it is absent", async () => {
+    // Beside the installed packages, so a relative path to it also exists when the temporary folder is on another drive.
+    const local = await mkdtemp(join(PLUGIN, "node_modules", ".kontor-install-")); dirs.push(local);
+    expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "win32")).toBe("paseo");
+    const app = join(local, "Programs", "Paseo");
+    await mkdir(app, { recursive: true });
+    await writeFile(join(app, "Paseo.exe"), "");
+    expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "win32")).toBe(join(app, "Paseo.exe"));
+    expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "darwin")).toBe("paseo");
+    expect(defaultPaseoCommand({}, "win32")).toBe("paseo");
+    expect(existsSync(join(relative(process.cwd(), app), "Paseo.exe"))).toBe(true);
+    expect(defaultPaseoCommand({ LOCALAPPDATA: relative(process.cwd(), local) }, "win32")).toBe("paseo");
+  });
+
+  // A simulation for macOS and Linux: like the other cases with the fake CLI, it needs a script the system can start.
+  it("installs on Windows through the desktop executable without --paseo-command, past its startup line and an inherited ELECTRON_RUN_AS_NODE", async () => {
+    const s = await scene({ startupLine: "\r\n12:00:00.000 > [desktop] app startup { version: '0.22.3' }\n" });
+    const app = join(s.root, "Programs", "Paseo");
+    await mkdir(app, { recursive: true });
+    await cp(s.installer, join(app, "Paseo.exe"));
+    vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+    const argv = ["--config-dir", s.config, "--paseo-project", "prj-exm", "--paseo-home", s.home];
+    expect(await main(argv, { LOCALAPPDATA: s.root }, "win32")).toMatchObject({ code: 0, document: { ok: true, plugin: { id: "kontor", status: "running" } } });
+    expect(await s.calls()).toEqual([listed(s.home), supported(s.home)]);
+  });
+
+  it("reads the JSON answer after the desktop executable's startup log line, and still refuses other output", () => {
+    const line = "\r\n12:00:00.000 > [desktop] app startup { version: '0.22.3', platform: 'win32', isPackaged: true }\n";
+    expect(parseAnswer('[{"id":"kontor"}]')).toEqual([{ id: "kontor" }]);
+    expect(parseAnswer(`${line}[\n  {\n    "id": "kontor"\n  }\n]\n`)).toEqual([{ id: "kontor" }]);
+    expect(parseAnswer(`${line}{\n  "id": "kontor"\n}\n`)).toEqual({ id: "kontor" });
+    expect(() => parseAnswer(line)).toThrow(SyntaxError);
+    expect(() => parseAnswer(`${line}{ "id": `)).toThrow(SyntaxError);
+  });
+
   it("installs through the supported path, seeds the neutral default for a fresh folder, activates and binds; a rerun upgrades by reload without changing it", async () => {
     const s = await scene();
     await rm(s.source);

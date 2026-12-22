@@ -2856,9 +2856,10 @@ Windows limits are fail-closed:
 - YAML must use LF; a Git for Windows CRLF checkout is refused. The repository
   `.gitattributes` enforces LF for tracked YAML, and a config folder needs the
   same.
-- When Paseo is installed as a `.cmd`/`.ps1` shim, pass
-  `--paseo-command <absolute path to paseo.exe>` to the installer; never
-  `shell: true`.
+- The installer uses the desktop app at
+  `%LOCALAPPDATA%\Programs\Paseo\Paseo.exe` by default. When Paseo is
+  installed elsewhere, pass `--paseo-command <absolute path to Paseo.exe>`; a
+  `.cmd`/`.ps1` shim cannot be started, and never use `shell: true`.
 - Scoped-permission goals and pinned dispositions require POSIX uid and file
   modes and fail closed (`invalid`, `registered: false`).
 - Owner-only mode bits do nothing on Windows; privacy comes from the profile
@@ -2940,7 +2941,7 @@ All values are optional and read from the daemon environment:
 | `KONTOR_PLUGIN_MCP_COMMAND` | `kontor-mcp` | Command used for the composed server. |
 | `KONTOR_PLUGIN_CLI_COMMAND` | `kontor` | Local fleet selection command for New chat fallback and native takeover (`fleet-policy-resolve`). |
 | `KONTOR_PLUGIN_ASMA_COMMAND` | none | Absolute installed `asma` executable for Jira and plan-export reads. When absent, the plugin resolves `~/.local/bin/asma`, the configured workspace's `.venv/bin/asma`, and standard absolute install locations; it never runs a shell or a caller-supplied command. |
-| `KONTOR_PLUGIN_PASEO_COMMAND` | `paseo` | Installed public Paseo CLI used only for the bounded exact-source stop and schedule-read adapter. |
+| `KONTOR_PLUGIN_PASEO_COMMAND` | `paseo`; on Windows, the running desktop `Paseo.exe` | Installed public Paseo CLI used for naming a new chat, the archived-session title and the bounded exact-source stop. On Windows these need the Paseo desktop app, because a `.cmd`/`.ps1` shim cannot be started; set the absolute path to `Paseo.exe` when the daemon does not run from it. |
 | `KONTOR_PLUGIN_PASEO_HOME` | `PASEO_HOME`, else none | Optional `--home` passed to that public CLI, which takes one daemon selector, so the home wins over the host; never from a review or UI caller. |
 | `KONTOR_PLUGIN_PASEO_HOST` | `daemon.listen` from `<Paseo home>/config.json` when it is `host:port` (every all-zero IPv4/IPv6 wildcard spelling mapped to loopback), else none | Optional `--host` passed to that public CLI only when no Paseo home is configured (the CLI refuses `--home` with `--host`), and always the paired host connection for the complete schedule inventory; required for live wake proof when `schedules.forAgent` is absent. The variable always wins; the Paseo home is the configured one, else `~/.paseo`; a socket or unreadable listen leaves none. Never read from a review or UI caller. |
 | `KONTOR_PLUGIN_MCP` | on | `off` skips the MCP server; the hooks and guard stay active. |
