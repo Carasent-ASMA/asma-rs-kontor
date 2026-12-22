@@ -1333,12 +1333,14 @@ describe("Start or switch sheet", () => {
     });
 
     it("never calls an unread server empty, and says so once it was read", async () => {
-      const s = await other([], { directory: { ...directory([], false), status: "loading" } });
+      const s = await other([], { directory: { ...directory([], false), status: "loading", lastUpdatedAt: null } });
       const said = () => [byTestId(s.tree, "kontor-switch-empty"), byTestId(s.tree, "kontor-switch-count")].map((node) => node?.props.children);
       expect(said()).toEqual(["No sessions have been read from this host yet.", "Total unavailable"]);
       s.props.hostStatus = "offline"; s.render();
       expect(said()).toEqual(["No sessions have been read from this host yet.", "Total unavailable"]);
       s.props.hostStatus = "online"; s.props.directory = complete([]); s.render(); await settle(); s.render();
+      expect(said()).toEqual(["No Last activity sessions on this host.", "0 of 0"]);
+      s.props.hostStatus = "offline"; s.render();
       expect(said()).toEqual(["No Last activity sessions on this host.", "0 of 0"]);
     });
 
@@ -1365,7 +1367,9 @@ describe("Start or switch sheet", () => {
 
     it("says where the Kontor tile leads", async () => {
       const label = (s: ReturnType<typeof sheet>) => byTestId(s.tree, "kontor-switch-kontor")?.props.label;
-      expect(label(await other([prompted("shared", NOW)]))).toBe("Open Kontor");
+      const s = await other([prompted("shared", NOW)]);
+      // Also shown while the original server is away, when it opens Overview: the help must be true for both.
+      expect(byTestId(s.tree, "kontor-switch-kontor")?.props).toMatchObject({ label: "Open Kontor", help: "Open the full Kontor screen." });
       expect(label(sheet({ sidebar: true, otherServer: true, hostId: "host-b" }))).toBe("Kontor on the original server");
     });
 

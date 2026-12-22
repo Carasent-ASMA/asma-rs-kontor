@@ -195,7 +195,7 @@ function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor,
     more={{ ref: extra ? chosenRef : undefined, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state, the other states and archived sessions",
       icon: extra ? QUICK_FILTER_ICONS[extra] : "ListFilter", selected: !!extra, expanded: more, count: extra ? counts[extra] : undefined, caption: extra ? undefined : "Filter", onPress: onMore }}
     trailing={{ testID: "kontor-switch-kontor", ...(otherServer ? { label: "Kontor on the original server", help: "Return to the original server's Kontor." }
-      : remote ? { label: "Open Kontor", help: "Open this server's sessions on the full Kontor screen." }
+      : remote ? { label: "Open Kontor", help: "Open the full Kontor screen." }
       : { label: "Open Kontor Overview", help: "Open Overview for all projects on this host." }),
       icon: "Building2", caption: "Kontor", onPress: onKontor }} />;
 }
@@ -587,7 +587,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   let empty: string | null = null;
   const backgroundGap = status === "background" ? backgroundUnavailable(archive.directory) : null;
   // An empty list proves nothing until the host was read: loading, connecting and offline are not "no sessions".
-  const unread = status !== "recent" && !directory.entries.length && freshness !== "Live";
+  const unread = status !== "recent" && !directory.entries.length && directory.lastUpdatedAt === null;
   if (unread) empty = "No sessions have been read from this host yet.";
   else if (!rows.length && backgroundGap) empty = `No Background tasks shown: ${backgroundGap}.`;
   else if (!rows.length && query.trim()) empty = `No ${status === "recent" ? "" : `${quickFilterLabel(status)} `}session matches “${query.trim()}”.`;
