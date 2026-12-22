@@ -475,6 +475,12 @@ describe("Model & settings", () => {
     expect(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-5")).toBeUndefined();
   });
 
+  it("keeps the opened shown model leading the list (board B2)", () => {
+    const p = mount(ModelPicker, pickerProps({ providers: [SHOWN], value: { provider: "claude", model: "claude-fable-5-2", effort: null, modeId: "default", featureValues: {} } }));
+    expect(modelRows(p.tree)).toEqual(["claude/claude-fable-5-2", "claude/claude-opus-5-6", "claude/claude-haiku-5-5"]);
+    expect(byTestId(p.tree, "kontor-model-fold-claude")?.props["aria-expanded"]).toBe(false);
+  });
+
   it("searches folded rows too, and choosing a shown model still hands back its route choice", async () => {
     const onUse = vi.fn();
     const p = mount(ModelPicker, pickerProps({ providers: [SHOWN], value: null, onUse }));

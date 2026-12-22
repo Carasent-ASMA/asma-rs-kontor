@@ -183,7 +183,9 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
     const rows: ModelRow[] = ordered(entry).map((option) => ({ model: option, alias: modelAlias(option.id), isCodex: codex?.provider === entry.id && codex.model === option.id }))
       .filter((row) => modelVendor(row.model.id) === shownVendor
         && tokens.every((token) => `${row.model.label} ${row.model.id} ${row.alias} ${routeLabel(entry.id, entry.label)} ${entry.label}`.toLocaleLowerCase().includes(token)));
-    const { primary, folded } = tokens.length ? { primary: rows, folded: [] } : partitionShownModels(entry.shownModels, rows);
+    const { primary: picked, folded } = tokens.length ? { primary: rows, folded: [] } : partitionShownModels(entry.shownModels, rows);
+    // The choice the picker opened with still leads its route (board B2); the other shown models keep their picked order.
+    const primary = [...picked].sort((a, b) => leads(entry.id, a.model.id) - leads(entry.id, b.model.id));
     return { provider: entry, route, primary, folded };
   }).filter((group) => group.primary.length || group.folded.length);
   const rowHeight = tall ? 52 : 44;
