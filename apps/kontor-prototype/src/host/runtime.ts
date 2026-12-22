@@ -205,6 +205,8 @@ export async function invokeRpc(method: string, input: unknown): Promise<unknown
   await new Promise((resolve) => setTimeout(resolve, 60));
   if (hostStatus !== "online") throw new Error("Prototype host is offline (simulated).");
   if (method === "projects.host") return params.get("mismatch") === "1" ? "srv_unrelated" : HOST_ID;
+  // Not this Kontor's own list: the fixture host keeps answering its pages, with their simulated failures.
+  if (method === "sessions.page") return null;
   if (method === "projects.folder") return fixtureFolder(HOST_ID, input as Parameters<typeof fixtureFolder>[1]);
   if (method.startsWith("capacity.")) {
     const scope = input as CapacityScope;

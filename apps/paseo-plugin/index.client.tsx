@@ -13,6 +13,7 @@ import { registerTopicOffer } from "./client/topic-offer";
 import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
 import { installationOf, joinInstallations, type Installation } from "./client/installations";
+import { setSessionPageReader } from "./client/session-pages";
 import { sessionServer } from "./client/session-server";
 import { KONTOR_SIDEBAR_VIEW_ID, KontorSidebarView, LEGACY_SIDEBAR_VIEW_IDS, openKontor } from "./client/sidebar-view";
 import { SWITCH_SHEET } from "./client/start-switch-sheet";
@@ -25,6 +26,7 @@ import { forgetWorkspaceDirectories } from "./client/use-workspace-directory";
 import { registerSummaryAttachments, SummaryAttachmentAvailability } from "./client/summary-attachments";
 import { HostMonitorFooterItem } from "./client/host-monitor/footer";
 import { readProjectHost } from "./shared/project-folders";
+import { readSessionPage } from "./shared/session-page";
 
 export const SESSIONS_SCREEN_ID = "sessions";
 export const SESSIONS_SIDEBAR_ID = "sessions";
@@ -166,7 +168,10 @@ export default function contribute(client: PluginClientContext): () => void {
     },
     () => { if (!stopped) retry = setTimeout(join, JOIN_RETRY_MS); });
   // Without plugin calls this app cannot say which server this Kontor belongs to; its sidebar then works alone.
-  if (typeof client.rpc === "function") join();
+  if (typeof client.rpc === "function") {
+    setSessionPageReader((input) => client.rpc(readSessionPage, input));
+    join();
+  }
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
   // One attempt at a time, and none after a failure: Paseo may announce the rolled back choice, which would call this again.
   let adopting = false;
@@ -181,6 +186,7 @@ export default function contribute(client: PluginClientContext): () => void {
   return () => {
     runCleanup("summary attachments", summaryAttachments.remove);
     runCleanup("retained directories", () => disposeRetainedDirectories());
+    setSessionPageReader(null);
     runCleanup("workspace directories", forgetWorkspaceDirectories);
     if (stopAdopting) runCleanup("sidebar view choice", stopAdopting);
     stopped = true;

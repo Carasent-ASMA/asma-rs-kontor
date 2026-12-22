@@ -1,5 +1,5 @@
 import type { PaseoApi } from "@getpaseo/client";
-import { collectDirectory, toDirectoryEntry, type DirectoryEntry } from "./session-directory";
+import { collectDirectory, toDirectoryEntry, type DirectoryClient, type DirectoryEntry } from "./session-directory";
 
 export type SourceSession = Pick<DirectoryEntry, "id" | "title" | "status" | "archivedAt" | "createdAt">;
 export type SourceRead = { entry: SourceSession; contextProblem: string | null };
@@ -26,7 +26,7 @@ export function sourceRows(entries: readonly SourceSession[], query: string, inc
   return tokens.length ? rows : rows.slice(0, 10);
 }
 
-export async function readSourceCatalog(client: PaseoApi, signal: AbortSignal): Promise<SourceSession[]> {
+export async function readSourceCatalog(client: DirectoryClient, signal: AbortSignal): Promise<SourceSession[]> {
   return (await collectDirectory(client, true, signal)).entries;
 }
 

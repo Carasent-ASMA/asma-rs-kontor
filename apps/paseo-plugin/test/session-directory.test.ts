@@ -385,7 +385,7 @@ describe("SessionDirectory", () => {
     vi.useRealTimers();
   });
 
-  it("applies the bootstrap page provisionally and keeps the inventory count unknown until the walk completes", async () => {
+  it("shows the walk's first page provisionally and keeps the inventory count unknown until the walk completes", async () => {
     const rows = Array.from({ length: 60 }, (_, index) => entry(`bootstrap-${index}`));
     const fake = fakeDirectory([rows.slice(0, 40), rows.slice(40)]);
     const held = fake.holdNextPage();
@@ -395,7 +395,6 @@ describe("SessionDirectory", () => {
     const directory = new SessionDirectory({
       client: () => fake.client,
       includeArchived: false,
-      bootstrapLimit: 25,
       onChange: (state) => {
         latest = state;
         states.push(state);
@@ -413,7 +412,7 @@ describe("SessionDirectory", () => {
     await starting;
 
     const provisional = states.find(
-      (state) => state.entries.length === 25 && state.lastUpdatedAt === null,
+      (state) => state.entries.length === 40 && state.lastUpdatedAt === null,
     );
     expect(provisional).toMatchObject({
       status: "loading",
@@ -423,7 +422,7 @@ describe("SessionDirectory", () => {
       inventoryComplete: false,
     });
     expect(new Set(provisional!.entries.map((item) => item.id))).toEqual(
-      new Set(rows.slice(0, 25).map((item) => item.agent.id)),
+      new Set(rows.slice(0, 40).map((item) => item.agent.id)),
     );
 
     held.release();

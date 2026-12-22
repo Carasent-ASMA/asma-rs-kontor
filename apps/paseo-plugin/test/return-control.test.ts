@@ -94,13 +94,14 @@ const hosts = new Map<string, ReturnType<typeof fakeHost>>();
 function fakeHost(hostId: string, initialRows: readonly AgentDirectoryPage[]) {
   let rows = initialRows;
   let gate: Promise<void> | null = null;
+  let gateFrom = 0;
   let unsubscribed = 0;
   let releases = 0;
   const calls: PaseoAgentListOptions[] = [];
   const observers: Observer[] = [];
   const list = async (options: PaseoAgentListOptions = {}) => {
     calls.push(options);
-    if (!options.subscribe && gate) await gate;
+    if (!options.subscribe && gate && Number(options.page?.cursor ?? 0) >= gateFrom) await gate;
     const visible = rows.filter(
       (row) =>
         options.filter?.includeArchived === true ||
@@ -167,7 +168,9 @@ function fakeHost(hostId: string, initialRows: readonly AgentDirectoryPage[]) {
     setRows(next: readonly AgentDirectoryPage[]) {
       rows = next;
     },
-    holdWalk() {
+    /** Holds the walk's pages from this row on; the earlier ones answer. */
+    holdWalk(from = 0) {
+      gateFrom = from;
       let release!: () => void;
       gate = new Promise<void>((resolve) => {
         release = resolve;
@@ -306,12 +309,12 @@ describe("Kontor composer controls share one host directory", () => {
     vi.useRealTimers();
   });
 
-  it("registers pills from the 25-row bootstrap and removes only after a complete walk", async () => {
-    const rows = Array.from({ length: 60 }, (_, index) =>
+  it("registers pills from the first page and removes only after a complete walk", async () => {
+    const rows = Array.from({ length: 260 }, (_, index) =>
       agentPage(`s-${index}`, { workspaceId: `wks-${index}` }),
     );
     const host = fakeHost("host-a", rows);
-    const releaseWalk = host.holdWalk();
+    const releaseWalk = host.holdWalk(200);
     const controls = fakeControls();
 
     const stop = contributeReturnControl(controls.client, "sessions", true);
@@ -319,8 +322,8 @@ describe("Kontor composer controls share one host directory", () => {
     await settle();
 
     expect(host.subscribes).toHaveLength(1);
-    expect(host.walks).toHaveLength(2);
-    expect(controls.activePills()).toHaveLength(25);
+    const walks = host.walks.length;
+    expect(controls.activePills()).toHaveLength(200);
     expect(controls.pillFor("s-0")?.contribution).toMatchObject({
       id: RETURN_CONTROL_ID,
       workspaceId: "wks-0",
@@ -333,15 +336,15 @@ describe("Kontor composer controls share one host directory", () => {
       },
     });
 
-    host.setRows(rows.slice(1));
+    host.emitUpdate({ kind: "remove", agentId: "s-0" } as PaseoAgentUpdate);
     expect(controls.pillFor("s-0")).toBeDefined();
 
     releaseWalk();
     await settle();
 
-    expect(controls.activePills()).toHaveLength(59);
+    expect(controls.activePills()).toHaveLength(259);
     expect(controls.pillFor("s-0")).toBeUndefined();
-    expect(host.walks).toHaveLength(2);
+    expect(host.walks).toHaveLength(walks);
     expect(host.subscribes).toHaveLength(1);
 
     patchSessionView("host-a", {
@@ -697,13 +700,14 @@ describe("Kontor composer controls share one host directory", () => {
     stop();
   });
 
-  it("lets a buffered remove win over the bootstrap page and the held walk", async () => {
+  it("lets a buffered remove win over the first page and the held walk", async () => {
     const rows = [
       agentPage("keep", { workspaceId: "wks-keep" }),
       agentPage("remove", { workspaceId: "wks-remove" }),
+      ...Array.from({ length: 200 }, (_, index) => agentPage(`more-${index}`)),
     ];
     const host = fakeHost("host-a", rows);
-    const releaseWalk = host.holdWalk();
+    const releaseWalk = host.holdWalk(200);
     const controls = fakeControls();
 
     const stop = contributeReturnControl(controls.client, "sessions");
@@ -955,19 +959,19 @@ describe("Kontor composer controls share one host directory", () => {
     expect(takeHandOff("host-a", key)).toBeNull();
   });
 
-  it("publishes nothing from a late bootstrap walk after cleanup", async () => {
+  it("publishes nothing from a late walk after cleanup", async () => {
     const rows = [
       agentPage("agent-a", { workspaceId: "wks-a" }),
-      agentPage("agent-b", { workspaceId: "wks-b" }),
+      ...Array.from({ length: 200 }, (_, index) => agentPage(`more-${index}`)),
     ];
     const host = fakeHost("host-a", rows);
-    const releaseWalk = host.holdWalk();
+    const releaseWalk = host.holdWalk(200);
     const controls = fakeControls();
 
     const stop = contributeReturnControl(controls.client, "sessions");
     startHostDirectory("host-a");
     await settle();
-    expect(controls.activePills()).toHaveLength(2);
+    expect(controls.activePills()).toHaveLength(200);
 
     const adds = controls.addComposerPill.mock.calls.length;
     stop();
