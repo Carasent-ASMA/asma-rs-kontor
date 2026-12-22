@@ -1,32 +1,41 @@
-import { cp, mkdtemp, readFile, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { preview } from "../server/session-prompts";
+import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
+import { loadPromptCatalog, preview, promptsRoot, setup, status } from "../server/session-prompts";
 
 const hook = vi.hoisted(() => ({
   beforeOpen: null as null | ((path: string) => Promise<void>),
   openFlags: [] as unknown[],
   openPaths: [] as string[],
   openedDevs: [] as unknown[],
+  openedInos: [] as unknown[],
+  zeroInode: false,
 }));
 // Simulate the Windows host: O_NOFOLLOW is absent and path lstat reports dev 0 while the handle
-// reports the volume serial. The opened handle's real dev/ino stay untouched.
+// reports the volume serial. The opened handle's real dev/ino stay untouched unless the test
+// asks for a filesystem without file ids.
 vi.mock("node:fs", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs")>();
   return { ...real, constants: { ...real.constants, O_NOFOLLOW: undefined } };
 });
 vi.mock("node:fs/promises", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs/promises")>();
-  const withZeroDev = (stats: object, dev: bigint | number) => {
+  const withFields = (stats: object, fields: Record<string, bigint | number>) => {
     const copy = Object.create(Object.getPrototypeOf(stats), Object.getOwnPropertyDescriptors(stats));
-    Object.defineProperty(copy, "dev", { value: dev, enumerable: true, configurable: true });
+    for (const [key, value] of Object.entries(fields)) {
+      Object.defineProperty(copy, key, { value, enumerable: true, configurable: true });
+    }
     return copy;
   };
   const lstat = (async (...args: unknown[]) => {
     const [path, options] = args as [Parameters<typeof real.lstat>[0], { bigint?: boolean } | undefined];
-    if (options?.bigint) return withZeroDev(await real.lstat(path, { bigint: true }), 0n);
-    return withZeroDev(await real.lstat(path), 0);
+    if (options?.bigint) {
+      const stats = await real.lstat(path, { bigint: true });
+      return withFields(stats, hook.zeroInode ? { dev: 0n, ino: 0n } : { dev: 0n });
+    }
+    return withFields(await real.lstat(path), { dev: 0 });
   }) as typeof real.lstat;
   const open = (async (...args: Parameters<typeof real.open>) => {
     const step = hook.beforeOpen;
@@ -35,14 +44,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     hook.openFlags.push(args[1]);
     hook.openPaths.push(String(args[0]));
     const handle = await real.open(...args);
-    const stat = (async (options?: Parameters<typeof handle.stat>[0]) => {
-      const stats = await handle.stat(options as never);
+    const statHandle = (async (options?: Parameters<typeof handle.stat>[0]) => {
+      let stats = await handle.stat(options as never);
+      if (hook.zeroInode && (options as { bigint?: boolean } | undefined)?.bigint) {
+        stats = withFields(stats as object, { ino: 0n }) as typeof stats;
+      }
       hook.openedDevs.push((stats as { dev?: unknown }).dev);
+      hook.openedInos.push((stats as { ino?: unknown }).ino);
       return stats;
     }) as typeof handle.stat;
     return new Proxy(handle, {
       get(target, property) {
-        if (property === "stat") return stat;
+        if (property === "stat") return statHandle;
         const value = Reflect.get(target, property, target);
         return typeof value === "function" ? value.bind(target) : value;
       },
@@ -60,6 +73,8 @@ afterEach(async () => {
   hook.openFlags = [];
   hook.openPaths = [];
   hook.openedDevs = [];
+  hook.openedInos = [];
+  hook.zeroInode = false;
   for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true });
 });
 const asWindows = () => Object.defineProperty(process, "platform", { value: "win32", configurable: true });
@@ -70,7 +85,7 @@ async function folder() {
   const dir = join(root, "config");
   await cp(EXAMPLES, dir, { recursive: true });
   const canonical = await realpath(dir);
-  return { dir, source: join(canonical, "packs", "session-prompts.yml") };
+  return { dir, source: join(canonical, "packs", "session-prompts.yml"), state: promptsRoot(join(root, "paseo")) };
 }
 
 it("reads a selected config folder when Windows path lstat reports dev 0 and O_NOFOLLOW is undefined", async () => {
@@ -83,6 +98,29 @@ it("reads a selected config folder when Windows path lstat reports dev 0 and O_N
   expect(hook.openFlags.length).toBeGreaterThan(0);
   expect(hook.openFlags.every((flags) => typeof flags === "number" && Number.isFinite(flags))).toBe(true);
   expect(hook.openedDevs.some((dev) => dev !== 0n && dev !== 0)).toBe(true);
+  expect(hook.openedInos.some((ino) => ino !== 0n && ino !== 0)).toBe(true);
+});
+
+it("runs setup, status and prompt catalog reads on a Windows-shaped full flow", async () => {
+  const { dir, state } = await folder();
+  asWindows();
+  const first = await setup(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: dir, paseoProjects: ["prj-exm"] });
+  expect(first).toMatchObject({ source: "default", written: null, activated: true, active: { project_key: "EXM" }, paseo_projects: ["prj-exm"] });
+  const revision = first.revision;
+  expect(revision).toMatch(/^[0-9a-f]{64}$/);
+  const paseoOnly = await status(state, DEFAULT_SESSION_PROMPTS_YAML, { paseoProjects: ["prj-exm"] });
+  expect(paseoOnly).toMatchObject({
+    paseo_projects: [{ paseo_project: "prj-exm", project_key: "EXM", effective_revision: revision, effective_from: "activation", problem: null }],
+  });
+  const withFolder = await status(state, DEFAULT_SESSION_PROMPTS_YAML, { configDir: dir, paseoProjects: ["prj-exm"] });
+  expect(withFolder).toMatchObject({
+    project: { project_key: "EXM", active: { revision, config_dir: await realpath(dir) }, paseo_projects: ["prj-exm"], source: { revision, matches_active: true } },
+    paseo_projects: [{ paseo_project: "prj-exm", project_key: "EXM", effective_revision: revision, effective_from: "activation", problem: null }],
+  });
+  const catalog = await loadPromptCatalog(state, DEFAULT_SESSION_PROMPTS_YAML, "prj-exm");
+  expect(catalog.problem).toBeNull();
+  expect(catalog.current).not.toBeNull();
+  expect(catalog.current?.revision).toBe(revision);
 });
 
 it("on Windows without O_NOFOLLOW refuses a symlink swapped in before open, even to the same file", async () => {
@@ -111,6 +149,41 @@ it("on Windows without O_NOFOLLOW refuses a different regular file swapped in be
   };
   await expect(preview({ configDir: dir })).rejects.toThrow("packs/session-prompts.yml: changed while it was being read");
   expect(hook.openPaths[0]).toBe(source);
+});
+
+it("on Windows refuses a same-inode in-place size change between lstat and open", async () => {
+  const { dir, source } = await folder();
+  asWindows();
+  const content = await readFile(source, "utf8");
+  const ino = (await stat(source)).ino;
+  hook.beforeOpen = async () => {
+    await writeFile(source, `${content}# in-place size change\n`);
+  };
+  await expect(preview({ configDir: dir })).rejects.toThrow("packs/session-prompts.yml: changed while it was being read");
+  expect((await stat(source)).ino).toBe(ino);
+  expect(hook.openPaths[0]).toBe(source);
+});
+
+it("on Windows refuses a same-inode same-size mtime change between lstat and open", async () => {
+  const { dir, source } = await folder();
+  asWindows();
+  await utimes(source, 1_700_000_000, 1_700_000_000);
+  const ino = (await stat(source)).ino;
+  hook.beforeOpen = async () => {
+    await utimes(source, 1_700_000_100, 1_700_000_100);
+  };
+  await expect(preview({ configDir: dir })).rejects.toThrow("packs/session-prompts.yml: changed while it was being read");
+  expect((await stat(source)).ino).toBe(ino);
+  expect(hook.openPaths[0]).toBe(source);
+});
+
+it("on Windows refuses a file when path and handle inodes are both 0", async () => {
+  const { dir, source } = await folder();
+  asWindows();
+  hook.zeroInode = true;
+  await expect(preview({ configDir: dir })).rejects.toThrow("packs/session-prompts.yml: changed while it was being read");
+  expect(hook.openPaths[0]).toBe(source);
+  expect(hook.openedInos[0]).toBe(0n);
 });
 
 it("off Windows a path stat reporting dev 0 still refuses the device mismatch", async () => {

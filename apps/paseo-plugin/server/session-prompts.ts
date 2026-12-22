@@ -221,13 +221,13 @@ export function launchSummary(resolved: ResolvedPrompts) {
 function sameEntry(pathInfo: BigIntStats, opened: BigIntStats): boolean {
   if (pathInfo.ino !== opened.ino) return false;
   if (pathInfo.dev === opened.dev) return true;
-  return process.platform === "win32" && pathInfo.dev === 0n
+  return process.platform === "win32" && pathInfo.dev === 0n && opened.ino !== 0n
     && pathInfo.size === opened.size && pathInfo.mtimeNs === opened.mtimeNs;
 }
 /**
  * One bounded regular file, refusing symlinks and a swap between check and read. O_NOFOLLOW is
- * undefined on Windows; there the pre-open regular-file lstat, the post-open path lstat and the
- * handle identity check stand in.
+ * undefined on Windows; there the pre-open regular-file lstat, handle identity check and a
+ * post-open path lstat stand in.
  */
 async function readBounded(path: string, limit: number, what: string): Promise<Buffer> {
   const info = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
@@ -241,8 +241,10 @@ async function readBounded(path: string, limit: number, what: string): Promise<B
   try {
     const opened = await handle.stat({ bigint: true });
     if (!opened.isFile() || !sameEntry(info, opened)) refuse(what, "changed while it was being read");
-    const current = await lstat(path, { bigint: true }).catch(() => refuse(what, "changed while it was being read"));
-    if (!current.isFile() || !sameEntry(current, opened)) refuse(what, "changed while it was being read");
+    if (!noFollow) {
+      const current = await lstat(path, { bigint: true }).catch(() => refuse(what, "changed while it was being read"));
+      if (!current.isFile() || !sameEntry(current, opened)) refuse(what, "changed while it was being read");
+    }
     const buffer = Buffer.alloc(limit + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     if (bytesRead > limit) refuse(what, `exceeds ${Math.round(limit / 1024)} KiB`);

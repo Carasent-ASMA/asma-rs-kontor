@@ -2740,17 +2740,31 @@ revision and existing bindings.
 ### Windows hosts
 
 The plugin, `install.mjs` and `session-prompts.mjs` are supported natively on
-Windows with Node. Select the config folder explicitly with an absolute Windows
-path through `--config-dir` or `KONTOR_CONFIG_DIR`. A private, git-ignored
-folder is valid; tracked `config/` remains the shared project policy.
-`kontord` and the `kontor` CLI are not supported natively on Windows and run
-only through WSL2.
+Windows with Node, without WSL2 or `kontord`; `kontord` and the `kontor` CLI
+run only through WSL2, and `scripts/pack.py` is not qualified natively on
+Windows and should run in WSL2. Select the config folder explicitly with an
+absolute Windows `--config-dir` path or `KONTOR_CONFIG_DIR`, set as a user
+environment variable before restarting Paseo when the plugin needs its project
+identity. See
+[Windows hosts](../../_docs/SETUP-A-PROJECT.md#windows-hosts) for the full
+procedure and selection rules.
 
-The prompt reader `readBounded` in `server/session-prompts.ts` keeps its
-regular-file, size bound, symlink/no-follow and swap protections on Windows
-when `O_NOFOLLOW` is undefined and path `lstat()` reports device `0` while the
-opened handle reports the volume serial. POSIX keeps `O_NOFOLLOW` and strict
-device/inode identity. See the
+Windows limits are fail-closed:
+
+- YAML must use LF; a Git for Windows CRLF checkout is refused. The repository
+  `.gitattributes` enforces LF for tracked YAML, and a config folder needs the
+  same.
+- When Paseo is installed as a `.cmd`/`.ps1` shim, pass
+  `--paseo-command <absolute path to paseo.exe>` to the installer; never
+  `shell: true`.
+- Scoped-permission goals and pinned dispositions require POSIX uid and file
+  modes and fail closed (`invalid`, `registered: false`).
+- Owner-only mode bits do nothing on Windows; privacy comes from the profile
+  ACL.
+- A transient `EPERM`/`EBUSY` rename failure from antivirus or an indexer can
+  refuse a write without corruption; rerun the operation.
+
+Do not share one config folder or Paseo home between WSL2 and Windows. See the
 [Windows support decision](../../_docs/decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01).
 
 - **State.** The prompts state lives under

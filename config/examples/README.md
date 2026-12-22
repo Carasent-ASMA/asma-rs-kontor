@@ -90,22 +90,8 @@ may sit anywhere on the machine and have any name.
 
 ### Windows
 
-`kontor`, `kontord` and the pack commands are supported on Windows only through
-WSL2. Run `project-init`, `git-policy` and the other CLI commands inside WSL2
-with an absolute `--config-dir` path as WSL2 sees it (or set
-`KONTOR_CONFIG_DIR` to that path).
-
-The native Windows Paseo plugin is supported without WSL2 or `kontord`. Its
-installer and `session-prompts.mjs` preview/activate/status commands run with
-Node on Windows and take an absolute Windows `--config-dir` path or
-`KONTOR_CONFIG_DIR`.
-
-A private, git-ignored folder (for example a repository-ignored `configs/`
-directory holding a copy of the latest shared `config/` plus a machine
-`host.yml`) is a valid explicit selection. Tracked `config/` remains the
-shared project policy for every machine; a private folder is a local
-selection, not a replacement policy. See the
-[Windows support decision](../../_docs/decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01).
+For Windows config selection and the WSL2 vs native plugin boundary, see
+[Windows hosts](../../_docs/SETUP-A-PROJECT.md#windows-hosts).
 
 ## Layout
 
