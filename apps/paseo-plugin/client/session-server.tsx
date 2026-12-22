@@ -2,36 +2,19 @@ import { useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import type { PluginHostSummary } from "@getpaseo/plugin/client";
 import { MenuItem } from "./anchored-menu";
+import { installationOf, sharedStore } from "./installations";
 import type { Colors } from "./page-controls";
 
 // One browsing choice for this Paseo app, shared by every Kontor installation in it (the sidebar, the screen and
-// the composer popover can come from different hosts' installations). Paseo evaluates each installation's client
-// bundle separately, so module scope is per installation; the app's global scope is the one thing they share.
-// Never persist it in the customer's settings or change the Paseo installation that supplies the plugin's commands.
-type SelectionStore = { value: string | undefined; listeners: Set<() => void> };
-const STORE_KEY = Symbol.for("kontor.session-server.selection@1");
-function store(): SelectionStore {
-  const holder = globalThis as Record<symbol, unknown>;
-  const existing = holder[STORE_KEY] as SelectionStore | undefined;
-  if (existing) return existing;
-  const created: SelectionStore = { value: undefined, listeners: new Set() };
-  holder[STORE_KEY] = created;
-  return created;
-}
-function subscribe(listener: () => void) {
-  const current = store();
-  current.listeners.add(listener);
-  return () => { current.listeners.delete(listener); };
-}
-const snapshot = () => store().value;
-export function useSessionServer() {
-  return useSyncExternalStore(subscribe, snapshot);
-}
-export function selectSessionServer(serverId: string | undefined) {
-  const current = store();
-  if (current.value === serverId) return;
-  current.value = serverId;
-  current.listeners.forEach(listener => listener());
+// the composer popover can come from different hosts' installations). Never persist it in the customer's settings.
+const selection = sharedStore<string | undefined>("kontor.session-server.selection@1", undefined);
+export const sessionServer = selection.get;
+export const useSessionServer = () => useSyncExternalStore(selection.subscribe, selection.get);
+export const selectSessionServer = selection.set;
+/** Chooses a server from `hostId`'s full Kontor page: another server's own Kontor opens when it has one in this app. */
+export function openSessionServer(serverId: string, hostId: string) {
+  selectSessionServer(serverId);
+  if (serverId !== hostId) installationOf(serverId)?.open();
 }
 
 export function serverName(hosts: readonly PluginHostSummary[], id: string, label: string) {

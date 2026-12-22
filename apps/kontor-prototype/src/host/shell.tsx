@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PaseoApiProvider, PluginRpcProvider } from "paseo-sdk/host";
 import type { PluginPaseoApi } from "paseo-sdk/client";
@@ -11,7 +11,8 @@ import { hostEvents, subscribeHostEvents, logHostEvent } from "./event-log";
 import type { PluginButtonContentProps, PluginButtonIconProps } from "paseo-sdk/client";
 import { contributedScreen, contributedSidebar, contributedSidebarView, pillsFor, registryVersion, setOpenScreenHandler, subscribeRegistry, type HostRoute, type Pill } from "./plugin-host";
 import { PASEO_HEADER_ROWS_HELP, PASEO_HEADER_ROWS_LABEL, PASEO_HEADER_ROWS_START_OPEN } from "./sidebar-chrome";
-import { fakePaseo, fixtureSessions, otherServer, remoteSessions, HOST_ID, HOST_LABEL, invokeRpc, scenario, setHostStatus, simulateUpdate } from "./runtime";
+import { fakePaseo, fixtureSessions, otherServer, remotePaseo, remoteSessions, HOST_ID, HOST_LABEL, invokeOtherRpc, invokeRpc, scenario, setHostStatus, simulateUpdate } from "./runtime";
+import { InstallationServer, useHosts } from "./sdk-client";
 import { Icon, ToastLayer } from "./sdk-react-native";
 import { PluginPopover, SHEET_BELOW_WIDTH } from "./plugin-popover";
 import { shellColors, themeName } from "./theme";
@@ -28,6 +29,13 @@ const subscribeRpc: PluginSubscribe = (method) => {
   logHostEvent("paseo.unsupported", `subscribe ${method}`);
   throw new Error(`${method} subscriptions are not simulated in the review prototype.`);
 };
+/** Paseo binds every surface to the server whose installation contributed it: its API, plugin calls and settings. */
+function Installation({ serverId, children }: { serverId: string; children: ReactNode }) {
+  const main = serverId === HOST_ID;
+  return <InstallationServer.Provider value={serverId}><PaseoApiProvider paseo={(main ? fakePaseo : remotePaseo) as unknown as PluginPaseoApi}>
+    <PluginRpcProvider invoke={main ? invokeRpc : invokeOtherRpc} subscribe={subscribeRpc}>{children}</PluginRpcProvider>
+  </PaseoApiProvider></InstallationServer.Provider>;
+}
 /** Paseo 0.16: the user picks a plugin's sidebar view under Settings > Sidebar > Sidebar view; `?sidebar=kontor` stands for that choice. */
 const KONTOR_SIDEBAR = new URLSearchParams(window.location.search).get("sidebar") === "kontor";
 /** Paseo's own sidebar width and header rows, as measured on 0.16.1; each row has an on/off switch under Settings > Sidebar > Header. */
@@ -63,7 +71,8 @@ export function HostShell() {
   const [headerRows, setHeaderRows] = useState(PASEO_HEADER_ROWS_START_OPEN);
   useSyncExternalStore(subscribeRegistry, registryVersion);
   const events = useSyncExternalStore(subscribeHostEvents, () => hostEvents().length);
-  useEffect(() => setOpenScreenHandler((route) => setStack((current) => [...current, route])), []);
+  // Paseo closes the phone sidebar before it opens a plugin screen (`showMobileAgent`).
+  useEffect(() => setOpenScreenHandler((route) => { setDrawer(false); setStack((current) => [...current, route]); }), []);
   const push = (route: HostRoute) => setStack((current) => [...current, route]);
   const back = () => setStack((current) => current.length > 1 ? current.slice(0, -1) : current);
   const navigation = useMemo(() => ({
@@ -80,20 +89,22 @@ export function HostShell() {
   const activeHost = route.kind === "agent" ? route.hostId ?? HOST_ID : HOST_ID;
   const ref = <Kind extends string>(kind: Kind, id: string) => ({ kind, key: JSON.stringify([activeHost, id]), hostId: activeHost, id });
   const activeWorkspaceId = route.kind === "workspace" ? route.workspaceId : route.kind === "agent" && activeHost === HOST_ID ? fixtureSessions().find((value) => value.agent.id === route.agentId)?.agent.workspaceId ?? null : null;
-  const SidebarView = KONTOR_SIDEBAR ? contributedSidebarView()?.Component : undefined;
-  const sidebarView = SidebarView ? <SidebarView theme={theme} layout={hostProps.layout} dismiss={() => setDrawer(false)}
+  const hosts = useHosts();
+  const chosenView = KONTOR_SIDEBAR ? contributedSidebarView() : null, SidebarView = chosenView?.Component;
+  const sidebarView = SidebarView ? <Installation key={chosenView!.serverId} serverId={chosenView!.serverId}><SidebarView theme={theme} layout={hostProps.layout} dismiss={() => setDrawer(false)}
     active={{ agent: route.kind === "agent" ? ref("agent", route.agentId) : null, workspace: activeWorkspaceId ? ref("workspace", activeWorkspaceId) : null }}
     navigation={{ openAgent: (agent: { hostId: string; id: string }) => {
       navigation.openAgent({ agentId: agent.id, serverId: agent.hostId });
       setDrawer(false);
-    }, openWorkspace: (workspace: { id: string }) => { navigation.openWorkspace({ workspaceId: workspace.id }); setDrawer(false); } }} /> : null;
+    }, openWorkspace: (workspace: { id: string }) => { navigation.openWorkspace({ workspaceId: workspace.id }); setDrawer(false); } }} /></Installation> : null;
 
   let body;
   let title = "Kontor";
   if (route.kind === "screen") {
-    const screen = contributedScreen(route.screenId);
+    const serverId = route.hostId ?? HOST_ID, screen = contributedScreen(route.screenId, serverId);
     const Component = screen?.Component;
-    body = Component ? <Component key={`${stack.length}:${JSON.stringify(route.params)}`} {...hostProps} params={route.params} /> : <Text style={{ color: colors.foreground, padding: 20 }}>Screen {route.screenId} is not contributed.</Text>;
+    body = Component ? <Installation serverId={serverId}><Component key={`${stack.length}:${JSON.stringify(route.params)}`} {...hostProps}
+      host={{ id: serverId, label: hosts.find((host) => host.serverId === serverId)?.label ?? serverId }} params={route.params} /></Installation> : <Text style={{ color: colors.foreground, padding: 20 }}>Screen {route.screenId} is not contributed.</Text>;
   } else if (route.kind === "agent" && route.hostId === otherServer) {
     title = remoteSessions.find(row => row.agent.id === route.agentId)?.agent.title ?? "Missing remote session";
     body = <Text testID="remote-session-title" style={{ color: colors.foreground }}>{title}</Text>;

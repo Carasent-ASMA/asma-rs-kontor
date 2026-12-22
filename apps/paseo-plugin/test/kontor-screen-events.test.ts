@@ -83,7 +83,8 @@ import { historicalPlanProgress } from "../client/page-data";
 import { AnchoredMenu, MenuItem } from "../client/anchored-menu";
 import { DisclosureChevron } from "../client/page-controls";
 import { SessionsScreen } from "../client/sessions-screen";
-import { selectSessionServer, serverName, ServerChoices } from "../client/session-server";
+import { joinInstallations } from "../client/installations";
+import { selectSessionServer, serverName, ServerChoices, sessionServer } from "../client/session-server";
 import { NativeFreshnessPill } from "../client/native-freshness";
 import { KontordBanner } from "../client/kontord-banner";
 import { DEFAULT_PLAN_VIEW, type PlanView } from "../client/plan-reader";
@@ -1319,6 +1320,39 @@ describe("Kontor project picker server selection", () => {
       expect(model.organizationSave).not.toHaveBeenCalled();
       expect(screen.props.navigation!.openAgent).not.toHaveBeenCalled();
     } finally { selectSessionServer(undefined); }
+  });
+
+  it("opens a server's own Kontor when it has one in this app, and offers nothing of this server while it is chosen", () => {
+    model.hosts = [{ serverId: "main", label: "Host", status: "online" }, { serverId: "other", label: "Other", status: "online" }];
+    const kontor = () => ({ show: vi.fn(), hide: vi.fn(), open: vi.fn() });
+    const main = kontor(), other = kontor(), leave = [joinInstallations("main", main), joinInstallations("other", other)];
+    const screen = mount(true, { tab: "Sessions" }, { hostId: "main" });
+    const choose = (id: string) => { screen.openPicker(); (screen.elements().find(node => node.type === ServerChoices)!.props.onSelect as (id: string) => void)(id); screen.render(); };
+    try {
+      choose("other");
+      expect(sessionServer()).toBe("other");
+      expect(other.open).toHaveBeenCalledOnce();
+      // Paseo may keep this page, or show it again on the way back: neither the other server's list nor this one's controls.
+      const notice = () => screen.elements().find(node => node.props.here === "Host" && node.props.name === "Other");
+      const drawn = () => [notice(), screen.elements().find(node => node.props.serverId === "other"), screen.elements().find(node => node.type === SessionsScreen), screen.picker()].map(Boolean);
+      expect(drawn()).toEqual([true, false, false, false]);
+      (notice()!.props.onOpen as () => void)();
+      expect([sessionServer(), other.open.mock.calls.length]).toEqual(["other", 2]);
+      (notice()!.props.onBack as () => void)(); screen.render();
+      expect([sessionServer(), main.open.mock.calls.length, ...drawn()]).toEqual(["main", 0, false, false, true, true]);
+      // The same when the choice comes from the sidebar, or that server's Kontor loads while its list is shown here.
+      leave.pop()!(); selectSessionServer("other"); screen.render();
+      expect(drawn()).toEqual([false, true, false, false]);
+      leave.push(joinInstallations("other", other)); screen.render();
+      expect([other.open.mock.calls.length, ...drawn()]).toEqual([2, true, false, false, false]);
+      // An accepted request for this server still moves the choice back, as it does from another server's list.
+      screen.props.params = { target: handOffOpen("main", { kind: "overview" }) };
+      screen.render(); screen.commit(); screen.render();
+      expect(sessionServer()).toBe("main");
+      // This page is already the chosen server's own; choosing it opens nothing again.
+      choose("main");
+      expect([main.open.mock.calls.length, other.open.mock.calls.length]).toEqual([0, 2]);
+    } finally { leave.forEach(stop => stop()); selectSessionServer(undefined); }
   });
 
   it("distinguishes servers with equal names by their stable id", () => {

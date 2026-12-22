@@ -43,7 +43,8 @@ import { GraphPage } from "./graph-page";
 import { contextPlanSources, resolveContextPlan, refreshContextSource } from "./navigation-state";
 import { NativeFreshnessPill } from "./native-freshness";
 import { useSessionDirectory } from "./use-session-directory";
-import { selectSessionServer, serverName, ServerChoices, useSessionServer } from "./session-server";
+import { useInstallations } from "./installations";
+import { openSessionServer, selectSessionServer, serverName, ServerChoices, useSessionServer } from "./session-server";
 import { StartSwitchSheet, SWITCH_SHEET, useStartSwitch } from "./start-switch-sheet";
 import type { LeadSource } from "./new-lead-source";
 import { switchViewPatch, type SwitchView } from "./session-state-shortcuts";
@@ -82,6 +83,7 @@ function HostScreen(props: PluginScreenProps) {
   const hosts = useHosts();
   const selectedServer = useSessionServer();
   const remote = selectedServer && selectedServer !== host.id ? selectedServer : null;
+  const remoteKontor = useInstallations().has(remote ?? "");
   const multiple = hosts.length > 1;
   const hostStatus = hosts.find((candidate) => candidate.serverId === host.id)?.status ?? "offline";
   const organization = useOrganizationSettings();
@@ -263,7 +265,7 @@ function HostScreen(props: PluginScreenProps) {
   const chooseServer = (id: string) => {
     setMenu(null);
     setPickerQuery("");
-    selectSessionServer(id);
+    openSessionServer(id, host.id);
   };
   const back = () => {
     if (remote) { chooseServer(host.id); return; }
@@ -431,6 +433,10 @@ function HostScreen(props: PluginScreenProps) {
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
     teamsView={readPageView(host.id, route, DEFAULT_TEAMS_VIEW)} onTeamsView={(view) => { writePageView(host.id, route, view); setTeamsViewRevision((revision) => revision + 1); }}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => { writeRouteView(host.id, route, { offset }); }} />;
+  // Paseo does not tell a page whether it is in front, so this one never opens the other by itself. It only stops
+  // offering its own server's controls while another one is chosen.
+  if (remoteKontor) return <ChosenServerPage root={rootRef} name={serverName(hosts, remote!, hosts.find(item => item.serverId === remote)?.label ?? remote!)} here={serverName(hosts, host.id, host.label)}
+    colors={colors} onOpen={() => chooseServer(remote!)} onBack={back} />;
   if (remote) return <RemoteServerPage key={remote} root={rootRef} serverId={remote} colors={colors} layout={layout}
     navigation={props.navigation} onSelect={chooseServer} onBack={back} />;
   return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}><KeyboardAvoidingView behavior={layout.platform === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
@@ -463,6 +469,18 @@ function HostScreen(props: PluginScreenProps) {
     </View>
   </KeyboardAvoidingView></SafeAreaView></ControlHelpProvider>;
 }
+/** Another server is chosen and has its own Kontor in this app: that one shows it, with that server's controls. */
+function ChosenServerPage({ root, name, here, colors, onOpen, onBack }: { root: React.RefObject<View | null>; name: string; here: string; colors: Colors; onOpen(): void; onBack(): void }) {
+  return <SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}>
+    <View ref={root} testID="kontor-chosen-server" style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 16 }}>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600", textAlign: "center" }}>You chose {name}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, textAlign: "center" }}>This page belongs to {here}. {name} has its own Kontor page.</Text>
+      <Action small colors={colors} label={`Open ${name}`} onPress={onOpen} />
+      <Action small colors={colors} label={`Back to ${here}`} onPress={onBack} />
+    </View>
+  </SafeAreaView>;
+}
+
 /** Only native Paseo navigation crosses servers. The original project's route and settings stay on its installation. */
 function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect, onBack }: Pick<PluginScreenProps, "layout" | "navigation"> & {
   root: React.RefObject<View | null>; serverId: string; colors: Colors; onSelect(id: string): void; onBack(): void;

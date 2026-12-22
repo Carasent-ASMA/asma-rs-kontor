@@ -867,26 +867,36 @@ at the top of the sidebar and choose a name.
 
 The screen and sidebar share the browsing choice across this app's Kontor
 installations, so switching on one moves the other with it even when Paseo
-renders them from different hosts. Paseo
-draws one sidebar view per id for the whole app, from the first host in
-its order. This view therefore has its own id, `kontor/kontor-servers`,
-so an older Kontor on another host cannot supply it. A saved choice of
-the older `kontor/kontor` moves over by itself. Both ids appear as
-**Kontor** in the list, and either one opens this view. Switching leaves your customer and project settings unchanged. Choose the
-original server or tap **Back to Kontor** to return. A disconnected server
+renders them from different hosts. Switching leaves your customer and
+project settings unchanged. To return, choose the original server again. A disconnected server
 stays selected until you switch or it reconnects. Before your first choice,
 the sidebar follows the focused session. An explicit choice, including a
 return to the original server, keeps the sidebar on that server for this
 app session. Explicit requests to open a local Kontor view return to
 the installation that handles the request.
 
-Another connected Paseo server shows the usual session list: state
-filters, search, newest activity first, and each session's state, age and
-model. This works even if that server does not run Kontor. You can open
-its sessions, copy their IDs and read their details. Starting or changing
-sessions there, Favorites, token totals, projects and the layout choice
-belong to the original server and stay off. Paseo’s own plugin header
-picker only lists servers that provide the full screen.
+Install the same Kontor version on every server you use. The server you
+choose is then shown by its own Kontor: New chat, New lead, archive,
+rename, Favorites, projects and token totals work on that server, with its
+own settings. Choosing it on the full screen opens its Kontor page. If you
+choose it in the sidebar while another server's Kontor page is open, that
+page names the chosen server and offers **Open** and **Back to** instead of
+its own controls. **Open Kontor** and **Back to Kontor** open the chosen
+server's page.
+
+A server without Kontor, or with an older one, shows the usual session
+list: state filters, search, newest activity first, and each session's
+state, age and model. You can open its sessions, copy their IDs and read
+their details. To start or change sessions there, install or update Kontor
+on that server. Paseo’s own plugin header picker only lists servers that
+provide the full screen.
+
+Paseo draws one sidebar view per id for the whole app, from the first
+server in its order that offers it. The chosen server's Kontor offers
+`kontor/kontor-sidebar`, and the others withdraw it until they are chosen.
+Older versions use the ids `kontor/kontor-servers` and `kontor/kontor` and
+never withdraw them, so a saved choice of either moves to the new id. All
+three appear as **Kontor** in Paseo's list, and each opens this view.
 
 **Projects on this host.** Open **All projects** above the sidebar filters,
 or use **Kontor → Settings → Organization and projects**. Add an existing folder
@@ -1040,7 +1050,7 @@ reconcile any late workspace with the operator before trying another start.
   Return with the **← Kontor** composer pill (for a live agent with a
   workspace), the persistent plugin sidebar entry, the global **Open Kontor**
   Command Center item or, from an opened session's Command Center, **Back to
-  Kontor**. The pill and both commands open the same host's Kontor screen.
+  Kontor**. The pill opens the same host's Kontor screen; both commands open the chosen server's.
   **Back to Kontor** does the same as **Open Kontor**; it is an agent-context
   command with the keywords back and return. The plugin SDK gives a command no
   key binding of its own. The

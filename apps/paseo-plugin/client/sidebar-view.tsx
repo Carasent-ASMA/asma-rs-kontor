@@ -14,17 +14,19 @@ import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
 import { ServerChoices, selectSessionServer, serverName, useSessionServer } from "./session-server";
 import { AnchoredMenu } from "./anchored-menu";
 import { ControlHelpProvider } from "./control-help";
+import { drawSidebarFor, useInstallations, type Installation } from "./installations";
 import { recordVisit } from "./recent-sessions";
 import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor, withdrawHandOff, type HandOffTarget, type SessionNavigation } from "./session-actions";
 import { useStartSwitch } from "./start-switch-sheet";
 import { useSessionDirectory } from "./use-session-directory";
 
-export const KONTOR_SIDEBAR_VIEW_ID = "kontor-servers";
 /**
- * Builds before the server picker register this id. Paseo draws one view per id for the whole app, from the first
- * installation in host order, so an older Kontor on any connected host would supply the sidebar under this id.
+ * Paseo draws one view per id for the whole app, from the first installation in host order. Every Kontor offering this
+ * id also knows how to step aside for the shown server's own one, so an older build elsewhere never keeps the sidebar.
  */
-export const LEGACY_SIDEBAR_VIEW_ID = "kontor";
+export const KONTOR_SIDEBAR_VIEW_ID = "kontor-sidebar";
+/** Ids of builds that never step aside: with the server picker, and before it. */
+export const LEGACY_SIDEBAR_VIEW_IDS = ["kontor-servers", "kontor"] as const;
 
 /**
  * Paseo's own client state supplies the refs its navigation accepts: `useAgents` and `useWorkspaces` return the refs
@@ -75,16 +77,22 @@ export function sidebarHost(active: PluginSidebarViewProps["active"], hosts: rea
   return { hostId, label: host?.label ?? hostId, status: host?.status ?? "offline" };
 }
 
-export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor: OpenKontor }) {
+export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor: OpenKontor; installation: Installation }) {
   const hosts = useHosts();
   const host = sidebarHost(props.active, hosts, useSessionServer());
+  const hostId = host?.hostId, installations = useInstallations();
+  useEffect(() => { if (hostId) drawSidebarFor(hostId); }, [hostId, installations]);
   if (!host) return <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, padding: 12 }}>No Paseo host connected.</Text>;
+  // That server's own Kontor takes over, so New chat, projects and every action here are its own. Until this one has
+  // joined it cannot step aside, so it goes on listing that server's sessions instead of leaving the sidebar empty.
+  const drawer = installations.get(host.hostId);
+  if (drawer && drawer !== props.installation && [...installations.values()].includes(props.installation)) return null;
   return <HostSidebar key={host.hostId} {...props} hosts={hosts} hostId={host.hostId} hostLabel={host.label} hostStatus={host.status} />;
 }
 
 /**
  * The third surface of Kontor's Start or switch body, after the screen's sheet and the composer popover: the same state
- * tiles, search and session directory. A different server offers native session navigation only.
+ * tiles, search and session directory. A server without its own Kontor in this app offers native session navigation only.
  * Unlike the popover it has native navigation, so a row opens its session directly and stays put beside the conversation.
  * The server picker belongs to the sidebar. It never writes the organization or project settings.
  * The session the focused pane shows on this host is a Last visited visit, recorded when the view mounts and whenever

@@ -28,4 +28,16 @@ describe("shared browser server selection", () => {
     other.selectSessionServer(undefined);
     expect(useSessionServer()).toBeUndefined();
   });
+
+  it("shares the choice with builds that already use this store", () => {
+    // A server may still run an earlier build: same key, same shape, told about every change.
+    const listener = vi.fn(), holder = globalThis as unknown as Record<symbol, { value: unknown; listeners: Set<() => void> }>;
+    const store = holder[Symbol.for("kontor.session-server.selection@1")]!;
+    store.listeners.add(listener);
+    selectSessionServer("srv_b");
+    expect([store.value, listener.mock.calls.length]).toEqual(["srv_b", 1]);
+    store.listeners.delete(listener);
+    store.value = "srv_a";
+    expect(useSessionServer()).toBe("srv_a");
+  });
 });
