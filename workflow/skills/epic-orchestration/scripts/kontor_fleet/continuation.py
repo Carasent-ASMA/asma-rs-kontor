@@ -506,7 +506,9 @@ try {
   const parent=operation?.parentInput;
   function checkParent(a) {
     if (parent && (!parent.owner || a?.labels?.["paseo.parent-agent-id"]!==parent.owner ||
-        a.labels["paseo.parent-server-id"]!==instance.serverId ||
+        // Paseo addresses a missing parent server label to this daemon.
+        (Object.hasOwn(a.labels,"paseo.parent-server-id") &&
+         a.labels["paseo.parent-server-id"]!==instance.serverId) ||
         (a.parentAgentId!=null && a.parentAgentId!==parent.owner))) throw Error();
   }
   async function readTimeline(...args) {

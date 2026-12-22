@@ -302,8 +302,11 @@ class NativeReply(unittest.TestCase):
         probe = "00000000-0000-4000-8000-000000000042"
         work = "00000000-0000-4000-8000-000000000043"
         self.a["info"]["ParentAgentId"] = parent
-        labels = self.a["seat"]["labels"]
-        labels.update({"paseo.parent-agent-id": parent, "paseo.parent-server-id": "host"})
+        # Check host identity independently of the requested placement labels.
+        labels = self.a["seat"]["labels"].copy()
+        self.a["seat"]["labels"].update(
+            {"paseo.parent-agent-id": parent, "paseo.parent-server-id": "host"}
+        )
         check = self.inputs[0]["text"]
         attempt.update(ready_id=probe, parent_input={"owner": parent, "id": work})
 
@@ -1595,9 +1598,8 @@ class ParentDelivery(unittest.TestCase):
             result = owner.paseo(*args)
             if args[0] == "run":
                 self.a = owner.agents[-1]
-                self.a["seat"]["labels"].update(
-                    {"paseo.parent-agent-id": parent, "paseo.parent-server-id": "host"}
-                )
+                # Local CLI launches carry only the parent agent label.
+                self.a["seat"]["labels"]["paseo.parent-agent-id"] = parent
                 self.inputs = [delivery(parent, args[-1], probe), self.a["rows"][1]]
                 NativeReply.write(self, alter=lambda doc: doc.update(loseAck=True))
             return result
