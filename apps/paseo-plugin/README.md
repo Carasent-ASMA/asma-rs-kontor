@@ -2846,9 +2846,10 @@ Windows limits are fail-closed:
 - YAML must use LF; a Git for Windows CRLF checkout is refused. The repository
   `.gitattributes` enforces LF for tracked YAML, and a config folder needs the
   same.
-- When Paseo is installed as a `.cmd`/`.ps1` shim, pass
-  `--paseo-command <absolute path to paseo.exe>` to the installer; never
-  `shell: true`.
+- The installer uses the desktop app at
+  `%LOCALAPPDATA%\Programs\Paseo\Paseo.exe` by default. When Paseo is
+  installed elsewhere, pass `--paseo-command <absolute path to Paseo.exe>`; a
+  `.cmd`/`.ps1` shim cannot be started, and never use `shell: true`.
 - Scoped-permission goals and pinned dispositions require POSIX uid and file
   modes and fail closed (`invalid`, `registered: false`).
 - Owner-only mode bits do nothing on Windows; privacy comes from the profile

@@ -128,9 +128,10 @@ full plugin qualification: `server/codex-usage.ts` and
 `fstat`, and `server/project-identity.ts` loses `O_NOFOLLOW` where the flag is
 undefined.
 
-When Paseo is installed as a `.cmd`/`.ps1` shim, pass the absolute path to
-`paseo.exe` through `--paseo-command <absolute path to paseo.exe>` for the
-installer. Never use `shell: true`.
+The installer uses the desktop app at
+`%LOCALAPPDATA%\Programs\Paseo\Paseo.exe` by default. When Paseo is installed
+elsewhere, pass `--paseo-command <absolute path to Paseo.exe>`; a `.cmd`/`.ps1`
+shim cannot be started. Never use `shell: true`.
 
 Tracked YAML must keep LF line endings. The repository `.gitattributes`
 enforces `text eol=lf` for `*.yml` and `*.yaml` so Git for Windows does not

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, cp, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -8,6 +8,8 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 // @ts-expect-error The installer is a plain ES module script without declarations.
 import { main } from "../scripts/install.mjs";
+// @ts-expect-error A plain ES module without declarations.
+import { defaultPaseoCommand, parseAnswer } from "../scripts/paseo-command.mjs";
 import { DEFAULT_SESSION_PROMPTS_YAML } from "../server/session-prompts-default";
 import { activate, loadPromptCatalog, preview, promptsRoot } from "../server/session-prompts";
 
@@ -51,6 +53,26 @@ const supported = (home: string) => ["plugin", "install", PLUGIN, "--json", "--h
 const reloaded = (home: string) => ["plugin", "reload", "kontor", "--json", "--home", home];
 
 describe("plugin installation entry point", () => {
+  it("defaults to the installed desktop executable on Windows only, and to paseo when it is absent", async () => {
+    const local = await mkdtemp(join(tmpdir(), "kontor-install-")); dirs.push(local);
+    expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "win32")).toBe("paseo");
+    const app = join(local, "Programs", "Paseo");
+    await mkdir(app, { recursive: true });
+    await writeFile(join(app, "Paseo.exe"), "");
+    expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "win32")).toBe(join(app, "Paseo.exe"));
+    expect(defaultPaseoCommand({ LOCALAPPDATA: local }, "darwin")).toBe("paseo");
+    expect(defaultPaseoCommand({}, "win32")).toBe("paseo");
+  });
+
+  it("reads the JSON answer after the desktop executable's startup log line, and still refuses other output", () => {
+    const line = "\r\n12:00:00.000 > [desktop] app startup { version: '0.22.3', platform: 'win32', isPackaged: true }\n";
+    expect(parseAnswer('[{"id":"kontor"}]')).toEqual([{ id: "kontor" }]);
+    expect(parseAnswer(`${line}[\n  {\n    "id": "kontor"\n  }\n]\n`)).toEqual([{ id: "kontor" }]);
+    expect(parseAnswer(`${line}{\n  "id": "kontor"\n}\n`)).toEqual({ id: "kontor" });
+    expect(() => parseAnswer(line)).toThrow(SyntaxError);
+    expect(() => parseAnswer(`${line}{ "id": `)).toThrow(SyntaxError);
+  });
+
   it("installs through the supported path, seeds the neutral default for a fresh folder, activates and binds; a rerun upgrades by reload without changing it", async () => {
     const s = await scene();
     await rm(s.source);

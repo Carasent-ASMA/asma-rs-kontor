@@ -18,6 +18,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs, promisify } from "node:util";
+import { defaultPaseoCommand, parseAnswer } from "./paseo-command.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ID = "kontor";
@@ -27,7 +28,7 @@ const USAGE = `usage: install.mjs --config-dir DIR --paseo-project ID... [--revi
   --paseo-project  each Paseo project whose new sessions use this project's prompts (projectId in paseo workspace ls --json)
   --revision       activate custom content: the revision session-prompts.mjs preview printed after your review
   --paseo-home     the Paseo home to install into (default $PASEO_HOME or ~/.paseo)
-  --paseo-command  the Paseo CLI (default paseo)`;
+  --paseo-command  the Paseo CLI (default paseo; on Windows the installed desktop Paseo.exe)`;
 
 export async function main(argv, env = process.env) {
   let values;
@@ -48,8 +49,8 @@ export async function main(argv, env = process.env) {
   try { plan = await prompts.planSetup(root, defaults.DEFAULT_SESSION_PROMPTS_YAML, input, defaults.PREVIOUS_DEFAULT_REVISIONS); }
   catch (error) { return failed("plan", error, prompts, "Nothing was installed or changed."); }
   const { text: _text, ...planned } = plan;
-  const command = values["paseo-command"] ?? "paseo", pluginDir = resolve(here, "..");
-  const paseo = async (args) => JSON.parse((await promisify(execFile)(command, [...args, "--json", "--home", paseoHome], { timeout: 300_000, maxBuffer: 4 << 20 })).stdout);
+  const command = values["paseo-command"] ?? defaultPaseoCommand(env), pluginDir = resolve(here, "..");
+  const paseo = async (args) => parseAnswer((await promisify(execFile)(command, [...args, "--json", "--home", paseoHome], { timeout: 300_000, maxBuffer: 4 << 20 })).stdout);
   let configured;
   try {
     const listed = await paseo(["plugin", "ls"]);
