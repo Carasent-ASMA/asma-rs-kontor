@@ -174,13 +174,12 @@ function HostScreen(props: PluginScreenProps) {
   }, [props.params.sheet, props.params.at]);
   // A composer popover hands its open to this screen by a one-shot key. A used, replaced or foreign key opens
   // nothing and says nothing: this screen is already where to choose again. A sidebar tile also names the host it
-  // showed, so a screen opened on another host explains the mismatch instead of swallowing the tile as stale.
+  // showed, so a screen opened on another host browses that host's sessions instead of swallowing the tile as stale.
   useEffect(() => {
     const shownHostId = props.params.handoffHost;
     if (props.params.target && shownHostId && shownHostId !== host.id && pendingHandOffHost(props.params.target) === shownHostId) {
       withdrawHandOff(props.params.target);
-      const shown = hosts.find((candidate) => candidate.serverId === shownHostId)?.label ?? shownHostId;
-      toast.error(`This Kontor sidebar shows ${shown}; the full Kontor screen opens on ${host.label} only. Use the sidebar rows for ${shown}, or open Kontor on ${host.label}.`);
+      selectSessionServer(shownHostId);
       return;
     }
     const result = openHandOff({ hostId: host.id, key: props.params.target, entries: directory.state.entries, navigation: props.navigation, onOverview: showOverview, onView: showView });

@@ -8,7 +8,7 @@ import { SummaryAttachmentHelp } from "./summary-attachments";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
-import { getPaseoClient, useHosts, useRpc, type PluginButtonContentProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { getPaseoClient, useHosts, useRpc, type PluginHostProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import { readCreateOptions, type CreateOptions, type CreateOutcome, type CreateScope } from "../shared/session-create";
 import { handOffOpen, withdrawHandOff, type HandOffTarget, type OpenSessionResult } from "./session-actions";
@@ -743,7 +743,17 @@ export function StartSwitchSheet({ anchor, root, rootSize, onClose, ...props }: 
  * session navigation, so each open is handed once to the Kontor screen, which opens it by exact ID (`openHandOff`).
  * Whether this app lets plugins open sessions is the screen's to say, so rows stay openable here.
  */
-export function StartSwitchPopover(props: PluginButtonContentProps & { openScreen: (input: PluginOpenScreenInput) => void; screenId: string; summaryAttachmentAvailable?: boolean }) {
+export type StartSwitchPopoverProps = PluginHostProps & {
+  /** Paseo's composer pill popover passes the agent and workspace without the button's `context` union. */
+  context?: "agent" | "workspace";
+  workspaceId: string;
+  agentId?: string;
+  close(): void;
+  openScreen: (input: PluginOpenScreenInput) => void;
+  screenId: string;
+  summaryAttachmentAvailable?: boolean;
+};
+export function StartSwitchPopover(props: StartSwitchPopoverProps) {
   const { host, theme, layout, workspaceId, close, openScreen, screenId } = props;
   const hostStatus = useHosts().find((candidate) => candidate.serverId === host.id)?.status ?? "offline";
   // Reads the shared directory without setting its Archived choice; the switcher leaves archived sessions out.
@@ -784,7 +794,9 @@ export function StartSwitchPopover(props: PluginButtonContentProps & { openScree
       const failure = handOff({ kind: "created", outcome });
       return failure ? { ok: false, reason: "navigation", message: failure } : { ok: true, handoff: true };
     },
-    onClose: close, initialScope: { workspaceId }, popover: true, currentId: props.context === "agent" ? props.agentId : null, currentWorkspaceId: workspaceId });
+    // The composer pill always belongs to one agent; Paseo 0.22 hands its id in the popover props without `context`.
+    onClose: close, initialScope: { workspaceId }, popover: true,
+    currentId: props.context === undefined || props.context === "agent" ? props.agentId ?? null : null, currentWorkspaceId: workspaceId });
   return <ControlHelpProvider colors={theme.colors}><View testID="kontor-switch-popover" style={{ gap: 4 }}>{header}{body}{footer}<SummaryAttachmentHelp available={props.summaryAttachmentAvailable ?? false} colors={theme.colors} /></View></ControlHelpProvider>;
 }
 

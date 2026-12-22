@@ -1889,6 +1889,15 @@ describe("Start or switch popover from the composer pill", () => {
     expect(byTestId(pop({ compact: true }).tree, "kontor-switch-search")?.props.autoFocus).toBe(false);
   });
 
+  it("follows the composer agent when Paseo passes agentId without the button context", () => {
+    const p = pop({ entries: [sessionEntry("agent-a", { title: "Current A", workspaceId: "wks-adam" }), sessionEntry("agent-b", { title: "Current B", workspaceId: "wks-adam" })] });
+    // Paseo 0.22 hands composer popovers hostProps, workspaceId and agentId; `context` is absent at runtime.
+    delete (p.props as { context?: unknown }).context;
+    Object.assign(p.props, { agentId: "agent-a" }); p.render();
+    expect(byTestId(p.tree, "kontor-switch-heading")!.props.children).toBe("Current A");
+    expect(text(within(p.tree, "session-row-agent-a"))).toContain("open now");
+  });
+
   it("follows the actual composer session and rename without using searched or previewed rows", () => {
     const p = pop({ entries: [sessionEntry("agent-a", { title: "Current A", workspaceId: "wks-adam" }), sessionEntry("agent-b", { title: "Current B", workspaceId: "wks-adam" })] });
     const heading = () => byTestId(p.tree, "kontor-switch-heading")!.props;

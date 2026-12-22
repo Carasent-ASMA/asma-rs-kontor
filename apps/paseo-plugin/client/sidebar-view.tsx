@@ -19,7 +19,12 @@ import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor
 import { useStartSwitch } from "./start-switch-sheet";
 import { useSessionDirectory } from "./use-session-directory";
 
-export const KONTOR_SIDEBAR_VIEW_ID = "kontor";
+export const KONTOR_SIDEBAR_VIEW_ID = "kontor-servers";
+/**
+ * Builds before the server picker register this id. Paseo draws one view per id for the whole app, from the first
+ * installation in host order, so an older Kontor on any connected host would supply the sidebar under this id.
+ */
+export const LEGACY_SIDEBAR_VIEW_ID = "kontor";
 
 /**
  * Paseo's own client state supplies the refs its navigation accepts: `useAgents` and `useWorkspaces` return the refs
@@ -54,7 +59,7 @@ export function openKontor(openScreen: (input: PluginOpenScreenInput) => void, s
   catch (error) { withdrawHandOff(key); return error instanceof Error && error.message ? error.message : "Paseo could not open Kontor."; }
 }
 
-/** The shown host rides along so a screen opened on another host can explain the mismatch instead of ignoring the tile. */
+/** The shown host rides along so a screen opened on another host can browse it instead of ignoring the tile. */
 type OpenKontor = (key: string, handoffHost: string) => string | null;
 
 /**

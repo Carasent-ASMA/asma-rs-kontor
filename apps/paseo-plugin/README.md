@@ -865,13 +865,19 @@ The same choices appear in **Switch project** on the screen and sidebar.
 The chat composer stays on its own host. For a shortcut, tap **Server**
 at the top of the sidebar and choose a name.
 
-The screen and sidebar share the browsing choice for this plugin instance.
-Switching leaves your customer and project settings unchanged. Choose the
+The screen, sidebar and composer popover share the browsing choice across
+this app's Kontor installations, so switching on one surface moves the
+others with it even when Paseo renders them from different hosts. Paseo
+draws one sidebar view per id for the whole app, from the first host in
+its order. This view therefore has its own id, `kontor/kontor-servers`,
+so an older Kontor on another host cannot supply it. A saved choice of
+the older `kontor/kontor` moves over by itself. Both ids appear as
+**Kontor** in the list, and either one opens this view. Switching leaves your customer and project settings unchanged. Choose the
 original server or tap **Back to Kontor** to return. A disconnected server
 stays selected until you switch or it reconnects. Before your first choice,
 the sidebar follows the focused session. An explicit choice, including a
 return to the original server, keeps the sidebar on that server for this
-plugin session. Explicit requests to open a local Kontor view return to
+app session. Explicit requests to open a local Kontor view return to
 the installation that handles the request.
 
 You can search and open existing sessions on another connected Paseo
