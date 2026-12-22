@@ -30,7 +30,7 @@ export type HostEvent = {
     | "captured.loaded"
     | "captured.missing"
     | "composer.pill"
-    | "host.header";
+    | "host.header" | "other.rpc" | "other.settings.save";
   readonly detail: string;
 };
 

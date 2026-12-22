@@ -1,4 +1,4 @@
-import { selectSessionServer, useSessionServer } from "./session-server";
+import { openSessionServer, selectSessionServer, useSessionServer } from "./session-server";
 import { useSessionFolder } from "./use-session-folder";
 import { isFolderProject, readProjectHost } from "../shared/project-folders";
 import { ProjectChip, ProjectPanel, type ProjectMode } from "./project-panel";
@@ -464,7 +464,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   };
   const chronological = status === "recent" || status === "activity";
   const layout = chronological ? "flat" : presentation.layout;
-  const unavailable = remote ? hostStatus === "online" ? "You can open sessions on this server, but not start or change them from here." : "Sessions open again when this server reconnects."
+  const unavailable = remote ? hostStatus === "online" ? "You can open sessions on this server. To start or change them, install or update Kontor there." : "Sessions open again when this server reconnects."
     : !sameHost ? "These project settings belong to a different host. Reconnect before creating a session."
     : organization.state.status !== "ready" ? "Waiting for this host’s project settings." : createAvailability(create.state);
   const tall = compact || COARSE_POINTER;
@@ -702,7 +702,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   }
   if (panel) {
     const content = <ProjectPanel initial={panel} state={organization.state} hostId={hostId} online={hostStatus === "online"} colors={colors}
-      onSelectServer={popover ? undefined : id => { setPanel(null); selectSessionServer(id); }}
+      onSelectServer={popover ? undefined : id => { setPanel(null); if (sidebar) selectSessionServer(id); else openSessionServer(id, hostId); }}
       onDesk={!project ? () => { setPanel(null); startNew(); } : undefined}
       onClose={id => {
         setPanel(null);

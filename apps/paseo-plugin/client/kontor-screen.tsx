@@ -43,7 +43,8 @@ import { GraphPage } from "./graph-page";
 import { contextPlanSources, resolveContextPlan, refreshContextSource } from "./navigation-state";
 import { NativeFreshnessPill } from "./native-freshness";
 import { useSessionDirectory } from "./use-session-directory";
-import { selectSessionServer, serverName, ServerChoices, useSessionServer } from "./session-server";
+import { useInstallations } from "./installations";
+import { openSessionServer, selectSessionServer, serverName, ServerChoices, useSessionServer } from "./session-server";
 import { StartSwitchSheet, SWITCH_SHEET, useStartSwitch } from "./start-switch-sheet";
 import type { LeadSource } from "./new-lead-source";
 import { switchViewPatch, type SwitchView } from "./session-state-shortcuts";
@@ -81,7 +82,9 @@ function HostScreen(props: PluginScreenProps) {
   const { host, layout } = props;
   const hosts = useHosts();
   const selectedServer = useSessionServer();
-  const remote = selectedServer && selectedServer !== host.id ? selectedServer : null;
+  const elsewhere = selectedServer && selectedServer !== host.id ? selectedServer : null;
+  // A server with its own Kontor in this app is shown there, never as a list on this one's page.
+  const remote = useInstallations().has(elsewhere ?? "") ? null : elsewhere;
   const multiple = hosts.length > 1;
   const hostStatus = hosts.find((candidate) => candidate.serverId === host.id)?.status ?? "offline";
   const organization = useOrganizationSettings();
@@ -153,7 +156,7 @@ function HostScreen(props: PluginScreenProps) {
   // Paseo opens Kontor with tab=Overview. Keep the sidebar selection on that normal entry.
   // A plan, switch sheet or accepted handoff explicitly requests this installation.
   useEffect(() => {
-    if (remote && (props.params.tab === "Plan" || props.params.sheet === SWITCH_SHEET)) {
+    if (elsewhere && (props.params.tab === "Plan" || props.params.sheet === SWITCH_SHEET)) {
       selectSessionServer(host.id);
     }
   }, [host.id, props.params.tab, props.params.sourceId, props.params.agentId, props.params.sheet, props.params.at]);
@@ -183,7 +186,7 @@ function HostScreen(props: PluginScreenProps) {
       return;
     }
     const result = openHandOff({ hostId: host.id, key: props.params.target, entries: directory.state.entries, navigation: props.navigation, onOverview: showOverview, onView: showView });
-    if (result?.ok && remote) selectSessionServer(host.id);
+    if (result?.ok && elsewhere) selectSessionServer(host.id);
     if (result && !result.ok && result.reason !== "stale") toast.error(result.message);
   }, [props.params.target, props.params.handoffHost]);
   useEffect(() => {
@@ -263,7 +266,7 @@ function HostScreen(props: PluginScreenProps) {
   const chooseServer = (id: string) => {
     setMenu(null);
     setPickerQuery("");
-    selectSessionServer(id);
+    openSessionServer(id, host.id);
   };
   const back = () => {
     if (remote) { chooseServer(host.id); return; }

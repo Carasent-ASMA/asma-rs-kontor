@@ -12,7 +12,9 @@ import { contributePromotionCommand } from "./client/promotion-command";
 import { registerTopicOffer } from "./client/topic-offer";
 import { KontorScreen } from "./client/kontor-screen";
 import { contributePlanControl } from "./client/plan-control";
-import { KONTOR_SIDEBAR_VIEW_ID, KontorSidebarView, LEGACY_SIDEBAR_VIEW_ID, openKontor } from "./client/sidebar-view";
+import { installationOf, joinInstallations, type Installation } from "./client/installations";
+import { sessionServer } from "./client/session-server";
+import { KONTOR_SIDEBAR_VIEW_ID, KontorSidebarView, LEGACY_SIDEBAR_VIEW_IDS, openKontor } from "./client/sidebar-view";
 import { SWITCH_SHEET } from "./client/start-switch-sheet";
 import {
   disposeRetainedDirectories,
@@ -22,6 +24,7 @@ import { forgetWorkspaceDirectories } from "./client/use-workspace-directory";
 
 import { registerSummaryAttachments, SummaryAttachmentAvailability } from "./client/summary-attachments";
 import { HostMonitorFooterItem } from "./client/host-monitor/footer";
+import { readProjectHost } from "./shared/project-folders";
 
 export const SESSIONS_SCREEN_ID = "sessions";
 export const SESSIONS_SIDEBAR_ID = "sessions";
@@ -29,6 +32,7 @@ export const SESSIONS_COMMAND_ID = "sessions";
 export const BACK_COMMAND_ID = "back-to-kontor";
 export const SWITCH_COMMAND_ID = "start-or-switch";
 export const HOST_MONITOR_FOOTER_ID = "host-monitor";
+const JOIN_RETRY_MS = 5_000;
 
 /** The part of Paseo's sidebar view controller used here. It exists from 0.21; before that the old id keeps working. */
 type SidebarViewController = {
@@ -55,6 +59,12 @@ function overviewEntry() {
   return { screenId: SESSIONS_SCREEN_ID, params: { tab: "Overview", at: String(Date.now()) } };
 }
 
+/** Overview of the server chosen in Kontor: on its own Kontor when it has one in this app, otherwise here. */
+function openOverview(openScreen: PluginClientContext["openScreen"]) {
+  const chosen = installationOf(sessionServer());
+  if (chosen) chosen.open(); else openScreen(overviewEntry());
+}
+
 function SessionsSidebarItem({
   host,
   currentScreen,
@@ -69,7 +79,7 @@ function SessionsSidebarItem({
       icon="Building2"
       label="Kontor"
       active={currentScreen?.screenId === SESSIONS_SCREEN_ID}
-      onPress={() => openScreen(overviewEntry())}
+      onPress={() => openOverview(openScreen)}
     />
   );
 }
@@ -97,7 +107,7 @@ export default function contribute(client: PluginClientContext): () => void {
       keywords: ["sessions", "agents", "navigator", "kontor"],
       context: "global",
       onSelect({ openScreen }) {
-        openScreen(overviewEntry());
+        openOverview(openScreen);
       },
     }),
     // The composer's Kontor pill as a command, for the Command Center of an opened session.
@@ -108,7 +118,7 @@ export default function contribute(client: PluginClientContext): () => void {
       keywords: ["back", "return", "kontor", "sessions"],
       context: "agent",
       onSelect({ openScreen }) {
-        openScreen(overviewEntry());
+        openOverview(openScreen);
       },
     }),
     client.addCommandCenterItem({
@@ -129,25 +139,37 @@ export default function contribute(client: PluginClientContext): () => void {
   ];
   const stopReturnControl = contributeReturnControl(client, SESSIONS_SCREEN_ID, summaryAttachments.available);
   const stopPlanControl = contributePlanControl(client, SESSIONS_SCREEN_ID);
+  // Owning the old ids is what lets this installation see and move a saved choice of one.
+  // ponytail: every id is listed in Settings and any of them works; drop an old id once no host runs a build that has only it.
+  let shown: ReturnType<typeof client.addSidebarView>[] | null = null;
+  const installation: Installation = {
+    show() { shown ??= [KONTOR_SIDEBAR_VIEW_ID, ...LEGACY_SIDEBAR_VIEW_IDS].map((id) => client.addSidebarView({ ...sidebarView, id })); },
+    hide() { const stop = shown; shown = null; stop?.forEach((remove) => runCleanup("sidebar view", remove)); },
+    open() { client.openScreen(overviewEntry()); },
+  };
   const sidebarView: Omit<PluginSidebarViewContribution, "id"> = {
     title: "Kontor",
     description: "Start or switch: session states, search and your desks, epics and workspaces.",
     Component: (props) => createElement(KontorSidebarView, {
-      ...props,
+      ...props, installation,
       onOpenKontor: (key: string, handoffHost: string) => openKontor((input) => client.openScreen(input), SESSIONS_SCREEN_ID, key, handoffHost),
     }),
   };
-  const stopSidebarView = client.addSidebarView({ ...sidebarView, id: KONTOR_SIDEBAR_VIEW_ID });
-  // Owning the old id is what lets this installation see and move a saved choice of it.
-  // ponytail: both ids are listed in Settings and either one works; drop the old id once no host runs a build that has only it.
-  const stopLegacySidebarView = client.addSidebarView({ ...sidebarView, id: LEGACY_SIDEBAR_VIEW_ID });
+  installation.show();
+  let stopped = false, leave: (() => void) | undefined, retry: ReturnType<typeof setTimeout> | undefined;
+  const join = () => void client.rpc(readProjectHost, {}).then(
+    (serverId) => { if (!stopped) leave = joinInstallations(serverId, installation); },
+    () => { if (!stopped) retry = setTimeout(join, JOIN_RETRY_MS); });
+  // Without plugin calls this app cannot say which server this Kontor belongs to; its sidebar then works alone.
+  if (typeof client.rpc === "function") join();
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
   // One attempt at a time, and none after a failure: Paseo may announce the rolled back choice, which would call this again.
   let adopting = false;
   const adoptLegacyChoice = () => {
-    if (adopting || !controller?.isActive(LEGACY_SIDEBAR_VIEW_ID)) return;
+    if (adopting || !controller || !LEGACY_SIDEBAR_VIEW_IDS.some((id) => controller.isActive(id))) return;
     adopting = true;
-    controller.select(KONTOR_SIDEBAR_VIEW_ID).then(() => { adopting = false; }, (error: unknown) => console.error("Kontor sidebar view could not be selected", error));
+    // Looks again afterwards: an older build on another host may have moved the same choice to its own id meanwhile.
+    controller.select(KONTOR_SIDEBAR_VIEW_ID).then(() => { adopting = false; adoptLegacyChoice(); }, (error: unknown) => console.error("Kontor sidebar view could not be selected", error));
   };
   const stopAdopting = controller?.subscribe(adoptLegacyChoice);
   adoptLegacyChoice();
@@ -156,8 +178,11 @@ export default function contribute(client: PluginClientContext): () => void {
     runCleanup("retained directories", () => disposeRetainedDirectories());
     runCleanup("workspace directories", forgetWorkspaceDirectories);
     if (stopAdopting) runCleanup("sidebar view choice", stopAdopting);
-    runCleanup("sidebar view", stopSidebarView);
-    runCleanup("legacy sidebar view", stopLegacySidebarView);
+    stopped = true;
+    clearTimeout(retry);
+    // Leaves first: the other installations offer their sidebar again before this one disappears.
+    if (leave) runCleanup("installation", leave);
+    installation.hide();
     runCleanup("plan control", stopPlanControl);
     runCleanup("return control", stopReturnControl);
     for (const cleanup of cleanups) {

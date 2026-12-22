@@ -136,6 +136,8 @@ The fixtures keep changes in page memory and do not access the local disk.
 Use `?scenario=integrated-review&hosts=2` for a second server with a synthetic
 session. Add `&nativePicker=0` to hide the simulated Paseo picker and switch
 through Kontor’s project selector. A single host has no server picker.
+Add `&kontor=2` to give the second server its own Kontor: it then draws the
+sidebar and opens its own page while it is chosen.
 Add `&sidebar=kontor&mismatch=1` to the two-host example to browse existing
 sessions when the installation identity differs. Local commands stay hidden.
 After the build, run `EVIDENCE_DIR=/tmp/kontor-project-check node scripts/project-switch.browser.mjs`

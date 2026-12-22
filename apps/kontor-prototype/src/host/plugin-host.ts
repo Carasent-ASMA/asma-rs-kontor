@@ -3,35 +3,37 @@ import type { PluginButton } from "paseo-sdk/client";
 import { callPluginRpc } from "paseo-sdk/host";
 import contribute from "../../../paseo-plugin/index.client";
 import { logHostEvent } from "./event-log";
-import { fakePaseo, invokeRpc } from "./runtime";
+import { fakePaseo, HOST_ID, invokeOtherRpc, invokeRpc, otherKontor, otherServer, remotePaseo } from "./runtime";
 
 /**
- * Calls the plugin's real `contribute()` entry with a fixture client context and
- * keeps what it registers: the screen, the sidebar row, command items and the
- * per-session composer pills. Contribution kinds the plugin does not use are
+ * Calls the plugin's real `contribute()` entry with a fixture client context, once
+ * per server with a Kontor, and keeps what it registers: the screen, the sidebar
+ * row and views, command items and the per-session composer pills. Contribution kinds the plugin does not use are
  * accepted and ignored.
  */
 type Screen = { id: string; title: unknown; Component: ComponentType<any> };
 type SidebarItem = { id: string; title: string; Component: ComponentType<any> };
 export type Pill = { id: string; workspaceId: string; agentId: string; button: PluginButton };
 export type HostRoute =
-  | { kind: "screen"; screenId: string; params: Record<string, string> }
+  | { kind: "screen"; screenId: string; params: Record<string, string>; hostId?: string }
   | { kind: "agent"; agentId: string; hostId?: string }
   | { kind: "workspace"; workspaceId: string };
 
 const screens = new Map<string, Screen>();
 const sidebar: SidebarItem[] = [];
-let sidebarView: SidebarItem | null = null;
+let sidebarViews: Array<SidebarItem & { serverId: string }> = [];
 const pills = new Map<string, Pill>();
 const listeners = new Set<() => void>();
 let version = 0;
 function changed() { version += 1; for (const listener of listeners) listener(); }
 export function subscribeRegistry(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); }
 export function registryVersion() { return version; }
-export function contributedScreen(id: string) { return screens.get(id); }
+export function contributedScreen(id: string, serverId = HOST_ID) { return screens.get(`${serverId}/${id}`); }
 export function contributedSidebar(): readonly SidebarItem[] { return sidebar; }
-/** Paseo 0.16's sidebar view: one per plugin, chosen in the app's settings; the prototype shows it when contributed. */
-export function contributedSidebarView(): SidebarItem | null { return sidebarView; }
+/** Paseo's sidebar view, chosen by id in the app's settings: of several installations offering it, the first by server draws it. */
+export function contributedSidebarView() {
+  return [...sidebarViews].sort((left, right) => left.serverId.localeCompare(right.serverId)).find((view) => view.id === "kontor-sidebar") ?? null;
+}
 export function pillsFor(agentId: string): Pill[] {
   return [...pills.values()].filter((pill) => pill.agentId === agentId && pill.button.visible !== false);
 }
@@ -40,20 +42,25 @@ let openScreenHandler: (route: HostRoute) => void = () => undefined;
 export function setOpenScreenHandler(handler: (route: HostRoute) => void) { openScreenHandler = handler; }
 
 const cleanup = () => undefined;
-const client = {
-  paseo: fakePaseo,
-  rpc: (contract: never, input: unknown) => callPluginRpc(contract, invokeRpc, input as never),
+const createClient = (serverId: string) => { const main = serverId === HOST_ID, client = {
+  paseo: main ? fakePaseo : remotePaseo,
+  rpc: (contract: never, input: unknown) => callPluginRpc(contract, main ? invokeRpc : invokeOtherRpc, input as never),
   openScreen(input: { screenId: string; params?: Record<string, string> }) {
     logHostEvent("openScreen", `${input.screenId} ${JSON.stringify(input.params ?? {})}`);
-    openScreenHandler({ kind: "screen", screenId: input.screenId, params: input.params ?? {} });
+    openScreenHandler({ kind: "screen", screenId: input.screenId, params: input.params ?? {}, hostId: serverId });
   },
   openSurface(id: string) { client.openScreen({ screenId: id }); },
   openSettings() { return undefined; },
   playAudio: async () => undefined,
-  addScreen(contribution: Screen) { screens.set(contribution.id, contribution); changed(); return () => { screens.delete(contribution.id); changed(); }; },
-  addSidebarHeaderItem(contribution: SidebarItem) { sidebar.push(contribution); changed(); return cleanup; },
+  addScreen(contribution: Screen) { const key = `${serverId}/${contribution.id}`; screens.set(key, contribution); changed(); return () => { screens.delete(key); changed(); }; },
+  // Paseo shows one row for the same item of several installations.
+  addSidebarHeaderItem(contribution: SidebarItem) { if (main) { sidebar.push(contribution); changed(); } return cleanup; },
   addSidebarFooterItem: () => cleanup,
-  addSidebarView(contribution: SidebarItem) { sidebarView = contribution; changed(); return () => { sidebarView = null; changed(); }; },
+  addSidebarView(contribution: SidebarItem) {
+    const view = { ...contribution, serverId };
+    sidebarViews.push(view); changed();
+    return () => { sidebarViews = sidebarViews.filter((other) => other !== view); changed(); };
+  },
   addSettingsScreen: () => cleanup,
   addWorkspacePanel: () => cleanup,
   addCommandCenterItem: () => cleanup,
@@ -67,6 +74,7 @@ const client = {
   openPanel: () => undefined,
   addHeaderButton: () => ({ update: () => undefined, remove: () => undefined }),
   addComposerPill(contribution: Pill) {
+    if (!main) return { update: cleanup, remove: cleanup };
     const key = `${contribution.agentId}:${contribution.id}`;
     pills.set(key, { ...contribution });
     changed();
@@ -75,6 +83,6 @@ const client = {
       remove() { if (pills.delete(key)) changed(); },
     };
   },
-};
+}; return client; };
 
-export const stopContribution = contribute(client as never);
+for (const serverId of otherKontor ? [HOST_ID, otherServer] : [HOST_ID]) contribute(createClient(serverId) as never);

@@ -86,9 +86,10 @@ export function simulateUpdate(agentId: string, patch: Partial<FixtureSession["a
   upsert({ ...current, agent: { ...current.agent, ...patch, updatedAt: new Date().toISOString() } });
 }
 
-// A second app connection without Kontor. Repeat a native ID to catch navigation by ID alone.
+// A second app connection, with its own Kontor under `&kontor=2`. Repeat a native ID to catch navigation by ID alone.
+export const otherKontor = params.get("hosts") === "2" && params.get("kontor") === "2";
 export const otherServer = HOST_ID === "srv_personal" ? "srv_prototype" : "srv_personal";
-export const remoteSessions = baseSessions().slice(0, 2).map((row, index) => ({
+export const remoteSessions: FixtureSession[] = baseSessions().slice(0, 2).map((row, index) => ({
   ...row, agent: { ...row.agent, title: index ? "Remote planning" : "Remote report", lastUserMessageAt: new Date(Date.now() - (index + 1) * 3_600_000).toISOString() },
 }));
 const remoteObservers = new Set<Observer>();
@@ -150,6 +151,8 @@ function refusingProxy(path: string, known: Record<string, unknown>): unknown {
 }
 export const remotePaseo = refusingProxy("remote", {
   agents: refusingProxy("remote.agents", { list: (options: Parameters<typeof listAgents>[0]) => listAgents(options, true) }),
+  projects: refusingProxy("remote.projects", { list: async () => ({ requestId: "remote-projects", projects: [] }) }),
+  workspaces: refusingProxy("remote.workspaces", { list: async () => ({ requestId: "remote-workspaces", entries: [], pageInfo: { hasMore: false, nextCursor: null } }) }),
 }) as PaseoApi;
 export const fakePaseo = refusingProxy("paseo", {
   projects: refusingProxy("paseo.projects", { list: async () => {
@@ -172,7 +175,7 @@ const lifecycleRpc = fixtureLifecycle(fixtureSessions, simulateUpdate);
 const navigator = fixtureNavigator(fixtureSessions, scenario.syntheticTotals === "recorded-child" ? SYNTHETIC_RECORDED_TOTALS : scenario.syntheticTotals ? SYNTHETIC_TOTALS : null);
 const takeover = fixtureTakeover({ get: fixtureSessions, update: simulateUpdate, navigator, mode: takeoverSim, add: (row) => { upsert(row); logHostEvent("simulated.update", `Created ${row.agent.id} in fixture memory only`); } });
 const NAVIGATOR_RPCS = new Set(["sessions.navigator-capabilities", "sessions.usage-totals", "sessions.summary-save", "sessions.summary-read", "sessions.summary-latest", "sessions.summary-attach"]);
-const createRpc = fixtureCreate(scenario.inventory === "integration" || scenario.inventory === "desks" || scenario.inventory === "captured", { add: (request, title, workspaceId, features) => {
+const creator = (store: (row: FixtureSession) => void, read: (id: string) => FixtureSession["agent"] | undefined) => fixtureCreate(scenario.inventory === "integration" || scenario.inventory === "desks" || scenario.inventory === "captured", { add: (request, title, workspaceId, features) => {
   const id = `agt_fixture_create_${request.requestId}`;
   const seed = baseSessions()[0]!;
   const workspaceName = request.start === "ad-hoc" ? "ADHOC" : request.role;
@@ -181,10 +184,23 @@ const createRpc = fixtureCreate(scenario.inventory === "integration" || scenario
     effectiveThinkingOptionId: request.effort ?? undefined, currentModeId: request.modeId ?? undefined, archivedAt: null,
     labels: { role: request.role, scope: request.issueKey ?? "ADHOC", "create.request": request.requestId }, ...(features ? { features } : {}), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
     project: { projectKey: fixtureDesk(request.projectId).projectId, projectName: fixtureDesk(request.projectId).project, workspaceName } };
-  upsert(row);
+  store(row);
   logHostEvent("simulated.update", `Created ${id} in fixture memory only`);
   return id;
-}, read: (id) => sessions.get(id)?.agent }, navigator, params.get("create") === "pending");
+}, read }, navigator, params.get("create") === "pending");
+const createRpc = creator(upsert, (id) => sessions.get(id)?.agent);
+const otherCreateRpc = creator((row) => {
+  remoteSessions.unshift(row);
+  for (const observer of remoteObservers) observer.update?.({ type: "agent_update", payload: { kind: "upsert", agent: row.agent, project: row.project } });
+}, (id) => remoteSessions.find((row) => row.agent.id === id)?.agent);
+/** The second server's own Kontor: its identity and creations are its own; reads with no fixture there stay unavailable. */
+export async function invokeOtherRpc(method: string, input: unknown): Promise<unknown> {
+  logHostEvent("other.rpc", method);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  if (method === "projects.host") return otherServer;
+  if (method === "sessions.create-options" || method === "sessions.create" || method === "sessions.create-check" || method === "sessions.create-features") return otherCreateRpc(method, input);
+  return invokeRpc(method, input);
+}
 export async function invokeRpc(method: string, input: unknown): Promise<unknown> {
   await new Promise((resolve) => setTimeout(resolve, 60));
   if (hostStatus !== "online") throw new Error("Prototype host is offline (simulated).");

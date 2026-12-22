@@ -88,7 +88,8 @@ import { Action, IconButton } from "../client/page-controls";
 import { ProjectChip, ProjectPanel } from "../client/project-panel";
 import { SessionActionsMenu, type SessionAction } from "../client/session-actions-menu";
 import { SessionLayoutControl } from "../client/session-layout-control";
-import { selectSessionServer, ServerChoices } from "../client/session-server";
+import { joinInstallations } from "../client/installations";
+import { selectSessionServer, ServerChoices, sessionServer } from "../client/session-server";
 import { sessionEntry } from "./session-fixtures";
 import { DEFAULT_RECOVERY_TARGET, type LifecycleRow } from "../shared/session-lifecycle";
 import { DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
@@ -122,7 +123,7 @@ const rowIds = (tree: Element[]) => tree.filter((node) => node.type === DenseSes
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const NOW = Date.parse("2026-10-22T12:00:00.000Z");
-const OPEN_ONLY = "You can open sessions on this server, but not start or change them from here.";
+const OPEN_ONLY = "You can open sessions on this server. To start or change them, install or update Kontor there.";
 const COLORS = { surface0: "#fff", surface1: "#eee", surface2: "#ddd", foreground: "#111", foregroundMuted: "#555", border: "#aaa", accent: "#00f", accentForeground: "#fff", statusSuccess: "#080", statusWarning: "#850", statusDanger: "#b00" } as never;
 const OPTIONS: CreateOptions = {
   enabled: true, disabledReason: null, pending: null, notes: [], catalogProjectId: "prj-adam", issues: [], jiraProblem: null,
@@ -1190,6 +1191,18 @@ describe("Start or switch sheet", () => {
     (s.tree[0]!.props.onClose as () => void)();
     await settle();
     expect(model.focusControl).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([[false, 1], [true, 0]])("choosing another server from the projects of a sidebar=%s list opens its own Kontor page %i times", async (sidebar, opened) => {
+    model.settings.values = { ...model.settings.values, projectLibrary: { hostId: "host-a", roots: [], ignored: [], projects: [{ id: "folder:" + "1".repeat(64), path: "/fixtures/adam", name: "Work", icon: "Folder", color: "#336699" }] } };
+    const other = { show: vi.fn(), hide: vi.fn(), open: vi.fn() }, leave = joinInstallations("host-b", other);
+    try {
+      const s = sheet({ sidebar });
+      await settle(); s.render();
+      (s.tree.find(node => node.type === ProjectChip)!.props.onPress as () => void)(); s.render();
+      (s.tree.find(node => node.type === ProjectPanel)!.props.onSelectServer as (id: string) => void)("host-b");
+      expect([sessionServer(), other.open.mock.calls.length]).toEqual(["host-b", opened]);
+    } finally { leave(); selectSessionServer(undefined); }
   });
 
   it("requires a verified installation when reopening a pinned server as the only remaining host", async () => {

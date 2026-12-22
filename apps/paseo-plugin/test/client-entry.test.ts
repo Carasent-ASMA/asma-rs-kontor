@@ -197,7 +197,7 @@ describe("Kontor client entry", () => {
 
     cleanup();
     expect(stopReturnControl).toHaveBeenCalledTimes(1);
-    expect(cleaned).toEqual(["sidebar view", "sidebar view", "screen", "sidebar", "command", "command", "command", "footer"]);
+    expect(cleaned).toEqual(["sidebar view", "sidebar view", "sidebar view", "screen", "sidebar", "command", "command", "command", "footer"]);
   });
 
   // Paseo resolves "kontor/<view id>" to the first installation in host order, so an older build on another host owns "kontor".
@@ -224,10 +224,10 @@ describe("Kontor client entry", () => {
     return { client, state, choose, listeners };
   }
 
-  it("registers the sidebar view under its own id as well as the older one, and removes both on cleanup", () => {
+  it("registers the sidebar view under its own id as well as the older ones, and removes all on cleanup", () => {
     const { client, state, listeners } = sidebarClient("default");
     const cleanup = contribute(client as unknown as PluginClientContext);
-    expect(state.views.map((view) => view.id)).toEqual(["kontor-servers", "kontor"]);
+    expect(state.views.map((view) => view.id)).toEqual(["kontor-sidebar", "kontor-servers", "kontor"]);
     for (const view of state.views) {
       expect(view.title).toBe("Kontor");
       expect(view.description).toContain("Start or switch");
@@ -238,19 +238,29 @@ describe("Kontor client entry", () => {
     expect(listeners.size).toBe(0);
   });
 
-  it("moves a choice of the older id to its own, whether already saved, loaded later or picked again", async () => {
-    const saved = sidebarClient("kontor");
+  it.each(["kontor", "kontor-servers"])("moves a choice of the older id %s to its own, whether already saved, loaded later or picked again", async (older) => {
+    const saved = sidebarClient(older);
     contribute(saved.client as unknown as PluginClientContext);
-    expect(saved.state.selection).toBe("kontor-servers");
+    expect(saved.state.selection).toBe("kontor-sidebar");
 
     const loading = sidebarClient(null);
     contribute(loading.client as unknown as PluginClientContext);
     expect(loading.client.sidebarView.select).not.toHaveBeenCalled();
-    loading.choose("kontor");
-    expect(loading.state.selection).toBe("kontor-servers");
+    loading.choose(older);
+    expect(loading.state.selection).toBe("kontor-sidebar");
     await Promise.resolve();
-    loading.choose("kontor");
-    expect(loading.state.selection).toBe("kontor-servers");
+    loading.choose(older);
+    expect(loading.state.selection).toBe("kontor-sidebar");
+  });
+
+  it("moves the choice again when an older build on another host moved it to its own id in the same moment", async () => {
+    const saved = sidebarClient("default");
+    // The older build's own move of "kontor" lands right after this one's.
+    saved.client.sidebarView.select.mockImplementationOnce(async (id) => { saved.choose(id); saved.choose("kontor-servers"); });
+    contribute(saved.client as unknown as PluginClientContext);
+    saved.choose("kontor");
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    expect(saved.state.selection).toBe("kontor-sidebar");
   });
 
   it("tries a refused move once, although Paseo announces the choice it rolled back", async () => {
