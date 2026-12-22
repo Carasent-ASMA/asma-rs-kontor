@@ -2,14 +2,18 @@ import type { PaseoAgentListOptions } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toDirectoryEntry, type AgentDirectoryPage, type DirectoryClient } from "../client/session-directory";
-import { sessionPageClient, setSessionPageReader } from "../client/session-pages";
+import { joinInstallations } from "../client/installations";
+import { readPagesUntilJoined, sessionPageClient } from "../client/session-pages";
+import { openLocal } from "../server/capacity-host";
 import { contributeSessionPage, sessionPageEntry } from "../server/session-page";
 import { readSessionPage, type SessionPageInput } from "../shared/session-page";
+
+vi.mock("../server/capacity-host", async (importOriginal) => ({ ...(await importOriginal<object>()), openLocal: vi.fn(() => null) }));
 
 const rules = Object.fromEntries(Array.from({ length: 5_000 }, (_, index) => [`/fixture/file-${index}`, "allow"]));
 
 /** A native record with every field a row reads set, and the heavy ones it does not. */
-function record(status: "error" | "running" = "error"): AgentDirectoryPage {
+function record(status: "error" | "running" = "error", lastError: string | null = "Usage limit reached"): AgentDirectoryPage {
   return {
     agent: {
       id: "s-1", title: "Fixture", status, provider: "opencode", model: "fixture/model", requiresAttention: true, attentionReason: "error",
@@ -18,7 +22,7 @@ function record(status: "error" | "running" = "error"): AgentDirectoryPage {
       cwd: "/fixture", workspaceId: "wks-1", currentModeId: "build",
       runtimeInfo: { provider: "opencode", sessionId: "native", model: "fixture/model", modeId: "build", thinkingOptionId: "high", extra: { runtimeModel: "fixture/model" } },
       lastUsage: { inputTokens: 10, outputTokens: 2 }, thinkingOptionId: "high", effectiveThinkingOptionId: "high", parentAgentId: "s-0", labels: { role: "swe" },
-      lastError: "Usage limit reached", providerUnavailable: true,
+      lastError, providerUnavailable: true,
       pendingPermissions: [{ id: "p-1", provider: "opencode", name: "edit", kind: "tool", input: { content: "x".repeat(50_000) } }],
       options: { permission: { read: rules } }, persistence: { provider: "opencode", sessionId: "native", metadata: { providerOptions: { permission: { read: rules } } } },
       capabilities: {}, availableModes: [],
@@ -33,16 +37,22 @@ function watched<T extends object>(target: T, reads: Set<string>): T {
 }
 
 type Handler = (input: SessionPageInput, context: unknown) => Promise<unknown>;
-function serve(list: (options: PaseoAgentListOptions) => Promise<unknown>) {
+type Open = NonNullable<Parameters<typeof contributeSessionPage>[1]>;
+function serve(open?: Open) {
   let handler!: Handler;
-  contributeSessionPage({ handle: (contract: unknown, handle: Handler) => { expect(contract).toBe(readSessionPage); handler = handle; } } as unknown as PluginServerContext);
-  return (input: SessionPageInput) => handler(input, { paseo: { hosts: { list: async () => ({ self: { serverId: "host-a" } }) }, agents: { list } } });
+  contributeSessionPage({ handle: (contract: unknown, handle: Handler) => { expect(contract).toBe(readSessionPage); handler = handle; } } as unknown as PluginServerContext, open);
+  return (input: SessionPageInput) => handler(input, { paseo: { hosts: { list: async () => ({ self: { serverId: "host-a" } }) } } });
+}
+/** This server's own connection to its Paseo. */
+function local(fetchAgents: (options: PaseoAgentListOptions) => Promise<unknown>, { serverId = "host-a", connect = async () => {} } = {}) {
+  return { connect, getLastServerInfoMessage: () => ({ serverId }), fetchAgents, close: vi.fn(async () => {}) };
 }
 
 describe("the session list page this server's own Kontor sends", () => {
   it("builds the same row as the native record, without its provider options and permission requests", () => {
-    for (const status of ["error", "running"] as const) {
-      const native = record(status), page = sessionPageEntry(native);
+    // A refusal text decides first; without one only the provider's own flag marks the row.
+    for (const [status, lastError] of [["error", "Usage limit reached"], ["running", null]] as const) {
+      const native = record(status, lastError), page = sessionPageEntry(native);
       const row = toDirectoryEntry(page as unknown as AgentDirectoryPage);
       expect(row).toEqual(toDirectoryEntry(native));
       expect(row).toMatchObject({ providerBlocked: true, pendingPermissionCount: 1, backgroundWork: { count: 2, runningCount: 1 } });
@@ -52,7 +62,7 @@ describe("the session list page this server's own Kontor sends", () => {
   });
 
   it("sends every field a row reads", () => {
-    const native = record(), agent = new Set<string>(), project = new Set<string>();
+    const native = record("error", null), agent = new Set<string>(), project = new Set<string>();
     toDirectoryEntry({ agent: watched(native.agent, agent), project: watched(native.project, project) });
     const page = sessionPageEntry(native);
     expect([...agent].filter((field) => !(field in page.agent))).toEqual([]);
@@ -66,47 +76,92 @@ describe("the session list page this server's own Kontor sends", () => {
     expect(toDirectoryEntry(page as unknown as AgentDirectoryPage)).toEqual(toDirectoryEntry(native));
   });
 
+  const asked = { hostId: "host-a", includeArchived: false, limit: 200 };
+
   it("answers for its own server with the asked page, and never for another server", async () => {
     const list = vi.fn(async (_options: PaseoAgentListOptions) => ({ requestId: "r", entries: [record()], pageInfo: { hasMore: true, nextCursor: "next", prevCursor: null } }));
-    const read = serve(list);
+    const client = local(list), read = serve(() => client as never);
     const page = await read({ hostId: "host-a", includeArchived: true, limit: 200, cursor: "here" });
     expect(list).toHaveBeenCalledExactlyOnceWith({ filter: { includeArchived: true }, sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 200, cursor: "here" } });
     expect(page).toEqual({ entries: [sessionPageEntry(record())], pageInfo: { hasMore: true, nextCursor: "next" } });
     expect(readSessionPage.output.parse(page)).toEqual(page);
-    expect(await read({ hostId: "host-b", includeArchived: false, limit: 200 })).toBeNull();
+    expect(client.close).toHaveBeenCalledTimes(1);
+    expect(await read({ ...asked, hostId: "host-b" })).toBeNull();
     expect(list).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads through a connection that tells Paseo it can show sessions without a project", async () => {
+    await serve()(asked);
+    expect(openLocal).toHaveBeenCalledExactlyOnceWith({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } });
+  });
+
+  it("leaves the list to Paseo when it has no connection of its own to this server", async () => {
+    const list = vi.fn(async () => ({}));
+    expect(await serve(() => null)(asked)).toBeNull();
+    expect(await serve(() => local(list, { connect: async () => { throw new Error("refused"); } }) as never)(asked)).toBeNull();
+    expect(await serve(() => local(list, { serverId: "host-b" }) as never)(asked)).toBeNull();
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it("reports a page Paseo refused or did not finish", async () => {
+    await expect(serve(() => local(async () => { throw new Error("The cursor is not valid."); }) as never)(asked)).rejects.toThrow("The cursor is not valid.");
+    vi.useFakeTimers();
+    try {
+      const late = expect(serve(() => local(() => new Promise(() => {})) as never)(asked)).rejects.toThrow("did not return this page of sessions in time");
+      await vi.advanceTimersByTimeAsync(25_000);
+      await late;
+    } finally { vi.useRealTimers(); }
   });
 });
 
 describe("the client that reads those pages", () => {
-  afterEach(() => setSessionPageReader(null));
-  const answer = { entries: [], pageInfo: { hasMore: false, nextCursor: null } };
+  const leave: (() => void)[] = [];
+  afterEach(() => { readPagesUntilJoined(null); leave.splice(0).forEach((stop) => stop()); });
+  const answer = { entries: [], pageInfo: { hasMore: false, nextCursor: null } }, page = { page: { limit: 200 } };
+  type Read = (input: SessionPageInput) => Promise<typeof answer | null>;
+  const join = (hostId: string, readPage?: Read) => { leave.push(joinInstallations(hostId, { show() {}, hide() {}, open() {}, ...(readPage ? { readPage } : {}) })); };
   const paseo = () => { const list = vi.fn(async (_options?: PaseoAgentListOptions) => "native"); return { list, client: { agents: { list } } as unknown as DirectoryClient }; };
 
-  it("asks this server's Kontor for pages, and Paseo for a subscription", async () => {
-    const read = vi.fn(async (_input: SessionPageInput) => answer), native = paseo();
-    setSessionPageReader(read);
-    const { agents } = sessionPageClient("host-a", native.client);
+  it("asks that server's own Kontor for pages, and Paseo for a subscription", async () => {
+    const a = vi.fn<Read>(async () => answer), b = vi.fn<Read>(async () => answer), native = paseo();
+    join("host-a", a); join("host-b", b);
+    const { agents } = sessionPageClient("host-b", native.client);
     expect(await agents.list({ filter: { includeArchived: true }, page: { limit: 200, cursor: "next" } })).toBe(answer);
-    expect(read).toHaveBeenCalledExactlyOnceWith({ hostId: "host-a", includeArchived: true, limit: 200, cursor: "next" });
+    expect(b).toHaveBeenCalledExactlyOnceWith({ hostId: "host-b", includeArchived: true, limit: 200, cursor: "next" });
+    expect(a).not.toHaveBeenCalled();
     expect(native.list).not.toHaveBeenCalled();
     expect(await agents.list({ subscribe: {}, page: { limit: 1 } })).toBe("native");
-    expect(read).toHaveBeenCalledTimes(1);
+    expect(b).toHaveBeenCalledTimes(1);
   });
 
-  it("reads another server's pages from Paseo and asks only once", async () => {
-    const read = vi.fn(async (_input: SessionPageInput) => null), native = paseo(), page = { page: { limit: 200 } };
-    setSessionPageReader(read);
+  it("reads a server without a Kontor, or with one from before the call, from Paseo and asks no other server", async () => {
+    const a = vi.fn<Read>(async () => answer), native = paseo();
+    join("host-a", a); join("host-old");
     expect(await sessionPageClient("host-b", native.client).agents.list(page)).toBe("native");
-    expect(await sessionPageClient("host-b", native.client).agents.list(page)).toBe("native");
-    expect(native.list).toHaveBeenLastCalledWith(page);
-    expect(read).toHaveBeenCalledTimes(1);
+    expect(await sessionPageClient("host-old", native.client).agents.list(page)).toBe("native");
+    expect(a).not.toHaveBeenCalled();
   });
 
-  it("reports a failed page instead of reading the heavy one, so the list's own retry applies", async () => {
+  it("asks its own server before it knows which one that is, and reads any other from Paseo even while its own is away", async () => {
+    const own = vi.fn<Read>(async ({ hostId }) => hostId === "host-a" ? answer : null), native = paseo();
+    readPagesUntilJoined(own);
+    expect(await sessionPageClient("host-a", native.client).agents.list(page)).toBe(answer);
+    expect(await sessionPageClient("host-b", native.client).agents.list(page)).toBe("native");
+    own.mockRejectedValue(new Error("Paseo host is disconnected"));
+    expect(await sessionPageClient("host-b", native.client).agents.list(page)).toBe("native");
+  });
+
+  it("reports a failed page of its own server instead of reading the heavy one, so the list's own retry applies", async () => {
     const native = paseo();
-    setSessionPageReader(async () => { throw new Error("connection lost"); });
-    await expect(sessionPageClient("host-a", native.client).agents.list({ page: { limit: 200 } })).rejects.toThrow("connection lost");
+    join("host-a", async () => { throw new Error("connection lost"); });
+    await expect(sessionPageClient("host-a", native.client).agents.list(page)).rejects.toThrow("connection lost");
+    expect(native.list).not.toHaveBeenCalled();
+  });
+
+  it("starts no heavy read for a walk that was abandoned meanwhile", async () => {
+    const native = paseo(), walk = new AbortController();
+    readPagesUntilJoined(async () => { walk.abort(); return null; });
+    await expect(sessionPageClient("host-a", native.client).agents.list({ ...page, signal: walk.signal })).rejects.toThrow("aborted");
     expect(native.list).not.toHaveBeenCalled();
   });
 });

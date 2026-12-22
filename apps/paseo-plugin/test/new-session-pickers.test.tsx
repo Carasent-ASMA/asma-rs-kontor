@@ -32,6 +32,7 @@ vi.mock("../client/page-controls", () => ({ Action: "Action", NO_PRESS_DELAY: {}
 import { isSourceId, readSource, readSourceCatalog, sourceRows, sourceTokenMatches } from "../client/source-picker";
 import { issueTypeIcon, jiraPickerRows, JiraIssuePicker } from "../client/jira-issue-picker";
 import { SourceSessionPicker } from "../client/source-session-picker";
+import { joinInstallations } from "../client/installations";
 import { reconcilePickerActive, SearchPicker } from "../client/search-picker";
 
 const colors = { foreground: "#111", foregroundMuted: "#555", surface2: "#eee", border: "#ddd", accent: "#00f", statusWarning: "#850" } as never;
@@ -209,6 +210,18 @@ describe("source picker continuations", () => {
     draw().props.onSelect(id); await tick();
     expect(props.onSelect).toHaveBeenCalledWith(expect.objectContaining({ hostId: "host-a", entry: expect.objectContaining({ id }) }));
     expect(new Set(hooks.clients)).toEqual(new Set(["host-a"]));
+  });
+  it("lists sessions through the server's own Kontor, not as whole native records", async () => {
+    const f = sourceClient(); hooks.client = f.client;
+    const readPage = vi.fn(async () => ({ entries: [native(id, { title: "Light row" })], pageInfo: { hasMore: false, nextCursor: null } }));
+    const leave = joinInstallations("host-a", { show() {}, hide() {}, open() {}, readPage });
+    try {
+      const draw = () => render(() => SourceSessionPicker({ hostId: "host-a", colors, selected: null, onSelect: vi.fn(), onBack: vi.fn() }));
+      draw(); await tick();
+      expect(draw().props.rows[0]).toMatchObject({ title: "Light row" });
+      expect(readPage).toHaveBeenCalledWith({ hostId: "host-a", includeArchived: true, limit: 200 });
+      expect(f.list).not.toHaveBeenCalled();
+    } finally { leave(); }
   });
   it("rejects a delayed selection after query change, host change or unmount", async () => {
     const f = sourceClient(), pending = deferred<unknown>(); hooks.client = f.client; f.refresh.mockReturnValue(pending.promise);

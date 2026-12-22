@@ -811,12 +811,14 @@ export const SessionDirectory: SessionDirectoryConstructor = function SessionDir
         options.client(),
         includeArchived,
         controller.signal,
-        // The page is evidence, not a completed inventory: a cold directory shows it now and keeps the
-        // status "loading" and lastUpdatedAt null until the full walk finishes.
+        // The page is evidence, not a completed inventory: a cold directory shows it now, as "loading" (also after a
+        // failed attempt) and with lastUpdatedAt null, until the full walk finishes.
         (firstPage) => {
           if (runGeneration !== generation || runEpoch !== readEpoch || disposed) return;
           if (entries.size > 0 || lastUpdatedAt !== null || firstPage.length === 0) return;
           for (const entry of firstPage) entries.set(entry.id, entry);
+          status = "loading";
+          error = null;
           emit();
         },
       );

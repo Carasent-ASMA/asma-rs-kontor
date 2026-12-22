@@ -27,7 +27,7 @@ import { forgetWorkspaceDirectories, useWorkspaceDirectory } from "../client/use
 import type { AgentDirectoryPage, DirectoryState } from "../client/session-directory";
 import { sessionEntry } from "./session-fixtures";
 import { startSwitchCounts } from "../client/session-state-shortcuts";
-import { setSessionPageReader } from "../client/session-pages";
+import { joinInstallations } from "../client/installations";
 import { sessionPageEntry } from "../server/session-page";
 import type { SessionPageInput } from "../shared/session-page";
 
@@ -349,7 +349,7 @@ describe("returning to Kontor reuses the host's live session directory", () => {
       const start = Number(cursor ?? 0), end = start + limit, more = end < host.rows.length;
       return { entries: host.rows.slice(start, end).map(sessionPageEntry), pageInfo: { hasMore: more, nextCursor: more ? String(end) : null } };
     });
-    setSessionPageReader(read);
+    const leave = joinInstallations("host-a", { show() {}, hide() {}, open() {}, readPage: read });
     try {
       kontor(); await settle();
       expect(kontor().state).toMatchObject({ status: "ready", live: true, inventoryComplete: true });
@@ -359,7 +359,7 @@ describe("returning to Kontor reuses the host's live session directory", () => {
       expect(host.subscribes.map((call) => call.page)).toEqual([{ limit: 1 }]);
       host.observers.at(-1)!.update({ type: "agent_update", payload: { kind: "upsert", ...agent("s-1", null, "Renamed live") } as PaseoAgentUpdate });
       expect(kontor().state.entries.find((entry) => entry.id === "s-1")?.title).toBe("Renamed live");
-    } finally { setSessionPageReader(null); }
+    } finally { leave(); }
   });
 
   it("shows native updates that arrived while Kontor was closed", async () => {

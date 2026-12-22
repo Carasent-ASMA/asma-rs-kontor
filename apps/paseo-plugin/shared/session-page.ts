@@ -4,7 +4,8 @@ import { z } from "zod";
 /**
  * One page of a server's own session list, with only the fields a row reads. A native record also carries the session's
  * whole provider options and resume data, which can be megabytes, and a phone cannot react to touch while it decrypts them.
- * `null`: the asked server is not this Kontor's own, so its pages come from Paseo.
+ * `null`: this Kontor cannot send that server's list, because it is another server or takes no local connection; its
+ * pages then come from Paseo.
  */
 export const readSessionPage = defineRpc({
   name: "sessions.page",

@@ -92,6 +92,12 @@ describe("server entry floor mode", () => {
     registered.cleanup();
   });
 
+  it("registers the light session list page once", () => {
+    const started = start();
+    expect(started.handlers.filter(item => item === "sessions.page")).toHaveLength(1);
+    started.cleanup();
+  });
+
   it("registers title edits and in-place provider switches once alongside replacement", () => {
     const started = start();
     for (const name of ["sessions.rename", "sessions.provider-switch-capability", "sessions.provider-switch", "sessions.takeover-apply"]) {

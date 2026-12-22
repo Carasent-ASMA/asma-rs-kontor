@@ -1,8 +1,12 @@
 import type { PaseoAgentListResult } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { readSessionPage, type SessionPage } from "../shared/session-page";
+import { connected, openLocal } from "./capacity-host";
 
 type NativeEntry = PaseoAgentListResult["entries"][number];
+type Reader = Pick<NonNullable<ReturnType<typeof openLocal>>, "connect" | "getLastServerInfoMessage" | "fetchAgents" | "close">;
+/** Under Paseo's own 30 s limit for a plugin call. */
+const READ_MS = 25_000;
 
 /** Everything `toDirectoryEntry` reads. A field a row starts to read must be added here; the test compares both. */
 const AGENT_FIELDS = [
@@ -26,13 +30,34 @@ export function sessionPageEntry({ agent, project }: NativeEntry): NonNullable<S
   };
 }
 
-export function contributeSessionPage(server: PluginServerContext): void {
+/**
+ * Paseo leaves sessions without a project out for a client that does not say it can show them. The app says so and the
+ * plugin's own connection does not, so its list would silently lack them.
+ */
+function openSessions() {
+  try { return openLocal({ clientId: "kontor-session-page", capabilities: { projectless_workspaces: true } }); }
+  catch { return null; }
+}
+
+export function contributeSessionPage(server: PluginServerContext, open: () => Reader | null = openSessions): void {
   server.handle(readSessionPage, async ({ hostId, includeArchived, limit, cursor }, { paseo }) => {
     if (hostId !== (await paseo.hosts.list()).self.serverId) return null;
-    const { entries, pageInfo } = await paseo.agents.list({
-      filter: { includeArchived }, sort: [{ key: "updated_at", direction: "desc" }],
-      page: { limit, ...(cursor === undefined ? {} : { cursor }) },
-    });
-    return { entries: entries.map(sessionPageEntry), pageInfo: { hasMore: pageInfo.hasMore, nextCursor: pageInfo.nextCursor } };
+    const client = open();
+    if (!client) return null;
+    let reading = false;
+    try {
+      const { entries, pageInfo } = await connected(hostId, () => client, READ_MS, () => {
+        reading = true;
+        return client.fetchAgents({
+          filter: { includeArchived }, sort: [{ key: "updated_at", direction: "desc" }],
+          page: { limit, ...(cursor === undefined ? {} : { cursor }) },
+        });
+      });
+      return { entries: entries.map(sessionPageEntry), pageInfo: { hasMore: pageInfo.hasMore, nextCursor: pageInfo.nextCursor } };
+    } catch (error) {
+      // Without a connection of its own Kontor cannot tell whether a list is whole; the app's can.
+      if (!reading) return null;
+      throw error instanceof Error && error.message ? error : new Error("Paseo did not return this page of sessions in time.");
+    }
   });
 }

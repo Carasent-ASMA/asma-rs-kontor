@@ -490,6 +490,25 @@ describe("SessionDirectory", () => {
     await directory.dispose();
   });
 
+  it("shows a retry's first page as loading, without the failure of the attempt before it", async () => {
+    vi.useFakeTimers();
+    const fake = fakeDirectory([[entry("agent-a")], [entry("agent-b")]]);
+    fake.failAlways();
+    const states: DirectoryState[] = [];
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: false, retryDelayMs: 100, onChange: (state) => { states.push(state); } });
+    await directory.start();
+    expect(states.at(-1)).toMatchObject({ status: "error", error: "daemon unavailable", entries: [] });
+
+    fake.recover();
+    await vi.advanceTimersByTimeAsync(150);
+    const firstPage = states.filter((state) => state.entries.length === 1);
+    expect(firstPage.length).toBeGreaterThan(0);
+    for (const state of firstPage) expect(state).toMatchObject({ status: "loading", error: null, live: false, inventoryComplete: false, lastUpdatedAt: null });
+    expect(states.at(-1)).toMatchObject({ status: "ready", inventoryComplete: true });
+    expect(states.at(-1)!.entries).toHaveLength(2);
+    await directory.dispose();
+  });
+
   it("clears a pending retry on dispose and does not read again", async () => {
     vi.useFakeTimers();
     const fake = fakeDirectory([[entry("agent-a")]]);
