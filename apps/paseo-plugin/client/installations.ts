@@ -51,8 +51,8 @@ export function joinInstallations(serverId: string, installation: Installation):
     const rest = new Map(installations.get());
     if (rest.get(serverId) !== installation) return;
     rest.delete(serverId);
-    rest.forEach((other) => other.show());
     installations.set(rest);
+    rest.forEach((other) => other.show());
   };
 }
 

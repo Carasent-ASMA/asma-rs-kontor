@@ -166,6 +166,15 @@ try {
     await expect(picker).toContainText("Prototype host");
     await expect(chip).toContainText("Work");
     await expect(sidebar).not.toContainText("NEW CONVERSATION");
+    // Choosing in the sidebar while that page is open: it stops offering its own server's controls and leads there.
+    await select("Personal host");
+    if (width < 500) await page.getByTestId("host-drawer-scrim").click();
+    const chosen = page.getByTestId("kontor-chosen-server");
+    await expect(chosen).toContainText("You chose Personal host");
+    await expect(page.getByTestId("kontor-context-picker")).toHaveCount(0);
+    await page.screenshot({ path: join(output, width + "-own-kontor-chosen.png") });
+    await click(chosen, "Open Personal host");
+    await expect(page.getByTestId("kontor-context-picker")).toContainText("Personal host");
     await page.context().close();
     console.log("PASS New chat and pages of another server with its own Kontor", width);
   }

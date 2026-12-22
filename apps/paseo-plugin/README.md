@@ -868,7 +868,7 @@ at the top of the sidebar and choose a name.
 The screen and sidebar share the browsing choice across this app's Kontor
 installations, so switching on one moves the other with it even when Paseo
 renders them from different hosts. Switching leaves your customer and
-project settings unchanged. Choose the original server or tap **Back to Kontor** to return. A disconnected server
+project settings unchanged. To return, choose the original server again. A disconnected server
 stays selected until you switch or it reconnects. Before your first choice,
 the sidebar follows the focused session. An explicit choice, including a
 return to the original server, keeps the sidebar on that server for this
@@ -878,7 +878,11 @@ the installation that handles the request.
 Install the same Kontor version on every server you use. The server you
 choose is then shown by its own Kontor: New chat, New lead, archive,
 rename, Favorites, projects and token totals work on that server, with its
-own settings. Choosing it on the full screen opens its Kontor page.
+own settings. Choosing it on the full screen opens its Kontor page. If you
+choose it in the sidebar while another server's Kontor page is open, that
+page names the chosen server and offers **Open** and **Back to** instead of
+its own controls. **Open Kontor** and **Back to Kontor** open the chosen
+server's page.
 
 A server without Kontor, or with an older one, shows the usual session
 list: state filters, search, newest activity first, and each session's
@@ -1046,7 +1050,7 @@ reconcile any late workspace with the operator before trying another start.
   Return with the **← Kontor** composer pill (for a live agent with a
   workspace), the persistent plugin sidebar entry, the global **Open Kontor**
   Command Center item or, from an opened session's Command Center, **Back to
-  Kontor**. The pill and both commands open the same host's Kontor screen.
+  Kontor**. The pill opens the same host's Kontor screen; both commands open the chosen server's.
   **Back to Kontor** does the same as **Open Kontor**; it is an agent-context
   command with the keywords back and return. The plugin SDK gives a command no
   key binding of its own. The

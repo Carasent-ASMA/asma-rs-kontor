@@ -82,9 +82,8 @@ function HostScreen(props: PluginScreenProps) {
   const { host, layout } = props;
   const hosts = useHosts();
   const selectedServer = useSessionServer();
-  const elsewhere = selectedServer && selectedServer !== host.id ? selectedServer : null;
-  // A server with its own Kontor in this app is shown there, never as a list on this one's page.
-  const remote = useInstallations().has(elsewhere ?? "") ? null : elsewhere;
+  const remote = selectedServer && selectedServer !== host.id ? selectedServer : null;
+  const remoteKontor = useInstallations().has(remote ?? "");
   const multiple = hosts.length > 1;
   const hostStatus = hosts.find((candidate) => candidate.serverId === host.id)?.status ?? "offline";
   const organization = useOrganizationSettings();
@@ -156,7 +155,7 @@ function HostScreen(props: PluginScreenProps) {
   // Paseo opens Kontor with tab=Overview. Keep the sidebar selection on that normal entry.
   // A plan, switch sheet or accepted handoff explicitly requests this installation.
   useEffect(() => {
-    if (elsewhere && (props.params.tab === "Plan" || props.params.sheet === SWITCH_SHEET)) {
+    if (remote && (props.params.tab === "Plan" || props.params.sheet === SWITCH_SHEET)) {
       selectSessionServer(host.id);
     }
   }, [host.id, props.params.tab, props.params.sourceId, props.params.agentId, props.params.sheet, props.params.at]);
@@ -186,7 +185,7 @@ function HostScreen(props: PluginScreenProps) {
       return;
     }
     const result = openHandOff({ hostId: host.id, key: props.params.target, entries: directory.state.entries, navigation: props.navigation, onOverview: showOverview, onView: showView });
-    if (result?.ok && elsewhere) selectSessionServer(host.id);
+    if (result?.ok && remote) selectSessionServer(host.id);
     if (result && !result.ok && result.reason !== "stale") toast.error(result.message);
   }, [props.params.target, props.params.handoffHost]);
   useEffect(() => {
@@ -434,6 +433,10 @@ function HostScreen(props: PluginScreenProps) {
     planView={readPageView(host.id, route, DEFAULT_PLAN_VIEW)} onPlanView={(view) => writePageView(host.id, route, view)}
     teamsView={readPageView(host.id, route, DEFAULT_TEAMS_VIEW)} onTeamsView={(view) => { writePageView(host.id, route, view); setTeamsViewRevision((revision) => revision + 1); }}
     initialOffset={readRouteView(host.id, route).offset} onScroll={(offset) => { writeRouteView(host.id, route, { offset }); }} />;
+  // Paseo does not tell a page whether it is in front, so this one never opens the other by itself. It only stops
+  // offering its own server's controls while another one is chosen.
+  if (remoteKontor) return <ChosenServerPage root={rootRef} name={serverName(hosts, remote!, hosts.find(item => item.serverId === remote)?.label ?? remote!)} here={serverName(hosts, host.id, host.label)}
+    colors={colors} onOpen={() => chooseServer(remote!)} onBack={back} />;
   if (remote) return <RemoteServerPage key={remote} root={rootRef} serverId={remote} colors={colors} layout={layout}
     navigation={props.navigation} onSelect={chooseServer} onBack={back} />;
   return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}><KeyboardAvoidingView behavior={layout.platform === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
@@ -466,6 +469,18 @@ function HostScreen(props: PluginScreenProps) {
     </View>
   </KeyboardAvoidingView></SafeAreaView></ControlHelpProvider>;
 }
+/** Another server is chosen and has its own Kontor in this app: that one shows it, with that server's controls. */
+function ChosenServerPage({ root, name, here, colors, onOpen, onBack }: { root: React.RefObject<View | null>; name: string; here: string; colors: Colors; onOpen(): void; onBack(): void }) {
+  return <SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}>
+    <View ref={root} testID="kontor-chosen-server" style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 16 }}>
+      <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600", textAlign: "center" }}>You chose {name}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, textAlign: "center" }}>This page belongs to {here}. {name} has its own Kontor page.</Text>
+      <Action small colors={colors} label={`Open ${name}`} onPress={onOpen} />
+      <Action small colors={colors} label={`Back to ${here}`} onPress={onBack} />
+    </View>
+  </SafeAreaView>;
+}
+
 /** Only native Paseo navigation crosses servers. The original project's route and settings stay on its installation. */
 function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect, onBack }: Pick<PluginScreenProps, "layout" | "navigation"> & {
   root: React.RefObject<View | null>; serverId: string; colors: Colors; onSelect(id: string): void; onBack(): void;
