@@ -158,7 +158,12 @@ export default function contribute(client: PluginClientContext): () => void {
   installation.show();
   let stopped = false, leave: (() => void) | undefined, retry: ReturnType<typeof setTimeout> | undefined;
   const join = () => void client.rpc(readProjectHost, {}).then(
-    (serverId) => { if (!stopped) leave = joinInstallations(serverId, installation); },
+    (serverId) => {
+      if (stopped) return;
+      leave = joinInstallations(serverId, installation);
+      // The composer pills follow this server's session list. Paseo may never draw this installation's own row or screen.
+      startHostDirectory(serverId);
+    },
     () => { if (!stopped) retry = setTimeout(join, JOIN_RETRY_MS); });
   // Without plugin calls this app cannot say which server this Kontor belongs to; its sidebar then works alone.
   if (typeof client.rpc === "function") join();

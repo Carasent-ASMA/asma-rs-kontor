@@ -53,11 +53,12 @@ const retained = new Map<string, RetainedDirectory>();
 
 /**
  * `PluginClientContext` carries no host id, and `useHosts()` only lists hosts
- * without saying which installation is rendering. A host-bearing plugin
- * contribution (the sidebar item, or the first HostScreen when no sidebar item
- * mounted) supplies the installation's own `props.host.id`; the first such
- * mount claims this runtime's host. Controls contributed before that mount
- * wait for the claim; they never guess a host id or attach to a later host.
+ * without saying which installation is rendering. Two sources name the
+ * installation's own host: its server's answer when the plugin starts, and
+ * `props.host.id` of a host-bearing contribution (the sidebar item or a
+ * HostScreen), which Paseo may never draw. The first of them claims this
+ * runtime's host. Controls contributed before that wait for the claim; they
+ * never guess a host id or attach to a later host.
  */
 let ownerHostId: string | null = null;
 const pendingBindings = new Set<DirectoryBinding>();
@@ -195,7 +196,7 @@ function applyHostStatus(
   }
 }
 
-/** Starts this runtime's retained directory at the first host-bearing contribution. */
+/** Starts this runtime's retained directory once its own host is known, drawn or not. */
 export function startHostDirectory(
   hostId: string,
   hostStatus: HostStatus = "online",
@@ -250,7 +251,7 @@ export function useSessionDirectory(input: {
   readonly enabled?: boolean;
   /**
    * A host-bearing mount claims this runtime's installation host for the composer controls. The sidebar view
-   * sets this false: it may show another connected host, and only a host-bearing surface may own the pills.
+   * sets this false: it may show another connected host, and only this installation's own host may own the pills.
    */
   readonly claimOwner?: boolean;
 }): {
