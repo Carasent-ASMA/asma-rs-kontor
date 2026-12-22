@@ -93,3 +93,4 @@ may be listed as proposed, but they do not govern until accepted.
 | [Review evidence](2026-12-19-13-44-decision-review-evidence.md) | Use evidence in place of fixed round counts for explicitly opted-in PRs. Existing grants remain binding. | Proposed | Configured platform owner | none while proposed |
 | [2026-12-19-14-03-decision-organizational-integrity#DEC-01](2026-12-19-14-03-decision-organizational-integrity.md#DEC-01) | Preserve the Kontor AI team as roles and hierarchy evolve | Accepted | Configured platform owner | none |
 | [Project configuration](2026-12-19-19-42-decision-project-configuration.md) | Keep reusable delivery services in Kontor | Proposed | Configured platform owner | none |
+| [Windows support](2026-12-22-17-08-decision-windows-support.md) | Support Kontor on Windows through WSL2 with a native Paseo plugin | Proposed | Configured platform owner | none |

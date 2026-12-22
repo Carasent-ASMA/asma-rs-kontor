@@ -88,6 +88,11 @@ may sit anywhere on the machine and have any name.
 - Paseo-direct and `kontord`-governed work read the same YAML source. Setting up
   the direct option does not require `kontord`.
 
+### Windows
+
+For Windows config selection and the WSL2 vs native plugin boundary, see
+[Windows hosts](../../_docs/SETUP-A-PROJECT.md#windows-hosts).
+
 ## Layout
 
 ```text

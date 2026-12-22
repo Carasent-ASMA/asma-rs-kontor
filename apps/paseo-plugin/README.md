@@ -2802,6 +2802,42 @@ the guard and the interactive path, requires the guard to refuse
 environment (the suite fails if either creates a workspace), removes the
 plugin, and proves the refused create succeeds again. No `kontord` process or Kontor credential is present.
 
+### Windows hosts
+
+The plugin installer (`install.mjs`), `session-prompts.mjs` and selected
+config-folder/session-prompt loading are supported natively on Windows with
+Node, without WSL2 or `kontord`; `kontord` and the `kontor` CLI run only
+through WSL2, and `scripts/pack.py` is not qualified natively on Windows and
+should run in WSL2. Select the config folder explicitly with an absolute
+Windows `--config-dir` path or `KONTOR_CONFIG_DIR`, set as a user environment
+variable before restarting Paseo when the plugin needs its project identity.
+See [Windows hosts](../../_docs/SETUP-A-PROJECT.md#windows-hosts) for the full
+procedure and selection rules.
+
+Other plugin paths are outside this fix and need follow-up before claiming
+full plugin qualification: `server/codex-usage.ts` and
+`server/claude-usage.ts` compare path `lstat` dev/ino with opened handle
+`fstat`, and `server/project-identity.ts` loses `O_NOFOLLOW` where the flag is
+undefined.
+
+Windows limits are fail-closed:
+
+- YAML must use LF; a Git for Windows CRLF checkout is refused. The repository
+  `.gitattributes` enforces LF for tracked YAML, and a config folder needs the
+  same.
+- When Paseo is installed as a `.cmd`/`.ps1` shim, pass
+  `--paseo-command <absolute path to paseo.exe>` to the installer; never
+  `shell: true`.
+- Scoped-permission goals and pinned dispositions require POSIX uid and file
+  modes and fail closed (`invalid`, `registered: false`).
+- Owner-only mode bits do nothing on Windows; privacy comes from the profile
+  ACL.
+- A transient `EPERM`/`EBUSY` rename failure from antivirus or an indexer can
+  refuse a write without corruption; rerun the operation.
+
+Do not share one config folder or Paseo home between WSL2 and Windows. See the
+[Windows support decision](../../_docs/decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01).
+
 ### Running without kontord
 
 The navigator does not need the observer MCP. Start the daemon with the

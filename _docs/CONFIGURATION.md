@@ -64,6 +64,11 @@ Kontor YAML; a harness-owned file is a generated projection instead.
   referenced file or invalid YAML is refused by name.
 - The same selected YAML source serves Paseo-direct and `kontord`-governed work.
   Setting up the direct option does not require `kontord`.
+- On Windows, each side uses its own absolute path: WSL2 for `kontord` and
+  the `kontor` CLI, native Windows for the plugin installer and
+  session-prompt flow. A private, git-ignored folder is valid; tracked
+  `config/` remains the shared project policy. See
+  [Windows hosts](SETUP-A-PROJECT.md#windows-hosts).
 
 ### Daemon startup
 
