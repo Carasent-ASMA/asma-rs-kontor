@@ -86,6 +86,8 @@ import { startSwitchCounts, type SwitchView } from "../client/session-state-shor
 import { matchesMembership, matchesQuery, matchesStatus } from "../client/session-view";
 import { Action, IconButton } from "../client/page-controls";
 import { ProjectChip, ProjectPanel } from "../client/project-panel";
+import { SessionActionsMenu, type SessionAction } from "../client/session-actions-menu";
+import { SessionLayoutControl } from "../client/session-layout-control";
 import { selectSessionServer, ServerChoices } from "../client/session-server";
 import { sessionEntry } from "./session-fixtures";
 import { DEFAULT_RECOVERY_TARGET, type LifecycleRow } from "../shared/session-lifecycle";
@@ -94,7 +96,7 @@ import { UNSUPPORTED } from "../shared/session-navigator";
 
 type Element = ReactElement<Record<string, unknown>>;
 /** Function components drawn in place, each on its own hook store, so their controls and labels are visible. */
-const DRAWN = ["RemoteSessions", "SwitchStrip", "StateToolbar", "MorePanel", "DeviceNote", "DenseSessionRow", "SessionActionsMenu", "ActionRow", "OrganizationRowView", "SwitchDetails", "SessionDetailSection"];
+const DRAWN = ["SwitchStrip", "StateToolbar", "MorePanel", "DeviceNote", "DenseSessionRow", "SessionActionsMenu", "ActionRow", "OrganizationRowView", "SwitchDetails", "SessionDetailSection"];
 const drawn = new WeakMap<object, ReactNode>();
 function elements(value: ReactNode): Element[] {
   if (Array.isArray(value)) return value.flatMap(elements);
@@ -120,6 +122,7 @@ const rowIds = (tree: Element[]) => tree.filter((node) => node.type === DenseSes
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const NOW = Date.parse("2026-10-22T12:00:00.000Z");
+const OPEN_ONLY = "You can open sessions on this server, but not start or change them from here.";
 const COLORS = { surface0: "#fff", surface1: "#eee", surface2: "#ddd", foreground: "#111", foregroundMuted: "#555", border: "#aaa", accent: "#00f", accentForeground: "#fff", statusSuccess: "#080", statusWarning: "#850", statusDanger: "#b00" } as never;
 const OPTIONS: CreateOptions = {
   enabled: true, disabledReason: null, pending: null, notes: [], catalogProjectId: "prj-adam", issues: [], jiraProblem: null,
@@ -1196,7 +1199,7 @@ describe("Start or switch sheet", () => {
     try {
       const s = sheet({ sidebar: true, hostId: "host-b", isListed: () => true });
       await settle(); s.render();
-      expect(text(s.tree)).toContain("Open existing sessions only");
+      expect(text(s.tree)).toContain(OPEN_ONLY);
       expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
     } finally { selectSessionServer(undefined); }
   });
@@ -1220,29 +1223,180 @@ describe("Start or switch sheet", () => {
     model.rpc["projects.host"] = vi.fn(async () => "host-b");
     const s = sheet({ sidebar: true });
     await settle(); s.render();
-    expect(text(s.tree)).toContain("Open existing sessions only");
+    expect(text(s.tree)).toContain(OPEN_ONLY);
+    expect(byTestId(s.tree, "kontor-switch-new-chat")).toBeUndefined();
     expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
     expect(model.rpc["sessions.create"]).not.toHaveBeenCalled();
   });
 
-  it("sidebar opens a remote session without exposing local project or session actions", async () => {
-    model.hosts.push({ serverId: "host-b", status: "online", label: "Other" });
-    model.rpc["projects.host"] = vi.fn(async () => "host-a");
-    const remote = sessionEntry("shared", { title: "Remote report" });
-    const s = sheet({ sidebar: true, hostId: "host-b", isListed: id => id === "shared",
-      directory: directory([remote, sessionEntry("archived", { archivedAt: new Date().toISOString() }), sessionEntry("gone")]) });
-    await settle(); s.render();
-    expect(text(s.tree)).toContain("Remote report");
-    expect(byTestId(s.tree, "remote-session-archived")).toBeUndefined();
-    expect(byTestId(s.tree, "remote-session-gone")?.props.disabled).toBe(true);
-    expect(byTestId(s.tree, "kontor-project-switch")).toBeUndefined();
-    expect(byTestId(s.tree, "kontor-switch-new-chat")).toBeUndefined();
-    press(byTestId(s.tree, "remote-session-shared"));
-    expect(s.onOpen).toHaveBeenCalledExactlyOnceWith(remote);
-    expect(model.settings.save).not.toHaveBeenCalled();
-    expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
-    s.props.hostStatus = "offline"; s.render();
-    expect(byTestId(s.tree, "remote-session-shared")?.props.onPress).toBeUndefined();
+  describe("ASMA-9736 another server's sessions", () => {
+    const project = { id: "folder:" + "c".repeat(64), name: "Garden", path: "/garden", icon: "House", color: "#75bb8b" };
+    async function other(entries: DirectoryEntry[], patch: Parameters<typeof sheet>[0] = {}) {
+      model.hosts.push({ serverId: "host-b", status: "online", label: "Other" });
+      model.rpc["projects.host"] = vi.fn(async () => "host-a");
+      const s = sheet({ sidebar: true, hostId: "host-b", isListed: () => true, directory: directory(entries), ...patch });
+      await settle(); s.render(); await settle(); s.render();
+      return s;
+    }
+    const menu = (s: ReturnType<typeof sheet>) => (s.tree.find((node) => node.type === SessionActionsMenu)!.props.actions as SessionAction[]).map((item) => item.key);
+
+    it("uses the usual list: states, search, newest prompt first and the same rows", async () => {
+      const s = await other([prompted("older", NOW - 3 * 3_600_000), prompted("newer", NOW - 60_000), sessionEntry("busy", { status: "running" }),
+        prompted("archived", NOW, { archivedAt: "2026-10-22" })]);
+      expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("Last activity sessions");
+      expect(rowIds(s.tree)).toEqual(["newer", "older"]);
+      measure(s, 600);
+      choose(s, "kontor-switch-state-running");
+      expect(rowIds(s.tree)).toEqual(["busy"]);
+      choose(s, "kontor-switch-state-all");
+      expect(rowIds(s.tree).sort()).toEqual(["busy", "newer", "older"]);
+      search(s, "older");
+      expect(rowIds(s.tree)).toEqual(["older"]);
+    });
+
+    it("opens a session on its own server and offers nothing that changes one", async () => {
+      const remote = prompted("shared", NOW, { title: "Remote report" });
+      // The original server can total tokens, so silence below means the other server's IDs were never sent to it.
+      model.rpc["sessions.navigator-capabilities"] = vi.fn(async () => ({ ...UNSUPPORTED, usageTotals: { supported: true } }));
+      const s = await other([remote], { compact: true });
+      await new Promise((resolve) => setTimeout(resolve, 350)); s.render();
+      expect(model.rpc["sessions.navigator-capabilities"]).toHaveBeenCalled();
+      expect(s.tree.filter((node) => node.type === SwipeToArchive).map((node) => node.props.enabled)).toEqual([false]);
+      expect(text(s.tree)).toContain("Remote report");
+      expect(text(s.tree)).toContain(OPEN_ONLY);
+      expect(menu(s)).toEqual(["copy-id", "details"]);
+      const row = s.tree.find((node) => node.type === DenseSessionRow)!;
+      expect(row.props.onSelectStart).toBeUndefined();
+      expect(s.tree.some((node) => node.type === ProjectChip)).toBe(false);
+      expect(byTestId(s.tree, "kontor-switch-new-chat")).toBeUndefined();
+      press(row);
+      expect(s.onOpen).toHaveBeenCalledExactlyOnceWith(remote);
+      const details = (s.tree.find((node) => node.type === SessionActionsMenu)!.props.actions as SessionAction[]).find((item) => item.key === "details")!;
+      void details.perform(); s.render();
+      expect(s.tree.find((node) => (node.type as { name?: string }).name === "SwitchDetails")!.props.capacity).toBeNull();
+      expect(model.settings.save).not.toHaveBeenCalled();
+      for (const method of ["sessions.create-options", "sessions.usage-totals"]) expect(model.rpc[method]).not.toHaveBeenCalled();
+    });
+
+    it("never applies the original server's project, favorites or labels", async () => {
+      model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, favorites: ["shared"],
+        projectLibrary: { hostId: "host-a", selected: project.id, projects: [project], roots: [], ignored: [] } };
+      const s = await other([prompted("shared", NOW, { cwd: "/elsewhere" })]);
+      expect(rowIds(s.tree)).toEqual(["shared"]);
+      expect(text(s.tree)).not.toContain("Garden");
+      measure(s, 1200);
+      expect(byTestId(s.tree, "kontor-switch-state-attention")).toBeDefined();
+      expect(byTestId(s.tree, "kontor-switch-state-favorites")).toBeUndefined();
+      choose(s, "kontor-switch-more");
+      for (const key of ["favorites", "provider_blocked", "sessions", "archived"]) expect(byTestId(s.tree, "kontor-switch-more-" + key)).toBeUndefined();
+      expect(byTestId(s.tree, "kontor-switch-more-idle")).toBeDefined();
+      expect(model.list).not.toHaveBeenCalled();
+    });
+
+    it("groups by the server's own names, never this installation's labels for the same id", async () => {
+      model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, displayMappings: { "session:busy": { workstream: "Local label", epic: "ASMA-1" } } };
+      const busy = sessionEntry("busy", { status: "running" });
+      const groups = (s: ReturnType<typeof sheet>) => { measure(s, 600); choose(s, "kontor-switch-state-running");
+        return s.tree.filter((node) => node.type === OrganizationRowView).map((node) => node.props.row as { kind: string; group?: { label: string } }).flatMap((row) => row.group?.label ?? []).join(" / "); };
+      expect(groups(sheet({ directory: complete([busy]) }))).toMatch(/Local label|ASMA-1/i);
+      const remote = groups(await other([busy]));
+      expect(remote).not.toBe("");
+      expect(remote).not.toMatch(/Local label|ASMA-1/i);
+    });
+
+    it("opens on All when the server reports no prompt times, and keeps a state chosen after that", async () => {
+      const s = await other([sessionEntry("quiet"), sessionEntry("archived", { archivedAt: "2026-10-22" })]);
+      expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("All sessions");
+      expect(rowIds(s.tree)).toEqual(["quiet"]);
+      measure(s, 600);
+      choose(s, "kontor-switch-state-activity");
+      expect(rowIds(s.tree)).toEqual([]);
+    });
+
+    it("keeps the original server's layout setting read-only", async () => {
+      const s = await other(RUNNING);
+      choose(s, "kontor-switch-state-running");
+      expect(s.tree.find((node) => node.type === SessionLayoutControl)?.props.disabled).toBe("Layout follows the original server. Switch back to change it.");
+    });
+
+    it("says why a session cannot open when it is unlisted or its server is offline", async () => {
+      const s = await other([prompted("shared", NOW), prompted("gone", NOW - 1000)], { isListed: (id: string) => id === "shared" });
+      const row = (id: string) => s.tree.find((node) => node.type === DenseSessionRow && (node.props.entry as DirectoryEntry).id === id)!;
+      expect(row("shared").props.note).toBeNull();
+      expect(row("gone").props.note).toBe("Unavailable");
+      press(row("gone"));
+      s.props.hostStatus = "offline"; s.render();
+      expect(text(s.tree)).toContain("Sessions open again when this server reconnects.");
+      press(row("shared"));
+      expect(s.onOpen).not.toHaveBeenCalled();
+      expect(model.toast.error).toHaveBeenCalledTimes(2);
+    });
+
+    it("never calls an unread server empty, and says so once it was read", async () => {
+      const s = await other([], { directory: { ...directory([], false), status: "loading", lastUpdatedAt: null } });
+      const said = () => [byTestId(s.tree, "kontor-switch-empty"), byTestId(s.tree, "kontor-switch-count")].map((node) => node?.props.children);
+      expect(said()).toEqual(["No sessions have been read from this host yet.", "Total unavailable"]);
+      s.props.hostStatus = "offline"; s.render();
+      expect(said()).toEqual(["No sessions have been read from this host yet.", "Total unavailable"]);
+      s.props.hostStatus = "online"; s.props.directory = complete([]); s.render(); await settle(); s.render();
+      expect(said()).toEqual(["No Last activity sessions on this host.", "0 of 0"]);
+      s.props.hostStatus = "offline"; s.render();
+      expect(said()).toEqual(["No Last activity sessions on this host.", "0 of 0"]);
+    });
+
+    it("stays on All when a server without prompt times reports its first prompt", async () => {
+      const s = await other([sessionEntry("quiet"), sessionEntry("other")]);
+      s.props.directory = directory([prompted("quiet", NOW), sessionEntry("other")]); s.render(); await settle(); s.render();
+      expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("All sessions");
+      expect(rowIds(s.tree).sort()).toEqual(["other", "quiet"]);
+    });
+
+    it("keeps the list when Favorites was chosen before the original server went away", async () => {
+      model.hosts.push({ serverId: "host-b", status: "online", label: "Other" });
+      model.rpc["projects.host"] = vi.fn(async () => "host-a");
+      model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, favorites: ["agent-a"] };
+      const s = sheet({ sidebar: true, isListed: () => true, directory: directory([prompted("agent-a", NOW)]) });
+      await settle(); s.render(); await settle(); s.render();
+      measure(s, 1200);
+      choose(s, "kontor-switch-state-favorites");
+      expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("Favorites sessions");
+      s.props.hostStatus = "offline"; s.render();
+      expect(byTestId(s.tree, "kontor-switch-list")?.props.accessibilityLabel).toBe("Last activity sessions");
+      expect(rowIds(s.tree)).toEqual(["agent-a"]);
+    });
+
+    it("says where the Kontor tile leads", async () => {
+      const label = (s: ReturnType<typeof sheet>) => byTestId(s.tree, "kontor-switch-kontor")?.props.label;
+      const s = await other([prompted("shared", NOW)]);
+      // Also shown while the original server is away, when it opens Overview: the help must be true for both.
+      expect(byTestId(s.tree, "kontor-switch-kontor")?.props).toMatchObject({ label: "Open Kontor", help: "Open the full Kontor screen." });
+      expect(label(sheet({ sidebar: true, otherServer: true, hostId: "host-b" }))).toBe("Kontor on the original server");
+    });
+
+    it("treats the full screen's page for another server the same way without asking this installation who it is", async () => {
+      model.rpc["projects.host"] = vi.fn(async () => "host-b");
+      const s = sheet({ sidebar: true, otherServer: true, hostId: "host-b", isListed: () => true, directory: directory([prompted("shared", NOW)]) });
+      await settle(); s.render();
+      expect(rowIds(s.tree)).toEqual(["shared"]);
+      expect(menu(s)).toEqual(["copy-id", "details"]);
+      expect(model.rpc["projects.host"]).not.toHaveBeenCalled();
+      expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
+    });
+
+    it("drops a selection's checkboxes while the original server is away, and restores them after", async () => {
+      model.hosts.push({ serverId: "host-b", status: "online", label: "Other" });
+      model.rpc["projects.host"] = vi.fn(async () => "host-a");
+      const s = sheet({ sidebar: true, isListed: () => true, directory: directory([prompted("agent-a", NOW)]) });
+      await settle(); s.render(); await settle(); s.render();
+      const row = () => s.tree.find((node) => node.type === DenseSessionRow)!;
+      (row().props.onSelectStart as () => void)(); s.render();
+      expect((row().props.mode as { kind: string }).kind).toBe("select");
+      s.props.hostStatus = "offline"; s.render();
+      expect((row().props.mode as { kind: string }).kind).toBe("open");
+      expect(s.tree.some((node) => node.type === SelectionBar)).toBe(false);
+      s.props.hostStatus = "online"; s.render(); await settle(); s.render();
+      expect((row().props.mode as { kind: string }).kind).toBe("select");
+    });
   });
 
   it("keeps the sidebar read-only when the installation disappears or its identity check fails", async () => {
@@ -1255,7 +1409,8 @@ describe("Start or switch sheet", () => {
     s.render(); await settle(); s.render();
     expect(byTestId(s.tree, "kontor-switch-new-chat")).toBeUndefined();
     expect(model.rpc["sessions.create-options"]).not.toHaveBeenCalled();
-    press(byTestId(s.tree, "remote-session-agent-a"));
+    choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-all");
+    press(s.tree.find((node) => node.type === DenseSessionRow));
     expect(s.onOpen).toHaveBeenCalledTimes(1);
     expect(model.settings.save).not.toHaveBeenCalled();
   });
@@ -1887,6 +2042,15 @@ describe("Start or switch popover from the composer pill", () => {
     expect(p.tree.filter((node) => node.type === "ScrollView")).toEqual([]);
     expect(byTestId(p.tree, "kontor-switch-search")?.props.autoFocus).toBe(true);
     expect(byTestId(pop({ compact: true }).tree, "kontor-switch-search")?.props.autoFocus).toBe(false);
+  });
+
+  it("follows the composer agent when Paseo passes agentId without the button context", () => {
+    const p = pop({ entries: [sessionEntry("agent-a", { title: "Current A", workspaceId: "wks-adam" }), sessionEntry("agent-b", { title: "Current B", workspaceId: "wks-adam" })] });
+    // Paseo 0.22 hands composer popovers hostProps, workspaceId and agentId; `context` is absent at runtime.
+    delete (p.props as { context?: unknown }).context;
+    Object.assign(p.props, { agentId: "agent-a" }); p.render();
+    expect(byTestId(p.tree, "kontor-switch-heading")!.props.children).toBe("Current A");
+    expect(text(within(p.tree, "session-row-agent-a"))).toContain("open now");
   });
 
   it("follows the actual composer session and rename without using searched or previewed rows", () => {

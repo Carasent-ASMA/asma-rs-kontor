@@ -197,28 +197,79 @@ describe("Kontor client entry", () => {
 
     cleanup();
     expect(stopReturnControl).toHaveBeenCalledTimes(1);
-    expect(cleaned).toEqual(["sidebar view", "screen", "sidebar", "command", "command", "command", "footer"]);
+    expect(cleaned).toEqual(["sidebar view", "sidebar view", "screen", "sidebar", "command", "command", "command", "footer"]);
   });
 
-  it("registers one Kontor sidebar view with the SDK contract and removes it on cleanup", () => {
-    const stopSidebarView = vi.fn();
-    const addSidebarView = vi.fn((_view: { id: string; title: string; description?: string; Component: unknown }) => stopSidebarView);
+  // Paseo resolves "kontor/<view id>" to the first installation in host order, so an older build on another host owns "kontor".
+  function sidebarClient(selection: string | null) {
+    const listeners = new Set<() => void>();
+    const state = { selection, views: [] as Array<{ id: string; title: string; description?: string; Component: unknown }> };
     const client = {
       addScreen: () => () => undefined,
       addSidebarHeaderItem: () => () => undefined,
       addSlashCommand: () => () => undefined,
       addCommandCenterItem: () => () => undefined,
       addSidebarFooterItem: () => () => undefined,
-      addSidebarView,
-    } as unknown as PluginClientContext;
+      addSidebarView: (view: (typeof state.views)[number]) => {
+        state.views.push(view);
+        return () => { state.views = state.views.filter((other) => other !== view); };
+      },
+      sidebarView: {
+        isActive: (id: string) => state.selection === id,
+        select: vi.fn(async (id: string) => { choose(id); }),
+        subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+      },
+    };
+    const choose = (id: string) => { state.selection = id; for (const listener of [...listeners]) listener(); };
+    return { client, state, choose, listeners };
+  }
 
-    const cleanup = contribute(client);
-    expect(addSidebarView).toHaveBeenCalledTimes(1);
-    const view = addSidebarView.mock.calls[0]![0];
-    expect(view).toMatchObject({ id: "kontor", title: "Kontor" });
-    expect(view.description).toContain("Start or switch");
-    expect(typeof view.Component).toBe("function");
+  it("registers the sidebar view under its own id as well as the older one, and removes both on cleanup", () => {
+    const { client, state, listeners } = sidebarClient("default");
+    const cleanup = contribute(client as unknown as PluginClientContext);
+    expect(state.views.map((view) => view.id)).toEqual(["kontor-servers", "kontor"]);
+    for (const view of state.views) {
+      expect(view.title).toBe("Kontor");
+      expect(view.description).toContain("Start or switch");
+      expect(typeof view.Component).toBe("function");
+    }
     cleanup();
-    expect(stopSidebarView).toHaveBeenCalledTimes(1);
+    expect(state.views).toEqual([]);
+    expect(listeners.size).toBe(0);
+  });
+
+  it("moves a choice of the older id to its own, whether already saved, loaded later or picked again", async () => {
+    const saved = sidebarClient("kontor");
+    contribute(saved.client as unknown as PluginClientContext);
+    expect(saved.state.selection).toBe("kontor-servers");
+
+    const loading = sidebarClient(null);
+    contribute(loading.client as unknown as PluginClientContext);
+    expect(loading.client.sidebarView.select).not.toHaveBeenCalled();
+    loading.choose("kontor");
+    expect(loading.state.selection).toBe("kontor-servers");
+    await Promise.resolve();
+    loading.choose("kontor");
+    expect(loading.state.selection).toBe("kontor-servers");
+  });
+
+  it("tries a refused move once, although Paseo announces the choice it rolled back", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const refused = sidebarClient("kontor");
+    refused.client.sidebarView.select.mockImplementation(async () => { await Promise.resolve(); refused.choose("kontor"); throw new Error("refused"); });
+    contribute(refused.client as unknown as PluginClientContext);
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    refused.choose("kontor");
+    expect(refused.client.sidebarView.select).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    error.mockRestore();
+  });
+
+  it("leaves the default list or another plugin's view selected", () => {
+    const { client, choose } = sidebarClient("default");
+    contribute(client as unknown as PluginClientContext);
+    choose("other/view");
+    choose("default");
+    expect(client.sidebarView.select).not.toHaveBeenCalled();
   });
 });

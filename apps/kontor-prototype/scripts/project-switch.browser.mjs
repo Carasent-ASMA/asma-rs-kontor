@@ -15,6 +15,16 @@ const url = "http://127.0.0.1:" + server.httpServer.address().port;
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM }).catch(e => { server.httpServer.close(); throw e; });
 const errors = [];
 const click = (root, name) => root.getByRole("button", { name, exact: true }).click();
+// Another server's sessions come in the same list as this one's: states, search, state marks, model and row menu.
+async function usualList(root, list) {
+  await expect(root.getByTestId("kontor-switch-states")).toBeVisible();
+  await expect(root.getByTestId("kontor-switch-search")).toBeVisible();
+  await expect(list).toContainText("Remote report");
+  await expect(list.getByTestId("session-row-model").first()).toBeVisible();
+  await expect(list.getByTestId("session-row-state").first()).toBeVisible();
+  await expect(list).toContainText("not start or change them from here");
+  assert(await list.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+}
 async function scenario(width, theme, flags) {
   const page = await browser.newPage({ viewport: { width, height: 850 }, hasTouch: width < 500, serviceWorkers: "block" });
   await page.route("**/*", route => new URL(route.request().url()).origin === url ? route.continue() : route.abort());
@@ -37,7 +47,7 @@ try {
     await page.screenshot({ path: join(output, width + "-main-picker.png") });
     await panel.getByText("Personal host", { exact: true }).click();
     await expect(context).toContainText("Personal host");
-    await expect(page.getByTestId("kontor-remote-sessions")).toContainText("Remote report");
+    await usualList(page, page.getByTestId("kontor-remote-sessions"));
     await expect(page.getByRole("button", { name: "Start or switch session" })).toHaveCount(0);
     await page.screenshot({ path: join(output, width + "-main-remote.png") });
     await context.click();
@@ -81,7 +91,7 @@ try {
       await expect(picker).toContainText(name);
     };
     await select("Personal host");
-    await expect(sidebar.getByText("Remote report", { exact: true })).toBeVisible();
+    await usualList(sidebar, sidebar.getByTestId("kontor-remote-sessions"));
     await expect(chip).toHaveCount(0);
     await expect(sidebar.getByTestId("kontor-switch-new-chat")).toHaveCount(0);
     await sidebar.getByLabel("Find a session").fill("report");
@@ -185,7 +195,7 @@ try {
     console.log("PASS host contribution count", hosts);
   }
   const mismatch = await scenario(1200, "light", "&sidebar=kontor&hosts=2&mismatch=1");
-  await expect(mismatch.getByTestId("kontor-sidebar-view")).toContainText("Open existing sessions only");
+  await expect(mismatch.getByTestId("kontor-sidebar-view")).toContainText("not start or change them from here");
   await expect(mismatch.getByTestId("kontor-switch-new-chat")).toHaveCount(0);
   await mismatch.context().close();
   console.log("PASS installation mismatch");

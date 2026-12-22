@@ -89,7 +89,7 @@ export function simulateUpdate(agentId: string, patch: Partial<FixtureSession["a
 // A second app connection without Kontor. Repeat a native ID to catch navigation by ID alone.
 export const otherServer = HOST_ID === "srv_personal" ? "srv_prototype" : "srv_personal";
 export const remoteSessions = baseSessions().slice(0, 2).map((row, index) => ({
-  ...row, agent: { ...row.agent, title: index ? "Remote planning" : "Remote report" },
+  ...row, agent: { ...row.agent, title: index ? "Remote planning" : "Remote report", lastUserMessageAt: new Date(Date.now() - (index + 1) * 3_600_000).toISOString() },
 }));
 const remoteObservers = new Set<Observer>();
 
