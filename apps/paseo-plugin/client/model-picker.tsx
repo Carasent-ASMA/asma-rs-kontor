@@ -22,20 +22,20 @@ const ROW_GAP = 2, GROUP_GAP = 8;
 export const MODEL_BATCH = 6;
 
 type ModelRow = { readonly model: CreateProvider["models"][number]; readonly alias: string; readonly isCodex: boolean };
-type ModelPartition = { readonly provider: CreateProvider; readonly route: string; readonly primary: readonly ModelRow[]; readonly folded: readonly ModelRow[] };
+type ModelPartition = { readonly provider: CreateProvider; readonly route: string; readonly primary: readonly ModelRow[]; readonly folded: readonly ModelRow[]; readonly matched: boolean };
 
 /**
  * Splits a route's browsed rows into the models the operator picked in Paseo's own model picker (the host's
  * `shownModels`, in that order) and the rest. Picked models that this route no longer offers, or none at all,
- * leave every row in the primary list.
+ * leave every row in the primary list and report `matched: false`, so the route keeps its batch as before.
  */
-function partitionShownModels(shownModels: readonly string[] | undefined, rows: readonly ModelRow[]): { primary: ModelRow[]; folded: ModelRow[] } {
-  if (!shownModels?.length) return { primary: [...rows], folded: [] };
+function partitionShownModels(shownModels: readonly string[] | undefined, rows: readonly ModelRow[]): { primary: ModelRow[]; folded: ModelRow[]; matched: boolean } {
+  if (!shownModels?.length) return { primary: [...rows], folded: [], matched: false };
   const byId = new Map(rows.map((row) => [row.model.id, row]));
   const primary = [...new Set(shownModels)].flatMap((modelId) => { const row = byId.get(modelId); return row ? [row] : []; });
-  if (!primary.length) return { primary: [...rows], folded: [] };
+  if (!primary.length) return { primary: [...rows], folded: [], matched: false };
   const picked = new Set(primary.map((row) => row.model.id));
-  return { primary, folded: rows.filter((row) => !picked.has(row.model.id)) };
+  return { primary, folded: rows.filter((row) => !picked.has(row.model.id)), matched: true };
 }
 
 /** One model with its settings, as Use hands it back. `featureValues` holds only the listed settings the operator set; `modeId` is null when the source operating mode is inherited. */
@@ -183,22 +183,23 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
     const rows: ModelRow[] = ordered(entry).map((option) => ({ model: option, alias: modelAlias(option.id), isCodex: codex?.provider === entry.id && codex.model === option.id }))
       .filter((row) => modelVendor(row.model.id) === shownVendor
         && tokens.every((token) => `${row.model.label} ${row.model.id} ${row.alias} ${routeLabel(entry.id, entry.label)} ${entry.label}`.toLocaleLowerCase().includes(token)));
-    const { primary: picked, folded } = tokens.length ? { primary: rows, folded: [] } : partitionShownModels(entry.shownModels, rows);
+    const { primary: picked, folded, matched } = tokens.length ? { primary: rows, folded: [], matched: false } : partitionShownModels(entry.shownModels, rows);
     // The choice the picker opened with still leads its route (board B2); the other shown models keep their picked order.
     const primary = [...picked].sort((a, b) => leads(entry.id, a.model.id) - leads(entry.id, b.model.id));
-    return { provider: entry, route, primary, folded };
+    return { provider: entry, route, primary, folded, matched };
   }).filter((group) => group.primary.length || group.folded.length);
   const rowHeight = tall ? 52 : 44;
   let budget = revealed;
   const shown = groups.map((group) => {
-    if (group.folded.length) {
+    if (group.matched) {
       const selected = pick?.provider === group.provider.id && group.folded.some((row) => row.model.id === pick.model);
-      return { ...group, visible: group.primary, foldOpen: openFolds[group.provider.id] ?? selected };
+      const foldOpen = group.folded.length > 0 && (Object.hasOwn(openFolds, group.provider.id) ? openFolds[group.provider.id]! : selected);
+      return { ...group, visible: group.primary, foldOpen };
     }
     const visible = group.primary.slice(0, budget); budget -= visible.length;
     return { ...group, visible, foldOpen: false };
   }).filter((group) => group.visible.length);
-  const hidden = Math.max(0, groups.filter((group) => !group.folded.length).reduce((sum, group) => sum + group.primary.length, 0) - revealed);
+  const hidden = Math.max(0, groups.filter((group) => !group.matched).reduce((sum, group) => sum + group.primary.length, 0) - revealed);
   // The settings this model lists keep their values; the rest are dropped, and said. Values wait for the list to be read.
   const listed = settings ? settings.problem ? [] : settings.features : null;
   const values = listed && pick ? keptFeatureValues(listed, pick.featureValues, [...seen.current.values()]) : null;
@@ -329,7 +330,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
           <Text style={{ ...muted, fontWeight: "600" }}>{group.provider.label}</Text>
           {group.visible.map((row) => renderRow(group, row))}
           {group.folded.length ? <Pressable testID={`kontor-model-fold-${group.provider.id}`} accessibilityRole="button" aria-expanded={group.foldOpen}
-            accessibilityState={{ expanded: group.foldOpen }} accessibilityLabel={`All models (${group.folded.length})`} {...NO_PRESS_DELAY}
+            accessibilityState={{ expanded: group.foldOpen }} accessibilityLabel={`${group.provider.label}: All models (${group.folded.length})`} {...NO_PRESS_DELAY}
             onPress={() => setOpenFolds((folds) => ({ ...folds, [group.provider.id]: !group.foldOpen }))}
             style={({ pressed }: { pressed: boolean }) => ({ minHeight: rowHeight, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, borderRadius: 6, ...pressFeedback(colors, pressed, false) })}>
             <Icon name={group.foldOpen ? "ChevronDown" : "ChevronRight"} size={16} color={colors.foregroundMuted} />

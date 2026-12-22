@@ -455,7 +455,7 @@ describe("Model & settings", () => {
     const p = mount(ModelPicker, pickerProps({ providers: [SHOWN], value: null }));
     const fold = () => byTestId(p.tree, "kontor-model-fold-claude");
     expect(modelRows(p.tree)).toEqual(["claude/claude-opus-5-6", "claude/claude-fable-5-2", "claude/claude-haiku-5-5"]);
-    expect(fold()?.props).toMatchObject({ accessibilityRole: "button", accessibilityLabel: "All models (2)", "aria-expanded": false, accessibilityState: { expanded: false } });
+    expect(fold()?.props).toMatchObject({ accessibilityRole: "button", accessibilityLabel: "Claude: All models (2)", "aria-expanded": false, accessibilityState: { expanded: false } });
     expect(text(elements(fold()!.props.children as ReactNode))).toBe("All models (2)");
     expect(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-5")).toBeUndefined();
     expect(byTestId(p.tree, "kontor-model-more")).toBeUndefined();
@@ -473,6 +473,23 @@ describe("Model & settings", () => {
     expect(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-5")?.props["aria-checked"]).toBe(true);
     press(byTestId(p.tree, "kontor-model-fold-claude")); p.render();
     expect(byTestId(p.tree, "kontor-model-row-claude/claude-opus-5-5")).toBeUndefined();
+  });
+
+  it("lists every picked model with no batch or fold when the shown list covers the whole route", () => {
+    const models = Array.from({ length: 8 }, (_, index) => ({ id: `claude-m-${index}`, label: `Model ${index}`, efforts: [], defaultEffort: null }));
+    const picked = [...models].reverse().map((model) => model.id);
+    const p = mount(ModelPicker, pickerProps({ providers: [{ ...CLAUDE, shownModels: picked, models }], value: null }));
+    expect(modelRows(p.tree)).toEqual(picked.map((id) => `claude/${id}`));
+    expect(byTestId(p.tree, "kontor-model-fold-claude")).toBeUndefined();
+    expect(byTestId(p.tree, "kontor-model-more")).toBeUndefined();
+  });
+
+  it("keeps the existing batch when none of the shown ids match the route", () => {
+    const models = Array.from({ length: 8 }, (_, index) => ({ id: `claude-m-${index}`, label: `Model ${index}`, efforts: [], defaultEffort: null }));
+    const p = mount(ModelPicker, pickerProps({ providers: [{ ...CLAUDE, shownModels: ["gone-1"], models }], value: null }));
+    expect(modelRows(p.tree)).toHaveLength(MODEL_BATCH);
+    expect(byTestId(p.tree, "kontor-model-fold-claude")).toBeUndefined();
+    expect(byTestId(p.tree, "kontor-model-more")?.props.accessibilityLabel).toBe("Show 2 more models, 2 not shown");
   });
 
   it("keeps the opened shown model leading the list (board B2)", () => {
