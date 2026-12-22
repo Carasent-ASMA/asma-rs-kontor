@@ -73,6 +73,10 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- On Windows, the Paseo plugin reads the selected config folder and its session
+  prompts instead of refusing every file as changed while it was being read.
+  This is tested in simulation, not yet on a live Windows host. `kontord` and
+  the `kontor` CLI run on Windows through WSL2 (ASMA-9723).
 - A lead started from a ticket now gets the ticket role card instead of the
   epic one (ASMA-9561).
 - The Kontor model picker lists the models the operator picked in Paseo's own

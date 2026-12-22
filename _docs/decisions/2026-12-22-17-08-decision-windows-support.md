@@ -1,6 +1,8 @@
 # Support Kontor on Windows through WSL2 with a native Paseo plugin
 
-> **Status:** Proposed
+> **Status:** Accepted
+>
+> **Approved by:** Configured platform owner on 2026-12-22 20:01 CET
 >
 > **Date:** 2026-12-22 17:08 CET
 >
