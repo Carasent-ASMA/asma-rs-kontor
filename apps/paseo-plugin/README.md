@@ -865,9 +865,9 @@ The same choices appear in **Switch project** on the screen and sidebar.
 The chat composer stays on its own host. For a shortcut, tap **Server**
 at the top of the sidebar and choose a name.
 
-The screen, sidebar and composer popover share the browsing choice across
-this app's Kontor installations, so switching on one surface moves the
-others with it even when Paseo renders them from different hosts. Paseo
+The screen and sidebar share the browsing choice across this app's Kontor
+installations, so switching on one moves the other with it even when Paseo
+renders them from different hosts. Paseo
 draws one sidebar view per id for the whole app, from the first host in
 its order. This view therefore has its own id, `kontor/kontor-servers`,
 so an older Kontor on another host cannot supply it. A saved choice of

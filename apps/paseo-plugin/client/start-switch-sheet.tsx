@@ -186,15 +186,17 @@ const COVERAGE = "Opened from Kontor or shown in the focused pane while Kontor's
 const stateHelp = (status: StatusFilter, count: SessionStateCount | undefined) => `${quickFilterLabel(status)} · ${count?.label ?? "count unknown"}. ${QUICK_FILTER_MEANINGS[status]}`;
 
 /** Kontor's state toolbar, with Kontor at the end in place of Filters; Filter holds every state and shows one chosen there (ASMA-8851-D2). */
-function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor, chosenRef, tileSize, remote }: {
+function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor, chosenRef, tileSize, remote, otherServer }: {
   colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; more: boolean;
-  onStatus(status: StatusFilter): void; onMore(): void; onKontor(): void; chosenRef: RefObject<View | null>; tileSize?: number; remote: boolean;
+  onStatus(status: StatusFilter): void; onMore(): void; onKontor(): void; chosenRef: RefObject<View | null>; tileSize?: number; remote: boolean; otherServer: boolean;
 }) {
   const extra = MORE_STATUS_FILTERS.includes(status) ? status : null;
   return <StateToolbar testID="kontor-switch-states" stateTestID="kontor-switch-state-" colors={colors} status={status} counts={counts} onStatus={onStatus} chosenRef={chosenRef} tileSize={tileSize} omit={remote ? "favorites" : undefined}
     more={{ ref: extra ? chosenRef : undefined, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state, the other states and archived sessions",
       icon: extra ? QUICK_FILTER_ICONS[extra] : "ListFilter", selected: !!extra, expanded: more, count: extra ? counts[extra] : undefined, caption: extra ? undefined : "Filter", onPress: onMore }}
-    trailing={{ testID: "kontor-switch-kontor", label: "Open Kontor Overview", help: "Open Overview for all projects on this host.",
+    trailing={{ testID: "kontor-switch-kontor", ...(otherServer ? { label: "Kontor on the original server", help: "Return to the original server's Kontor." }
+      : remote ? { label: "Open Kontor", help: "Open this server's sessions on the full Kontor screen." }
+      : { label: "Open Kontor Overview", help: "Open Overview for all projects on this host." }),
       icon: "Building2", caption: "Kontor", onPress: onKontor }} />;
 }
 
@@ -371,7 +373,13 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const preferences = hostMismatch ? DEFAULT_ORGANIZATION_SETTINGS : settings;
   // A server that reports no prompt times would open on an empty Last activity, so its list opens on All instead.
   const promptless = remote && directory.entries.length > 0 && !directory.entries.some((entry) => matchesMembership(entry, "sessions") && matchesStatus(entry, "activity", []));
-  const status = picked ?? (!sidebar ? "recent" : promptless ? "all" : "activity");
+  // Once such a list is read it stays on All, so a first prompt never swaps the view being read.
+  const [opensOnAll, setOpensOnAll] = useState<string | null>(null);
+  const promptlessRead = promptless && directory.live;
+  useEffect(() => { if (promptlessRead) setOpensOnAll(hostId); }, [promptlessRead, hostId]);
+  // A state only the original server can tell, chosen before it went away, must not leave this list empty.
+  const chosenState = remote && (picked === "favorites" || picked === "provider_blocked") ? null : picked;
+  const status = chosenState ?? (!sidebar ? "recent" : promptless || (remote && opensOnAll === hostId) ? "all" : "activity");
   const sameHost = !hostMismatch && (!library || library.hostId === hostId);
   const folder = useSessionFolder(hostId, sameHost ? library : undefined, hostMismatch ? undefined : library?.selected ?? undefined);
   const project = folder?.project;
@@ -546,7 +554,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       </Pressable>}
     </View>;
   const tools = <>
-    <SwitchStrip remote={remote} colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => { cancelDelayedOpen(); setMore((value) => !value); }} onKontor={() => { cancelDelayedOpen(); onOverview(); }} />
+    <SwitchStrip remote={remote} otherServer={otherServer} colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => { cancelDelayedOpen(); setMore((value) => !value); }} onKontor={() => { cancelDelayedOpen(); onOverview(); }} />
     {more ? <MorePanel key={hostId} hostId={hostId} online={hostStatus === "online"} remote={remote} colors={colors} status={status} counts={counts} onStatus={choose} onSessions={() => showView()} onArchived={() => showView("archived")} /> : null}
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
       <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: tall ? 44 : 34, paddingHorizontal: 9, borderWidth: searching ? 2 : 1, borderColor: searching ? colors.accent : colors.border, borderRadius: 6 }}>
@@ -578,7 +586,10 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const muted = { color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 10, paddingVertical: 4 } as const;
   let empty: string | null = null;
   const backgroundGap = status === "background" ? backgroundUnavailable(archive.directory) : null;
-  if (!rows.length && backgroundGap) empty = `No Background tasks shown: ${backgroundGap}.`;
+  // An empty list proves nothing until the host was read: loading, connecting and offline are not "no sessions".
+  const unread = status !== "recent" && !directory.entries.length && freshness !== "Live";
+  if (unread) empty = "No sessions have been read from this host yet.";
+  else if (!rows.length && backgroundGap) empty = `No Background tasks shown: ${backgroundGap}.`;
   else if (!rows.length && query.trim()) empty = `No ${status === "recent" ? "" : `${quickFilterLabel(status)} `}session matches “${query.trim()}”.`;
   else if (!rows.length && project) empty = "No sessions in this view for " + project.name + ".";
   else if (!rows.length && status !== "recent") empty = `No ${quickFilterLabel(status)} sessions on this host.`;
@@ -610,7 +621,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, paddingVertical: 10 }}>{empty}</Text> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
-        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{backgroundGap ? `${rows.length} shown · total unavailable` : `${rows.length} of ${total}`}</Text>
+        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${rows.length} shown · total unavailable` : `${rows.length} of ${total}`}</Text>
         {rows.length < total ? <Action small label={`Show ${total - rows.length} more`} accessibilityLabel={`Show the other ${total - rows.length} of ${total}`} colors={colors} onPress={() => { cancelDelayedOpen(); setRevealed(true); }} /> : null}
         {status === "recent" ? <Action small label="Clear recent" accessibilityLabel="Clear recent on this device" colors={colors} onPress={() => clearRecent(hostId)} /> : null}
       </View>

@@ -142,9 +142,12 @@ export default function contribute(client: PluginClientContext): () => void {
   // ponytail: both ids are listed in Settings and either one works; drop the old id once no host runs a build that has only it.
   const stopLegacySidebarView = client.addSidebarView({ ...sidebarView, id: LEGACY_SIDEBAR_VIEW_ID });
   const controller = (client as PluginClientContext & { readonly sidebarView?: SidebarViewController }).sidebarView;
+  // One attempt at a time, and none after a failure: Paseo may announce the rolled back choice, which would call this again.
+  let adopting = false;
   const adoptLegacyChoice = () => {
-    if (!controller?.isActive(LEGACY_SIDEBAR_VIEW_ID)) return;
-    controller.select(KONTOR_SIDEBAR_VIEW_ID).catch((error: unknown) => console.error("Kontor sidebar view could not be selected", error));
+    if (adopting || !controller?.isActive(LEGACY_SIDEBAR_VIEW_ID)) return;
+    adopting = true;
+    controller.select(KONTOR_SIDEBAR_VIEW_ID).then(() => { adopting = false; }, (error: unknown) => console.error("Kontor sidebar view could not be selected", error));
   };
   const stopAdopting = controller?.subscribe(adoptLegacyChoice);
   adoptLegacyChoice();

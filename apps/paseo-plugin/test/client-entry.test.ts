@@ -238,7 +238,7 @@ describe("Kontor client entry", () => {
     expect(listeners.size).toBe(0);
   });
 
-  it("moves a choice of the older id to its own, whether already saved, loaded later or picked again", () => {
+  it("moves a choice of the older id to its own, whether already saved, loaded later or picked again", async () => {
     const saved = sidebarClient("kontor");
     contribute(saved.client as unknown as PluginClientContext);
     expect(saved.state.selection).toBe("kontor-servers");
@@ -248,8 +248,21 @@ describe("Kontor client entry", () => {
     expect(loading.client.sidebarView.select).not.toHaveBeenCalled();
     loading.choose("kontor");
     expect(loading.state.selection).toBe("kontor-servers");
+    await Promise.resolve();
     loading.choose("kontor");
     expect(loading.state.selection).toBe("kontor-servers");
+  });
+
+  it("tries a refused move once, although Paseo announces the choice it rolled back", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const refused = sidebarClient("kontor");
+    refused.client.sidebarView.select.mockImplementation(async () => { await Promise.resolve(); refused.choose("kontor"); throw new Error("refused"); });
+    contribute(refused.client as unknown as PluginClientContext);
+    for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+    refused.choose("kontor");
+    expect(refused.client.sidebarView.select).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledTimes(1);
+    error.mockRestore();
   });
 
   it("leaves the default list or another plugin's view selected", () => {
