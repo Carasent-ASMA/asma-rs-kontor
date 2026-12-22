@@ -52,73 +52,6 @@ You need:
 - a secret store for the tracker and forge credentials. This runbook creates
   references only; it never handles the values.
 
-### Windows hosts
-
-`kontord`, the `kontor` CLI and Python `scripts/pack.py` are supported on
-Windows only through WSL2; there is no native Windows build or release binary.
-`scripts/pack.py` is not qualified natively on Windows by the
-[Windows support decision](decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01)
-and should run in WSL2 (it is not claimed to be Unix-only). Install WSL2 with a
-Linux distribution, install the pinned Rust toolchain and Node/pnpm inside it,
-and run the CLI, daemon and pack commands from the WSL2 shell:
-
-```sh
-wsl --install -d Ubuntu
-# In the WSL2 shell, from the pinned Kontor checkout:
-rustup show active-toolchain
-python3 -B scripts/pack.py --config-dir "$CONFIG" check "$PROJECT"
-kontor git-policy --config-dir "$CONFIG"
-```
-
-Keep the WSL2 config folder on the Linux filesystem under the WSL2 home (for
-example `$HOME/<config-folder>`). **`/mnt/<drive>` is unqualified**: DrvFs mode
-emulation conflicts with the owner-only checks. Select the folder with an
-absolute WSL2 path through `--config-dir` or `KONTOR_CONFIG_DIR`; the flag wins
-when both are set.
-
-The native Windows Paseo plugin is supported without WSL2 or `kontord`. Run
-its installer and prompt commands with Node on Windows, using an absolute
-Windows path for the selected config folder:
-
-```powershell
-node "<checkout>\apps\paseo-plugin\scripts\install.mjs" --config-dir "<absolute config folder>" --paseo-project <paseo project id>
-node "<checkout>\apps\paseo-plugin\scripts\session-prompts.mjs" preview --config-dir "<absolute config folder>"
-```
-
-For the plugin's own project identity, set `KONTOR_CONFIG_DIR` to the same
-absolute Windows path as a **user environment variable**, then restart Paseo so
-the plugin process inherits it; `--config-dir` remains the explicit flag for
-the installer and prompt commands:
-
-```powershell
-[Environment]::SetEnvironmentVariable('KONTOR_CONFIG_DIR', '<absolute config folder>', 'User')
-# Restart Paseo so the plugin project identity sees the selected folder.
-```
-
-When Paseo is installed as a `.cmd`/`.ps1` shim, pass the absolute path to
-`paseo.exe` through `--paseo-command <absolute path to paseo.exe>` for the
-installer. Never use `shell: true`.
-
-Tracked YAML must keep LF line endings. The repository `.gitattributes`
-enforces `text eol=lf` for `*.yml` and `*.yaml` so Git for Windows does not
-check out CRLF that the prompt resolver refuses; consuming projects must
-enforce the same for their config YAML. Native Windows plugin limits are
-fail-closed: scoped-permission goals and pinned dispositions require POSIX uid
-and file modes and report `invalid`/`registered: false`; owner-only file modes
-do nothing on Windows, where privacy comes from the profile ACL; and a
-transient `EPERM`/`EBUSY` rename failure from antivirus or an indexer can refuse
-a write without corruption, so rerun the operation.
-
-Each side, WSL2 and native Windows, selects its own absolute config folder and
-keeps its own Paseo home; sharing one config folder or Paseo state across that
-boundary is not qualified. A private, git-ignored folder (for example a
-repository-ignored `configs/` directory copied from the latest shared `config/`
-plus machine-local files such as `host.yml`) is a valid explicit selection.
-Tracked `config/` remains the shared project policy; a private selection is a
-local machine choice and does not replace it. See the
-[plugin README](../apps/paseo-plugin/README.md#windows-hosts) for the plugin
-boundary and limits.
-
 Use absolute paths for the session. Set `PACK_REVISION` to the full commit ID
 from the project's approved pack pin, independently of the checkout.
 
@@ -144,6 +77,80 @@ The finish line is:
 
 The proof for this runbook is recorded in its pull request, not in this
 document. A project repeats the same commands in its own checkout.
+
+### Windows hosts
+
+`kontord`, the `kontor` CLI and Python `scripts/pack.py` are supported on
+Windows only through WSL2; there is no native Windows build or release binary.
+`scripts/pack.py` is not qualified natively on Windows by the
+[Windows support decision](decisions/2026-12-22-17-08-decision-windows-support.md#DEC-01)
+and should run in WSL2 (it is not claimed to be Unix-only). Install WSL2 with a
+Linux distribution, install the pinned Rust toolchain and Node/pnpm inside it,
+and run the CLI, daemon and pack commands from the WSL2 shell:
+
+```sh
+wsl --install -d Ubuntu
+# In the WSL2 shell, from the pinned Kontor checkout:
+rustup show active-toolchain
+python3 -B scripts/pack.py --config-dir "$CONFIG" check "$PROJECT"
+kontor git-policy --config-dir "$CONFIG"
+```
+
+Keep the WSL2 config folder on the Linux filesystem under the WSL2 home (for
+example `$HOME/<config-folder>`). **`/mnt/<drive>` is unqualified**: DrvFs mode
+emulation conflicts with the owner-only checks. Select the folder with an
+absolute WSL2 path through `--config-dir` or `KONTOR_CONFIG_DIR`; the flag wins
+when both are set.
+
+The plugin installer (`install.mjs`), `session-prompts.mjs` and selected
+config-folder/session-prompt loading are supported natively on Windows with
+Node, without WSL2 or `kontord`. Run the installer and prompt commands with
+Node on Windows, using an absolute Windows path for the selected config folder:
+
+```powershell
+node "<checkout>\apps\paseo-plugin\scripts\install.mjs" --config-dir "<absolute config folder>" --paseo-project <paseo project id>
+node "<checkout>\apps\paseo-plugin\scripts\session-prompts.mjs" preview --config-dir "<absolute config folder>"
+```
+
+For the plugin's own project identity, set `KONTOR_CONFIG_DIR` to the same
+absolute Windows path as a **user environment variable**, then restart Paseo so
+the plugin process inherits it; `--config-dir` remains the explicit flag for
+the installer and prompt commands:
+
+```powershell
+[Environment]::SetEnvironmentVariable('KONTOR_CONFIG_DIR', '<absolute config folder>', 'User')
+# Restart Paseo so the plugin project identity sees the selected folder.
+```
+
+Other plugin paths are outside this fix and need follow-up before claiming
+full plugin qualification: `server/codex-usage.ts` and
+`server/claude-usage.ts` compare path `lstat` dev/ino with opened handle
+`fstat`, and `server/project-identity.ts` loses `O_NOFOLLOW` where the flag is
+undefined.
+
+When Paseo is installed as a `.cmd`/`.ps1` shim, pass the absolute path to
+`paseo.exe` through `--paseo-command <absolute path to paseo.exe>` for the
+installer. Never use `shell: true`.
+
+Tracked YAML must keep LF line endings. The repository `.gitattributes`
+enforces `text eol=lf` for `*.yml` and `*.yaml` so Git for Windows does not
+check out CRLF that the prompt resolver refuses; consuming projects must
+enforce the same for their config YAML. Native Windows plugin limits are
+fail-closed: scoped-permission goals and pinned dispositions require POSIX uid
+and file modes and report `invalid`/`registered: false`; owner-only file modes
+do nothing on Windows, where privacy comes from the profile ACL; and a
+transient `EPERM`/`EBUSY` rename failure from antivirus or an indexer can refuse
+a write without corruption, so rerun the operation.
+
+Each side, WSL2 and native Windows, selects its own absolute config folder and
+keeps its own Paseo home; sharing one config folder or Paseo state across that
+boundary is not qualified. A private, git-ignored folder (for example a
+repository-ignored `configs/` directory copied from the latest shared `config/`
+plus machine-local files such as `host.yml`) is a valid explicit selection.
+Tracked `config/` remains the shared project policy; a private selection is a
+local machine choice and does not replace it. See the
+[plugin README](../apps/paseo-plugin/README.md#windows-hosts) for the plugin
+boundary and limits.
 
 ### 0.1 Executable order
 

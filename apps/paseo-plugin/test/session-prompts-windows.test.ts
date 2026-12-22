@@ -12,10 +12,11 @@ const hook = vi.hoisted(() => ({
   openedDevs: [] as unknown[],
   openedInos: [] as unknown[],
   zeroInode: false,
+  mismatchDev: false,
 }));
-// Simulate the Windows host: O_NOFOLLOW is absent and path lstat reports dev 0 while the handle
-// reports the volume serial. The opened handle's real dev/ino stay untouched unless the test
-// asks for a filesystem without file ids.
+// Simulate the Windows host: O_NOFOLLOW is absent and path lstat reports dev 0 (or a mismatching
+// nonzero dev) while the handle reports the real volume serial. The opened handle's real dev/ino
+// stay untouched unless the test asks for a filesystem without file ids.
 vi.mock("node:fs", async (importOriginal) => {
   const real = await importOriginal<typeof import("node:fs")>();
   return { ...real, constants: { ...real.constants, O_NOFOLLOW: undefined } };
@@ -33,7 +34,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     const [path, options] = args as [Parameters<typeof real.lstat>[0], { bigint?: boolean } | undefined];
     if (options?.bigint) {
       const stats = await real.lstat(path, { bigint: true });
-      return withFields(stats, hook.zeroInode ? { dev: 0n, ino: 0n } : { dev: 0n });
+      if (hook.zeroInode) return withFields(stats, { dev: 0n, ino: 0n });
+      if (hook.mismatchDev) return withFields(stats, { dev: stats.dev + 1n });
+      return withFields(stats, { dev: 0n });
     }
     return withFields(await real.lstat(path), { dev: 0 });
   }) as typeof real.lstat;
@@ -75,6 +78,7 @@ afterEach(async () => {
   hook.openedDevs = [];
   hook.openedInos = [];
   hook.zeroInode = false;
+  hook.mismatchDev = false;
   for (const path of dirs.splice(0)) await rm(path, { recursive: true, force: true });
 });
 const asWindows = () => Object.defineProperty(process, "platform", { value: "win32", configurable: true });
@@ -156,8 +160,10 @@ it("on Windows refuses a same-inode in-place size change between lstat and open"
   asWindows();
   const content = await readFile(source, "utf8");
   const ino = (await stat(source)).ino;
+  await utimes(source, 1_700_000_000, 1_700_000_000);
   hook.beforeOpen = async () => {
     await writeFile(source, `${content}# in-place size change\n`);
+    await utimes(source, 1_700_000_000, 1_700_000_000);
   };
   await expect(preview({ configDir: dir })).rejects.toThrow("packs/session-prompts.yml: changed while it was being read");
   expect((await stat(source)).ino).toBe(ino);
@@ -184,6 +190,14 @@ it("on Windows refuses a file when path and handle inodes are both 0", async () 
   await expect(preview({ configDir: dir })).rejects.toThrow("packs/session-prompts.yml: changed while it was being read");
   expect(hook.openPaths[0]).toBe(source);
   expect(hook.openedInos[0]).toBe(0n);
+});
+
+it("on Windows refuses a non-zero path device that differs from the opened handle", async () => {
+  const { dir, source } = await folder();
+  asWindows();
+  hook.mismatchDev = true;
+  await expect(preview({ configDir: dir })).rejects.toThrow("packs/session-prompts.yml: changed while it was being read");
+  expect(hook.openPaths[0]).toBe(source);
 });
 
 it("off Windows a path stat reporting dev 0 still refuses the device mismatch", async () => {

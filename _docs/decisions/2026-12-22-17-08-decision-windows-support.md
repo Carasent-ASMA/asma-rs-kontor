@@ -14,14 +14,15 @@
 
 ## Context
 
-Windows contributors can run the Kontor Paseo plugin natively, but the Kontor
-CLI and daemon use Unix-only filesystem APIs, the project publishes no Windows
-build target or release binary, and a host without Rust, MSVC or WSL2 cannot
-build them. The native Windows plugin also failed to read a selected config
-folder and its session prompts: path `lstat()` reported device `0` while the
-opened handle reported the volume serial, and `O_NOFOLLOW` is undefined on
-Windows. The plugin therefore refused every file as changed while it was being
-read and kept built-in default prompts.
+Windows contributors can run the Kontor Paseo plugin installer and
+session-prompt flow natively, but the Kontor CLI and daemon use Unix-only
+filesystem APIs, the project publishes no Windows build target or release
+binary, and a host without Rust, MSVC or WSL2 cannot build them. The native
+Windows plugin also failed to read a selected config folder and its session
+prompts: path `lstat()` reported device `0` while the opened handle reported the
+volume serial, and `O_NOFOLLOW` is undefined on Windows. The plugin therefore
+refused every file as changed while it was being read and kept built-in default
+prompts.
 
 A Windows host also needs an explicit rule for where its configuration lives:
 the repository's tracked `config/` remains the shared project policy, while a
@@ -40,10 +41,14 @@ there is no native Windows build or release artifact. Python `scripts/pack.py`
 is not qualified natively on Windows by this decision and should run in WSL2;
 this decision does not claim it is Unix-only.
 
-The native Windows Paseo plugin is supported without `kontord` or WSL2. Its
-installer, `session-prompts.mjs` preview/activate/status commands and plugin
-session-prompt loading must work on Windows with an explicitly selected config
-folder.
+The plugin installer (`install.mjs`), `session-prompts.mjs`
+preview/activate/status commands and selected config-folder/session-prompt
+loading are supported natively on Windows with Node, without `kontord` or
+WSL2; they must work with an explicitly selected config folder. Other plugin
+paths are outside this fix and need follow-up before claiming full plugin
+qualification: `server/codex-usage.ts` and `server/claude-usage.ts` compare
+path `lstat` dev/ino with opened handle `fstat`, and
+`server/project-identity.ts` loses `O_NOFOLLOW` where the flag is undefined.
 
 Configuration-folder selection is always explicit: pass an absolute resolved
 path with `--config-dir` or `KONTOR_CONFIG_DIR`, with `--config-dir` taking
@@ -67,9 +72,9 @@ device/inode identity checks to make Windows pass.
 Windows contributors run `kontord`, the `kontor` CLI and `scripts/pack.py`
 from a WSL2 Linux distribution. The WSL2 config folder belongs on the Linux
 filesystem home; `/mnt/<drive>` paths are unqualified because DrvFs mode
-emulation conflicts with owner-only checks. They can still run Paseo and the
-Kontor Paseo plugin natively on Windows for Paseo-direct sessions and session
-prompts, selecting a config folder by its absolute Windows path.
+emulation conflicts with owner-only checks. They can still run the supported
+native Windows plugin installer and session-prompt flow for Paseo-direct
+sessions, selecting a config folder by its absolute Windows path.
 
 Each side, WSL2 and native Windows, selects its own absolute config folder and
 keeps its own Paseo home. Sharing one config folder or one Paseo state across
@@ -127,11 +132,13 @@ The decision is based on the Windows support issue's 2026-12-21/22 evidence
 besides the five Unix-only files in `crates/kontor-cli` (`local/project_init.rs`,
 `local/git_policy/worktree.rs`, `local/git_policy/worktree/task.rs`,
 `local/git_policy/worktree/task/intent.rs`, `local/git_policy/worktree/task/lfs.rs`),
-`grep -rl 'std::os::unix\|rustix::' crates/*/src` finds unguarded uses in
-`kontor-accounts`, `kontor-catalog`, `kontor-fleet-activation` and partially
-gated `kontor-daemon` (and other crates); the workspace dependency
-`rustix = { version = "=1.1.6", features = ["fs", "process"] }` is
-unconditional. The only workflow is
+unconditional Unix imports remain in
+`crates/kontor-fleet-activation/src/lib.rs:24` and
+`crates/kontor-daemon/src/fleet.rs:27`. Other crates use Unix-only code behind
+`cfg(unix)`/`cfg(target_os = "macos")` or in tests, including the
+`kontor-accounts` and `kontor-catalog` hits. Workspace `rustix` enables `fs`
+and `process` unconditionally (`Cargo.toml:67`,
+`crates/kontor-cli/Cargo.toml:22`). The only workflow is
 `.github/workflows/publication-branch-title.yml`, and GitHub releases v0.2.0
 through v0.3.0 have no assets.
 
