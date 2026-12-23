@@ -240,6 +240,19 @@ authorized owner may renew the placement deadline. `interrupted`, `uncertain` an
 occupied until its outcome is recorded. Use the normal seat lifecycle for
 an existing occupant. No message or process status proves completion.
 
+When a lead dispatches a worker, the receipt reports `lead_subscribed`. If it is
+false, the lead calls Paseo's `subscribe_agent` for the worker itself, then
+checks the worker once.
+
+A notice that a worker hit a usage limit usually means ZeroSub moved it. Look
+for the agent labelled `zerosub.continued-from=<worker id>`, subscribe to it and
+check it once. Never start a replacement while it is working.
+
+For ordinary building work the lead decides on facts: pull request open at the
+expected commit, tests green, independent QA accepted. `history_unconfirmed` or
+`expired` is not a reason to reject finished work or to repeat it. Formal
+reviews keep the strict reply proof.
+
 A foreground wait on a running, reserved input can observe its native
 `turn_completed` event. It must match the active agent, provider, session
 and turn. The event's previously absent metrics must appear on the exact

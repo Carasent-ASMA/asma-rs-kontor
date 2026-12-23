@@ -9,7 +9,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import guidance
+from . import follow, guidance
 
 
 def parent_identity(parent: str) -> str:
@@ -248,6 +248,34 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     continue
                 if done:
                     raise ValueError("Settled review without a matching observation.")
+                ordinary = "parent" in request and "review_binding" not in state
+                worker = None
+                confirmed = False
+                if ordinary and follow.valid_agent_id(request["parent"]):
+                    worker = follow.current(dispatch._effective(state)["agent_id"])
+                    lead = follow.current(request["parent"])
+                    with guidance._history(project, wait=False) as db:
+                        saved = None
+                        if db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE name='lead_follow' AND type='table'"
+                        ).fetchone():
+                            pair = db.execute(
+                                "SELECT lead, worker FROM lead_follow WHERE goal=?", (goal,)
+                            ).fetchone()
+                            saved = tuple(pair) if pair else None
+                    if saved == (lead, worker):
+                        confirmed = True
+                    elif follow.subscribe(lead, worker):
+                        with guidance._history(project, wait=False) as db:
+                            db.execute(
+                                """CREATE TABLE IF NOT EXISTS lead_follow (
+                                    goal TEXT PRIMARY KEY, lead TEXT NOT NULL, worker TEXT NOT NULL)"""
+                            )
+                            db.execute(
+                                "INSERT OR REPLACE INTO lead_follow VALUES (?,?,?)",
+                                (goal, lead, worker),
+                            )
+                        confirmed = True
                 # A send deadline never authorizes another attempt. A bound
                 # review can still yield a committed original reply afterward.
                 receipt_only = bool(state.get("review_paused"))
@@ -255,6 +283,22 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
                 except dispatch.DispatchError:
                     if not state.get("review_binding"):
+                        stopped = False
+                        if ordinary and confirmed:
+                            try:
+                                info = dispatch.direct._mapping(
+                                    dispatch._paseo("inspect", worker)
+                                )
+                                stopped = (
+                                    info.get("Id") == worker
+                                    and info.get("Status") in ("idle", "closed", "error")
+                                    and info.get("PendingPermissions") == []
+                                )
+                            except (ValueError, OSError, TypeError, KeyError, AttributeError):
+                                stopped = False
+                        if stopped:
+                            with guidance._history(project, wait=False) as db:
+                                withdraw(db, goal)
                         results.append({"goal_id": goal, "status": "expired"})
                         continue
                     receipt_only = True
