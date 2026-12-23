@@ -488,7 +488,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["status"], "uncertain")
         self.assertEqual(self.sends, [PROMPT])
 
-    def test_uncertain_after_send_reads_until_accepted_without_second_send(self):
+    def test_parent_uncertain_after_send_reads_until_accepted_once(self):
         self.reject = False
         self.hide_reads = 1
         clock = SimpleNamespace(value=1000.0)
@@ -498,10 +498,11 @@ class Dispatch(unittest.TestCase):
             waits.append(seconds)
             clock.value += seconds
 
-        with patch.object(
-            d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
-        ):
-            receipt = self.deliver()
+        with self.from_parent():
+            with patch.object(
+                d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
         self.assertEqual(receipt["status"], "accepted")
         self.assertEqual(receipt["phase"], "accepted")
         self.assertNotIn("note", receipt)
@@ -512,7 +513,7 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(state["phase"], "accepted")
         self.assertEqual(state["attempts"][-1]["accepted_id"], "task")
 
-    def test_uncertain_after_send_adds_note_after_bounded_readback(self):
+    def test_parent_uncertain_after_send_adds_note_after_bounded_readback(self):
         self.reject = False
         self.hide_reads = 100
         clock = SimpleNamespace(value=1000.0)
@@ -523,10 +524,11 @@ class Dispatch(unittest.TestCase):
             clock.value += seconds
 
         project = d.guidance._config(self.root)[0]
-        with patch.object(
-            d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
-        ):
-            receipt = self.deliver()
+        with self.from_parent():
+            with patch.object(
+                d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
         self.assertEqual(receipt["status"], "uncertain")
         self.assertEqual(receipt["phase"], "sending")
         self.assertEqual(receipt["note"], d._SEND_READBACK_NOTE)
@@ -541,6 +543,95 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(state["phase"], "sending")
         self.assertNotIn("note", state)
         self.assertNotIn("reply_proof", state)
+
+    def test_caller_without_parent_first_uncertain_returns_without_readback(self):
+        self.reject = False
+        self.hide_reads = 1
+        with (
+            patch.object(d.time, "sleep", side_effect=AssertionError("slept")) as sleep,
+            patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+            patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+        ):
+            receipt = self.deliver()
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual(receipt["phase"], "sending")
+        self.assertNotIn("note", receipt)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(len(self.agents), 1)
+        sleep.assert_not_called()
+
+    def test_formal_review_first_uncertain_returns_without_readback(self):
+        self.reject = False
+        project = d.guidance._config(self.root)[0]
+        request = dict(
+            goal_id=GOAL,
+            config=str(self.root),
+            host=str(self.host.absolute()),
+            assignment=str(self.assignment.absolute()),
+            placement=str(self.place.absolute()),
+            binding=BINDING,
+            unavailable=[],
+            excluded=["excluded"],
+            grant=DIGEST,
+            parent="parent",
+            parent_proof=DIGEST,
+        )
+        sends = []
+
+        def bind(req):
+            return dict(
+                operation="qa-01",
+                generation=1,
+                request_key="rev",
+                owner=dict(native_id="parent", session_id="s0"),
+                reviewer=dict(
+                    native_id=req["native_id"],
+                    placement_id="seat",
+                    session_id="review-session",
+                ),
+                epic=req["epic"],
+                task=req["task"],
+                input_sha256=req["input_sha256"],
+            )
+
+        def send(state, attempt, place, title, ready, prompt, release):
+            release()
+            sends.append(prompt)
+            return {}
+
+        with self.from_parent():
+            with (
+                patch.object(d.reply, "send", side_effect=send),
+                patch.object(d.time, "sleep", side_effect=AssertionError("slept")) as sleep,
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+                d.supervision.owner(project, GOAL) as acquired,
+            ):
+                self.assertTrue(acquired)
+                receipt = d._dispatch(
+                    self.root,
+                    self.host,
+                    BINDING,
+                    self.assignment,
+                    self.place,
+                    (),
+                    ("excluded",),
+                    lambda *_: None,
+                    lease=(project, GOAL),
+                    supervise=True,
+                    watch=request,
+                    authorize=lambda: None,
+                    eligible=lambda: True,
+                    require_watch=True,
+                    bind_review=bind,
+                )
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual(receipt["phase"], "sending")
+        self.assertNotIn("note", receipt)
+        self.assertEqual(sends, [PROMPT])
+        self.assertEqual(self.sends, [])
+        self.assertEqual(len(self.agents), 1)
+        sleep.assert_not_called()
 
     def test_unknown_refusal_is_not_a_fallback_trigger(self):
         self.refusal = "Please retry: Insufficient Balance"

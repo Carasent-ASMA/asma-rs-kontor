@@ -2625,7 +2625,8 @@ def _dispatch(
             parent_watched=by_parent,
         )
         if (
-            sent
+            by_parent
+            and sent
             and receipt.get("status") == "uncertain"
             and receipt.get("phase") == "sending"
         ):
