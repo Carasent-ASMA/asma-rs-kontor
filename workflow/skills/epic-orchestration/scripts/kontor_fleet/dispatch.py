@@ -90,6 +90,64 @@ def _named_place(place, settings):
     return dict(place, project_name=name)
 
 
+def _resolved_place(placement, settings):
+    common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
+    epic, ticket = common | {"epic"}, common | {"ticket_topic"}
+    place = guidance._fields(
+        placement,
+        epic,
+        ticket,
+        epic | {"instruction_digest"},
+        ticket | {"instruction_digest"},
+    )
+    return _named_place(place, settings)
+
+
+def _checkout_changed_reason(place):
+    command = ["git", "--no-optional-locks", "-C", str(place["cwd"])]
+    try:
+        branch = subprocess.check_output(
+            command + ["rev-parse", "--abbrev-ref", "HEAD"],
+            timeout=15,
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+    except (OSError, subprocess.SubprocessError):
+        return "The checkout could not be verified"
+    if branch == "HEAD":
+        return "The checkout has no branch"
+    try:
+        head = subprocess.check_output(
+            command + ["rev-parse", "HEAD"],
+            timeout=15,
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+    except (OSError, subprocess.SubprocessError):
+        return "The checkout could not be verified"
+    if head != place["commit"]:
+        return "The checkout is at the wrong commit"
+    return "The checkout could not be verified"
+
+
+def _require_clean_checkout(place):
+    try:
+        _, status = continuation.snapshot(place)
+    except Exception as error:
+        reason = str(error)
+        if reason == "Checkout or branch changed.":
+            message = _checkout_changed_reason(place)
+        elif reason == "Active Git operation.":
+            message = "The checkout has an active Git operation"
+        elif reason == "Unresolved index.":
+            message = "The checkout has an unresolved index"
+        elif reason == "Inherited Git checkout override.":
+            message = "The checkout has an inherited Git override"
+        else:
+            message = "The checkout could not be verified"
+        raise DispatchError(f"{message}; nothing was started.") from None
+    if status != hashlib.sha256(b"").hexdigest():
+        raise DispatchError("The checkout is not clean; nothing was started.")
+
+
 def _probe_text(title):
     return title + "\nPlacement check only. No tools or task effects. Reply READY and end this turn."
 
@@ -1612,9 +1670,8 @@ def dispatch(
         agent_new = bool(
             parent and bind_review is None and not _has_reservation(project, goal)
         )
-        if not supervise or binding not in _policy(path, binding, fields["role"]).get(
-            "watch_bindings", []
-        ):
+        settings = _policy(path, binding, fields["role"])
+        if not supervise or binding not in settings.get("watch_bindings", []):
             if agent_new:
                 if not supervise:
                     raise DispatchError(
@@ -1651,6 +1708,7 @@ def dispatch(
                 raise DispatchError(
                     "Cannot verify the parent Paseo agent; nothing was started."
                 ) from None
+            _require_clean_checkout(_resolved_place(placement, settings))
             request.update(grant=grant, parent=parent, parent_proof=parent_proof)
         elif grant:
             request["grant"] = grant
@@ -2428,7 +2486,12 @@ def _dispatch(
 
         def release():
             nonlocal issued, lead_subscribed
-            require(not needs_watch or enrolled, "Cannot enroll this seat for recovery.")
+            require(
+                not needs_watch or enrolled,
+                "Cannot enroll this seat for recovery: supervision could not be "
+                "set up for this seat, no work was sent, and running the same "
+                "command again continues with the same seat.",
+            )
             check_handoff(path, host, fresh)
             guard()
             if enrolled and not require_watch:

@@ -912,6 +912,108 @@ class Dispatch(unittest.TestCase):
                     self.assertEqual(self.sends, [])
                     self.assertFalse(d._has_reservation(project, GOAL))
 
+    def test_paseo_agent_new_work_refuses_unusable_checkout(self):
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        watched = base + "  watch_bindings: [team/example/make]\n"
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(watched)
+
+        def git(repo, *args):
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        def real_check_output(command, **kwargs):
+            return subprocess.run(
+                command,
+                check=kwargs.get("check", False),
+                capture_output=True,
+                timeout=kwargs.get("timeout"),
+            ).stdout
+
+        cases = (
+            ("detached", "no branch", "detach", None),
+            ("wrong-commit", "wrong commit", "branch", "wrong"),
+            ("untracked", "not clean", "branch", "untracked"),
+            ("active", "active Git operation", "branch", "active"),
+        )
+        for name, pattern, branch_mode, change in cases:
+            with self.subTest(case=name):
+                repo = self.root / ("repo-" + name)
+                repo.mkdir()
+                git(repo, "init", "-q")
+                git(repo, "config", "user.email", "test@example.invalid")
+                git(repo, "config", "user.name", "Test")
+                (repo / "file.txt").write_text("base\n")
+                git(repo, "add", "file.txt")
+                git(repo, "commit", "-qm", "base")
+                head = git(repo, "rev-parse", "HEAD")
+                commit = "0" * 40 if change == "wrong" else head
+                if branch_mode == "detach":
+                    git(repo, "checkout", "--detach", "-q")
+                elif change == "untracked":
+                    (repo / "untracked.txt").write_text("local\n")
+                elif change == "active":
+                    (repo / ".git/MERGE_HEAD").write_text(head + "\n")
+                self.placement["cwd"] = str(repo)
+                self.placement["commit"] = commit
+                self.place.write_text(json.dumps(self.placement))
+                self.agents.clear()
+                self.sends.clear()
+                self.reject = False
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "PASEO_AGENT_ID": "parent",
+                            "XDG_STATE_HOME": str(self.root / ("checkout-state-" + name)),
+                        },
+                    ),
+                    patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+                    patch.object(subprocess, "check_output", real_check_output),
+                ):
+                    with self.assertRaises(d.DispatchError) as caught:
+                        self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+                    message = str(caught.exception)
+                    self.assertIn(pattern, message)
+                    self.assertIn("nothing was started", message)
+                    self.assertEqual(self.agents, [])
+                    self.assertEqual(self.sends, [])
+                    self.assertFalse(d._has_reservation(project, GOAL))
+
+    def test_paseo_agent_enrollment_failure_message_keeps_same_seat(self):
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        self.reject = False
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "enroll", return_value=None),
+            patch.object(d.reply, "wait", lambda *args, **kwargs: None),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        message = str(caught.exception)
+        self.assertIn("Cannot enroll", message)
+        self.assertIn("supervision could not be set up for this seat", message)
+        self.assertIn("no work was sent", message)
+        self.assertIn(
+            "running the same command again continues with the same seat", message
+        )
+        self.assertEqual(self.sends, [])
+        self.assertEqual(len(self.agents), 1)
+        state = d._read_state(d.guidance._config(self.root)[0], GOAL)
+        self.assertEqual(state["phase"], "placing")
+        self.assertIn("unissued", state["attempts"][-1])
+
     def test_supervision_without_a_grant_keeps_foreground_delivery(self):
         self.reject = False
         tooling = self.root / "orchestration/tooling.yml"
