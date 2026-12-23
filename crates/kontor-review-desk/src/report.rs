@@ -11,6 +11,7 @@ use crate::settings::Specialist;
 /// A problem that the change brings in. [`Finding::blocks`] says whether it
 /// stops the merge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Finding {
     /// The changed file, relative to the repository.
     pub file: String,
@@ -37,6 +38,7 @@ impl Finding {
 
 /// Something worth saying that blocks nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Suggestion {
     /// The changed file, relative to the repository.
     pub file: String,
@@ -72,6 +74,7 @@ impl Harm {
 
 /// Something the checker could not settle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Question {
     /// The changed file, relative to the repository.
     pub file: String,
@@ -99,6 +102,7 @@ pub enum Verdict {
 
 /// A specialist's answer to one question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Answer {
     /// The question's number, counted from 1.
     pub question: usize,
@@ -116,8 +120,7 @@ pub struct Report {
     pub blocking: Vec<Finding>,
     /// Everything else worth saying.
     pub suggestions: Vec<Suggestion>,
-    /// Only from the checker.
-    #[serde(default)]
+    /// What the files do not settle.
     pub questions: Vec<Question>,
     /// Only from a specialist.
     #[serde(default)]
@@ -142,7 +145,7 @@ impl Report {
         type Object = serde_json::Map<String, serde_json::Value>;
         // Counted in the text and not among the objects, so a broken report
         // beside a quoted one, or the same list twice, is refused as well.
-        let object = (text.matches("\"blocking\"").count() == 1)
+        let (object, raw) = (text.matches("\"blocking\"").count() == 1)
             .then(|| {
                 text.match_indices('{').find_map(|(at, _)| {
                     let mut objects =
@@ -150,17 +153,16 @@ impl Report {
                     let object = objects.next()?.ok()?;
                     let rest = text[at + objects.byte_offset()..]
                         .trim_matches(|c: char| c.is_whitespace() || c == '`');
-                    (object.contains_key("blocking") && rest.is_empty()).then_some(object)
+                    (object.contains_key("blocking") && rest.is_empty())
+                        .then(|| (object, &text[at..at + objects.byte_offset()]))
                 })
             })
             .flatten()
             .ok_or("your last message must end with exactly one JSON object in the requested form, and quote no other")?;
-        let mut lists = vec!["blocking", "suggestions", "unread"];
-        lists.push(if asked.is_some() {
-            "answers"
-        } else {
-            "questions"
-        });
+        let mut lists = vec!["blocking", "questions", "suggestions", "unread"];
+        if asked.is_some() {
+            lists.push("answers");
+        }
         lists.sort_unstable();
         let mut given: Vec<&str> = object.keys().map(String::as_str).collect();
         given.sort_unstable();
@@ -170,7 +172,8 @@ impl Report {
                 lists.join(", ")
             ));
         }
-        let report: Self = serde_json::from_value(object.into())
+        // From the text, because the object above already lost what is given twice.
+        let report: Self = serde_json::from_str(raw)
             .map_err(|e| format!("the JSON object has the wrong form: {e}"))?;
         let mut unread = report.unread.clone();
         unread.retain(|path| !unreadable.contains(&path.as_str()));
@@ -325,7 +328,11 @@ pub fn decide(
             Err(_) => missing.push(consultation.specialist.seat()),
         }
     }
-    for question in &checker.questions {
+    let reports = consultations.iter().filter_map(|c| c.report.as_ref().ok());
+    for question in reports
+        .flat_map(|report| &report.questions)
+        .chain(&checker.questions)
+    {
         if question.harm == Harm::None {
             suggestions.push((
                 CHECKER.to_owned(),
@@ -468,6 +475,8 @@ mod tests {
             ("\"unread\"", "\"unread_files\""),
             ("\"questions\": [],", ""),
             ("\"questions\"", "\"answers\""),
+            // Given twice, the last one would win and the first would be lost.
+            ("\"unread\"", "\"questions\": [], \"unread\""),
         ] {
             assert!(read(&EMPTY.replace(list, other)).is_err(), "{other}");
         }
@@ -488,7 +497,7 @@ mod tests {
                 .unwrap_err()
                 .contains("how it fails")
         );
-        let one = r#"{"blocking": [], "suggestions": [], "unread": [], "answers": [{"question":1,"verdict":"no_problem","proof":"a:1"}]}"#;
+        let one = r#"{"blocking": [], "questions": [], "suggestions": [], "unread": [], "answers": [{"question":1,"verdict":"no_problem","proof":"a:1"}]}"#;
         assert!(Report::read(one, Some(1), &[]).is_ok());
         // One too few, and one the desk did not ask for.
         assert!(Report::read(one, Some(2), &[]).is_err());
@@ -530,6 +539,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sloppy_problem_is_sent_back() {
+        let good =
+            r#"{"file":"a","line":1,"problem":"p","failure":"f","harm":"leak","normal_use":false}"#;
+        let read = |entry: &str| {
+            Report::read(
+                &EMPTY.replace("\"blocking\": []", &format!("\"blocking\": [{entry}]")),
+                None,
+                &[],
+            )
+        };
+        assert!(read(good).unwrap().blocking[0].blocks());
+        for (part, other) in [
+            (",\"normal_use\":false", ""),
+            ("false", "\"no\""),
+            ("\"leak\"", "\"personal_data\""),
+            ("\"harm\":\"leak\",", ""),
+            ("\"harm\":\"leak\"", "\"harm\":\"leak\",\"harm\":\"none\""),
+        ] {
+            assert!(read(&good.replace(part, other)).is_err(), "{part} {other}");
+        }
+        // The harm would be lost with the list it does not belong to.
+        let remark = r#""suggestions": [{"file":"a","line":1,"text":"t","harm":"leak"}]"#;
+        assert!(Report::read(&EMPTY.replace("\"suggestions\": []", remark), None, &[]).is_err());
+    }
+
+    #[test]
     fn small_or_rare_problems_become_suggestions() {
         let blocks = |harm, normal_use| {
             let outcome = decide(
@@ -545,6 +580,7 @@ mod tests {
                 &[],
             );
             assert_eq!(outcome.blocking.len() + outcome.suggestions.len(), 1);
+            assert!(outcome.suggestions.iter().all(|(_, s)| s.text == "x x"));
             outcome.mark == Mark::ChangesNeeded
         };
         for grave in [Harm::Leak, Harm::Data] {
@@ -557,13 +593,24 @@ mod tests {
     }
 
     #[test]
-    fn a_question_about_smaller_harm_stays_open() {
-        let q = question("a", Harm::UserError, Specialist::Contracts);
-        let outcome = decide(&report(vec![], vec![q], vec![]), &[]);
-        assert_eq!(
-            (outcome.mark, outcome.open_questions.len()),
-            (Mark::Passed, 1)
-        );
+    fn a_question_nobody_is_asked_stays_open() {
+        for harm in [Harm::UserError, Harm::BrokenService] {
+            let q = question("a", harm, Specialist::Contracts);
+            let outcome = decide(&report(vec![], vec![q], vec![]), &[]);
+            assert_eq!(
+                (outcome.mark, outcome.open_questions.len()),
+                (Mark::Passed, 1)
+            );
+        }
+        // Neither is a specialist's own question.
+        let q = question("a", Harm::Leak, Specialist::Security);
+        let doubt = Consultation {
+            specialist: q.ask,
+            questions: vec![],
+            report: Ok(report(vec![], vec![q], vec![])),
+        };
+        let outcome = decide(&report(vec![], vec![], vec![]), &[doubt]);
+        assert_eq!(outcome.open_questions.len(), 1);
     }
 
     #[test]
