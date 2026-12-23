@@ -19,6 +19,8 @@ import { recordVisit } from "./recent-sessions";
 import { handOffOpen, openCreatedSession, openSessionById, openTakeoverSuccessor, withdrawHandOff, type HandOffTarget, type SessionNavigation } from "./session-actions";
 import { useStartSwitch } from "./start-switch-sheet";
 import { useSessionDirectory } from "./use-session-directory";
+import { CONTROL_HEIGHT } from "./page-controls";
+import { outlineFrame } from "./session-status-ink";
 
 /**
  * Paseo draws one view per id for the whole app, from the first installation in host order. Every Kontor offering this
@@ -82,7 +84,7 @@ export function KontorSidebarView(props: PluginSidebarViewProps & { onOpenKontor
   const host = sidebarHost(props.active, hosts, useSessionServer());
   const hostId = host?.hostId, installations = useInstallations();
   useEffect(() => { if (hostId) drawSidebarFor(hostId); }, [hostId, installations]);
-  if (!host) return <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, padding: 12 }}>No Paseo host connected.</Text>;
+  if (!host) return <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12, lineHeight: 16, padding: 12 }}>No Paseo host connected.</Text>;
   // That server's own Kontor takes over, so New chat, projects and every action here are its own. Until this one has
   // joined it cannot step aside, so it goes on listing that server's sessions instead of leaving the sidebar empty.
   const drawer = installations.get(host.hostId);
@@ -124,8 +126,8 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
     const failure = onOpenKontor(handOffOpen(hostId, target), hostId);
     if (failure) toast.error(failure); else dismiss();
   };
-  const { header, body, footer } = useStartSwitch({
-    sidebar: true, compact: layout.compact, colors: theme.colors, hostId, hostStatus, directory: directory.state, canOpen: true, frameHeight: size.height,
+  const { header, body, footer, overlay } = useStartSwitch({
+    sidebar: true, root, rootSize: size, compact: layout.compact, colors: theme.colors, hostId, hostStatus, directory: directory.state, canOpen: true, frameHeight: size.height,
     currentId: shownId,
     initialScope: active.workspace?.hostId === hostId ? { workspaceId: active.workspace.id } : {},
     onOpen: (entry) => {
@@ -145,16 +147,16 @@ function HostSidebar({ theme, layout, active, navigation, dismiss, onOpenKontor,
       {selectable ? <Pressable ref={trigger} testID="kontor-server-switch" accessibilityRole="button"
         accessibilityLabel={`Switch server, ${serverName(hosts, hostId, hostLabel)}, ${hostStatus}`} accessibilityState={{ expanded: choosing }}
         onPress={() => setChoosing(open => !open)}
-        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 44, paddingHorizontal: 9,
-          backgroundColor: pressed || choosing ? colors.surface2 : colors.surface1, borderWidth: 1, borderColor: colors.border, borderRadius: 7 })}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Server</Text>
+        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, minHeight: CONTROL_HEIGHT, ...outlineFrame(colors, false, 9),
+          backgroundColor: pressed ? colors.surface2 : colors.surface1, borderRadius: 7 })}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Server</Text>
         <Text testID="kontor-sidebar-host" numberOfLines={1} ellipsizeMode="middle"
           style={{ flex: 1, color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{serverName(hosts, hostId, hostLabel)}</Text>
-        <Text style={{ color: hostStatus === "online" ? colors.foregroundMuted : colors.statusWarning, fontSize: 11 }}>{hostStatus}</Text>
+        <Text style={{ color: hostStatus === "online" ? colors.foregroundMuted : colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{hostStatus}</Text>
         <Icon name="ChevronDown" size={15} color={colors.foregroundMuted} />
       </Pressable> : <Text testID="kontor-sidebar-host" accessibilityLabel={`Sessions on ${hostLabel} (${hostStatus})`} numberOfLines={1}
-        style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 1 }}>{`${hostLabel} · ${hostStatus}`}</Text>}
-      {header}{body}{footer}
+        style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 1 }}>{`${hostLabel} · ${hostStatus}`}</Text>}
+      {header}{body}{footer}{overlay}
       {selectable && choosing ? <AnchoredMenu testID="kontor-server-menu" label="Switch server" anchor={trigger} root={root} rootSize={size}
         placement={{ align: "stretch", width: size.width, maxHeight: 360 }} colors={colors} onClose={() => setChoosing(false)}>
         <ScrollView keyboardShouldPersistTaps="handled">

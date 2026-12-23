@@ -17,6 +17,11 @@ fs.mkdirSync(output, { recursive: true });
 const report = { cases: [], nativeDeviceAndAT: 'unverified', host: 'existing isolated fictional prototype only' };
 let server, browser;
 
+// Tree view is one toggle: off is the plain list, on is the tree.
+async function treeView(page, on) {
+  const toggle = page.getByTestId('sessions-tree-view');
+  if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
+}
 async function check(width, theme) {
   const compact = width < 768, name = `${width}-${theme}`;
   const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: compact, isMobile: compact, reducedMotion: 'reduce' });
@@ -109,12 +114,13 @@ async function pulseCheck(width, theme, longList = false) {
       const running = page.getByTestId(width < 768 ? 'sessions-quick-running' : 'sessions-filter-running');
       if (await running.count()) await running.click();
       else { await page.getByTestId('sessions-mobile-quick-chooser-trigger').click(); await page.getByTestId('sessions-choose-running').click(); }
+      await treeView(page, true);
       // F1 ruling, live tree: a Running-led organization badge animates like any live row. The grouped
       // layout groups the 200 running sessions, so the badge exists and must ride the shared carrier.
       const treeBadges = page.getByTestId('organization-state-counts');
       await expect(treeBadges.first()).toBeVisible({ timeout: 10000 });
       assert.ok(await treeBadges.first().getByTestId('composer-running-pulse').count() > 0, 'a live Running-led organization badge animates (D6)');
-      await page.getByTestId('sessions-layout-flat').click();
+      await treeView(page, false);
     }
     const tones = page.getByTestId('composer-running-tone');
     await expect(tones.first()).toBeVisible({ timeout: 10000 });
@@ -213,7 +219,7 @@ async function pulseCheck(width, theme, longList = false) {
     assert.equal(await page.getByTestId('organization-state-counts').getByTestId('composer-running-pulse').count(), 0, 'stale aggregate badges never animate');
     assert.equal(await page.getByTestId('organization-state-counts').locator('svg[stroke^="url(#kontor-rainbow-"]').count(), 0, 'stale aggregate badges paint no rainbow');
     if (longList) {
-      await page.getByTestId('sessions-layout-grouped').click();
+      await treeView(page, true);
       const staleBadges = page.getByTestId('organization-state-counts');
       await expect(staleBadges.first()).toBeVisible({ timeout: 10000 });
       assert.ok(await staleBadges.first().getByText('Last known').count() > 0, 'the stale Running-led badge says Last known');

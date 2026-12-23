@@ -264,7 +264,7 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     closeReview(); await settle();
     expect(fallback.focus).toHaveBeenCalledTimes(1);
     const pending = BulkArchiveToolbar(toolbar().props as Parameters<typeof BulkArchiveToolbar>[0]);
-    expect(pending.props.style).toMatchObject({ flexGrow: 0, flexShrink: 0, maxHeight: layout === "compact" ? 88 : undefined });
+    expect(pending.props.style).toMatchObject({ flexGrow: 0, flexShrink: 0, maxHeight: layout === "compact" ? 80 : undefined });
     expect(walk(pending).some((element) => element.props.label === "Stop before next session")).toBe(true);
     expect(walk(pending).find((element) => element.props.testID === "sessions-bulk-status")!.props.accessibilityLiveRegion).toBe("polite");
     expect(executing).toHaveLength(1);
@@ -390,11 +390,11 @@ describe.each(["full", "slim", "compact"] as const)("bulk archive on the %s Sess
     if (layout === "compact") {
       expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 288, flex: 1 }]));
       // R38 F3: a short root cannot afford the floor and the bar's buttons — the floor yields to the
-      // measured list top: 330 − 190 (chrome + header above the list) − 4 breath − 112 button reserve.
+      // measured list top: 330 − 190 (chrome + header above the list) − 4 breath − 104 button reserve.
       (screenRoot().props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { x: 0, y: 0, width: 393, height: 330 } } });
       listLayout(190);
       harness.flush();
-      expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 24, flex: 1 }]));
+      expect(list().props.style).toEqual(expect.arrayContaining([{ minHeight: 32, flex: 1 }]));
       // Without the measured list top the cap falls back to the full root; the 666 pt floor holds again.
       (screenRoot().props.onLayout as (event: unknown) => void)({ nativeEvent: { layout: { x: 0, y: 0, width: 393, height: 666 } } });
       listLayout(0);

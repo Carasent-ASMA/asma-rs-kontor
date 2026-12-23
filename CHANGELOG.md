@@ -71,8 +71,32 @@ and releases use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - The `governed` entries project into the operational domain's
     `role_prompts` for kontord (ASMA-9561).
 
+### Changed
+
+- Kontor's smallest text is 12 px, always on a 16 px line. Every button, select
+  and single-line field is 40 px high for a mouse and a finger; phone controls
+  were 44 px (ASMA-9757).
+- Every hover tooltip opens after the pointer rests for one second. Before, only
+  list rows waited, for 0.65 seconds. Keyboard focus still opens help at once
+  (ASMA-9757).
+- Sessions show as one plain list by default. One **Tree view** button turns the
+  grouped view on and off, and a saved choice is kept. In Last visited and Last
+  activity it is disabled, and a press or tap says why (ASMA-9757).
+- The switcher names the chosen view above the search field, and **Filter** opens
+  every state in a popover over the list (ASMA-9757).
+- Active filters and Tree view have a primary border, label and icon, without a
+  check mark. Buttons that only open something keep their normal look, and a click
+  leaves no focus ring (ASMA-9757).
+- The open session has a bar on its left edge that never moves the row's content.
+  The state icon is part of the row, so a double tap on it no longer starts
+  selection; holding the row does (ASMA-9757).
+- The sidebar header no longer repeats the open session's name (ASMA-9757).
+- The plugin prototype opens with two servers and can switch to one (ASMA-9757).
+
 ### Fixed
 
+- A tooltip opens again when the pointer returns to a button that was just
+  clicked (ASMA-9757).
 - On Windows, the Paseo plugin reads the selected config folder and its session
   prompts instead of refusing every file as changed while it was being read.
   This is tested in simulation, not yet on a live Windows host. `kontord` and

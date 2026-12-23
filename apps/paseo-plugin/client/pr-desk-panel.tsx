@@ -4,7 +4,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { Pressable, Text, View } from "react-native";
 import { deskFilters, readDesk, type DeskRow, type DeskSnapshot } from "../shared/pr-desk";
-import { Action, Copy, Disclosure, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
 import { CountFilter, filterRow } from "./count-filter";
 import { compactCount } from "./capacity-view";
 import { readableInk } from "./session-status-ink";
@@ -70,11 +70,11 @@ function DeskItem({ row: r, colors, onLink, compact, open, toggle }: Pick<Props,
       <View style={{ ...filterRow, alignItems: "center" }}>
         <Text style={{ flexShrink: 1, color: colors.foreground, fontWeight: "600", fontSize: 14 }}>{r.ref}</Text>
         <Text style={{ color: colors.foregroundMuted, fontSize: 13 }}>{r.key || "Issue unknown"}</Text>
-        <Text style={{ marginLeft: "auto", color: colors.foregroundMuted, fontSize: 12 }}>{timing} {open ? "▾" : "▸"}</Text>
+        <Text style={{ marginLeft: "auto", color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{timing} {open ? "▾" : "▸"}</Text>
       </View>
       <View style={{ ...filterRow, justifyContent: "space-between" }}>
         <Text style={{ color: colors.foreground, fontSize: 13, flexShrink: 1 }}>{reason ? reason + " · " : ""}{state}</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Next · {actor}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Next · {actor}</Text>
       </View>
     </Pressable>
     {open ? <View style={{ gap: 6, padding: 8 }}>
@@ -125,7 +125,7 @@ function Trends({ colors, trend, compact }: { compact: boolean; colors: Colors; 
         </View>) : [["Day", "Reviewed", "Corrected", "Merged", "Median days"],
           ...trend.days.map(d => [d.date.slice(5), show(d.reviewed), show(d.corrected), show(d.merged), d.medianDays])].map((line, i) =>
           <View key={i} style={{ flexDirection: "row", gap: 4, alignItems: "center", backgroundColor: i === 7 ? colors.surface2 : undefined, paddingVertical: 4 }}>
-            {line.map((v, j) => <Text key={j} style={{ flex: j === 0 ? 0.85 : 1, color: colors.foreground, fontSize: 12, textAlign: j ? "right" : "left", fontWeight: i === 0 || i === 7 ? "600" : "400", fontVariant: ["tabular-nums"] }}>{v ?? "—"}</Text>)}
+            {line.map((v, j) => <Text key={j} style={{ flex: j === 0 ? 0.85 : 1, color: colors.foreground, fontSize: 12, lineHeight: 16, textAlign: j ? "right" : "left", fontWeight: i === 0 || i === 7 ? "600" : "400", fontVariant: ["tabular-nums"] }}>{v ?? "—"}</Text>)}
           </View>)}
         <Copy small muted colors={colors}>Review and correction counts are lower bounds from retained reviews, findings and merged fixes. Median days runs from PR creation to merge for desk PRs in Delivery.</Copy>
         <Copy small muted colors={colors}>Findings {stamp(trend.reviewAt)} · Delivery {stamp(trend.deliveryAt)}{trend.partial ? " · Partial coverage" : ""}</Copy>
@@ -202,7 +202,7 @@ function DeskView({ colors, compact, data, onLink, previous, refresh, initial, o
     </View>
     <TextInput placeholder="Search PR or issue key" accessibilityLabel="Search PR or issue key" value={search}
       onChangeText={s => update({ search: s, page: 0, selected: "" })} placeholderTextColor={colors.foregroundMuted}
-      style={{ color: colors.foreground, minHeight: 44, borderColor: colors.border, borderWidth: 1, borderRadius: 8, paddingHorizontal: 10 }} />
+      style={{ color: colors.foreground, minHeight: CONTROL_HEIGHT, borderColor: colors.border, borderWidth: 1, borderRadius: 8, paddingHorizontal: 10 }} />
     {filter === "updates" ? <Copy small colors={colors}>Since the previous Overview visit on this host</Copy> : null}
     {filtered.length > pageSize ? <View style={wrap}>
       <Action small label="Previous" disabled={!page} colors={colors} onPress={() => update({ page: page - 1, selected: "" })} />

@@ -8,7 +8,7 @@ import { PlanGraph, createPlanGraphStore, planGraphViewKey, type PlanGraphStore 
 import { validatePlanGraph } from "./plan-graph/contract";
 import { SourceDetails } from "./source-details";
 import { historicalPlanProgress } from "./page-data";
-import { Action, ChoosePlanButton, COARSE_POINTER, Copy, type Colors } from "./page-controls";
+import { Action, ChoosePlanButton, COARSE_POINTER, CONTROL_HEIGHT, Copy, type Colors } from "./page-controls";
 import { directSession, sessionsLive, TaskSessionsChooser, TaskSessionsControl, type BoardSessions } from "./board-sessions";
 import { taskSessions, type TaskLink } from "./session-results";
 import type { SessionTaskFilter } from "./session-view-store";
@@ -347,9 +347,9 @@ function BoardRow({ testID, title, lines, label, actions, footer, colors }: { te
 /**
  * Compact Board row: at most two title lines and one meta line. The text of a plan task row is one
  * button (open the task in its plan); Open issue sits beside it, never inside it, and screen readers
- * also reach it as a custom action, because an accessible row hides its controls on iOS. A mouse
- * gets a 22pt action level with the meta line; a touch pointer a real 44pt action, since the web
- * ignores a hit slop, and a row button at least 44pt tall even when the title takes one line.
+ * also reach it as a custom action, because an accessible row hides its controls on iOS. The
+ * action keeps the control height; for a touch pointer the row button is at least 44pt tall even when
+ * the title takes one line.
  * Linked sessions, when there are any, add one line below.
  */
 function CompactBoardRow({ testID, title, meta, label, tone, onPress, issue, sessions, colors }: {
@@ -366,7 +366,7 @@ function CompactBoardRow({ testID, title, meta, label, tone, onPress, issue, ses
   };
   const style = { marginHorizontal: 8, marginBottom: 6, paddingHorizontal: 8, paddingVertical: 6, gap: 2, borderWidth: 1, borderRadius: 8, borderColor: colors.border, backgroundColor: colors.surface1 };
   const action = issue ? <Pressable testID={`${testID}-issue`} accessibilityRole="button" accessibilityLabel={`Open issue ${issue.key}`} onPress={issue.open}
-    style={{ minHeight: COARSE_POINTER ? 44 : 22, minWidth: 44, paddingHorizontal: 8, justifyContent: "center", alignItems: "center", borderWidth: 1, borderRadius: 6, borderColor: colors.border }}>
+    style={{ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, paddingHorizontal: 8, justifyContent: "center", alignItems: "center", borderWidth: 1, borderRadius: 6, borderColor: colors.border }}>
     <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>Open issue</Text>
   </Pressable> : null;
   const lines = <>
@@ -381,7 +381,7 @@ function CompactBoardRow({ testID, title, meta, label, tone, onPress, issue, ses
     ? <Pressable testID={testID} accessibilityRole="button" onPress={onPress} style={{ ...text, justifyContent: "center", minHeight: COARSE_POINTER ? 44 : 0 }} {...accessibility}>{lines}</Pressable>
     : <View testID={testID} style={text} {...accessibility}>{lines}</View>;
   return <View testID={`${testID}-card`} style={style}>
-    <View style={{ flexDirection: "row", alignItems: COARSE_POINTER ? "center" : "flex-end", gap: 8 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       {main}
       {action}
     </View>

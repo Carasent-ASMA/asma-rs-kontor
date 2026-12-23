@@ -1,45 +1,48 @@
-import { sessionStatusInk } from "./session-status-ink";
+import { nativeFocus, outlineFrame, primaryInk, sessionStatusInk } from "./session-status-ink";
 import { useEffect, useImperativeHandle, useRef, useState, type ComponentRef, type ReactNode, type Ref, type RefObject } from "react";
 import { Pressable, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { useActionHelp, useControlHelp } from "./control-help";
 import { focusControl } from "./mobile-filters";
-import { type Colors } from "./page-controls";
+import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { quickFilterLabel, QUICK_FILTER_ICONS, QUICK_FILTER_MEANINGS, visibleQuickFilters } from "./mobile-quick-filter-options";
 import { ComposerPulse } from "./composer-pulse";
 import type { SessionStateCount } from "./session-state-counts";
 import { MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 
+/** A tile at the usual size gives its ratio's 12px digits the room of a smaller icon; large text widens the tile. */
+const ratioIcon = (target: number) => target <= CONTROL_HEIGHT ? 14 : 18;
+
 /** One existing pressable owns activation and shared help: hover, focus, or a long hold on touch. */
-export function QuickToolbarButton({ label, help = label, icon, iconNode, iconColor, colors, onPress, selected, expanded, count, caption, testID, target = 44, ref }: {
+export function QuickToolbarButton({ label, help = label, icon, iconNode, iconColor, colors, onPress, selected, expanded, count, caption, testID, target = CONTROL_HEIGHT, ref }: {
   label: string; help?: string; icon: string; iconNode?: ReactNode; iconColor?: string; colors: Colors; onPress(): void;
   selected?: boolean; expanded?: boolean; count?: SessionStateCount; caption?: string; testID?: string; target?: number; ref?: Ref<View>;
 }) {
   const controlHelp = useActionHelp(help, ref);
-  const glyph = iconNode ?? <Icon name={icon} size={18} color={iconColor ?? (selected ? colors.accent : colors.foreground)} />;
+  const on = !!selected, ink = on ? primaryInk(colors) : undefined;
+  // Selected, the primary color replaces a state's own ink and Running's rainbow; its shape still names the state.
+  const glyph = (size: number) => ink ? <Icon name={icon} size={size} color={ink} /> : iconNode ?? <Icon name={icon} size={size} color={iconColor ?? colors.foreground} />;
   return <Pressable {...controlHelp.bindings} testID={testID} accessibilityRole="button" accessibilityLabel={label}
     accessibilityState={{ ...(selected === undefined ? {} : { selected }), ...(expanded === undefined ? {} : { expanded }) }}
     aria-pressed={selected} aria-expanded={expanded}
     onPress={() => { controlHelp.dismiss(); onPress(); }}
-    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: target, minHeight: target, flexShrink: 0, paddingVertical: 3,
-      alignItems: "center", justifyContent: "center", gap: 1, borderRadius: 7, borderWidth: selected || focused ? 2 : 1,
-      borderColor: selected || focused ? colors.accent : colors.border, backgroundColor: pressed || selected ? colors.surface2 : colors.surface1 })}>
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ ...outlineFrame(colors, on || nativeFocus(focused), caption ? 2 : 0, 1), ...(caption ? { minWidth: target } : { width: target }), minHeight: Math.max(target, CONTROL_HEIGHT), flexShrink: 0,
+      alignItems: "center", justifyContent: "center", gap: 1, borderRadius: 7, backgroundColor: pressed || on ? colors.surface2 : colors.surface1 })}>
     {count?.denominator !== undefined ? <View testID="session-state-ratio" style={{ flexDirection: "row", alignItems: "center", gap: 1 }}>
-      {iconNode ?? <Icon name={icon} size={18} color={iconColor ?? colors.foreground} />}
-      <StateRatio count={count} colors={colors} />
+      {glyph(ratioIcon(target))}
+      <StateRatio count={count} colors={colors} ink={ink} />
     </View> : <>
-      {glyph}
-      {count !== undefined || caption ? <Text numberOfLines={1} style={{ maxWidth: "100%", color: colors.foregroundMuted, fontSize: 10, lineHeight: 13 }}>{caption ?? count?.text}</Text> : null}
+      {glyph(18)}
+      {count !== undefined || caption ? <Text numberOfLines={1} style={{ maxWidth: "100%", color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{caption ?? count?.text}</Text> : null}
     </>}
-    {selected ? <View importantForAccessibility="no" accessibilityElementsHidden style={{ position: "absolute", top: 1, right: 1 }}><Icon name="Check" size={10} color={colors.foreground} /></View> : null}
   </Pressable>;
 }
 
 /** Filtered over total, split by a rule, once another filter narrows a state; the exact counts stay in the label. */
-export function StateRatio({ count, colors }: { count: SessionStateCount; colors: Pick<Colors, "foreground" | "foregroundMuted"> }) {
+export function StateRatio({ count, colors, ink }: { count: SessionStateCount; colors: Pick<Colors, "foreground" | "foregroundMuted">; /** A selected control's own color. */ ink?: string }) {
   return <View testID="session-state-ratio-count" style={{ alignItems: "stretch" }}>
-    <Text style={{ textAlign: "center", color: colors.foreground, fontSize: 10, lineHeight: 13, fontVariant: ["tabular-nums"], borderBottomWidth: 1, borderBottomColor: colors.foregroundMuted }}>{count.numerator}</Text>
-    <Text style={{ textAlign: "center", color: colors.foregroundMuted, fontSize: 10, lineHeight: 13, fontVariant: ["tabular-nums"] }}>{count.denominator}</Text>
+    <Text style={{ textAlign: "center", color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"], borderBottomWidth: 1, borderBottomColor: ink ?? colors.foregroundMuted }}>{count.numerator}</Text>
+    <Text style={{ textAlign: "center", color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{count.denominator}</Text>
   </View>;
 }
 
@@ -56,7 +59,7 @@ export function CompactSearch({ colors, query, searchInputRef, onQuery }: Search
   const [open, setOpen] = useState(false);
   const help = useControlHelp("");
   const triggerRef = useRef<View | null>(null);
-  const target = Math.max(44, Math.ceil(36 * fontScale));
+  const target = Math.max(CONTROL_HEIGHT, Math.ceil(36 * fontScale));
   useEffect(() => {
     if (!open) return;
     const timer = setTimeout(() => searchInputRef.current?.focus(), 0);
@@ -97,14 +100,14 @@ export function StateToolbar({ testID, stateTestID, colors, status, counts, onSt
   onStatus(status: StatusFilter): void; more: Utility; trailing: Utility;
   /** The tile showing `status`, so a caller can return focus to it. */
   chosenRef?: Ref<View>;
-  /** A mouse-only surface narrower than the phone row, such as Paseo's sidebar, may ask for smaller tiles so every state still fits. */
+  /** A mouse-only surface narrower than the phone row, such as Paseo's sidebar, may ask for narrower tiles so every state still fits; they keep the control height. */
   tileSize?: number;
   /** A state this list cannot count, such as Favorites for another server. */
   omit?: StatusFilter;
 }) {
   const { fontScale } = useWindowDimensions();
   const [width, setWidth] = useState(0);
-  const target = tileSize ?? Math.max(44, Math.ceil(36 * fontScale));
+  const target = tileSize ?? Math.max(CONTROL_HEIGHT, Math.ceil(36 * fontScale));
   // Until the row is measured, the narrowest supported phone row stands in, so the first frame never overflows.
   const choices = visibleQuickFilters(width || 296, status, target, GAP).filter((choice) => choice !== omit);
   // ASMA-8851-D3: the tiles ask their container for no more than that phone row holds, so the measured width never props
@@ -113,7 +116,7 @@ export function StateToolbar({ testID, stateTestID, colors, status, counts, onSt
   return <View testID={testID} role="toolbar" accessibilityLabel="Session states" onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
     style={{ flexDirection: "row", alignItems: "center", gap: GAP }}>
     <View style={{ flex: 1, width: 0, minWidth: Math.max(0, held * (target + GAP) - GAP), flexDirection: "row", gap: GAP }}>
-      {choices.map((choice) => <QuickToolbarButton key={choice} ref={choice === status ? chosenRef : undefined} testID={`${stateTestID}${choice}`} icon={QUICK_FILTER_ICONS[choice]} iconNode={stateGlyph(choice, colors)} iconColor={sessionStatusInk(choice, colors)} colors={colors} target={target}
+      {choices.map((choice) => <QuickToolbarButton key={choice} ref={choice === status ? chosenRef : undefined} testID={`${stateTestID}${choice}`} icon={QUICK_FILTER_ICONS[choice]} iconNode={stateGlyph(choice, colors, counts[choice].denominator === undefined ? 18 : ratioIcon(target))} iconColor={sessionStatusInk(choice, colors)} colors={colors} target={target}
         label={`${quickFilterLabel(choice)}, ${counts[choice].label}`} help={`${quickFilterLabel(choice)}. ${counts[choice].label}. ${QUICK_FILTER_MEANINGS[choice]}`} count={counts[choice]} selected={status === choice} onPress={() => onStatus(choice)} />)}
     </View>
     <QuickToolbarButton {...more} colors={colors} target={target} />
@@ -143,6 +146,6 @@ export function MobileQuickToolbar(props: ToolbarProps) {
         label: ["Filters and view", extra ? `state: ${quickFilterLabel(extra)}, ${counts[extra].label}` : null, props.activeCount ? `${props.activeCount} active filters or view choices` : null].filter(Boolean).join(", "),
         help: "Filters and view. Opens the full filter page. Choices apply immediately; Back keeps them.",
         icon: extra ? QUICK_FILTER_ICONS[extra] : "SlidersHorizontal", iconNode: extra ? stateGlyph(extra, colors) : undefined, iconColor: extra ? sessionStatusInk(extra, colors) : undefined, caption: extra ? undefined : "Filters",
-        count: extra ? counts[extra] : undefined, selected: extra ? true : undefined, onPress: props.onFilters }} />
+        count: extra ? counts[extra] : undefined, onPress: props.onFilters }} />
   </View>;
 }

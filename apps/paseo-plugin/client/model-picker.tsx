@@ -3,8 +3,8 @@ import { Platform, Pressable, ScrollView, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc } from "@getpaseo/plugin/client";
 import { createChoiceProblem, featureDefault, inheritedModeProblem, keptFeatureValues, readCreateFeatures, takeoverModeChoice, type CreateFeature, type CreateProvider, type FeatureValues } from "../shared/session-create";
-import { Action, COARSE_POINTER, NO_PRESS_DELAY, pressFeedback, spaceActivates, type Colors } from "./page-controls";
-import { readableInk } from "./session-status-ink";
+import { Action, COARSE_POINTER, CONTROL_HEIGHT, NO_PRESS_DELAY, pressFeedback, spaceActivates, type Colors } from "./page-controls";
+import { nativeFocus, outlineFrame, primaryInk, readableInk, selectedBorder } from "./session-status-ink";
 import { modelAlias, modelVendor, routeLabel, type Vendor } from "./session-usage";
 import { VendorMark, vendorName, vendorShortName } from "./vendor-mark";
 import { SheetFooter } from "./operation-sheet";
@@ -148,7 +148,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
   const autoBlocked = autoChoice?.kind === "require", autoReason = autoChoice?.kind === "require" ? autoChoice.reason : null;
   const settings = useCreateFeatures(projectId, provider?.id ?? null, model?.id ?? null);
   const tall = compact || COARSE_POINTER;
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 } as const;
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 } as const;
   for (const feature of settings?.features ?? []) seen.current.set(feature.id, feature);
   // Re-choosing the checked model changes nothing. Another model keeps the effort it also offers, and every setting
   // until its own list is read.
@@ -261,7 +261,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
         <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{row.model.label}</Text>
         <Text numberOfLines={1} style={muted}>{group.route}{row.isCodex ? " · Codex default" : ""}</Text>
       </View>
-      <Text style={{ color: colors.foreground, fontSize: 11, paddingHorizontal: 6, paddingVertical: 2, borderWidth: 1, borderColor: colors.border, borderRadius: 4 }}>{row.alias}</Text>
+      <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, paddingHorizontal: 6, paddingVertical: 2, borderWidth: 1, borderColor: colors.border, borderRadius: 4 }}>{row.alias}</Text>
       <Icon name={checked ? "CircleCheck" : "Circle"} size={18} color={checked ? readableInk(colors.accent, colors) : colors.foregroundMuted} />
     </Pressable>;
   };
@@ -283,9 +283,9 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
             <Text numberOfLines={1} style={muted}>{`${routeLabel(provider.id, provider.label)} · ${modelAlias(model.id)}`}</Text>
           </View>
         </> : <Text style={{ ...muted, flex: 1 }}>{onAuto && !pick && !autoBlocked ? "Auto: each seat's chain" : "No model chosen"}</Text>}
-        {model || (onAuto && !pick && !autoBlocked) ? <Text testID="kontor-model-selected-tag" style={{ color: colors.foreground, fontSize: 11, fontWeight: "600", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: colors.surface2 }}>Selected</Text> : null}
+        {model || (onAuto && !pick && !autoBlocked) ? <Text testID="kontor-model-selected-tag" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: colors.surface2 }}>Selected</Text> : null}
       </View>
-      {model ? <View testID="kontor-model-levels" style={{ minHeight: tall ? 44 : 30, justifyContent: "center" }}>
+      {model ? <View testID="kontor-model-levels" style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center" }}>
         {model.efforts.length ? <Choices bare dense label="Effort" colors={colors} tall={tall} selected={pick?.effort ?? null} onSelect={(next) => patch({ effort: next })} options={model.efforts} />
           : <Text style={muted}>No effort setting for this model.</Text>}
       </View> : null}
@@ -297,10 +297,10 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
           const selected = vendor === shownVendor, holds = !!model && modelVendor(model.id) === vendor;
           return <Pressable key={vendor} testID={`kontor-model-vendor-${vendor}`} accessibilityRole="tab" aria-selected={selected} accessibilityState={{ selected }}
             accessibilityLabel={`${vendorName(vendor)}, ${count} ${count === 1 ? "model" : "models"}${holds ? ", has the selected model" : ""}`} {...NO_PRESS_DELAY} onPress={() => { setBrowsing(vendor); setRevealed(MODEL_BATCH); setOpenFolds({}); }}
-            style={({ pressed }: { pressed: boolean }) => ({ minWidth: 56, maxWidth: 76, minHeight: tall ? 48 : 44, alignItems: "center", justifyContent: "center", gap: 3, paddingHorizontal: 6, borderRadius: 8,
-              borderWidth: selected ? 2 : 1, borderColor: selected ? colors.foreground : colors.border, ...pressFeedback(colors, pressed, selected) })}>
-            <VendorMark vendor={vendor} colors={colors} size={20} />
-            <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 10, lineHeight: 13 }}>{vendorShortName(vendor)}</Text>
+            style={({ pressed }: { pressed: boolean }) => ({ minWidth: 56, maxWidth: 76, minHeight: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", gap: 1, paddingHorizontal: 6, borderRadius: 8,
+              borderWidth: selected ? selectedBorder(colors) : 1, borderColor: selected ? colors.foreground : colors.border, ...pressFeedback(colors, pressed, selected) })}>
+            <VendorMark vendor={vendor} colors={colors} size={18} />
+            <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{vendorShortName(vendor)}</Text>
             {holds ? <View testID="kontor-model-holds" importantForAccessibility="no" accessibilityElementsHidden style={{ position: "absolute", top: 2, right: 2 }}>
               <Icon name="CircleCheck" size={12} color={readableInk(colors.accent, colors)} /></View> : null}
           </Pressable>;
@@ -309,7 +309,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
     </ScrollView>
     {/* The search names the vendor being browsed, so the list below reads as browsing, not as the choice above. */}
     <TextInput testID="kontor-model-search" accessibilityLabel={shownVendor ? `Search ${vendorName(shownVendor)} models` : "Search models"} placeholder={shownVendor ? `Search ${vendorName(shownVendor)} models…` : "Search models…"} value={query} onChangeText={(next: string) => { setQuery(next); setRevealed(MODEL_BATCH); setOpenFolds({}); }} maxLength={200}
-      placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 13, minHeight: tall ? 44 : 34, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }} />
+      placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 13, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }} />
     {/* The list has no scroller of its own: it shows whole rows, and more adds the next batch below them, so the
         settings after it stay in reach on the picker's one scroll. */}
     <View testID="kontor-model-list" style={{ gap: 4 }}>
@@ -341,13 +341,13 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
       </View>
       {hidden ? <Pressable testID="kontor-model-more" accessibilityRole="button" accessibilityLabel={`Show ${Math.min(hidden, MODEL_BATCH)} more ${tokens.length ? "matching " : ""}models, ${hidden} not shown`}
         {...NO_PRESS_DELAY} onPress={() => setRevealed(revealed + MODEL_BATCH)}
-        style={({ pressed }: { pressed: boolean }) => ({ alignSelf: "center", minWidth: 44, minHeight: 44, paddingHorizontal: 16, alignItems: "center", justifyContent: "center", borderRadius: 8, ...pressFeedback(colors, pressed, false) })}>
-        <Text style={{ color: colors.foreground, fontSize: 12 }}>more</Text>
+        style={({ pressed }: { pressed: boolean }) => ({ alignSelf: "center", minWidth: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, paddingHorizontal: 16, alignItems: "center", justifyContent: "center", borderRadius: 8, ...pressFeedback(colors, pressed, false) })}>
+        <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>more</Text>
       </Pressable> : null}
     </View>
     <View testID="kontor-model-settings" style={{ gap: 4, paddingTop: 6, paddingBottom: 8, borderTopWidth: 1, borderColor: colors.border }}>
       {model && provider ? <View style={{ gap: 4 }}>
-        {onAuto ? <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{`Settings for ${model.label}`}</Text> : null}
+        {onAuto ? <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{`Settings for ${model.label}`}</Text> : null}
         {!settings ? <Text style={muted}>Reading this model's settings…</Text>
           : settings.problem ? <Text testID="kontor-model-settings-problem" style={muted}>Model settings could not be read: {settings.problem}</Text>
           : settings.features.map((feature) => feature.type === "select"
@@ -356,12 +356,12 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
         {modeChoice && explicitMode ? (provider.modes.length ? modeControl : null) : permissions ? <View testID="kontor-model-permissions-inherited" style={{ gap: 2 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name={mode ? mode.icon ?? "ShieldCheck" : "Lock"} size={14} color={colors.foregroundMuted} />
-            <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{"seats" in permissions ? "Mode inherited per session" : "Mode"}</Text>
+            <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{"seats" in permissions ? "Mode inherited per session" : "Mode"}</Text>
           </View>
-          {"seats" in permissions ? null : <Text testID="kontor-model-permissions-mode" style={{ color: colors.foreground, fontSize: 12 }}>{`${permissions.inherited === null ? "Inherited (unknown)" : `${mode ? modeLabel(mode) : permissions.inherited}`} · ${providers.find((entry) => entry.id === permissions.provider)?.label ?? permissions.provider}`}</Text>}
+          {"seats" in permissions ? null : <Text testID="kontor-model-permissions-mode" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{`${permissions.inherited === null ? "Inherited (unknown)" : `${mode ? modeLabel(mode) : permissions.inherited}`} · ${providers.find((entry) => entry.id === permissions.provider)?.label ?? permissions.provider}`}</Text>}
           <Text style={muted}>Operating mode is inherited from the source. Permission settings are separate.</Text>
         </View> : modeControl}
-        {mode?.dangerous ? <Text testID="kontor-model-danger" style={{ color: colors.statusWarning, fontSize: 12 }}>⚠ {modeLabel(mode)} is marked dangerous by this provider.</Text> : null}
+        {mode?.dangerous ? <Text testID="kontor-model-danger" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>⚠ {modeLabel(mode)} is marked dangerous by this provider.</Text> : null}
         {mode?.description ? <Text testID="kontor-model-mode-description" style={muted}>{mode.description}</Text> : null}
         {provider.modes.length ? <Text testID="kontor-model-mode-meaning" style={muted}>Mode selects how this provider operates. Its permission settings are separate.</Text> : null}
         {/* Toggles follow the operating mode, as the board orders them; selects stand inline above. */}
@@ -375,7 +375,7 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
       {defaults ? <View style={{ gap: 2 }}>
         <Text testID="kontor-model-default" style={muted}>New-lead default: {defaults.name}</Text>
         <Pressable testID="kontor-model-make-default" accessibilityRole="checkbox" accessibilityLabel="Make default for new leads" accessibilityHint="Otherwise, this lead only."
-          accessibilityState={{ checked: makeDefault }} aria-checked={makeDefault} {...(Platform.OS === "web" ? spaceActivates(() => setMakeDefault(!makeDefault)) : {})} onPress={() => setMakeDefault(!makeDefault)} style={{ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 10 }}>
+          accessibilityState={{ checked: makeDefault }} aria-checked={makeDefault} {...(Platform.OS === "web" ? spaceActivates(() => setMakeDefault(!makeDefault)) : {})} onPress={() => setMakeDefault(!makeDefault)} style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 10 }}>
           <View style={{ width: 20, height: 20, borderRadius: 5, borderWidth: 2, alignItems: "center", justifyContent: "center",
             borderColor: makeDefault ? colors.foreground : colors.foregroundMuted, backgroundColor: makeDefault ? colors.foreground : undefined }}>
             {makeDefault ? <Icon name="Check" size={14} color={colors.surface0} /> : null}
@@ -387,8 +387,8 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
         </Pressable>
         <Pressable testID="kontor-model-reset" accessibilityRole="button" accessibilityLabel={resetUnavailable ? `Reset to Codex default. ${resetUnavailable}` : "Reset to Codex default"} onPress={reset}
           disabled={!!resetUnavailable} aria-disabled={!!resetUnavailable || undefined} accessibilityState={{ disabled: !!resetUnavailable }}
-          style={{ minHeight: tall ? 44 : 30, justifyContent: "center", alignSelf: "flex-start", opacity: resetUnavailable ? 0.5 : 1 }}>
-          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12 }}>Reset to Codex default</Text>
+          style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", alignSelf: "flex-start", opacity: resetUnavailable ? 0.5 : 1 }}>
+          <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16 }}>Reset to Codex default</Text>
         </Pressable>
         {resetUnavailable ? <Text testID="kontor-model-reset-reason" style={muted}>{resetUnavailable}</Text> : null}
       </View> : null}
@@ -407,8 +407,8 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
     : <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, borderTopWidth: 1, borderColor: colors.border, paddingTop: 6 }}>
       <Action small label="Cancel" accessibilityLabel="Cancel model choice" colors={colors} onPress={onCancel} />
       <Pressable testID="kontor-model-use" accessibilityRole="button" accessibilityLabel={useLabel} accessibilityHint={problem ?? undefined} accessibilityState={{ disabled: !!problem }} aria-disabled={!!problem}
-        disabled={!!problem} onPress={use} style={{ minHeight: tall ? 44 : 30, paddingHorizontal: 12, borderRadius: 6, justifyContent: "center", backgroundColor: problem ? colors.surface2 : colors.accent, opacity: problem ? 0.6 : 1 }}>
-        <Text style={{ color: problem ? colors.foregroundMuted : colors.accentForeground, fontSize: 12, fontWeight: "600" }}>{useLabel}</Text>
+        disabled={!!problem} onPress={use} style={{ minHeight: CONTROL_HEIGHT, paddingHorizontal: 12, borderRadius: 6, justifyContent: "center", backgroundColor: problem ? colors.surface2 : colors.accent, opacity: problem ? 0.6 : 1 }}>
+        <Text style={{ color: problem ? colors.foregroundMuted : colors.accentForeground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{useLabel}</Text>
       </Pressable>
     </View>}
   </View>;
@@ -417,8 +417,8 @@ export function ModelPicker({ colors, compact, providers, projectId, value, code
 /** An on/off setting; the knob's side and the switch state say it, never color alone. */
 function Toggle({ label, checked, onPress, colors, tall }: { label: string; checked: boolean; onPress: () => void; colors: Colors; tall: boolean }) {
   return <Pressable accessibilityRole="switch" accessibilityLabel={label} accessibilityState={{ checked }} aria-checked={checked} {...(Platform.OS === "web" ? spaceActivates(onPress) : {})} onPress={onPress}
-    style={{ minHeight: tall ? 44 : 32, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-    <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{label}</Text>
+    style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+    <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{label}</Text>
     {/* The off track keeps a muted border and knob, so it stays visible on a light surface (3:1 against it). */}
     <View testID={`kontor-toggle-track-${label}`} style={{ width: 36, height: 20, borderRadius: 10, padding: 1, borderWidth: 1, borderColor: checked ? colors.accent : colors.foregroundMuted,
       alignItems: checked ? "flex-end" : "flex-start", backgroundColor: checked ? colors.accent : colors.surface2 }}>
@@ -445,7 +445,7 @@ export function Choices({ label, options, selected, onSelect, colors, tall, empt
   const tabStop = enabled.find((option) => option.id === selected)?.id ?? enabled[0]?.id;
   const inline = layout === "inline", parts = layout === "segmented", list = layout === "list";
   return <View accessibilityRole="radiogroup" accessibilityLabel={label} style={{ gap: 4, ...(inline ? { flexDirection: "row", alignItems: "center" } : {}) }}>
-    {bare ? null : <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "600", ...(inline ? { flex: 1 } : {}) }}>{label}</Text>}
+    {bare ? null : <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600", ...(inline ? { flex: 1 } : {}) }}>{label}</Text>}
     {options.length ? <View style={{ flexDirection: list ? "column" : "row", flexWrap: inline || list ? "nowrap" : "wrap", gap: parts || dense ? 4 : 6 }}>
       {options.map((option) => {
         const checked = option.id === selected, disabled = !!option.disabled;
@@ -470,21 +470,21 @@ export function Choices({ label, options, selected, onSelect, colors, tall, empt
             onSelect(next.id);
             event.currentTarget.parentElement?.querySelectorAll('[role="radio"]')[options.findIndex((choice) => choice.id === next.id)]?.focus();
           } } : {})}
-          disabled={disabled} onPress={() => onSelect(option.id)} style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: tall ? 44 : 30, maxWidth: "100%", paddingHorizontal: dense ? 6 : 10, paddingVertical: 4, borderRadius: 6, borderWidth: 1, justifyContent: "center",
+          disabled={disabled} onPress={() => onSelect(option.id)} style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, maxWidth: "100%", ...outlineFrame(colors, checked || nativeFocus(focused), dense ? 6 : 10, 4), borderRadius: 6, justifyContent: "center",
             ...(parts ? { flexGrow: 1, flexShrink: 1, flexBasis: "auto", alignItems: "center" } : {}),
-            borderColor: checked || focused ? colors.accent : colors.border, backgroundColor: checked ? colors.surface2 : undefined, opacity: disabled ? 0.5 : 1 })}>
+            backgroundColor: checked ? colors.surface2 : undefined, opacity: disabled ? 0.5 : 1 })}>
           {list ? <View style={{ flexDirection: "row", gap: 8, alignItems: "flex-start" }}>
-            {option.icon ? <Icon name={option.icon} size={16} color={colors.foreground} /> : null}
-            <View style={{ flex: 1, gap: 2 }}><Text style={{ color: colors.foreground, fontSize: 12, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>
-              {option.note ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>{option.note}</Text> : null}
+            {option.icon ? <Icon name={option.icon} size={16} color={checked ? primaryInk(colors) : colors.foreground} /> : null}
+            <View style={{ flex: 1, gap: 2 }}><Text style={{ color: checked ? primaryInk(colors) : colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>
+              {option.note ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{option.note}</Text> : null}
             </View>
-          </View> : <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>}
+          </View> : <Text style={{ color: checked ? primaryInk(colors) : colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: checked ? "600" : "400" }}>{option.label}</Text>}
         </Pressable>;
       })}
-    </View> : <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{empty}</Text>}
+    </View> : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{empty}</Text>}
     {/* A caption that comes and goes keeps its wrapped height while hidden, so a choice never moves what follows. */}
     {caption ? <Text testID={`kontor-choice-caption-${label}`} aria-hidden={!captionShown} accessibilityElementsHidden={!captionShown} importantForAccessibility={captionShown ? "auto" : "no-hide-descendants"}
-      style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 14, opacity: captionShown ? 1 : 0 }}>{caption}</Text> : null}
+      style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, opacity: captionShown ? 1 : 0 }}>{caption}</Text> : null}
   </View>;
 }
 
@@ -495,10 +495,10 @@ export function Disclosure({ label, value, icon, open, onToggle, colors, tall, t
 }) {
   return <View style={{ gap: 4 }}>
     <Pressable ref={ref} testID={testID} accessibilityRole="button" accessibilityLabel={value === undefined ? label : `${label}: ${value}`} aria-expanded={open} accessibilityState={{ expanded: open }} onPress={onToggle}
-      style={({ pressed }: { pressed: boolean }) => ({ minHeight: tall ? 44 : 32, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 6, ...pressFeedback(colors, pressed) })}>
+      style={({ pressed }: { pressed: boolean }) => ({ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 8, borderRadius: 6, ...pressFeedback(colors, pressed) })}>
       {icon ? <Icon name={icon} size={16} color={colors.foreground} /> : null}
-      <Text style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{label}</Text>
-      {value === undefined ? null : <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12 }}>{value}</Text>}
+      <Text style={{ flex: 1, color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{label}</Text>
+      {value === undefined ? null : <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{value}</Text>}
       <Icon name={open ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
     </Pressable>
     {open ? children : null}

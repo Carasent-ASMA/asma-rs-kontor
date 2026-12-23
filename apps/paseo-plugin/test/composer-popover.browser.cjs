@@ -427,10 +427,10 @@ async function run(name, test) {
         const expected={running:'2',needs_input:'2',error:'1'},boxes=[];
         // A state the toolbar has no whole tile for keeps its count in More.
         for(const [status,count] of Object.entries(expected)){const control=page.getByTestId('kontor-switch-state-'+status);
-          if(!await control.count()){await page.getByTestId('kontor-switch-more').click();assert.ok((await page.getByTestId('kontor-switch-more-'+status).getAttribute('aria-label')).endsWith(', '+count));await page.getByTestId('kontor-switch-more').click();continue;}
+          if(!await control.count()){await page.getByTestId('kontor-switch-more').click();assert.ok((await page.getByTestId('kontor-switch-more-'+status).getAttribute('aria-label')).endsWith(', '+count));await page.keyboard.press('Escape');continue;}
           assert.equal(await control.innerText(),count);const box=await control.boundingBox();assert.ok(box.width>=40&&box.height>=40,'state cells keep the strip\'s 40pt floor');boxes.push(box);}
         // Provider blocked stays unknown until Kontor's Sessions reads the refusals; it is under More.
-        await page.getByTestId('kontor-switch-more').click();assert.equal(await page.getByTestId('kontor-switch-more-provider_blocked').getAttribute('aria-label'),'Provider blocked (observed), …');await page.getByTestId('kontor-switch-more').click();
+        await page.getByTestId('kontor-switch-more').click();assert.equal(await page.getByTestId('kontor-switch-more-provider_blocked').getAttribute('aria-label'),'Provider blocked (observed), …');await page.keyboard.press('Escape');
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
         await page.getByRole('button',{name:'New lead',exact:true}).waitFor();await page.getByRole('button',{name:'Open Kontor Overview',exact:true}).waitFor();
         const before=await page.evaluate(()=>({calls:window.fixture.inventoryCalls.length,draft:window.fixture.draft,pending:window.fixture.pendingQuestion}));
@@ -707,7 +707,8 @@ async function run(name, test) {
         await expect(archived).toHaveAttribute('aria-label', 'Archived sessions, 1');
         await expect(archived).toContainText('1');
         await archived.screenshot({ path: path.join(output, `archived-${width}.png`) });
-        await page.getByTestId('kontor-switch-more').click();
+        // All filters is a popover over the list; Escape closes only it.
+        await page.keyboard.press('Escape');
         await page.getByRole('button', { name: 'New lead', exact: true }).click();
         await chooseModel(page);
         const calls = await page.evaluate(() => window.fixture.calls.filter(call => call.name === 'sessions.create-options'));

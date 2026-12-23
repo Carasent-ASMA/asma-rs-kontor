@@ -54,10 +54,10 @@ describe("bulk archive selection accessibility", () => {
   // Rows are their own checkboxes while selecting (dense-session-row.test); board D1's header holds Select all.
   const header = (patch: Partial<Parameters<typeof SelectionHeader>[0]> = {}) => SelectionHeader({ count: 1, total: 2, hidden: 0, colors: dark as unknown as PluginTheme["colors"], onDone: vi.fn(),
     selectAll: { checked: false, unavailable: null, onPress: vi.fn() }, ...patch }) as Element;
-  it("draws D1's Select all as a labelled 44pt checkbox that is checked, clear or refused with its reason, and presses only when allowed", () => {
+  it("draws D1's Select all as a labelled 40pt checkbox that is checked, clear or refused with its reason, and presses only when allowed", () => {
     const press = vi.fn(), off = byId(header({ selectAll: { checked: false, unavailable: null, onPress: press } }), "selection-all");
     expect(off.props).toMatchObject({ accessibilityRole: "checkbox", accessibilityLabel: "Select all 2 matching sessions", accessibilityState: { checked: false, disabled: false }, "aria-checked": false });
-    expect(styleOf(off)).toMatchObject({ width: 44, height: 44, borderColor: "transparent", backgroundColor: undefined, opacity: 1 });
+    expect(styleOf(off)).toMatchObject({ width: 40, height: 40, borderColor: "transparent", backgroundColor: undefined, opacity: 1 });
     expect(styleOf(off, { pressed: false, focused: true })).toMatchObject({ borderColor: dark.foreground });
     (off.props.onPress as () => void)(); expect(press).toHaveBeenCalledTimes(1);
     // Checked inverts to a foreground fill with a surface mark, at least 3:1 on every sheet surface in both themes.
@@ -85,7 +85,7 @@ describe("bulk archive selection accessibility", () => {
     expect(byId(header({ count: 2, total: 5, hidden: 1 }), "selection-hidden").props.children).toBe("1 selected session not shown by the current filters; it stays selected.");
     expect(walk(header()).some((element) => element.props.testID === "selection-hidden")).toBe(false);
     const finish = byId(tree, "selection-done");
-    expect(finish.props.accessibilityLabel).toBe("Done selecting"); expect(styleOf(finish)).toMatchObject({ minHeight: 44 });
+    expect(finish.props.accessibilityLabel).toBe("Done selecting"); expect(styleOf(finish)).toMatchObject({ minHeight: 40 });
     (finish.props.onPress as () => void)(); expect(done).toHaveBeenCalledTimes(1);
   });
   it("caps individual selection at 50, freezes it across filter changes, unions Select all within one batch, removes exact IDs and resets on host switch", () => {
@@ -118,7 +118,7 @@ describe("bulk archive selection accessibility", () => {
     expect(buttons(tree).map((button) => [button.props.testID, button.props.accessibilityLabel])).toEqual([["selection-takeover", "Take over 2 selected sessions on each seat's chain"],
       ["selection-takeover-auto", "Choose a model for taking over 2 selected sessions"], ["selection-archive", "Review archive of 2 selected sessions"]]);
     expect(walk(tree).filter((element) => typeof element.props.label === "string").map((element) => element.props.label)).toEqual(["Take over 2", "Auto", "Archive 2"]);
-    for (const button of buttons(tree)) { expect(button.props.accessibilityState).toEqual({ disabled: false }); expect(styleOf(button)).toMatchObject({ minHeight: 44 }); }
+    for (const button of buttons(tree)) { expect(button.props.accessibilityState).toEqual({ disabled: false }); expect(styleOf(button)).toMatchObject({ minHeight: 40 }); }
     (buttons(tree)[2]!.props.onPress as () => void)(); (buttons(tree)[0]!.props.onPress as () => void)();
     expect(archive.onPress).toHaveBeenCalledTimes(1); expect(takeover.onPress).toHaveBeenCalledTimes(1);
     expect(barTexts(tree)).toEqual([]);
@@ -242,7 +242,7 @@ describe("bulk archive confirmation", () => {
     const view = dialog({ review: review([parent]) as never });
     let tree = view.render();
     const toggle = walk(tree).find((element) => element.props.accessibilityLabel === `Details for ${parent.title}`)!;
-    expect(toggle.props).toMatchObject({ "aria-expanded": false }); expect((toggle.props.style as (state: object) => object)({ pressed: false })).toMatchObject({ width: 44, height: 44 });
+    expect(toggle.props).toMatchObject({ "aria-expanded": false }); expect((toggle.props.style as (state: object) => object)({ pressed: false })).toMatchObject({ width: 40, height: 40 });
     expect(texts(tree).some((value) => value === "ID parent" || value === parent.reason)).toBe(false);
     (toggle.props.onPress as () => void)(); tree = view.render();
     expect(texts(tree)).toEqual(expect.arrayContaining(["ID parent", parent.reason, "Child: Child idle-child · idle · idle-child", "Child: Child running-child · running · running-child"]));
@@ -327,7 +327,7 @@ describe("bulk archive confirmation", () => {
     const footer = (tree: unknown) => walk(byId(tree, "operation-sheet-footer")).filter((element) => typeof element.props.label === "string");
     const reviewing = footer(dialog({ review: review([row("a"), row("b")]) as never }).render());
     expect(reviewing.map((button) => [button.props.testID, button.props.label])).toEqual([["bulk-archive-cancel", "Cancel"], ["bulk-archive-confirm", "Archive 2"]]);
-    expect(reviewing.map((button) => styleOf(draw(button)))).toMatchObject([{ flex: 1, minHeight: 44 }, { flex: 1.5, minHeight: 44 }]);
+    expect(reviewing.map((button) => styleOf(draw(button)))).toMatchObject([{ flex: 1, minHeight: 40 }, { flex: 1.5, minHeight: 40 }]);
     harness.fresh();
     const running = footer(dialog({ review: review([row("a"), row("b")]) as never, running: true, batch: batch({ currentId: "a" }) as never }).render());
     expect(running.map((button) => [button.props.testID, button.props.label])).toEqual([["bulk-archive-stop", "Stop before next session"]]);

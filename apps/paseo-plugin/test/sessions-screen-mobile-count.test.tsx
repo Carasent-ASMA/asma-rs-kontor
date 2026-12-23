@@ -132,9 +132,10 @@ describe("mobile Filters & view matching count", () => {
     // Reset lands on Recent, which is empty until a session is opened from Kontor; it never falls back to Current.
     expect(header()).toEqual({ text: "0 matching sessions", label: "0 matching sessions" });
     press("sessions-filter-current");
-    // Current after Reset is collapsed Grouped: the list draws group rows, the count still names the sessions.
-    expect(header()).toEqual({ text: "3 matching sessions", label: "3 matching sessions" });
-    back(); expect(listedIds()).toEqual([]);
+    // The collapsed tree draws only group rows; the count still names the sessions.
+    back(); layout("grouped"); expect(listedIds()).toEqual([]);
+    open(); expect(header()).toEqual({ text: "3 matching sessions", label: "3 matching sessions" });
+    back();
     layout("flat"); open();
     expectCount(["alpha-idle", "beta-running", "gamma-input"]);
   });

@@ -13,7 +13,7 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
 vi.mock("../client/anchored-menu", async (original) => ({ ...await original<typeof import("../client/anchored-menu")>(), anchoredPanelOpen: () => hooks.panelOpen }));
 vi.mock("react-native", () => ({ Platform: { get OS() { return hooks.platform; } }, Pressable: "Pressable", View: "View", Text: "Text", ScrollView: "ScrollView", BackHandler: { addEventListener: () => { hooks.backAdded++; return { remove() { hooks.backRemoved++; } }; } } }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
-import { ControlHelpProvider, useActionHelp, useControlHelp } from "../client/control-help";
+import { ControlHelpProvider, HELP_HOVER_DELAY_MS, useActionHelp, useControlHelp } from "../client/control-help";
 type Element = ReactElement<Record<string, unknown>>;
 function all(node: ReactNode): Element[] {
   if (Array.isArray(node)) return node.flatMap(all);
@@ -128,7 +128,7 @@ describe("hover and focus help", () => {
     expect(event.preventDefault).not.toHaveBeenCalled(); expect(event.stopImmediatePropagation).not.toHaveBeenCalled();
   });
   it("allows the pointer to enter the tooltip and read indefinitely, then leaves after a short bridge", () => {
-    const screen = mount(); screen.control.bindings.onHoverIn(); screen.render(); screen.control.bindings.onHoverOut();
+    const screen = mount(); screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); screen.control.bindings.onHoverOut();
     (screen.tooltip()!.props.onPointerEnter as () => void)(); vi.advanceTimersByTime(10000); screen.render(); expect(screen.tooltip()).toBeDefined();
     (screen.tooltip()!.props.onPointerLeave as () => void)(); vi.advanceTimersByTime(160); screen.render(); expect(screen.tooltip()).toBeUndefined();
   });
@@ -145,8 +145,8 @@ describe("hover and focus help", () => {
     handlers.get("scroll")!({ target: child } as never); screen.render(); expect(screen.tooltip()).toBeDefined();
     handlers.get("scroll")!({ target: {} } as never); screen.render(); expect(screen.tooltip()).toBeDefined();
     screen.control.bindings.onBlur(); vi.advanceTimersByTime(160); screen.render();
-    screen.control.bindings.onHoverIn(); screen.render(); handlers.get("scroll")!({ target: {} } as never); screen.render(); expect(screen.tooltip()).toBeUndefined();
-    screen.control.bindings.onHoverIn(); screen.render(); handlers.get("resize")!({} as never); screen.render(); expect(screen.tooltip()).toBeUndefined();
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); handlers.get("scroll")!({ target: {} } as never); screen.render(); expect(screen.tooltip()).toBeUndefined();
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); handlers.get("resize")!({} as never); screen.render(); expect(screen.tooltip()).toBeUndefined();
   });
 });
 
@@ -159,6 +159,7 @@ describe("R10 R9-F2: the press exception covers only the anchor that holds the p
     // Unheld (hover) help on this anchor: a root press landing on its own child STILL dismisses —
     // the exception covers only the anchor that HOLDS the popover (QA seed 7 regression).
     controller.show(anchor, "Hover explanation", false, false);
+    vi.advanceTimersByTime(HELP_HOVER_DELAY_MS);
     screen.render();
     expect(screen.tooltip()).toBeDefined();
     handlers.get("pointerdown")?.({ pointerType: "mouse", target: child, clientX: 120, clientY: 220 } as never);
@@ -198,7 +199,7 @@ describe("R12 T1: subscribe notifies (open, held) — held is the provider's own
       hooks.effects.at(-1)!();
     };
     // Hover help: open and NOT held — held is the provider's flag, not a mirror of open.
-    rearm(() => controller.show(anchor, "Hover explanation", false, false));
+    rearm(() => { controller.show(anchor, "Hover explanation", false, false); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); });
     expect(seen.at(-1)).toEqual([true, false]);
     // The same anchor held: (true, true) — the flag the Limits touch-stop reads.
     rearm(() => controller.show(anchor, "Held explanation", false, true));

@@ -11,12 +11,12 @@ export function KontordBanner({ status, compact, colors }: { status: KontorStatu
   const copy = kontordBanner(status);
   return <View testID="kontor-kontord-line" style={{ paddingHorizontal: compact ? 8 : 12, paddingVertical: 2 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-      <Text selectable style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 12, lineHeight: 18 }}>
+      <Text selectable style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 12, lineHeight: 16 }}>
         <Text style={{ fontWeight: "600" }}>{copy.title}</Text>
         {copy.checked ? <Text style={{ color: colors.foregroundMuted }}>{compact ? "\n" : "  "}{copy.checked}</Text> : null}
       </Text>
       <NoticeAction icon="Info" accessibilityLabel="Kontor status details" help="What this Kontor status means." colors={colors} expanded={open} onPress={() => setOpen(!open)} />
     </View>
-    {open ? <Text testID="kontor-kontord-details" selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18, paddingBottom: 4 }}>{copy.details}</Text> : null}
+    {open ? <Text testID="kontor-kontord-details" selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingBottom: 4 }}>{copy.details}</Text> : null}
   </View>;
 }

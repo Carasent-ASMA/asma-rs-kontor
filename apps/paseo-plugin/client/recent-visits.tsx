@@ -36,7 +36,7 @@ export function RecentFooter({ recent, known, candidates, shown, colors, tall, o
   const savedAbsent = saved.ids.filter((id) => !byId.has(id));
   const savedHidden = saved.ids.length - savedRows.length - savedAbsent.length;
   const persistence = persistenceNote(recent.persistence);
-  const muted = { color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, paddingHorizontal: 4 } as const;
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 4 } as const;
   return <View testID="sessions-recent-footer" style={{ gap: 2, paddingVertical: 12 }}>
     <Text testID="sessions-recent-account" style={muted}>
       {`Recent keeps the last ${RECENT_KEPT} sessions opened from Kontor or shown in the focused pane while Kontor's sidebar is visible, on this host and device, with no age limit: ${kept} kept · ${shown} shown`}
@@ -44,7 +44,7 @@ export function RecentFooter({ recent, known, candidates, shown, colors, tall, o
     </Text>
     {persistence ? <Text style={muted}>{persistence}</Text> : null}
     {saved.ids.length ? <View testID="sessions-recent-saved" style={{ gap: 2, marginTop: 8 }}>
-      <Text accessibilityRole="header" style={{ ...muted, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>Saved entries · visit time and host unknown</Text>
+      <Text accessibilityRole="header" style={{ ...muted, color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Saved entries · visit time and host unknown</Text>
       <Text style={muted}>Kept from an earlier version of Kontor. They are not visits and are not counted in Recent; opening one adds it.</Text>
       {/* The saved entry's current status comes from this directory, so it shares the rows' live mark; only the
         visit time and host stay unknown. On the web each mark observes its own viewport, so a visible live

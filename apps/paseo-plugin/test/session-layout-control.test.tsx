@@ -2,130 +2,88 @@ import { isValidElement, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginTheme } from "@getpaseo/plugin";
 
-const fixture = vi.hoisted(() => ({ effects: [] as Array<() => void | (() => void)>, native: false, helpTexts: [] as string[], dismiss: vi.fn(), hold: vi.fn() }));
-vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(),
-  useRef: (current: unknown) => ({ current }), useEffect: (effect: () => void | (() => void)) => fixture.effects.push(effect),
-}));
-vi.mock("react-native", () => ({ Platform: { get OS() { return fixture.native ? "ios" : "web"; } }, Pressable: "Pressable", Text: "Text", View: "View" }));
-vi.mock("../client/control-help", () => ({ useActionHelp: (text: string, ref: { current: unknown }) => { fixture.helpTexts.push(text); return { bindings: { ref: (node: unknown) => { ref.current = node; } }, dismiss: fixture.dismiss, hold: fixture.hold }; } }));
+const fixture = vi.hoisted(() => ({ native: false, helpTexts: [] as string[], note: null as "left" | "right" | null, cleanup: undefined as void | (() => void), dismiss: vi.fn(), hold: vi.fn() }));
+vi.mock("react", async (original) => ({ ...await original<typeof import("react")>(), useRef: (current: unknown) => ({ current }), useEffect: (run: () => void | (() => void)) => { fixture.cleanup = run(); },
+  useState: () => [fixture.note, (value: "left" | "right" | null) => { fixture.note = value; }] }));
+vi.mock("react-native", () => ({ Platform: { get OS() { return fixture.native ? "ios" : "web"; } }, Pressable: "Pressable", Text: "Text", View: "View", useWindowDimensions: () => ({ width: 390, height: 844 }) }));
+vi.mock("../client/control-help", () => ({ useActionHelp: (text: string) => { fixture.helpTexts.push(text); return { bindings: {}, dismiss: fixture.dismiss, hold: fixture.hold }; } }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 import { SessionLayoutControl } from "../client/session-layout-control";
+import { primaryInk } from "../client/session-status-ink";
 
-type Element = { props: Record<string, unknown> };
+type Element = { type: unknown; props: Record<string, unknown> };
 const walk = (node: ReactNode): Element[] => Array.isArray(node) ? node.flatMap(walk)
-  : isValidElement<{ children?: ReactNode }>(node) ? [node, ...walk(node.props.children)] : [];
-const colors = { foreground: "#fafafa", surface1: "#181b1a", surface2: "#272a29", accent: "#20744a", border: "#252b2a" } as PluginTheme["colors"];
-afterEach(() => { fixture.effects = []; fixture.native = false; fixture.helpTexts = []; vi.clearAllMocks(); });
+  : isValidElement<{ children?: ReactNode }>(node) ? [node as Element, ...walk(node.props.children)] : [];
+const colors = { foreground: "#fafafa", foregroundMuted: "#a1a5a4", surface0: "#181b1a", surface1: "#181b1a", surface2: "#272a29", accent: "#20744a", border: "#252b2a" } as PluginTheme["colors"];
+afterEach(() => { fixture.cleanup?.(); fixture.cleanup = undefined; fixture.native = false; fixture.note = null; fixture.helpTexts = []; vi.clearAllMocks(); });
 
-function mount(value: "grouped" | "flat" = "grouped", disabled?: string) {
+function mount(value: "grouped" | "flat", disabled?: string) {
   const onChange = vi.fn();
   const tree = SessionLayoutControl({ value, colors, onChange, disabled });
-  const segments = walk(tree).filter((node) => node.props.accessibilityRole === "radio");
-  const targets = segments.map((node) => {
-    const target = { focus: vi.fn() }; (node.props.ref as (target: unknown) => void)(target); return target;
-  });
-  const root = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
-  (tree.props.ref as { current: unknown }).current = root;
-  const cleanup = fixture.effects.map((effect) => effect());
-  const key = (key: string, extra = {}) => {
-    const event = { key, target: targets[value === "grouped" ? 0 : 1], preventDefault: vi.fn(), stopPropagation: vi.fn(), ...extra };
-    root.addEventListener.mock.calls[0]![1](event); return event;
-  };
-  return { tree, segments, targets, root, onChange, key, cleanup };
+  const buttons = walk(tree).filter((node) => node.type === "Pressable");
+  expect(buttons).toHaveLength(1);
+  const button = buttons[0]!;
+  return { tree, button, onChange, press: (left = 0) => (button.props.onPress as (event: object) => void)({ nativeEvent: { pageX: left + 20, locationX: 20 } }),
+    look: (state = {}) => (button.props.style as (state: object) => Record<string, unknown>)(state),
+    icon: walk(tree).find((node) => node.type === "Icon")! };
 }
 
-describe("visible session layout segments", () => {
-  it.each(["grouped", "flat"] as const)("labels both choices, checks only %s and exposes one Tab stop with a touch target and help", (value) => {
-    const { tree, segments, onChange } = mount(value);
-    expect(tree.props).toMatchObject({ accessibilityRole: "radiogroup", accessibilityLabel: "Session layout" });
-    expect(segments.map((node) => node.props.accessibilityLabel)).toEqual(["Grouped", "Flat"]);
-    expect(walk(tree).filter(node => typeof node.props.children === "string")).toEqual([]);
-    expect(walk(tree).filter(node => node.props.name === "Check")).toHaveLength(1);
-    expect(segments.map((node) => node.props["aria-checked"])).toEqual([value === "grouped", value === "flat"]);
-    expect(segments.map((node) => node.props.accessibilityState)).toEqual([{ checked: value === "grouped" }, { checked: value === "flat" }]);
-    expect(segments.map((node) => node.props.tabIndex)).toEqual(value === "grouped" ? [0, -1] : [-1, 0]);
-    for (const node of segments) {
-      const style = (node.props.style as (state: object) => Record<string, unknown>)({});
-      expect(style.minHeight).toBeGreaterThanOrEqual(44); expect(style.minWidth).toBeGreaterThanOrEqual(44);
-      expect(node.props.accessibilityHint).toContain("Search, filters and sort stay the same");
-      expect((node.props.style as (state: object) => object)({ focused: true })).toMatchObject({ outlineColor: colors.foreground, outlineWidth: 2 });
-    }
-    (segments[value === "grouped" ? 0 : 1]!.props.onPress as () => void)();
-    expect(onChange).not.toHaveBeenCalled();
-    (segments[value === "grouped" ? 1 : 0]!.props.onPress as () => void)();
-    expect(onChange).toHaveBeenCalledExactlyOnceWith(value === "grouped" ? "flat" : "grouped");
-    expect(fixture.dismiss).toHaveBeenCalledTimes(2);
+describe("tree view toggle", () => {
+  it("is one unpressed button over the plain list, whose help says what the tree does", () => {
+    const { button, icon, look, press, onChange } = mount("flat");
+    expect(button.props).toMatchObject({ testID: "sessions-tree-view", accessibilityRole: "button", accessibilityLabel: "Tree view", "aria-pressed": false, accessibilityState: { selected: false } });
+    expect(fixture.helpTexts).toEqual(["Tree view. Show sessions in groups, such as desks and workstreams, instead of one plain list."]);
+    expect(button.props.accessibilityHint).toBe(fixture.helpTexts[0]);
+    expect(look()).toMatchObject({ borderWidth: 1, borderColor: colors.border, minWidth: 40, minHeight: 40 });
+    expect(icon.props).toMatchObject({ name: "ListTree", color: colors.foregroundMuted });
+    press();
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("grouped"); expect(fixture.dismiss).toHaveBeenCalledOnce();
   });
 
-  it("keeps showing the saved choice while a view ignores layout, and says why instead of changing it", () => {
-    const why = "Recent lists sessions in the order you opened them.";
-    const { tree, segments, onChange, key } = mount("grouped", why);
-    expect(tree.props["aria-disabled"]).toBe(true);
-    expect(segments.map((node) => node.props.accessibilityState)).toEqual([{ checked: true, disabled: true }, { checked: false, disabled: true }]);
-    expect(segments.map((node) => node.props.accessibilityHint)).toEqual([why, why]);
-    (segments[1]!.props.onPress as () => void)();
-    expect(fixture.hold).toHaveBeenCalledOnce();
-    expect(key("ArrowRight").preventDefault).not.toHaveBeenCalled();
-    expect(onChange).not.toHaveBeenCalled();
-    expect((segments[1]!.props.style as (state: object) => Record<string, unknown>)({}).opacity).toBe(0.5);
+  it("shows the tree as pressed with a primary border and icon, and returns to the plain list", () => {
+    const { button, icon, look, press, onChange } = mount("grouped");
+    expect(button.props).toMatchObject({ accessibilityLabel: "Tree view", "aria-pressed": true, accessibilityState: { selected: true } });
+    expect(fixture.helpTexts).toEqual(["Tree view is on. Press to show sessions in one plain list again."]);
+    expect(look()).toMatchObject({ borderWidth: 1, borderColor: primaryInk(colors), minWidth: 40, minHeight: 40 });
+    // A click also focuses on the web: it adds nothing, and the browser rings keyboard focus itself. Native focus is keyboard-only.
+    vi.stubGlobal("document", {});
+    expect(look({ focused: true })).toEqual(look()); expect(look()).not.toHaveProperty("outlineWidth");
+    vi.unstubAllGlobals();
+    expect(look({ focused: true })).toMatchObject({ borderColor: colors.foreground });
+    expect(icon.props.color).toBe(primaryInk(colors));
+    press();
+    expect(onChange).toHaveBeenCalledExactlyOnceWith("flat");
   });
 
-  it.each(["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"])("%s selects and focuses the other choice, including wrapping", (key) => {
-    for (const value of ["grouped", "flat"] as const) {
-      fixture.effects = [];
-      const control = mount(value), event = control.key(key);
-      expect(control.onChange).toHaveBeenCalledExactlyOnceWith(value === "grouped" ? "flat" : "grouped");
-      expect(control.targets[value === "grouped" ? 1 : 0]!.focus).toHaveBeenCalledOnce();
-      expect(event.preventDefault).toHaveBeenCalledOnce(); expect(event.stopPropagation).toHaveBeenCalledOnce();
-      control.cleanup.forEach((cleanup) => cleanup?.());
-      expect(control.root.removeEventListener).toHaveBeenCalledWith("keydown", control.root.addEventListener.mock.calls[0]![1]);
-    }
+  it.each([false, true])("says why a view has no tree and changes nothing (native: %s)", (native) => {
+    fixture.native = native;
+    const why = "Tree view is not available in Recent, which is always one list.";
+    const { tree, button, look, press, onChange } = mount("flat", why);
+    expect((tree as Element).props["aria-disabled"]).toBe(true);
+    expect(button.props).toMatchObject({ accessibilityHint: why, accessibilityState: { selected: false, disabled: true } });
+    expect(look().opacity).toBe(0.5);
+    // A native tap must not enter tooltip measurement; on the web a press shows the reason in the shared help.
+    expect(fixture.helpTexts).toEqual([native ? "" : why]);
+    press();
+    expect(onChange).not.toHaveBeenCalled(); expect(fixture.hold).toHaveBeenCalledTimes(native ? 0 : 1);
+    expect(fixture.note).toBe(native ? "left" : null);
   });
 
-  it("supports Home/End and Space, leaves Tab, Enter, host shortcuts and handled keys to their owners", () => {
-    const control = mount();
-    control.key("Home"); expect(control.onChange).not.toHaveBeenCalled();
-    control.key("End"); expect(control.onChange).toHaveBeenLastCalledWith("flat");
-    control.onChange.mockClear();
-    control.key(" ", { target: control.targets[1] }); expect(control.onChange).toHaveBeenCalledExactlyOnceWith("flat");
-    control.onChange.mockClear();
-    for (const [key, extra] of [["Tab", {}], ["Enter", {}], ["ArrowRight", { metaKey: true }], ["ArrowDown", { ctrlKey: true }], ["ArrowUp", { altKey: true }], ["ArrowLeft", { defaultPrevented: true }]] as const) {
-      expect(control.key(key, extra).preventDefault).not.toHaveBeenCalled();
-    }
-    expect(control.onChange).not.toHaveBeenCalled();
-  });
-
-  it.each(["grouped", "flat"] as const)("native disabled %s keeps its reason and never requests tooltip help", (value) => {
-    fixture.native = true;
-    const why = "Recent lists sessions in the order you opened them.";
-    const { segments, onChange } = mount(value, why);
-    expect(fixture.helpTexts).toEqual(["", ""]);
-    for (const node of segments) {
-      expect(node.props.accessibilityHint).toBe(why);
-      expect(node.props.accessibilityState).toMatchObject({ disabled: true });
-      (node.props.onPress as () => void)();
-    }
-    expect(segments.map((node) => node.props.accessibilityLabel)).toEqual(["Grouped", "Flat"]);
-    expect(fixture.hold).not.toHaveBeenCalled();
-    expect(onChange).not.toHaveBeenCalled();
-  });
-  it.each(["grouped", "flat"] as const)("native selected %s suppresses help while the other radio still switches", (value) => {
-    fixture.native = true;
-    const { segments, onChange } = mount(value);
-    const selected = value === "grouped" ? 0 : 1;
-    expect(fixture.helpTexts[selected]).toBe("");
-    expect(fixture.helpTexts[1 - selected]).toContain("Search, filters and sort stay the same.");
-    expect(segments[selected]!.props.accessibilityHint).toContain("Search, filters and sort stay the same.");
-    (segments[selected]!.props.onPress as () => void)();
-    expect(onChange).not.toHaveBeenCalled(); expect(fixture.hold).not.toHaveBeenCalled();
-    (segments[1 - selected]!.props.onPress as () => void)();
-    expect(onChange).toHaveBeenCalledExactlyOnceWith(value === "grouped" ? "flat" : "grouped");
-  });
-  it("keeps native checked semantics and hints without web listeners or Tab overrides", () => {
-    fixture.native = true;
-    const { segments, root } = mount("flat");
-    expect(root.addEventListener).not.toHaveBeenCalled();
-    expect(segments.every((node) => node.props.tabIndex === undefined)).toBe(true);
-    expect(segments[1]!.props.accessibilityState).toEqual({ checked: true });
+  it("shows the reason in its own note on a native tap, on the side with room, until a second tap or a short time", () => {
+    vi.useFakeTimers(); fixture.native = true;
+    const why = "Tree view is not available in Last activity, which is always one list.";
+    const note = (tree: ReactNode) => walk(tree).find((node) => node.props.testID === "sessions-tree-view-note");
+    const first = mount("flat", why);
+    expect(note(first.tree)).toBeUndefined();
+    first.press(340);
+    const shown = mount("flat", why);
+    expect(note(shown.tree)!.props).toMatchObject({ pointerEvents: "none", style: { position: "absolute", right: 0 } });
+    expect(walk(note(shown.tree) as unknown as ReactNode).find((node) => node.type === "Text")!.props.children).toBe(why);
+    // Once the tree is available again there is nothing to explain.
+    expect(note(mount("flat").tree)).toBeUndefined();
+    shown.press(340); expect(fixture.note).toBeNull();
+    fixture.note = "left"; mount("flat", why); vi.advanceTimersByTime(4000);
+    expect(fixture.note).toBeNull();
+    vi.useRealTimers();
   });
 });

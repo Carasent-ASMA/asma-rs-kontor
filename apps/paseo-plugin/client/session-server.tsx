@@ -27,7 +27,7 @@ export function ServerChoices({ hosts, selected, colors, query = "", onSelect }:
   const entries = hosts.filter(host => serverName(hosts, host.serverId, host.label).toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   if (!entries.length) return null;
   return <View testID="kontor-server-choices">
-    <Text accessibilityRole="header" style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "600", paddingHorizontal: 10, paddingVertical: 5 }}>Servers</Text>
+    <Text accessibilityRole="header" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", paddingHorizontal: 10, paddingVertical: 5 }}>Servers</Text>
     {entries.map(host => <MenuItem key={host.serverId} tall colors={colors}
       label={serverName(hosts, host.serverId, host.label)} detail={host.serverId === selected ? "✓ " + host.status : host.status}
       accessibilityLabel={`${serverName(hosts, host.serverId, host.label)}, ${host.status}`}

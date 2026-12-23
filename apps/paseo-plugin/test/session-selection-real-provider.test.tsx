@@ -37,7 +37,7 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon" }));
 const panel = vi.hoisted(() => ({ open: false }));
 vi.mock("../client/anchored-menu", async (original) => ({ ...await original<typeof import("../client/anchored-menu")>(), anchoredPanelOpen: () => panel.open }));
 
-import { ControlHelpProvider } from "../client/control-help";
+import { ControlHelpProvider, HELP_HOVER_DELAY_MS } from "../client/control-help";
 import { SelectionBar, type SelectionControl } from "../client/session-selection";
 
 type Element = ReactElement<Record<string, unknown>>;
@@ -163,6 +163,7 @@ describe("R15 N1: UNHELD help on Limits ends when the control leaves", () => {
     it.each(rbFlip)(`${kind} help closes when Limits leaves: %s`, (_label, patch) => {
       const s = mount(RB_DISCLOSURE);
       (s.limits()!.props[kind] as () => void)();
+      vi.advanceTimersByTime(HELP_HOVER_DELAY_MS);
       s.render(); s.render(); s.render();
       expect(s.tooltip()).toBeDefined();
       s.setProps(patch as never);

@@ -40,14 +40,13 @@ import {
   CLEAR_FILTERS_TEST_ID,
   ClearFiltersButton,
   FILTERS_TOGGLE_TEST_ID,
-  FILTERS_TOUCH_TARGET,
   FiltersButton,
   filtersAccessibilityLabel,
   indicatorColor,
   SlimActionButton,
   SlimToolbar,
 } from "../client/sessions-screen";
-import { DisclosureChevron } from "../client/page-controls";
+import { CONTROL_HEIGHT, DisclosureChevron } from "../client/page-controls";
 import {
   clearSessionViews,
   patchSessionView,
@@ -146,9 +145,9 @@ describe("Kontor filters affordance", () => {
     expect(element.props.accessibilityState).toEqual({ expanded: false });
     expect(element.props.accessibilityLabel).toBe("Filters and view");
     expect(styleOf(element).minHeight).toBeGreaterThanOrEqual(
-      FILTERS_TOUCH_TARGET,
+      CONTROL_HEIGHT,
     );
-    expect(styleOf(element).minWidth).toBeGreaterThanOrEqual(FILTERS_TOUCH_TARGET);
+    expect(styleOf(element).minWidth).toBeGreaterThanOrEqual(CONTROL_HEIGHT);
     expect(collectText(element)).toContain("Filters");
     // ASMA-8851-D4: the disclosure chevron is the shared, centre-aligned icon glyph.
     const chevrons = findAll(element, (node) => (node as { type?: unknown }).type === DisclosureChevron);
@@ -192,9 +191,9 @@ describe("Kontor filters affordance", () => {
     expect(element.props.accessibilityRole).toBe("button");
     expect(element.props.accessibilityLabel).toBe("Clear filters");
     expect(styleOf(element).minHeight).toBeGreaterThanOrEqual(
-      FILTERS_TOUCH_TARGET,
+      CONTROL_HEIGHT,
     );
-    expect(styleOf(element).minWidth).toBeGreaterThanOrEqual(FILTERS_TOUCH_TARGET);
+    expect(styleOf(element).minWidth).toBeGreaterThanOrEqual(CONTROL_HEIGHT);
     expect(collectText(element)).toContain("Clear filters");
   });
 
@@ -228,7 +227,7 @@ describe("Kontor filters affordance", () => {
     expect(opened).toEqual(["search", "filters"]);
   });
 
-  it("gives both slim actions a 44x44 usable target", () => {
+  it("gives both slim actions the 40x40 control size", () => {
     const search = SlimActionButton({
       testID: "sessions-slim-search",
       label: "Search",
@@ -250,10 +249,10 @@ describe("Kontor filters affordance", () => {
     for (const element of [search, filters]) {
       expect(element.props.accessibilityRole).toBe("button");
       expect(styleOf(element).minHeight).toBeGreaterThanOrEqual(
-        FILTERS_TOUCH_TARGET,
+        CONTROL_HEIGHT,
       );
       expect(styleOf(element).minWidth).toBeGreaterThanOrEqual(
-        FILTERS_TOUCH_TARGET,
+        CONTROL_HEIGHT,
       );
     }
     expect(collectText(filters)).toContain("1");

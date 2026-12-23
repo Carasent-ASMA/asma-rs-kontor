@@ -111,7 +111,7 @@ function Snapshot({ hostId, colors, session, open, toggle, retry }: Props & { se
       <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 5 }}>
         <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 152 }}>
           <Text style={{ fontSize: 15, fontWeight: "600", color: colors.foreground }}>{title}</Text>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{subtitle}</Text>
+          <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>{subtitle}</Text>
         </View>
         <Text style={{ fontSize: 13, fontWeight: "500", flexShrink: 1, color: colors.foreground }}>{note}</Text>
       </View>
@@ -168,8 +168,8 @@ function Account({ row, colors, now, observedAt }: QuotaProps & { row: CapacityR
       style={({ pressed }) => ({ ...line, ...pressFeedback(colors, pressed), minHeight: 48, paddingVertical: 5 })}>
       <View style={nameCell}>
         <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>{row.label.split(" · ")[0]}</Text>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{row.label.split(" · ")[1]}</Text>
-        {status ? <Text style={{ color: highlight ? readableInk(colors.statusWarning, colors, 4.5) : colors.foregroundMuted, fontSize: 12 }}>{status}</Text> : null}
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{row.label.split(" · ")[1]}</Text>
+        {status ? <Text style={{ color: highlight ? readableInk(colors.statusWarning, colors, 4.5) : colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{status}</Text> : null}
       </View>
       {balance && windows.every(n => n == null) ? <View style={{ flex: 2, minWidth: 0 }}>
         <Copy colors={colors}>{age === "Recent" ? (balance.unit === "usd" ? money(balance.remaining) : compactCount(balance.remaining) + " " + balance.unit) + " left" : "Unknown"}</Copy>
@@ -251,7 +251,7 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
   const reportRows = reportsForDisplay.map((row, i) => <Account key={native[i]!.label} row={row} colors={colors} now={now} />);
   const note = summary(reports, now);
   const heading = { color: colors.foreground, fontWeight: "600", fontSize: 15 } as const;
-  const legend = { fontSize: 12, color: colors.foregroundMuted, textAlign: "right" } as const;
+  const legend = { fontSize: 12, lineHeight: 16, color: colors.foregroundMuted, textAlign: "right" } as const;
   return <View testID="ai-capacity" style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surface1, paddingHorizontal: 10, gap: 4 }}>
     <View style={line}>
       <Pressable accessibilityRole="button" accessibilityLabel={"AI capacity · Host-wide · " + note} accessibilityState={{ expanded: open }}
@@ -259,7 +259,7 @@ function Dashboard({ hostId, colors, initialOpen, directory = [], onOpen }: Prop
         <Icon name="Gauge" size={18} color={colors.foreground} />
         <View style={valueCell}>
           <Text style={heading}>AI capacity</Text>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>Host · {note}</Text>
+          <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>Host · {note}</Text>
         </View>
         <DisclosureChevron open={open} colors={colors} />
       </Pressable>

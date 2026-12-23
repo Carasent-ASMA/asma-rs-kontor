@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("react-native", () => ({ Platform: { OS: "web" }, View: "View", Text: "Text", Pressable: "Pressable", ScrollView: "ScrollView" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => () => Promise.resolve({}) }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", TextInput: "TextInput" }));
-vi.mock("../client/page-controls", () => ({ Action: "Action", NO_PRESS_DELAY: {}, pressFeedback: () => ({}), spaceActivates: () => ({}), COARSE_POINTER: false }));
+vi.mock("../client/page-controls", () => ({ Action: "Action", CONTROL_HEIGHT: 40, NO_PRESS_DELAY: {}, pressFeedback: () => ({}), spaceActivates: () => ({}), COARSE_POINTER: false }));
 vi.mock("../client/operation-sheet", () => ({ SheetFooter: "SheetFooter" }));
 vi.mock("../client/vendor-mark", () => ({ VendorMark: "VendorMark", vendorName: (value: string) => value, vendorShortName: (value: string) => value }));
 vi.mock("../client/search-picker", () => ({ SearchPicker: "SearchPicker" }));

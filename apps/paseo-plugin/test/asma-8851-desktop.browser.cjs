@@ -18,7 +18,7 @@ assert.ok(preview.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].in
 const origin = preview.origin;
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 fs.mkdirSync(output, { recursive: true });
-const HOVER_DELAY_MS = 650;
+const HOVER_DELAY_MS = 1000;
 // D1 moves the displayed-state paragraph from group help to the Legend; read it from the client source.
 const DISPLAYED_STATE_HELP = fs.readFileSync(path.join(__dirname, '../client/organization-row.tsx'), 'utf8').match(/DISPLAYED_STATE_HELP = "([^"]+)"/)?.[1];
 assert.ok(DISPLAYED_STATE_HELP, 'DISPLAYED_STATE_HELP extracted from the client source');
@@ -270,7 +270,8 @@ async function d2d3(context) {
   }
   d3.picks['out-of-set: Favorites from the grid'].pass &&= d3.picks['out-of-set: Favorites from the grid'].lastTile === 'favorites';
   d3.control = px(control);
-  d3.pass = d3.gridPx.strip > d3.compactPx.strip && Object.values(d3.picks).every((entry) => entry.pass);
+  // All filters opens as a popover over the list, so it never changes the strip's width.
+  d3.pass = d3.gridPx.strip === d3.compactUnfocusedPx.strip && Object.values(d3.picks).every((entry) => entry.pass);
   return { D2: d2, D3: d3 };
 }
 

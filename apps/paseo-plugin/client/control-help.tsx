@@ -3,13 +3,13 @@ import { BackHandler, Platform, ScrollView, Text, View, type GestureResponderEve
 import type { PluginTheme } from "@getpaseo/plugin";
 import { anchoredPanelOpen, menuFrame, type MenuFrame, type MenuSize } from "./anchored-menu";
 
-/** ASMA-8851-D1: a row's pointer hover opens its help only after this delay, so sweeping a list opens nothing. */
-export const HELP_HOVER_DELAY_MS = 650;
+/** Pointer hover opens any help only after this delay, so sweeping controls or a list opens nothing. Keyboard focus and holds open at once. */
+export const HELP_HOVER_DELAY_MS = 1000;
 
 type Anchor = RefObject<View | null>;
-/** `row`: list-row help, at most two lines, clear of the row and its neighbours, never under the pointer, opened late by hover. */
+/** `row`: list-row help, at most two lines, clear of the row and its neighbours, never under the pointer. */
 type Help = { anchor: Anchor; text: string; focused: boolean; held?: boolean; row?: boolean };
-type Controller = { id: string; show(anchor: Anchor, text: string, focused?: boolean, held?: boolean, row?: boolean): void; refresh(anchor: Anchor, text: string): void; fit(help: Help, size: MenuSize): void; press(touch: boolean, target?: unknown): void; leave(anchor: Anchor, blur?: boolean): void; forget(anchor: Anchor): void; enter(help: Help): void; exit(help: Help): void; dismiss(): void; subscribe(anchor: Anchor, listener: (open: boolean, held: boolean) => void): () => void };
+type Controller = { id: string; /** The last input was the keyboard. */ keyboard(): boolean; show(anchor: Anchor, text: string, focused?: boolean, held?: boolean, row?: boolean): void; refresh(anchor: Anchor, text: string): void; fit(help: Help, size: MenuSize): void; press(touch: boolean, target?: unknown): void; leave(anchor: Anchor, blur?: boolean): void; forget(anchor: Anchor): void; enter(help: Help): void; exit(help: Help): void; dismiss(): void; subscribe(anchor: Anchor, listener: (open: boolean, held: boolean) => void): () => void };
 const HelpContext = createContext<Controller | null>(null);
 type KeyEvent = { key?: string; pointerType?: string; clientX?: number; clientY?: number; target?: unknown; preventDefault(): void; stopPropagation(): void; stopImmediatePropagation?(): void };
 type EventTarget = { addEventListener(type: string, listener: (event: KeyEvent) => void, capture?: boolean): void; removeEventListener(type: string, listener: (event: KeyEvent) => void, capture?: boolean): void };
@@ -69,6 +69,7 @@ export function ControlHelpProvider({ children, colors }: { children: ReactNode;
     };
     return {
       id: helpId, dismiss, leave,
+      keyboard: () => input.current === "keyboard",
       enter(help) {
         if (current.current?.anchor !== help.anchor || current.current.text !== help.text) return;
         overPanel.current = help; cancel();
@@ -83,7 +84,7 @@ export function ControlHelpProvider({ children, colors }: { children: ReactNode;
         if (!text || (!held && (input.current === "touch" || (focused && input.current === "pointer") || (!focused && pressedAt.current) || (current.current?.focused && !focused)))) return;
         cancel(); cancelOpen();
         const next = { anchor, text, focused, held, row };
-        if (!row || focused || held || Platform.OS !== "web" || current.current?.anchor === anchor) { place(next); return; }
+        if (focused || held || current.current?.anchor === anchor) { place(next); return; }
         if (current.current) dismiss();
         pending.current = { help: next, timer: setTimeout(() => { const value = pending.current?.help; pending.current = null; if (value) place(value); }, HELP_HOVER_DELAY_MS) };
       },
@@ -130,7 +131,7 @@ export function ControlHelpProvider({ children, colors }: { children: ReactNode;
     const key = (event: KeyEvent) => {
       if (event.key && !["Shift", "Control", "Alt", "Meta"].includes(event.key)) input.current = "keyboard";
       if (event.key !== "Escape") return;
-      // Escape also drops a row hover still waiting to open.
+      // Escape also drops a hover still waiting to open.
       if (!current.current) { controller.dismiss(); return; }
       controller.dismiss();
       // A menu/dialog keeps its existing one-press Escape and focus return.
@@ -175,7 +176,7 @@ export function ControlHelpProvider({ children, colors }: { children: ReactNode;
           onLayout={({ nativeEvent }) => controller.fit(help, nativeEvent.layout)}
           style={{ position: "absolute", left: frame.left, maxWidth: frame.width, opacity: fitted.current?.text === help.text ? 1 : 0, ...(frame.bottom === null ? { top: frame.top ?? 0 } : { bottom: frame.bottom }), maxHeight: frame.maxHeight,
             padding: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 7, backgroundColor: colors.surface2, elevation: 12, shadowColor: "#000", shadowOpacity: 0.25, shadowRadius: 8 }}>
-          <ScrollView style={{ flexShrink: 1 }}><Text selectable numberOfLines={help.row ? 2 : undefined} style={{ color: colors.foreground, fontSize: 12, lineHeight: 18 }}>{help.text}</Text></ScrollView>
+          <ScrollView style={{ flexShrink: 1 }}><Text selectable numberOfLines={help.row ? 2 : undefined} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{help.text}</Text></ScrollView>
         </View>
       </View> : null}
     </View>
@@ -213,7 +214,8 @@ export function useControlHelp(text: string, forwarded?: Ref<View>, { row = fals
         // anchor refreshes; no row effects, polling, or dismissed-help reopening.
         if (node) controller?.refresh(anchor, text);
       },
-      onHoverIn: () => controller?.show(anchor, text, focused.current, false, row),
+      // A click leaves focus on its control; hovering that control again is still a hover, not keyboard focus.
+      onHoverIn: () => controller?.show(anchor, text, focused.current && controller.keyboard(), false, row),
       onHoverOut: () => controller?.leave(anchor),
       onFocus: () => { focused.current = true; controller?.show(anchor, text, true, false, row); },
       onBlur: () => { focused.current = false; controller?.leave(anchor, true); },

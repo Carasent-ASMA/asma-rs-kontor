@@ -6,7 +6,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { applyTakeover, checkTakeover, reviewTakeover, type TakeoverOutcome, type TakeoverReview } from "../shared/session-lifecycle";
 import type { PickedModel } from "./model-picker";
 import { OperationSheet, SheetFooter } from "./operation-sheet";
-import type { Colors } from "./page-controls";
+import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import type { DirectoryEntry } from "./session-directory";
 import { readableInk } from "./session-status-ink";
 import { modelAlias } from "./session-usage";
@@ -231,9 +231,9 @@ const ICONS: Record<SeatState, [string, "statusSuccess" | "statusWarning" | "sta
  * needs its own step says so with its button: Check, Finish, or Decline and Confirm under the limits it lists.
  */
 export function TakeoverResults({ run, colors, onClose, onRetry, onSeat, onProfile, onDecline }: { onProfile?: (id: string, key: string) => void; run: TakeoverRun; colors: Colors; onClose: () => void; onRetry: () => void; onSeat: (id: string) => void; onDecline: (id: string) => void }) {
-  const remaining = run.seats.filter(retryable).length, muted = { color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 } as const;
+  const remaining = run.seats.filter(retryable).length, muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 } as const;
   const button = (testID: string, label: string, spoken: string, onPress: () => void) => <Pressable key={testID} testID={testID} accessibilityRole="button" accessibilityLabel={spoken} disabled={run.running}
-    aria-disabled={run.running || undefined} accessibilityState={{ disabled: run.running }} onPress={onPress} style={{ minHeight: 44, justifyContent: "center", opacity: run.running ? 0.5 : 1 }}>
+    aria-disabled={run.running || undefined} accessibilityState={{ disabled: run.running }} onPress={onPress} style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", opacity: run.running ? 0.5 : 1 }}>
     <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 13, fontWeight: "600" }}>{label}</Text>
   </Pressable>;
   return <OperationSheet testID="takeover-results" title="Takeover results" colors={colors} onClose={onClose}
@@ -250,9 +250,9 @@ export function TakeoverResults({ run, colors, onClose, onRetry, onSeat, onProfi
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <View style={{ flexDirection: "row", gap: 6 }}>
               <Text numberOfLines={1} style={{ flex: 1, color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{seat.title}</Text>
-              {seat.model ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{seat.model}</Text> : null}
+              {seat.model ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{seat.model}</Text> : null}
             </View>
-            <Text style={{ color: colors.foreground, fontSize: 12 }}>{seat.line}</Text>
+            <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{seat.line}</Text>
             {/* The whole reason, wrapped: why the original was kept and why Retry leaves the seat out are read here, not only spoken. */}
             {seat.detail ? <Text style={muted}>{seat.detail}</Text> : null}
             {onProfile && seat.profiles?.map(p => button(`profile-${seat.id}-${p.bindingKey}`, `Review ${p.chain} · ${p.bindingKey}`, `Review ${p.chain} for ${seat.title}`, () => onProfile(seat.id, p.bindingKey)))}

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "re
 import { Platform, Pressable, Text, View } from "react-native";
 import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/react-native";
 import { ARCHIVE_BATCH_LIMIT, archiveSummary, unresolvedArchive, type LifecycleRow } from "../shared/session-lifecycle";
-import { Action, COARSE_POINTER, Disclosure, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, Disclosure, type Colors } from "./page-controls";
 import { AnchoredMenu, type MenuSize } from "./anchored-menu";
 import type { useSessionLifecycle } from "./use-session-lifecycle";
 import { RECOVERY_STATES, recoveryState } from "./archive-feedback";
@@ -108,7 +108,7 @@ export function ArchiveRowFeedback({ row, colors }: { row: LifecycleRow | undefi
   if (!archiveFeedbackShown(row)) return null;
   return <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
     <Icon name="CircleAlert" size={12} color={colors.statusWarning} />
-    <Text numberOfLines={2} style={{ flexShrink: 1, color: colors.statusWarning, fontSize: 12, lineHeight: 17 }}>{row.outcome === "blocked" ? `Archive blocked · ${archiveIssue(row).text}` : archiveIssue(row).text}</Text>
+    <Text numberOfLines={2} style={{ flexShrink: 1, color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{row.outcome === "blocked" ? `Archive blocked · ${archiveIssue(row).text}` : archiveIssue(row).text}</Text>
   </View>;
 }
 
@@ -122,8 +122,8 @@ export function BulkArchiveToolbar({ selection, lifecycle, colors, maxHeight, an
   return <ScrollView testID="sessions-bulk-archive" style={{ flexGrow: 0, flexShrink: 0, maxHeight }} contentContainerStyle={{ gap: 4 }} keyboardShouldPersistTaps="handled">
     {running && batch ? <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}><Action colors={colors} label="Stop before next session" onPress={lifecycle.stop} /></View> : null}
     {batch ? <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-      {running ? <Text style={{ color: colors.foreground, fontSize: 12 }}>{`Archiving ${progress(review?.rows ?? [])}`}</Text> : null}
-      {announce ? <Text testID="sessions-bulk-status" role="status" accessibilityLiveRegion="polite" style={{ flexShrink: 1, color: colors.foreground, fontSize: 12 }}>{batch.announcement}</Text> : null}
+      {running ? <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{`Archiving ${progress(review?.rows ?? [])}`}</Text> : null}
+      {announce ? <Text testID="sessions-bulk-status" role="status" accessibilityLiveRegion="polite" style={{ flexShrink: 1, color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{batch.announcement}</Text> : null}
       {announce && blocked.length ? <Action small colors={colors} label="Deselect blocked" accessibilityLabel={`Deselect ${plural(blocked.length, "blocked session")}`} onPress={() => selection.remove(blocked)} /> : null}
       {announce && !running ? <Action small colors={colors} label="Dismiss" accessibilityLabel="Dismiss archive results" onPress={lifecycle.clear} /> : null}
     </View> : null}
@@ -151,7 +151,7 @@ export function BulkArchiveDialog({ lifecycle, root, anchor, rootSize, colors, c
   const closeButton = useRef<View | null>(null), closed = useRef(false), { review, busy, running, batch } = lifecycle;
   const [details, setDetails] = useState<string | null>(null), [stopping, setStopping] = useState(false);
   useEffect(() => { const timer = setTimeout(() => (closeButton.current as View & { focus?: () => void } | null)?.focus?.(), 0); return () => clearTimeout(timer); }, []);
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 };
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 };
   // Review again replaces the review's rows, so the sessions earlier batches archived are kept here for the caller.
   const archived = useRef(new Set<string>());
   for (const row of review?.rows ?? []) if (row.outcome === "archived" || row.outcome === "already_archived" || row.outcome === "absent") archived.current.add(row.id);
@@ -180,7 +180,7 @@ export function BulkArchiveDialog({ lifecycle, root, anchor, rootSize, colors, c
           {note ? <Text style={muted}>{note}</Text> : null}
         </View>
         <Pressable accessibilityRole="button" accessibilityLabel={`Details for ${row.title}`} accessibilityState={{ expanded: open }} aria-expanded={open} onPress={() => setDetails(open ? null : row.id)}
-          style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 8, borderWidth: 2, borderColor: focused ? colors.foreground : "transparent" })}>
+          style={({ focused }: { pressed: boolean; focused?: boolean }) => ({ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", borderRadius: 8, borderWidth: 2, borderColor: focused ? colors.foreground : "transparent" })}>
           <Icon name="Info" size={16} color={colors.foregroundMuted} />
         </Pressable>
       </View>
@@ -223,7 +223,7 @@ export function BulkArchiveDialog({ lifecycle, root, anchor, rootSize, colors, c
           return <View key={section} style={{ gap: 6 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               {warn ? <Icon name="CircleAlert" size={14} color={colors.statusWarning} /> : null}
-              <Text accessibilityRole="header" style={{ color: warn ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{heading}</Text>
+              <Text accessibilityRole="header" style={{ color: warn ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{heading}</Text>
             </View>
             {list(entries)}
           </View>;
@@ -240,7 +240,7 @@ export function BulkArchiveDialog({ lifecycle, root, anchor, rootSize, colors, c
           </View>
         </Disclosure>
       </> : null}
-      {lifecycle.error ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12 }}>{lifecycle.error}</Text> : null}
+      {lifecycle.error ? <Text accessibilityRole="alert" style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{lifecycle.error}</Text> : null}
     </ScrollView>
     {review && !reading ? <View style={{ paddingHorizontal: 7 }}>
       {running ? <SheetFooter colors={colors} secondary={{ testID: "bulk-archive-stop", label: "Stop before next session", onPress: () => { setStopping(true); lifecycle.stop(); } }} />

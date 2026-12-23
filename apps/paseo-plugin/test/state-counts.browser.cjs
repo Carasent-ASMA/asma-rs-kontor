@@ -9,6 +9,11 @@ assert.ok(origin && output);
 fs.mkdirSync(output, { recursive: true });
 const report = { cases: [], nativeDeviceAndScreenReaderAcceptance: 'unverified' };
 const baseline = process.env.BASELINE_BOUNDS ? JSON.parse(fs.readFileSync(process.env.BASELINE_BOUNDS, 'utf8')) : null;
+// Tree view is one toggle: off is the plain list, on is the tree.
+async function treeView(page, on) {
+  const toggle = page.getByTestId('sessions-tree-view');
+  if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
+}
 async function back(page) {
   await page.getByRole('button', { name: 'Back to sessions, keep filter choices', exact: true }).click();
   await page.waitForFunction(() => document.activeElement?.dataset.testid === 'sessions-mobile-filters-trigger');
@@ -20,7 +25,7 @@ async function check(browser, width, height, theme, source = 'live', fontScale =
   page.on('pageerror', error => errors.push(error.message));
   try {
     await page.goto(`${origin}/?layout=${width < 600 ? 'compact' : 'wide'}&scenario=ratios&source=${source}&theme=${theme}&fontScale=${fontScale}`);
-    await page.getByTestId('sessions-layout-flat').waitFor();
+    await page.getByTestId('sessions-tree-view').waitFor();
     const compact = width < 600;
     // Sessions lands on Last visited; Current sits under More, on the Filters page or in the advanced states. Once chosen
     // on a phone the Filters trigger shows it and its count; the nine-state strip gains no button.
@@ -91,7 +96,7 @@ async function check(browser, width, height, theme, source = 'live', fontScale =
     }
     await page.screenshot({ path: path.join(output, `${name}.png`) });
     if (fontScale === 1 && source === 'live') {
-      await page.getByTestId('sessions-layout-flat').click();
+      await treeView(page, false);
       assert.match(await selected().getAttribute('aria-label'), /120 of 240 sessions/);
       if (compact) {
         // More explains the nine-state strip alone, Last visited first; the advanced states stay on the Filters page.
@@ -129,7 +134,7 @@ async function attention(browser, width, theme, shown) {
   page.on('pageerror', error => errors.push(error.message));
   try {
     await page.goto(`${origin}/?layout=compact&scenario=ratios&source=live&theme=${theme}&fontScale=2`);
-    await page.getByTestId('sessions-layout-flat').waitFor();
+    await page.getByTestId('sessions-tree-view').waitFor();
     await page.getByTestId('sessions-mobile-quick-chooser-trigger').click();
     await page.getByTestId('sessions-choose-attention').click();
     await page.getByTestId('sessions-mobile-quick-chooser').waitFor({ state: 'detached' });

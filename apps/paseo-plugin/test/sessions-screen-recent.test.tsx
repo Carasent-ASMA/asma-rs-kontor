@@ -101,11 +101,14 @@ describe("Recent in Sessions", () => {
   it("lands on Recent and lists every kept visit in open order, whatever its state, in one list that keeps the saved layout", () => {
     const order = ["s-3", "missing", "delta-error", ...Array.from({ length: 12 }, (_, index) => `s-${index}`).filter((id) => id !== "s-3"), "alpha-archived"];
     [...order].reverse().forEach((id, index) => recordVisit("host-a", id, 1_000 + index));
+    patchSessionView("host-a", { layout: "grouped" });
     mount();
     expect(readSessionView("host-a").status).toBe("recent");
     expect(listedIds()).toEqual(order.filter((id) => id !== "missing" && id !== "alpha-archived"));
     const layout = all().find((element) => element.type === SessionLayoutControl)!;
-    expect(layout.props.disabled).toMatch(/^Recent lists sessions in the order you opened them/);
+    // Recent never shows the tree, so its toggle is off here while the saved choice stays.
+    expect(layout.props.value).toBe("flat"); expect(readSessionView("host-a").layout).toBe("grouped");
+    expect(layout.props.disabled).toBe("Tree view is not available in Recent, which is always one list.");
     expect(textOf(byTestID("sessions-recent-account")[0])).toBe("Recent keeps the last 500 sessions opened from Kontor or shown in the focused pane while Kontor's sidebar is visible, on this host and device, with no age limit: 15 kept · 13 shown · 1 hidden by search, scope or filters · 1 not found in this host's current list. Other devices are not included.");
     harness.unmount(); patchSessionView("host-a", { sort: "title" }); mount();
     expect(textOf(byTestID("sessions-applied-filters")[0])).toContain("not open order");

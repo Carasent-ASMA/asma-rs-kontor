@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions, type LayoutChangeEvent, type ViewProps } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/react-native";
-import { Action, NO_PRESS_DELAY, pressFeedback, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, NO_PRESS_DELAY, pressFeedback, type Colors } from "./page-controls";
+import { selectedBorder } from "./session-status-ink";
 
 export type PickerRow = { id: string; title: string; detail: string; icon?: string; problem?: string | null; action?: ReactNode };
 
@@ -106,11 +107,11 @@ export function SearchPicker({ name, label, placeholder, query, onQuery, onSearc
       <TextInput ref={searchRef} testID={`${name}-search`} accessibilityLabel={label} accessibilityRole="combobox" aria-expanded aria-controls={listId} aria-autocomplete="list"
         autoFocus placeholder={placeholder} value={query} onChangeText={onQuery} maxLength={200} returnKeyType="search"
         onSubmitEditing={() => { const highlighted = available.find((row) => row.id === activeRef.current); if (highlighted) choose(highlighted.id); else onSearch?.(); }}
-        placeholderTextColor={colors.foregroundMuted} style={{ minWidth: 0, flex: 1, color: colors.foreground, fontSize: 13, minHeight: 44, paddingHorizontal: 9, borderWidth: 1, borderRadius: 6, borderColor: colors.border }} />
+        placeholderTextColor={colors.foregroundMuted} style={{ minWidth: 0, flex: 1, color: colors.foreground, fontSize: 13, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: 1, borderRadius: 6, borderColor: colors.border }} />
       <Action label="Clear" accessibilityLabel={`Clear ${label.toLowerCase()} search`} colors={colors} disabled={!query} onPress={() => onQuery("")} />
     </View>
     {filters ? <View onLayout={measure("filters")}>{filters}</View> : null}
-    <Text onLayout={measure("message")} accessibilityLiveRegion="polite" aria-live="polite" style={{ color: error ? colors.statusWarning : colors.foregroundMuted, fontSize: 12 }}>{busy ? "Searching…" : error ?? message}</Text>
+    <Text onLayout={measure("message")} accessibilityLiveRegion="polite" aria-live="polite" style={{ color: error ? colors.statusWarning : colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{busy ? "Searching…" : error ?? message}</Text>
     <ScrollView ref={scroll} testID={`${name}-scroll`} keyboardShouldPersistTaps="handled" style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ gap: 2 }}>
       {/* RN 0.81's Role type omits the standard web listbox role. Native uses a single-choice group. */}
       <View nativeID={listId} role={Platform.OS === "web" ? "listbox" as ViewProps["role"] : "radiogroup"} accessibilityLabel={`${label} results`} aria-busy={busy}>
@@ -118,13 +119,13 @@ export function SearchPicker({ name, label, placeholder, query, onQuery, onSearc
           <Pressable {...(Platform.OS === "web" ? { id: optionId(row.id) } : {})} nativeID={optionId(row.id)} testID={`${name}-row-${row.id}`} role="option" accessibilityLabel={`${row.title}, ${row.detail}${row.problem ? `. ${row.problem}` : ""}`}
             accessibilityState={{ selected: active ? active === row.id : selected === row.id, disabled: busy || !!error || !!row.problem }} aria-selected={active ? active === row.id : selected === row.id}
             aria-disabled={busy || !!error || !!row.problem} disabled={busy || !!error || !!row.problem} {...(Platform.OS === "web" ? { tabIndex: -1 } : {})} {...NO_PRESS_DELAY}
-            onPress={() => choose(row.id)} style={({ pressed }) => ({ minHeight: 44, padding: 9, borderRadius: 6, borderWidth: 1, borderColor: selected === row.id || active === row.id ? colors.accent : colors.border, ...pressFeedback(colors, pressed, selected === row.id || active === row.id, !!row.problem) })}>
+            onPress={() => choose(row.id)} style={({ pressed }) => { const on = selected === row.id || active === row.id, borderWidth = on ? selectedBorder(colors) : 1; return { minHeight: 44, padding: 10 - borderWidth, borderRadius: 6, borderWidth, borderColor: on ? colors.accent : colors.border, ...pressFeedback(colors, pressed, on, !!row.problem) }; }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               {row.icon ? <Icon name={row.icon} size={16} color={colors.foregroundMuted} /> : null}
               <Text numberOfLines={2} style={{ flex: 1, color: colors.foreground, fontSize: 13, lineHeight: 18 }}>{selected === row.id ? "✓ " : ""}{row.title}</Text>
             </View>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{row.detail}</Text>
-            {row.problem ? <Text style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 17 }}>{row.problem}</Text> : null}
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{row.detail}</Text>
+            {row.problem ? <Text style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{row.problem}</Text> : null}
           </Pressable>
           {row.action}
         </View>)}

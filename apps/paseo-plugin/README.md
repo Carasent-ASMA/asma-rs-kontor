@@ -1029,7 +1029,7 @@ reconcile any late workspace with the operator before trying another start.
   state icon, model and last-update time. Archived membership and actionable
   warnings stay visible. Routine retirement/availability explanations, exact
   model IDs and token reports remain in Details. The existing In tree action
-  uses a 44 pt icon target on compact layouts; opening and archive controls keep
+  is a 40 px icon button; opening and archive controls keep
   their separate targets and exact-session behavior. Wide rows keep their layout
   and, like compact ones, add only one retirement line for a conflict or a
   needed review.
@@ -1044,9 +1044,9 @@ reconcile any late workspace with the operator before trying another start.
   state and attention filter independently; attention includes **Needs input**
   permission waits. The advanced area shows an active-filter count and a clear
   action. On compact layouts the Filters button has a visible down/up chevron,
-  an active-count badge and a 44x44 pt target; Clear filters is a separate
-  44 pt control in the work line at the top of the list. The compact header has
-  no summary row: one count row beside **Grouped / Flat** says the matching
+  an active-count badge and a 40 px height; Clear filters is a separate
+  40 px control in the work line at the top of the list. The compact header has
+  no summary row: one count row beside **Tree view** says the matching
   count the Filters header says, followed only by what no visible control says
   (the context, search, Task, Archived history, Group and sort).
 - **Open the existing session.** Each row shows its native agent ID and opens
@@ -1168,6 +1168,8 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   errors are never counted blocked or reported as a verified zero; the switcher
   never probes providers and opens that state in Kontor, which reads the
   evidence. Choosing any other state filters the list here; search narrows it.
+  The chosen state's name stands under the state tiles, above the search. The
+  sidebar's header shows the project and New chat, not the open session's name.
   **Last visited** keeps its own order: the first 8 visits, or at most 20 of
   its matches with a search, never sessions this device has not opened.
   **Last activity**
@@ -1184,11 +1186,21 @@ For an ordinary project shortcut, see the [workspace rules](#sessions-navigator)
   shows the host total before search. Opening Filter reads the difference
   between two first-page totals, with and without archived sessions. It shows
   **…** while reading and **—** if unavailable. Selecting it keeps the saved project and search.
-- **Layout.** ListTree (grouped) and List (flat) sit beside the search and use
-  the saved Sessions layout; the tree is Kontor's own organization tree with its
-  groups opened. **Last visited** and **Last activity** are always one list and
-  leave the saved layout unchanged.
-- **Rows.** Each session is one dense row: state on the left, title and opened
+- **Tree view.** Sessions show as one plain list. One **Tree view** toggle
+  (ListTree) beside the search shows Kontor's own organization tree with its
+  groups opened; a second press returns to the plain list. It uses the saved
+  Sessions layout. **Last visited** and **Last activity** are always one list:
+  the toggle is off and disabled there, a press or tap on it says why, and the
+  saved choice is unchanged.
+- **All filters.** **Filter** opens every state, **Open in Sessions** and
+  **Archived sessions** in a popover over the list, which does not move. A choice,
+  Escape or a press outside closes it. **Filter** and **Kontor** look the same
+  open, closed and pressed.
+- **Rows.** The open session has a 2px primary bar over its left edge, a fill and
+  a semibold title. The bar takes no room, so marking a row never moves its
+  content. Rows have square corners. The leading state icon is part of the row: a
+  press anywhere opens the session, holding the row starts selection, and the mouse
+  shows the state and times as help. Each session is one dense row: state on the left, title and opened
   age, then origin (role, scope, desk, workspace, metadata age), then the
   model's vendor mark, alias and effort with qualified usage. Exact-thread
   Codex CLI 0.160.0 or newer 0.x snapshots read **reported ↓ … ↑ …**; Details
@@ -1301,8 +1313,8 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   empty or was just cleared: the empty list says so and offers **Show Current**
   and **Show All**, never falling back on its own. A state chosen in the app
   session is kept. Recent lists every kept visit that search, scope and
-  filters leave, in open order, as one list; the saved Grouped/Flat choice stays
-  checked but disabled, and its help says why. An explicit sort reorders it and
+  filters leave, in open order, as one list; **Tree view** is
+  off and disabled there, its help says why, and the saved choice is unchanged. An explicit sort reorders it and
   the applied filters add "not open order". Below the list Recent states what
   it keeps, how many are shown, hidden by search, scope or filters, or not found
   in this host's current list, and where it is remembered.
@@ -1734,21 +1746,25 @@ project, epic, exact source identity and revision. Organization placement uses
 explicit display mapping, then desk, then workstream. Back retains the previous query, position and session
 filters; the native **← Kontor** control returns to the last host-local view.
 
-Sessions has separate **Layout**, **Group by** and **Sort by** choices. **Flat**
-lists the complete filtered set. **Grouped** offers **Desks & workstreams**,
+Sessions has separate **Tree view**, **Group by** and **Sort by** choices. By
+default a plain list shows the complete filtered set. **Tree view** offers **Desks & workstreams**,
 **Desks & workspaces** and **Role**; switching back restores the last grouping.
-The icon-only **Grouped / Flat** choices stay above the scrolling list on mobile
+The icon-only **Tree view** toggle stays above the scrolling list on mobile
 and desktop, alongside one explicitly labelled matching-session count (below
 it on compact screens). The same row includes the separate Select action and
-notice icon/count. All have at least 44 pt targets. The selected layout has a
-check mark, fill and thin border. A deliberate long press opens the action title
+notice icon/count. All are 40 px high. While on, the toggle has a
+primary border (2px in the light theme, 1px in the dark one), primary icon and fill. Active filters look this way too, with
+a primary label and no check mark. Buttons that open something keep their normal
+look while open, and a click leaves no focus ring. The dark green theme uses a
+brighter green for all three; any other primary that is too dark or light to read
+takes its nearest readable shade. A deliberate long press opens the action title
 and explanation without activating it; hover and keyboard focus show the same
-help. Escape, outside touch, scroll or cancellation dismisses it. Pressable owns
+help. All Kontor hover help opens after the pointer rests for 1000 ms; keyboard
+focus opens it at once. Escape, outside touch, scroll or cancellation dismisses it. Pressable owns
 the gesture recognizer; no gesture timer is added. In short compact windows,
 that row scrolls at the top of the list so session rows retain usable space.
-Their checked state, keyboard focus outline and hover/focus help make the choice
-visible. Use Tab to reach the
-selected segment, arrows to switch and Space or Enter to select. Layout is
+Its pressed state, keyboard focus outline and hover/focus help make the choice
+visible. Use Tab to reach it and Space or Enter to turn it on or off. The choice is
 remembered through the existing host view and saved organization preferences;
 **Group by** and **Sort by** remain in Filters & view.
 On mobile, the fixed Filters & view header shows how many sessions match every
@@ -1756,15 +1772,15 @@ active filter, beside the heading, while its controls scroll. The number is the
 final matching session set, so layout, grouping, sort and collapsed groups never
 change it. Inventory totals sit below the filters with their host context and
 archive membership. Workspace/folder group totals are labelled as groups, since
-working directories without native workspaces also form groups; Grouped can
+working directories without native workspaces also form groups; the tree can
 retain empty native workspaces. The matching count is exact only from a ready,
 live and complete read of the chosen Sessions or Archived history; a partial or stale read is marked, and a read in
 progress, a failed first read or an assignment that cannot be evaluated shows
 **…**, **—** or **Not evaluated**, never 0.
 Search, state, task, assignment and association filters apply in both layouts,
-and changing layout or grouping preserves those filters and the sort. Grouped
+and changing layout or grouping preserves those filters and the sort. Tree
 search/state/task matches open their branches temporarily; these disclosures do
-not overwrite saved expansion. Flat rows retain native placement and resolved
+not overwrite saved expansion. Plain list rows retain native placement and resolved
 associations, with Details and Show in tree beside the existing session action.
 Native durable desks use the host's project ID, then its actual workspace
 IDs, then their sessions in both tree views. Every desk session stays in its
@@ -1789,13 +1805,13 @@ The five scope shortcuts pair icons with counts and short captions (All, Review,
 Adam, Tickets, Outside). Their full names and scope explanations appear on hover or
 keyboard focus and in accessible names/hints; touch keeps the captions. Counts
 describe the current project/epic context before search and other filters.
-Each shortcut has a 44 pt target, a pressed state, a focus border and an
+Each shortcut is 40 px high and has a pressed state, a focus border and an
 underlined selected caption. Group rows label the descendant total once, such
 as **85 sessions**, with the leading displayed state below it, **Running 2**.
 A different total before filters is labelled separately; workspace-kind rows
 retain a labelled workspace count even when it equals the session count.
-The session total includes collapsed branches. In normal Grouped view, these
-are only the current search/filter matches. **Show in tree** from Flat results retains surrounding context, so its
+The session total includes collapsed branches. In Tree view, these
+are only the current search/filter matches. **Show in tree** from the plain list retains surrounding context, so its
 total can also include sessions outside the results' search, task or
 explicit state filter. Project, desk, workstream, epic and assignment scopes
 still apply, as does **Current** when selected. **Back to results** restores the
@@ -1898,9 +1914,12 @@ reached from the open More menu, opens as it would from closed. If the
 row's button has left the list by the time the details close, focus goes to
 the list. Details whose session has left close on their own.
 
-On a touch screen, session rows, Details, favorites and the Arrange handle are
-44 pt at any width. A mouse keeps the denser sizes: 40 pt rows, 30 pt Details
-and favorites, and a 28 × 32 pt Arrange handle.
+Every Kontor button, select and single-line field is 40 px high at any width, for
+a finger and a mouse (`CONTROL_HEIGHT` in `client/page-controls.tsx`). It is a
+minimum, so larger text still grows a control. List, menu and option rows keep
+their own heights (a session row is at least 44 px), as do text areas, the phone's
+bottom tabs (48 px) and the items inside Paseo's own bars. `test/control-height.test.ts`
+holds new controls to this.
 
 The Role header keys (`roles/role:<code>`, `roles/no-role`) are new. Disclosure
 and order saved for the former per-placement Role groups (`roles/scope:…/role:…`)
@@ -2354,8 +2373,9 @@ Working as ends an Assigned to me or Unknown assignment **Show in tree**.
 **Clear filters** returns to All work and Any assignment and keeps Working as,
 the sort, layout and grouping; **Reset view** returns to Recent, My work, Any
 assignment, Current order and the saved layout/grouping, keeping Working as. Layout is an
-optional field in the existing version 1 host organization document. Legacy
-Flat grouping reads as Flat with Desks & workstreams remembered; reading it
+optional field in the existing version 1 host organization document. Without it
+sessions show as a plain list, and a saved grouping is kept for Tree view. Legacy
+Flat grouping reads as a plain list with Desks & workstreams remembered; reading it
 does not migrate the stored document. Settings retains its draft/revision
 conflict flow and merges layout independently from grouping.
 
@@ -2400,7 +2420,7 @@ data.
 
 **Sort** in Filters keeps **Current order** by default (state order, the saved
 arrangement and Role order). **Last changed at**, **Created at** and **Title**
-order the entire filtered Flat list, or the sessions within each Grouped group;
+order the entire filtered plain list, or the sessions within each tree group;
 groups keep their identity and order.
 Missing or invalid times sort last, and ties break on session ID. An explicit
 sort ignores the saved session order without rewriting it, and Arrange stays
@@ -2593,7 +2613,7 @@ Evidence checklist:
 - [ ] On compact layouts the full toolbar collapses on deliberate downward
       scroll and reveals on a short reverse scroll or Search/Filters without a
       blank gap or visible row jump.
-- [ ] The Filters button has a chevron, active count, 44x44 pt target and a
+- [ ] The Filters button has a chevron, active count, 40 px height and a
       separate Clear filters control (in the work line on compact).
 - [ ] Missing-session and reconnect cases use controlled/disposable data only.
 - [x] Desktop pass/fail, iPhone pass/fail, tester and timestamp: desktop pass,
@@ -2901,8 +2921,8 @@ archive scope, session count and pages read).
    before the screen reports **Live** again.
 5. The notices at the top (source, navigation, settings and unconfirmed
    archives) form one tray with a **Hide notices** button. Hidden notices leave
-   one status button at the start of the toolbar row (in the count row before **Grouped /
-   Flat** on compact, and where the tray was on compact **Filters**) that names them and shows the tray again. Hiding runs nothing
+   one status button at the start of the toolbar row (in the count row before **Tree
+   view** on compact, and where the tray was on compact **Filters**) that names them and shows the tray again. Hiding runs nothing
    and resolves nothing; any new or changed notice opens the tray again, and so
    does a notice that returns after a completed read reported it gone, while one
    that stays present stays hidden. Hidden source, navigation and settings
@@ -3149,11 +3169,12 @@ placement.
 Sessions cancels pending native row measurements when its screen unmounts, so
 late geometry replies cannot compensate the departed list's scroll position.
 The scroll-anchor regression covers delayed capture and restate replies,
-repeated Flat unmounts and measurement reuse after cleanup. This lifecycle
+repeated plain list unmounts and measurement reuse after cleanup. This lifecycle
 coverage does not establish the cause or resolution of a native app exit;
 physical-device verification remains separate.
-On native devices, disabled and already-selected layout choices keep their
-radio labels and accessibility hints but suppress their tooltip measurement.
+On native devices, a disabled **Tree view** toggle keeps its
+label and accessibility hint but suppresses its tooltip measurement. A tap shows
+the reason in the toggle's own note for 4 seconds, placed from the tap itself.
 This targeted mitigation does not establish a cause or cure for the iPhone exit.
 
 ```bash
@@ -3209,7 +3230,7 @@ settings. `test/sessions-screen-events.test.ts` exercises the actual
 SessionsScreen scroll/layout path for compact collapse and near-bottom reveal
 compensation (including the parent gap and post-reveal range), bottom
 bounce/return, top reveal and saved-settings preservation, and the compact
-count row (the Filters count, no summary row, Clear filters at 44 pt in the work
+count row (the Filters count, no summary row, Clear filters at 40 px in the work
 line). That is code/model
 evidence with analytical geometry, not a native no-jump claim.
 `test/toolbar-visibility.test.ts` covers the single compact scroll/collapse
@@ -3463,13 +3484,12 @@ The action outcome remains visible when its row disappears.
 The Current filter and the Recent default are part of the combined Sessions view.
 
 The **⋯** actions entry for the sessions shown, where Resume stood, shares a
-wrapping row with the mutually exclusive **Grouped** and
-**Flat** layout choices. On compact layouts **Search** comes first in that row,
+wrapping row with the **Tree view**
+toggle. On compact layouts **Search** comes first in that row,
 so the quick filter row keeps its space for states; opened, the search field
 takes a line of its own with Clear or Close. The row uses icons with accessible names and
 long-press, hover and keyboard help;
-all three targets are at least 44 pt. The layout group uses a subtle fill and
-check mark, with no enclosing frame. **⋯ → Select sessions** enters bulk
+every button is 40 px high. **⋯ → Select sessions** enters bulk
 selection on desktop and mobile; a row long press
 also enters selection. Checkboxes draw a 22 px box inside a 44-point target:
 an outlined box when clear and a filled box with a check mark when selected,

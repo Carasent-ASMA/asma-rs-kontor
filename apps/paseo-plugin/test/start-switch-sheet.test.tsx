@@ -1,5 +1,5 @@
 import { SUMMARY_ATTACHMENT_UNAVAILABLE } from "../client/summary-attachments";
-import { isValidElement, type ReactElement, type ReactNode } from "react";
+import { Fragment, isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CreateOptions, CreateOutcome } from "../shared/session-create";
 import type { DirectoryEntry, DirectoryState } from "../client/session-directory";
@@ -102,6 +102,7 @@ const drawn = new WeakMap<object, ReactNode>();
 function elements(value: ReactNode): Element[] {
   if (Array.isArray(value)) return value.flatMap(elements);
   if (!isValidElement<Record<string, unknown>>(value)) return [];
+  if (value.type === Fragment) return elements(value.props.children as ReactNode);
   const type = value.type as string | ((props: object) => ReactNode);
   if (typeof type === "function" && DRAWN.includes(type.name)) {
     if (!drawn.has(value)) drawn.set(value, model.scoped(`${type.name}:${value.key ?? (value.props.entry as DirectoryEntry | undefined)?.id ?? ""}`, () => type(value.props)));
@@ -471,6 +472,7 @@ describe("Start or switch sheet", () => {
       prompted("agent-a", Date.now() - 60_000, { status: "running", title: "LSA • ASMA-1 • Route" }),
       prompted("agent-b", Date.now() - 120_000, { status: "running", title: "LSA • ASMA-2 • Route" }),
     ];
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
     for (const live of [false, true]) {
       const s = sheet({ directory: directory(entries, live) });
       choose(s, "kontor-switch-state-running");
@@ -785,18 +787,18 @@ describe("Start or switch sheet", () => {
   const tiles = (s: ReturnType<typeof sheet>) => within(s.tree, "kontor-switch-states").filter((node) => String(node.props.testID).startsWith("kontor-switch-state-"));
   const ids = (s: ReturnType<typeof sheet>) => tiles(s).map((node) => String(node.props.testID).slice("kontor-switch-state-".length));
 
-  it.each([[296, 4], [366, 5], [524, 9], [600, 9]] as const)("fits whole 44pt state tiles in a %ipx row, with More and Kontor pinned after them", (width, shown) => {
+  it.each([[296, 4], [366, 6], [524, 9], [600, 9]] as const)("fits whole 40pt state tiles in a %ipx row, with More and Kontor pinned after them", (width, shown) => {
     const s = sheet();
     measure(s, width);
     const strip = stateRow(s.tree), [states, more, kontor] = strip.props.children as Element[];
     expect(strip.props).toMatchObject({ role: "toolbar", accessibilityLabel: "Session states", style: { flexDirection: "row", alignItems: "center", gap: 4 } });
     expect(ids(s)).toEqual(STATES.slice(0, shown));
-    // Whole tiles only: each 44pt tile and its 4pt gap, then More and Kontor at 44pt each, fit the measured row.
-    expect(shown * 48 + 2 * 48 - 4).toBeLessThanOrEqual(width);
-    expect(tiles(s).map((node) => node.props.target)).toEqual(Array(shown).fill(44));
-    expect([more!.props.testID, kontor!.props.testID, more!.props.target, kontor!.props.target]).toEqual(["kontor-switch-more", "kontor-switch-kontor", 44, 44]);
+    // Whole tiles only: each 40pt tile and its 4pt gap, then More and Kontor at 40pt each, fit the measured row.
+    expect(shown * 44 + 2 * 44 - 4).toBeLessThanOrEqual(width);
+    expect(tiles(s).map((node) => node.props.target)).toEqual(Array(shown).fill(40));
+    expect([more!.props.testID, kontor!.props.testID, more!.props.target, kontor!.props.target]).toEqual(["kontor-switch-more", "kontor-switch-kontor", 40, 40]);
     // ASMA-8851-D3: the tiles fill the row but ask a shrink-to-fit host for no more than the 296pt row's four.
-    expect(states!.props.style).toEqual({ flex: 1, width: 0, minWidth: 4 * 48 - 4, flexDirection: "row", gap: 4 });
+    expect(states!.props.style).toEqual({ flex: 1, width: 0, minWidth: 4 * 44 - 4, flexDirection: "row", gap: 4 });
     expect(within(s.tree, "kontor-switch-states").some((node) => node.type === "ScrollView")).toBe(false);
     expect(byTestId(s.tree, "kontor-switch-kontor")?.props).toMatchObject({ icon: "Building2", caption: "Kontor", label: "Open Kontor Overview" });
     expect(tiles(s).map((node) => [node.props.label, node.props.count])).toEqual(STATES.slice(0, shown).map((state) => [expect.stringMatching(/^[A-Z].*, .+/), expect.objectContaining({ label: expect.any(String) })]));
@@ -808,6 +810,45 @@ describe("Start or switch sheet", () => {
     expect(tiles(s).map((node) => [String(node.props.label).split(",")[0], node.props.icon, node.props.selected])).toEqual([
       ["Last visited", "Clock", true], ["Last activity", "Activity", false], ["Running", "Play", false], ["Questions", "MessageCircleQuestion", false], ["Errors", "CircleAlert", false],
       ["All", "LayoutGrid", false], ["Idle", "Pause", false], ["Attention", "Bell", false], ["Favorites", "Star", false]]);
+  });
+
+  it.each([["the sheet", {}], ["the sidebar", { sidebar: true }]])("names the chosen state between the state tiles and the search in %s, in the session names' own style", (_name, props) => {
+    const s = sheet({ ...props, directory: complete(RUNNING) });
+    measure(s, 600);
+    const name = () => byTestId(s.tree, "kontor-switch-view-name")!;
+    for (const [state, label] of [["recent", "Last visited"], ["activity", "Last activity"], ["running", "Running"], ["needs_input", "Questions"], ["error", "Errors"], ["all", "All"], ["idle", "Idle"], ["attention", "Attention"], ["favorites", "Favorites"]]) {
+      choose(s, `kontor-switch-state-${state}`);
+      expect(name().props.children).toBe(label);
+    }
+    choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-closed");
+    expect(name().props.children).toBe("Closed");
+    choose(s, "kontor-switch-state-running");
+    const order = s.tree.map((node) => node.props.testID);
+    expect(order.indexOf("kontor-switch-view-name")).toBeGreaterThan(order.indexOf("kontor-switch-more"));
+    expect(order.indexOf("kontor-switch-view-name")).toBeLessThan(order.indexOf("kontor-switch-search"));
+    // The pinned header holds it, so the list scrolls under it.
+    expect(byTestId(within(s.tree, "kontor-switch-list"), "kontor-switch-view-name")).toBeUndefined();
+    const title = elements(s.tree.find((node) => node.props.testID === "session-row-body")!).find((node) => node.type === "Text")!;
+    const ink = (node: Element) => { const { fontSize, lineHeight, color, fontWeight } = node.props.style as Record<string, unknown>; return { fontSize, lineHeight, color, fontWeight }; };
+    expect(ink(name())).toEqual(ink(title));
+  });
+
+  it("leaves the open session's name out of the sidebar header, which keeps the project, New chat and the new session's own heading", async () => {
+    const s = sheet({ sidebar: true, currentId: RUNNING[0]!.id, directory: complete(RUNNING) });
+    expect(byTestId(s.tree, "kontor-switch-heading")).toBeUndefined();
+    expect(s.tree.some((node) => node.type === ProjectChip || node.props.testID === "kontor-project-switch")).toBe(true);
+    expect(byTestId(s.tree, "kontor-switch-new-chat")).toBeDefined();
+    expect(byTestId(sheet({ currentId: RUNNING[0]!.id, directory: complete(RUNNING) }).tree, "kontor-switch-heading")!.props.children).toBe(RUNNING[0]!.title);
+    await settle(); s.render();
+    choose(s, "kontor-switch-new-lead");
+    expect(byTestId(s.tree, "kontor-switch-heading")!.props.children).toBe("New lead");
+  });
+
+  it.each([[330, false], [420, false], [421, true], [844, true]])("while selecting on a %s-high root, shows the state's name: %s", (height, shown) => {
+    const s = sheet({ rootSize: { width: 390, height }, compact: true });
+    expect(byTestId(s.tree, "kontor-switch-view-name")).toBeDefined();
+    (s.tree.find((node) => node.type === DenseSessionRow)!.props.onSelectStart as () => void)(); s.render();
+    expect(byTestId(s.tree, "kontor-switch-view-name") !== undefined).toBe(shown);
   });
 
   it("keeps a state chosen past the tiles that fit in the last tile, once, and through narrow, wide and narrow again", () => {
@@ -831,35 +872,37 @@ describe("Start or switch sheet", () => {
   /** The width a shrink-to-fit host such as the desktop popover gives the toolbar: the tiles' own width unless their row sets one, never under its minimum, then More and Kontor. */
   const intrinsic = (s: ReturnType<typeof sheet>) => {
     const style = (stateRow(s.tree).props.children as Element[])[0]!.props.style as { width?: number; minWidth: number };
-    return Math.max(style.width ?? tiles(s).length * 48 - 4, style.minWidth) + 2 * 48;
+    return Math.max(style.width ?? tiles(s).length * 44 - 4, style.minWidth) + 2 * 44;
   };
-  it.each(["recent", "activity", "running", "needs_input"])("ASMA-8851-D3: a %s pick from the grid closes it, takes focus off More and returns the popover to its compact width and tiles", async (state) => {
+  it.each(["recent", "activity", "running", "needs_input"])("ASMA-8851-D3: a %s pick from Filter's popover closes it, takes focus to that state and leaves the width and tiles as they were", async (state) => {
     const s = sheet();
     measure(s, intrinsic(s));
-    expect([intrinsic(s), ids(s)]).toEqual([284, STATES.slice(0, 4)]);
+    expect([intrinsic(s), ids(s)]).toEqual([260, STATES.slice(0, 4)]);
     choose(s, "kontor-switch-more");
-    // The open grid widens the popover, and the toolbar uses the room (attachment 66842).
-    measure(s, 394);
-    expect(ids(s)).toEqual(STATES.slice(0, 6));
+    expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeDefined();
+    expect([intrinsic(s), ids(s)]).toEqual([260, STATES.slice(0, 4)]);
     choose(s, `kontor-switch-more-${state}`);
     expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
     measure(s, intrinsic(s));
-    expect([intrinsic(s), ids(s)]).toEqual([284, STATES.slice(0, 4)]);
-    expect(byTestId(s.tree, "kontor-switch-more")!.props).toMatchObject({ label: "Filter", selected: false, expanded: false });
+    expect([intrinsic(s), ids(s)]).toEqual([260, STATES.slice(0, 4)]);
+    expect(byTestId(s.tree, "kontor-switch-more")!.props).toMatchObject({ label: "Filter", expanded: false });
+    expect(byTestId(s.tree, "kontor-switch-more")!.props).not.toHaveProperty("selected");
     const node = {};
     (byTestId(s.tree, `kontor-switch-state-${state}`)!.props.ref as { current: unknown }).current = node;
     await settle();
     expect(model.focusControl).toHaveBeenLastCalledWith(node);
   });
 
-  it("shows a state chosen under More on More, never as a tile", async () => {
+  it("keeps Filter's normal look for a state chosen in its popover, which the name over the search shows", async () => {
     const s = sheet();
     measure(s, 296);
     choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-current");
-    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ selected: true, label: "Filter: Current" });
+    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter: Current", icon: "ListFilter", caption: "Filter" });
+    expect(byTestId(s.tree, "kontor-switch-more")!.props).not.toHaveProperty("selected");
+    expect(byTestId(s.tree, "kontor-switch-view-name")?.props.children).toBe("Current");
     expect(ids(s)).toEqual(["recent", "activity", "running", "needs_input"]);
     expect(tiles(s).some((node) => node.props.selected)).toBe(false);
-    // ASMA-8851-D3: a state shown on Filter takes focus back to Filter once the grid closes.
+    // ASMA-8851-D3: a state without a tile takes focus back to Filter once the popover closes.
     const node = {};
     (byTestId(s.tree, "kontor-switch-more")!.props.ref as { current: unknown }).current = node;
     await settle();
@@ -899,7 +942,9 @@ describe("Start or switch sheet", () => {
     };
     // No row carries a summary: the host may not report it, so the chip, the list and its count all stay unknown.
     const silent = pick(RUNNING);
-    expect(byTestId(silent.tree, "kontor-switch-more")?.props.count).toMatchObject({ text: "—" });
+    choose(silent, "kontor-switch-more");
+    expect(byTestId(silent.tree, "kontor-switch-more-background")?.props.count).toBe("—");
+    choose(silent, "kontor-switch-more");
     expect(byTestId(silent.tree, "kontor-switch-empty")?.props.children).toBe("No Background tasks shown: no session in this read carries a background-work summary, so this host may not report it.");
     expect(byTestId(silent.tree, "kontor-switch-count")?.props.children).toBe("0 shown · total unavailable");
     // One reported zero shows the host reports summaries, so the empty list is a fact.
@@ -918,25 +963,6 @@ describe("Start or switch sheet", () => {
     expect(byTestId(s.tree, "kontor-switch-state-running")?.props.count).toMatchObject({ text: "2/23" });
     search(s, "nothing like it");
     expect(byTestId(s.tree, "kontor-switch-empty")?.props.children).toBe("No Running session matches “nothing like it”.");
-  });
-
-  // R9b: a search, state or layout change drops a waiting state-icon open even while that row stays listed; a lone tap still opens.
-  it("drops a waiting state-icon open when the search, state, layout or a group changes with the row still listed", () => {
-    vi.useFakeTimers();
-    try {
-      const s = sheet({ directory: complete([prompted("agent-a", Date.now() - 60_000, { title: "LSA • ASMA-1 • Route" })]) });
-      const tap = () => press(byTestId(within(s.tree, "session-row-agent-a"), "session-row-state"));
-      const layout = (next: string) => { (s.tree.find((node) => (node.type as { name?: string }).name === "SessionLayoutControl")!.props.onChange as (value: string) => void)(next); s.render(); };
-      measure(s, 600);
-      for (const intent of [() => search(s, "route"), () => choose(s, "kontor-switch-state-all"), () => layout("flat"), () => search(s, "")]) {
-        tap(); intent();
-        expect(rowIds(s.tree)).toContain("agent-a");
-        vi.advanceTimersByTime(600);
-        expect(s.onOpen).not.toHaveBeenCalled();
-      }
-      tap(); vi.advanceTimersByTime(600);
-      expect(s.onOpen).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "agent-a" }));
-    } finally { vi.useRealTimers(); }
   });
 
   it("opens Overview from Kontor even with an active filter and search", () => {
@@ -1009,11 +1035,37 @@ describe("Start or switch sheet", () => {
     expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "all", query: "route", membership: "archived" });
   });
 
-  it("filters a More state in place and names it on More, but sends Provider blocked to Kontor's exact reads", () => {
+  it("opens every filter in a popover over the list, and its first dismissal closes only that popover", async () => {
+    const s = sheet();
+    choose(s, "kontor-switch-more");
+    const menu = byTestId(s.tree, "kontor-switch-filters")!;
+    expect(menu.type).toBe(AnchoredMenu);
+    expect(menu.props).toMatchObject({ dialog: true, label: "All filters", root: s.props.root, placement: { align: "end", width: 360 } });
+    expect(menu.props.anchor).toBe(byTestId(s.tree, "kontor-switch-more")!.props.ref);
+    // The chosen state takes focus as it opens.
+    expect(byTestId(s.tree, "kontor-switch-more-recent")!.props.ref).toBeDefined();
+    // The list under it stays where it was.
+    expect(within(s.tree, "kontor-switch-sheet").some((node) => node.props.testID === "kontor-switch-more-panel")).toBe(false);
+    expect(rowIds(s.tree)).toEqual(["agent-a"]);
+    // The sheet hears Escape first; that closes the popover and leaves the sheet open.
+    const node = {}; (byTestId(s.tree, "kontor-switch-more")!.props.ref as { current: unknown }).current = node;
+    (byTestId(s.tree, "kontor-switch-sheet")!.props.onClose as () => void)(); s.render();
+    expect(byTestId(s.tree, "kontor-switch-filters")).toBeUndefined();
+    expect(s.onClose).not.toHaveBeenCalled();
+    await settle(); expect(model.focusControl).toHaveBeenLastCalledWith(node);
+    choose(s, "kontor-switch-more");
+    (byTestId(s.tree, "kontor-switch-filters")!.props.onClose as () => void)(); s.render();
+    expect(byTestId(s.tree, "kontor-switch-filters")).toBeUndefined();
+    (byTestId(s.tree, "kontor-switch-sheet")!.props.onClose as () => void)();
+    expect(s.onClose).toHaveBeenCalledOnce();
+  });
+
+  it("filters a More state in place and names it to screen readers on Filter, but sends Provider blocked to Kontor's exact reads", () => {
     const s = sheet({ directory: complete([...RUNNING, sessionEntry("done", { status: "closed", title: "Route review done" })]) });
     choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-closed");
     expect(byTestId(s.tree, "kontor-switch-more-panel")).toBeUndefined();
-    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter: Closed", selected: true });
+    expect(byTestId(s.tree, "kontor-switch-more")?.props).toMatchObject({ label: "Filter: Closed" });
+    expect(byTestId(s.tree, "kontor-switch-more")!.props).not.toHaveProperty("selected");
     expect(rowIds(s.tree)).toEqual(["done"]);
     choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-provider_blocked");
     expect(s.onShowView).toHaveBeenCalledExactlyOnceWith({ status: "provider_blocked", query: "", membership: "sessions" });
@@ -1036,7 +1088,7 @@ describe("Start or switch sheet", () => {
 
   describe("ASMA-9237 stable Last activity", () => {
     const at = (ms: number) => new Date(ms).toISOString();
-    const origin = (s: ReturnType<typeof sheet>, id: string) => byTestId(within(s.tree, `session-row-${id}`), "session-row-origin")?.props.children;
+    const origin = (s: ReturnType<typeof sheet>, id: string) => text(within(within(s.tree, `session-row-${id}`), "session-row-origin")).replaceAll("\n", "");
     // A minute-aligned start, so the shared clock's first tick lands just after a minute.
     const start = () => { vi.useFakeTimers(); vi.setSystemTime(NOW); };
     const seats = (patch: Record<string, Partial<DirectoryEntry>> = {}) => [
@@ -1145,7 +1197,23 @@ describe("Start or switch sheet", () => {
     });
   });
 
+  it("lists every state plainly until Tree view is turned on, and saves each press", () => {
+    const s = sheet({ directory: complete(RUNNING) });
+    choose(s, "kontor-switch-state-running");
+    const control = () => s.tree.find((node) => node.type === SessionLayoutControl)!.props as unknown as Parameters<typeof SessionLayoutControl>[0];
+    expect(s.tree.some((node) => node.type === OrganizationRowView)).toBe(false);
+    expect([control().value, control().disabled]).toEqual(["flat", undefined]);
+    control().onChange("grouped");
+    expect(model.settings.save).toHaveBeenLastCalledWith(expect.objectContaining({ layout: "grouped" }), "rev-1");
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" }; s.render();
+    expect(control().value).toBe("grouped");
+    expect(s.tree.some((node) => node.type === OrganizationRowView)).toBe(true);
+    control().onChange("flat");
+    expect(model.settings.save).toHaveBeenLastCalledWith(expect.objectContaining({ layout: "flat" }), "rev-1");
+  });
+
   it("opens every group of a grouped state until it is collapsed here, with no favorite stars", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
     const s = sheet({ directory: complete(RUNNING) });
     choose(s, "kontor-switch-state-running");
     const headers = () => s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group")
@@ -1172,8 +1240,8 @@ describe("Start or switch sheet", () => {
     const s = sheet({ currentId: "agent-a", directory: directory([prompted("agent-a", Date.now() - 60_000), sessionEntry("agent-b")]) });
     expect(text(within(s.tree, "session-row-agent-a"))).toContain("open now");
     expect(text(within(s.tree, "session-row-agent-b"))).toMatch(/open \d+m/);
-    expect(byTestId(s.tree, "session-row-agent-a")?.props.style).toMatchObject({ borderLeftWidth: 2 });
-    expect(byTestId(s.tree, "session-row-agent-b")?.props.style).toMatchObject({ borderLeftWidth: 0 });
+    expect(within(s.tree, "session-row-agent-a").filter((node) => node.props.testID === "session-row-marker")).toHaveLength(1);
+    expect(within(s.tree, "session-row-agent-b").filter((node) => node.props.testID === "session-row-marker")).toHaveLength(0);
   });
 
   it("covers the screen on a phone and does not steal focus there", () => {
@@ -1307,7 +1375,7 @@ describe("Start or switch sheet", () => {
     });
 
     it("groups by the server's own names, never this installation's labels for the same id", async () => {
-      model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, displayMappings: { "session:busy": { workstream: "Local label", epic: "ASMA-1" } } };
+      model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped", displayMappings: { "session:busy": { workstream: "Local label", epic: "ASMA-1" } } };
       const busy = sessionEntry("busy", { status: "running" });
       const groups = (s: ReturnType<typeof sheet>) => { measure(s, 600); choose(s, "kontor-switch-state-running");
         return s.tree.filter((node) => node.type === OrganizationRowView).map((node) => node.props.row as { kind: string; group?: { label: string } }).flatMap((row) => row.group?.label ?? []).join(" / "); };
@@ -1329,7 +1397,7 @@ describe("Start or switch sheet", () => {
     it("keeps the original server's layout setting read-only", async () => {
       const s = await other(RUNNING);
       choose(s, "kontor-switch-state-running");
-      expect(s.tree.find((node) => node.type === SessionLayoutControl)?.props.disabled).toBe("Layout follows the original server. Switch back to change it.");
+      expect(s.tree.find((node) => node.type === SessionLayoutControl)?.props.disabled).toBe("Tree view can only be changed on the original server.");
     });
 
     it("says why a session cannot open when it is unlisted or its server is offline", async () => {
@@ -1909,11 +1977,11 @@ describe("Start or switch sheet", () => {
     expect(text(s.tree)).toContain("Saved entries from an earlier version (1)");
   });
 
-  it.each([320, 390])("covers the screen at %ipx with rows whose actions keep a 44pt target", (width) => {
+  it.each([320, 390])("covers the screen at %ipx with rows whose actions keep the 40pt control height", (width) => {
     const s = sheet({ compact: true, rootSize: { width, height: 844 } });
     expect(s.tree[0]!.props.placement).toEqual({ align: "stretch", width: 0, cover: true });
     expect(byTestId(within(s.tree, "session-row-agent-a"), "session-row-body")?.props.role).toBe("button");
-    expect((byTestId(s.tree, "session-actions-agent-a")!.props.style as (state: { pressed: boolean }) => object)({ pressed: false })).toMatchObject({ minHeight: 44 });
+    expect((byTestId(s.tree, "session-actions-agent-a")!.props.style as (state: { pressed: boolean }) => object)({ pressed: false })).toMatchObject({ width: 40, minHeight: 40 });
   });
 
   it("draws the same bounded selection bar in the sheet: the disclosure clamped to two lines with Limits, never the inline wall (R38 D1)", async () => {
@@ -2234,8 +2302,8 @@ describe("Start or switch popover from the composer pill", () => {
     recordVisit("host-a", "agent-current", Date.now() - 600_000);
     const p = pop({ entries: [prompted("agent-a", Date.now() - 60_000), sessionEntry("agent-current")] });
     expect(text(within(p.tree, "session-row-agent-current"))).toContain("open now");
-    expect(byTestId(p.tree, "session-row-agent-current")?.props.style).toMatchObject({ borderLeftWidth: 2 });
-    expect(byTestId(p.tree, "session-row-agent-a")?.props.style).toMatchObject({ borderLeftWidth: 0 });
+    expect(within(p.tree, "session-row-agent-current").filter((node) => node.props.testID === "session-row-marker")).toHaveLength(1);
+    expect(within(p.tree, "session-row-agent-a").filter((node) => node.props.testID === "session-row-marker")).toHaveLength(0);
   });
 
   it("asks nothing of an offline host and shows its last known rows", () => {

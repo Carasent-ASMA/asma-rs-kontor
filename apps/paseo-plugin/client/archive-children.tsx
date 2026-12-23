@@ -89,8 +89,8 @@ export function ArchiveChildrenDialog({ entry, lifecycle, colors, online, onClos
   const running = children.filter(({ row }) => ACTIVE.includes(row.nativeStatus));
   const problem = !online ? OFFLINE : reviewed ? branchProblem(reviewed, entry.id) : lifecycle.error || refusal ? UNREAD : READING;
   const keep = reviewed?.keepChildren?.reason ?? KEEP_CHILDREN_UNAVAILABLE;
-  const text = { color: colors.foreground, fontSize: 13, lineHeight: 19 }, muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 };
-  const alert = { color: colors.statusWarning, fontSize: 12, lineHeight: 17 };
+  const text = { color: colors.foreground, fontSize: 13, lineHeight: 19 }, muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 };
+  const alert = { color: colors.statusWarning, fontSize: 12, lineHeight: 16 };
   return <OperationSheet testID="archive-children-dialog" title="Archive a session with children" subtitle={entry.title} colors={colors} onClose={close}
     footer={<SheetFooter colors={colors} secondary={{ testID: "archive-children-cancel", label: "Cancel", onPress: close }}
       primary={{ testID: "archive-children-confirm", label: "Archive children too", hint: problem, disabled: !!problem || lifecycle.busy || lifecycle.running, onPress: () => { void confirm(); } }} />}>

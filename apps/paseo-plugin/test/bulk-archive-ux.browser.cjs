@@ -83,6 +83,11 @@ const row = (page, id) => page.getByTestId(`sessions-row-${id}`).getByTestId('se
 const calls = page => page.evaluate(() => window.rpcCalls);
 const footerOrder = async (page, left, right) => { const [a, b] = [await page.getByTestId(left).boundingBox(), await page.getByTestId(right).boundingBox()]; return a.x + a.width <= b.x && Math.abs(a.y - b.y) < 2; };
 
+// Tree view is one toggle: off is the plain list, on is the tree.
+async function treeView(page, on) {
+  const toggle = page.getByTestId('sessions-tree-view');
+  if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
+}
 async function check(width, height, theme, largeText, earlyClose = false) {
   const touch = width < 600, name = `${width}x${height}-${theme}${largeText ? '-text200' : ''}${earlyClose ? '-early-close' : ''}`;
   const context = await browser.newContext({ viewport: { width, height }, ...(touch ? { hasTouch: true, isMobile: true } : {}) });
@@ -99,7 +104,7 @@ async function check(width, height, theme, largeText, earlyClose = false) {
     if (await hide.isVisible()) await hide.click();
     // Sessions lands on Last visited; this fixture has no visits, so the flat All list holds the archive candidates.
     await page.getByTestId('sessions-empty-all').click();
-    await page.getByTestId('sessions-layout-flat').click();
+    await treeView(page, false);
     // Board D1: selection starts from the row menu's Select sessions, with that session selected.
     await page.getByTestId('session-actions-agt_lead').click();
     const menu = page.getByRole('dialog', { name: 'Session actions', exact: true });

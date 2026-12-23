@@ -120,6 +120,8 @@ describe("filtered results and the tree position", () => {
     expect(isResultMode(readSessionView("host-a"))).toBe(true);
     expect(isResultMode({ ...readSessionView("host-a"), layout: "grouped" })).toBe(true);
     patchSessionView("host-a", { status: "current" });
+    expect(isResultMode(readSessionView("host-a"))).toBe(true);
+    patchSessionView("host-a", { layout: "grouped" });
     const base = readSessionView("host-a");
     expect(isResultMode(base)).toBe(false);
     expect(isResultMode({ ...base, query: "  " })).toBe(false);
@@ -132,7 +134,7 @@ describe("filtered results and the tree position", () => {
   });
 
   it("remembers the tree position on entering results and restores it on leaving", () => {
-    patchSessionView("host-a", { status: "current", scrollOffset: 640 });
+    patchSessionView("host-a", { status: "current", layout: "grouped", scrollOffset: 640 });
     expect(sessionViewTransition(readSessionView("host-a"), { status: "recent" }, 600)).toEqual({ status: "recent", treeOffset: 600, peek: null, scrollOffset: 0 });
     const enter = sessionViewTransition(readSessionView("host-a"), { layout: "flat", query: "qa" }, 600);
     expect(enter).toEqual({ layout: "flat", query: "qa", treeOffset: 600, peek: null, scrollOffset: 0 });

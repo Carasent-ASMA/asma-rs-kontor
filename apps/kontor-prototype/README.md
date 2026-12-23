@@ -105,6 +105,7 @@ scenarios and light/dark appearance. Query parameters:
 - `theme=light|dark`
 - `layout=both|phone|desktop`
 - `sidebar=paseo|kontor`
+- `hosts=1|2` (the studio defaults to 2, a single embed to 1)
 - `embed=1&pointer=coarse|fine` for a single standalone frame
 
 ## Host substitutions
@@ -129,6 +130,11 @@ scenarios and light/dark appearance. Query parameters:
   screen. Opening a session/workspace shows a host shim instead of a conversation.
 
 ## Project switch and host selection
+
+The studio connects two servers, each with its own Kontor. Choose **Sidebar: Kontor**,
+then tap **Server** at the top of the sidebar to switch between them.
+**1 server** hides the switcher, as Kontor does with a single connection.
+The parameters below apply to a single frame (`embed=1`).
 
 Use `?scenario=integrated-review&sidebar=kontor` and open **All projects**.
 Browse the synthetic home folder, add a shortcut or open Project discovery.
