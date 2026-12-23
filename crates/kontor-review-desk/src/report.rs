@@ -193,6 +193,13 @@ impl Report {
                 );
             }
         }
+        if report
+            .questions
+            .iter()
+            .any(|q| q.file.trim().is_empty() || q.question.trim().is_empty())
+        {
+            return Err("every question needs a file and the question itself".to_owned());
+        }
         if report.answers.len() != asked.unwrap_or(0) {
             return Err("give exactly one answer for each numbered question".to_owned());
         }
@@ -328,14 +335,14 @@ pub fn decide(
             Err(_) => missing.push(consultation.specialist.seat()),
         }
     }
-    let reports = consultations.iter().filter_map(|c| c.report.as_ref().ok());
-    for question in reports
-        .flat_map(|report| &report.questions)
-        .chain(&checker.questions)
-    {
+    let own = consultations.iter().flat_map(|c| {
+        let questions = c.report.iter().flat_map(|report| &report.questions);
+        questions.map(|q| (c.specialist.seat(), q))
+    });
+    for (seat, question) in own.chain(checker.questions.iter().map(|q| (CHECKER, q))) {
         if question.harm == Harm::None {
             suggestions.push((
-                CHECKER.to_owned(),
+                seat.to_owned(),
                 Suggestion {
                     file: question.file.clone(),
                     line: question.line,
@@ -503,6 +510,8 @@ mod tests {
         assert!(Report::read(one, Some(2), &[]).is_err());
         assert!(Report::read(one, Some(0), &[]).is_err());
         assert!(Report::read(&one.replace("a:1", ""), Some(1), &[]).is_err());
+        let unsure = one.replace("\"proof\"", "\"sure\":false,\"proof\"");
+        assert!(Report::read(&unsure, Some(1), &[]).is_err());
         assert!(
             Report::read(&one.replace(":1,", ":2,"), Some(1), &[])
                 .unwrap_err()
@@ -555,9 +564,23 @@ mod tests {
             ("false", "\"no\""),
             ("\"leak\"", "\"personal_data\""),
             ("\"harm\":\"leak\",", ""),
+            ("\"line\"", "\"severity\":\"high\",\"line\""),
             ("\"harm\":\"leak\"", "\"harm\":\"leak\",\"harm\":\"none\""),
         ] {
             assert!(read(&good.replace(part, other)).is_err(), "{part} {other}");
+        }
+        let asks = |entry: &str| {
+            let text = EMPTY.replace("\"questions\": []", &format!("\"questions\": [{entry}]"));
+            Report::read(&text, None, &[])
+        };
+        let good = r#"{"file":"a","line":1,"question":"q","harm":"leak","ask":"security"}"#;
+        assert!(asks(good).is_ok());
+        for (part, other) in [
+            ("\"q\"", "\" \""),
+            ("\"a\"", "\"\""),
+            ("\"line\"", "\"why\":\"w\",\"line\""),
+        ] {
+            assert!(asks(&good.replace(part, other)).is_err(), "{part} {other}");
         }
         // The harm would be lost with the list it does not belong to.
         let remark = r#""suggestions": [{"file":"a","line":1,"text":"t","harm":"leak"}]"#;
@@ -602,15 +625,17 @@ mod tests {
                 (Mark::Passed, 1)
             );
         }
-        // Neither is a specialist's own question.
+        // Neither is a specialist's own question, and it keeps its name.
+        let small = question("b", Harm::None, Specialist::Security);
         let q = question("a", Harm::Leak, Specialist::Security);
         let doubt = Consultation {
             specialist: q.ask,
             questions: vec![],
-            report: Ok(report(vec![], vec![q], vec![])),
+            report: Ok(report(vec![], vec![q, small], vec![])),
         };
         let outcome = decide(&report(vec![], vec![], vec![]), &[doubt]);
         assert_eq!(outcome.open_questions.len(), 1);
+        assert_eq!(outcome.suggestions[0].0, "REV SEC");
     }
 
     #[test]

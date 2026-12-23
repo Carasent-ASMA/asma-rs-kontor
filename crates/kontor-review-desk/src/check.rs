@@ -168,7 +168,7 @@ fn specialist_prompt(who: Specialist, questions: &[Question]) -> String {
         Specialist::Contracts => include_str!("../prompts/contracts.md"),
     };
     let asked = if questions.is_empty() {
-        "You were called because of what this change touches. There are no questions, so leave `answers` empty.".to_owned()
+        "You were called because of what this change touches. Nobody asked you anything, so leave `answers` empty.".to_owned()
     } else {
         let list: String = (1..)
             .zip(questions)
