@@ -7,6 +7,7 @@ import os
 import stat
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import follow, guidance
@@ -250,32 +251,86 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     raise ValueError("Settled review without a matching observation.")
                 ordinary = "parent" in request and "review_binding" not in state
                 worker = None
+                lead = None
                 confirmed = False
+                snapshot = None
+                now = datetime.now(timezone.utc) if ordinary else None
                 if ordinary and follow.valid_agent_id(request["parent"]):
-                    worker = follow.current(dispatch._effective(state)["agent_id"])
-                    lead = follow.current(request["parent"])
-                    with guidance._history(project, wait=False) as db:
-                        saved = None
-                        if db.execute(
-                            "SELECT 1 FROM sqlite_master WHERE name='lead_follow' AND type='table'"
-                        ).fetchone():
-                            pair = db.execute(
-                                "SELECT lead, worker FROM lead_follow WHERE goal=?", (goal,)
-                            ).fetchone()
-                            saved = tuple(pair) if pair else None
-                    if saved == (lead, worker):
-                        confirmed = True
-                    elif follow.subscribe(lead, worker):
-                        with guidance._history(project, wait=False) as db:
-                            db.execute(
-                                """CREATE TABLE IF NOT EXISTS lead_follow (
-                                    goal TEXT PRIMARY KEY, lead TEXT NOT NULL, worker TEXT NOT NULL)"""
-                            )
-                            db.execute(
-                                "INSERT OR REPLACE INTO lead_follow VALUES (?,?,?)",
-                                (goal, lead, worker),
-                            )
-                        confirmed = True
+                    try:
+                        raw_worker = dispatch._effective(state)["agent_id"]
+                        if follow.valid_agent_id(raw_worker):
+                            worker = follow.current(raw_worker)
+                            lead = follow.current(request["parent"])
+                    except Exception:
+                        worker = lead = None
+                    if worker is not None and lead is not None:
+                        try:
+                            with guidance._history(project, wait=False) as db:
+                                saved = None
+                                if db.execute(
+                                    "SELECT 1 FROM sqlite_master "
+                                    "WHERE name='lead_follow' AND type='table'"
+                                ).fetchone():
+                                    pair = db.execute(
+                                        "SELECT lead, worker FROM lead_follow WHERE goal=?", (goal,)
+                                    ).fetchone()
+                                    saved = tuple(pair) if pair else None
+                            if saved == (lead, worker):
+                                confirmed = True
+                            elif follow.subscribe(lead, worker):
+                                with guidance._history(project, wait=False) as db:
+                                    db.execute(
+                                        """CREATE TABLE IF NOT EXISTS lead_follow (
+                                            goal TEXT PRIMARY KEY, lead TEXT NOT NULL,
+                                            worker TEXT NOT NULL)"""
+                                    )
+                                    db.execute(
+                                        "INSERT OR REPLACE INTO lead_follow VALUES (?,?,?)",
+                                        (goal, lead, worker),
+                                    )
+                                confirmed = True
+                        except Exception:
+                            confirmed = False
+                if ordinary and confirmed:
+                    try:
+                        snapshot = follow.worker_status(lead, worker)
+                    except Exception:
+                        snapshot = None
+                    if isinstance(snapshot, dict) and snapshot.get("id") == worker:
+                        try:
+                            if (
+                                snapshot.get("status") == "idle"
+                                and snapshot.get("background_count", 0) > 0
+                                and now - snapshot["updated_at"] >= timedelta(minutes=15)
+                            ):
+                                with guidance._history(project, wait=False) as db:
+                                    already = False
+                                    if db.execute(
+                                        "SELECT 1 FROM sqlite_master "
+                                        "WHERE name='lead_follow_notice' AND type='table'"
+                                    ).fetchone():
+                                        already = bool(
+                                            db.execute(
+                                                "SELECT 1 FROM lead_follow_notice "
+                                                "WHERE goal=? AND lead=? AND worker=?",
+                                                (goal, lead, worker),
+                                            ).fetchone()
+                                        )
+                                if not already and follow.notify(lead, worker):
+                                    with guidance._history(project, wait=False) as db:
+                                        db.execute(
+                                            """CREATE TABLE IF NOT EXISTS lead_follow_notice (
+                                                goal TEXT NOT NULL, lead TEXT NOT NULL,
+                                                worker TEXT NOT NULL,
+                                                PRIMARY KEY (goal, lead, worker))"""
+                                        )
+                                        db.execute(
+                                            "INSERT OR IGNORE INTO lead_follow_notice "
+                                            "VALUES (?,?,?)",
+                                            (goal, lead, worker),
+                                        )
+                        except Exception:
+                            pass
                 # A send deadline never authorizes another attempt. A bound
                 # review can still yield a committed original reply afterward.
                 receipt_only = bool(state.get("review_paused"))
@@ -284,21 +339,23 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 except dispatch.DispatchError:
                     if not state.get("review_binding"):
                         stopped = False
-                        if ordinary and confirmed:
+                        if ordinary and confirmed and isinstance(snapshot, dict):
                             try:
-                                info = dispatch.direct._mapping(
-                                    dispatch._paseo("inspect", worker)
-                                )
                                 stopped = (
-                                    info.get("Id") == worker
-                                    and info.get("Status") in ("idle", "closed", "error")
-                                    and info.get("PendingPermissions") == []
+                                    snapshot.get("id") == worker
+                                    and snapshot.get("status") in ("idle", "closed", "error")
+                                    and snapshot.get("pending_permissions") == []
+                                    and snapshot.get("background_count") == 0
+                                    and now - snapshot["updated_at"] >= timedelta(minutes=10)
                                 )
-                            except (ValueError, OSError, TypeError, KeyError, AttributeError):
+                            except Exception:
                                 stopped = False
                         if stopped:
-                            with guidance._history(project, wait=False) as db:
-                                withdraw(db, goal)
+                            try:
+                                with guidance._history(project, wait=False) as db:
+                                    withdraw(db, goal)
+                            except Exception:
+                                pass
                         results.append({"goal_id": goal, "status": "expired"})
                         continue
                     receipt_only = True

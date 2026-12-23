@@ -9,8 +9,11 @@ import socket
 import subprocess
 import urllib.parse
 import uuid
+from datetime import datetime, timezone
 
 _TIMEOUT = 3
+_LIST_TIMEOUT = 10
+_SEND_TIMEOUT = 15
 _MAX_RESPONSE = 64 * 1024
 _CONTINUED_FROM = "zerosub.continued-from"
 
@@ -148,26 +151,92 @@ def subscribe(lead: object, worker: object) -> bool:
         return False
 
 
-def _list_agents() -> list | None:
-    result = subprocess.run(
-        ["paseo", "ls", "-a", "-g", "--json"],
-        capture_output=True,
-        encoding="utf-8",
-        check=False,
-        timeout=_TIMEOUT,
-    )
-    if result.returncode != 0:
+def worker_status(lead: object, worker: object) -> dict | None:
+    """Read one validated worker snapshot through the owner socket."""
+    try:
+        if not valid_agent_id(lead) or not valid_agent_id(worker):
+            return None
+        result = _call(lead, "get_agent_status", {"agentId": worker})
+        if result is None or result.get("isError") is True:
+            return None
+        content = result.get("structuredContent")
+        if not isinstance(content, dict):
+            return None
+        snapshot = content.get("snapshot")
+        if not isinstance(snapshot, dict):
+            return None
+        identity = snapshot.get("id")
+        status = snapshot.get("status")
+        updated = snapshot.get("updatedAt")
+        pending = snapshot.get("pendingPermissions")
+        if not valid_agent_id(identity):
+            return None
+        if not isinstance(status, str) or not status:
+            return None
+        if not isinstance(updated, str):
+            return None
+        if not isinstance(pending, list):
+            return None
+        try:
+            updated_at = datetime.fromisoformat(updated.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if updated_at.tzinfo is None:
+            return None
+        updated_at = updated_at.astimezone(timezone.utc)
+        if "backgroundWork" in snapshot:
+            work = snapshot["backgroundWork"]
+            if not isinstance(work, dict):
+                return None
+            count = work.get("count")
+            if type(count) is not int or count < 0:
+                return None
+        else:
+            count = 0
+        return {
+            "id": identity,
+            "status": status,
+            "updated_at": updated_at,
+            "pending_permissions": pending,
+            "background_count": count,
+        }
+    except Exception:
         return None
-    rows = json.loads(result.stdout)
-    return rows if isinstance(rows, list) else None
 
 
-def _live_unarchived(row: dict) -> bool:
-    if row.get("archivedAt"):
-        return False
-    if row.get("archived") is True or row.get("Archived") is True:
-        return False
-    return True
+def _continuations(agent_id: str) -> set[str] | None:
+    try:
+        result = subprocess.run(
+            [
+                "paseo",
+                "ls",
+                "-g",
+                "--background",
+                "--json",
+                "--label",
+                _CONTINUED_FROM + "=" + agent_id,
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+            timeout=_LIST_TIMEOUT,
+        )
+        if result.returncode != 0:
+            return None
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list):
+            return None
+        matches = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                return None
+            identity = row.get("id")
+            if not valid_agent_id(identity):
+                return None
+            matches.add(identity)
+        return matches
+    except Exception:
+        return None
 
 
 def current(agent_id: object) -> object:
@@ -176,31 +245,42 @@ def current(agent_id: object) -> object:
         return agent_id
     seen = {agent_id}
     current_id = agent_id
-    try:
-        rows = _list_agents()
-        if rows is None:
+    while True:
+        try:
+            candidates = _continuations(current_id)
+        except Exception:
+            return None
+        if candidates is None:
+            return None
+        if len(candidates) == 0:
             return current_id
-        entries = []
-        for row in rows:
-            if not isinstance(row, dict) or not valid_agent_id(row.get("id")):
-                continue
-            labels = row.get("labels")
-            if not isinstance(labels, dict):
-                labels = {}
-            entries.append((row["id"], row, labels))
-        while True:
-            matches = {
-                identity
-                for identity, row, labels in entries
-                if labels.get(_CONTINUED_FROM) == current_id
-                and _live_unarchived(row)
-            }
-            if len(matches) != 1:
-                return current_id
-            following = next(iter(matches))
-            if following in seen:
-                return current_id
-            seen.add(following)
-            current_id = following
+        if len(candidates) > 1:
+            return current_id
+        following = next(iter(candidates))
+        if following in seen:
+            return current_id
+        seen.add(following)
+        current_id = following
+
+
+def notify(lead: object, worker: object) -> bool:
+    """Tell the lead once that an idle worker still has background work."""
+    try:
+        if not valid_agent_id(lead) or not valid_agent_id(worker):
+            return False
+        text = (
+            "Automatic Kontor notice, not from a person. "
+            f"Worker {worker}'s turn ended, but a background command is still running, "
+            "so Paseo will not report it as finished. The lead should check once whether "
+            "the work is done and whether the command is stuck."
+        )
+        result = subprocess.run(
+            ["paseo", "send", lead, "--no-wait", "--behavior", "steer", "--prompt", text],
+            capture_output=True,
+            encoding="utf-8",
+            check=False,
+            timeout=_SEND_TIMEOUT,
+        )
+        return result.returncode == 0
     except Exception:
-        return current_id
+        return False

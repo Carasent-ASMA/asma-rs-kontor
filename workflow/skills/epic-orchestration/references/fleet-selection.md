@@ -253,6 +253,12 @@ expected commit, tests green, independent QA accepted. `history_unconfirmed` or
 `expired` is not a reason to reject finished work or to repeat it. Formal
 reviews keep the strict reply proof.
 
+A worker whose turn ended with a background command still running is not
+reported by Paseo as finished. If it stays idle with background work for 15
+minutes, Kontor sends the lead one notice starting "Automatic Kontor notice,
+not from a person." The lead checks once whether the work is done and whether
+the command is stuck. The notice does not claim the work is complete.
+
 A foreground wait on a running, reserved input can observe its native
 `turn_completed` event. It must match the active agent, provider, session
 and turn. The event's previously absent metrics must appear on the exact
