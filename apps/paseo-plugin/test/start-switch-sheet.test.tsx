@@ -1088,7 +1088,12 @@ describe("Start or switch sheet", () => {
 
   describe("ASMA-9237 stable Last activity", () => {
     const at = (ms: number) => new Date(ms).toISOString();
-    const origin = (s: ReturnType<typeof sheet>, id: string) => text(within(within(s.tree, `session-row-${id}`), "session-row-origin")).replaceAll("\n", "");
+    // The origin line names the place; the age is a separate text in the row's right column, empty without one.
+    const origin = (s: ReturnType<typeof sheet>, id: string) => {
+      const line = within(within(s.tree, `session-row-${id}`), "session-row-origin");
+      const age = byTestId(line, "session-row-origin-age");
+      return { lead: text(line.filter((node) => node !== age)).replaceAll("\n", ""), age: age ? text([age]) : "" };
+    };
     // A minute-aligned start, so the shared clock's first tick lands just after a minute.
     const start = () => { vi.useFakeTimers(); vi.setSystemTime(NOW); };
     const seats = (patch: Record<string, Partial<DirectoryEntry>> = {}) => [
@@ -1165,12 +1170,12 @@ describe("Start or switch sheet", () => {
       start();
       try {
         const s = sheet({ sidebar: true, directory: directory([prompted("a", NOW - 5 * 60_000, { title: "LSA • ADHOC • topic", updatedAt: at(NOW - 2 * 60_000) }), sessionEntry("turn", { status: "running", title: "LSA • ADHOC • turn", activeTurnStartedAt: at(NOW), updatedAt: at(NOW - 60_000) })]) });
-        expect(origin(s, "a")).toMatch(/· asked 5m$/);
-        expect(origin(s, "turn")).not.toMatch(/asked|upd/);
+        expect(origin(s, "a")).toEqual({ lead: "LSA · ADHOC · Workspace", age: "asked 5m" });
+        expect(origin(s, "turn")).toEqual({ lead: "LSA · ADHOC · Workspace", age: "" });
         choose(s, "kontor-switch-state-running");
-        expect(origin(s, "turn")).toMatch(/· upd 1m$/);
+        expect(origin(s, "turn")).toEqual({ lead: "LSA · ADHOC · Workspace", age: "upd 1m" });
         choose(s, "kontor-switch-more"); choose(s, "kontor-switch-more-all");
-        expect(origin(s, "a")).toMatch(/· upd 2m$/);
+        expect(origin(s, "a")).toEqual({ lead: "LSA · ADHOC · Workspace", age: "upd 2m" });
       } finally { vi.useRealTimers(); }
     });
   });

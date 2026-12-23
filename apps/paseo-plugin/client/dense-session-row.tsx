@@ -138,9 +138,10 @@ export function DenseSessionRow({ entry, colors, clock, opened, originTime, curr
           <Text numberOfLines={1} style={{ ...ROW_TITLE, flex: 1, minWidth: 0, color: colors.foreground, fontWeight: current ? "600" : "400" }}>{title}</Text>
           {openedAge ? <Text testID="session-row-opened" style={{ ...SMALL, color: colors.foregroundMuted }}>open {openedAge}</Text> : null}
         </View>
-        {finished || origin.length ? <View testID="session-row-origin" style={{ flexDirection: "row" }}>
-          {originLead ? <Text numberOfLines={1} style={{ ...SMALL, minWidth: 0, flexShrink: 1, color: colors.foregroundMuted }}>{originLead}</Text> : null}
-          {originAge ? <Text testID="session-row-origin-age" style={{ ...SMALL, flexShrink: 0, color: colors.foregroundMuted }}>{originLead ? ` · ${originAge}` : originAge}</Text> : null}
+        {finished || origin.length ? <View testID="session-row-origin" style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+          {/* The origin takes what is left and shortens there; the age holds the row's right column, under the open age and over the totals. */}
+          {originLead ? <Text numberOfLines={1} style={{ ...SMALL, minWidth: 0, flex: 1, color: colors.foregroundMuted }}>{originLead}</Text> : <View style={{ flex: 1 }} />}
+          {originAge ? <Text testID="session-row-origin-age" numberOfLines={1} style={{ ...SMALL, flexShrink: 0, textAlign: "right", color: colors.foregroundMuted, fontVariant: ["tabular-nums"] }}>{originAge}</Text> : null}
         </View> : null}
         <View testID="session-row-model" style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           <VendorMark vendor={model.vendor} size={12} colors={colors} />

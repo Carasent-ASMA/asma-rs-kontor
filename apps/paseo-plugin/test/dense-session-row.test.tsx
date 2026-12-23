@@ -214,3 +214,25 @@ it("keeps recorded partial usage on one compact line with exact values left to D
  expect(body.props.accessibilityLabel).toContain("Partial child response usage");
  expect(body.props.accessibilityLabel).toContain("Details");
 });
+
+it("keeps the asked age in the row's right column and shortens the origin before it", () => {
+  type Overrides = NonNullable<Parameters<typeof sessionEntry>[1]> & { lastUserMessageAt?: string | null };
+  const draw = (overrides: Overrides) => {
+    harness.fresh();
+    const tree = elements(harness.current.render(() => DenseSessionRow({
+      entry: { ...sessionEntry("agent-a", overrides), lastUserMessageAt: overrides.lastUserMessageAt ?? null },
+      colors: COLORS, clock: { now: NOW, zone: "UTC" }, opened: null, originTime: "asked", onPress: vi.fn(),
+    })));
+    return [byTestId(tree, "session-row-origin").props.children].flat(Infinity) as Element[];
+  };
+  // The place takes the line that is left and truncates there; the age is its own element, aligned on the row's right edge.
+  const [lead, age] = draw({ title: "LSA • ADHOC • align the asked age", workspaceName: "TSW • ASMA-9760 a long workspace name", lastUserMessageAt: "2026-10-22T11:55:00.000Z" });
+  expect(text(lead!)).toContain("LSA · ADHOC"); expect(text(lead!)).toContain("a long workspace name");
+  expect(lead!.props).toMatchObject({ numberOfLines: 1, style: { flex: 1, minWidth: 0 } });
+  expect(age!.props).toMatchObject({ testID: "session-row-origin-age", numberOfLines: 1, style: { flexShrink: 0, textAlign: "right", fontVariant: ["tabular-nums"] } });
+  expect(text(age!)).toBe("asked 5m");
+  // An origin that is only the age still holds the right column, behind the spacer that takes the line.
+  const [spacer, onlyAge] = draw({ title: "loose", workspaceName: null, workspaceId: null, projectName: null, cwd: "", lastUserMessageAt: "2026-10-22T11:55:00.000Z" });
+  expect(spacer!.type).toBe("View"); expect(spacer!.props.style).toEqual({ flex: 1 });
+  expect(onlyAge!.props.testID).toBe("session-row-origin-age"); expect(text(onlyAge!)).toBe("asked 5m");
+});

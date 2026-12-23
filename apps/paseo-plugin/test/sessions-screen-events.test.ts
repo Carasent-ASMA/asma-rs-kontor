@@ -1859,8 +1859,8 @@ describe("SessionsScreen toolbar events", () => {
     const row = screen.result("found");
     expect(findByTestID(row, "sessions-result-found").props.testID).toBe("sessions-result-found");
     // The origin ends with the Updated age, the same at every width; the role leaves the title for the origin.
-    expect(textOf(findByTestID(row, "session-row-origin"))).toBe("SWE · Workspace · upd 3h");
-    expect(textOf(findByTestID(screen.result("found-too"), "session-row-origin"))).toBe("QA · Workspace · upd now");
+    expect(originParts(row)).toEqual({ lead: "SWE · Workspace", age: "upd 3h" });
+    expect(originParts(screen.result("found-too"))).toEqual({ lead: "QA · Workspace", age: "upd now" });
     // Title, origin, then the model with the session totals, unknown here; one state marker leads.
     expect(textOf(walk(findByTestID(row, "session-row-body")).find((element) => element.type === "Text"))).toBe("found");
     expect(textOf(findByTestID(row, "session-row-tokens"))).toBe("↓ —   ↑ —");
@@ -1896,7 +1896,7 @@ describe("SessionsScreen toolbar events", () => {
       // The topic is the title; the shared role and task move to the origin.
       const shown = walk(body).find((element) => element.type === "Text")!;
       expect([textOf(shown), shown.props.numberOfLines]).toEqual([title.split(" • ")[2], 1]);
-      expect(textOf(findByTestID(row, "session-row-origin")).startsWith("SWE · ASMA-1 · ")).toBe(true);
+      expect(originParts(row).lead.startsWith("SWE · ASMA-1 · ")).toBe(true);
       // The row and its actions keep the full title in their names.
       expect(String(body.props.accessibilityLabel).startsWith(`${title}. `)).toBe(true);
       expect(actionsButton(row).props.accessibilityLabel).toBe(`Actions for ${title}`);
@@ -2088,7 +2088,7 @@ describe("SessionsScreen toolbar events", () => {
     const titleLine = walk(body).find((element) => [element.props.children].flat().includes(title))!;
     const beside = [titleLine.props.children].flat().filter((child) => child && child !== title) as ElementLike[];
     expect(beside.every((child) => child.props.testID === "session-row-opened")).toBe(true);
-    expect(textOf(findByTestID(row, "session-row-origin"))).toBe("AUD · Workspace · upd 3h");
+    expect(originParts(row)).toEqual({ lead: "AUD · Workspace", age: "upd 3h" });
     expect(textOf(findByTestID(row, "session-row-note"))).toBe("title says QA");
     expect(String(body.props.accessibilityLabel)).toContain("Role AUD from the kontor.role label. title says QA. Workstream Kontor, epic ASMA-1, workspace Workspace");
   });
@@ -2109,7 +2109,7 @@ describe("SessionsScreen toolbar events", () => {
       const body = findByTestID(row, "session-row-body");
       // The subject is the title; the shared role and task move to the origin.
       expect(walk(body).find((element) => element.type === "Text")!.props).toMatchObject({ children: subjects[n], numberOfLines: 1 });
-      expect(textOf(findByTestID(row, "session-row-origin")).startsWith("SWE · ASMA-1234 · ")).toBe(true);
+      expect(originParts(row).lead.startsWith("SWE · ASMA-1234 · ")).toBe(true);
       expect(denseOf(row).props.testID).toBe(`sessions-row-${entry.id}`);
       expect(String(body.props.accessibilityLabel).startsWith(`${entry.title}. `)).toBe(true);
       expect(body.props.accessibilityLabel).toContain(`Native ID ${entry.id}`);
@@ -2282,6 +2282,14 @@ function textOf(node: unknown): string {
   return textOf(element.props.children);
 }
 
+/** The origin line's two parts: the place it names, and the age the row keeps in its own right-aligned column. */
+function originParts(row: unknown): { lead: string; age: string } {
+  const origin = findByTestID(row, "session-row-origin");
+  const parts = [origin.props.children].flat(Infinity) as (ElementLike | null | undefined)[];
+  const age = parts.find((part) => part?.props.testID === "session-row-origin-age");
+  return { lead: parts.filter((part) => part !== age).map(textOf).join(""), age: age ? textOf(age) : "" };
+}
+
 /** Shallow rendering stops at components; expand the slim-line ones to reach their controls. */
 const EXPANDED_COMPONENTS = new Set<unknown>([SlimToolbar, SlimActionButton, ActiveFilterSummary]);
 function expand(node: unknown): unknown {
@@ -2409,7 +2417,7 @@ describe("SessionsScreen mobile filter page", () => {
     // The whole title on one line, the place and Updated age on the origin line, the model, and archive state in the note.
     const title = walk(body).find((element) => element.type === "Text")!;
     expect([textOf(title), title.props.numberOfLines]).toEqual(["A deliberately long session title that would otherwise wrap onto a second line on a phone", 1]);
-    expect(textOf(findByTestID(leaf, "session-row-origin"))).toBe("RSW • review · upd 3h");
+    expect(originParts(leaf)).toEqual({ lead: "RSW • review", age: "upd 3h" });
     expect(body.props.accessibilityLabel).toContain("Workstream Other work, epic No epic linked, workspace RSW • review");
     expect(textOf(findByTestID(leaf, "session-row-model")).startsWith("S6.1")).toBe(true);
     expect(body.props.accessibilityLabel).toContain("gpt-6.1-sol");
