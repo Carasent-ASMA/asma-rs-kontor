@@ -252,9 +252,11 @@ retaining evidence. A lost stream requires immediate readback. Preserve
 an uncertain input without sending again. A restarted foreground owner
 can reattach while that turn is running. A watcher that just issued the
 continuation may also listen once for that reserved input. A new
-non-review watch alone in a scan can keep that listener for a same-session
-resume through the first sixty seconds of the scan, rechecking ownership,
-authority and the input throughout. Other resumes have at most ten seconds.
+non-review watch that alone needs time in a scan can keep that listener
+for a same-session resume through the first sixty seconds of the scan,
+rechecking ownership, authority and the input throughout. A retained
+expired watch with no bound review or sealed reply is checked after a
+sole active job and still reports expiry. Other resumes have at most ten seconds.
 Provider switches have at most thirty. All remain within the original
 deadline. A destination may bind its session ID
 late. After an incomplete first transcript, only new activity on that

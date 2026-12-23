@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import time
 from contextlib import contextmanager
@@ -145,6 +146,35 @@ def retire(project, goal, *, interrupted=None):
             withdraw(db, goal)
 
 
+def _scan_order(db, jobs):
+    """Budget only. The lease holder still checks every reservation afresh."""
+    from . import dispatch
+
+    try:
+        rows = dict(db.execute("SELECT goal,body FROM supervised LEFT JOIN dispatch USING(goal)"))
+    except sqlite3.Error:
+        return jobs, True
+    busy = []
+    expired = []
+    for job in jobs:
+        try:
+            state = json.loads(rows[job[0]])
+            # Bound reviews can receive late replies. A sealed reply may
+            # still owe an owner notice. Neither is an expired ordinary job.
+            if not state.get("review_binding") and "reply_proof" not in state:
+                dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
+        except dispatch.DispatchError:
+            expired.append(job)
+            continue
+        except (ValueError, TypeError, AttributeError, KeyError, IndexError):
+            pass  # Missing or malformed data cannot establish expiry.
+        if busy:
+            return jobs, True  # Preserve normal rotation between potential peers.
+        busy.append(job)
+    # Do not charge slow authority checks for expired jobs to a sole listener.
+    return busy + expired, False
+
+
 def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
     from . import dispatch, notice
@@ -162,6 +192,10 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         ).fetchone():
             return []
         jobs = db.execute("SELECT goal, request FROM supervised ORDER BY rowid").fetchall()
+        if len(jobs) > 1:
+            jobs, shared = _scan_order(db, jobs)
+            if shared:
+                scan_until = None
     results = []
     for goal, raw in jobs:
         try:
@@ -273,7 +307,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     supervise=not receipt_only,
                     watch=request,
                     orphan=goal,
-                    scan_until=scan_until if len(jobs) == 1 else None,
+                    scan_until=scan_until,
                     authorize=verify,
                 )
                 status = receipt["status"]
