@@ -282,7 +282,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
     # Never extend a listener when other enrolled jobs are sharing the scan.
     started = time.monotonic()
     scan_until = started + 60
-    follow_until = started + 10
+    follow_left = 10.0
     check_authority()
     project = guidance._config(path)[0]
     with guidance._history(project) as db:
@@ -377,6 +377,8 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                     continue
                 if done:
                     raise ValueError("Settled review without a matching observation.")
+                # A send deadline never authorizes another attempt. A bound
+                # review can still yield a committed original reply afterward.
                 receipt_only = bool(state.get("review_paused"))
                 expired = False
                 try:
@@ -386,14 +388,23 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         expired = True
                     else:
                         receipt_only = True
+                follow_started = time.monotonic()
                 try:
                     withdrawable = _follow_job(
-                        project, goal, request, state, expired, verify, follow_until
+                        project,
+                        goal,
+                        request,
+                        state,
+                        expired,
+                        verify,
+                        time.monotonic() + follow_left,
                     )
                 except _VerifyRaised as failure:
                     raise failure.error
                 except Exception:
                     withdrawable = False
+                finally:
+                    follow_left -= time.monotonic() - follow_started
                 if expired:
                     if withdrawable:
                         with guidance._history(project, wait=False) as db:

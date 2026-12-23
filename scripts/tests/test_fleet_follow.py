@@ -1307,6 +1307,80 @@ class SweepFollow(unittest.TestCase):
         status.assert_not_called()
         notify.assert_not_called()
 
+    def test_dispatch_time_does_not_consume_follow_budget(self):
+        case = watched_case(self, self.parent)
+        add_second_job(case)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="running", minutes=1
+        )
+        clock = SimpleNamespace(value=1000.0)
+        dispatches = []
+
+        def dispatch(*args, **kwargs):
+            dispatches.append(1)
+            if len(dispatches) == 1:
+                clock.value += 11
+            return {"status": "accepted"}
+
+        with (
+            patch.object(
+                d.supervision, "time", SimpleNamespace(monotonic=lambda: clock.value)
+            ),
+            patch.object(d, "_dispatch", side_effect=dispatch) as dispatched,
+        ):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(
+            result,
+            [
+                {"goal_id": fixture.GOAL, "status": "accepted"},
+                {"goal_id": "second", "status": "accepted"},
+            ],
+        )
+        self.assertEqual(dispatched.call_count, 2)
+        self.assertEqual(case.subscribe_calls, [(self.parent, case.worker)] * 2)
+
+    def test_slow_follow_calls_share_at_most_ten_seconds_across_jobs(self):
+        case = watched_case(self, self.parent)
+        add_second_job(case)
+        add_second_job(case, "third")
+        case.subscribe_result["value"] = False
+        clock = SimpleNamespace(value=1000.0)
+
+        def slow_current(value, until=None):
+            clock.value += 2
+            return value
+
+        with (
+            patch.object(
+                d.supervision, "time", SimpleNamespace(monotonic=lambda: clock.value)
+            ),
+            patch.object(follow, "current", side_effect=slow_current) as current,
+            patch.object(d, "_dispatch", return_value={"status": "accepted"}) as dispatch,
+        ):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(
+            result,
+            [
+                {"goal_id": fixture.GOAL, "status": "accepted"},
+                {"goal_id": "second", "status": "accepted"},
+                {"goal_id": "third", "status": "accepted"},
+            ],
+        )
+        self.assertEqual(dispatch.call_count, 3)
+        self.assertEqual(current.call_count, 5)
+        self.assertEqual(case.subscribe_calls, [(self.parent, case.worker)] * 2)
+        self.assertEqual(clock.value, 1010.0)
+
     def test_send_expiry_more_than_24_hours_old_withdraws_without_status(self):
         case = watched_case(self, self.parent)
         case.current_map[case.worker] = None
