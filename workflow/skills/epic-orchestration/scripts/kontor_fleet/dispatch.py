@@ -2409,6 +2409,11 @@ def _dispatch(
             if review_target is not None:
                 _, token = notice.target(review_target, project, goal, state, binding)
                 require(token == state["review_notify"], "Notification grant changed before send.")
+            if owner and lead_subscribed is None:
+                try:
+                    lead_subscribed = follow.subscribe(owner, info["Id"]) is True
+                except Exception:
+                    lead_subscribed = False
             check_inputs()
             with guidance._history(project, wait=False) as db:
                 if enrolled:
@@ -2416,11 +2421,6 @@ def _dispatch(
                 _check_pending(db, goal, slot, state)
             if initiator is not None:
                 _release_guarded(project, goal, state, authorize)
-            if owner and lead_subscribed is None:
-                try:
-                    lead_subscribed = follow.subscribe(owner, info["Id"]) is True
-                except Exception:
-                    lead_subscribed = False
             _deadline({"expires_at": fresh["receipt"]["body"]["selected_validity"]["valid_until"]})
             _deadline(place)
             issued = True

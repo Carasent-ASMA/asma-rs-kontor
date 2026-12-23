@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -291,6 +293,9 @@ class FollowStatus(unittest.TestCase):
             {"structuredContent": {"snapshot": dict(valid, backgroundWork=[])}},
             {"structuredContent": {"snapshot": dict(valid, backgroundWork={"count": -1})}},
             {"structuredContent": {"snapshot": dict(valid, backgroundWork={"count": True})}},
+            {"structuredContent": {"snapshot": dict(valid, backgroundWork={"runningCount": -1})}},
+            {"structuredContent": {"snapshot": dict(valid, backgroundWork={"runningCount": True})}},
+            {"structuredContent": {"snapshot": dict(valid, backgroundWork={"runningCount": "0"})}},
         ]
         with patch.object(follow, "_call", return_value=None):
             self.assertIsNone(follow.worker_status(self.lead, self.worker))
@@ -430,6 +435,77 @@ class FollowCurrent(unittest.TestCase):
         self.assertEqual(follow.current("not-a-uuid"), "not-a-uuid")
 
 
+class FollowBudget(unittest.TestCase):
+    lead = identity(1)
+    worker = identity(2)
+
+    def test_no_time_left_returns_at_once(self):
+        past = time.monotonic() - 1
+        with (
+            patch.object(
+                follow.subprocess, "run", side_effect=AssertionError("no subprocess")
+            ) as run,
+            patch.object(follow, "_call", side_effect=AssertionError("no socket")) as call,
+            patch.object(follow, "_owner_endpoint", side_effect=AssertionError("no status")),
+        ):
+            self.assertIsNone(follow.current(identity(10), past))
+            self.assertFalse(follow.subscribe(self.lead, self.worker, past))
+            self.assertIsNone(follow.worker_status(self.lead, self.worker, past))
+            self.assertFalse(follow.notify(self.lead, self.worker, past))
+            run.assert_not_called()
+            call.assert_not_called()
+
+    def test_subprocess_and_socket_timeouts_use_remaining_budget(self):
+        clock = SimpleNamespace(value=100.0)
+        captured = []
+
+        def run(command, **kwargs):
+            captured.append((command[:2], kwargs["timeout"]))
+            if command[:2] == ["paseo", "ls"]:
+                return SimpleNamespace(returncode=0, stdout="[]", stderr="")
+            if command[:2] == ["paseo", "status"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='{"ownerEndpoint":"/synthetic/owner.sock"}',
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        class FakeConnection:
+            def __init__(self, endpoint, timeout):
+                captured.append((["socket"], timeout))
+
+            def request(self, *args, **kwargs):
+                raise RuntimeError("stop")
+
+            def close(self):
+                pass
+
+        with (
+            patch.object(follow, "time", SimpleNamespace(monotonic=lambda: clock.value)),
+            patch.object(follow.subprocess, "run", side_effect=run),
+            patch.object(follow, "_UnixConnection", FakeConnection),
+        ):
+            self.assertEqual(follow.current(identity(10), 104.0), identity(10))
+            self.assertEqual(follow.current(identity(10), 130.0), identity(10))
+            self.assertIsNone(follow._owner_endpoint(99.0))
+            self.assertTrue(follow.notify(self.lead, self.worker, 105.0))
+            self.assertTrue(follow.notify(self.lead, self.worker, 130.0))
+            with self.assertRaises(RuntimeError):
+                follow._call(self.lead, "get_agent_status", {}, 102.0)
+        self.assertEqual(
+            captured,
+            [
+                (["paseo", "ls"], 4.0),
+                (["paseo", "ls"], 10.0),
+                (["paseo", "send"], 5.0),
+                (["paseo", "send"], 15.0),
+                (["paseo", "status"], 2.0),
+                (["socket"], 2.0),
+            ],
+        )
+
+
 class DispatchFollow(unittest.TestCase):
     parent = identity(30)
 
@@ -487,8 +563,11 @@ class DispatchFollow(unittest.TestCase):
                 self.assertIs(receipt["lead_subscribed"], False)
 
     def test_no_parent_has_no_subscription_or_receipt_flag(self):
-        with patch.object(follow, "subscribe", side_effect=AssertionError("no parent")):
+        with patch.object(
+            follow, "subscribe", return_value=False
+        ) as subscribe:
             receipt = self.case.deliver()
+        subscribe.assert_not_called()
         self.assertEqual(self.case.sends, [fixture.PROMPT])
         self.assertNotIn("lead_subscribed", receipt)
 
@@ -519,19 +598,19 @@ def watched_case(case, parent=None):
     status_result = {"value": None}
     notify_result = {"value": True}
 
-    def subscribe(lead, worker):
+    def subscribe(lead, worker, until=None):
         subscribe_calls.append((lead, worker))
         return subscribe_result["value"]
 
-    def current(value):
+    def current(value, until=None):
         current_calls.append(value)
         return current_map.get(value, value)
 
-    def worker_status(lead, worker):
+    def worker_status(lead, worker, until=None):
         status_calls.append((lead, worker))
         return deepcopy(status_result["value"])
 
-    def notify(lead, worker):
+    def notify(lead, worker, until=None):
         notify_calls.append((lead, worker))
         value = notify_result["value"]
         if isinstance(value, list):
@@ -604,6 +683,51 @@ def insert_review(case):
         db.execute(
             "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
             (state["revision"], json.dumps(state, sort_keys=True), fixture.GOAL),
+        )
+
+
+def set_send_expiry(case, value):
+    state = case.state
+    state["attempts"][-1]["send_expiry"] = value
+    state["revision"] += 1
+    with guidance._history(case.project) as db:
+        db.execute(
+            "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
+            (state["revision"], json.dumps(state, sort_keys=True), fixture.GOAL),
+        )
+    return state
+
+
+def ledger_writable(project):
+    path = guidance._state_file(project)
+    try:
+        with closing(sqlite3.connect(path, timeout=0)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.rollback()
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
+def add_second_job(case, goal="second"):
+    with guidance._history(case.project) as db:
+        raw = db.execute(
+            "SELECT request FROM supervised WHERE goal=?", (fixture.GOAL,)
+        ).fetchone()[0]
+        state = json.loads(
+            db.execute(
+                "SELECT body FROM dispatch WHERE goal=?", (fixture.GOAL,)
+            ).fetchone()[0]
+        )
+    request = json.loads(raw)
+    request2 = dict(request, goal_id=goal)
+    state2 = deepcopy(state)
+    state2["recovery"]["watch"] = guidance._hash(request2)
+    with guidance._history(case.project) as db:
+        db.execute("INSERT INTO supervised VALUES (?,?)", (goal, json.dumps(request2)))
+        db.execute(
+            "INSERT INTO dispatch VALUES (?,?,?)",
+            (goal, state2["revision"], json.dumps(state2, sort_keys=True)),
         )
 
 
@@ -754,6 +878,35 @@ class SweepFollow(unittest.TestCase):
         self.assertEqual(self.case.status_calls, [(moved_lead, moved_worker)])
         self.assertEqual(self.counts()["supervised"], 0)
 
+    def test_notice_record_is_written_after_send_with_wait(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="idle", minutes=20, background=1
+        )
+        events = []
+        real_history = guidance._history
+        stub_notify = follow.notify
+
+        def notify(lead, worker, until=None):
+            result = stub_notify(lead, worker, until)
+            events.append(("notify", result))
+            return result
+
+        def history(project, *, wait=True):
+            if events:
+                events.append(("history", wait))
+            return real_history(project, wait=wait)
+
+        with (
+            patch.object(follow, "notify", notify),
+            patch.object(guidance, "_history", history),
+        ):
+            scan_live(case)
+        self.assertEqual(events[:2], [("notify", True), ("history", True)])
+        self.assertEqual(
+            self.notice_rows(), [(fixture.GOAL, self.parent, case.worker)]
+        )
+
     def test_stuck_background_notice_sent_once_and_survives_expiry(self):
         self.case.status_result["value"] = status_snapshot(
             self.case.worker,
@@ -898,6 +1051,10 @@ class SweepFollow(unittest.TestCase):
                             db.execute("SELECT count(*) FROM lead_follow").fetchone()[0], 0
                         )
                 self.assertEqual(d._read_state(case.project, fixture.GOAL), case.state)
+                self.assertEqual(
+                    case.current_calls,
+                    [case.worker] if target == "worker" else [case.worker, self.parent],
+                )
                 self.assertEqual(case.subscribe_calls, [])
                 self.assertEqual(case.status_calls, [])
                 self.assertEqual(case.notify_calls, [])
@@ -926,6 +1083,391 @@ class SweepFollow(unittest.TestCase):
                     )
                 self.assertEqual(result, [{"goal_id": fixture.GOAL, "status": "accepted"}])
                 dispatch.assert_called_once()
+
+    def test_raw_ids_are_not_saved_instead_of_current_ids(self):
+        case = watched_case(self, self.parent)
+        moved_lead, moved_worker = identity(41), identity(42)
+        case.current_map.update({self.parent: moved_lead, case.worker: moved_worker})
+        case.status_result["value"] = status_snapshot(
+            moved_worker, status="running", minutes=1
+        )
+        scan_expired(case)
+        self.assertEqual(case.subscribe_calls, [(moved_lead, moved_worker)])
+        with guidance._history(case.project, wait=False) as db:
+            pair = db.execute("SELECT lead, worker FROM lead_follow").fetchone()
+        self.assertEqual(tuple(pair), (moved_lead, moved_worker))
+
+    def test_saved_pair_check_notices_a_lead_only_move(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="running", minutes=1
+        )
+        scan_expired(case)
+        self.assertEqual(case.subscribe_calls, [(self.parent, case.worker)])
+        moved = identity(41)
+        case.current_map[self.parent] = moved
+        scan_expired(case)
+        self.assertEqual(case.subscribe_calls[-1], (moved, case.worker))
+        with guidance._history(case.project, wait=False) as db:
+            pair = db.execute("SELECT lead, worker FROM lead_follow").fetchone()
+        self.assertEqual(tuple(pair), (moved, case.worker))
+
+    def test_external_follow_calls_hold_no_ledger_lock(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="idle", minutes=20, background=1
+        )
+        seen = []
+        real_subscribe = follow.subscribe
+        real_notify = follow.notify
+
+        def subscribe(lead, worker, until=None):
+            seen.append(("subscribe", ledger_writable(case.project)))
+            return real_subscribe(lead, worker, until)
+
+        def notify(lead, worker, until=None):
+            seen.append(("notify", ledger_writable(case.project)))
+            return real_notify(lead, worker, until)
+
+        with (
+            patch.object(follow, "subscribe", subscribe),
+            patch.object(follow, "notify", notify),
+        ):
+            scan_live(case)
+        self.assertEqual({name for name, _ in seen}, {"subscribe", "notify"})
+        self.assertTrue(all(writable for _, writable in seen), seen)
+
+    def test_expired_snapshot_for_another_worker_never_stops_supervision(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            identity(99), status="closed", minutes=30
+        )
+        self.assertEqual(
+            scan_expired(case), [{"goal_id": fixture.GOAL, "status": "expired"}]
+        )
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 1
+            )
+
+    def test_expired_unreadable_status_is_not_counted_as_stopped(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = None
+        self.assertEqual(
+            scan_expired(case), [{"goal_id": fixture.GOAL, "status": "expired"}]
+        )
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 1
+            )
+
+    def test_stuck_background_notice_not_sent_for_error_or_closed_workers(self):
+        for status in ("error", "closed"):
+            with self.subTest(status=status):
+                case = watched_case(self, self.parent)
+                case.status_result["value"] = status_snapshot(
+                    case.worker, status=status, minutes=30, background=1
+                )
+                self.assertEqual(scan_live(case)[0]["status"], "accepted")
+                self.assertEqual(scan_expired(case)[0]["status"], "expired")
+                self.assertEqual(case.notify_calls, [])
+                with guidance._history(case.project, wait=False) as db:
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM supervised").fetchone()[0], 1
+                    )
+
+    def test_follow_exception_does_not_block_dispatch_or_a_later_job(self):
+        case = watched_case(self, self.parent)
+        with (
+            patch.object(
+                d.supervision, "_follow_job", side_effect=RuntimeError("boom")
+            ),
+            patch.object(d, "_dispatch", return_value={"status": "accepted"}) as dispatch,
+        ):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(result, [{"goal_id": fixture.GOAL, "status": "accepted"}])
+        dispatch.assert_called_once()
+
+        case = watched_case(self, self.parent)
+        add_second_job(case)
+        with (
+            patch.object(follow, "current", side_effect=RuntimeError("boom")),
+            patch.object(d, "_dispatch", return_value={"status": "accepted"}) as dispatch,
+        ):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(
+            result,
+            [
+                {"goal_id": fixture.GOAL, "status": "accepted"},
+                {"goal_id": "second", "status": "accepted"},
+            ],
+        )
+        self.assertEqual(dispatch.call_count, 2)
+
+    def test_follow_budget_bounds_slow_calls_and_keeps_scan_time(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="running", minutes=1
+        )
+        clock = SimpleNamespace(value=1000.0)
+        clock.monotonic = lambda: clock.value
+        seen = {}
+
+        def slow_current(value, until=None):
+            seen.setdefault("until", until)
+            clock.value += 6
+            return value
+
+        with (
+            patch.object(
+                d.supervision, "time", SimpleNamespace(monotonic=clock.monotonic)
+            ),
+            patch.object(follow, "current", side_effect=slow_current) as current,
+            patch.object(follow, "subscribe") as subscribe,
+            patch.object(follow, "worker_status") as status,
+            patch.object(follow, "notify") as notify,
+            patch.object(
+                d,
+                "_dispatch",
+                side_effect=lambda *args, **kwargs: seen.update(
+                    left=kwargs["scan_until"] - clock.monotonic()
+                )
+                or {"status": "accepted"},
+            ),
+        ):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(result, [{"goal_id": fixture.GOAL, "status": "accepted"}])
+        self.assertEqual(seen["until"], 1010.0)
+        self.assertEqual(current.call_count, 2)
+        self.assertGreaterEqual(seen["left"], 45.0)
+        subscribe.assert_not_called()
+        status.assert_not_called()
+        notify.assert_not_called()
+        with guidance._history(case.project, wait=False) as db:
+            self.assertIsNone(
+                db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='lead_follow' AND type='table'"
+                ).fetchone()
+            )
+
+    def test_exhausted_follow_budget_leaves_later_job_untouched_but_processed(self):
+        case = watched_case(self, self.parent)
+        add_second_job(case)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="idle", minutes=20, background=1
+        )
+        clock = SimpleNamespace(value=1000.0)
+        clock.monotonic = lambda: clock.value
+
+        def slow_current(value, until=None):
+            clock.value += 6
+            return value
+
+        with (
+            patch.object(
+                d.supervision, "time", SimpleNamespace(monotonic=clock.monotonic)
+            ),
+            patch.object(follow, "current", side_effect=slow_current) as current,
+            patch.object(follow, "subscribe") as subscribe,
+            patch.object(follow, "worker_status") as status,
+            patch.object(follow, "notify") as notify,
+            patch.object(d, "_dispatch", return_value={"status": "accepted"}) as dispatch,
+        ):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(
+            result,
+            [
+                {"goal_id": fixture.GOAL, "status": "accepted"},
+                {"goal_id": "second", "status": "accepted"},
+            ],
+        )
+        self.assertEqual(dispatch.call_count, 2)
+        self.assertEqual(current.call_count, 2)
+        subscribe.assert_not_called()
+        status.assert_not_called()
+        notify.assert_not_called()
+
+    def test_send_expiry_more_than_24_hours_old_withdraws_without_status(self):
+        case = watched_case(self, self.parent)
+        case.current_map[case.worker] = None
+        case.status_result["value"] = None
+        now = datetime.now(timezone.utc)
+        set_send_expiry(
+            case, (now - timedelta(hours=23)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        scan_expired(case)
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 1
+            )
+        set_send_expiry(
+            case, (now - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        self.assertEqual(
+            scan_expired(case), [{"goal_id": fixture.GOAL, "status": "expired"}]
+        )
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 0
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM dispatch").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM slots").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM pins").fetchone()[0], 0
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM results").fetchone()[0], 0
+            )
+        self.assertEqual(case.subscribe_calls, [])
+        self.assertEqual(case.status_calls, [])
+        self.assertEqual(case.notify_calls, [])
+
+        for status in ("running", "idle", "closed"):
+            with self.subTest(status=status):
+                case = watched_case(self, self.parent)
+                case.status_result["value"] = status_snapshot(
+                    case.worker, status=status, minutes=30, background=1
+                )
+                set_send_expiry(
+                    case,
+                    (now - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                )
+                self.assertEqual(
+                    scan_expired(case),
+                    [{"goal_id": fixture.GOAL, "status": "expired"}],
+                )
+                self.assertEqual(case.subscribe_calls, [])
+                self.assertEqual(case.status_calls, [])
+                self.assertEqual(case.notify_calls, [])
+                with guidance._history(case.project, wait=False) as db:
+                    self.assertEqual(
+                        db.execute("SELECT count(*) FROM supervised").fetchone()[0], 0
+                    )
+
+    def test_verify_before_notify_and_withdraw_holds_on_failure(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="idle", minutes=20, background=1
+        )
+        calls = []
+
+        def authority():
+            calls.append(1)
+            if len(calls) >= 3:
+                raise ValueError("authority changed")
+            return fixture.DIGEST
+
+        with patch.object(d, "_dispatch", return_value={"status": "accepted"}) as dispatch:
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                authority,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(result, [{"goal_id": fixture.GOAL, "status": "held"}])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(case.notify_calls, [])
+        dispatch.assert_not_called()
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 1
+            )
+
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="closed", minutes=30
+        )
+        calls = []
+
+        def authority_withdraw():
+            calls.append(1)
+            if len(calls) >= 3:
+                raise ValueError("authority changed")
+            return fixture.DIGEST
+
+        with patch.object(d, "_deadline", side_effect=d.DispatchError("expired")):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                authority_withdraw,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(result, [{"goal_id": fixture.GOAL, "status": "held"}])
+        self.assertEqual(len(calls), 3)
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 1
+            )
+
+
+class SweepHeartbeat(unittest.TestCase):
+    parent = identity(40)
+
+    def test_heartbeat_only_gives_no_notice_and_allows_withdrawal(self):
+        worker = "12345678-0000-0000-0000-000000000000"
+        updated = (datetime.now(timezone.utc) - timedelta(minutes=20)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        snapshot = {
+            "id": worker,
+            "status": "idle",
+            "updatedAt": updated,
+            "pendingPermissions": [],
+            "backgroundWork": {"count": 1, "runningCount": 0},
+        }
+        with patch.object(
+            follow,
+            "_call",
+            return_value={"structuredContent": {"snapshot": snapshot}},
+        ):
+            status = follow.worker_status(self.parent, worker)
+        self.assertEqual(status["background_count"], 0)
+        case = watched_case(self, self.parent)
+        self.assertEqual(case.worker, worker)
+        case.status_result["value"] = status
+        self.assertEqual(scan_live(case)[0]["status"], "accepted")
+        self.assertEqual(case.notify_calls, [])
+        self.assertEqual(scan_expired(case)[0]["status"], "expired")
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 0
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM dispatch").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM slots").fetchone()[0], 1
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM pins").fetchone()[0], 0
+            )
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM results").fetchone()[0], 0
+            )
 
 
 class SweepNoParent(unittest.TestCase):

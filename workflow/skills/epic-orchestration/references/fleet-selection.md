@@ -257,7 +257,9 @@ A worker whose turn ended with a background command still running is not
 reported by Paseo as finished. If it stays idle with background work for 15
 minutes, Kontor sends the lead one notice starting "Automatic Kontor notice,
 not from a person." The lead checks once whether the work is done and whether
-the command is stuck. The notice does not claim the work is complete.
+the command is stuck. The notice does not claim the work is complete. Kontor
+stops following an ordinary job 10 minutes after its worker stopped (or 24
+hours after the deadline), keeping the slot and recording no result.
 
 A foreground wait on a running, reserved input can observe its native
 `turn_completed` event. It must match the active agent, provider, session

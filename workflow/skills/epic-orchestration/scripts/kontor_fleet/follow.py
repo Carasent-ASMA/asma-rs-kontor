@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -16,6 +17,15 @@ _LIST_TIMEOUT = 10
 _SEND_TIMEOUT = 15
 _MAX_RESPONSE = 64 * 1024
 _CONTINUED_FROM = "zerosub.continued-from"
+
+
+def _limit(own: float, until: float | None) -> float | None:
+    if until is None:
+        return own
+    left = until - time.monotonic()
+    if left <= 0:
+        return None
+    return min(own, left)
 
 
 def valid_agent_id(value: object) -> bool:
@@ -41,13 +51,16 @@ class _UnixConnection(http.client.HTTPConnection):
         self.sock = connection
 
 
-def _owner_endpoint() -> str | None:
+def _owner_endpoint(until: float | None = None) -> str | None:
+    timeout = _limit(_TIMEOUT, until)
+    if timeout is None:
+        return None
     result = subprocess.run(
         ["paseo", "status", "--json"],
         capture_output=True,
         encoding="utf-8",
         check=False,
-        timeout=_TIMEOUT,
+        timeout=timeout,
     )
     if result.returncode != 0:
         return None
@@ -87,9 +100,17 @@ def _messages(text: str):
                 continue
 
 
-def _call(lead: str, name: str, arguments: dict) -> dict | None:
-    endpoint = _owner_endpoint()
+def _call(
+    lead: str, name: str, arguments: dict, until: float | None = None
+) -> dict | None:
+    timeout = _limit(_TIMEOUT, until)
+    if timeout is None:
+        return None
+    endpoint = _owner_endpoint(until)
     if endpoint is None:
+        return None
+    timeout = _limit(_TIMEOUT, until)
+    if timeout is None:
         return None
     body = json.dumps(
         {
@@ -100,7 +121,7 @@ def _call(lead: str, name: str, arguments: dict) -> dict | None:
         },
         separators=(",", ":"),
     ).encode("utf-8")
-    connection = _UnixConnection(endpoint, _TIMEOUT)
+    connection = _UnixConnection(endpoint, timeout)
     try:
         connection.request(
             "POST",
@@ -127,16 +148,18 @@ def _call(lead: str, name: str, arguments: dict) -> dict | None:
     return None
 
 
-def subscribe(lead: object, worker: object) -> bool:
+def subscribe(lead: object, worker: object, until: float | None = None) -> bool:
     """Confirm the lead's durable subscription to this exact live worker."""
     try:
+        if _limit(_TIMEOUT, until) is None:
+            return False
         if (
             not valid_agent_id(lead)
             or not valid_agent_id(worker)
             or lead == worker
         ):
             return False
-        result = _call(lead, "subscribe_agent", {"agentId": worker})
+        result = _call(lead, "subscribe_agent", {"agentId": worker}, until)
         if result is None or result.get("isError") is True:
             return False
         content = result.get("structuredContent")
@@ -151,12 +174,16 @@ def subscribe(lead: object, worker: object) -> bool:
         return False
 
 
-def worker_status(lead: object, worker: object) -> dict | None:
+def worker_status(
+    lead: object, worker: object, until: float | None = None
+) -> dict | None:
     """Read one validated worker snapshot through the owner socket."""
     try:
+        if _limit(_TIMEOUT, until) is None:
+            return None
         if not valid_agent_id(lead) or not valid_agent_id(worker):
             return None
-        result = _call(lead, "get_agent_status", {"agentId": worker})
+        result = _call(lead, "get_agent_status", {"agentId": worker}, until)
         if result is None or result.get("isError") is True:
             return None
         content = result.get("structuredContent")
@@ -188,7 +215,10 @@ def worker_status(lead: object, worker: object) -> dict | None:
             work = snapshot["backgroundWork"]
             if not isinstance(work, dict):
                 return None
-            count = work.get("count")
+            if "runningCount" in work:
+                count = work.get("runningCount")
+            else:
+                count = work.get("count")
             if type(count) is not int or count < 0:
                 return None
         else:
@@ -204,8 +234,13 @@ def worker_status(lead: object, worker: object) -> dict | None:
         return None
 
 
-def _continuations(agent_id: str) -> set[str] | None:
+def _continuations(
+    agent_id: str, until: float | None = None
+) -> set[str] | None:
     try:
+        timeout = _limit(_LIST_TIMEOUT, until)
+        if timeout is None:
+            return None
         result = subprocess.run(
             [
                 "paseo",
@@ -219,7 +254,7 @@ def _continuations(agent_id: str) -> set[str] | None:
             capture_output=True,
             encoding="utf-8",
             check=False,
-            timeout=_LIST_TIMEOUT,
+            timeout=timeout,
         )
         if result.returncode != 0:
             return None
@@ -239,15 +274,17 @@ def _continuations(agent_id: str) -> set[str] | None:
         return None
 
 
-def current(agent_id: object) -> object:
+def current(agent_id: object, until: float | None = None) -> object:
     """Follow a ZeroSub continuation label while the next agent is certain."""
+    if _limit(_LIST_TIMEOUT, until) is None:
+        return None
     if not valid_agent_id(agent_id):
         return agent_id
     seen = {agent_id}
     current_id = agent_id
     while True:
         try:
-            candidates = _continuations(current_id)
+            candidates = _continuations(current_id, until)
         except Exception:
             return None
         if candidates is None:
@@ -263,9 +300,11 @@ def current(agent_id: object) -> object:
         current_id = following
 
 
-def notify(lead: object, worker: object) -> bool:
+def notify(lead: object, worker: object, until: float | None = None) -> bool:
     """Tell the lead once that an idle worker still has background work."""
     try:
+        if _limit(_SEND_TIMEOUT, until) is None:
+            return False
         if not valid_agent_id(lead) or not valid_agent_id(worker):
             return False
         text = (
@@ -274,12 +313,15 @@ def notify(lead: object, worker: object) -> bool:
             "so Paseo will not report it as finished. The lead should check once whether "
             "the work is done and whether the command is stuck."
         )
+        timeout = _limit(_SEND_TIMEOUT, until)
+        if timeout is None:
+            return False
         result = subprocess.run(
             ["paseo", "send", lead, "--no-wait", "--behavior", "steer", "--prompt", text],
             capture_output=True,
             encoding="utf-8",
             check=False,
-            timeout=_SEND_TIMEOUT,
+            timeout=timeout,
         )
         return result.returncode == 0
     except Exception:
