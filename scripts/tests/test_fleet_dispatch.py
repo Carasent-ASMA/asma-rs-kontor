@@ -8,9 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(
@@ -77,6 +78,9 @@ class Dispatch(unittest.TestCase):
         self.sends = []
         self.reject = True
         self.lose = None
+        self.hide_reads = 0
+        self.pending_sent = None
+        self.running_after_send = False
         self.wrong = False
         self.refusal = "[System Error] Insufficient Balance (request_id: r1)"
         for obj, key, call in [
@@ -163,12 +167,24 @@ class Dispatch(unittest.TestCase):
         if args[0] == "inspect":
             return a["info"]
         if args[0] == "logs":
+            if self.pending_sent is not None:
+                if self.hide_reads > 0:
+                    self.hide_reads -= 1
+                else:
+                    a["rows"].append(self.pending_sent)
+                    self.pending_sent = None
             return dict(agentId="wrong" if self.wrong else args[1], items=a["rows"])
         self.assertEqual(args[:5], ("send", args[1], "--behavior", "queue", "--no-wait"))
         text = Path(args[-1]).read_text()
         self.sends.append(text)
         if self.lose != "before":
-            a["rows"].append(dict(type="user_message", text=text, messageId="task"))
+            sent = dict(type="user_message", text=text, messageId="task")
+            if self.hide_reads:
+                self.pending_sent = sent
+            else:
+                a["rows"].append(sent)
+        if self.running_after_send:
+            a["info"]["Status"] = a["seat"]["status"] = "running"
         if self.lose:
             raise d.direct.DirectRouteError("timeout")
         return {"agentId": args[1]}
@@ -185,6 +201,24 @@ class Dispatch(unittest.TestCase):
             lambda *_: None,
             **kw,
         )
+
+    @contextmanager
+    def from_parent(self):
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        self.reject = False
+        try:
+            with (
+                patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+                patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+                patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+                patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+                patch.object(d.follow, "subscribe", return_value=True),
+            ):
+                yield
+        finally:
+            tooling.write_text(base)
 
     def test_unwatched_placement_respects_existing_owner_in_both_modes(self):
         project = d.guidance._config(self.root)[0]
@@ -453,6 +487,60 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.deliver()["status"], "uncertain")
         self.assertEqual(self.deliver()["status"], "uncertain")
         self.assertEqual(self.sends, [PROMPT])
+
+    def test_uncertain_after_send_reads_until_accepted_without_second_send(self):
+        self.reject = False
+        self.hide_reads = 1
+        clock = SimpleNamespace(value=1000.0)
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock.value += seconds
+
+        with patch.object(
+            d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
+        ):
+            receipt = self.deliver()
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertNotIn("note", receipt)
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(waits, [1.0])
+        project = d.guidance._config(self.root)[0]
+        state = d._read_state(project, GOAL)
+        self.assertEqual(state["phase"], "accepted")
+        self.assertEqual(state["attempts"][-1]["accepted_id"], "task")
+
+    def test_uncertain_after_send_adds_note_after_bounded_readback(self):
+        self.reject = False
+        self.hide_reads = 100
+        clock = SimpleNamespace(value=1000.0)
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock.value += seconds
+
+        project = d.guidance._config(self.root)[0]
+        with patch.object(
+            d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
+        ):
+            receipt = self.deliver()
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual(receipt["phase"], "sending")
+        self.assertEqual(receipt["note"], d._SEND_READBACK_NOTE)
+        self.assertIn("handed to Paseo", receipt["note"])
+        self.assertIn("not confirmed yet", receipt["note"])
+        self.assertIn("Kontor keeps checking", receipt["note"])
+        self.assertIn("do not send it again", receipt["note"])
+        self.assertEqual(self.sends, [PROMPT])
+        self.assertEqual(waits, [1.0] * 20)
+        self.assertEqual(clock.value, 1020.0)
+        state = d._read_state(project, GOAL)
+        self.assertEqual(state["phase"], "sending")
+        self.assertNotIn("note", state)
+        self.assertNotIn("reply_proof", state)
 
     def test_unknown_refusal_is_not_a_fallback_trigger(self):
         self.refusal = "Please retry: Insufficient Balance"
@@ -1052,6 +1140,97 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("Parent work requires", message)
         self.assertEqual(case.sends, [])
         self.assertEqual(len(case.agents), 1)
+
+    def test_parent_accepted_running_returns_without_waiting(self):
+        self.running_after_send = True
+        with self.from_parent():
+            with (
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertIs(receipt["lead_subscribed"], True)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_parent_accepted_after_readback_returns_without_waiting(self):
+        self.running_after_send = True
+        self.hide_reads = 1
+        clock = SimpleNamespace(value=1000.0)
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            clock.value += seconds
+
+        with self.from_parent():
+            with (
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+                patch.object(
+                    d, "time", SimpleNamespace(monotonic=lambda: clock.value, sleep=sleep)
+                ),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertIs(receipt["lead_subscribed"], True)
+        self.assertEqual(waits, [1.0])
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_parent_repeat_command_while_running_does_not_wait_or_resend(self):
+        with self.from_parent():
+            first = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+            self.assertEqual(first["status"], "accepted")
+            self.agents[-1]["info"]["Status"] = "running"
+            self.agents[-1]["seat"]["status"] = "running"
+            with (
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
+    def test_parent_formal_review_still_waits(self):
+        with self.from_parent():
+            self.assertEqual(
+                self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)["status"],
+                "accepted",
+            )
+            project = d.guidance._config(self.root)[0]
+            state = d._read_state(project, GOAL)
+            state["review_binding"] = {"test": "formal review"}
+            state["revision"] += 1
+            with d.guidance._history(project) as db:
+                db.execute(
+                    "UPDATE dispatch SET revision=?, body=? WHERE goal=?",
+                    (state["revision"], json.dumps(state, sort_keys=True), GOAL),
+                )
+            self.agents[-1]["info"]["Status"] = "running"
+            self.agents[-1]["seat"]["status"] = "running"
+            with patch.object(d.reply, "wait", return_value=None) as wait:
+                result = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(wait.call_count, 1)
+        self.assertEqual(result["status"], "history_unconfirmed")
+        self.assertEqual(self.sends, [PROMPT])
+
+    def test_caller_without_parent_still_waits_when_running(self):
+        self.reject = False
+        self.running_after_send = True
+        with (
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.reply, "wait", return_value=None) as reply_wait,
+            patch.object(d, "_wait_turn", return_value=False) as wait,
+        ):
+            receipt = self.deliver(supervise=True)
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertEqual(reply_wait.call_count, 1)
+        self.assertEqual(wait.call_count, 1)
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
 
     def test_supervision_without_a_grant_keeps_foreground_delivery(self):
         self.reject = False

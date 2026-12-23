@@ -267,6 +267,12 @@ the command is stuck. The notice does not claim the work is complete. Kontor
 stops following an ordinary job 10 minutes after its worker stopped (or 24
 hours after the deadline), keeping the slot and recording no result.
 
+Kontor also sends one notice when the confirmed current worker is closed with
+no pending permission or background work and its last activity is at least 5
+minutes old. The notice does not claim the worker died or the work is
+unfinished; the lead checks once what was delivered, then records the result
+or messages the same worker to continue (a replacement only if that fails).
+
 A foreground wait on a running, reserved input can observe its native
 `turn_completed` event. It must match the active agent, provider, session
 and turn. The event's previously absent metrics must appear on the exact
@@ -446,8 +452,10 @@ permissions before any replacement. Keep compatible checkpoint and workflow
 readers until the outstanding generation has been reconciled.
 
 Supervised dispatch (the project default) waits on the native turn until
-the original deadline. After a caller restart, repeat the command with
-the original inputs. It checks the existing reservation and timeline
+the original deadline. A lead inside Paseo gets the receipt back as soon
+as the work is accepted and is woken later. After a caller restart,
+repeat the command with the original inputs. It checks the existing
+reservation and timeline
 before considering a continuation. Callers outside a Paseo agent may
 use `--no-supervise` for an asynchronous handoff; use `--observe` for
 readback alone. Older or
