@@ -219,7 +219,7 @@ def work_changes(place: dict, data: bytes) -> bytes:
     )
 
 
-def snapshot(place: dict) -> tuple[str, str]:
+def snapshot(place: dict, timeout: float = 15) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
     if any(
@@ -231,9 +231,11 @@ def snapshot(place: dict) -> tuple[str, str]:
         try:
             return subprocess.check_output(
                 ["git", "--no-optional-locks", "-C", str(root), *args],
-                timeout=15,
+                timeout=timeout,
                 stderr=subprocess.DEVNULL,
             )
+        except subprocess.TimeoutExpired:
+            raise ValueError("Checkout read timed out.") from None
         except (OSError, subprocess.SubprocessError):
             raise ValueError("Cannot read the owned checkout.") from None
 

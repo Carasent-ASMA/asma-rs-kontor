@@ -685,6 +685,110 @@ class NativeHandoff(unittest.TestCase):
         save()
         self.assertIn("pool", plan())
 
+    def test_zerosub_accepts_ready_claude_api_key_plan(self):
+        cli = fake_cli(self)
+        native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
+        formatter = (
+            cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+        )
+        formatter.parent.mkdir(parents=True)
+        formatter.symlink_to(native)
+        rows = [
+            dict(
+                seqStart=1,
+                seqEnd=1,
+                turnId="initial",
+                provider="codex",
+                item=dict(
+                    type="user_message",
+                    messageId="input",
+                    text="Continue the saved draft",
+                ),
+            ),
+            dict(
+                seqStart=2,
+                seqEnd=2,
+                turnId="initial",
+                provider="codex",
+                item=dict(type="assistant_message", text="KONTOR_HANDOFF test"),
+            ),
+        ]
+        page = dict(agentId="id", epoch="generation", activeSegmentStartSeq=0, entries=rows)
+        agent = dict(
+            id="id",
+            title="Task",
+            provider="codex",
+            model="source",
+            currentModeId="auto-review",
+            effectiveThinkingOptionId="xhigh",
+            status="idle",
+            cwd="/work",
+            workspaceId="workspace",
+            pendingPermissions=[],
+            waitingOn=0,
+            runtimeInfo={"sessionId": "before"},
+            persistence={"sessionId": "before"},
+        )
+        install = dict(
+            identity=dict(kind="npm", packageName="@kapybara/zerosub"),
+            currentRevision="1.46.0",
+        )
+        plugin = dict(id="zerosub", enabled=True, status="running", installation=install)
+        account = dict(
+            id="account-1",
+            label="Primary",
+            family="claude",
+            auth="subscription",
+            plan="API key",
+            status="ready",
+            disabled=False,
+            limitedUntil=None,
+            ceilingHit=False,
+        )
+        pool = dict(
+            version=1,
+            autoSwitch=True,
+            agents=[],
+            providers={"codex": "codex", "claude": "claude"},
+            accounts=[account],
+        )
+        (cli / "page.json").write_text(
+            json.dumps(dict(page=page, agent=agent, plugin=plugin, pool=pool, queue=[]))
+        )
+        attempt = dict(
+            agent_id="id",
+            accepted_id="input",
+            provider="codex",
+            model="source",
+            mode="auto-review",
+            effort="xhigh",
+        )
+        place = dict(cwd="/work", workspace_id="workspace")
+        session = d.guidance._hash(["host", "id", "before", "generation", 0])
+        text = d.continuation.instruction({"message_id": "input"}, "nonce")
+        record = dict(
+            switch=dict(
+                id="reserved",
+                source=attempt,
+                target=dict(
+                    provider="claude", model="destination", mode="auto", effort="xhigh"
+                ),
+                session=session,
+                last=d._sha("KONTOR_HANDOFF test"),
+                error=None,
+                prior_input="input",
+                expiry=4102444800000,
+            ),
+            nonce="nonce",
+            seq=2,
+            prompt_hash=d._sha(text),
+            reason="handoff",
+        )
+        self.assertIn(
+            "pool",
+            d.continuation.native_switch(attempt, place, "Task", record, "plan"),
+        )
+
     def exercise(self, pooled):
         cli = fake_cli(self)
         sdk = cli / "node_modules/@anthropic-ai/claude-agent-sdk"

@@ -590,7 +590,9 @@ directory from the original proposal. Supply a JSON file with
 text except `evidence`, a nonempty object in the verifier's receipt.
 `evidence_path` is the receipt's absolute path; the receipt repeats the
 first four fields and adds `evidence` with the independent checks and
-artifact references.
+artifact references. The result file and the receipt belong outside the
+repository, next to the assignment file, when the lead may not write to
+the repository.
 
 ```sh
 {{ project.cli.command }} --config-dir "$PIN" fleet guidance-result --result result.json

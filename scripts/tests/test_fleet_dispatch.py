@@ -544,6 +544,21 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("note", state)
         self.assertNotIn("reply_proof", state)
 
+    def test_parent_send_without_return_does_not_read_again(self):
+        self.lose = "before"
+        with self.from_parent():
+            with (
+                patch.object(d.time, "sleep", side_effect=AssertionError("slept")) as sleep,
+                patch.object(d.reply, "wait", side_effect=AssertionError("waited")),
+                patch.object(d, "_wait_turn", side_effect=AssertionError("waited")),
+            ):
+                receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(receipt["status"], "uncertain")
+        self.assertEqual(receipt["phase"], "sending")
+        self.assertNotIn("note", receipt)
+        self.assertEqual(self.sends, [PROMPT])
+        sleep.assert_not_called()
+
     def test_caller_without_parent_first_uncertain_returns_without_readback(self):
         self.reject = False
         self.hide_reads = 1
@@ -1165,6 +1180,103 @@ class Dispatch(unittest.TestCase):
                     self.assertEqual(self.sends, [])
                     self.assertFalse(d._has_reservation(project, GOAL))
 
+    def test_checkout_timeout_reports_unjudged_git_check_without_reservation(self):
+        self.reject = False
+        timeouts = []
+
+        def timeout(command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            if len(timeouts) == 1:
+                return b"a" * 40
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(subprocess, "check_output", side_effect=timeout):
+            with self.assertRaises(d.DispatchError) as caught:
+                self.deliver()
+        self.assertEqual(
+            str(caught.exception),
+            "The Git check took too long; the checkout was not judged; "
+            "running the same command again is safe.",
+        )
+        self.assertEqual(timeouts, [60, 60])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse(
+            d._has_reservation(d.guidance._config(self.root)[0], GOAL)
+        )
+
+    def test_checkout_other_git_failure_keeps_existing_message(self):
+        def failed(command, **kwargs):
+            raise subprocess.CalledProcessError(128, command)
+
+        with patch.object(subprocess, "check_output", side_effect=failed):
+            with self.assertRaises(d.DispatchError) as caught:
+                self.deliver()
+        self.assertEqual(str(caught.exception), "Cannot verify the assigned checkout.")
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse(
+            d._has_reservation(d.guidance._config(self.root)[0], GOAL)
+        )
+
+    def test_paseo_agent_new_work_timeout_reports_unjudged_check(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        timeouts = []
+
+        def timeout(command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(subprocess, "check_output", side_effect=timeout),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(
+            str(caught.exception),
+            "The Git check took too long; the checkout was not judged; "
+            "running the same command again is safe; nothing was started.",
+        )
+        self.assertEqual(timeouts, [60])
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse(
+            d._has_reservation(d.guidance._config(self.root)[0], GOAL)
+        )
+
+    def test_paseo_agent_new_work_other_git_failure_keeps_existing_message(self):
+        self.reject = False
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+
+        def failed(command, **kwargs):
+            raise OSError("git unavailable")
+
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(subprocess, "check_output", side_effect=failed),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(
+            str(caught.exception),
+            "The checkout could not be verified; nothing was started.",
+        )
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
+        self.assertFalse(
+            d._has_reservation(d.guidance._config(self.root)[0], GOAL)
+        )
+
     def test_paseo_agent_enrollment_failure_message_keeps_same_seat(self):
         tooling = self.root / "orchestration/tooling.yml"
         base = tooling.read_text()
@@ -1323,6 +1435,22 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(wait.call_count, 1)
         self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
 
+    def test_watched_caller_without_parent_still_waits_when_running(self):
+        self.reject = False
+        self.running_after_send = True
+        tooling = self.root / "orchestration/tooling.yml"
+        tooling.write_text(tooling.read_text() + "  watch_bindings: [team/example/make]\n")
+        with (
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "session", return_value=(DIGEST, 2)),
+            patch.object(d.reply, "wait", return_value=None) as reply_wait,
+        ):
+            receipt = self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        self.assertEqual(reply_wait.call_count, 1)
+        self.assertIn("recheck", reply_wait.call_args.kwargs)
+        self.assertEqual(receipt["status"], "history_unconfirmed")
+        self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
+
     def test_supervision_without_a_grant_keeps_foreground_delivery(self):
         self.reject = False
         tooling = self.root / "orchestration/tooling.yml"
@@ -1427,7 +1555,7 @@ class Supervised(unittest.TestCase):
         wait.start()
         self.addCleanup(wait.stop)
         for key, fn in (
-            ("snapshot", lambda *args: ("checkout", self.work)),
+            ("snapshot", lambda *args, **kwargs: ("checkout", self.work)),
             (
                 "session",
                 lambda *args: (
@@ -1824,6 +1952,38 @@ class ContinuationEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 d.continuation.snapshot(dict(place, commit="a" * 40))
 
+    def test_snapshot_uses_short_default_and_explicit_timeout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder).resolve()
+            commit = "a" * 40
+            calls = []
+
+            def check(command, **kwargs):
+                calls.append(kwargs["timeout"])
+                if "--show-toplevel" in command:
+                    return f"{repo}\n{repo / '.git'}\nmain\n".encode()
+                if "HEAD" in command:
+                    return (commit + "\n").encode()
+                if "status" in command:
+                    return b""
+                raise AssertionError(command)
+
+            place = dict(cwd=str(repo), commit=commit)
+            with patch.object(d.continuation.subprocess, "check_output", side_effect=check):
+                _, status = d.continuation.snapshot(place)
+                self.assertEqual(status, d._sha(""))
+                self.assertEqual(calls, [15, 15, 15])
+                calls.clear()
+                d.continuation.snapshot(place, timeout=60)
+                self.assertEqual(calls, [60, 60, 60])
+            with patch.object(
+                d.continuation.subprocess,
+                "check_output",
+                side_effect=subprocess.TimeoutExpired("git", 60),
+            ):
+                with self.assertRaisesRegex(ValueError, "Checkout read timed out"):
+                    d.continuation.snapshot(place, timeout=60)
+
     def test_crash_requires_started_input_and_corroborated_session(self):
         place = dict(workspace_id="w", cwd="/tmp/repo")
         attempt = dict(provider="codex", model="m", mode="auto", effort="xhigh")
@@ -1997,6 +2157,23 @@ class NativeRecovery(unittest.TestCase):
 
     def scan(self, authority=lambda: None):
         return d.supervision.sweep(self.root, lambda *_: None, authority)
+
+    def test_watcher_scan_keeps_short_checkout_read_limit(self):
+        self.start()
+        limits = []
+
+        def snapshot(place, *args, **kwargs):
+            limits.append(kwargs.get("timeout", 15))
+            return ("checkout", self.work)
+
+        with (
+            patch.object(d, "_checkout", side_effect=AssertionError("sweep reached checkout")),
+            patch.object(d.continuation, "snapshot", side_effect=snapshot),
+        ):
+            result = self.scan()
+        self.assertEqual(result[0]["status"], "reply_observed")
+        self.assertTrue(limits)
+        self.assertEqual(set(limits), {15})
 
     def test_fleet_recovery_reaches_opencode_once_after_provider_outage(self):
         self.destination = "opencode"
