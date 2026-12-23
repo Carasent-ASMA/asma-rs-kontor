@@ -7,9 +7,10 @@ import os
 import stat
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import guidance
+from . import follow, guidance
 
 
 def parent_identity(parent: str) -> str:
@@ -145,6 +146,132 @@ def retire(project, goal, *, interrupted=None):
             withdraw(db, goal)
 
 
+class _VerifyRaised(Exception):
+    def __init__(self, error: Exception):
+        self.error = error
+
+
+def _verified(verify):
+    try:
+        verify()
+    except Exception as error:
+        raise _VerifyRaised(error) from error
+
+
+def _follow_job(project, goal, request, state, expired, verify, until):
+    """Keep the lead pair current, notify stuck background work, allow withdrawal."""
+    from . import dispatch
+
+    if "parent" not in request or "review_binding" in state:
+        return False
+    if until is not None and time.monotonic() >= until:
+        return False
+    try:
+        deadline = datetime.strptime(
+            state["attempts"][-1]["send_expiry"], "%Y-%m-%dT%H:%M:%SZ"
+        ).replace(tzinfo=timezone.utc)
+        stale = datetime.now(timezone.utc) - deadline > timedelta(hours=24)
+    except (KeyError, IndexError, TypeError, ValueError):
+        stale = False
+    if stale:
+        _verified(verify)
+        return True
+    if not follow.valid_agent_id(request["parent"]):
+        return False
+    raw_worker = dispatch._effective(state)["agent_id"]
+    if not follow.valid_agent_id(raw_worker):
+        return False
+    if until is not None and time.monotonic() >= until:
+        return False
+    worker = follow.current(raw_worker, until)
+    if worker is None:
+        return False
+    if until is not None and time.monotonic() >= until:
+        return False
+    lead = follow.current(request["parent"], until)
+    if lead is None:
+        return False
+    if until is not None and time.monotonic() >= until:
+        return False
+    with guidance._history(project, wait=False) as db:
+        saved = None
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='lead_follow' AND type='table'"
+        ).fetchone():
+            pair = db.execute(
+                "SELECT lead, worker FROM lead_follow WHERE goal=?", (goal,)
+            ).fetchone()
+            saved = tuple(pair) if pair else None
+    if saved == (lead, worker):
+        confirmed = True
+    elif follow.subscribe(lead, worker, until):
+        confirmed = True
+        with guidance._history(project, wait=False) as db:
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS lead_follow (
+                    goal TEXT PRIMARY KEY, lead TEXT NOT NULL, worker TEXT NOT NULL)"""
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO lead_follow VALUES (?,?,?)",
+                (goal, lead, worker),
+            )
+    else:
+        confirmed = False
+    if not confirmed:
+        return False
+    snapshot = follow.worker_status(lead, worker, until)
+    if not isinstance(snapshot, dict) or snapshot.get("id") != worker:
+        return False
+    now = datetime.now(timezone.utc)
+    updated = snapshot.get("updated_at")
+    if not isinstance(updated, datetime) or updated.tzinfo is None:
+        return False
+    count = snapshot.get("background_count")
+    if type(count) is not int or count < 0:
+        return False
+    if (
+        snapshot.get("status") == "idle"
+        and count > 0
+        and now - updated >= timedelta(minutes=15)
+    ):
+        with guidance._history(project, wait=False) as db:
+            already = False
+            if db.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE name='lead_follow_notice' AND type='table'"
+            ).fetchone():
+                already = bool(
+                    db.execute(
+                        "SELECT 1 FROM lead_follow_notice "
+                        "WHERE goal=? AND lead=? AND worker=?",
+                        (goal, lead, worker),
+                    ).fetchone()
+                )
+        if not already:
+            _verified(verify)
+            if follow.notify(lead, worker, until):
+                with guidance._history(project, wait=True) as db:
+                    db.execute(
+                        """CREATE TABLE IF NOT EXISTS lead_follow_notice (
+                            goal TEXT NOT NULL, lead TEXT NOT NULL,
+                            worker TEXT NOT NULL,
+                            PRIMARY KEY (goal, lead, worker))"""
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO lead_follow_notice VALUES (?,?,?)",
+                        (goal, lead, worker),
+                    )
+    if expired and (
+        snapshot.get("status") in ("idle", "closed", "error")
+        and snapshot.get("pending_permissions") == []
+        and count == 0
+        and now - updated >= timedelta(minutes=10)
+    ):
+        _verified(verify)
+        return True
+    return False
+
+
 def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, review_target=None):
     """At most one observation or recovery decision per orphan per scan. Never launch."""
     from . import dispatch, notice
@@ -153,7 +280,9 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
         raise ValueError("A watcher cannot impersonate another placement owner.")
     # Leave headroom for admission, checkout and proof within the host tick.
     # Never extend a listener when other enrolled jobs are sharing the scan.
-    scan_until = time.monotonic() + 60
+    started = time.monotonic()
+    scan_until = started + 60
+    follow_left = 10.0
     check_authority()
     project = guidance._config(path)[0]
     with guidance._history(project) as db:
@@ -251,13 +380,37 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                 # A send deadline never authorizes another attempt. A bound
                 # review can still yield a committed original reply afterward.
                 receipt_only = bool(state.get("review_paused"))
+                expired = False
                 try:
                     dispatch._deadline({"expires_at": state["attempts"][-1]["send_expiry"]})
                 except dispatch.DispatchError:
                     if not state.get("review_binding"):
-                        results.append({"goal_id": goal, "status": "expired"})
-                        continue
-                    receipt_only = True
+                        expired = True
+                    else:
+                        receipt_only = True
+                follow_started = time.monotonic()
+                try:
+                    withdrawable = _follow_job(
+                        project,
+                        goal,
+                        request,
+                        state,
+                        expired,
+                        verify,
+                        time.monotonic() + follow_left,
+                    )
+                except _VerifyRaised as failure:
+                    raise failure.error
+                except Exception:
+                    withdrawable = False
+                finally:
+                    follow_left -= time.monotonic() - follow_started
+                if expired:
+                    if withdrawable:
+                        with guidance._history(project, wait=False) as db:
+                            withdraw(db, goal)
+                    results.append({"goal_id": goal, "status": "expired"})
+                    continue
                 verify()
 
                 receipt = dispatch._dispatch(

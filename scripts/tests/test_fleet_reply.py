@@ -1611,6 +1611,7 @@ class ParentDelivery(unittest.TestCase):
         with (
             patch.dict(d.os.environ, PASEO_AGENT_ID=parent),
             patch.object(d, "_paseo", paseo),
+            patch.object(d.follow, "subscribe", return_value=True),
             patch.object(d.supervision, "parent_identity", return_value=fixture.DIGEST),
             patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
         ):

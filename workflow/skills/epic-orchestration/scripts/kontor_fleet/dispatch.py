@@ -21,7 +21,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import continuation, direct, guidance, notice, reply, supervision
+from . import continuation, direct, follow, guidance, notice, reply, supervision
 
 # Only these native adapters provide independent first-turn payload evidence.
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
@@ -2371,9 +2371,10 @@ def _dispatch(
         if not needs_watch or enrolled:
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
         issued = False
+        lead_subscribed = None
 
         def release():
-            nonlocal issued
+            nonlocal issued, lead_subscribed
             require(not needs_watch or enrolled, "Cannot enroll this seat for recovery.")
             check_handoff(path, host, fresh)
             guard()
@@ -2408,6 +2409,11 @@ def _dispatch(
             if review_target is not None:
                 _, token = notice.target(review_target, project, goal, state, binding)
                 require(token == state["review_notify"], "Notification grant changed before send.")
+            if owner and lead_subscribed is None:
+                try:
+                    lead_subscribed = follow.subscribe(owner, info["Id"]) is True
+                except Exception:
+                    lead_subscribed = False
             check_inputs()
             with guidance._history(project, wait=False) as db:
                 if enrolled:
@@ -2460,7 +2466,7 @@ def _dispatch(
             _save(project, goal, state, "placing", watch=watch if enrolled else None)
             raise
         info, rows = _inspect(place, attempt, labels, title, owner)
-        return _supervise(
+        receipt = _supervise(
             project,
             fields,
             place,
@@ -2475,3 +2481,6 @@ def _dispatch(
             owner=owner,
             authorize=guard,
         )
+        if owner:
+            return {**receipt, "lead_subscribed": lead_subscribed is True}
+        return receipt
