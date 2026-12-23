@@ -1391,26 +1391,22 @@ use synthetic data; session-specific readback evidence stays outside the tree.
 - **Automatic topics.** New chat and fresh ad hoc leads with a blank topic
   start as `LSA • ADHOC • NEW CONVERSATION <short ID>`. The session's own
   model can wait for clarification and propose the purpose in three to six
-  uppercase words. On Adam it may also improve a typed opening topic when a
-  shorter name conveys the intent more clearly. There is no separate model job.
-  With no usable proposal or missing tool support the original title stays.
-  Kontor checks the window when the tool is called. It covers the first three
-  meaningful user messages, however long they take. A complete
-  opening history must identify the human message that began the active turn.
-  A relay cannot start a rename. A provider switched in place keeps the
-  opening eligible: the live session and its timeline must agree on the
-  current provider, not the original creation route. Kontor applies an
-  eligible proposal during the tool call so the topic is visible while the
-  reply is still in progress.
-  It rechecks the active turn, session, creation receipt and original name,
-  then records one attempt before sending the name and label together.
-  Cancellation before dispatch stops the write. Later messages, cancellation
-  after dispatch and the end of the turn never trigger a retry or undo a name.
-  Only a separate confirmation after exact title and label readback lets
-  takeover recognize that automatic change. Earlier attempts without
-  confirmation still need reconciliation. Later manual titles take precedence. Paseo has no atomic conditional rename,
-  so an edit between the final read and the update can still race the write.
-  Jira and handoff starts keep their existing names.
+  uppercase words at any time during the chat, as often as needed: as soon as
+  the topic is clear, before lengthy work, and again whenever the purpose
+  changes. On Adam it may also improve a typed opening topic when a shorter
+  name conveys the intent more clearly. There is no separate model job. With
+  no usable proposal or missing tool support the original title stays.
+  Kontor applies a proposal during the tool call so the topic is visible while
+  the reply is still in progress. It validates the topic, rechecks the same
+  non-keyed interactive LSA session and its workspace and checkout, serializes
+  the write with manual renames, then sends the name and label together and
+  confirms by exact title and label readback. Each confirmed rename atomically
+  replaces the confirmation receipt bound to the exact creation, so creation
+  reconciliation and takeover read the latest confirmed title. A failed or
+  unconfirmed write leaves the previous title and receipt unchanged. A later
+  manual title can be renamed again through the tool. Paseo has no atomic
+  conditional rename, so an edit between the final read and the update can
+  still race the write. Jira and handoff starts keep their existing names.
 - **A separate topic.** Refining the original goal stays in this chat.
   For an independent goal without an owner or issue, the Adam LSA can
   offer a new topic with the decisions, constraints, open questions and next
@@ -1580,7 +1576,7 @@ use synthetic data; session-specific readback evidence stays outside the tree.
   verified automatic title (`title.auto` or validated historical structured
   title), and the bootstrap prompt never interpolates the live display title.
   Confirmed opening-topic and auto-topic receipts remain bound to the exact
-  creation and accepted title; an unrecorded `epic`, `ticket` or `task`, a
+  creation and latest accepted title; an unrecorded `epic`, `ticket` or `task`, a
   non-LSA role or a newly backgrounded chat/lead is refused with no canonical
   interference. Takeover for a session without creation provenance keeps its
   existing guards unchanged.
@@ -2618,9 +2614,9 @@ off with `floor.json` (see [Installation mode](#installation-mode-floorjson)).
 The placement guard and detection are registered whatever the floor, and each
 creation reads `placement.json` (see [Placement switch](#placement-switch-placementjson)).
 While creation is enabled, `agent.open.before` attaches `propose_chat_topic`
-to eligible chats and `offer_new_lsa` to fresh Adam chats. The topic tool
-can apply a name through the configured Paseo CLI while the turn is active.
-Only an offer waits for `agent.turn.after` to report a successful turn
+to interactive non-keyed LSA chats and `offer_new_lsa` to fresh Adam chats.
+The topic tool can rename the chat through the configured Paseo CLI at any
+time during the chat. Only an offer waits for `agent.turn.after` to report a successful turn
 before appearing on the timeline. Neither tool creates a session. Only an
 operator choosing **Start new LSA** sends the offer to the creation service.
 
