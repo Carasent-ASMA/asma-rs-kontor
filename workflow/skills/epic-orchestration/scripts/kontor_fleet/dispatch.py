@@ -27,6 +27,13 @@ from . import continuation, direct, follow, guidance, notice, reply, supervision
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
 _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
+_PARENT_IDENTITY_SECONDS = 10.0
+_PARENT_IDENTITY_INTERVAL = 0.5
+_ENROLLMENT_FAILED = (
+    "Cannot enroll this seat for recovery: supervision could not be set up for this "
+    "seat, no work was sent, and running the same command again continues with the "
+    "same seat."
+)
 
 
 class DispatchError(ValueError):
@@ -36,6 +43,18 @@ class DispatchError(ValueError):
 def require(ok: object, reason: str) -> None:
     if not ok:
         raise DispatchError(reason)
+
+
+def _parent_proof(parent: str) -> str:
+    deadline = time.monotonic() + _PARENT_IDENTITY_SECONDS
+    while True:
+        try:
+            return supervision.parent_identity(parent)
+        except (ValueError, OSError):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(_PARENT_IDENTITY_INTERVAL, remaining))
 
 
 def _paseo(*args: str) -> object:
@@ -74,6 +93,64 @@ def _named_place(place, settings):
         "Placement must match the configured Paseo project.",
     )
     return dict(place, project_name=name)
+
+
+def _resolved_place(placement, settings):
+    common = {"project_id", "workspace_id", "cwd", "commit", "task", "expires_at"}
+    epic, ticket = common | {"epic"}, common | {"ticket_topic"}
+    place = guidance._fields(
+        placement,
+        epic,
+        ticket,
+        epic | {"instruction_digest"},
+        ticket | {"instruction_digest"},
+    )
+    return _named_place(place, settings)
+
+
+def _checkout_changed_reason(place):
+    command = ["git", "--no-optional-locks", "-C", str(place["cwd"])]
+    try:
+        branch = subprocess.check_output(
+            command + ["rev-parse", "--abbrev-ref", "HEAD"],
+            timeout=15,
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+    except (OSError, subprocess.SubprocessError):
+        return "The checkout could not be verified"
+    if branch == "HEAD":
+        return "The checkout has no branch"
+    try:
+        head = subprocess.check_output(
+            command + ["rev-parse", "HEAD"],
+            timeout=15,
+            stderr=subprocess.DEVNULL,
+        ).decode().strip()
+    except (OSError, subprocess.SubprocessError):
+        return "The checkout could not be verified"
+    if head != place["commit"]:
+        return "The checkout is at the wrong commit"
+    return "The checkout could not be verified"
+
+
+def _require_clean_checkout(place):
+    try:
+        _, status = continuation.snapshot(place)
+    except Exception as error:
+        reason = str(error)
+        if reason == "Checkout or branch changed.":
+            message = _checkout_changed_reason(place)
+        elif reason == "Active Git operation.":
+            message = "The checkout has an active Git operation"
+        elif reason == "Unresolved index.":
+            message = "The checkout has an unresolved index"
+        elif reason == "Inherited Git checkout override.":
+            message = "The checkout has an inherited Git override"
+        else:
+            message = "The checkout could not be verified"
+        raise DispatchError(f"{message}; nothing was started.") from None
+    if status != hashlib.sha256(b"").hexdigest():
+        raise DispatchError("The checkout is not clean; nothing was started.")
 
 
 def _probe_text(title):
@@ -143,6 +220,19 @@ def _deadline(place: dict) -> None:
         tzinfo=timezone.utc
     )
     require(datetime.now(timezone.utc) < expiry, "Placement window expired.")
+
+
+def _has_reservation(project: str, goal: str) -> bool:
+    try:
+        path = guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+            ).fetchone():
+                return False
+            return db.execute("SELECT 1 FROM dispatch WHERE goal=?", (goal,)).fetchone() is not None
+    except (OSError, sqlite3.Error):
+        return False
 
 
 def _read_state(project: str, goal: str, observe: bool = False) -> dict:
@@ -1571,16 +1661,32 @@ def dispatch(
     args = (path, host, binding, assignment, placement, unavailable, excluded, check_handoff)
     if observe:
         return _dispatch(*args, lease=None)
-    require(not require_watch or supervise, "Watcher enrollment requires supervision.")
+    require(
+        not require_watch or supervise,
+        "Watcher enrollment requires supervision; nothing was started.",
+    )
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     project = guidance._config(path)[0]
     goal = fields["goal_id"]
     lease = (project, goal)
     with supervision.owner(project, goal) as acquired:
         require(acquired, "This assignment already has a supervisor.")
-        if not supervise or binding not in _policy(path, binding, fields["role"]).get(
-            "watch_bindings", []
-        ):
+        parent = os.environ.get("PASEO_AGENT_ID")
+        agent_new = bool(
+            parent and bind_review is None and not _has_reservation(project, goal)
+        )
+        settings = _policy(path, binding, fields["role"])
+        if not supervise or binding not in settings.get("watch_bindings", []):
+            if agent_new:
+                if not supervise:
+                    raise DispatchError(
+                        "A Paseo agent must dispatch with supervision "
+                        "(--no-supervise is not allowed); nothing was started."
+                    )
+                raise DispatchError(
+                    "Binding is not enabled for watcher enrollment; a Paseo agent "
+                    "cannot dispatch unsupervised and nothing was started."
+                )
             require(not require_watch, "Binding is not enabled for watcher enrollment.")
             return _dispatch(*args, lease=lease, supervise=supervise)
 
@@ -1595,11 +1701,21 @@ def dispatch(
             unavailable=list(unavailable),
             excluded=list(excluded),
         )
-        # A foreground owner can work without delegating its authority. A parent
-        # that cannot be positively identified never enrolls a child.
-        parent = os.environ.get("PASEO_AGENT_ID")
         grant = registration(path, binding)
-        if grant:
+        if agent_new:
+            if not grant:
+                raise DispatchError(
+                    "Missing watcher grant for supervised dispatch; nothing was started."
+                )
+            try:
+                parent_proof = _parent_proof(parent)
+            except (ValueError, OSError):
+                raise DispatchError(
+                    "Cannot verify the parent Paseo agent; nothing was started."
+                ) from None
+            _require_clean_checkout(_resolved_place(placement, settings))
+            request.update(grant=grant, parent=parent, parent_proof=parent_proof)
+        elif grant:
             request["grant"] = grant
             if parent:
                 try:
@@ -2375,7 +2491,7 @@ def _dispatch(
 
         def release():
             nonlocal issued, lead_subscribed
-            require(not needs_watch or enrolled, "Cannot enroll this seat for recovery.")
+            require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
             check_handoff(path, host, fresh)
             guard()
             if enrolled and not require_watch:
@@ -2429,7 +2545,8 @@ def _dispatch(
             try:
                 if bind_review is not None or "parent_input" in attempt:
                     if "parent_input" in attempt:
-                        require(enrolled and owner and watch and bind_review is None,
+                        require(enrolled, _ENROLLMENT_FAILED)
+                        require(owner and watch and bind_review is None,
                                 "Parent work requires the original watch.")
                     result = reply.send(
                         state, attempt, place, title, rows[-1], guide["prompt"], release

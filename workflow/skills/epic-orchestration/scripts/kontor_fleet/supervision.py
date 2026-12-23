@@ -164,8 +164,6 @@ def _follow_job(project, goal, request, state, expired, verify, until):
 
     if "parent" not in request or "review_binding" in state:
         return False
-    if until is not None and time.monotonic() >= until:
-        return False
     try:
         deadline = datetime.strptime(
             state["attempts"][-1]["send_expiry"], "%Y-%m-%dT%H:%M:%SZ"
@@ -176,6 +174,8 @@ def _follow_job(project, goal, request, state, expired, verify, until):
     if stale:
         _verified(verify)
         return True
+    if until is not None and time.monotonic() >= until:
+        return False
     if not follow.valid_agent_id(request["parent"]):
         return False
     raw_worker = dispatch._effective(state)["agent_id"]
@@ -397,7 +397,7 @@ def sweep(path: Path, check_handoff, check_authority, *, watch_grant=None, revie
                         state,
                         expired,
                         verify,
-                        time.monotonic() + follow_left,
+                        follow_started + min(follow_left, 4.0),
                     )
                 except _VerifyRaised as failure:
                     raise failure.error

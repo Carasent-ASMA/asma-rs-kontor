@@ -827,6 +827,232 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("watch_intent", receipt)
         self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
 
+    def test_paseo_agent_new_work_requires_supervised_verified_parent(self):
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        watched = base + "  watch_bindings: [team/example/make]\n"
+        self.addCleanup(tooling.write_text, base)
+        cases = [
+            (
+                "no-supervise",
+                watched,
+                dict(supervise=False, watch_grant=lambda *_: DIGEST),
+                None,
+                "--no-supervise",
+            ),
+            (
+                "binding",
+                base,
+                dict(supervise=True, watch_grant=lambda *_: DIGEST),
+                None,
+                "not enabled for watcher enrollment",
+            ),
+            (
+                "grant",
+                watched,
+                dict(supervise=True, watch_grant=lambda *_: None),
+                None,
+                "Missing watcher grant",
+            ),
+            (
+                "parent",
+                watched,
+                dict(supervise=True, watch_grant=lambda *_: DIGEST),
+                ValueError("parent session not ready"),
+                "parent Paseo agent",
+            ),
+        ]
+        for name, config, kwargs, failure, pattern in cases:
+            with self.subTest(reason=name):
+                tooling.write_text(config)
+                self.agents.clear()
+                self.sends.clear()
+                self.reject = False
+                state_root = self.root / ("refusal-" + name)
+                if failure is None:
+                    parent = patch.object(
+                        d.supervision,
+                        "parent_identity",
+                        side_effect=AssertionError("parent must not be checked"),
+                    )
+                else:
+                    parent = patch.object(
+                        d.supervision, "parent_identity", side_effect=failure
+                    )
+                now = [1000.0]
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "PASEO_AGENT_ID": "parent",
+                            "XDG_STATE_HOME": str(state_root),
+                        },
+                    ),
+                    parent,
+                ):
+                    if name == "parent":
+                        with (
+                            patch.object(d.time, "monotonic", lambda: now[0]),
+                            patch.object(
+                                d.time,
+                                "sleep",
+                                lambda seconds: now.__setitem__(0, now[0] + seconds),
+                            ),
+                            self.assertRaises(d.DispatchError) as caught,
+                        ):
+                            self.deliver(**kwargs)
+                        self.assertEqual(now[0], 1010.0)
+                    else:
+                        with self.assertRaises(d.DispatchError) as caught:
+                            self.deliver(**kwargs)
+                    self.assertIn(pattern, str(caught.exception))
+                    self.assertIn("nothing was started", str(caught.exception))
+                    self.assertEqual(self.agents, [])
+                    self.assertEqual(self.sends, [])
+                    self.assertFalse(d._has_reservation(project, GOAL))
+
+    def test_paseo_agent_new_work_refuses_unusable_checkout(self):
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        watched = base + "  watch_bindings: [team/example/make]\n"
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(watched)
+
+        def git(repo, *args):
+            return subprocess.run(
+                ["git", "-C", str(repo), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        def real_check_output(command, **kwargs):
+            return subprocess.run(
+                command,
+                check=kwargs.get("check", False),
+                capture_output=True,
+                timeout=kwargs.get("timeout"),
+            ).stdout
+
+        cases = (
+            ("detached", "no branch", "detach", None),
+            ("wrong-commit", "wrong commit", "branch", "wrong"),
+            ("untracked", "not clean", "branch", "untracked"),
+            ("active", "active Git operation", "branch", "active"),
+        )
+        for name, pattern, branch_mode, change in cases:
+            with self.subTest(case=name):
+                repo = self.root / ("repo-" + name)
+                repo.mkdir()
+                git(repo, "init", "-q")
+                git(repo, "config", "user.email", "test@example.invalid")
+                git(repo, "config", "user.name", "Test")
+                (repo / "file.txt").write_text("base\n")
+                git(repo, "add", "file.txt")
+                git(repo, "commit", "-qm", "base")
+                head = git(repo, "rev-parse", "HEAD")
+                commit = "0" * 40 if change == "wrong" else head
+                if branch_mode == "detach":
+                    git(repo, "checkout", "--detach", "-q")
+                elif change == "untracked":
+                    (repo / "untracked.txt").write_text("local\n")
+                elif change == "active":
+                    (repo / ".git/MERGE_HEAD").write_text(head + "\n")
+                self.placement["cwd"] = str(repo)
+                self.placement["commit"] = commit
+                self.place.write_text(json.dumps(self.placement))
+                self.agents.clear()
+                self.sends.clear()
+                self.reject = False
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "PASEO_AGENT_ID": "parent",
+                            "XDG_STATE_HOME": str(self.root / ("checkout-state-" + name)),
+                        },
+                    ),
+                    patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+                    patch.object(subprocess, "check_output", real_check_output),
+                ):
+                    with self.assertRaises(d.DispatchError) as caught:
+                        self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+                    message = str(caught.exception)
+                    self.assertIn(pattern, message)
+                    self.assertIn("nothing was started", message)
+                    self.assertEqual(self.agents, [])
+                    self.assertEqual(self.sends, [])
+                    self.assertFalse(d._has_reservation(project, GOAL))
+
+    def test_paseo_agent_enrollment_failure_message_keeps_same_seat(self):
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        self.addCleanup(tooling.write_text, base)
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        self.reject = False
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "enroll", return_value=None),
+            patch.object(d.reply, "wait", lambda *args, **kwargs: None),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            self.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        message = str(caught.exception)
+        self.assertIn("Cannot enroll", message)
+        self.assertIn("supervision could not be set up for this seat", message)
+        self.assertIn("no work was sent", message)
+        self.assertIn(
+            "running the same command again continues with the same seat", message
+        )
+        self.assertEqual(self.sends, [])
+        self.assertEqual(len(self.agents), 1)
+        state = d._read_state(d.guidance._config(self.root)[0], GOAL)
+        self.assertEqual(state["phase"], "placing")
+        self.assertIn("unissued", state["attempts"][-1])
+
+    def test_paseo_agent_parent_input_enrollment_failure_uses_clear_message(self):
+        case = Dispatch()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        tooling = case.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        case.reject = False
+        inspect = d._inspect
+
+        def inspect_parent(place, attempt, labels, title, owner):
+            info, rows = inspect(place, attempt, labels, title, owner)
+            if owner is not None:
+                attempt.setdefault(
+                    "parent_input",
+                    {"owner": owner, "id": "00000000-0000-4000-8000-000000000043"},
+                )
+            return info, rows
+
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "enroll", return_value=None),
+            patch.object(d.reply, "wait", lambda *args, **kwargs: None),
+            patch.object(d, "_inspect", side_effect=inspect_parent),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            case.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        message = str(caught.exception)
+        self.assertIn("supervision could not be set up for this seat", message)
+        self.assertIn("no work was sent", message)
+        self.assertIn(
+            "running the same command again continues with the same seat", message
+        )
+        self.assertNotIn("Parent work requires", message)
+        self.assertEqual(case.sends, [])
+        self.assertEqual(len(case.agents), 1)
+
     def test_supervision_without_a_grant_keeps_foreground_delivery(self):
         self.reject = False
         tooling = self.root / "orchestration/tooling.yml"
@@ -1963,14 +2189,23 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.assertNotIn("PASEO_AGENT_ID", os.environ)
         self.assertEqual(self.calls.count("switch"), 1)
 
-    def test_unproven_parent_keeps_foreground_but_no_delegation(self):
+    def test_unproven_parent_refuses_new_agent_dispatch(self):
+        now = [1000.0]
         with (
             patch.dict(os.environ, PASEO_AGENT_ID="parent"),
             patch.object(d.supervision, "parent_identity", side_effect=ValueError("unavailable")),
+            patch.object(d.time, "monotonic", lambda: now[0]),
+            patch.object(
+                d.time,
+                "sleep",
+                lambda seconds: now.__setitem__(0, now[0] + seconds),
+            ),
+            self.assertRaisesRegex(d.DispatchError, "nothing was started"),
         ):
             self.start()
-        self.assertEqual(self.scan(), [])
-        self.assertNotIn("watch", d._read_state(self.project, GOAL)["recovery"])
+        self.assertEqual(now[0], 1010.0)
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
 
     def test_delayed_destination_proof_is_observed_by_live_owner(self):
         self.start()

@@ -400,7 +400,10 @@ def test_label_requires_authority_before_placement(labeled, monkeypatch, case):
     elif case == "missing":
         labeled.grant = None
     else:
+        from kontor_fleet import dispatch
+
         monkeypatch.setenv("PASEO_AGENT_ID", "parent")
+        monkeypatch.setattr(dispatch, "_PARENT_IDENTITY_SECONDS", 0)
 
         def unavailable(_):
             raise ValueError("Cannot verify parent")

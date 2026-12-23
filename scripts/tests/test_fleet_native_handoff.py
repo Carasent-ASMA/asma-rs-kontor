@@ -324,6 +324,38 @@ class NativeResume(unittest.TestCase):
             )
         self.assert_sent_once()
 
+    def test_parent_step_accepts_waiting_and_missing_runtime_session(self):
+        def proof(agent):
+            (self.cli / "page.json").write_text(
+                json.dumps(dict(self.host, agent=agent))
+            )
+            return d.supervision.parent_identity("agent")
+
+        base = proof(self.agent)
+        self.assertEqual(len(base), 64)
+        self.assertEqual(proof(dict(self.agent, waitingOn=1)), base)
+        no_runtime = dict(self.agent)
+        no_runtime.pop("runtimeInfo")
+        self.assertEqual(proof(no_runtime), base)
+        for runtime in (None, {}, {"sessionId": None}):
+            with self.subTest(runtime=runtime):
+                self.assertEqual(proof(dict(self.agent, runtimeInfo=runtime)), base)
+        no_persistence = dict(self.agent)
+        no_persistence.pop("persistence")
+        for agent in (
+            dict(self.agent, runtimeInfo={"sessionId": "other"}),
+            dict(self.agent, runtimeInfo={"sessionId": ""}),
+            no_persistence,
+            dict(self.agent, persistence={}),
+            dict(self.agent, persistence={"sessionId": ""}),
+            dict(self.agent, persistence={"sessionId": " "}),
+            dict(self.agent, archivedAt="2024-01-01T00:00:00Z"),
+            dict(self.agent, pendingPermissions=[{"id": "permission"}]),
+        ):
+            with self.subTest(agent=agent):
+                with self.assertRaises(ValueError):
+                    proof(agent)
+
     def test_transport_failure_uses_the_real_parent_and_preserves_the_input(self):
         error = "Connection reset by peer"
         self.agent.update(status="error", lastError=error)
@@ -669,13 +701,15 @@ class NativeHandoff(unittest.TestCase):
                 self.assertEqual(len(parent), 64)
                 for change in (
                     dict(pendingPermissions=[{}]),
-                    dict(waitingOn=1),
                     dict(persistence={}),
                 ):
                     with patch.dict(agent, **change):
                         save()
                         with self.assertRaises(ValueError):
                             d.supervision.parent_identity("id")
+                with patch.dict(agent, waitingOn=1):
+                    save()
+                    self.assertEqual(len(d.supervision.parent_identity("id")), 64)
         save()
         with self.assertRaises(ValueError):
             d.supervision.parent_identity("id")

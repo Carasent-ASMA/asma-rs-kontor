@@ -445,7 +445,9 @@ the original inputs. It checks the existing reservation and timeline
 before considering a continuation. Use `--no-supervise` for an
 asynchronous handoff and `--observe` for readback alone. Older or
 unsupervised placements lack the initial session and checkout evidence
-and cannot acquire it retroactively.
+and cannot acquire it retroactively. A lead inside Paseo always
+dispatches supervised; without a verified parent and watcher enrollment
+it refuses before launching or reserving anything, so nothing is started.
 
 A confirmed transient disconnect or provider process exit can continue
 on the original seat. For a deliberate two-stage task, include the
