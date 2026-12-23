@@ -568,7 +568,7 @@ class DispatchFollow(unittest.TestCase):
             patch.dict(os.environ, PASEO_AGENT_ID=self.parent),
             patch.object(follow, "subscribe", side_effect=subscribe),
             patch.object(d.supervision, "parent_identity", return_value=fixture.DIGEST),
-            patch.object(d.continuation, "snapshot", lambda *_: ("checkout", d._sha(""))),
+            patch.object(d.continuation, "snapshot", lambda *args, **kwargs: ("checkout", d._sha(""))),
             patch.object(
                 d.continuation, "session", lambda *args: (d._sha("session"), 2)
             ),
@@ -620,7 +620,7 @@ def watched_case(case, parent=None):
     for module, attr, value in (
         (d.supervision, "registration", lambda *args: fixture.DIGEST),
         (d.supervision, "parent_identity", lambda value: fixture.DIGEST),
-        (d.continuation, "snapshot", lambda place: ("checkout", d._sha(""))),
+        (d.continuation, "snapshot", lambda *args, **kwargs: ("checkout", d._sha(""))),
         (d.continuation, "session", lambda *args: (d._sha("session"), 2)),
         (d.reply, "wait", lambda *args, **kwargs: None),
     ):
@@ -1962,7 +1962,7 @@ class EndToEndParent(unittest.TestCase):
             patch.object(follow, "subscribe", side_effect=subscribe),
             patch.object(d.time, "monotonic", side_effect=lambda: clock.value),
             patch.object(d.time, "sleep", side_effect=sleep),
-            patch.object(d.continuation, "snapshot", lambda *_: ("checkout", d._sha(""))),
+            patch.object(d.continuation, "snapshot", lambda *args, **kwargs: ("checkout", d._sha(""))),
             patch.object(
                 d.continuation, "session", lambda *args: (d._sha("session"), 2)
             ),

@@ -35,6 +35,11 @@ _SEND_READBACK_NOTE = (
 )
 _PARENT_IDENTITY_SECONDS = 10.0
 _PARENT_IDENTITY_INTERVAL = 0.5
+_CHECKOUT_SECONDS = 60
+_CHECKOUT_TIMEOUT = (
+    "The Git check took too long; the checkout was not judged; "
+    "running the same command again is safe"
+)
 _ENROLLMENT_FAILED = (
     "Cannot enroll this seat for recovery: supervision could not be set up for this "
     "seat, no work was sent, and running the same command again continues with the "
@@ -141,10 +146,12 @@ def _checkout_changed_reason(place):
 
 def _require_clean_checkout(place):
     try:
-        _, status = continuation.snapshot(place)
+        _, status = continuation.snapshot(place, timeout=_CHECKOUT_SECONDS)
     except Exception as error:
         reason = str(error)
-        if reason == "Checkout or branch changed.":
+        if isinstance(error, subprocess.TimeoutExpired) or reason == "Checkout read timed out.":
+            message = _CHECKOUT_TIMEOUT
+        elif reason == "Checkout or branch changed.":
             message = _checkout_changed_reason(place)
         elif reason == "Active Git operation.":
             message = "The checkout has an active Git operation"
@@ -204,15 +211,21 @@ def _checkout(place: dict) -> None:
     )
     command = ["git", "-C", place["cwd"], "--no-optional-locks"]
     try:
-        head = subprocess.check_output(command + ["rev-parse", "HEAD"], timeout=10)
+        head = subprocess.check_output(
+            command + ["rev-parse", "HEAD"], timeout=_CHECKOUT_SECONDS
+        )
         if "instruction_digest" in place:
             data = subprocess.check_output(
                 command + ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"],
-                timeout=10,
+                timeout=_CHECKOUT_SECONDS,
             )
             dirty = continuation.work_changes(place, data)
         else:
-            dirty = subprocess.check_output(command + ["status", "--porcelain"], timeout=10)
+            dirty = subprocess.check_output(
+                command + ["status", "--porcelain"], timeout=_CHECKOUT_SECONDS
+            )
+    except subprocess.TimeoutExpired:
+        raise DispatchError(_CHECKOUT_TIMEOUT + ".") from None
     except (OSError, ValueError, subprocess.SubprocessError):
         raise DispatchError("Cannot verify the assigned checkout.") from None
     require(
