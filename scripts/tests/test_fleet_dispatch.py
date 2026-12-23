@@ -1014,6 +1014,45 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(state["phase"], "placing")
         self.assertIn("unissued", state["attempts"][-1])
 
+    def test_paseo_agent_parent_input_enrollment_failure_uses_clear_message(self):
+        case = Dispatch()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        tooling = case.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        tooling.write_text(base + "  watch_bindings: [team/example/make]\n")
+        case.reject = False
+        inspect = d._inspect
+
+        def inspect_parent(place, attempt, labels, title, owner):
+            info, rows = inspect(place, attempt, labels, title, owner)
+            if owner is not None:
+                attempt.setdefault(
+                    "parent_input",
+                    {"owner": owner, "id": "00000000-0000-4000-8000-000000000043"},
+                )
+            return info, rows
+
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID="parent"),
+            patch.object(d.supervision, "parent_identity", return_value=DIGEST),
+            patch.object(d.continuation, "snapshot", return_value=("anchor", d._sha(""))),
+            patch.object(d.continuation, "enroll", return_value=None),
+            patch.object(d.reply, "wait", lambda *args, **kwargs: None),
+            patch.object(d, "_inspect", side_effect=inspect_parent),
+            self.assertRaises(d.DispatchError) as caught,
+        ):
+            case.deliver(supervise=True, watch_grant=lambda *_: DIGEST)
+        message = str(caught.exception)
+        self.assertIn("supervision could not be set up for this seat", message)
+        self.assertIn("no work was sent", message)
+        self.assertIn(
+            "running the same command again continues with the same seat", message
+        )
+        self.assertNotIn("Parent work requires", message)
+        self.assertEqual(case.sends, [])
+        self.assertEqual(len(case.agents), 1)
+
     def test_supervision_without_a_grant_keeps_foreground_delivery(self):
         self.reject = False
         tooling = self.root / "orchestration/tooling.yml"

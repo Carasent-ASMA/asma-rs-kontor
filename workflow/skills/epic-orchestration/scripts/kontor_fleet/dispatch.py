@@ -29,6 +29,11 @@ _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
 _PARENT_IDENTITY_SECONDS = 10.0
 _PARENT_IDENTITY_INTERVAL = 0.5
+_ENROLLMENT_FAILED = (
+    "Cannot enroll this seat for recovery: supervision could not be set up for this "
+    "seat, no work was sent, and running the same command again continues with the "
+    "same seat."
+)
 
 
 class DispatchError(ValueError):
@@ -2486,12 +2491,7 @@ def _dispatch(
 
         def release():
             nonlocal issued, lead_subscribed
-            require(
-                not needs_watch or enrolled,
-                "Cannot enroll this seat for recovery: supervision could not be "
-                "set up for this seat, no work was sent, and running the same "
-                "command again continues with the same seat.",
-            )
+            require(not needs_watch or enrolled, _ENROLLMENT_FAILED)
             check_handoff(path, host, fresh)
             guard()
             if enrolled and not require_watch:
@@ -2545,7 +2545,8 @@ def _dispatch(
             try:
                 if bind_review is not None or "parent_input" in attempt:
                     if "parent_input" in attempt:
-                        require(enrolled and owner and watch and bind_review is None,
+                        require(enrolled, _ENROLLMENT_FAILED)
+                        require(owner and watch and bind_review is None,
                                 "Parent work requires the original watch.")
                     result = reply.send(
                         state, attempt, place, title, rows[-1], guide["prompt"], release
