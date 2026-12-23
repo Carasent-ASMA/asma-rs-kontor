@@ -27,6 +27,12 @@ from . import continuation, direct, follow, guidance, notice, reply, supervision
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
 _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
+_SEND_READBACK_SECONDS = 20
+_SEND_READBACK_INTERVAL = 1.0
+_SEND_READBACK_NOTE = (
+    "The work was handed to Paseo, is not confirmed yet, Kontor keeps checking, "
+    "do not send it again."
+)
 _PARENT_IDENTITY_SECONDS = 10.0
 _PARENT_IDENTITY_INTERVAL = 0.5
 _ENROLLMENT_FAILED = (
@@ -981,6 +987,7 @@ def _supervise(
     scan_until=None,
     authorize=lambda: None,
     terminal=None,
+    parent_watched=False,
 ):
     """Follow the existing input and resume proven interruptions, never an unknown effect."""
     attempt = _effective(state)
@@ -1204,6 +1211,7 @@ def _supervise(
                 return receipt
         if (
             not single
+            and not parent_watched
             and status in {"accepted", "uncertain", "resume_unconfirmed", "switch_unconfirmed"}
             and info["placement_unchanged"]
             and info.get("Status") == "running"
@@ -1927,6 +1935,17 @@ def _dispatch(
             check_inputs()
         return check_owner
 
+    def watched_by_parent():
+        recovery = state.get("recovery") or {}
+        return bool(
+            owner
+            and bind_review is None
+            and not state.get("review_binding")
+            and not state.get("review_required")
+            and state.get("watch_intent")
+            and recovery.get("watch") == state.get("watch_intent")
+        )
+
     scope_fields = [
         fields,
         place,
@@ -2315,6 +2334,7 @@ def _dispatch(
                     observe=observe,
                     authorize=guard,
                     terminal=terminal,
+                    parent_watched=watched_by_parent(),
                 )
             while (
                 supervise and info.get("Status") == "running" and _wait_turn(info, place, attempt)
@@ -2487,6 +2507,7 @@ def _dispatch(
         if not needs_watch or enrolled:
             _save(project, goal, state, "sending", watch=watch if enrolled else None)
         issued = False
+        sent = False
         lead_subscribed = None
 
         def release():
@@ -2556,6 +2577,7 @@ def _dispatch(
                     if result == {"withheld": True}:
                         issued = False
                         raise DispatchError("Seat no longer ready.")
+                    sent = True
                     if bind_review is not None and "send_response_sha256" in result:
                         state["review_send_sha256"] = guidance._sha(result["send_response_sha256"])
                         _save(project, goal, state, "sending")
@@ -2566,8 +2588,10 @@ def _dispatch(
                         # this reservation and message ID for renewed preflight.
                         issued = False
                         raise DispatchError("Retained seat changed before release.")
+                    sent = True
                 else:
                     _send(info["Id"], guide["prompt"], release)
+                    sent = True
             except direct.DirectRouteError:
                 if not issued:
                     raise
@@ -2583,6 +2607,7 @@ def _dispatch(
             _save(project, goal, state, "placing", watch=watch if enrolled else None)
             raise
         info, rows = _inspect(place, attempt, labels, title, owner)
+        by_parent = watched_by_parent()
         receipt = _supervise(
             project,
             fields,
@@ -2597,7 +2622,47 @@ def _dispatch(
             retain,
             owner=owner,
             authorize=guard,
+            parent_watched=by_parent,
         )
+        if (
+            by_parent
+            and sent
+            and receipt.get("status") == "uncertain"
+            and receipt.get("phase") == "sending"
+        ):
+            deadline = time.monotonic() + _SEND_READBACK_SECONDS
+            for _ in range(int(_SEND_READBACK_SECONDS / _SEND_READBACK_INTERVAL)):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                time.sleep(min(_SEND_READBACK_INTERVAL, left))
+                try:
+                    info, rows = _inspect(place, attempt, labels, title, owner)
+                    seen = _observe(
+                        deepcopy(state), info, rows, check, place, title, lambda: None
+                    )
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    continue
+                if seen.get("status") != "uncertain":
+                    receipt = _supervise(
+                        project,
+                        fields,
+                        place,
+                        state,
+                        labels,
+                        check,
+                        info,
+                        rows,
+                        supervise,
+                        renew,
+                        retain,
+                        owner=owner,
+                        authorize=guard,
+                        parent_watched=by_parent,
+                    )
+                    break
+            if receipt.get("status") == "uncertain":
+                receipt["note"] = _SEND_READBACK_NOTE
         if owner:
             return {**receipt, "lead_subscribed": lead_subscribed is True}
         return receipt

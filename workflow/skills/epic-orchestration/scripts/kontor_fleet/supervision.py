@@ -229,38 +229,68 @@ def _follow_job(project, goal, request, state, expired, verify, until):
     count = snapshot.get("background_count")
     if type(count) is not int or count < 0:
         return False
+    def notice(table, kind, activity=None):
+        query = "goal=? AND lead=? AND worker=?"
+        key = (goal, lead, worker)
+        if activity is not None:
+            query += " AND updated_at=?"
+            key += (activity,)
+        with guidance._history(project, wait=False) as db:
+            already = False
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (table,)
+            ).fetchone():
+                already = bool(
+                    db.execute(f"SELECT 1 FROM {table} WHERE {query}", key).fetchone()
+                )
+        if already:
+            return True
+        _verified(verify)
+        if kind == "background":
+            sent = follow.notify(lead, worker, until)
+        else:
+            sent = follow.notify(lead, worker, until, kind=kind)
+        if not sent:
+            return False
+        with guidance._history(project, wait=True) as db:
+            if activity is None:
+                db.execute(
+                    f"""CREATE TABLE IF NOT EXISTS {table} (
+                        goal TEXT NOT NULL, lead TEXT NOT NULL,
+                        worker TEXT NOT NULL,
+                        PRIMARY KEY (goal, lead, worker))"""
+                )
+                db.execute(
+                    f"INSERT OR IGNORE INTO {table} VALUES (?,?,?)",
+                    (goal, lead, worker),
+                )
+            else:
+                db.execute(
+                    f"""CREATE TABLE IF NOT EXISTS {table} (
+                        goal TEXT NOT NULL, lead TEXT NOT NULL,
+                        worker TEXT NOT NULL, updated_at TEXT NOT NULL,
+                        PRIMARY KEY (goal, lead, worker, updated_at))"""
+                )
+                db.execute(
+                    f"INSERT OR IGNORE INTO {table} VALUES (?,?,?,?)",
+                    (goal, lead, worker, activity),
+                )
+        return True
+
     if (
         snapshot.get("status") == "idle"
         and count > 0
         and now - updated >= timedelta(minutes=15)
     ):
-        with guidance._history(project, wait=False) as db:
-            already = False
-            if db.execute(
-                "SELECT 1 FROM sqlite_master "
-                "WHERE name='lead_follow_notice' AND type='table'"
-            ).fetchone():
-                already = bool(
-                    db.execute(
-                        "SELECT 1 FROM lead_follow_notice "
-                        "WHERE goal=? AND lead=? AND worker=?",
-                        (goal, lead, worker),
-                    ).fetchone()
-                )
-        if not already:
-            _verified(verify)
-            if follow.notify(lead, worker, until):
-                with guidance._history(project, wait=True) as db:
-                    db.execute(
-                        """CREATE TABLE IF NOT EXISTS lead_follow_notice (
-                            goal TEXT NOT NULL, lead TEXT NOT NULL,
-                            worker TEXT NOT NULL,
-                            PRIMARY KEY (goal, lead, worker))"""
-                    )
-                    db.execute(
-                        "INSERT OR IGNORE INTO lead_follow_notice VALUES (?,?,?)",
-                        (goal, lead, worker),
-                    )
+        notice("lead_follow_notice", "background")
+    if (
+        snapshot.get("status") == "closed"
+        and snapshot.get("pending_permissions") == []
+        and count == 0
+        and now - updated >= timedelta(minutes=5)
+    ):
+        if not notice("lead_follow_closed_notice", "closed", updated.isoformat()):
+            return False
     if expired and (
         snapshot.get("status") in ("idle", "closed", "error")
         and snapshot.get("pending_permissions") == []

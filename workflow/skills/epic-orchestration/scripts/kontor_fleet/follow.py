@@ -300,19 +300,33 @@ def current(agent_id: object, until: float | None = None) -> object:
         current_id = following
 
 
-def notify(lead: object, worker: object, until: float | None = None) -> bool:
-    """Tell the lead once that an idle worker still has background work."""
+def notify(
+    lead: object, worker: object, until: float | None = None, kind: str = "background"
+) -> bool:
+    """Tell the lead about a worker that needs attention without sending work."""
     try:
         if _limit(_SEND_TIMEOUT, until) is None:
             return False
         if not valid_agent_id(lead) or not valid_agent_id(worker):
             return False
-        text = (
-            "Automatic Kontor notice, not from a person. "
-            f"Worker {worker}'s turn ended, but a background command is still running, "
-            "so Paseo will not report it as finished. The lead should check once whether "
-            "the work is done and whether the command is stuck."
-        )
+        if kind == "background":
+            text = (
+                "Automatic Kontor notice, not from a person. "
+                f"Worker {worker}'s turn ended, but a background command is still running, "
+                "so Paseo will not report it as finished. The lead should check once whether "
+                "the work is done and whether the command is stuck."
+            )
+        elif kind == "closed":
+            text = (
+                "Automatic Kontor notice, not from a person. "
+                f"Worker {worker}'s session is closed and no result is recorded for this job. "
+                "Paseo does not report that by itself. The lead should check once what the "
+                "worker delivered. If the work is done, decide and record the result; if not, "
+                "send the same worker a message to continue, which reopens its session; use a "
+                "replacement only if that fails."
+            )
+        else:
+            return False
         timeout = _limit(_SEND_TIMEOUT, until)
         if timeout is None:
             return False

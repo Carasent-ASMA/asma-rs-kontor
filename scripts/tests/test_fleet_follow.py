@@ -337,6 +337,30 @@ class FollowNotify(unittest.TestCase):
         self.assertIn("whether the command is stuck", text)
         self.assertNotIn("complete", text.lower())
 
+    def test_notify_closed_sends_one_steer_prompt_with_plain_english_text(self):
+        result = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with patch.object(follow.subprocess, "run", return_value=result) as run:
+            self.assertTrue(follow.notify(self.lead, self.worker, kind="closed"))
+        command = run.call_args.args[0]
+        self.assertEqual(
+            command[:7],
+            ["paseo", "send", self.lead, "--no-wait", "--behavior", "steer", "--prompt"],
+        )
+        self.assertEqual(len(command), 8)
+        text = command[7]
+        self.assertTrue(text.startswith("Automatic Kontor notice, not from a person."))
+        self.assertIn(self.worker, text)
+        self.assertIn("session is closed", text)
+        self.assertIn("no result is recorded for this job", text)
+        self.assertIn("Paseo does not report that by itself", text)
+        self.assertIn("check once what the worker delivered", text)
+        self.assertIn("record the result", text)
+        self.assertIn("same worker", text)
+        self.assertIn("reopens its session", text)
+        self.assertIn("replacement only if that fails", text)
+        self.assertNotIn("died", text.lower())
+        self.assertNotIn("unfinished", text.lower())
+
     def test_notify_failures_return_false(self):
         with patch.object(
             follow.subprocess, "run", return_value=SimpleNamespace(returncode=1)
@@ -346,6 +370,7 @@ class FollowNotify(unittest.TestCase):
             self.assertFalse(follow.notify(self.lead, self.worker))
         with patch.object(follow.subprocess, "run") as run:
             self.assertFalse(follow.notify("bad", self.worker))
+            self.assertFalse(follow.notify(self.lead, self.worker, kind="unknown"))
             run.assert_not_called()
 
 
@@ -623,8 +648,8 @@ def watched_case(case, parent=None):
         status_calls.append((lead, worker))
         return deepcopy(status_result["value"])
 
-    def notify(lead, worker, until=None):
-        notify_calls.append((lead, worker))
+    def notify(lead, worker, until=None, kind="background"):
+        notify_calls.append((lead, worker) if kind == "background" else (lead, worker, kind))
         value = notify_result["value"]
         if isinstance(value, list):
             return value.pop(0)
@@ -685,6 +710,20 @@ def scan_live(case):
             lambda *args: None,
             lambda: None,
             watch_grant=lambda *args: fixture.DIGEST,
+        )
+
+
+def insert_result(case):
+    with guidance._history(case.project) as db:
+        db.execute(
+            "INSERT INTO pins (assignment_id, scope, goal_id, brief_hash, cutoff, profile, level, prompt_hash)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            ("a" * 64, "scope", fixture.GOAL, "b" * 64, 0, "c" * 64, "guided", "d" * 64),
+        )
+        db.execute(
+            "INSERT INTO results (assignment_id, outcome, evidence_hash, payload_hash, request_hash)"
+            " VALUES (?,?,?,?,?)",
+            ("a" * 64, "verified", "e" * 64, "f" * 64, "1" * 64),
         )
 
 
@@ -771,6 +810,18 @@ class SweepFollow(unittest.TestCase):
                 return []
             return db.execute(
                 "SELECT goal, lead, worker FROM lead_follow_notice"
+            ).fetchall()
+
+    def closed_notice_rows(self, case=None):
+        case = case or self.case
+        with guidance._history(case.project, wait=False) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE name='lead_follow_closed_notice' AND type='table'"
+            ).fetchone():
+                return []
+            return db.execute(
+                "SELECT goal, lead, worker FROM lead_follow_closed_notice"
             ).fetchall()
 
     def test_expired_confirmed_stopped_is_withdrawn_but_rows_remain(self):
@@ -963,6 +1014,199 @@ class SweepFollow(unittest.TestCase):
         self.assertEqual(scan_expired(self.case)[0]["status"], "expired")
         self.assertEqual(len(self.case.notify_calls), 2)
         self.assertEqual(self.counts()["supervised"], 1)
+
+    def test_closed_session_notice_sent_once(self):
+        self.case.status_result["value"] = status_snapshot(
+            self.case.worker, status="closed", minutes=6
+        )
+        self.assertEqual(
+            scan_live(self.case), [{"goal_id": fixture.GOAL, "status": "accepted"}]
+        )
+        self.assertEqual(
+            self.case.notify_calls, [(self.parent, self.case.worker, "closed")]
+        )
+        self.assertEqual(
+            self.closed_notice_rows(), [(fixture.GOAL, self.parent, self.case.worker)]
+        )
+        self.assertEqual(
+            scan_live(self.case), [{"goal_id": fixture.GOAL, "status": "accepted"}]
+        )
+        self.assertEqual(
+            self.case.notify_calls, [(self.parent, self.case.worker, "closed")]
+        )
+
+    def test_closed_session_notice_repeats_only_for_a_new_closing(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="closed", minutes=10
+        )
+        self.assertEqual(scan_live(case)[0]["status"], "accepted")
+        self.assertEqual(scan_live(case)[0]["status"], "accepted")
+        self.assertEqual(case.notify_calls, [(self.parent, case.worker, "closed")])
+        self.assertEqual(len(self.closed_notice_rows(case)), 1)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="closed", minutes=6
+        )
+        self.assertEqual(scan_live(case)[0]["status"], "accepted")
+        self.assertEqual(
+            case.notify_calls,
+            [(self.parent, case.worker, "closed"), (self.parent, case.worker, "closed")],
+        )
+        self.assertEqual(len(self.closed_notice_rows(case)), 2)
+
+    def test_closed_session_notice_comes_before_withdrawal(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="closed", minutes=11
+        )
+        self.assertEqual(
+            scan_expired(case), [{"goal_id": fixture.GOAL, "status": "expired"}]
+        )
+        self.assertEqual(case.notify_calls, [(self.parent, case.worker, "closed")])
+        self.assertEqual(
+            self.closed_notice_rows(case), [(fixture.GOAL, self.parent, case.worker)]
+        )
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 0
+            )
+
+    def test_closed_session_notice_not_sent_before_five_minutes(self):
+        self.case.status_result["value"] = status_snapshot(
+            self.case.worker, status="closed", minutes=4
+        )
+        self.assertEqual(scan_live(self.case)[0]["status"], "accepted")
+        self.assertEqual(self.case.notify_calls, [])
+        self.assertEqual(self.closed_notice_rows(), [])
+        self.case.status_result["value"] = status_snapshot(
+            self.case.worker, status="closed", minutes=6
+        )
+        self.assertEqual(scan_live(self.case)[0]["status"], "accepted")
+        self.assertEqual(
+            self.case.notify_calls, [(self.parent, self.case.worker, "closed")]
+        )
+
+    def test_closed_session_notice_not_sent_for_idle_or_running(self):
+        for status in ("idle", "running"):
+            with self.subTest(status=status):
+                case = watched_case(self, self.parent)
+                case.status_result["value"] = status_snapshot(
+                    case.worker, status=status, minutes=30
+                )
+                self.assertEqual(scan_live(case)[0]["status"], "accepted")
+                self.assertEqual(case.notify_calls, [])
+                self.assertEqual(self.closed_notice_rows(case), [])
+
+    def test_closed_session_notice_not_sent_with_pending_permission(self):
+        self.case.status_result["value"] = status_snapshot(
+            self.case.worker,
+            status="closed",
+            minutes=30,
+            pending=[{"id": "p", "tool": "shell"}],
+        )
+        self.assertEqual(scan_live(self.case)[0]["status"], "accepted")
+        self.assertEqual(self.case.notify_calls, [])
+        self.assertEqual(self.closed_notice_rows(), [])
+
+    def test_closed_session_notice_not_sent_after_recorded_result(self):
+        case = watched_case(self, self.parent)
+        insert_result(case)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="closed", minutes=30
+        )
+        self.assertEqual(scan_live(case), [])
+        self.assertEqual(case.notify_calls, [])
+        self.assertEqual(self.closed_notice_rows(case), [])
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 0
+            )
+
+    def test_closed_session_notice_independent_of_background_notice(self):
+        for order in (("background", "closed"), ("closed", "background")):
+            with self.subTest(order=order):
+                case = watched_case(self, self.parent)
+                for kind in order:
+                    if kind == "background":
+                        case.status_result["value"] = status_snapshot(
+                            case.worker, status="idle", minutes=20, background=1
+                        )
+                    else:
+                        case.status_result["value"] = status_snapshot(
+                            case.worker, status="closed", minutes=6
+                        )
+                    self.assertEqual(scan_live(case)[0]["status"], "accepted")
+                self.assertEqual(
+                    case.notify_calls,
+                    [
+                        (self.parent, case.worker, "closed")
+                        if kind == "closed"
+                        else (self.parent, case.worker)
+                        for kind in order
+                    ],
+                )
+                self.assertEqual(
+                    self.notice_rows(case),
+                    [(fixture.GOAL, self.parent, case.worker)],
+                )
+                self.assertEqual(
+                    self.closed_notice_rows(case),
+                    [(fixture.GOAL, self.parent, case.worker)],
+                )
+
+    def test_closed_session_notice_retried_after_failed_send(self):
+        case = watched_case(self, self.parent)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="closed", minutes=11
+        )
+        case.notify_result["value"] = [False, True]
+        self.assertEqual(
+            scan_expired(case), [{"goal_id": fixture.GOAL, "status": "expired"}]
+        )
+        self.assertEqual(case.notify_calls, [(self.parent, case.worker, "closed")])
+        self.assertEqual(self.closed_notice_rows(case), [])
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 1
+            )
+        self.assertEqual(
+            scan_expired(case), [{"goal_id": fixture.GOAL, "status": "expired"}]
+        )
+        self.assertEqual(
+            case.notify_calls,
+            [(self.parent, case.worker, "closed"), (self.parent, case.worker, "closed")],
+        )
+        self.assertEqual(
+            self.closed_notice_rows(case), [(fixture.GOAL, self.parent, case.worker)]
+        )
+        with guidance._history(case.project, wait=False) as db:
+            self.assertEqual(
+                db.execute("SELECT count(*) FROM supervised").fetchone()[0], 0
+            )
+
+    def test_closed_session_notice_not_sent_for_formal_reviews(self):
+        insert_review(self.case)
+        self.case.status_result["value"] = status_snapshot(
+            self.case.worker, status="closed", minutes=30
+        )
+        self.case.subscribe_calls.clear()
+        self.case.current_calls.clear()
+        with patch.object(d, "_dispatch", return_value={"status": "review_unchanged"}):
+            with patch.object(d, "_deadline", side_effect=d.DispatchError("expired")):
+                result = d.supervision.sweep(
+                    self.case.root,
+                    lambda *args: None,
+                    lambda: None,
+                    watch_grant=lambda *args: fixture.DIGEST,
+                )
+        self.assertEqual(
+            result, [{"goal_id": fixture.GOAL, "status": "review_unchanged"}]
+        )
+        self.assertEqual(self.case.subscribe_calls, [])
+        self.assertEqual(self.case.current_calls, [])
+        self.assertEqual(self.case.status_calls, [])
+        self.assertEqual(self.case.notify_calls, [])
+        self.assertEqual(self.closed_notice_rows(), [])
 
     def test_stuck_background_notice_not_sent_before_15_minutes(self):
         self.case.status_result["value"] = status_snapshot(

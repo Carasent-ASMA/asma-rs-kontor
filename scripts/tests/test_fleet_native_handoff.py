@@ -565,6 +565,126 @@ class NativeHandoff(unittest.TestCase):
     def test_exhausted_pool_requires_owner_release_and_live_recheck(self):
         self.exercise(True)
 
+    def test_zerosub_1_46_0_and_codex_api_key_plan(self):
+        cli = fake_cli(self)
+        native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
+        formatter = (
+            cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+        )
+        formatter.parent.mkdir(parents=True)
+        formatter.symlink_to(native)
+        rows = [
+            dict(
+                seqStart=1,
+                seqEnd=1,
+                turnId="initial",
+                provider="claude",
+                item=dict(
+                    type="user_message",
+                    messageId="input",
+                    text="Continue the saved draft",
+                ),
+            ),
+            dict(
+                seqStart=2,
+                seqEnd=2,
+                turnId="initial",
+                provider="claude",
+                item=dict(type="assistant_message", text="KONTOR_HANDOFF test"),
+            ),
+        ]
+        page = dict(agentId="id", epoch="generation", activeSegmentStartSeq=0, entries=rows)
+        agent = dict(
+            id="id",
+            title="Task",
+            provider="claude",
+            model="source",
+            currentModeId="auto-review",
+            effectiveThinkingOptionId="xhigh",
+            status="idle",
+            cwd="/work",
+            workspaceId="workspace",
+            pendingPermissions=[],
+            waitingOn=0,
+            runtimeInfo={"sessionId": "before"},
+            persistence={"sessionId": "before"},
+        )
+        install = dict(
+            identity=dict(kind="npm", packageName="@kapybara/zerosub"),
+            currentRevision="1.46.0",
+        )
+        plugin = dict(id="zerosub", enabled=True, status="running", installation=install)
+        account = dict(
+            id="account-1",
+            label="Primary",
+            family="codex",
+            auth="subscription",
+            plan="Plus",
+            status="ready",
+            disabled=False,
+            limitedUntil=None,
+            ceilingHit=False,
+        )
+        pool = dict(
+            version=1,
+            autoSwitch=True,
+            agents=[],
+            providers={"codex": "codex", "claude": "claude"},
+            accounts=[account],
+        )
+        host = dict(page=page, agent=agent, plugin=plugin, pool=pool, queue=[])
+
+        def save():
+            (cli / "page.json").write_text(json.dumps(host))
+
+        save()
+        attempt = dict(
+            agent_id="id",
+            accepted_id="input",
+            provider="claude",
+            model="source",
+            mode="auto-review",
+            effort="xhigh",
+        )
+        place = dict(cwd="/work", workspace_id="workspace")
+        session = d.guidance._hash(["host", "id", "before", "generation", 0])
+        text = d.continuation.instruction({"message_id": "input"}, "nonce")
+
+        def plan():
+            record = dict(
+                switch=dict(
+                    id="reserved",
+                    source=attempt,
+                    target=dict(
+                        provider="codex", model="destination", mode="auto", effort="xhigh"
+                    ),
+                    session=session,
+                    last=d._sha("KONTOR_HANDOFF test"),
+                    error=None,
+                    prior_input="input",
+                    expiry=4102444800000,
+                ),
+                nonce="nonce",
+                seq=2,
+                prompt_hash=d._sha(text),
+                reason="handoff",
+            )
+            return d.continuation.native_switch(attempt, place, "Task", record, "plan")
+
+        self.assertIn("pool", plan())
+        for revision in ("1.35.0", "1.34.0"):
+            with self.subTest(revision=revision), patch.dict(install, currentRevision=revision):
+                save()
+                with self.assertRaises(ValueError):
+                    plan()
+        save()
+        with patch.dict(account, plan="API key"):
+            save()
+            with self.assertRaises(ValueError):
+                plan()
+        save()
+        self.assertIn("pool", plan())
+
     def exercise(self, pooled):
         cli = fake_cli(self)
         sdk = cli / "node_modules/@anthropic-ai/claude-agent-sdk"
@@ -590,7 +710,7 @@ class NativeHandoff(unittest.TestCase):
         last = "[System Error] Quota exceeded"
         add(None, "assistant_message", text=last)
         install = dict(
-            identity=dict(kind="npm", packageName="@kapybara/zerosub"), currentRevision="1.35.0"
+            identity=dict(kind="npm", packageName="@kapybara/zerosub"), currentRevision="1.46.0"
         )
         owner = dict(id="zerosub", enabled=True, status="running", installation=install)
         plugin = owner if pooled else None
@@ -732,6 +852,7 @@ class NativeHandoff(unittest.TestCase):
                 save()
                 self.assertEqual(read(), (session, seq))
             for target, field, value in [
+                (install, "currentRevision", "1.35.0"),
                 (install, "currentRevision", "1.34.0"),
                 (plugin, "status", "disabled"),
                 (pool, "version", 2),

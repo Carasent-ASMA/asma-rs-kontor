@@ -984,7 +984,7 @@ try {
       if (plugins.length!==1 || plugin.enabled!==true || plugin.status!=="running" ||
           plugin.error || install?.identity?.kind!=="npm" ||
           install.identity.packageName!=="@kapybara/zerosub" ||
-          install.currentRevision!=="1.35.0") throw Error();
+          install.currentRevision!=="1.46.0") throw Error();
       pool=await client.invokePluginRpc("zerosub","zerosub.state",{});
       if (pool?.version!==1 || pool.autoSwitch!==true ||
           !Array.isArray(pool.accounts) || !pool.accounts.length ||
@@ -1336,7 +1336,8 @@ try {
     if (pool.providers?.[destination]!==destination || !ready.length ||
         members.some(a=>a.nextAgentUntil!=null) ||
         ready.some(a=>a.auth!=="subscription" || a.disabled!==false || a.limitedUntil!==null ||
-                    a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null)) throw Error();
+                    a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null ||
+                    (a.family==="codex" && a.plan==="API key"))) throw Error();
     evidence.pool=hash(JSON.stringify([evidence.pool??null,destination,ready.map(a=>a.id).sort()]));
   }
   if (["resume","resume-proof","review"].includes(operation?.step)) {

@@ -248,6 +248,12 @@ A notice that a worker hit a usage limit usually means ZeroSub moved it. Look
 for the agent labelled `zerosub.continued-from=<worker id>`, subscribe to it and
 check it once. Never start a replacement while it is working.
 
+A worker can wait on a question. The lead answers through Paseo's
+`respond_to_permission` with `updatedInput.answers`: key the question's
+`header` for an OpenCode worker, or its full question text for a Claude
+worker. A wrong key is accepted by Paseo but leaves the worker showing
+"Unanswered"; then send the answer as an ordinary message.
+
 For ordinary building work the lead decides on facts: pull request open at the
 expected commit, tests green, independent QA accepted. `history_unconfirmed` or
 `expired` is not a reason to reject finished work or to repeat it. Formal
@@ -260,6 +266,12 @@ not from a person." The lead checks once whether the work is done and whether
 the command is stuck. The notice does not claim the work is complete. Kontor
 stops following an ordinary job 10 minutes after its worker stopped (or 24
 hours after the deadline), keeping the slot and recording no result.
+
+Kontor also sends one notice when the confirmed current worker is closed with
+no pending permission or background work and its last activity is at least 5
+minutes old. The notice does not claim the worker died or the work is
+unfinished; the lead checks once what was delivered, then records the result
+or messages the same worker to continue (a replacement only if that fails).
 
 A foreground wait on a running, reserved input can observe its native
 `turn_completed` event. It must match the active agent, provider, session
@@ -440,10 +452,13 @@ permissions before any replacement. Keep compatible checkpoint and workflow
 readers until the outstanding generation has been reconciled.
 
 Supervised dispatch (the project default) waits on the native turn until
-the original deadline. After a caller restart, repeat the command with
-the original inputs. It checks the existing reservation and timeline
-before considering a continuation. Use `--no-supervise` for an
-asynchronous handoff and `--observe` for readback alone. Older or
+the original deadline. A lead inside Paseo gets the receipt back as soon
+as the work is accepted and is woken later. After a caller restart,
+repeat the command with the original inputs. It checks the existing
+reservation and timeline
+before considering a continuation. Callers outside a Paseo agent may
+use `--no-supervise` for an asynchronous handoff; use `--observe` for
+readback alone. Older or
 unsupervised placements lack the initial session and checkout evidence
 and cannot acquire it retroactively. A lead inside Paseo always
 dispatches supervised; without a verified parent and watcher enrollment
@@ -494,7 +509,7 @@ assignment. Keep required independent review and lifecycle holds.
   eligible model, effort and mode. Never create a successor to resolve an
   ambiguous switch.
 - `zerosub_exhaustion_bindings` is a subset of `native_switch_bindings`.
-  It permits checking a terminal ZeroSub 1.35.0 exhaustion event against
+  It permits checking a terminal ZeroSub 1.46.0 exhaustion event against
   fresh pool state. Require the same assignment, routed account, future
   resets for every member and an eligible destination subscription. A
   single limit message, a ready member, a pending move or uncertain
@@ -571,12 +586,38 @@ The coordinator checks actual executor and verifier identities and
 verifies the work independently before recording a result. Use the config
 directory from the original proposal. Supply a JSON file with
 `assignment_id`, `outcome`, `executor`, `verifier` and `evidence_path`.
-The last field names an absolute path to the verifier's JSON receipt.
-That receipt repeats the first four fields and includes a nonempty
-`evidence` object containing the independent checks and artifact references.
+`assignment_id` comes from the dispatch receipt. Every field is nonempty
+text except `evidence`, a nonempty object in the verifier's receipt.
+`evidence_path` is the receipt's absolute path; the receipt repeats the
+first four fields and adds `evidence` with the independent checks and
+artifact references.
 
 ```sh
 {{ project.cli.command }} --config-dir "$PIN" fleet guidance-result --result result.json
+```
+
+Example `result.json`:
+
+```json
+{
+  "assignment_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "outcome": "verified",
+  "executor": "worker-a",
+  "verifier": "reviewer-b",
+  "evidence_path": "/tmp/verify-receipt.json"
+}
+```
+
+Example `/tmp/verify-receipt.json`:
+
+```json
+{
+  "assignment_id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "outcome": "verified",
+  "executor": "worker-a",
+  "verifier": "reviewer-b",
+  "evidence": {"checks": ["tests pass"], "artifacts": ["test-output.txt"]}
+}
 ```
 
 Use `verified`, `failed`, `intervention` or `inconclusive` for the original
