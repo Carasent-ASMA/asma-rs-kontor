@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::room::Risk;
 use crate::settings::Specialist;
 
-/// A problem that must be solved before the merge.
+/// A problem that the change brings in. [`Finding::blocks`] says whether it
+/// stops the merge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     /// The changed file, relative to the repository.
@@ -17,10 +18,21 @@ pub struct Finding {
     pub line: u32,
     /// What is wrong.
     pub problem: String,
-    /// How it fails: the input or state, and the wrong result.
+    /// How it fails: the input or state, the wrong result and who is harmed.
     pub failure: String,
-    /// Who or what is harmed.
-    pub harm: String,
+    /// The harm.
+    pub harm: Harm,
+    /// Whether it happens to someone who does ordinary things.
+    pub normal_use: bool,
+}
+
+impl Finding {
+    /// The rule for stopping a merge: a leak or lost data always, also when it
+    /// is rare. Anything else only when it happens in normal use.
+    #[must_use]
+    pub fn blocks(&self) -> bool {
+        self.harm.is_grave() || (self.normal_use && self.harm != Harm::None)
+    }
 }
 
 /// Something worth saying that blocks nothing.
@@ -34,7 +46,7 @@ pub struct Suggestion {
     pub text: String,
 }
 
-/// The harm if the answer to a question is bad, worst first.
+/// The harm of a problem, or of a bad answer to a question, worst first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Harm {
@@ -48,6 +60,14 @@ pub enum Harm {
     BrokenService,
     /// Nothing serious.
     None,
+}
+
+impl Harm {
+    /// Security, patient data and data loss.
+    #[must_use]
+    pub fn is_grave(self) -> bool {
+        matches!(self, Self::Leak | Self::Data)
+    }
 }
 
 /// Something the checker could not settle.
@@ -92,7 +112,7 @@ pub struct Answer {
 /// belongs to the role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
-    /// Problems that must be solved.
+    /// Problems that the change brings in.
     pub blocking: Vec<Finding>,
     /// Everything else worth saying.
     pub suggestions: Vec<Suggestion>,
@@ -161,18 +181,12 @@ impl Report {
             ));
         }
         for finding in &report.blocking {
-            if [
-                &finding.file,
-                &finding.problem,
-                &finding.failure,
-                &finding.harm,
-            ]
-            .iter()
-            .any(|text| text.trim().is_empty())
+            if [&finding.file, &finding.problem, &finding.failure]
+                .iter()
+                .any(|text| text.trim().is_empty())
             {
                 return Err(
-                    "every blocking problem needs a file, the problem, how it fails and the harm"
-                        .to_owned(),
+                    "every blocking problem needs a file, the problem and how it fails".to_owned(),
                 );
             }
         }
@@ -196,8 +210,8 @@ impl Report {
 
 /// Which specialists are called, and which are left out by the limit.
 ///
-/// The fixed rules come first. The checker's questions come after them, worst
-/// harm first, and can only add.
+/// The fixed rules come first. The checker's questions about a leak or lost data
+/// come after them, worst harm first, and can only add.
 #[must_use]
 pub fn specialists(
     risks: &[Risk],
@@ -206,7 +220,7 @@ pub fn specialists(
 ) -> (Vec<Specialist>, Vec<Specialist>) {
     let mut fixed: Vec<Specialist> = risks.iter().map(|risk| risk.specialist).collect();
     fixed.sort_unstable();
-    let mut asked: Vec<&Question> = questions.iter().filter(|q| q.harm != Harm::None).collect();
+    let mut asked: Vec<&Question> = questions.iter().filter(|q| q.harm.is_grave()).collect();
     asked.sort_by_key(|question| question.harm);
     let mut called: Vec<Specialist> = Vec::new();
     for who in fixed.into_iter().chain(asked.iter().map(|q| q.ask)) {
@@ -223,7 +237,7 @@ pub fn specialists(
 pub fn questions_for(who: Specialist, questions: &[Question]) -> Vec<Question> {
     questions
         .iter()
-        .filter(|q| q.ask == who && q.harm != Harm::None)
+        .filter(|q| q.ask == who && q.harm.is_grave())
         .cloned()
         .collect()
 }
@@ -272,7 +286,7 @@ pub const CHECKER: &str = "REV A";
 
 /// Turn the reports into one result.
 ///
-/// Nobody overrules a blocking problem. The only thing a specialist can settle
+/// Nobody overrules a problem that [`Finding::blocks`]. The only thing a specialist can settle
 /// is a question the checker itself asked, and only with proof. A change with
 /// `unreadable` files is never called reviewed.
 #[must_use]
@@ -287,7 +301,16 @@ pub fn decide(
     let mut open_questions: Vec<Question> = Vec::new();
     let mut missing = Vec::new();
     let mut add = |seat: &str, report: &Report| {
-        blocking.extend(report.blocking.iter().map(|f| (seat.to_owned(), f.clone())));
+        let (stops, small): (Vec<_>, Vec<_>) = report.blocking.iter().partition(|f| f.blocks());
+        blocking.extend(stops.into_iter().map(|f| (seat.to_owned(), f.clone())));
+        suggestions.extend(small.into_iter().map(|f| {
+            let suggestion = Suggestion {
+                file: f.file.clone(),
+                line: f.line,
+                text: format!("{} {}", f.problem, f.failure),
+            };
+            (seat.to_owned(), suggestion)
+        }));
         suggestions.extend(
             report
                 .suggestions
@@ -330,7 +353,9 @@ pub fn decide(
                         line: question.line,
                         problem: question.question.clone(),
                         failure: answer.proof.clone(),
-                        harm: format!("{:?}", question.harm),
+                        harm: question.harm,
+                        // Only questions about a leak or lost data are asked.
+                        normal_use: false,
                     },
                 ));
             }
@@ -380,8 +405,9 @@ mod tests {
             file: file.to_owned(),
             line: 1,
             problem: text.clone(),
-            failure: text.clone(),
-            harm: text,
+            failure: text,
+            harm: Harm::UserError,
+            normal_use: true,
         }
     }
 
@@ -455,12 +481,12 @@ mod tests {
         assert!(read(&["a.rs"]).is_ok());
         let empty = EMPTY.replace(
             "\"blocking\": []",
-            r#""blocking": [{"file":"a","line":1,"problem":"p","failure":" ","harm":"h"}]"#,
+            r#""blocking": [{"file":"a","line":1,"problem":"p","failure":" ","harm":"data","normal_use":true}]"#,
         );
         assert!(
             Report::read(&empty, None, &[])
                 .unwrap_err()
-                .contains("harm")
+                .contains("how it fails")
         );
         let one = r#"{"blocking": [], "suggestions": [], "unread": [], "answers": [{"question":1,"verdict":"no_problem","proof":"a:1"}]}"#;
         assert!(Report::read(one, Some(1), &[]).is_ok());
@@ -486,15 +512,57 @@ mod tests {
             question("a", Harm::None, Specialist::Security),
             question("b", Harm::Data, Specialist::Database),
             question("c", Harm::Leak, Specialist::Security),
+            question("d", Harm::UserError, Specialist::Contracts),
         ];
         assert_eq!(specialists(&[], &[], 2), (vec![], vec![]));
         assert_eq!(specialists(&[], &asks[..1], 2), (vec![], vec![]));
+        // Smaller harm calls nobody, and a specialist called by a rule is not asked.
+        assert_eq!(specialists(&[], &asks[3..], 2), (vec![], vec![]));
+        assert_eq!(questions_for(Specialist::Contracts, &asks), vec![]);
+        assert_eq!(questions_for(Specialist::Security, &asks).len(), 1);
         assert_eq!(
             specialists(&[risk], &asks, 2),
             (
                 vec![Specialist::Contracts, Specialist::Security],
                 vec![Specialist::Database]
             )
+        );
+    }
+
+    #[test]
+    fn small_or_rare_problems_become_suggestions() {
+        let blocks = |harm, normal_use| {
+            let outcome = decide(
+                &report(
+                    vec![Finding {
+                        harm,
+                        normal_use,
+                        ..finding("a")
+                    }],
+                    vec![],
+                    vec![],
+                ),
+                &[],
+            );
+            assert_eq!(outcome.blocking.len() + outcome.suggestions.len(), 1);
+            outcome.mark == Mark::ChangesNeeded
+        };
+        for grave in [Harm::Leak, Harm::Data] {
+            assert!(blocks(grave, false) && blocks(grave, true));
+        }
+        for other in [Harm::UserError, Harm::BrokenService] {
+            assert!(blocks(other, true) && !blocks(other, false));
+        }
+        assert!(!blocks(Harm::None, true) && !blocks(Harm::None, false));
+    }
+
+    #[test]
+    fn a_question_about_smaller_harm_stays_open() {
+        let q = question("a", Harm::UserError, Specialist::Contracts);
+        let outcome = decide(&report(vec![], vec![q], vec![]), &[]);
+        assert_eq!(
+            (outcome.mark, outcome.open_questions.len()),
+            (Mark::Passed, 1)
         );
     }
 
