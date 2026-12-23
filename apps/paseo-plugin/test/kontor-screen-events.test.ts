@@ -226,7 +226,7 @@ describe("Kontor shell native actions", () => {
     model.sources = [{ id: "long-plan", title, kind: "plan", path: "/configured/long.md", projectId: null, epic: "ASMA-8539", workstream: null, revisionKind: "working copy" }];
     const screen = mount(compact, { tab: "Plan", sourceId: "long-plan", epicKey: "ASMA-8539" });
     const row = screen.elements().find((node) => node.props.testID === "kontor-context-row")!;
-    expect(row.props.style).toMatchObject({ minHeight: 51 });
+    expect(row.props.style).toMatchObject({ minHeight: 47 });
     expect(elements(row).some((node) => node.props.accessibilityRole === "header")).toBe(false);
     expect(elements(row).some((node) => node.props.children === screen.props.host.label)).toBe(false);
     expect(screen.picker()!.props).toMatchObject({ label: title, epicKey: "ASMA-8539", expanded: false });
@@ -234,10 +234,10 @@ describe("Kontor shell native actions", () => {
     expect(field.props).toMatchObject({ testID: "kontor-context-picker", accessibilityRole: "button", accessibilityLabel: `Plan: ${title}. ASMA-8539 · All projects`, accessibilityState: { expanded: false } });
     // React Native Web drops accessibilityState; the web trigger states open or closed through ARIA.
     expect(field.props["aria-expanded"]).toBe(false);
-    expect(field.props.style).toMatchObject({ minHeight: 44, maxWidth: 420 });
+    expect(field.props.style).toMatchObject({ minHeight: 40, maxWidth: 420 });
     expect(elements(field).find((node) => node.props.numberOfLines === 1)?.props.ellipsizeMode).toBe("tail");
     const key = elements(field).find((node) => node.props.testID === "kontor-context-epic")!;
-    expect(key.props.children).toBe("ASMA-8539 · All projects"); expect(key.props.style).toMatchObject({ fontSize: 11 });
+    expect(key.props.children).toBe("ASMA-8539 · All projects"); expect(key.props.style).toMatchObject({ fontSize: 12, lineHeight: 16 });
     expect(key.props.accessible).toBe(false); expect(key.props.pointerEvents).toBe("none");
     screen.openPicker(title);
     expect(screen.picker()!.props.expanded).toBe(true);
@@ -256,7 +256,7 @@ describe("Kontor shell native actions", () => {
     expect(screen.menu()).toBeUndefined();
     expect(pickerField(screen.picker()!).props["aria-expanded"]).toBe(false);
     expect(elements(pickerField(screen.picker()!)).some((node) => node.props.testID === "kontor-context-epic")).toBe(false);
-    expect(screen.elements().find((node) => node.props.testID === "kontor-context-row")?.props.style).toMatchObject({ minHeight: 51 });
+    expect(screen.elements().find((node) => node.props.testID === "kontor-context-row")?.props.style).toMatchObject({ minHeight: 47 });
   });
   it.each([true, false])("does not display an unconfirmed source epic as a Jira key (compact=%s)", (compact) => {
     model.sources = [{ id: "source", title: "Source", kind: "plan", path: "/configured/source.md", projectId: null, epic: "unconfirmed", workstream: null, revisionKind: "working copy" }];

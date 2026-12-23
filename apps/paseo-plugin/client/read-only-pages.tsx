@@ -9,7 +9,7 @@ import { confirmedEpicKnown, inboxEntries, readTime, searchRecords, shortDates }
 import type { TeamsSourceSnapshot } from "../shared/teams-source-snapshot";
 import { TEAMS_SESSIONS_NOTE, TeamsSourcePage, type TeamsView } from "./teams-source-page";
 import { SourceDetails } from "./source-details";
-import { Action, Copy, Disclosure, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
 import { safeHttpsUrl } from "./plan-links";
 import { OverviewPage } from "./overview-page";
 import { PlanReader, type PlanView } from "./plan-reader";
@@ -49,7 +49,7 @@ function SessionRows({ entries, colors, onOpen, detail, label, labelsKnown = tru
     {entries.map((entry, index) => <Pressable key={entry.id} accessibilityRole="button" accessibilityLabel={`Open session ${entry.title}${label ? `, ${label(entry)}` : ""}`} onPress={() => onOpen(entry)}
       style={{ minHeight: 44, justifyContent: "center", gap: 2, paddingHorizontal: 12, paddingVertical: 7, borderTopWidth: index ? 1 : 0, borderColor: colors.border }}>
       <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{entry.title}</Text>
-      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>{detailOf(entry)}</Text>
+      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detailOf(entry)}</Text>
     </Pressable>)}
   </View>;
 }
@@ -57,7 +57,7 @@ function Section({ title, titleLabel, detail, colors, children }: { title: strin
   return <View style={{ gap: 8 }}>
     <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
       <Text accessibilityRole="header" accessibilityLabel={titleLabel} style={{ color: colors.foreground, fontSize: 14, fontWeight: "600" }}>{title}</Text>
-      {detail ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{detail}</Text> : null}
+      {detail ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detail}</Text> : null}
     </View>
     {children}
   </View>;
@@ -83,7 +83,7 @@ function RecordPage(props: PageProps) {
         <Text selectable style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{title}</Text>
         {lines.map((line, number) => {
           const [shown, label] = typeof line === "string" ? [shortDates(line), line] : line;
-          return <Text key={number} selectable accessibilityLabel={shown === label ? undefined : label} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{shown}</Text>;
+          return <Text key={number} selectable accessibilityLabel={shown === label ? undefined : label} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{shown}</Text>;
         })}
       </View>
       {link}
@@ -112,16 +112,16 @@ function RecordPage(props: PageProps) {
             {read.records?.delivery.map((record) => <Copy key={record.id} colors={colors} small>{`${record.title} · ${record.state} · recorded ${record.recordedAt ?? "Unknown"}`}</Copy>)}
           </View> : null}
         </>}
-          summary={pending ? <Text testID={`record-meta-${read.source.id}`} accessibilityLabel={`Reading… · ${read.source.revisionKind} · Read ${read.readAt}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+          summary={pending ? <Text testID={`record-meta-${read.source.id}`} accessibilityLabel={`Reading… · ${read.source.revisionKind} · Read ${read.readAt}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
             {`Reading… · read ${readTime(read.readAt)}`}
-          </Text> : <Text testID={`record-meta-${read.source.id}`} accessibilityLabel={`${count} · ${read.status} · ${read.source.revisionKind} · Read ${read.readAt}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+          </Text> : <Text testID={`record-meta-${read.source.id}`} accessibilityLabel={`${count} · ${read.status} · ${read.source.revisionKind} · Read ${read.readAt}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
             {[records.length ? count : null, read.status === "ready" ? null : read.status, `read ${readTime(read.readAt)}`].filter(Boolean).join(" · ")}
           </Text>} />
         {!pending && read.status === "ready" && read.records && records.length === 0 ? <Copy colors={colors}>No records in this source.</Copy> : null}
         {pending ? null : kind === "delivery" ? DELIVERY_GROUPS.map(([value, label]) => {
           const group = read.records?.delivery.filter((record) => record.kind === value) ?? [];
           return group.length ? <View key={value} style={{ gap: 4 }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600", letterSpacing: 0.4 }}>{label.toLocaleUpperCase()} · {group.length}</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", letterSpacing: 0.4 }}>{label.toLocaleUpperCase()} · {group.length}</Text>
             <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surface1, overflow: "hidden" }}>
               {group.map((record, index) => row(record.id, index, record.title, [recordedLine(`${record.state} · ${record.recordedAt ? `recorded ${day(record.recordedAt)}` : "recorded time Unknown"}`)],
                 <RecordLink url={record.url} label="Open evidence" title={record.title} colors={colors} compact={props.compact} onOpen={props.onExternalLink} />))}
@@ -130,7 +130,7 @@ function RecordPage(props: PageProps) {
         }) : DECISION_GROUPS.map(([value, label]) => {
           const group = read.records?.decisions.filter((record) => record.state === value) ?? [];
           return group.length ? <View key={value} style={{ gap: 4 }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600", letterSpacing: 0.4 }}>{label.toLocaleUpperCase()} · {group.length}</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", letterSpacing: 0.4 }}>{label.toLocaleUpperCase()} · {group.length}</Text>
             <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surface1, overflow: "hidden" }}>
               {/* The group header shows the recorded state; the row label repeats it. */}
               {group.map((record, index) => row(record.id, index, `${record.id} · ${record.title}`, [[`Owner: ${record.owner ?? "Unknown"}`, `Owner: ${record.owner ?? "Unknown"} · recorded ${record.state}`]],
@@ -215,7 +215,7 @@ export function ReadOnlyPage(props: PageProps) {
         {!props.entries.length ? <Copy colors={colors}>{scopedLabelsUnknown ? "Session labels are unavailable, so this epic scope cannot say there are no sessions." : "No sessions in this context."}</Copy> : null}
       </> : null}
       {props.tab === "Search" ? <>
-        <TextInput accessibilityLabel="Search available records" accessibilityHint={SEARCH_SCOPE} placeholder="Search sessions, plans and tasks" placeholderTextColor={colors.foregroundMuted} value={props.query} onChangeText={props.setQuery} style={{ color: colors.foreground, fontSize: 13, paddingHorizontal: 10, minHeight: 44, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }} />
+        <TextInput accessibilityLabel="Search available records" accessibilityHint={SEARCH_SCOPE} placeholder="Search sessions, plans and tasks" placeholderTextColor={colors.foregroundMuted} value={props.query} onChangeText={props.setQuery} style={{ color: colors.foreground, fontSize: 13, paddingHorizontal: 10, minHeight: CONTROL_HEIGHT, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }} />
         <AboutPage colors={colors}>{SEARCH_SCOPE}</AboutPage>
         {readingSources ? <Copy colors={colors} muted small>{`Reading… ${readingSources} configured source${readingSources === 1 ? "" : "s"} in this context.`}</Copy> : null}
         {!labelsKnown ? <Copy colors={colors} muted small>Session labels are unavailable: label-only matches may be missing from these results.</Copy> : null}

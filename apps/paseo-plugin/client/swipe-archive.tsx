@@ -46,7 +46,7 @@ export function SwipeToArchive({ enabled, colors, onArchive, children }: { enabl
       style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6, paddingRight: 16,
         borderRadius: 6, backgroundColor: armed ? colors.statusWarning : colors.surface2 }}>
       <Icon name="Archive" size={16} color={armed ? colors.surface0 : colors.foregroundMuted} />
-      <Text style={{ color: armed ? colors.surface0 : colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>{armed ? "Release to archive" : "Archive"}</Text>
+      <Text style={{ color: armed ? colors.surface0 : colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{armed ? "Release to archive" : "Archive"}</Text>
     </View>}
     <Animated.View {...responder.panHandlers} style={{ transform: [{ translateX: offset }], backgroundColor: state === "idle" ? undefined : colors.surface0 }}>{children}</Animated.View>
   </View>;

@@ -88,9 +88,9 @@ describe("mobile Filters navigation", () => {
     expect(((page().props.children as Node[])[0]!.props.children as unknown[])[2]).toBeNull();
   });
 
-  it("names the badge as active filters or view choices, with a 44pt touch target", () => {
+  it("names the badge as active filters or view choices, at the 40pt control height", () => {
     const tree = MobileFiltersTrigger({ colors, count: 2, onPress: () => {} });
     expect(tree.props.accessibilityLabel).toBe("Filters and view, 2 active filters or view choices");
-    expect(tree.props.style).toMatchObject({ minHeight: 44, minWidth: 44 });
+    expect(tree.props.style).toMatchObject({ minHeight: 40, minWidth: 40 });
   });
 });

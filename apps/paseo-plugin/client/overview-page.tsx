@@ -7,7 +7,7 @@ import type { DirectoryEntry, DirectoryState } from "./session-directory";
 import { confirmedEpic, inboxEntries, recordedDecisions, nativeProjects, nativeSummary, portfolioFilter, portfolioRows, readTime, shortDates, type PortfolioFilter, type PortfolioRow } from "./page-data";
 import { inventoryReadLabel } from "./native-freshness";
 import { SourceDetails } from "./source-details";
-import { Action, Copy, Disclosure, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
 import { readableInk } from "./session-status-ink";
 import { kontordSentence } from "./kontord-copy";
 
@@ -74,7 +74,7 @@ function ProjectSessions({ entries, directory, epicScoped, colors, compact, onPr
   return <View testID="overview-projects" style={{ gap: 5 }}>
     <View style={{ flexDirection: "row", alignItems: "baseline", flexWrap: "wrap", gap: 6 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600" }}>Sessions by project</Text>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18, flexShrink: 1 }}>{cue.filter(Boolean).join(" · ")}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, flexShrink: 1 }}>{cue.filter(Boolean).join(" · ")}</Text>
     </View>
     {rows.length ? <View style={{ borderRadius: 10, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border }}>
       {rows.slice(0, limit).map(({ projectId, name, sessions: s, initializing, missingWorkspace, finished }, index) => {
@@ -145,7 +145,7 @@ export function OverviewPage(props: Props) {
     {/* One title and one meta line; scope, exact counts and the read time stay in Sources and coverage. */}
     <View style={{ gap: props.compact ? 3 : 4 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 20 : 23, fontWeight: "600" }}>{props.contextLabel ?? "All projects"}</Text>
-      <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>{meta}</Text>
+      <Text testID="overview-meta" accessibilityLabel={`${scope} ${sessions} ${inventoryReadLabel(props.directory)}.`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{meta}</Text>
     </View>
     {props.capacity}
     {!props.scoped ? <>
@@ -175,9 +175,9 @@ export function OverviewPage(props: Props) {
     {portfolioOpen ? <>
     <View accessibilityLabel="Portfolio filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
       {tiles.map(([key, label, value, help, qualifier]) => <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: filter === key }} aria-pressed={filter === key} accessibilityLabel={`${label}: ${value}. ${help}`} onPress={() => props.setQuery(key === "all" && props.scoped ? "" : key)}
-        style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 10, borderRadius: 8, backgroundColor: filter === key ? colors.surface2 : colors.surface1 }}>
+        style={{ minHeight: CONTROL_HEIGHT, justifyContent: "center", paddingHorizontal: 10, borderRadius: 8, backgroundColor: filter === key ? colors.surface2 : colors.surface1 }}>
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: filter === key ? "600" : "400" }}>{label} · {value}</Text>
-        {qualifier ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{qualifier}</Text> : null}
+        {qualifier ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{qualifier}</Text> : null}
       </Pressable>)}
     </View>
     {sessionAttributionUnknown && (filter === "active" || filter === "review") ? <Copy colors={colors} muted small>Session attribution is unknown: shared catalog rows carry no labels, so this filter cannot say none match.</Copy> : null}
@@ -186,7 +186,7 @@ export function OverviewPage(props: Props) {
     <View style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surface1, overflow: "hidden" }}>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingHorizontal: 14, paddingVertical: 11, borderBottomWidth: 1, borderColor: colors.border }}>
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 13, fontWeight: "600" }}>{tiles.find(([key]) => key === filter)![1]}</Text>
-        {filteredCountUnknown ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>Filtered count unavailable</Text> : shown.length !== rows.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{shown.length} of {rows.length} shown</Text> : null}
+        {filteredCountUnknown ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Filtered count unavailable</Text> : shown.length !== rows.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{shown.length} of {rows.length} shown</Text> : null}
       </View>
       {shown.length ? shown.slice(0, limit).map((row, index) => <PortfolioItem key={row.id} row={row} last={index === shown.length - 1} wide={wide} readingDecisions={readingDecisions} readingDelivery={readingDelivery} {...props} />)
         : <View style={{ padding: 14, gap: 8, alignItems: "flex-start" }}><Copy colors={colors}>{sessionAttributionUnknown && (filter === "active" || filter === "review") ? "Session attribution unknown for this filter." : rows.length ? "No epics in this group." : "No epics, plans or Jira records in this scope."}</Copy>{rows.length && !(sessionAttributionUnknown && (filter === "active" || filter === "review")) ? <Action small={!props.compact} label="Show all epics" colors={colors} onPress={() => props.setQuery("")} /> : null}</View>}
@@ -231,19 +231,19 @@ function PortfolioItem({ row, last, wide, readingDecisions, readingDelivery, col
   const coverage = row.tasks ? `${count(row.tasks.total + row.tasks.excluded, "Jira record")}${row.tasks.excluded ? ` · ${row.tasks.excluded} Won’t Do excluded` : ""} · observed ${day(row.tasks.observedAt)} · full backlog coverage not established` : row.epicKey ? "Jira records not captured" : "No Jira epic";
   // The capture day is said once, beside the stage, unless the task capture differs.
   const coverageLine = row.tasks ? `${count(row.tasks.total + row.tasks.excluded, "Jira record")}${row.tasks.excluded ? ` · ${row.tasks.excluded} Won’t Do excluded` : ""}${row.tasks.observedAt !== row.lifecycle?.observedAt ? ` · captured ${shortDates(day(row.tasks.observedAt))}` : ""} · full backlog coverage not established` : row.epicKey ? "Jira records not captured" : null;
-  const small = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 };
+  const small = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 };
   const stageView = <View style={{ width: wide ? 175 : undefined, gap: 2 }}>
     <View style={{ alignSelf: "flex-start", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: row.lifecycle?.done ? colors.statusSuccess : colors.surface2 }}>
-      <Text style={{ color: row.lifecycle?.done ? colors.surface0 : colors.foregroundMuted, fontSize: 11, fontWeight: "600" }}>{stage}</Text>
+      <Text style={{ color: row.lifecycle?.done ? colors.surface0 : colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{stage}</Text>
     </View>
-    {row.lifecycle ? <Text accessibilityLabel={`Jira, observed ${day(row.lifecycle.observedAt)}`} style={{ color: colors.foregroundMuted, fontSize: 10 }}>Jira, captured {shortDates(day(row.lifecycle.observedAt))}</Text> : null}
+    {row.lifecycle ? <Text accessibilityLabel={`Jira, observed ${day(row.lifecycle.observedAt)}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Jira, captured {shortDates(day(row.lifecycle.observedAt))}</Text> : null}
   </View>;
   const progressView = <View style={{ width: wide ? 140 : undefined, flexGrow: wide ? 0 : 1, maxWidth: 220, gap: 4 }}>
     {progress ? <><View accessible accessibilityRole="progressbar" accessibilityLabel={`${row.title} · ${progress}`} accessibilityValue={{ min: 0, max: row.tasks!.total, now: row.tasks!.done }} style={{ height: 6, borderRadius: 999, backgroundColor: colors.surface2, overflow: "hidden" }}>
       <View style={{ width: `${Math.round(100 * row.tasks!.done / row.tasks!.total)}%`, height: "100%", backgroundColor: colors.accent }} />
-    </View><Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{progress}</Text></> : <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>Progress unavailable</Text>}
+    </View><Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{progress}</Text></> : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Progress unavailable</Text>}
   </View>;
-  const ctaView = <Text style={{ width: wide ? 100 : undefined, textAlign: wide ? "right" : "left", color: readableInk(colors.accent, colors, 4.5), fontSize: 12, fontWeight: "700" }}>{cta} →</Text>;
+  const ctaView = <Text style={{ width: wide ? 100 : undefined, textAlign: wide ? "right" : "left", color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "700" }}>{cta} →</Text>;
   return <View style={{ borderBottomWidth: last ? 0 : 1, borderColor: colors.border }}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${row.title}. ${next}. ${stage}. ${progress ?? "Progress unavailable"}. ${cta}. ${signals}. ${records}. ${coverage}`} onPress={() => go(row.plans.length ? "Plan" : "Board")}
       style={{ flexDirection: wide ? "row" : "column", alignItems: wide ? "center" : "stretch", gap: wide ? 16 : 10, paddingHorizontal: 14, paddingTop: 14, paddingBottom: 10 }}>
@@ -256,7 +256,7 @@ function PortfolioItem({ row, last, wide, readingDecisions, readingDelivery, col
       {wide ? <>{stageView}{progressView}{ctaView}</> : <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 }}>{stageView}{progressView}{ctaView}</View>}
     </Pressable>
     <View style={{ flexDirection: wide ? "row" : "column", alignItems: wide ? "center" : "flex-start", justifyContent: "space-between", gap: 7, paddingHorizontal: 14, paddingBottom: 12 }}>
-      {coverageLine ? <Text accessibilityLabel={coverage} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 15, maxWidth: wide ? "55%" : undefined }}>{coverageLine}</Text> : <View />}
+      {coverageLine ? <Text accessibilityLabel={coverage} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, maxWidth: wide ? "55%" : undefined }}>{coverageLine}</Text> : <View />}
       <View accessibilityLabel={`${row.title} views`} style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
         {([["Plan", "Plan"], ["Board", "Tasks"], ["Graph", "Graph"], ["Sessions", "Sessions"]] as const).filter(([tab]) => tab !== "Sessions" || row.epicKey).map(([tab, label]) =>
           <Action key={tab} small={!compact} label={label} accessibilityLabel={`${label}: ${row.title}`} colors={colors} onPress={() => go(tab)} />)}

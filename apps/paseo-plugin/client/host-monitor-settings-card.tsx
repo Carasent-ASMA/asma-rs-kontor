@@ -8,7 +8,7 @@ import {
   type HostMonitorVolume,
 } from "../shared/host-monitor";
 import type { HostMonitorSettings } from "../shared/host-monitor-settings";
-import { Action, Card, Copy, type Colors } from "./page-controls";
+import { Action, Card, CONTROL_HEIGHT, Copy, type Colors } from "./page-controls";
 import type { HostMonitorSettingsState } from "./use-host-monitor-settings";
 
 type Discovery =
@@ -138,7 +138,7 @@ export function HostMonitorSettingsCard({ state, save, colors }: {
           <TextInput accessibilityLabel="External drive label" placeholder="Short label" maxLength={32}
             value={labelDraft ?? selectedLabel ?? ""}
             onChangeText={setLabelDraft}
-            style={{ color: colors.foreground, minHeight: 44, borderWidth: 1, borderColor: colors.border, padding: 10 }} />
+            style={{ color: colors.foreground, minHeight: CONTROL_HEIGHT, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 10 }} />
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
             <Action colors={colors} label="Save label" disabled={!ready || state.saving || !labelDirty}
               onPress={() => { void saveLabel(); }} />
@@ -160,7 +160,7 @@ export function HostMonitorSettingsCard({ state, save, colors }: {
         <Copy colors={colors} muted small>Add by mount path</Copy>
         <TextInput accessibilityLabel="External volume mount path" placeholder="/Volumes/Example"
           value={mountDraft} onChangeText={setMountDraft}
-          style={{ color: colors.foreground, minHeight: 44, borderWidth: 1, borderColor: colors.border, padding: 10 }} />
+          style={{ color: colors.foreground, minHeight: CONTROL_HEIGHT, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 10 }} />
         <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
           <Action colors={colors} label="Add by mount path" disabled={!ready || state.saving || busy || mountDraft.trim() === ""}
             onPress={() => { void addByPath(); }} />

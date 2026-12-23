@@ -3,7 +3,7 @@ import { PanResponder, Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { aggregateState, leadingStates, ROLE_ROOT_KEY, STATE_LABELS, type OrganizationAggregate, type OrganizationGroup, type OrganizationGroupKind, type OrganizationRow, type OrganizationState } from "./session-organization";
 import { SessionStateMarker } from "./session-state-marker";
-import { COARSE_POINTER, type Colors } from "./page-controls";
+import { CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { organizationIcon } from "./desk-icon";
 import { useControlHelp } from "./control-help";
 export { KIND_ICONS } from "./desk-icon";
@@ -17,6 +17,7 @@ export const KIND_NAMES: Readonly<Record<OrganizationGroupKind, string>> = {
   workstream: "Workstream", epic: "Epic", "workspace-kind": "Workspace kind", workspace: "Workspace", project: "Native project", role: "Role", flat: "Sessions",
 };
 
+import { selectedBorder } from "./session-status-ink";
 export { stateColor } from "./session-status-ink";
 
 /** Ratios count displayed states; native lifecycle and attention can overlap those states. */
@@ -42,14 +43,14 @@ export function StateBadge({ state, aggregate, colors, compact, stale }: { state
   // R1: the caller passes the same not-live condition its session rows gate on, so on the sessions
   // screen this label matches the muting; the start-switch tree passes nothing and mutes through
   // the surrounding context instead (drawing no label of its own).
-  if (state === null) return <Text style={{ color: colors.foregroundMuted, fontSize: 9, opacity: 0.75 }}>No sessions</Text>;
+  if (state === null) return <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, opacity: 0.75 }}>No sessions</Text>;
   const count = leadingStates(aggregate, 1)[0]!.count;
   return <View testID="organization-state-counts" style={{ alignItems: "flex-end", flexShrink: 0 }}>
-    {stale ? <Text style={{ color: colors.foregroundMuted, fontSize: 9 }}>Last known</Text> : null}
-    <Text style={{ color: colors.foreground, fontSize: compact ? 11 : 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{`${aggregate.total} session${aggregate.total === 1 ? "" : "s"}`}</Text>
+    {stale ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Last known</Text> : null}
+    <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600", fontVariant: ["tabular-nums"] }}>{`${aggregate.total} session${aggregate.total === 1 ? "" : "s"}`}</Text>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
       <SessionStateMarker state={state} colors={colors} stale={stale} />
-      <Text style={{ color: colors.foregroundMuted, fontSize: compact ? 10 : 11, fontVariant: ["tabular-nums"] }}>{`${STATE_LABELS[state]} ${count}`}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{`${STATE_LABELS[state]} ${count}`}</Text>
     </View>
   </View>;
 }
@@ -101,26 +102,23 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
   if (row.kind === "empty") {
     return <View style={{ minHeight: compact ? 36 : 30, justifyContent: "center", paddingLeft: indentOf(row.depth, compact) + 8 }}>
       <Guides depth={row.depth} compact={compact} colors={colors} />
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{row.entity === "project" ? "No native workspaces in this desk" : "No non-archived sessions in this workspace"}</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{row.entity === "project" ? "No native workspaces in this desk" : "No non-archived sessions in this workspace"}</Text>
     </View>;
   }
   const label = row.kind === "group" ? groupDisplayLabel(row.group) : row.entry.title;
-  // A finger gets 44pt targets at any width; a mouse keeps the dense ones.
-  const coarse = compact || COARSE_POINTER;
-  const handleHeight = coarse ? 44 : 32;
   const responder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => false,
     onMoveShouldSetPanResponder: (_, gesture) => arranging && !disabled && Math.abs(gesture.dy) > 8,
-    onPanResponderRelease: (_, gesture) => { if (Math.abs(gesture.dy) >= handleHeight / 2) onMove(Math.round(gesture.dy / handleHeight)); },
+    onPanResponderRelease: (_, gesture) => { if (Math.abs(gesture.dy) >= CONTROL_HEIGHT / 2) onMove(Math.round(gesture.dy / CONTROL_HEIGHT)); },
     onPanResponderTerminationRequest: () => false,
-  }), [arranging, disabled, handleHeight, onMove]);
+  }), [arranging, disabled, onMove]);
   const indent = indentOf(row.depth, compact);
   const handle = arranging ? <View {...responder.panHandlers}>
     <Pressable accessibilityRole="adjustable" accessibilityLabel={`Reorder ${label}`} accessibilityHint="Select, then use Move up or Move down; drag vertically among siblings"
       accessibilityState={{ selected, disabled }} accessibilityActions={[{ name: "increment", label: "Move down" }, { name: "decrement", label: "Move up" }]}
       onAccessibilityAction={(event) => { if (disabled) return; if (event.nativeEvent.actionName === "increment") onMove(1); else if (event.nativeEvent.actionName === "decrement") onMove(-1); }}
       disabled={disabled} onPress={onSelect}
-      style={{ width: coarse ? 44 : 28, minHeight: handleHeight, alignItems: "center", justifyContent: "center", borderRadius: 4, borderWidth: selected ? 1 : 0, borderColor: colors.accent, backgroundColor: selected ? colors.surface2 : undefined, opacity: disabled ? 0.4 : 1 }}>
+      style={{ width: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", borderRadius: 4, borderWidth: selected ? selectedBorder(colors) : 0, borderColor: colors.accent, backgroundColor: selected ? colors.surface2 : undefined, opacity: disabled ? 0.4 : 1 }}>
       <Text style={{ color: colors.foregroundMuted, fontSize: 17 }}>⠿</Text>
     </Pressable>
   </View> : null;
@@ -132,7 +130,7 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
       {details}
       {lifecycleAction}
       {onFavorite ? <Pressable accessibilityRole="button" accessibilityLabel={`${favorite ? "Unfavorite" : "Favorite"} ${label}`} accessibilityState={{ selected: favorite, disabled }} aria-pressed={favorite} disabled={disabled} onPress={onFavorite}
-        style={{ width: coarse ? 44 : 30, height: coarse ? 44 : 30, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.4 : 1 }}>
+        style={{ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.4 : 1 }}>
         <Text style={{ color: favorite ? colors.statusWarning : colors.foregroundMuted, fontSize: compact ? 18 : 16 }}>{favorite ? "★" : "☆"}</Text>
       </Pressable> : null}
     </View>;
@@ -165,8 +163,8 @@ export function OrganizationRowView({ row, colors, compact, children, details, l
         <View style={{ flexShrink: 1, minWidth: 0, paddingVertical: 4 }}>
           {title}
           {/* A phone has no room beside the label, so the detail takes up to two lines under it. */}
-          {group.detail ? <Text numberOfLines={compact ? 2 : 1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>{group.detail}</Text> : null}
-          {secondaryCount ? <Text testID="organization-unit-count" style={{ color: colors.foregroundMuted, fontSize: 11 }}>{secondaryCount}</Text> : null}
+          {group.detail ? <Text numberOfLines={compact ? 2 : 1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{group.detail}</Text> : null}
+          {secondaryCount ? <Text testID="organization-unit-count" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{secondaryCount}</Text> : null}
         </View>
         <View style={{ flex: 1 }} />
         <StateBadge state={state} aggregate={group.aggregate} colors={colors} compact={compact} stale={stale} />

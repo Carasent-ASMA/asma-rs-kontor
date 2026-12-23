@@ -56,11 +56,11 @@ beforeEach(() => { model.slots = []; model.cursor = 0; });
 describe("Settings page draft callbacks", () => {
   it("retains grouping through Flat and reapplies only layout over concurrent grouping edits", async () => {
     const screen = mount();
-    screen.click("Flat");
+    screen.click("Plain list");
     expect(screen.action("Role")).toBeUndefined();
-    screen.click("Grouped"); screen.click("Role"); screen.click("Flat");
-    screen.click("Grouped"); expect(screen.action("Role").props.selected).toBe(true);
-    screen.click("Discard draft"); screen.click("Edit presentation"); screen.click("Flat");
+    screen.click("Tree view"); screen.click("Role"); screen.click("Plain list");
+    screen.click("Tree view"); expect(screen.action("Role").props.selected).toBe(true);
+    screen.click("Discard draft"); screen.click("Edit presentation"); screen.click("Plain list");
     screen.publish({ ...screen.saved().values, grouping: "role", appearance: "dark" });
     screen.click("Reapply local changes to latest saved values");
     screen.click("Save preferences"); await screen.settle();
@@ -82,7 +82,7 @@ describe("Settings page draft callbacks", () => {
   });
   it("rejects an opening revision after a remote publication, retains the draft and explicitly reapplies onto the new revision", async () => {
     const screen = mount();
-    screen.clear("Display workstream", "Local review desk"); screen.click("Role");
+    screen.clear("Display workstream", "Local review desk"); screen.click("Tree view"); screen.click("Role");
     expect(screen.text()).toContain("Editing revision rev-a");
     const remote: OrganizationSettings = { ...screen.saved().values, appearance: "dark", favorites: ["remote-session"], expandedGroups: { "remote-group": true }, siblingOrder: { "remote-parent": ["second", "first"] }, planAssociations: { "remote-session": ["remote-plan"] }, displayMappings: { "session:native": { workstream: "Adam", epic: "ASMA-2" }, "workspace:other": { workstream: "Remote QA", epic: "ASMA-3" } } };
     // Rerender the actual page with B while its existing hook slots retain the local A draft.
@@ -121,7 +121,7 @@ describe("Settings page draft callbacks", () => {
     expect(await screen.save.mock.results[1]!.value).toBe(true);
     const saved = screen.saved();
     expect(saved.revision).toBe("rev-c");
-    expect(saved.values).toEqual({ ...remote, grouping: "role", displayMappings: { ...remote.displayMappings, "session:native": { workstream: "Local review desk", epic: "ASMA-2" } } });
+    expect(saved.values).toEqual({ ...remote, layout: "grouped", grouping: "role", displayMappings: { ...remote.displayMappings, "session:native": { workstream: "Local review desk", epic: "ASMA-2" } } });
     screen.click("Edit presentation"); screen.click(`Map session: ${screen.props.entries[0]!.title}`);
     expect(screen.input("Display workstream").props.value).toBe("Local review desk");
     expect(screen.input("Display epic").props.value).toBe("ASMA-2");

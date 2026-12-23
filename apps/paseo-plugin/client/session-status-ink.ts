@@ -53,7 +53,43 @@ export function readableInk(ink: string, colors: Colors, min = 3): string {
   return readable ? ink : colors.foreground;
 }
 
-/** Selection keeps its border/check; status icons share readable ink on all row/control surfaces. */
+/** Paseo's green primary, too dark for text on dark surfaces, and the brighter green chosen for it there. */
+const PASEO_GREEN = "#20744a", PASEO_GREEN_ON_DARK = "#37C87F";
+
+/** The primary color of an open or selected control: the chosen bright green in the dark green theme; otherwise the theme's own primary where it reads as text (4.5:1) on every surface, or its nearest shade toward the foreground that does. */
+export function primaryInk(colors: Colors): string {
+  const channels = (color: string) => {
+    const hex = color.length === 4 ? color.slice(1).split("").map(value => value + value).join("") : color.slice(1);
+    return [0, 2, 4].map(at => Number.parseInt(hex.slice(at, at + 2), 16));
+  };
+  if (!colors.accent) return colors.foreground;
+  if (colors.accent.toLowerCase() === PASEO_GREEN && surfaceIsDark(colors)) return PASEO_GREEN_ON_DARK;
+  const to = channels(colors.foreground);
+  for (let step = 0; step < 20; step++) {
+    const ink = step ? "#" + channels(colors.accent).map((value, index) => Math.round(value + (to[index]! - value) * step / 20).toString(16).padStart(2, "0")).join("") : colors.accent;
+    if (readableInk(ink, colors, 4.5) === ink) return ink;
+  }
+  return colors.foreground;
+}
+
+/** The width of a selected border: 2px in the light theme, 1px in the dark one, whose primary is bright enough at 1px. */
+export const selectedBorder = (colors: Colors): number => surfaceIsDark(colors) ? 1 : 2;
+
+/**
+ * The frame of a secondary outline button. An active filter or Tree view turns the border primary at `selectedBorder`, and its
+ * label and icon take `primaryInk`; no check mark. A button that only opens something keeps the normal frame while open. A thicker
+ * border takes its room from the padding, so nothing moves.
+ */
+export function outlineFrame(colors: Colors, on: boolean, paddingHorizontal = 0, paddingVertical = 0) {
+  const borderWidth = on ? selectedBorder(colors) : 1, extra = borderWidth - 1;
+  return { borderWidth, borderColor: on ? primaryInk(colors) : colors.border,
+    paddingHorizontal: Math.max(0, paddingHorizontal - extra), paddingVertical: Math.max(0, paddingVertical - extra) };
+}
+
+/** Native focus is keyboard-only, so it takes the frame. On the web the browser rings keyboard focus itself, and a click leaves nothing behind. */
+export const nativeFocus = (focused?: boolean): boolean => !!focused && !("document" in globalThis);
+
+/** Selection keeps its border; status icons share readable ink on all row/control surfaces. */
 export function sessionStatusInk(status: StatusFilter, colors: Colors): string {
   return readableInk(statusColor(status, colors), colors);
 }

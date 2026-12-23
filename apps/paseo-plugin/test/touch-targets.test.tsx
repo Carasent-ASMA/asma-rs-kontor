@@ -62,7 +62,7 @@ async function controls(pointer: "none" | "coarse" | "fine") {
     back: [back.width, back.height],
   };
 }
-/** A wide tree session's own targets: the dense row's state icon and body, its actions menu and the Arrange handle, under the same pointer probe. */
+/** A wide tree session's own targets: the dense row's body, its actions menu and the Arrange handle, under the same pointer probe. */
 async function rowTargets(pointer: "none" | "coarse" | "fine") {
   vi.resetModules();
   if (pointer !== "none") vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(pointer: coarse)" && pointer === "coarse" }));
@@ -82,33 +82,23 @@ async function rowTargets(pointer: "none" | "coarse" | "fine") {
       mode={{ kind: "open", actions: <SessionActionsMenu entry={entry} colors={colors} actions={[]} /> }} /> });
   const testID = (id: string) => (node: Element) => node.props.testID === id;
   const menu = style(row, testID("session-actions-qa")), arrange = style(row, (node) => String(node.props.accessibilityLabel) === "Reorder QA • review");
-  return { state: style(row, testID("session-row-state")).minHeight, body: style(row, testID("session-row-body")).minHeight, menu: [menu.width, menu.minHeight], arrange: [arrange.width, arrange.minHeight] };
+  return { body: style(row, testID("session-row-body")).minHeight, menu: [menu.width, menu.minHeight], arrange: [arrange.width, arrange.minHeight] };
 }
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 describe("wide session row touch targets", () => {
-  // Real bounds beside each other, so a tap on one never lands on its neighbour; not a hit slop.
-  it.each([["none", "a native app"], ["coarse", "a tablet or touch-screen browser"]] as const)("gives the row's state and body, its actions menu and Arrange handle 44pt at any width (%s: %s)", async (pointer, _where) => {
-    expect(await rowTargets(pointer)).toEqual({ state: 44, body: 44, menu: [44, 44], arrange: [44, 44] });
-  });
-  // The dense row has no mouse variant: only its content is dense. The tree's Arrange handle stays dense for a mouse.
-  it("keeps the row's 44pt targets for a mouse or trackpad, with only the Arrange handle dense", async () => {
-    expect(await rowTargets("fine")).toEqual({ state: 44, body: 44, menu: [44, 44], arrange: [28, 32] });
+  // The row stays 44pt high; every button in it keeps the one control height, for a finger and a mouse.
+  it.each([["none", "a native app"], ["coarse", "a tablet or touch-screen browser"], ["fine", "a mouse or trackpad"]] as const)("gives the row's buttons the control height at any width (%s: %s)", async (pointer, _where) => {
+    expect(await rowTargets(pointer)).toEqual({ body: 44, menu: [40, 40], arrange: [40, 40] });
   });
 });
 describe("disclosure touch targets", () => {
-  it.each([["none", "a native app"], ["coarse", "a phone or tablet browser"]] as const)("gives every disclosure a 44pt row with no web pointer probe or a coarse pointer (%s: %s)", async (pointer, _where) => {
-    expect(await heights(pointer)).toEqual({ disclosure: 44, small: 44, details: 44 });
-  });
-  it("keeps the denser rows for a mouse or trackpad", async () => {
-    expect(await heights("fine")).toEqual({ disclosure: 36, small: 30, details: 30 });
+  it.each([["none", "a native app"], ["coarse", "a phone or tablet browser"], ["fine", "a mouse or trackpad"]] as const)("gives every disclosure the control height (%s: %s)", async (pointer, _where) => {
+    expect(await heights(pointer)).toEqual({ disclosure: 40, small: 40, details: 40 });
   });
 });
 describe("chip, select, tab, menu and Back touch targets", () => {
   // Real heights, not a hit slop: React Native Web ignores hitSlop.
-  it.each([["none", "a native app"], ["coarse", "a phone or tablet browser"]] as const)("gives every one a 44pt target in both layouts (%s: %s)", async (pointer, _where) => {
-    expect(await controls(pointer)).toEqual({ chip: 44, compactChip: 44, select: 44, filters: 44, clear: 44, tab: 44, more: 44, small: [44, 44], menuItem: 44, back: [44, 44] });
-  });
-  it("keeps the denser controls for a mouse or trackpad", async () => {
-    expect(await controls("fine")).toEqual({ chip: 30, compactChip: 36, select: 30, filters: 36, clear: 32, tab: 32, more: 32, small: [30, 30], menuItem: 32, back: [34, 34] });
+  it.each([["none", "a native app", 44], ["coarse", "a phone or tablet browser", 44], ["fine", "a mouse or trackpad", 32]] as const)("gives every one the control height in both layouts; only menu rows follow the pointer (%s: %s)", async (pointer, _where, menuItem) => {
+    expect(await controls(pointer)).toEqual({ chip: 40, compactChip: 40, select: 40, filters: 40, clear: 40, tab: 40, more: 40, small: [40, 40], menuItem, back: [40, 40] });
   });
 });

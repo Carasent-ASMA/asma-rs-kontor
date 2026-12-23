@@ -47,13 +47,13 @@ export const organizationSettingsSchema = z.object({
 export type OrganizationSettings = z.infer<typeof organizationSettingsSchema>;
 export type NewLeadDefault = NonNullable<OrganizationSettings["newLeadDefault"]>;
 
-/** Resolve legacy Flat without rewriting the saved document or losing the grouped choice. */
+/** A plain list until a layout is saved. Legacy Flat resolves without rewriting the saved document or losing the grouping. */
 export function organizationPresentation(settings: Pick<OrganizationSettings, "grouping" | "layout">): {
   readonly layout: NonNullable<OrganizationSettings["layout"]>;
   readonly grouping: Exclude<OrganizationGrouping, "flat">;
 } {
   return {
-    layout: settings.layout ?? (settings.grouping === "flat" ? "flat" : "grouped"),
+    layout: settings.layout ?? "flat",
     grouping: settings.grouping === "flat" ? "hierarchy" : settings.grouping,
   };
 }

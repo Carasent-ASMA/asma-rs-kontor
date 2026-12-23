@@ -350,7 +350,7 @@ describe("compact Board density (iPhone 390x844)", () => {
     expect(elements(section).some((element) => typeof element.type === "function")).toBe(false);
   });
 
-  it("budgets each compact task row to a two-line title and one meta line within 64-76pt, with a real 44pt issue target beside the text on touch", () => {
+  it("budgets each compact task row to a two-line title and one meta line within 64-76pt, with a 40pt issue button beside the text", () => {
     const { data, row } = mount({ selectedId: "plan", reads: [plan, jira] });
     for (const item of [...taskRows(data), ...jiraRows(data)]) {
       const rendered = row(item);
@@ -380,9 +380,9 @@ describe("compact Board density (iPhone 390x844)", () => {
       expect(Math.floor(669 / (height + shell.marginBottom!))).toBeGreaterThanOrEqual(8);
       if (item.kind === "task" ? item.node.jira : true) {
         expect(issue).toHaveLength(1);
-        // A real 44pt target, since the web ignores a hit slop; it fits beside the two text lines, so the row keeps its height.
+        // The one control height; it fits beside the two text lines, so the row keeps its height.
         const style = issue[0]!.props.style as { minHeight: number; minWidth: number };
-        expect([style.minHeight, style.minWidth, issue[0]!.props.hitSlop]).toEqual([44, 44, undefined]);
+        expect([style.minHeight, style.minWidth, issue[0]!.props.hitSlop]).toEqual([40, 40, undefined]);
         expect(target).toBeLessThanOrEqual(textHeight);
         // In its own column beside the text: not in the meta line, not over the title, and never inside the row button.
         expect(elements(metaRow.props.children as ReactNode).includes(issue[0]!)).toBe(false);
@@ -397,7 +397,7 @@ describe("compact Board density (iPhone 390x844)", () => {
     expect(actions(wide.row(wide.data[1]!)).map((button) => [button.props.label, button.props.small])).toEqual([["Open in plan", true], ["Open issue", true]]);
   });
 
-  it("keeps the dense 22pt issue action level with the meta line, beside the row button, for a mouse or trackpad", async () => {
+  it("keeps the issue button at the same 40pt beside the row button for a mouse or trackpad", async () => {
     vi.resetModules();
     vi.stubGlobal("matchMedia", (query: string) => ({ matches: query !== "(pointer: coarse)" }));
     try {
@@ -408,17 +408,17 @@ describe("compact Board density (iPhone 390x844)", () => {
       const issue = tree.filter((element) => element.type === "Pressable" && String(element.props.accessibilityLabel).startsWith("Open issue"));
       expect(issue).toHaveLength(1);
       const style = issue[0]!.props.style as { minHeight: number; minWidth: number };
-      expect([style.minHeight, style.minWidth, issue[0]!.props.hitSlop]).toEqual([22, 44, undefined]);
+      expect([style.minHeight, style.minWidth, issue[0]!.props.hitSlop]).toEqual([40, 40, undefined]);
       const meta = tree.find((element) => element.type === "Text" && element.props.numberOfLines === 1 && (element.props.style as { flex?: number }).flex === 1)!;
       const metaRow = tree.find((element) => element.type === "View" && [element.props.children].flat(Infinity).includes(meta))!;
-      // A sibling of the row button, bottom-aligned so it sits on the meta line's 22pt band; a button never nests in a button.
+      // A sibling of the row button, centred beside it; a button never nests in a button.
       const column = tree.find((element) => element.props.accessible === true)!;
       expect(elements(column).includes(issue[0]!)).toBe(false);
       // A mouse keeps the dense row: the row button has no touch minimum.
       expect((column.props.style as { minHeight: number }).minHeight).toBe(0);
       const columns = tree.find((element) => element.type === "View" && (element.props.style as { flexDirection?: string } | undefined)?.flexDirection === "row" && (element.props.children as ReactNode[]).includes(issue[0]!))!;
-      expect((columns.props.style as { alignItems: string }).alignItems).toBe("flex-end");
-      expect((metaRow.props.style as { minHeight: number }).minHeight).toBe(style.minHeight);
+      expect((columns.props.style as { alignItems: string }).alignItems).toBe("center");
+      expect(elements(metaRow).includes(issue[0]!)).toBe(false);
       expect((columns.props.children as Element[])[0]).toBe(column);
       (issue[0]!.props.onPress as () => void)();
       (outer(rendered).props.onPress as () => void)();

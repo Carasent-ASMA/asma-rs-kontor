@@ -32,15 +32,15 @@ async function check(browser, width, height, theme, seeded) {
   }, ['kontor.recent@2 ' + JSON.stringify([HOST]), JSON.stringify({ clearedAt: null, visits: VISITED.map(([id], index) => ({ id, at: now - index * 60_000 })) }), LEGACY]);
   try {
     await page.goto(`${origin}/?embed=1&pointer=${compact ? 'coarse' : 'fine'}&scenario=baseline&theme=${theme}`);
-    await page.getByTestId('sessions-layout-grouped').waitFor();
-    // Lands on Recent; the saved layout stays checked but disabled, with the reason as its help.
+    await page.getByTestId('sessions-tree-view').waitFor();
+    // Lands on Recent; Tree view is off and disabled, with the reason as its help.
     if (!compact) assert.equal(await page.getByTestId('sessions-filter-recent').getAttribute('aria-pressed'), 'true');
     else assert.equal(await page.getByTestId('sessions-quick-recent').getAttribute('aria-pressed'), 'true');
     assert.equal(await page.getByTestId('sessions-layout').getAttribute('aria-disabled'), 'true');
     // The group is disabled to assistive technology; a press still explains why and changes nothing.
-    await page.getByTestId('sessions-layout-flat').click({ force: true });
-    assert.equal(await page.getByTestId('sessions-layout-flat').getAttribute('aria-checked'), 'false');
-    await page.getByRole('tooltip').or(page.getByText(/^Recent lists sessions in the order you opened them/)).first().waitFor();
+    await page.getByTestId('sessions-tree-view').click({ force: true });
+    assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), 'false');
+    await page.getByRole('tooltip').or(page.getByText(/^Tree view is not available in Recent/)).first().waitFor();
     await page.keyboard.press('Escape');
     // Compact Search is the first control of the Select/layout row and no longer sits in the quick filters.
     if (compact) {

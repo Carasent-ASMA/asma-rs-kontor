@@ -1,7 +1,8 @@
 import { useEffect, useRef, type ReactNode, type Ref } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
-import { Action, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, type Colors } from "./page-controls";
+import { nativeFocus, outlineFrame } from "./session-status-ink";
 import { useActionHelp } from "./control-help";
 import { anchoredPanelOpen } from "./anchored-menu";
 
@@ -60,17 +61,17 @@ export function NoticeTray({ colors, compact, disabled = false, onHide, hideRef,
     return () => document?.removeEventListener("keydown", key, true);
   }, []);
   // Hide comes first for focus and reading order, drawn at the top right: Show lands on it, so Enter toggles back.
-  // Compact draws it as a 44 pt close mark, as the desktop does: "X Hide" would push a notice's actions to a second row.
+  // Compact draws it as a bare close mark, as the desktop does: "X Hide" would push a notice's actions to a second row.
   return <View ref={tray} testID={testID} role="region" accessibilityLabel="Notices" style={{ flexDirection: "row-reverse", alignItems: "flex-start", gap: 6 }}>
     {compact ? <Pressable ref={hideRef} accessibilityRole="button" accessibilityLabel="Hide notices" accessibilityState={{ disabled }} aria-disabled={disabled} disabled={disabled} onPress={onHide}
-      style={{ width: 44, height: 44, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.5 : 1 }}><Icon name="X" size={18} color={colors.foregroundMuted} /></Pressable>
+      style={{ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", opacity: disabled ? 0.5 : 1 }}><Icon name="X" size={18} color={colors.foregroundMuted} /></Pressable>
       : <Action ref={hideRef} small colors={colors} label="Hide" icon="X" iconOnly help="Hide notices" accessibilityLabel="Hide notices" disabled={disabled} onPress={onHide} />}
     <View style={{ flex: 1, minWidth: 0, gap: 8 }}>{children}</View>
   </View>;
 }
 
 /**
- * A notice's own action as a toolbar icon beside its text, never a row of its own: a 44 pt target, its name on hover,
+ * A notice's own action as a toolbar icon beside its text, never a row of its own: a square button, its name on hover,
  * focus and a deliberate long press, and a release after that help never runs it.
  */
 export function NoticeAction({ icon, accessibilityLabel, help, colors, onPress, disabled = false, expanded, ref }: {
@@ -80,8 +81,8 @@ export function NoticeAction({ icon, accessibilityLabel, help, colors, onPress, 
   return <Pressable {...hint.bindings} accessibilityRole="button" accessibilityLabel={accessibilityLabel} accessibilityHint={help}
     accessibilityState={{ disabled, ...(expanded === undefined ? {} : { expanded }) }} aria-expanded={expanded} aria-disabled={disabled} disabled={disabled}
     onPress={() => { hint.dismiss(); onPress(); }}
-    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: 44, height: 44, alignItems: "center", justifyContent: "center", borderRadius: 6,
-      borderWidth: 1, borderColor: focused ? colors.foreground : colors.border, backgroundColor: pressed || expanded ? colors.surface2 : undefined, opacity: disabled ? 0.5 : 1 })}>
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ width: CONTROL_HEIGHT, height: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center", borderRadius: 6,
+      ...outlineFrame(colors, false), ...(nativeFocus(focused) ? { borderColor: colors.foreground } : {}), backgroundColor: pressed ? colors.surface2 : undefined, opacity: disabled ? 0.5 : 1 })}>
     <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants"><Icon name={icon} size={18} color={colors.foreground} /></View>
   </Pressable>;
 }
@@ -96,9 +97,9 @@ export function NoticesButton({ notices, colors, onPress, ref }: { notices: read
   const help = useActionHelp(hint, ref);
   return <Pressable {...help.bindings} testID="sessions-notices-button" accessibilityRole="button" accessibilityLabel={`Show notices: ${summary}`} accessibilityHint={hint}
     accessibilityState={{ expanded: false }} aria-expanded={false} onPress={() => { help.dismiss(); onPress(); }}
-    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: 44, minWidth: 44, alignItems: "center", justifyContent: "center",
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center",
       borderRadius: 6, borderWidth: 1, borderColor: focused ? colors.foreground : "transparent", backgroundColor: pressed ? colors.surface2 : undefined })}>
     <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants"><Icon name="CircleAlert" size={18} color={ink} /></View>
-    <Text accessibilityElementsHidden importantForAccessibility="no" style={{ position: "absolute", top: 1, right: 2, minWidth: 14, textAlign: "center", color: colors.foreground, backgroundColor: colors.surface2, borderRadius: 7, fontSize: 10, fontWeight: "600" }}>{notices.length}</Text>
+    <Text accessibilityElementsHidden importantForAccessibility="no" style={{ position: "absolute", top: 1, right: 2, minWidth: 14, textAlign: "center", color: colors.foreground, backgroundColor: colors.surface2, borderRadius: 7, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{notices.length}</Text>
   </Pressable>;
 }

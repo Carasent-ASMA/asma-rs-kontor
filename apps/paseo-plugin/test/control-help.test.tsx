@@ -67,6 +67,14 @@ describe("hover and focus help", () => {
     handlers.get("pointerdown")?.({ pointerType: "mouse", target: {} } as never);
     screen.render(); expect(screen.tooltip()).toBeUndefined();
   });
+  it("opens on hovering a control again after a click left focus on it", () => {
+    const screen = mount();
+    handlers.get("pointerdown")!({ pointerType: "mouse", clientX: 100, clientY: 80 } as never);
+    screen.control.bindings.onFocus(); screen.control.bindings.onHoverOut();
+    handlers.get("pointermove")!({ pointerType: "mouse", clientX: 10, clientY: 10 } as never);
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); expect(screen.tooltip()).toBeDefined();
+    screen.control.bindings.onHoverOut(); vi.advanceTimersByTime(200); screen.render(); expect(screen.tooltip()).toBeUndefined();
+  });
   it("does not reopen help revealed under a stationary pointer when a panel closes", () => {
     const screen = mount();
     handlers.get("pointerdown")!({ pointerType: "mouse", clientX: 100, clientY: 80 } as never);
@@ -75,7 +83,7 @@ describe("hover and focus help", () => {
     expect(screen.tooltip()).toBeUndefined();
     screen.control.bindings.onBlur();
     handlers.get("pointerover")!({ pointerType: "mouse", clientX: 101, clientY: 80 } as never);
-    screen.control.bindings.onHoverIn(); screen.render(); expect(screen.tooltip()).toBeDefined();
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); expect(screen.tooltip()).toBeDefined();
   });
   it("keeps help readable when a pointer presses inside its own panel", () => {
     const screen = mount(); screen.control.bindings.onFocus(); screen.render();
@@ -131,6 +139,7 @@ describe("hover and focus help", () => {
     const screen = mount();
     const control = screen.update("Idle");
     if (mode === "hover") control.bindings.onHoverIn(); else control.bindings.onFocus();
+    vi.advanceTimersByTime(HELP_HOVER_DELAY_MS);
     screen.render(); expect(all(screen.tooltip()).some(e => e.props.children === "Idle")).toBe(true);
     const updated = screen.update("Running"); screen.render();
     expect(all(screen.tooltip()).some(e => e.props.children === "Running")).toBe(true);
@@ -149,7 +158,7 @@ describe("hover and focus help", () => {
   it("keeps the pointer-leave deadline when active text changes and ignores other anchors", () => {
     const screen = mount(); const control = screen.update("Idle");
     const other = useControlHelp("Other control"); const otherNode = measure(40, 50, 28, 28) as View;
-    other.bindings.ref(otherNode); control.bindings.onHoverIn(); screen.render(); other.bindings.ref(otherNode);
+    other.bindings.ref(otherNode); control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); other.bindings.ref(otherNode);
     screen.render(); expect(all(screen.tooltip()).some(e => e.props.children === "Idle")).toBe(true);
     control.bindings.onHoverOut(); vi.advanceTimersByTime(80);
     screen.update("Running"); screen.render(); expect(all(screen.tooltip()).some(e => e.props.children === "Running")).toBe(true);
@@ -174,12 +183,12 @@ describe("hover and focus help", () => {
     expect(event.preventDefault).not.toHaveBeenCalled(); expect(event.stopImmediatePropagation).not.toHaveBeenCalled();
   });
   it("allows the pointer to enter the tooltip and read indefinitely, then leaves after a short bridge", () => {
-    const screen = mount(); screen.control.bindings.onHoverIn(); screen.render(); screen.control.bindings.onHoverOut();
+    const screen = mount(); screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); screen.control.bindings.onHoverOut();
     (screen.tooltip()!.props.onPointerEnter as () => void)(); vi.advanceTimersByTime(10000); screen.render(); expect(screen.tooltip()).toBeDefined();
     (screen.tooltip()!.props.onPointerLeave as () => void)(); vi.advanceTimersByTime(160); screen.render(); expect(screen.tooltip()).toBeUndefined();
   });
   it("keeps panel hover when the source leave callback arrives after panel entry", () => {
-    const screen = mount(); screen.control.bindings.onHoverIn(); screen.render();
+    const screen = mount(); screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render();
     (screen.tooltip()!.props.onPointerEnter as () => void)();
     screen.control.bindings.onHoverOut(); vi.advanceTimersByTime(1000); screen.render(); expect(screen.tooltip()).toBeDefined();
     (screen.tooltip()!.props.onPointerLeave as () => void)(); vi.advanceTimersByTime(160); screen.render(); expect(screen.tooltip()).toBeUndefined();
@@ -188,7 +197,7 @@ describe("hover and focus help", () => {
     const screen = mount(1440, 900);
     const next = useControlHelp("Select sessions. Choose sessions for archive, then review and confirm.");
     next.bindings.ref(measure(1100, 300, 44, 44) as View);
-    screen.control.bindings.onHoverIn(); screen.render();
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render();
     const oldPanel = screen.tooltip()!;
     (oldPanel.props.onPointerEnter as () => void)();
     screen.control.bindings.onHoverOut();
@@ -203,7 +212,7 @@ describe("hover and focus help", () => {
     const screen = mount(1440, 900);
     const next = useControlHelp("Flat. Show matching sessions in one list.");
     next.bindings.ref(measure(1100, 300, 44, 44) as View);
-    screen.control.bindings.onHoverIn(); screen.render();
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render();
     const oldPanel = screen.tooltip()!;
     (oldPanel.props.onPointerEnter as () => void)();
     next.bindings.onFocus(); screen.render();
@@ -229,13 +238,39 @@ describe("hover and focus help", () => {
     handlers.get("scroll")!({ target: child } as never); screen.render(); expect(screen.tooltip()).toBeDefined();
     handlers.get("scroll")!({ target: {} } as never); screen.render(); expect(screen.tooltip()).toBeDefined();
     screen.control.bindings.onBlur(); vi.advanceTimersByTime(160); screen.render();
-    screen.control.bindings.onHoverIn(); screen.render(); handlers.get("scroll")!({ target: {} } as never); screen.render(); expect(screen.tooltip()).toBeUndefined();
-    screen.control.bindings.onHoverIn(); screen.render(); handlers.get("resize")!({} as never); screen.render(); expect(screen.tooltip()).toBeUndefined();
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); handlers.get("scroll")!({ target: {} } as never); screen.render(); expect(screen.tooltip()).toBeUndefined();
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); handlers.get("resize")!({} as never); screen.render(); expect(screen.tooltip()).toBeUndefined();
   });
   it("keeps touch labels and normal activation; it never makes an action a help-only tap", () => {
     const onPress = vi.fn(); const button = Action({ label: "Copy Markdown", icon: "Copy", iconOnly: true, colors, onPress }) as Element;
     expect(all(button).some(e => e.props.children === "Copy Markdown")).toBe(true);
     (button.props.onPress as () => void)(); expect(onPress).toHaveBeenCalledOnce();
+  });
+});
+describe("hover delay", () => {
+  it("waits 1000 ms before a control's hover help opens, and opens nothing when the pointer leaves first", () => {
+    expect(HELP_HOVER_DELAY_MS).toBe(1000);
+    const screen = mount(); const { bindings } = screen.control;
+    bindings.onHoverIn(); vi.advanceTimersByTime(999); screen.render(); expect(screen.tooltip()).toBeUndefined();
+    vi.advanceTimersByTime(1); screen.render(); expect(screen.tooltip()).toBeDefined();
+    bindings.onHoverOut(); vi.advanceTimersByTime(160); screen.render(); expect(screen.tooltip()).toBeUndefined();
+    bindings.onHoverIn(); vi.advanceTimersByTime(300); bindings.onHoverOut(); vi.advanceTimersByTime(2000); screen.render(); expect(screen.tooltip()).toBeUndefined();
+  });
+  it("waits again on the next control, and drops the wait when that control is pressed", () => {
+    const screen = mount(); const next = useControlHelp("Next control"); next.bindings.ref(measure(40, 50, 28, 28) as View);
+    screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); expect(screen.tooltip()).toBeDefined();
+    screen.control.bindings.onHoverOut(); next.bindings.onHoverIn(); screen.render(); expect(screen.tooltip()).toBeUndefined();
+    vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render(); expect(all(screen.tooltip()).some(e => e.props.children === "Next control")).toBe(true);
+    next.bindings.onHoverOut(); vi.advanceTimersByTime(160); next.bindings.onHoverIn();
+    handlers.get("pointerdown")!({ pointerType: "mouse", target: {} } as never);
+    vi.advanceTimersByTime(HELP_HOVER_DELAY_MS * 2); screen.render(); expect(screen.tooltip()).toBeUndefined();
+  });
+  it("opens nothing for a control that unmounts while its help waits", () => {
+    const screen = mount(); screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(300);
+    screen.control.forget(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS * 2); screen.render(); expect(screen.tooltip()).toBeUndefined();
+  });
+  it("opens keyboard focus help at once", () => {
+    const screen = mount(); screen.control.bindings.onFocus(); screen.render(); expect(screen.tooltip()).toBeDefined();
   });
 });
 describe("ASMA-8851-D1 row help", () => {
@@ -255,7 +290,6 @@ describe("ASMA-8851-D1 row help", () => {
     return bottom <= y - 44 || top >= y + 88;
   };
   it("opens a row's hover help only after the hover delay, and never when the pointer leaves first", () => {
-    expect(HELP_HOVER_DELAY_MS).toBeGreaterThanOrEqual(600);
     const screen = mount(); const help = row();
     help.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS - 1); screen.render(); expect(screen.tooltip()).toBeUndefined();
     vi.advanceTimersByTime(1); screen.render(); expect(screen.tooltip()).toBeDefined();
@@ -294,8 +328,8 @@ describe("ASMA-8851-D1 row help", () => {
     expect(lines(screen)).toBe(2);
     expect(clearOf(screen, 120)).toBe(true);
   });
-  it("leaves every other help as it was: hover opens at once on a pointer-enabled panel with no line cap", () => {
-    const screen = mount(); screen.control.bindings.onHoverIn(); screen.render();
+  it("keeps every other help on a pointer-enabled panel with no line cap", () => {
+    const screen = mount(); screen.control.bindings.onHoverIn(); vi.advanceTimersByTime(HELP_HOVER_DELAY_MS); screen.render();
     expect(screen.tooltip()).toBeDefined();
     expect(layer(screen)!.props.pointerEvents).toBe("box-none");
     expect(lines(screen)).toBeUndefined();

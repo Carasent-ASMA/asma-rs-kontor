@@ -1,69 +1,52 @@
-import { useEffect, useRef } from "react";
-import { Platform, Pressable, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Platform, Pressable, Text, View, useWindowDimensions, type GestureResponderEvent } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import { useActionHelp } from "./control-help";
-import type { Colors } from "./page-controls";
+import { CONTROL_HEIGHT, type Colors } from "./page-controls";
+import { nativeFocus, outlineFrame, primaryInk } from "./session-status-ink";
 import type { SessionLayout } from "./session-view-store";
 
-type Key = { key: string; target?: unknown; defaultPrevented?: boolean; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; preventDefault(): void; stopPropagation(): void };
-type KeyTarget = { addEventListener(type: "keydown", listener: (event: Key) => void): void; removeEventListener(type: "keydown", listener: (event: Key) => void): void };
 const HELP = {
-  grouped: "Grouped. Show sessions in their groups. Search, filters and sort stay the same.",
-  flat: "Flat. Show sessions in one list. Search, filters and sort stay the same.",
+  flat: "Tree view. Show sessions in groups, such as desks and workstreams, instead of one plain list.",
+  grouped: "Tree view is on. Press to show sessions in one plain list again.",
 };
 
+/** The native note's width, and how long it stays unless a second tap closes it. */
+const NOTE_WIDTH = 240, NOTE_MS = 4000;
+
 /**
- * One labelled radio segment per layout, independent of the collapsing filters. `disabled` says why a view ignores
- * layout: the radios keep showing the saved choice and their help explains it, but change nothing. The group carries
- * the web's disabled state, since React Native Web's Pressable drops it unless pressing is off, and that would also
- * end hover and hold help.
+ * The one tree view toggle beside Search: off is the plain list, on is the tree. `disabled` says why a view has no tree:
+ * the button keeps its help, which gives that reason, but changes nothing. The group carries the web's disabled state,
+ * since React Native Web's Pressable drops it unless pressing is off, and that would also end hover and hold help.
+ * A press on the disabled toggle shows the reason: in the shared help on the web, in the toggle's own note on native.
  */
 export function SessionLayoutControl({ value, colors, onChange, disabled }: {
   value: SessionLayout; colors: Colors; onChange(value: SessionLayout): void; disabled?: string;
 }) {
-  const root = useRef<View | null>(null);
-  const grouped = useRef<View | null>(null), flat = useRef<View | null>(null);
-  // Native taps on an unavailable/current choice must not enter tooltip measurement.
-  const native = Platform.OS !== "web";
-  const groupedHelp = useActionHelp(native && (disabled || value === "grouped") ? "" : disabled ?? HELP.grouped, grouped);
-  const flatHelp = useActionHelp(native && (disabled || value === "flat") ? "" : disabled ?? HELP.flat, flat);
-  useEffect(() => {
-    if (Platform.OS !== "web") return;
-    const target = root.current as unknown as KeyTarget | null;
-    const keydown = (event: Key) => {
-      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-      // React Native Web's Pressable supplies Enter, but Space only for button roles.
-      const next = event.key === " " || event.key === "Spacebar"
-        ? event.target === grouped.current ? "grouped" : "flat"
-        : ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)
-        ? value === "grouped" ? "flat" : "grouped"
-        : event.key === "Home" ? "grouped" : event.key === "End" ? "flat" : null;
-      if (next === null || disabled) return;
-      event.preventDefault(); event.stopPropagation();
-      if (next !== value) onChange(next);
-      (next === "grouped" ? grouped : flat).current?.focus();
-    };
-    target?.addEventListener("keydown", keydown);
-    return () => target?.removeEventListener("keydown", keydown);
-  }, [value, onChange, disabled]);
-  return <View ref={root} testID="sessions-layout" accessibilityRole="radiogroup" accessibilityLabel="Session layout" aria-disabled={disabled ? true : undefined}
-    style={{ flexDirection: "row", flexWrap: "wrap", alignSelf: "flex-start", gap: 2, flexShrink: 1 }}>
-    {(["grouped", "flat"] as const).map((layout) => {
-      const selected = value === layout;
-      const help = layout === "grouped" ? groupedHelp : flatHelp;
-      return <Pressable key={layout} {...help.bindings} testID={`sessions-layout-${layout}`}
-        accessibilityRole="radio" accessibilityLabel={layout === "grouped" ? "Grouped" : "Flat"}
-        accessibilityHint={disabled ?? HELP[layout]} accessibilityState={{ checked: selected, ...(disabled ? { disabled: true } : {}) }} aria-checked={selected}
-        tabIndex={Platform.OS === "web" ? selected ? 0 : -1 : undefined}
-        onPress={() => { if (disabled) { if (!native) help.hold(); return; } help.dismiss(); if (!selected) onChange(layout); }}
-        style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: 44, minWidth: 44, paddingHorizontal: 8, paddingVertical: 6,
-          alignItems: "center", justifyContent: "center", borderWidth: 1, borderRadius: 6,
-          borderColor: focused ? colors.foreground : selected ? colors.accent : "transparent", backgroundColor: selected || pressed ? colors.surface2 : undefined,
-          opacity: disabled ? 0.5 : 1,
-          ...(focused && Platform.OS === "web" ? { outlineStyle: "solid", outlineWidth: 2, outlineColor: colors.foreground } : {}) })}>
-        <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants"><Icon name={layout === "grouped" ? "ListTree" : "List"} size={18} color={selected ? colors.foreground : colors.foregroundMuted} /></View>
-        {selected ? <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ position: "absolute", right: 3, top: 3 }}><Icon name="Check" size={9} color={colors.foreground} /></View> : null}
-      </Pressable>;
-    })}
+  const button = useRef<View | null>(null);
+  const native = Platform.OS !== "web", on = value === "grouped";
+  // Native taps on an unavailable toggle must not enter tooltip measurement: the note is placed from the tap itself.
+  const window = useWindowDimensions();
+  const [note, setNote] = useState<"left" | "right" | null>(null);
+  useEffect(() => { if (!note) return undefined; const timer = setTimeout(() => setNote(null), NOTE_MS); return () => clearTimeout(timer); }, [note]);
+  const explain = (event: GestureResponderEvent) => {
+    if (!native) { help.hold(); return; }
+    const left = event.nativeEvent.pageX - event.nativeEvent.locationX;
+    setNote(note ? null : left + NOTE_WIDTH + 8 > window.width ? "right" : "left");
+  };
+  const help = useActionHelp(native && disabled ? "" : disabled ?? HELP[value], button);
+  return <View testID="sessions-layout" role="group" accessibilityLabel="Session layout" aria-disabled={disabled ? true : undefined} style={{ flexShrink: 0 }}>
+    <Pressable {...help.bindings} testID="sessions-tree-view" accessibilityRole="button" accessibilityLabel="Tree view"
+      accessibilityHint={disabled ?? HELP[value]} accessibilityState={{ selected: on, ...(disabled ? { disabled: true } : {}) }} aria-pressed={on}
+      onPress={(event) => { if (disabled) { explain(event); return; } help.dismiss(); onChange(on ? "flat" : "grouped"); }}
+      style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ minHeight: CONTROL_HEIGHT, minWidth: CONTROL_HEIGHT, ...outlineFrame(colors, on, 8, 6),
+        alignItems: "center", justifyContent: "center", borderRadius: 6, backgroundColor: on || pressed ? colors.surface2 : undefined, opacity: disabled ? 0.5 : 1,
+        ...(nativeFocus(focused) ? { borderColor: colors.foreground } : {}) })}>
+      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants"><Icon name="ListTree" size={18} color={on ? primaryInk(colors) : colors.foregroundMuted} /></View>
+    </Pressable>
+    {native && disabled && note ? <View testID="sessions-tree-view-note" pointerEvents="none" style={{ position: "absolute", bottom: CONTROL_HEIGHT + 4, [note]: 0, width: NOTE_WIDTH, padding: 10,
+      borderWidth: 1, borderColor: colors.border, borderRadius: 7, backgroundColor: colors.surface2, elevation: 12, zIndex: 100 }}>
+      <Text accessibilityLiveRegion="polite" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{disabled}</Text>
+    </View> : null}
   </View>;
 }

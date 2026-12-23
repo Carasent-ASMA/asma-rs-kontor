@@ -217,7 +217,7 @@ describe.each(["full", "slim", "compact-320", "compact-390"] as const)("Notice t
     expect(tray()!.props).toMatchObject({ compact: layout.startsWith("compact"), disabled: false });
     (tray()!.props.onHide as () => void)(); await settle();
     const style = (button(trigger()!.props).props.style as (state: object) => { minHeight: number; minWidth: number })({});
-    expect(style.minHeight).toBeGreaterThanOrEqual(44); expect(style.minWidth).toBeGreaterThanOrEqual(44);
+    expect(style.minHeight).toBe(40); expect(style.minWidth).toBeGreaterThanOrEqual(40);
     if (layout.startsWith("compact")) {
       // 320 and 390 give the quick toolbar a growing column it measures itself; only Attention's 80 pt Check IDs column takes room. The button shows a count.
       const column = () => all().find((element) => (element.props.children as { type?: unknown } | undefined)?.type === MobileQuickToolbar)!;
@@ -492,7 +492,7 @@ describe("NoticeTray keyboard and outside presses", () => {
     expect(tree.props).toMatchObject({ role: "region", accessibilityLabel: "Notices" });
     const [hide] = [tree.props.children].flat() as Element[];
     // Compact: a 44 pt close mark, so a notice and its actions keep one row on a phone.
-    if (compact) expect([hide!.props.accessibilityLabel, hide!.props.style, walk(hide).find((element) => element.type === "Icon")?.props.name]).toEqual(["Hide notices", expect.objectContaining({ width: 44, height: 44 }), "X"]);
+    if (compact) expect([hide!.props.accessibilityLabel, hide!.props.style, walk(hide).find((element) => element.type === "Icon")?.props.name]).toEqual(["Hide notices", expect.objectContaining({ width: 40, height: 40 }), "X"]);
     else expect(hide!.props).toMatchObject({ label: "Hide", icon: "X", iconOnly: true, accessibilityLabel: "Hide notices", small: true });
     expect(walk(tree).filter((element) => typeof element.props.onPress === "function")).toEqual([hide]);
     press(hide); expect(onHide).toHaveBeenCalledTimes(1);
@@ -501,7 +501,7 @@ describe("NoticeTray keyboard and outside presses", () => {
 
 describe("NoticesButton pointer sizes", () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
-  it("keeps an icon and count in a 44pt target on desktop and touch", async () => {
+  it("keeps an icon and count in a 40pt button on desktop and touch", async () => {
     const notice: Notice = { keys: ["archive:a"], summary: "1 archive not confirmed", tone: "warning", node: null };
     const sizes: Record<string, number> = {};
     for (const pointer of ["fine", "coarse"] as const) {
@@ -509,9 +509,9 @@ describe("NoticesButton pointer sizes", () => {
       const { NoticesButton: Button } = await import("../client/notice-tray");
       for (const compact of [false, true]) sizes[`${pointer}:${compact ? "compact" : "wide"}`] = ((Button({ notices: [notice], colors, compact, onPress: () => undefined }) as unknown as Element).props.style as (state: object) => { minHeight: number })({}).minHeight;
     }
-    expect(sizes).toEqual({ "fine:wide": 44, "fine:compact": 44, "coarse:wide": 44, "coarse:compact": 44 });
+    expect(sizes).toEqual({ "fine:wide": 40, "fine:compact": 40, "coarse:wide": 40, "coarse:compact": 40 });
   });
-  it("AR-03 NoticeAction stays an icon in a 44pt target on fine and coarse pointers, named, with hover, focus and long-press help", async () => {
+  it("AR-03 NoticeAction stays an icon in a 40pt button on fine and coarse pointers, named, with hover, focus and long-press help", async () => {
     for (const pointer of ["fine", "coarse"] as const) {
       vi.resetModules(); vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(pointer: coarse)" && pointer === "coarse" }));
       const { NoticeAction: Act } = await import("../client/notice-tray");
@@ -519,7 +519,7 @@ describe("NoticesButton pointer sizes", () => {
       const element = Act({ icon: "ClipboardList", accessibilityLabel: "Review archive", help, colors, onPress, expanded: false }) as unknown as Element;
       expect(element.props).toMatchObject({ accessibilityRole: "button", accessibilityLabel: "Review archive", accessibilityHint: help, "aria-expanded": false, accessibilityState: { disabled: false, expanded: false } });
       for (const binding of ["onHoverIn", "onFocus", "onLongPress", "onPressIn"]) expect(typeof element.props[binding]).toBe("function");
-      expect((element.props.style as (state: object) => Record<string, unknown>)({ pressed: false })).toMatchObject({ width: 44, height: 44 });
+      expect((element.props.style as (state: object) => Record<string, unknown>)({ pressed: false })).toMatchObject({ width: 40, height: 40 });
       expect(walk(element).filter((child) => child.type === "Text")).toEqual([]);
       expect(walk(element).find((child) => child.type === "Icon")?.props.name).toBe("ClipboardList");
       (element.props.onPress as () => void)(); expect(onPress).toHaveBeenCalledTimes(1);

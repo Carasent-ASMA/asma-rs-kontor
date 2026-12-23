@@ -12,6 +12,11 @@ let browser;
 const primary = page => page.getByTestId('sessions-applied-filters');
 // The toolbar's actions entry holds Select sessions where the Select toggle stood.
 const ACTIONS = 'session-actions-toolbar', ACTIONS_HELP = 'Actions for the sessions shown';
+// Tree view is one toggle: off is the plain list, on is the tree.
+async function treeView(page, on) {
+  const toggle = page.getByTestId('sessions-tree-view');
+  if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
+}
 // Sessions lands on Last visited, empty in this fixture and with the layout fixed; All lists every fixture session.
 async function chooseAll(page) {
   if (await page.getByTestId('sessions-mobile-filters-trigger').isVisible()) {
@@ -31,7 +36,7 @@ async function back(page) {
 }
 async function noOverflow(page, width) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
-  for (const id of [ACTIONS, 'sessions-layout-grouped', 'sessions-layout-flat']) {
+  for (const id of [ACTIONS, 'sessions-tree-view']) {
     const target = page.getByTestId(id);
     await target.scrollIntoViewIfNeeded();
     const box = await target.boundingBox();
@@ -42,7 +47,7 @@ async function noOverflow(page, width) {
   }
 }
 async function toolbarState(page) {
-  return Promise.all([ACTIONS, 'sessions-layout-grouped', 'sessions-layout-flat', 'sessions-notices-button'].map(async id => {
+  return Promise.all([ACTIONS, 'sessions-tree-view', 'sessions-notices-button'].map(async id => {
     const node = page.getByTestId(id);
     return await node.count() ? [await node.getAttribute('aria-pressed'), await node.getAttribute('aria-checked'), await node.getAttribute('aria-expanded')] : null;
   }));
@@ -78,19 +83,19 @@ async function touchHelp(page, context) {
   assert.equal(await page.getByTestId(ACTIONS).count(), 0, 'normal tap opens the actions once; Select sessions puts the selection header in its place');
   await page.getByTestId('selection-done').tap();
   await page.getByTestId(ACTIONS).waitFor();
-  await hold(page, context, 'sessions-layout-flat', 'Flat.');
+  await hold(page, context, 'sessions-tree-view', 'Tree view is on.');
   await page.keyboard.press('Escape');
-  await page.getByTestId('sessions-layout-flat').tap();
-  await hold(page, context, 'sessions-layout-grouped', 'Grouped.');
+  await page.getByTestId('sessions-tree-view').tap();
+  await hold(page, context, 'sessions-tree-view', 'Tree view.');
   await page.keyboard.press('Escape');
-  await page.getByTestId('sessions-layout-grouped').tap();
+  await page.getByTestId('sessions-tree-view').tap();
   await hold(page, context, 'sessions-notices-button', 'Notices.');
   await page.keyboard.press('Escape');
   await page.getByTestId('sessions-notices-button').tap();
   await hide.waitFor();
   await hide.tap();
   // Touch movement before recognition and native pointer/touch cancellation must not change layout.
-  const cdp = await context.newCDPSession(page), start = await point(page, 'sessions-layout-flat');
+  const cdp = await context.newCDPSession(page), start = await point(page, 'sessions-tree-view');
   const before = await toolbarState(page);
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] });
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: start.x, y: start.y + 70 }] });
@@ -98,14 +103,14 @@ async function touchHelp(page, context) {
   assert.equal(await page.getByRole('tooltip').count(), 0, 'drag/scroll cancels hold recognition');
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   assert.deepEqual(await toolbarState(page), before, 'drag does not activate a layout');
-  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point(page, 'sessions-layout-flat')] });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point(page, 'sessions-tree-view')] });
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
   await page.waitForTimeout(650);
   assert.equal(await page.getByRole('tooltip').count(), 0, 'pointer/touch cancellation leaves no late help');
   assert.deepEqual(await toolbarState(page), before, 'cancelled touch does not activate a layout');
-  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point(page, 'sessions-layout-flat')] });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [await point(page, 'sessions-tree-view')] });
   await page.getByRole('tooltip').waitFor({ timeout: 3000 });
-  const moving = await point(page, 'sessions-layout-flat');
+  const moving = await point(page, 'sessions-tree-view');
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: moving.x, y: moving.y + 70 }] });
   await page.getByRole('tooltip').waitFor({ state: 'detached' });
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
@@ -120,15 +125,16 @@ async function check(width, height, theme, largeText = false, source = 'live') {
   page.on('pageerror', error => errors.push(error.message));
   try {
     await page.goto(`${origin}/?layout=compact&theme=${theme}&source=${source}&rows=12`);
-    await page.getByTestId('sessions-layout-flat').waitFor();
+    await page.getByTestId('sessions-tree-view').waitFor();
     await chooseAll(page);
     const initial = await primary(page).innerText();
     assert.equal(initial, 'My work');
     assert.match(await page.getByTestId('sessions-quick-all').getAttribute('aria-label'), /15 sessions/);
     if (source === 'stale') assert.match(await page.getByTestId('sessions-quick-all').getAttribute('aria-label'), /retained read/);
-    await page.getByTestId('sessions-layout-flat').click();
-    assert.equal(await page.getByTestId('sessions-layout-flat').getAttribute('aria-checked'), 'true', 'layout checked state');
-    assert.equal(await page.getByTestId('sessions-layout-grouped').getAttribute('aria-checked'), 'false', 'unchecked choice');
+    assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), 'false', 'the plain list is the default');
+    await treeView(page, true);
+    assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), 'true', 'tree view pressed state');
+    await treeView(page, false);
     assert.equal(await primary(page).innerText(), initial, 'layout preserves the matching count');
     // Rows carry whole-session totals; the latest provider report keeps its NB-locale counts in Details.
     assert.ok((await page.getByTestId('session-row-tokens').count()) > 0, 'rows carry their totals line');
@@ -158,14 +164,14 @@ async function check(width, height, theme, largeText = false, source = 'live') {
     await page.getByTestId('sessions-mobile-filters-trigger').click();
     await page.getByTestId('sessions-reset-view').click();
     await back(page);
-    assert.equal(await page.getByTestId('sessions-layout-grouped').getAttribute('aria-checked'), 'true', 'layout checked state');
+    assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), 'false', 'Reset keeps the saved plain list');
     await chooseAll(page);
     assert.equal(await primary(page).innerText(), initial);
-    await page.getByTestId('sessions-layout-grouped').focus();
-    await page.keyboard.press('ArrowRight');
-    assert.equal(await page.getByTestId('sessions-layout-flat').getAttribute('aria-checked'), 'true', 'layout checked state');
-    await page.keyboard.press('Home');
-    assert.equal(await page.getByTestId('sessions-layout-grouped').getAttribute('aria-checked'), 'true', 'layout checked state');
+    await page.getByTestId('sessions-tree-view').focus();
+    for (const [key, pressed] of [['Space', 'true'], ['Enter', 'false'], ['Space', 'true']]) {
+      await page.keyboard.press(key);
+      assert.equal(await page.getByTestId('sessions-tree-view').getAttribute('aria-pressed'), pressed, `${key} toggles tree view`);
+    }
     await page.keyboard.press('Escape');
     if (!largeText && source === 'live') await touchHelp(page, context);
     if (largeText) {
@@ -180,19 +186,19 @@ async function check(width, height, theme, largeText = false, source = 'live') {
     }
     await noOverflow(page, width);
     if (!largeText) {
-      const boxes = await Promise.all([ACTIONS, 'sessions-layout-grouped', 'sessions-layout-flat'].map(id => page.getByTestId(id).boundingBox()));
-      assert.ok(boxes.every(box => Math.abs(box.y - boxes[0].y) <= 1), 'three controls share one compact row');
+      const boxes = await Promise.all([ACTIONS, 'sessions-tree-view'].map(id => page.getByTestId(id).boundingBox()));
+      assert.ok(boxes.every(box => Math.abs(box.y - boxes[0].y) <= 1), 'both controls share one compact row');
     }
     const badges = await page.getByTestId('organization-state-counts').allTextContents();
     assert.ok(badges.length && badges.every(text => /\d+ sessions?/.test(text) && !/\d+\/\d+/.test(text)), 'group totals are labelled once, without ratios');
     const rowText = await page.getByTestId('sessions-view-controls').innerText();
-    assert.ok(!/Select|Cancel|Grouped|Flat|notice/i.test(rowText), 'action row is icon-only, with a numeric notice badge');
+    assert.ok(!/Select|Cancel|Tree|notice/i.test(rowText), 'action row is icon-only, with a numeric notice badge');
     const calls = await page.evaluate(() => window.rpcCalls);
     assert.ok(calls.every(([name]) => !/lifecycle-(preview|execute|resume|archive)/.test(name)), 'view/selection changes dispatch no lifecycle effects');
     assert.deepEqual(errors, []);
     await page.screenshot({ path: path.join(output, `${name}.png`) });
     if (!largeText && source === 'live') {
-      await hold(page, context, 'sessions-layout-flat', 'Flat.');
+      await hold(page, context, 'sessions-tree-view', 'Tree view is on.');
       await page.evaluate(() => window.leaveSessions());
       await page.getByRole('tooltip').waitFor({ state: 'detached' });
       assert.ok((await page.locator('body').innerText()).includes('Fixture next page'), 'control unmount removes held help');
@@ -217,7 +223,7 @@ async function desktop(theme) {
     const hide = page.getByRole('button', { name: 'Hide notices', exact: true });
     if (await hide.isVisible()) await hide.click();
     const before = await toolbarState(page);
-    for (const [id, title] of [[ACTIONS, ACTIONS_HELP], ['sessions-layout-grouped', 'Grouped.'], ['sessions-layout-flat', 'Flat.'], ['sessions-notices-button', 'Notices.']]) {
+    for (const [id, title] of [[ACTIONS, ACTIONS_HELP], ['sessions-tree-view', 'Tree view.'], ['sessions-notices-button', 'Notices.']]) {
       const target = page.getByTestId(id);
       await target.hover();
       const tip = page.getByRole('tooltip');

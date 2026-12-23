@@ -5,7 +5,7 @@ import { sourceReadPending, type ReadSourceSummary, type SourceRead } from "../s
 import type { DirectoryEntry } from "./session-directory";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
 import { SourceDetails } from "./source-details";
-import { Action, ChoosePlanButton, Copy, type Colors } from "./page-controls";
+import { Action, ChoosePlanButton, CONTROL_HEIGHT, Copy, type Colors } from "./page-controls";
 import { FormattedPlanBlock, headingAnchor, planBlocks, tableRowAt, taskDeclaration } from "./plan-document";
 import { readTime } from "./page-data";
 
@@ -146,7 +146,7 @@ export function PlanReader(props: Props) {
         {props.sourceError ? <Copy colors={colors}>{props.sourceError}</Copy> : null}
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: props.compact ? 19 : 22, fontWeight: "600" }}>{key ? `${key} · ${selected.source.title}` : selected.source.title}</Text>
         <SourceDetails read={selected} colors={colors}
-          summary={<Text testID="plan-meta" accessibilityLabel={`Read-only ${selected.source.revisionKind} · ${tasks} · ${linked}. Read ${selected.readAt}. ${notInferred}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+          summary={<Text testID="plan-meta" accessibilityLabel={`Read-only ${selected.source.revisionKind} · ${tasks} · ${linked}. Read ${selected.readAt}. ${notInferred}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
             {["Captured document", tasks, props.entries.length ? linked : null, `read ${readTime(selected.readAt)}`].filter(Boolean).join(" · ")}
           </Text>}
           notes={<>
@@ -163,14 +163,14 @@ export function PlanReader(props: Props) {
           <Action ref={contentsRef} small={!props.compact} label={`Contents (${listed.length})`} colors={colors} expanded={contentsOpen} disabled={!listed.length} onPress={() => setContentsOpen(!contentsOpen)} />
           <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 160, minWidth: 140, flexDirection: "row", alignItems: "center", gap: 6 }}>
             <TextInput accessibilityLabel="Search this plan" placeholder="Search this plan" placeholderTextColor={colors.foregroundMuted} value={props.query} onChangeText={(query) => { if (mode === "source") setMode("formatted"); props.setQuery(query); }}
-              style={{ flex: 1, color: colors.foreground, fontSize: 12, minHeight: props.compact ? 44 : 30, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }} />
-            {needle ? <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{matches} match{matches === 1 ? "" : "es"}</Text> : null}
+              style={{ flex: 1, color: colors.foreground, fontSize: 12, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }} />
+            {needle ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{matches} match{matches === 1 ? "" : "es"}</Text> : null}
           </View>
           {props.onGraph ? <Action small={!props.compact} label="Dependency graph" colors={colors} onPress={props.onGraph} /> : null}
           {props.onCopy && content !== null ? <Action small={!props.compact} label="Copy Markdown" icon="Copy" iconOnly accessibilityLabel="Copy the exact Markdown source" colors={colors} onPress={() => props.onCopy!(content, "Plan Markdown")} /> : null}
         </View>
         {status ? <View style={{ ...width, flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 4 }}>
-          <Text accessibilityRole="text" testID="plan-target-status" style={{ flex: 1, color: declaration ? colors.foreground : colors.statusWarning, fontSize: 12 }}>{status}</Text>
+          <Text accessibilityRole="text" testID="plan-target-status" style={{ flex: 1, color: declaration ? colors.foreground : colors.statusWarning, fontSize: 12, lineHeight: 16 }}>{status}</Text>
           <Action small={!props.compact} label="Clear" icon="X" iconOnly accessibilityLabel={`Clear ${view.target!.taskId} highlight`} colors={colors} onPress={() => { pendingTarget.current = false; update({ target: null, revealed: false }); }} />
         </View> : null}
       </View>
@@ -208,5 +208,5 @@ export function PlanReader(props: Props) {
   </View>;
 }
 function sourceStyle(colors: Colors) {
-  return { color: colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 20 };
+  return { color: colors.foreground, fontFamily: "monospace", fontSize: 12, lineHeight: 16 };
 }

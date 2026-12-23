@@ -188,7 +188,7 @@ export function MenuItem({ label, detail, accessibilityLabel, selected = false, 
 }
 function MenuItemText({ label, detail, selected, colors, tall }: { label: string; detail?: string | null; selected: boolean; colors: Colors; tall: boolean }) {
   return <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-    <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: tall ? 13 : 12, fontWeight: selected ? "600" : "400" }}>{label}</Text>
-    {detail ? <Text numberOfLines={1} style={{ flexShrink: 0, maxWidth: "45%", color: colors.foregroundMuted, fontSize: 10, fontFamily: "monospace", marginLeft: "auto" }}>{detail}</Text> : null}
+    <Text numberOfLines={1} style={{ flexShrink: 1, color: colors.foreground, fontSize: tall ? 13 : 12, lineHeight: tall ? undefined : 16, fontWeight: selected ? "600" : "400" }}>{label}</Text>
+    {detail ? <Text numberOfLines={1} style={{ flexShrink: 0, maxWidth: "45%", color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontFamily: "monospace", marginLeft: "auto" }}>{detail}</Text> : null}
   </View>;
 }

@@ -41,6 +41,6 @@ export function NativeFreshnessPill({ state, hostStatus, hostLabel, colors }: { 
   const label = nativeFreshnessLabel({ ...state, hostStatus });
   const color = nativeFreshnessColor(label, colors);
   return <View testID="kontor-native-freshness" accessible accessibilityRole="text" accessibilityLabel={`Native sessions${hostLabel ? ` from ${hostLabel}` : ""}: ${label}. ${inventoryReadLabel(state)}. Source freshness is reported separately.`} style={{ flexShrink: 1, minWidth: 0, maxWidth: "40%", borderWidth: 1, borderColor: color, borderRadius: 12, paddingHorizontal: 7, paddingVertical: 4 }}>
-    <Text numberOfLines={2} style={{ color, fontSize: 12 }}>Native · {label}</Text>
+    <Text numberOfLines={2} style={{ color, fontSize: 12, lineHeight: 16 }}>Native · {label}</Text>
   </View>;
 }

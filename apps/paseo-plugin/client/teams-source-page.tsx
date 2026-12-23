@@ -7,7 +7,7 @@ import type { DirectoryEntry } from "./session-directory";
 import { sourceReadPending, type ReadSourceSummary, type SourceRead } from "../shared/read-sources";
 import { teamsSourceBindings } from "../shared/teams-source-bindings";
 import { composeTeamsSourceView, type TeamsBindingMetadata, type TeamsFleetData, type TeamsSourceSnapshot } from "../shared/teams-source-snapshot";
-import { Action, Card, Copy, Disclosure, type Colors } from "./page-controls";
+import { Action, Card, CONTROL_HEIGHT, Copy, Disclosure, type Colors } from "./page-controls";
 import { kontordSentence } from "./kontord-copy";
 /** Per-source drill-down, keyed by configured source ID. Open bindings are keyed by binding reference. */
 export type TeamsSourceView = Readonly<{
@@ -153,7 +153,7 @@ export function TeamsSourcePage({ sources, snapshots = {}, errors = {}, bindingD
           <Copy colors={colors} muted small>Host configuration snapshots, separate from the native sessions above. Activation, eligibility and account/model availability are not attested.</Copy>
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
             <TextInput accessibilityLabel="Filter configured teams, roles and templates" placeholder="Filter by template, group or role name" value={current.filter} onChangeText={setFilter}
-              style={{ flexGrow: 1, flexBasis: 220, color: colors.foreground, minHeight: 44, paddingHorizontal: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }} />
+              style={{ flexGrow: 1, flexBasis: 220, color: colors.foreground, minHeight: CONTROL_HEIGHT, paddingHorizontal: 10, borderWidth: 1, borderColor: colors.border, borderRadius: 8 }} />
             {current.filter ? <Action label="Clear filter" icon="X" iconOnly colors={colors} onPress={() => setFilter("")} /> : null}
           </View>
           {configured.map((source) => {

@@ -27,7 +27,7 @@ vi.mock("react", async (original) => ({ ...await original<typeof import("react")
 vi.mock("react-native", () => ({ Platform: { OS: "web" }, useWindowDimensions: () => ({ width: 390, height: 844 }), View: "View", Text: "Text", Pressable: "Pressable", ScrollView: "ScrollView" }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => hooks.read, getPaseoClient: (host: string) => { hooks.clients.push(host); return hooks.client; } }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: "Icon", TextInput: "TextInput" }));
-vi.mock("../client/page-controls", () => ({ Action: "Action", NO_PRESS_DELAY: {}, pressFeedback: () => ({}) }));
+vi.mock("../client/page-controls", () => ({ Action: "Action", CONTROL_HEIGHT: 40, NO_PRESS_DELAY: {}, pressFeedback: () => ({}) }));
 
 import { isSourceId, readSource, readSourceCatalog, sourceRows, sourceTokenMatches } from "../client/source-picker";
 import { issueTypeIcon, jiraPickerRows, JiraIssuePicker } from "../client/jira-issue-picker";

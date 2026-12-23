@@ -537,7 +537,7 @@ describe("Model & settings", () => {
     expect(MODEL_BATCH).toBe(6);
     expect(listed()).toEqual(["m0", "m1", "m2", "m3", "m4", "m5"]);
     expect(more()?.props).toMatchObject({ accessibilityRole: "button", accessibilityLabel: "Show 6 more models, 9 not shown" });
-    expect((more()!.props.style as (state: { pressed: boolean }) => object)({ pressed: false })).toMatchObject({ minWidth: 44, minHeight: 44 });
+    expect((more()!.props.style as (state: { pressed: boolean }) => object)({ pressed: false })).toMatchObject({ minWidth: 40, minHeight: 40 });
     expect(text(elements(more()!.props.children as ReactNode))).toBe("more");
     // A row of the next batch is chosen with Fast; more and a search move no shown row and keep the choice and its settings.
     press(more()); p.render();

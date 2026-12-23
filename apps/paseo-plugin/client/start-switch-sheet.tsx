@@ -5,16 +5,16 @@ import { ProjectChip, ProjectPanel, type ProjectMode } from "./project-panel";
 import { Capacity } from "./ai-capacity";
 import type { TakeoverOutcome } from "../shared/session-lifecycle";
 import { SummaryAttachmentHelp } from "./summary-attachments";
-import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type Ref, type RefObject } from "react";
 import { Platform, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/react-native";
 import { getPaseoClient, useHosts, useRpc, type PluginHostProps, type PluginHostSummary, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { organizationPresentation, DEFAULT_ORGANIZATION_SETTINGS } from "../shared/organization";
 import { readCreateOptions, type CreateOptions, type CreateOutcome, type CreateScope } from "../shared/session-create";
 import { handOffOpen, withdrawHandOff, type HandOffTarget, type OpenSessionResult } from "./session-actions";
-import { AnchoredMenu, type MenuSize } from "./anchored-menu";
+import { AnchoredMenu, type MenuPlacement, type MenuSize } from "./anchored-menu";
 import { ControlHelpProvider, useActionHelp } from "./control-help";
-import { cancelDelayedOpen, DenseSessionRow, rowTimeLines } from "./dense-session-row";
+import { DenseSessionRow, ROW_TITLE, rowTimeLines } from "./dense-session-row";
 import { NewLsaForm } from "./new-lsa-form";
 import { focusControl } from "./mobile-filters";
 import { StateToolbar } from "./mobile-quick-toolbar";
@@ -23,7 +23,7 @@ import { ComposerPulse } from "./composer-pulse";
 import { useRowVisibility, type MeasurableView } from "./row-visibility";
 import { nativeFreshnessLabel } from "./native-freshness";
 import { OrganizationRowView } from "./organization-row";
-import { Action, COARSE_POINTER, IconButton, type Colors } from "./page-controls";
+import { Action, COARSE_POINTER, CONTROL_HEIGHT, IconButton, type Colors } from "./page-controls";
 import { clearRecent, readSavedEntries, recentRows, RECENT_SHOWN, useRecent, type RecentRecord, type RecentState } from "./recent-sessions";
 import { copySessionId, SessionActionsMenu, type SessionAction } from "./session-actions-menu";
 import type { DirectoryEntry, DirectoryState } from "./session-directory";
@@ -34,7 +34,7 @@ import { backgroundUnavailable, type SessionStateCount } from "./session-state-c
 import { SessionPulseContext, SessionStateMarker } from "./session-state-marker";
 import { startSwitchCounts, type SwitchView } from "./session-state-shortcuts";
 import { SessionLayoutControl } from "./session-layout-control";
-import { sessionStatusInk } from "./session-status-ink";
+import { nativeFocus, outlineFrame, primaryInk, sessionStatusInk } from "./session-status-ink";
 import { ageInWords, useClock, type Clock } from "./session-time";
 import { matchesMembership, matchesQuery, matchesStatus, MORE_STATUS_FILTERS, QUICK_STATUS_FILTERS, type StatusFilter } from "./session-view";
 import { useOrganizationSettings } from "./use-organization-settings";
@@ -55,8 +55,10 @@ import { SessionMetadataGuide, SessionUsageLines } from "./session-usage-view";
 
 /** The Kontor screen param that opens this sheet, from the Command Center item. */
 export const SWITCH_SHEET = "switch";
-/** Six states, Filter and Kontor in Paseo's 320-wide desktop sidebar: 8 tiles of 34 and 7 gaps of 4 take 300 of its 304. */
-export const SIDEBAR_TILE = 34;
+/** Six states, Filter and Kontor in Paseo's 320-wide desktop sidebar: 6 tiles of 32, Filter and Kontor as wide as their 12px captions and 7 gaps of 4 fit its 304. */
+export const SIDEBAR_TILE = 32;
+/** A root this short, such as a phone with its keyboard open, keeps its last lines for the selection bar. */
+const SHORT_ROOT = 420;
 const MATCHES_SHOWN = 20;
 // Leave room for the host's 15 s provider refresh, but recover before Paseo's 60 s RPC timeout.
 const OPTIONS_READ_MS = 20_000;
@@ -185,24 +187,25 @@ export function persistenceNote(persistence: RecentState["persistence"]): string
 const COVERAGE = "Opened from Kontor or shown in the focused pane while Kontor's sidebar is visible · this host and app profile only. Other devices are not included.";
 const stateHelp = (status: StatusFilter, count: SessionStateCount | undefined) => `${quickFilterLabel(status)} · ${count?.label ?? "count unknown"}. ${QUICK_FILTER_MEANINGS[status]}`;
 
-/** Kontor's state toolbar, with Kontor at the end in place of Filters; Filter holds every state and shows one chosen there (ASMA-8851-D2). */
-function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor, chosenRef, tileSize, remote, otherServer }: {
+/** Kontor's state toolbar, with Kontor at the end in place of Filters; Filter opens the list of every state and keeps its normal look; the name over the search says which is chosen. */
+function SwitchStrip({ colors, status, counts, more, onStatus, onMore, onKontor, chosenRef, filterRef, tileSize, remote, otherServer }: {
   colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; more: boolean;
-  onStatus(status: StatusFilter): void; onMore(): void; onKontor(): void; chosenRef: RefObject<View | null>; tileSize?: number; remote: boolean; otherServer: boolean;
+  onStatus(status: StatusFilter): void; onMore(): void; onKontor(): void; chosenRef: RefObject<View | null>; filterRef: RefObject<View | null>; tileSize?: number; remote: boolean; otherServer: boolean;
 }) {
   const extra = MORE_STATUS_FILTERS.includes(status) ? status : null;
   return <StateToolbar testID="kontor-switch-states" stateTestID="kontor-switch-state-" colors={colors} status={status} counts={counts} onStatus={onStatus} chosenRef={chosenRef} tileSize={tileSize} omit={remote ? "favorites" : undefined}
-    more={{ ref: extra ? chosenRef : undefined, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state, the other states and archived sessions",
-      icon: extra ? QUICK_FILTER_ICONS[extra] : "ListFilter", selected: !!extra, expanded: more, count: extra ? counts[extra] : undefined, caption: extra ? undefined : "Filter", onPress: onMore }}
+    more={{ ref: filterRef, testID: "kontor-switch-more", label: extra ? `Filter: ${quickFilterLabel(extra)}` : "Filter", help: extra ? stateHelp(extra, counts[extra]) : "Every state, the other states and archived sessions",
+      icon: "ListFilter", expanded: more, caption: "Filter", onPress: onMore }}
     trailing={{ testID: "kontor-switch-kontor", ...(otherServer ? { label: "Kontor on the original server", help: "Return to the original server's Kontor." }
       : remote ? { label: "Open Kontor", help: "Open the full Kontor screen." }
       : { label: "Open Kontor Overview", help: "Open Overview for all projects on this host." }),
       icon: "Building2", caption: "Kontor", onPress: onKontor }} />;
 }
 
-/** Every state in the agreed order, so one the toolbar has no room for is a tap away; then the other states and archived membership, which only Kontor lists. */
-function MorePanel({ hostId, online, remote, colors, status, counts, onStatus, onSessions, onArchived }: {
-  hostId: string; online: boolean;
+/** Filter's popover: every state in the agreed order, so one the toolbar has no room for is a tap away; then the other states and archived membership, which only Kontor lists. */
+function MorePanel({ initialFocus, hostId, online, remote, colors, status, counts, onStatus, onSessions, onArchived }: {
+  /** The chosen state, which takes focus as the popover opens. */
+  initialFocus: RefObject<View | null>; hostId: string; online: boolean;
   /** Another server: only the states its own sessions tell. Favorites, provider refusals and Kontor's Sessions belong to the original server. */
   remote: boolean;
   colors: Colors; status: StatusFilter; counts: Readonly<Record<StatusFilter, SessionStateCount>>; onStatus(status: StatusFilter): void; onSessions(): void; onArchived(): void;
@@ -224,30 +227,30 @@ function MorePanel({ hostId, online, remote, colors, status, counts, onStatus, o
     }, () => { if (!signal.aborted) setArchived("—"); });
     return () => controller.abort();
   }, [hostId, online, remote]);
-  const item = (key: string, label: string, icon: string, help: string, selected: boolean, onPress: () => void, count?: string, iconColor?: string, iconNode?: ReactNode) => <MoreItem key={key} testID={`kontor-switch-more-${key}`}
+  const item = (key: string, label: string, icon: string, help: string, selected: boolean, onPress: () => void, count?: string, iconColor?: string, iconNode?: ReactNode) => <MoreItem key={key} ref={selected ? initialFocus : undefined} testID={`kontor-switch-more-${key}`}
     label={label} icon={icon} iconNode={iconNode} iconColor={iconColor} help={help} selected={selected} count={count} colors={colors} onPress={onPress} />;
   const state = (filter: StatusFilter, iconColor?: string) => item(filter, quickFilterLabel(filter), QUICK_FILTER_ICONS[filter], stateHelp(filter, counts[filter]), status === filter, () => onStatus(filter), counts[filter]?.text, iconColor,
     filter === "running" ? <ComposerPulse colors={colors} size={16} name="Play" /> : undefined);
   const group = { flexDirection: "row", flexWrap: "wrap", gap: 4 } as const;
-  return <View testID="kontor-switch-more-panel" style={{ gap: 8 }}>
+  return <ScrollView testID="kontor-switch-more-panel" keyboardShouldPersistTaps="handled" style={{ flexShrink: 1 }} contentContainerStyle={{ gap: 8, padding: 3 }}>
     <View role="group" accessibilityLabel="All states" style={group}>{QUICK_STATUS_FILTERS.filter((filter) => !remote || filter !== "favorites").map((filter) => state(filter, sessionStatusInk(filter, colors)))}</View>
     <View role="group" accessibilityLabel="More states" style={group}>
       {MORE_STATUS_FILTERS.filter((filter) => !remote || filter !== "provider_blocked").map((filter) => state(filter))}
       {remote ? null : item("sessions", "Open in Sessions", "List", "Open this list in Sessions with the current filter and search.", false, onSessions)}
       {remote ? null : item("archived", "Archived sessions", "Archive", "Total archived on this host before search. Open the list with the current search.", false, onArchived, online ? archived : "—")}
     </View>
-  </View>;
+  </ScrollView>;
 }
 
-function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID }: { label: string; icon: string; iconNode?: ReactNode; iconColor?: string; help: string; selected: boolean; count?: string; colors: Colors; onPress(): void; testID: string }) {
-  const hint = useActionHelp(help);
+function MoreItem({ label, icon, iconNode, iconColor, help, selected, count, colors, onPress, testID, ref }: { label: string; icon: string; iconNode?: ReactNode; iconColor?: string; help: string; selected: boolean; count?: string; colors: Colors; onPress(): void; testID: string; ref?: Ref<View> }) {
+  const hint = useActionHelp(help, ref), ink = selected ? primaryInk(colors) : undefined;
   return <Pressable {...hint.bindings} testID={testID} accessibilityRole="button" accessibilityLabel={count ? `${label}, ${count}` : label} aria-pressed={selected} accessibilityState={{ selected }}
     onPress={() => { hint.dismiss(); onPress(); }}
-    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexBasis: "48%", flexGrow: 1, minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8,
-      borderRadius: 7, borderWidth: selected || focused ? 2 : 1, borderColor: selected || focused ? colors.accent : colors.border, backgroundColor: pressed || selected ? colors.surface2 : colors.surface1 })}>
-    {iconNode ?? <Icon name={icon} size={16} color={iconColor ?? colors.foreground} />}
-    <Text style={{ flex: 1, color: colors.foreground, fontSize: 12 }}>{label}</Text>
-    {count ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontVariant: ["tabular-nums"] }}>{count}</Text> : null}
+    style={({ pressed, focused }: { pressed: boolean; focused?: boolean }) => ({ flexBasis: "48%", flexGrow: 1, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6,
+      borderRadius: 7, ...outlineFrame(colors, selected || nativeFocus(focused), 8), backgroundColor: pressed || selected ? colors.surface2 : colors.surface1 })}>
+    {ink ? <Icon name={icon} size={16} color={ink} /> : iconNode ?? <Icon name={icon} size={16} color={iconColor ?? colors.foreground} />}
+    <Text style={{ flex: 1, color: ink ?? colors.foreground, fontSize: 12, lineHeight: 16 }}>{label}</Text>
+    {count ? <Text style={{ color: ink ?? colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>{count}</Text> : null}
   </Pressable>;
 }
 
@@ -257,7 +260,7 @@ function DeviceNote({ colors, help }: { colors: Colors; help: string }) {
     style={{ minHeight: 28, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10 }}>
     <Icon name="Clock" size={14} color={colors.foregroundMuted} />
     <View style={{ flex: 1 }} />
-    <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>This device</Text>
+    <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>This device</Text>
   </Pressable>;
 }
 
@@ -287,6 +290,8 @@ type StartSwitchProps = {
   initialScope?: CreateScope;
   /** Opens New lead at once with this source and its saved revision pinned. */
   initialSource?: LeadSource | null;
+  /** The view that Filter's popover opens over, and its measured size. */
+  root?: RefObject<View | null>; rootSize?: MenuSize;
   /** The height the sheet's menu frame is derived from — the MEASURED screen root, which
     * StartSwitchSheet passes as rootSize.height (R6-F1: the keyboard shrinks this root while
     * useWindowDimensions stays tall, so the bar's bound must follow it). The composer popover
@@ -310,7 +315,7 @@ export function popoverBodyHeight(window: number, compact: boolean, line: number
  * state strip, search and layout over this host's sessions, plus New lead as a header action when the host allows it.
  * Rows open only through `onOpen`, so each surface keeps its own single open path and its refusals.
  */
-export function useStartSwitch({ compact, colors, hostId, hostStatus, directory, canOpen, isListed, onOpenCreated, onOpenTakeover, onOpen, onOverview, onShowView, onClose, popover = false, sidebar = false, otherServer = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0 }: StartSwitchProps) {
+export function useStartSwitch({ compact, colors, hostId, hostStatus, directory, canOpen, isListed, onOpenCreated, onOpenTakeover, onOpen, onOverview, onShowView, onClose, popover = false, sidebar = false, otherServer = false, currentId = null, currentWorkspaceId, initialScope, initialSource = null, frameHeight = 0, root, rootSize }: StartSwitchProps) {
   const [mode, setMode] = useState<"switch" | "new">(initialSource ? "new" : "switch");
   const creation = useRef({ hostId, open: !!initialSource });
   const scope = creation.current;
@@ -318,7 +323,6 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const [lead, setLead] = useState({ key: 0, source: initialSource, quick: false,
     quickTarget: undefined as { projectId: string; workspaceId: string | null } | undefined });
   const startNew = (source: LeadSource | null = null, quick = false) => {
-    cancelDelayedOpen();
     creation.current = { hostId, open: true };
     // Pin the workspace token the user actually clicked, even across a loading render.
     const options = quick && create.state.status === "ready" ? create.state.options : undefined;
@@ -333,13 +337,12 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // A switcher asks "where was I", so it opens on Recent; the sidebar is a standing navigator and opens on Last activity.
   const [picked, setStatus] = useState<StatusFilter | null>(null);
   const [more, setMore] = useState(false);
-  const chosen = useRef<View | null>(null);
+  const chosen = useRef<View | null>(null), filter = useRef<View | null>(null), firstFocus = useRef<View | null>(null);
   const [searching, setSearching] = useState(false);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   // Show more reveals the list it was pressed for; a change of state or search starts short again.
   const [revealed, setRevealed] = useState(false);
-  // A search, state, layout or disclosure change drops a row's waiting state-icon open first, even if that row stays listed.
-  const find = (next: string) => { cancelDelayedOpen(); setQuery(next); setRevealed(false); };
+  const find = (next: string) => { setQuery(next); setRevealed(false); };
   const recent = useRecent(hostId);
   const saved = readSavedEntries(recent.record);
   const organization = useOrganizationSettings();
@@ -442,7 +445,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   useEffect(() => {
     if (lastProject.current === project?.id) return;
     lastProject.current = project?.id;
-    cancelDelayedOpen(); setDetailsId(null); setRevealed(false); setQuery("");
+    setDetailsId(null); setRevealed(false); setQuery("");
     if (creation.current.open && !initialSource) leaveNew();
   }, [project?.id]);
   // Archive children too already confirmed a branch independently of the multi-selection.
@@ -474,13 +477,17 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // window-derived bound never engages on a real phone. The composer popover has no measured root;
   // there the window height stands in. frameHeight guards the unmeasured {0,0} root.
   const boundHeight = frameHeight > 0 ? frameHeight : window.height;
-  const dismiss = () => { creation.current.open = false; onClose(); };
+  // The sheet hears Escape before Filter's popover over it does, so its first Escape closes only that popover.
+  const dismiss = () => {
+    if (more) { setMore(false); setTimeout(() => focusControl(filter.current), 0); return; }
+    creation.current.open = false; onClose();
+  };
   const showView = (membership: SwitchView["membership"] = "sessions", next: StatusFilter = membership === "archived" ? "all" : status, search = query.trim()) =>
     onShowView({ status: next, query: search, membership, ...(project ? { folderId: project.id } : {}) });
   // Provider blocked is answered by exact-ID refusal reads, which only Kontor's Sessions makes.
-  const choose = (next: StatusFilter) => { cancelDelayedOpen(); if (next === "provider_blocked") { showView("sessions", next); return; } setStatus(next); setMore(false); setRevealed(false);
-    // ASMA-8851-D3: closing the grid takes focus to the chosen state, so More keeps no focus ring and focus is not lost with the grid.
-    if (more) setTimeout(() => focusControl(chosen.current), 0); };
+  const choose = (next: StatusFilter) => { if (next === "provider_blocked") { showView("sessions", next); return; } setStatus(next); setMore(false); setRevealed(false);
+    // ASMA-8851-D3: closing the popover takes focus to the chosen state's tile, or to Filter for a state without one.
+    if (more) setTimeout(() => focusControl((MORE_STATUS_FILTERS.includes(next) ? filter : chosen).current), 0); };
   const favorite = async (entry: DirectoryEntry) => {
     const has = preferences.favorites.includes(entry.id);
     const ok = await organization.save({ favorites: has ? preferences.favorites.filter((id) => id !== entry.id) : [...preferences.favorites, entry.id] });
@@ -525,11 +532,12 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   const sessionTitle = project && !entries.some(entry => entry.id === currentId) ? project.name : currentId === null ? "Start or switch session" : current?.title.trim() || "Untitled session";
   const headingTitle = mode === "new" ? (lead.quick ? "New chat" : "New lead") : sessionTitle;
   const heading = <View style={{ flex: 1, minWidth: 0 }}>
-    {/* The compact host sheet already shows this title, so there the body keeps only its scope; the desktop host popover shows none. */}
-    {popover && compact && mode !== "new" ? null : <Text testID="kontor-switch-heading" accessibilityRole="header" accessibilityLabel={headingTitle} numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600", flexShrink: 1 }}>{headingTitle}</Text>}
+    {/* The compact host sheet already shows this title, so there the body keeps only its scope; the desktop host popover shows none.
+        The sidebar stands beside the open session, so it leaves that name out too. */}
+    {(sidebar || popover && compact) && mode !== "new" ? null : <Text testID="kontor-switch-heading" accessibilityRole="header" accessibilityLabel={headingTitle} numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600", flexShrink: 1 }}>{headingTitle}</Text>}
     {mode === "new" ? null : sidebar || !!library?.projects.length
-      ? <ProjectChip project={project} colors={colors} onPress={() => { cancelDelayedOpen(); setPanel("choose"); }} />
-      : <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11 }}>This host</Text>}
+      ? <ProjectChip project={project} colors={colors} onPress={() => setPanel("choose")} />
+      : <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>This host</Text>}
   </View>;
   const close = popover || sidebar ? null : <Action small label="Close" accessibilityLabel="Close start or switch" colors={colors} onPress={dismiss} />;
   const pending = connected && create.state.status === "ready" && create.state.options.pending;
@@ -541,36 +549,46 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       <Pressable testID={pending ? "kontor-switch-new-lead" : "kontor-switch-new-chat"} accessibilityRole="button"
         disabled={disabled} aria-disabled={disabled || undefined} accessibilityState={controlState} accessibilityLabel={pending ? "Check pending session creation" : "New chat"}
         onPress={disabled ? undefined : () => pending ? startNew() : newSession(true)}
-        style={({ pressed }) => ({ minHeight: 44, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 9, opacity: pressed ? 0.75 : 1 })}>
+        style={({ pressed }) => ({ minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 9, opacity: pressed ? 0.75 : 1 })}>
         <Icon name={pending || loading ? "Loader" : "Plus"} size={16} color={colors.accentForeground} />
         <Text style={{ color: colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{pending ? "Check creation" : "New chat"}</Text>
       </Pressable>
       {pending ? null : <Pressable testID="kontor-switch-new-lead" accessibilityRole="button" accessibilityLabel="New lead"
         disabled={disabled} aria-disabled={disabled || undefined} accessibilityState={controlState}
         accessibilityHint="Choose a desk, model, topic or Jira issue" onPress={disabled ? undefined : () => newSession(false)}
-        style={({ pressed }) => ({ width: 44, minHeight: 44, alignItems: "center", justifyContent: "center",
+        style={({ pressed }) => ({ width: CONTROL_HEIGHT, minHeight: CONTROL_HEIGHT, alignItems: "center", justifyContent: "center",
           borderLeftWidth: 1, borderLeftColor: colors.surface0, opacity: pressed ? 0.75 : 1 })}>
         <Icon name="ChevronDown" size={16} color={colors.accentForeground} />
       </Pressable>}
     </View>;
+  // 8px above and below the tiles: the header's own 6px gap and these 2px.
   const tools = <>
-    <SwitchStrip remote={remote} otherServer={otherServer} colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => { cancelDelayedOpen(); setMore((value) => !value); }} onKontor={() => { cancelDelayedOpen(); onOverview(); }} />
-    {more ? <MorePanel key={hostId} hostId={hostId} online={hostStatus === "online"} remote={remote} colors={colors} status={status} counts={counts} onStatus={choose} onSessions={() => showView()} onArchived={() => showView("archived")} /> : null}
+    <View style={{ paddingVertical: 2 }}><SwitchStrip remote={remote} otherServer={otherServer} colors={colors} status={status} counts={counts} more={more} chosenRef={chosen} filterRef={filter} tileSize={sidebar && !tall ? SIDEBAR_TILE : undefined} onStatus={choose} onMore={() => setMore((value) => !value)} onKontor={onOverview} /></View>
+    {/* Names the chosen state over the search, in the rows' own title style; the tiles show it only as an icon. */}
+    {selection.selecting && boundHeight <= SHORT_ROOT ? null
+      : <Text testID="kontor-switch-view-name" accessibilityRole="header" style={{ ...ROW_TITLE, color: colors.foreground, fontWeight: "400" }}>{quickFilterLabel(status)}</Text>}
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: tall ? 44 : 34, paddingHorizontal: 9, borderWidth: searching ? 2 : 1, borderColor: searching ? colors.accent : colors.border, borderRadius: 6 }}>
+      <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: searching ? 2 : 1, borderColor: searching ? colors.accent : colors.border, borderRadius: 6 }}>
         <Icon name="Search" size={16} color={colors.foregroundMuted} />
         <TextInput testID="kontor-switch-search" accessibilityLabel="Find a session" placeholder="Find a session…" autoFocus={!compact && !sidebar} value={query} onChangeText={find}
           onFocus={() => setSearching(true)} onBlur={() => setSearching(false)} placeholderTextColor={colors.foregroundMuted}
           // The box shows focus in the accent; the browser's own blue ring would sit inside it.
-          style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, minHeight: tall ? 40 : 30, ...(Platform.OS === "web" ? { outlineStyle: "solid", outlineWidth: 0 } : {}) }} />
-        {query ? <IconButton label="Clear search" icon="X" colors={colors} onPress={() => find("")} /> : null}
+          style={{ flex: 1, minWidth: 0, color: colors.foreground, fontSize: 13, minHeight: CONTROL_HEIGHT - 4, ...(Platform.OS === "web" ? { outlineStyle: "solid", outlineWidth: 0 } : {}) }} />
       </View>
-      <SessionLayoutControl value={layout} colors={colors} onChange={(next) => { cancelDelayedOpen(); void organization.save({ layout: next }); }}
-        disabled={chronological ? `${quickFilterLabel(status)} lists sessions newest first, in one list. Layout applies to the other states and stays saved.`
-          : remote ? "Layout follows the original server. Switch back to change it."
-          : organization.state.status === "ready" ? undefined : "Layout is not readable yet."} />
+      {query ? <IconButton label="Clear search" icon="X" colors={colors} onPress={() => find("")} /> : null}
+      <SessionLayoutControl value={layout} colors={colors} onChange={(next) => void organization.save({ layout: next })}
+        disabled={chronological ? `Tree view is not available in ${quickFilterLabel(status)}, which is always one list.`
+          : remote ? "Tree view can only be changed on the original server."
+          : organization.state.status === "ready" ? undefined : "Tree view is not ready: the saved view is not readable yet."} />
     </View>
   </>;
+  // The host's popover shows no more than its own body height, so Filter's list scrolls inside what is left under the tiles.
+  const placement: MenuPlacement = popover ? { align: "stretch", width: 0, margin: 0, maxHeight: Math.max(200, popoverBodyHeight(window.height, compact, 20) - 110) }
+    : compact || sidebar && !otherServer ? { align: "stretch", width: 0, margin: 8 } : { align: "end", width: 360 };
+  const overlay = more && root && rootSize ? <AnchoredMenu dialog testID="kontor-switch-filters" label="All filters" anchor={filter} root={root} rootSize={rootSize} initialFocus={firstFocus}
+    placement={placement} colors={colors} onClose={() => setMore(false)}>
+    <MorePanel key={hostId} initialFocus={firstFocus} hostId={hostId} online={hostStatus === "online"} remote={remote} colors={colors} status={status} counts={counts} onStatus={choose} onSessions={() => showView()} onArchived={() => showView("archived")} />
+  </AnchoredMenu> : null;
   // New lead's heading goes to the form, which sets its model chip at the right (board B1); Back returns to the list.
   const header = mode === "new" ? null
     : <View style={{ gap: 6, paddingBottom: 4 }}>
@@ -578,12 +596,12 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
         selectAll={{ checked: allSelected, unavailable: allSelected ? null : selectAllUnavailable, onPress: () => allSelected ? selection.remove(matches) : selection.selectAll(matches) }} />
         : <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>{heading}{newLead}{close}</View>}
       {project && unavailable ? <View style={{ gap: 3 }}>
-        <Text testID="kontor-switch-create-status" style={{ color: colors.foregroundMuted, fontSize: 12 }}>{unavailable}</Text>
+        <Text testID="kontor-switch-create-status" style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{unavailable}</Text>
         {connected ? <Action small label="Refresh project" colors={colors} onPress={() => create.refresh()} /> : null}
       </View> : null}
       {tools}
     </View>;
-  const muted = { color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 10, paddingVertical: 4 } as const;
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingVertical: 4 } as const;
   let empty: string | null = null;
   const backgroundGap = status === "background" ? backgroundUnavailable(archive.directory) : null;
   // An empty list proves nothing until the host was read: loading, connecting and offline are not "no sessions".
@@ -614,15 +632,15 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       if (item.kind === "empty") return null;
       const key = item.kind === "group" ? item.group.key : `${item.parentKey}:${item.entry.id}`;
       return <OrganizationRowView key={key} row={item} colors={colors} compact={compact} disabled={false} arranging={false} selected={false} favorite={false}
-        onToggle={() => { cancelDelayedOpen(); if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
+        onToggle={() => { if (item.kind === "group") setExpanded((current) => ({ ...current, [item.group.key]: !item.expanded })); }} onMove={() => undefined} onSelect={() => undefined}>
         {item.kind === "session" ? row(item.entry, `session-row-${item.entry.id}`) : null}
       </OrganizationRowView>;
     }) : rows.map((entry) => row(entry))}
-    {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, paddingVertical: 10 }}>{empty}</Text> : null}
+    {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
         <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${rows.length} shown · total unavailable` : `${rows.length} of ${total}`}</Text>
-        {rows.length < total ? <Action small label={`Show ${total - rows.length} more`} accessibilityLabel={`Show the other ${total - rows.length} of ${total}`} colors={colors} onPress={() => { cancelDelayedOpen(); setRevealed(true); }} /> : null}
+        {rows.length < total ? <Action small label={`Show ${total - rows.length} more`} accessibilityLabel={`Show the other ${total - rows.length} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
         {status === "recent" ? <Action small label="Clear recent" accessibilityLabel="Clear recent on this device" colors={colors} onPress={() => clearRecent(hostId)} /> : null}
       </View>
       {saved.ids.length ? <Text style={muted}>{`Saved entries from an earlier version (${saved.ids.length}), visit time and host unknown, are listed under Last visited in Sessions.`}</Text> : null}
@@ -684,7 +702,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   // (source-picker rows, mode bodies). On the web each mark observes its own viewport; on native an
   // unmeasured descendant is not known visible, so it stays static.
   if (remote) {
-    return { label: "Server sessions", footer: null, dismiss, header: <View style={{ gap: 6, paddingBottom: 4 }}>
+    return { label: "Server sessions", footer: null, overlay, dismiss, header: <View style={{ gap: 6, paddingBottom: 4 }}>
       {installation === "" && hostStatus === "online" ? <Action small colors={colors} label="Retry Kontor connection" onPress={() => setCheck(n => n + 1)} /> : null}
       {tools}
     </View>, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>
@@ -692,7 +710,7 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     </SessionPulseContext.Provider> };
   }
   if (pendingHost || (folder && !project)) {
-    return { label: "Kontor host", header: <View style={{ alignItems: "flex-end" }}>{newLead}</View>, footer: null, dismiss, body:
+    return { label: "Kontor host", header: <View style={{ alignItems: "flex-end" }}>{newLead}</View>, footer: null, overlay: null, dismiss, body:
       <View style={{ gap: 8, padding: 10 }}>
         <Text style={{ color: colors.foregroundMuted }}>{pendingHost ? "Checking the Kontor host…" :
           sameHost ? "Saved project unavailable on this host." : unavailable}</Text>
@@ -710,9 +728,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
       }} />;
     return { label: "Projects", header: null, body: popover ? content :
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 5, paddingBottom: 20 }}>{content}</ScrollView>,
-      footer: null, dismiss: () => setPanel(null) };
+      footer: null, overlay: null, dismiss: () => setPanel(null) };
   }
-  return { label: mode === "switch" && selection.selecting ? "Select sessions" : headingTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{body}{layers}</SessionPulseContext.Provider>, footer, dismiss };
+  return { label: mode === "switch" && selection.selecting ? "Select sessions" : headingTitle, header, body: <SessionPulseContext.Provider value={{ live: directory.live, visible: Platform.OS === "web" }}>{body}{layers}</SessionPulseContext.Provider>, footer, overlay: mode === "switch" ? overlay : null, dismiss };
 }
 
 /** Board C1's Details for a switcher row: its full values, read-only. Kontor's own Details adds placement, plan and retirement. */
@@ -732,12 +750,12 @@ function SwitchDetails({ capacity, entry, colors, clock, opened, totals, stale, 
 
 /** The Kontor screen's sheet around the shared body; closing it returns focus to its trigger. */
 export function StartSwitchSheet({ anchor, root, rootSize, onClose, ...props }: Omit<StartSwitchProps, "popover"> & { anchor: RefObject<View | null>; root: RefObject<View | null>; rootSize: MenuSize }) {
-  const { label, header, body, footer, dismiss } = useStartSwitch({ ...props, frameHeight: rootSize.height, onClose: () => { onClose(); setTimeout(() => focusControl(anchor.current), 0); } });
-  return <AnchoredMenu testID="kontor-switch-sheet" dialog anchor={anchor} root={root} rootSize={rootSize} colors={props.colors} label={label} onClose={dismiss}
+  const { label, header, body, footer, overlay, dismiss } = useStartSwitch({ ...props, root, rootSize, frameHeight: rootSize.height, onClose: () => { onClose(); setTimeout(() => focusControl(anchor.current), 0); } });
+  return <><AnchoredMenu testID="kontor-switch-sheet" dialog anchor={anchor} root={root} rootSize={rootSize} colors={props.colors} label={label} onClose={dismiss}
     placement={props.compact ? { align: "stretch", width: 0, cover: true } : { align: "end", width: 420, maxHeight: 640 }} header={header}>
     {body}
     {footer}
-  </AnchoredMenu>;
+  </AnchoredMenu>{overlay}</>;
 }
 
 /**
@@ -781,7 +799,8 @@ export function StartSwitchPopover(props: StartSwitchPopoverProps) {
     return failure;
   };
   const report = (failure: string | null) => { if (failure) toast.error(failure); };
-  const { header, body, footer } = useStartSwitch({ compact: layout.compact, colors: theme.colors, hostId: host.id, hostStatus, directory: directory.state, canOpen: true,
+  const root = useRef<View | null>(null), [rootSize, setRootSize] = useState<MenuSize>({ width: 0, height: 0 });
+  const { header, body, footer, overlay } = useStartSwitch({ root, rootSize, compact: layout.compact, colors: theme.colors, hostId: host.id, hostStatus, directory: directory.state, canOpen: true,
     onOpen: (entry) => report(handOff({ kind: "session", agentId: entry.id })),
     onOverview: () => report(handOff({ kind: "overview" })),
     onShowView: (view) => report(handOff({ kind: "view", ...view })),
@@ -799,7 +818,9 @@ export function StartSwitchPopover(props: StartSwitchPopoverProps) {
     // The composer pill always belongs to one agent; Paseo 0.22 hands its id in the popover props without `context`.
     onClose: close, initialScope: { workspaceId }, popover: true,
     currentId: props.context === undefined || props.context === "agent" ? props.agentId ?? null : null, currentWorkspaceId: workspaceId });
-  return <ControlHelpProvider colors={theme.colors}><View testID="kontor-switch-popover" style={{ gap: 4 }}>{header}{body}{footer}<SummaryAttachmentHelp available={props.summaryAttachmentAvailable ?? false} colors={theme.colors} /></View></ControlHelpProvider>;
+  return <ControlHelpProvider colors={theme.colors}><View ref={root} collapsable={false} testID="kontor-switch-popover" onLayout={({ nativeEvent: { layout: { width, height } } }) => setRootSize({ width, height })}
+    // A short list leaves Filter's popover too little room of its own.
+    style={{ gap: 4, minHeight: overlay ? 400 : undefined }}>{header}{body}{footer}<SummaryAttachmentHelp available={props.summaryAttachmentAvailable ?? false} colors={theme.colors} />{overlay}</View></ControlHelpProvider>;
 }
 
 /** Open and the shared archive X have independent hit areas; the action is never nested in Open. */
@@ -810,7 +831,7 @@ export function SwitchRowItem({ row, colors, tall, onPress, role = "menuitem", a
     <SessionStateMarker state={sessionState(row.entry)} colors={colors} session />
     <View style={{ flex: 1, minWidth: 0 }}>
       <Text numberOfLines={2} style={{ color: colors.foreground, fontSize: 13 }}>{row.entry.title}</Text>
-      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, marginTop: 2 }}>{row.detail}</Text>
+      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, marginTop: 2 }}>{row.detail}</Text>
     </View>
   </Pressable>{action}</View>;
 }

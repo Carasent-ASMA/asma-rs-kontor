@@ -7,6 +7,11 @@ const origin = process.env.PREVIEW_ORIGIN, output = process.env.EVIDENCE_DIR;
 assert.ok(origin && output, 'Supply the isolated fixture origin and evidence directory');
 fs.mkdirSync(output, { recursive: true });
 const report = { cases: [], nativeDeviceAndScreenReaderAcceptance: 'unverified' };
+// Tree view is one toggle: off is the plain list, on is the tree.
+async function treeView(page, on) {
+  const toggle = page.getByTestId('sessions-tree-view');
+  if ((await toggle.getAttribute('aria-pressed')) !== String(on)) await toggle.click();
+}
 async function visibleTip(page, title = '') {
   await page.waitForFunction(title => {
     const panel = document.querySelector('[role="tooltip"]');
@@ -24,7 +29,7 @@ async function check(browser, theme, source, next, title, mode = 'focus') {
     // Sessions lands on Last visited, empty here and with the layout fixed; All lists the fixture's sessions.
     if (!(await page.getByTestId('sessions-filter-all').isVisible())) await page.getByTestId('sessions-advanced-toggle').click();
     await page.getByTestId('sessions-filter-all').click();
-    await page.getByTestId('sessions-layout-flat').click();
+    await treeView(page, false);
     const hide = page.getByRole('button', { name: 'Hide notices', exact: true });
     if (source === 'sessions-notices-button' && await hide.isVisible()) await hide.click();
     await page.mouse.move(5, 5);
@@ -77,8 +82,8 @@ async function check(browser, theme, source, next, title, mode = 'focus') {
     for (const theme of ['light', 'dark']) {
       // A row's help now comes from its state icon, and the toolbar's actions entry stands where the Select toggle did.
       await check(browser, theme, 'session-row-state', 'session-actions-toolbar', 'Actions for the sessions shown');
-      await check(browser, theme, 'sessions-notices-button', 'sessions-layout-flat', 'Flat.');
-      await check(browser, theme, 'session-row-state', 'sessions-layout-grouped', 'Grouped.');
+      await check(browser, theme, 'sessions-notices-button', 'sessions-tree-view', 'Tree view.');
+      await check(browser, theme, 'session-row-state', 'sessions-tree-view', 'Tree view.');
       await check(browser, theme, 'session-row-state', 'session-actions-toolbar', 'Actions for the sessions shown', 'hover');
     }
   } finally { await browser.close(); fs.writeFileSync(path.join(output, 'ownership-report.json'), JSON.stringify(report, null, 2) + '\n'); }

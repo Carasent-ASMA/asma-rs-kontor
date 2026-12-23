@@ -933,7 +933,7 @@ describe("SelectionBar", () => {
     expect(byTestId(tree, "selection-buttons-row")!.props.style).toMatchObject({ flexDirection: "column" });
   });
 
-  it("clamps the takeover disclosure to two lines with a Limits control that starts collapsed, flips expanded on press and takes a 44pt target (R38-D1)", () => {
+  it("clamps the takeover disclosure to two lines with a Limits control that starts collapsed, flips expanded on press and takes the 40pt control height (R38-D1)", () => {
     helpDouble.open = false; helpDouble.holds = 0; helpDouble.dismisses = 0;
     const disclosure = `${TAKEOVER_EFFECTS} Plus a wall of host limits long enough to fill twenty-five lines on a phone.`;
     let tree = bar(2, control(), control(), control(), disclosure).tree;
@@ -942,7 +942,8 @@ describe("SelectionBar", () => {
     // entirely and ride only the Limits popover (the hook receives the full `disclosure` prop).
     const inline = (line.props.children as string[] | string); expect(String(Array.isArray(inline) ? inline.flat(Infinity).join("") : inline)).toBe(`Take over: ${TAKEOVER_EFFECTS}`);
     expect(line.props.numberOfLines).toBe(2);
-    expect(line.props.style).toMatchObject({ lineHeight: 22 }); // two lines fill the 44pt Limits row: no dead band under the last line (R38 F2)
+    expect(line.props.style).toMatchObject({ fontSize: 12, lineHeight: 16 });
+    expect(byTestId(tree, "selection-takeover-effects")!.props.style).toMatchObject({ alignItems: "center" }); // two lines centre on the 40pt Limits row: at most 4pt above and below (R38 F2)
     // No second, unclamped copy of the effects text anywhere in the bar (R38 D1): the only carrier is
     // the two-line disclosure; anything else starting "Take over: " is the inline wall returning.
     const walls = tree.filter((node) => node.type === "Text" && [node.props.children].flat(Infinity).join("").startsWith("Take over: "));
@@ -950,8 +951,8 @@ describe("SelectionBar", () => {
     const limits = byTestId(tree, "selection-limits")!;
     expect(limits.props).toMatchObject({ accessibilityRole: "button", accessibilityState: { expanded: false }, "aria-expanded": false, hitSlop: 6 });
     const limitStyle = (limits.props.style as (state: object) => Record<string, unknown>)({ pressed: false, focused: false });
-    expect(limitStyle.minHeight).toBeGreaterThanOrEqual(44);
-    expect(limitStyle.minWidth).toBeGreaterThanOrEqual(44);
+    expect(limitStyle.minHeight).toBe(40);
+    expect(limitStyle.minWidth).toBeGreaterThanOrEqual(40);
     press(limits);
     tree = bar(2, control(), control(), control(), disclosure).tree;
     expect(byTestId(tree, "selection-limits")!.props.accessibilityState).toMatchObject({ expanded: true });

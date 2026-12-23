@@ -30,7 +30,8 @@ import { clearSessionFilterPatch, patchSessionView, readSessionView, sessionView
 import { DeskPanel, initialDeskView } from "./pr-desk-panel";
 import { DESTINATIONS, INITIAL_ROUTE, contextHeading, goBack, hostNavigation, navigate, NO_SCOPE, readPageView, readRouteView, refreshSourceRevision, routeViewKey, sessionScopeKey, tabScope, writePageView, writeRouteView, type Destination, type KontorRoute } from "./navigation-state";
 import { AnchoredMenu, MenuItem } from "./anchored-menu";
-import { Action, DisclosureChevron, IconButton, type Colors } from "./page-controls";
+import { Action, CONTROL_HEIGHT, DisclosureChevron, IconButton, type Colors } from "./page-controls";
+import { outlineFrame } from "./session-status-ink";
 import { ReadOnlyPage } from "./read-only-pages";
 import { DEFAULT_PLAN_VIEW } from "./plan-reader";
 import { DEFAULT_TEAMS_VIEW } from "./teams-source-page";
@@ -332,7 +333,7 @@ function HostScreen(props: PluginScreenProps) {
   const planChoices = pickerPlans.filter((source) => matches(source.title, sourceEpic(source, sourceState.reads[source.id]), declaredPlanWorkstream(source, sourceState.reads[source.id])));
   const epicChoices = linkedContext ? [] : epics.filter((epicKey) => !boundEpics.has(epicKey) && matches(epicKey));
   const projectChoices = linkedContext ? [] : projects.filter(([id, name]) => matches(name, id));
-  const group = (label: string) => <Text key={`group:${label}`} style={{ color: colors.foregroundMuted, fontSize: 10, fontWeight: "600", letterSpacing: 0.4, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}>{label.toLocaleUpperCase()}</Text>;
+  const group = (label: string) => <Text key={`group:${label}`} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontWeight: "600", letterSpacing: 0.4, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 3 }}>{label.toLocaleUpperCase()}</Text>;
   const overview = () => readPageView(host.id, route, initialOverview);
   const updateOverview = (patch: Partial<typeof initialOverview>) => writePageView(host.id, route, { ...overview(), ...patch });
   const unscoped = !folder && route.projectId === null && route.epicKey === null && route.sourceId === null;
@@ -348,12 +349,12 @@ function HostScreen(props: PluginScreenProps) {
   </AnchoredMenu> : menu === "context" ? <AnchoredMenu testID="kontor-context-menu" dialog anchor={contextRef} root={rootRef} rootSize={rootSize} colors={colors} label={multiple ? "Choose server, plan or project" : "Choose plan or project"} onClose={() => setMenu(null)}
     placement={layout.compact ? { align: "stretch", width: 0, maxHeight: Math.min(rootSize.height * 0.7, 480) } : { align: "start", width: 380, maxHeight: 460 }}
     header={<TextInput accessibilityLabel={multiple ? "Search servers, plans, epics and projects" : "Search plans, epics and projects"} placeholder={multiple ? "Search servers, plans, projects…" : "Search plans, epics, projects…"} autoFocus={!layout.compact} value={pickerQuery} onChangeText={setPickerQuery}
-      placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 12, minHeight: layout.compact ? 44 : 34, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6, marginBottom: 4 }} />}>
+      placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 12, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6, marginBottom: 4 }} />}>
     <ScrollView role="menu" accessibilityLabel="Plan and project choices" keyboardShouldPersistTaps="handled" style={{ flexGrow: 0, flexShrink: 1 }}>
       {multiple ? <ServerChoices hosts={hosts} colors={colors} selected={host.id} query={pickerQuery} onSelect={chooseServer} /> : null}
       {multiple ? group("Projects and plans") : null}
-      <Text style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 10, paddingVertical: 6 }}>Native projects group workspaces and sessions. Epic / plan selects the work within a project or across projects.</Text>
-      {route.tab === "Sessions" ? <Text style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 10, paddingVertical: 6 }}>Sessions use project and epic scope. Plans in the same epic share sessions, counts and filters; the selected plan stays available in the other views.</Text> : null}
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingVertical: 6 }}>Native projects group workspaces and sessions. Epic / plan selects the work within a project or across projects.</Text>
+      {route.tab === "Sessions" ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingVertical: 6 }}>Sessions use project and epic scope. Plans in the same epic share sessions, counts and filters; the selected plan stays available in the other views.</Text> : null}
       <MenuItem label="All projects" accessibilityLabel="All projects, clear selection" tall={layout.compact} selected={unscoped} colors={colors} onPress={() => visit({ ...NO_SCOPE })} />
       {planChoices.length ? group(linkedContext ? "Plans linked to this conversation" : "Configured plans") : null}
       {planChoices.map((source) => { const key = sourceEpic(source, sourceState.reads[source.id]); return <MenuItem key={`source:${source.id}`} label={source.title} detail={[key && jiraIssueUrl(key) ? key : null, declaredPlanWorkstream(source, sourceState.reads[source.id])].filter(Boolean).join(" · ") || null} accessibilityLabel={`Plan: ${source.title}${key ? `, ${key}` : ""}`} tall={layout.compact} selected={route.sourceId === source.id} colors={colors} onPress={() => selectSource(source.id)} />; })}
@@ -361,8 +362,8 @@ function HostScreen(props: PluginScreenProps) {
       {epicChoices.map((epicKey) => { const count = directory.state.entries.filter((entry) => confirmedEpic(entry) === epicKey).length; const detail = directory.state.labelsComplete === true ? `${count} session${count === 1 ? "" : "s"}` : "session count unknown: shared catalog rows carry no labels"; return <MenuItem key={`epic:${epicKey}`} label={epicKey} detail={detail} tall={layout.compact} selected={route.sourceId === null && route.epicKey === epicKey} colors={colors} onPress={() => visitContext({ projectId: null, epicKey, sourceId: null, sourceRevision: null, originAgentId: null })} />; })}
       {projectChoices.length ? group("Native projects") : null}
       {projectChoices.map(([id, name]) => <MenuItem key={`project:${id}`} label={name} tall={layout.compact} selected={route.projectId === id && route.epicKey === null && route.sourceId === null} colors={colors} onPress={() => visit({ projectId: id, epicKey: null, sourceId: null, originAgentId: null })} />)}
-      {!sourceState.sources.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 10 }}>{sourceChoiceNote}</Text> : null}
-      {!planChoices.length && !epicChoices.length && !projectChoices.length && needle && !(multiple && hosts.some(h => matches(serverName(hosts, h.serverId, h.label)))) ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 10 }}>No plan, epic or project matches “{pickerQuery.trim()}”.</Text> : null}
+      {!sourceState.sources.length ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, padding: 10 }}>{sourceChoiceNote}</Text> : null}
+      {!planChoices.length && !epicChoices.length && !projectChoices.length && needle && !(multiple && hosts.some(h => matches(serverName(hosts, h.serverId, h.label)))) ? <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, padding: 10 }}>No plan, epic or project matches “{pickerQuery.trim()}”.</Text> : null}
     </ScrollView>
   </AnchoredMenu> : menu === "switch" ? <StartSwitchSheet anchor={switchRef} root={rootRef} rootSize={rootSize} compact={layout.compact} colors={colors} hostId={host.id} hostStatus={hostStatus} directory={directory.state} initialScope={switchScope} initialSource={leadSource}
     canOpen={!!props.navigation} onClose={() => setMenu(null)} onOpen={(entry) => { setMenu(null); open(entry); }}
@@ -442,18 +443,18 @@ function HostScreen(props: PluginScreenProps) {
   return <ControlHelpProvider colors={colors}><SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}><KeyboardAvoidingView behavior={layout.platform === "ios" ? "padding" : undefined} style={{ flex: 1 }}>
     <View ref={rootRef} style={{ flex: 1 }} onLayout={(event) => { const { width, height } = event.nativeEvent.layout; if (width !== rootSize.width || height !== rootSize.height) setRootSize({ width, height }); }}>
     {/* The project control also reaches app-connected servers without a plugin screen. */}
-    {layout.compact ? <View testID="kontor-context-row" style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 6, paddingVertical: 3, minHeight: 51, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+    {layout.compact ? <View testID="kontor-context-row" style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 6, paddingVertical: 3, minHeight: CONTROL_HEIGHT + 7, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
       {canGoBack ? backButton : null}
       {contextPicker}
       {switchTrigger}
       {freshness}
-    </View> : <View testID="kontor-context-row" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12, paddingHorizontal: 10, paddingVertical: 3, minHeight: 51, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
+    </View> : <View testID="kontor-context-row" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", columnGap: 12, rowGap: 4, paddingHorizontal: 10, paddingVertical: 3, minHeight: CONTROL_HEIGHT + 7, borderBottomWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0 }}>
       {/* One row when it fits; on a narrow screen the context, status and return wrap below the views instead of hiding. */}
-      <View testID="kontor-views-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, minWidth: 0, maxWidth: "100%", minHeight: 44 }}>
+      <View testID="kontor-views-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, minWidth: 0, maxWidth: "100%", minHeight: CONTROL_HEIGHT }}>
         {backButton}
         {navigation}
       </View>
-      <View testID="kontor-context-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: 44 }}>
+      <View testID="kontor-context-group" style={{ flexDirection: "row", alignItems: "center", gap: 8, flexGrow: 1, flexShrink: 1, minWidth: 0, minHeight: CONTROL_HEIGHT }}>
         {contextPicker}
         <View style={{ flexGrow: 1 }} />
         {switchTrigger}
@@ -461,7 +462,7 @@ function HostScreen(props: PluginScreenProps) {
         {conversationReturn}
       </View>
     </View>}
-    {layout.compact && conversationReturn ? <View testID="kontor-conversation-return-row" style={{ minHeight: 44, flexDirection: "row", justifyContent: "flex-end" }}>{conversationReturn}</View> : null}
+    {layout.compact && conversationReturn ? <View testID="kontor-conversation-return-row" style={{ minHeight: CONTROL_HEIGHT, flexDirection: "row", justifyContent: "flex-end" }}>{conversationReturn}</View> : null}
     {route.tab === "Sessions" ? null : <KontordBanner status={kontorStatus} compact={layout.compact} colors={colors} />}
     <View style={{ flex: 1 }}>{page}</View>
     {layout.compact ? navigation : null}
@@ -474,7 +475,7 @@ function ChosenServerPage({ root, name, here, colors, onOpen, onBack }: { root: 
   return <SafeAreaView style={{ flex: 1, backgroundColor: colors.surface0 }}>
     <View ref={root} testID="kontor-chosen-server" style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 16 }}>
       <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 15, fontWeight: "600", textAlign: "center" }}>You chose {name}</Text>
-      <Text style={{ color: colors.foregroundMuted, fontSize: 12, textAlign: "center" }}>This page belongs to {here}. {name} has its own Kontor page.</Text>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, textAlign: "center" }}>This page belongs to {here}. {name} has its own Kontor page.</Text>
       <Action small colors={colors} label={`Open ${name}`} onPress={onOpen} />
       <Action small colors={colors} label={`Back to ${here}`} onPress={onBack} />
     </View>
@@ -495,7 +496,7 @@ function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect
   const trigger = useRef<View | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [expanded, setExpanded] = useState(false);
-  const { header, body } = useStartSwitch({ sidebar: true, otherServer: true, compact: layout.compact, colors, hostId: serverId, hostStatus,
+  const { header, body, overlay } = useStartSwitch({ sidebar: true, otherServer: true, root, rootSize: size, compact: layout.compact, colors, hostId: serverId, hostStatus,
     directory: directory.state, canOpen: !!navigation, isListed: id => listed.has(id), frameHeight: size.height, onOverview: onBack, onClose: onBack,
     onOpen: entry => {
       const result = openSessionById({ entries: directory.state.entries, id: entry.id, serverId, navigation });
@@ -514,7 +515,7 @@ function RemoteServerPage({ root, serverId, colors, layout, navigation, onSelect
             colors={colors} expanded={expanded} onPress={() => setExpanded(open => !open)} />
           <NativeFreshnessPill state={directory.state} hostStatus={hostStatus} hostLabel={host?.label ?? serverId} colors={colors} />
         </View>
-        {header}{body}
+        {header}{body}{overlay}
         {expanded ? <AnchoredMenu testID="kontor-context-menu" anchor={trigger} root={root} rootSize={size} colors={colors}
           label="Switch server" placement={{ align: layout.compact ? "stretch" : "start", width: 380, maxHeight: 380 }} onClose={() => setExpanded(false)}>
           <ScrollView keyboardShouldPersistTaps="handled">
@@ -531,10 +532,10 @@ function ContextPicker({ label, server, serversOnly, epicKey, projectLabel, kind
   const scope = kind === "Plan" || kind === "Epic" ? [sessionScopeLabel, epicKey, projectLabel].filter(Boolean).join(" · ") : null;
   const detail = [server && `Server · ${server}`, scope].filter(Boolean).join(" · ");
   return <Pressable ref={ref} testID="kontor-context-picker" accessibilityRole="button" accessibilityLabel={`${kind ? `${kind}: ` : ""}${label}${detail ? `. ${detail}` : ""}`} accessibilityHint={serversOnly ? "Choose a server" : server ? "Choose a server or project" : "Choose a native project, epic or plan. Selection stays when changing views."} accessibilityState={{ expanded }} aria-expanded={expanded} onPress={onPress}
-    style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? 180 : 220, minWidth: compact ? 44 : 100, maxWidth: 420, minHeight: 44, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, paddingVertical: 5, borderWidth: 1, borderColor: expanded ? colors.accent : colors.border, borderRadius: 6, backgroundColor: colors.surface1 }}>
+    style={{ flexGrow: 1, flexShrink: 1, flexBasis: compact ? 180 : 220, minWidth: compact ? CONTROL_HEIGHT : 100, maxWidth: 420, minHeight: CONTROL_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6, ...outlineFrame(colors, false, 9, 3), borderRadius: 6, backgroundColor: colors.surface1 }}>
     <View style={{ flex: 1, minWidth: 0 }}>
-      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 12, fontWeight: "600" }}>{kind ? `${kind}: ` : ""}{label}</Text>
-      {detail ? <Text testID="kontor-context-epic" accessible={false} pointerEvents="none" numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, marginTop: 2 }}>{detail}</Text> : null}
+      <Text numberOfLines={1} ellipsizeMode="tail" style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>{kind ? `${kind}: ` : ""}{label}</Text>
+      {detail ? <Text testID="kontor-context-epic" accessible={false} pointerEvents="none" numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>{detail}</Text> : null}
     </View>
     <View pointerEvents="none"><Icon name="ChevronDown" size={14} color={colors.foregroundMuted} /></View>
   </Pressable>;

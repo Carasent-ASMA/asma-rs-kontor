@@ -201,6 +201,6 @@ describe("Teams disclosures and targets (A11Y-01)", () => {
     expect(closed).toContain(`${fleet.bindings[1]!.reference} → ${fleet.bindings[1]!.chainName}`); expect(closed.every((label) => label.includes(" → "))).toBe(true);
     const targets = screen.nodes().filter((node) => /^(Roles|Template): /.test(String(node.props.accessibilityLabel)) || node.props.accessibilityLabel === FILTER);
     expect(targets.length).toBeGreaterThan(4);
-    for (const target of targets) expect((target.props.style as { minHeight: number }).minHeight).toBeGreaterThanOrEqual(44);
+    for (const target of targets) expect((target.props.style as { minHeight: number }).minHeight).toBeGreaterThanOrEqual(target.props.accessibilityLabel === FILTER ? 40 : 44);
   });
 });

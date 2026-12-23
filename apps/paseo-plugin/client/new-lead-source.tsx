@@ -6,7 +6,7 @@ import { latestSummaries, readNavigatorCapabilities, saveSummary, type Capabilit
 import type { DirectoryEntry } from "./session-directory";
 import { matchesQuery } from "./session-view";
 import { DenseSessionRow } from "./dense-session-row";
-import { Action, COARSE_POINTER, type Colors } from "./page-controls";
+import { Action, COARSE_POINTER, CONTROL_HEIGHT, type Colors } from "./page-controls";
 import { readableInk } from "./session-status-ink";
 import { lastActivity } from "./session-row-format";
 import { parseTime, useClock } from "./session-time";
@@ -66,7 +66,7 @@ export function LeadSourcePicker({ colors, compact, sources, opened, selected, h
     return () => { live = false; };
   }, [supported, pick]);
   const tall = compact || COARSE_POINTER;
-  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 } as const;
+  const muted = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 } as const;
   const rows = sources.filter((entry) => matchesQuery(entry, query));
   const entry = sources.find((candidate) => candidate.id === pick) ?? null;
   const current = saved?.id === pick ? saved : null;
@@ -112,17 +112,17 @@ export function LeadSourcePicker({ colors, compact, sources, opened, selected, h
     </> : revision ? <>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Icon name="FileText" size={14} color={readableInk(colors.accent, colors)} />
-        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, fontWeight: "600" }}>Saved summary · r{revision.revision}</Text>
+        <Text style={{ color: readableInk(colors.accent, colors, 4.5), fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Saved summary · r{revision.revision}</Text>
       </View>
       <Text numberOfLines={3} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16 }}>{revision.sections.task}</Text>
-      <Text numberOfLines={1} style={{ ...muted, fontSize: 11 }}>Source: {revision.sourceTitle} · covers up to {revision.cutoff}</Text>
+      <Text numberOfLines={1} style={{ ...muted, fontSize: 12, lineHeight: 16 }}>Source: {revision.sourceTitle} · covers up to {revision.cutoff}</Text>
       {behind ? <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <Text style={{ ...muted, flex: 1 }}>The session moved on after r{revision.revision}.</Text>
         <Action small label={`Save r${revision.revision + 1}`} accessibilityLabel={`Save a new revision, r${revision.revision + 1}`} colors={colors} disabled={!!saving} onPress={() => { void saveNow(); }} />
       </View> : null}
     </> : current && !current.problem ? <Text style={muted}>No saved summary yet. Use saves one and pins it for this lead.</Text> : null}
     {problem ? <Text style={muted}>{problem}</Text> : null}
-    {supported ? <Text style={{ ...muted, fontSize: 11 }}>The saved summary revision travels with this lead.</Text> : null}
+    {supported ? <Text style={{ ...muted, fontSize: 12, lineHeight: 16 }}>The saved summary revision travels with this lead.</Text> : null}
   </View> : null;
   const heading = { color: colors.foreground, fontSize: 14, lineHeight: 17, fontWeight: "600" } as const;
   // The rows' place in the rows' scroll, below the title when it scrolls with them, and each row's place among them.
@@ -144,7 +144,7 @@ export function LeadSourcePicker({ colors, compact, sources, opened, selected, h
       {tight ? null : <Text onLayout={measure("about")} style={muted}>{supported ? "Attach a saved summary to the new lead" : "Bring context from another session"}</Text>}
     </View>
     <TextInput testID="kontor-lead-source-search" onLayout={measure("search")} accessibilityLabel="Find a session" placeholder="Find a session…" value={query} onChangeText={setQuery} maxLength={200}
-      placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 13, minHeight: tall ? 44 : 34, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }} />
+      placeholderTextColor={colors.foregroundMuted} style={{ color: colors.foreground, fontSize: 13, minHeight: CONTROL_HEIGHT, paddingHorizontal: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }} />
     <ScrollView ref={list} testID="kontor-lead-source-list" keyboardShouldPersistTaps="handled" scrollEventThrottle={16}
       onScroll={(event) => { shown.current.y = event.nativeEvent.contentOffset.y; }}
       onLayout={(event) => { shown.current.height = event.nativeEvent.layout.height; reveal(); }} style={fixed ? { flexGrow: 1, flexShrink: 1, flexBasis: 0, minHeight: 0 } : { flexGrow: 0, flexShrink: 1 }}>
@@ -166,8 +166,8 @@ export function LeadSourcePicker({ colors, compact, sources, opened, selected, h
       <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
         <Action small label="Cancel" accessibilityLabel="Cancel source choice" colors={colors} onPress={onCancel} />
         <Pressable testID="kontor-lead-source-use" accessibilityRole="button" accessibilityLabel="Use selected source" accessibilityHint={problem ?? undefined} accessibilityState={{ disabled: !!problem }} aria-disabled={!!problem}
-          disabled={!!problem} onPress={() => { void use(); }} style={{ flexShrink: 1, minHeight: tall ? 44 : 30, paddingHorizontal: 12, borderRadius: 6, justifyContent: "center", backgroundColor: problem ? colors.surface2 : colors.accent, opacity: problem ? 0.6 : 1 }}>
-          <Text style={{ color: problem ? colors.foregroundMuted : colors.accentForeground, fontSize: 12, fontWeight: "600" }}>Use selected source</Text>
+          disabled={!!problem} onPress={() => { void use(); }} style={{ flexShrink: 1, minHeight: CONTROL_HEIGHT, paddingHorizontal: 12, borderRadius: 6, justifyContent: "center", backgroundColor: problem ? colors.surface2 : colors.accent, opacity: problem ? 0.6 : 1 }}>
+          <Text style={{ color: problem ? colors.foregroundMuted : colors.accentForeground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>Use selected source</Text>
         </Pressable>
       </View>
     </View>

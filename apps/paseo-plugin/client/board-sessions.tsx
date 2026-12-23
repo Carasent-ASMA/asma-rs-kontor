@@ -151,7 +151,7 @@ export function TaskSessionsControl({ testID, links, team = null, live, compact,
 
 /** What a read of the task's team says in the chooser, in a line or two; where it comes from stays in Source details. */
 function TeamBlock({ team, links, colors }: { team: TaskTeamRead; links: readonly TaskLink[]; colors: Colors }) {
-  const small = { color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 };
+  const small = { color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 };
   if (team.state === "not-provided") return <Text testID="board-sessions-team" style={small}>Team, workflow and risk tier: not provided</Text>;
   const { declaration } = team;
   return <View testID="board-sessions-team" style={{ gap: 2 }}>
@@ -189,7 +189,7 @@ export function TaskSessionsChooser({ taskKey, task, links, team, live, archived
       accessibilityLabel={`Open session ${entry.title}. Role label ${role ?? "none"}. ${state}${live ? "" : ", last known"}${copy}. Linked by its ${via.get(entry.id)} label.`}
       onPress={() => choose(() => sessions.onOpen(entry))} />;
   };
-  const section = (label: string) => <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 2 }}>{label}</Text>;
+  const section = (label: string) => <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, paddingHorizontal: 10, paddingTop: 8, paddingBottom: 2 }}>{label}</Text>;
   const keys = [...new Set(links.map((link) => link.via))];
   const details = [
     links.length ? `Linked by an exact ${keys.join(" or ")} label equal to ${taskKey}. Titles are not read.` : `No session has a jira.issue, task or kontor.ticket label equal to ${taskKey}.`,
@@ -205,7 +205,7 @@ export function TaskSessionsChooser({ taskKey, task, links, team, live, archived
       <View style={{ paddingHorizontal: 10, paddingTop: 6, paddingBottom: 2, gap: 4 }}>
         <Text accessibilityRole="header" style={{ color: colors.foreground, fontWeight: "600", fontSize: 13 }}>{`${taskKey} · ${links.length ? plural(links.length, "linked session") : "no linked session"}`}</Text>
         {team ? <TeamBlock team={team} links={links} colors={colors} /> : null}
-        {live || !links.length ? null : <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>Last known states</Text>}
+        {live || !links.length ? null : <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>Last known states</Text>}
       </View>
       {[...workspaces.values()].map((group) => <View key={group.id ?? group.label}>
         {section(group.label)}

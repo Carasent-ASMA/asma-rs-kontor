@@ -21,7 +21,7 @@ const esc = (value: unknown) => String(value).replaceAll("&", "&amp;").replaceAl
 const n = (value: number) => { if (!Number.isFinite(value)) throw new Error("Chart coordinate is not finite"); return Math.round(value * 100) / 100; };
 const shape = (tag: "rect" | "path" | "line" | "circle", attrs: Record<string, string | number>) =>
   `<${tag} ${Object.entries(attrs).map(([key, value]) => `${key}="${typeof value === "number" ? n(value) : esc(value)}"`).join(" ")}/>`;
-const text = (x: number, y: number, value: unknown, color: string, anchor = "start", size = 11, weight = 400) =>
+const text = (x: number, y: number, value: unknown, color: string, anchor = "start", size = 12, weight = 400) =>
   `<text x="${n(x)}" y="${n(y)}" fill="${esc(color)}" font-size="${size}" font-family="system-ui" font-weight="${weight}" text-anchor="${anchor}">${esc(value)}</text>`;
 const localTime = (ms: number, withTime: boolean) => {
   const date = new Date(ms);
@@ -67,22 +67,24 @@ export function historyChartScene(input: HistoryChartInput): ChartScene {
     if (gap.to - gap.from < 60_000) continue;
     const x1 = x(gap.from), x2 = x(gap.to);
     scene.parts.push(shape("rect", { x: x1, y: mt, width: Math.max(1, x2 - x1), height: plotH, fill: colors.surface2, opacity: 0.7 }));
-    if (x2 - x1 > 66) scene.parts.push(text((x1 + x2) / 2, mt + 14, "No observation", palette.muted, "middle", 10));
+    if (x2 - x1 > 84) scene.parts.push(text((x1 + x2) / 2, mt + 14, "No observation", palette.muted, "middle", 12));
   }
 
-  scene.parts.push(text(ml, mt - 6, "Used %", palette.muted, "start", 10, 600));
-  scene.parts.push(text(width - mr, mt - 6, "Local time", palette.muted, "end", 10, 600));
+  scene.parts.push(text(ml, mt - 6, "Used %", palette.muted, "start", 12, 600));
+  scene.parts.push(text(width - mr, mt - 6, "Local time", palette.muted, "end", 12, 600));
   for (const value of [0, 25, 50, 75, 100]) {
     const lineY = y(value);
     scene.parts.push(shape("line", { x1: ml, x2: width - mr, y1: lineY, y2: lineY, stroke: colors.border }));
-    scene.parts.push(text(ml - 5, lineY + 4, `${value}%`, palette.muted, "end", 10));
+    scene.parts.push(text(ml - 5, lineY + 4, `${value}%`, palette.muted, "end", 12));
   }
   const singleDay = span <= 86400000;
-  const tickCount = singleDay ? (width >= 620 ? 3 : 2) : width < 360 ? 3 : width < 700 ? 4 : 6;
   const withTime = span <= 2 * 86400000;
+  // A label with its time is about 90 wide, so those ranges need more room per label than plain dates.
+  const tickCount = singleDay ? (width >= 620 ? 3 : 2) : withTime && width < 320 ? 2
+    : width < (withTime ? 460 : 360) ? 3 : width < (withTime ? 720 : 700) ? 4 : 6;
   for (let index = 0; index < tickCount; index++) {
     const time = fromMs + span * (index / (tickCount - 1));
-    scene.parts.push(text(x(time), height - 8, localTime(time, withTime), palette.muted, index === 0 ? "start" : index === tickCount - 1 ? "end" : "middle", 10));
+    scene.parts.push(text(x(time), height - 8, localTime(time, withTime), palette.muted, index === 0 ? "start" : index === tickCount - 1 ? "end" : "middle", 12));
   }
 
   const dashes = ["", "6 3", "2 3", "9 3 2 3", "4 2"];
