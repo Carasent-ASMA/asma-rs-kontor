@@ -1,0 +1,558 @@
+//! What reviewers answer, and what the desk makes of it.
+//!
+//! Reviewers never state a result. They list problems and questions, and
+//! [`decide`] turns those into one of three results.
+
+use serde::{Deserialize, Serialize};
+
+use crate::room::Risk;
+use crate::settings::Specialist;
+
+/// A problem that must be solved before the merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    /// The changed file, relative to the repository.
+    pub file: String,
+    /// The line at the reviewed commit.
+    pub line: u32,
+    /// What is wrong.
+    pub problem: String,
+    /// How it fails: the input or state, and the wrong result.
+    pub failure: String,
+    /// Who or what is harmed.
+    pub harm: String,
+}
+
+/// Something worth saying that blocks nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suggestion {
+    /// The changed file, relative to the repository.
+    pub file: String,
+    /// The line at the reviewed commit.
+    pub line: u32,
+    /// The suggestion.
+    pub text: String,
+}
+
+/// The harm if the answer to a question is bad, worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Harm {
+    /// Someone sees or does what they must not.
+    Leak,
+    /// Stored data becomes wrong or is lost.
+    Data,
+    /// A user meets an error or a wrong result.
+    UserError,
+    /// Another service stops working.
+    BrokenService,
+    /// Nothing serious.
+    None,
+}
+
+/// Something the checker could not settle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    /// The changed file, relative to the repository.
+    pub file: String,
+    /// The line at the reviewed commit.
+    pub line: u32,
+    /// The question.
+    pub question: String,
+    /// The harm if the answer is bad.
+    pub harm: Harm,
+    /// Who can settle it.
+    pub ask: Specialist,
+}
+
+/// A specialist's verdict on one question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// It is a real problem.
+    Problem,
+    /// It is not, and the proof shows why.
+    NoProblem,
+    /// The files do not settle it.
+    CannotTell,
+}
+
+/// A specialist's answer to one question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    /// The question's number, counted from 1.
+    pub question: usize,
+    /// The verdict.
+    pub verdict: Verdict,
+    /// The file and lines that show it.
+    pub proof: String,
+}
+
+/// One reviewer's whole answer. [`Report::read`] requires every list that
+/// belongs to the role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// Problems that must be solved.
+    pub blocking: Vec<Finding>,
+    /// Everything else worth saying.
+    pub suggestions: Vec<Suggestion>,
+    /// Only from the checker.
+    #[serde(default)]
+    pub questions: Vec<Question>,
+    /// Only from a specialist.
+    #[serde(default)]
+    pub answers: Vec<Answer>,
+    /// Changed files the reviewer did not read.
+    #[serde(default)]
+    pub unread: Vec<String>,
+}
+
+impl Report {
+    /// Find and check the report in a reviewer's last message.
+    ///
+    /// `asked` is how many questions a specialist was given, and `None` for the
+    /// checker. `unreadable` files may be left unread; the desk knows them. The
+    /// report must be the only one in the message and its last part: a file
+    /// under review can hold an empty report, and a reviewer may quote it. A
+    /// missing or misspelled list is an error and never empty.
+    ///
+    /// # Errors
+    /// Says what is wrong, in words that can be sent back to the reviewer.
+    pub fn read(text: &str, asked: Option<usize>, unreadable: &[&str]) -> Result<Self, String> {
+        type Object = serde_json::Map<String, serde_json::Value>;
+        // Counted in the text and not among the objects, so a broken report
+        // beside a quoted one, or the same list twice, is refused as well.
+        let object = (text.matches("\"blocking\"").count() == 1)
+            .then(|| {
+                text.match_indices('{').find_map(|(at, _)| {
+                    let mut objects =
+                        serde_json::Deserializer::from_str(&text[at..]).into_iter::<Object>();
+                    let object = objects.next()?.ok()?;
+                    let rest = text[at + objects.byte_offset()..]
+                        .trim_matches(|c: char| c.is_whitespace() || c == '`');
+                    (object.contains_key("blocking") && rest.is_empty()).then_some(object)
+                })
+            })
+            .flatten()
+            .ok_or("your last message must end with exactly one JSON object in the requested form, and quote no other")?;
+        let mut lists = vec!["blocking", "suggestions", "unread"];
+        lists.push(if asked.is_some() {
+            "answers"
+        } else {
+            "questions"
+        });
+        lists.sort_unstable();
+        let mut given: Vec<&str> = object.keys().map(String::as_str).collect();
+        given.sort_unstable();
+        if given != lists {
+            return Err(format!(
+                "the JSON object needs exactly these lists: {}",
+                lists.join(", ")
+            ));
+        }
+        let report: Self = serde_json::from_value(object.into())
+            .map_err(|e| format!("the JSON object has the wrong form: {e}"))?;
+        let mut unread = report.unread.clone();
+        unread.retain(|path| !unreadable.contains(&path.as_str()));
+        if !unread.is_empty() {
+            return Err(format!(
+                "you did not read these changed files: {}. Read them and report again",
+                unread.join(", ")
+            ));
+        }
+        for finding in &report.blocking {
+            if [
+                &finding.file,
+                &finding.problem,
+                &finding.failure,
+                &finding.harm,
+            ]
+            .iter()
+            .any(|text| text.trim().is_empty())
+            {
+                return Err(
+                    "every blocking problem needs a file, the problem, how it fails and the harm"
+                        .to_owned(),
+                );
+            }
+        }
+        if report.answers.len() != asked.unwrap_or(0) {
+            return Err("give exactly one answer for each numbered question".to_owned());
+        }
+        for number in 1..=asked.unwrap_or(0) {
+            let mut answers = report.answers.iter().filter(|a| a.question == number);
+            match (answers.next(), answers.next()) {
+                (Some(answer), None) if !answer.proof.trim().is_empty() => {}
+                _ => {
+                    return Err(format!(
+                        "question {number} needs exactly one answer with proof"
+                    ));
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// Which specialists are called, and which are left out by the limit.
+///
+/// The fixed rules come first. The checker's questions come after them, worst
+/// harm first, and can only add.
+#[must_use]
+pub fn specialists(
+    risks: &[Risk],
+    questions: &[Question],
+    limit: usize,
+) -> (Vec<Specialist>, Vec<Specialist>) {
+    let mut fixed: Vec<Specialist> = risks.iter().map(|risk| risk.specialist).collect();
+    fixed.sort_unstable();
+    let mut asked: Vec<&Question> = questions.iter().filter(|q| q.harm != Harm::None).collect();
+    asked.sort_by_key(|question| question.harm);
+    let mut called: Vec<Specialist> = Vec::new();
+    for who in fixed.into_iter().chain(asked.iter().map(|q| q.ask)) {
+        if !called.contains(&who) {
+            called.push(who);
+        }
+    }
+    let left_out = called.split_off(limit.min(called.len()));
+    (called, left_out)
+}
+
+/// The questions one specialist gets, in the order they are numbered.
+#[must_use]
+pub fn questions_for(who: Specialist, questions: &[Question]) -> Vec<Question> {
+    questions
+        .iter()
+        .filter(|q| q.ask == who && q.harm != Harm::None)
+        .cloned()
+        .collect()
+}
+
+/// What one called specialist came back with.
+#[derive(Debug, Clone, Serialize)]
+pub struct Consultation {
+    /// Who was called.
+    pub specialist: Specialist,
+    /// What it was asked.
+    pub questions: Vec<Question>,
+    /// Its report, or why there is none.
+    pub report: Result<Report, String>,
+}
+
+/// The mark on the reviewed commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mark {
+    /// Nobody found a blocking problem.
+    Passed,
+    /// At least one blocking problem.
+    ChangesNeeded,
+    /// The review is incomplete, with the reason.
+    NotReviewed(String),
+}
+
+/// The desk's result for one commit.
+#[derive(Debug, Clone, Serialize)]
+pub struct Outcome {
+    /// The mark.
+    pub mark: Mark,
+    /// Every blocking problem, with the seat that found it.
+    pub blocking: Vec<(String, Finding)>,
+    /// Everything else, with the seat that said it.
+    pub suggestions: Vec<(String, Suggestion)>,
+    /// Questions with real harm that nobody settled. They block nothing, but
+    /// such a pull request is never merged automatically.
+    pub open_questions: Vec<Question>,
+    /// Specialists the limit left out. The same holds for them.
+    pub left_out: Vec<Specialist>,
+}
+
+/// The checker's seat name.
+pub const CHECKER: &str = "REV A";
+
+/// Turn the reports into one result.
+///
+/// Nobody overrules a blocking problem. The only thing a specialist can settle
+/// is a question the checker itself asked, and only with proof. A change with
+/// `unreadable` files is never called reviewed.
+#[must_use]
+pub fn decide(
+    checker: &Report,
+    consultations: &[Consultation],
+    left_out: Vec<Specialist>,
+    unreadable: &[&str],
+) -> Outcome {
+    let mut blocking: Vec<(String, Finding)> = Vec::new();
+    let mut suggestions: Vec<(String, Suggestion)> = Vec::new();
+    let mut open_questions: Vec<Question> = Vec::new();
+    let mut missing = Vec::new();
+    let mut add = |seat: &str, report: &Report| {
+        blocking.extend(report.blocking.iter().map(|f| (seat.to_owned(), f.clone())));
+        suggestions.extend(
+            report
+                .suggestions
+                .iter()
+                .map(|s| (seat.to_owned(), s.clone())),
+        );
+    };
+    add(CHECKER, checker);
+    for consultation in consultations {
+        match &consultation.report {
+            Ok(report) => add(consultation.specialist.seat(), report),
+            Err(_) => missing.push(consultation.specialist.seat()),
+        }
+    }
+    for question in &checker.questions {
+        if question.harm == Harm::None {
+            suggestions.push((
+                CHECKER.to_owned(),
+                Suggestion {
+                    file: question.file.clone(),
+                    line: question.line,
+                    text: question.question.clone(),
+                },
+            ));
+            continue;
+        }
+        let answer = consultations.iter().find_map(|consultation| {
+            let number = consultation.questions.iter().position(|q| q == question)? + 1;
+            let report = consultation.report.as_ref().ok()?;
+            let answer = report.answers.iter().find(|a| a.question == number)?;
+            Some((consultation.specialist.seat(), answer))
+        });
+        match answer {
+            Some((_, answer)) if answer.verdict == Verdict::NoProblem => {}
+            Some((seat, answer)) if answer.verdict == Verdict::Problem => {
+                blocking.push((
+                    seat.to_owned(),
+                    Finding {
+                        file: question.file.clone(),
+                        line: question.line,
+                        problem: question.question.clone(),
+                        failure: answer.proof.clone(),
+                        harm: format!("{:?}", question.harm),
+                    },
+                ));
+            }
+            _ => open_questions.push(question.clone()),
+        }
+    }
+    let mut gaps = Vec::new();
+    if !missing.is_empty() {
+        gaps.push(format!("specialist missing: {}", missing.join(", ")));
+    }
+    if !unreadable.is_empty() {
+        gaps.push(format!("nobody can read: {}", unreadable.join(", ")));
+    }
+    let mark = if !gaps.is_empty() {
+        Mark::NotReviewed(gaps.join("; "))
+    } else if blocking.is_empty() {
+        Mark::Passed
+    } else {
+        Mark::ChangesNeeded
+    };
+    Outcome {
+        mark,
+        blocking,
+        suggestions,
+        open_questions,
+        left_out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn question(file: &str, harm: Harm, ask: Specialist) -> Question {
+        Question {
+            file: file.to_owned(),
+            line: 1,
+            question: "Is this checked?".to_owned(),
+            harm,
+            ask,
+        }
+    }
+
+    fn finding(file: &str) -> Finding {
+        let text = "x".to_owned();
+        Finding {
+            file: file.to_owned(),
+            line: 1,
+            problem: text.clone(),
+            failure: text.clone(),
+            harm: text,
+        }
+    }
+
+    fn decide(checker: &Report, consultations: &[Consultation]) -> Outcome {
+        super::decide(checker, consultations, vec![], &[])
+    }
+
+    fn report(blocking: Vec<Finding>, questions: Vec<Question>, answers: Vec<Answer>) -> Report {
+        Report {
+            blocking,
+            suggestions: vec![],
+            questions,
+            answers,
+            unread: vec![],
+        }
+    }
+
+    fn answered(q: &Question, verdict: Verdict) -> Consultation {
+        let answer = Answer {
+            question: 1,
+            verdict,
+            proof: "a.rs:1".to_owned(),
+        };
+        Consultation {
+            specialist: q.ask,
+            questions: vec![q.clone()],
+            report: Ok(report(vec![], vec![], vec![answer])),
+        }
+    }
+
+    const EMPTY: &str = r#"{"blocking": [], "questions": [], "suggestions": [], "unread": []}"#;
+
+    #[test]
+    fn only_one_complete_report_at_the_end_is_read() {
+        let read = |text: &str| Report::read(text, None, &[]);
+        assert!(
+            read(&format!(
+                "I saw {{\"a\": 1}} and {{x}}.\n```json\n{EMPTY}\n```"
+            ))
+            .is_ok()
+        );
+        // The change holds an empty report and the reviewer quotes it.
+        assert!(read(&format!("x.ts contains {EMPTY}.\n{EMPTY}")).is_err());
+        assert!(
+            read(&format!(
+                "x.ts contains {EMPTY}. My report: {{\"blocking\": [oops"
+            ))
+            .is_err()
+        );
+        // The only report is a quoted one, and the reviewer goes on.
+        assert!(read(&format!("{EMPTY}\nThat file is wrong.")).is_err());
+        // The real report is broken, or names a list twice, and an empty one follows.
+        assert!(read(&format!("{{\"blocking\": [1],}} {EMPTY}")).is_err());
+        assert!(read(&EMPTY.replace("\"unread\"", "\"blocking\": [], \"unread\"")).is_err());
+        assert!(read("all good").is_err());
+        for (list, other) in [
+            ("\"questions\"", "\"question\""),
+            ("\"unread\"", "\"unread_files\""),
+            ("\"questions\": [],", ""),
+            ("\"questions\"", "\"answers\""),
+        ] {
+            assert!(read(&EMPTY.replace(list, other)).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_incomplete_report_is_sent_back() {
+        let unread = EMPTY.replace("\"unread\": []", "\"unread\": [\"a.rs\"]");
+        let read = |known: &[&str]| Report::read(&unread, None, known);
+        assert!(read(&["b.png"]).unwrap_err().contains("a.rs"));
+        assert!(read(&["a.rs"]).is_ok());
+        let empty = EMPTY.replace(
+            "\"blocking\": []",
+            r#""blocking": [{"file":"a","line":1,"problem":"p","failure":" ","harm":"h"}]"#,
+        );
+        assert!(
+            Report::read(&empty, None, &[])
+                .unwrap_err()
+                .contains("harm")
+        );
+        let one = r#"{"blocking": [], "suggestions": [], "unread": [], "answers": [{"question":1,"verdict":"no_problem","proof":"a:1"}]}"#;
+        assert!(Report::read(one, Some(1), &[]).is_ok());
+        // One too few, and one the desk did not ask for.
+        assert!(Report::read(one, Some(2), &[]).is_err());
+        assert!(Report::read(one, Some(0), &[]).is_err());
+        assert!(Report::read(&one.replace("a:1", ""), Some(1), &[]).is_err());
+        assert!(
+            Report::read(&one.replace(":1,", ":2,"), Some(1), &[])
+                .unwrap_err()
+                .contains("question 1")
+        );
+    }
+
+    #[test]
+    fn rules_come_first_and_questions_only_add_up_to_the_limit() {
+        let risk = Risk {
+            specialist: Specialist::Contracts,
+            reason: String::new(),
+            file: String::new(),
+        };
+        let asks = [
+            question("a", Harm::None, Specialist::Security),
+            question("b", Harm::Data, Specialist::Database),
+            question("c", Harm::Leak, Specialist::Security),
+        ];
+        assert_eq!(specialists(&[], &[], 2), (vec![], vec![]));
+        assert_eq!(specialists(&[], &asks[..1], 2), (vec![], vec![]));
+        assert_eq!(
+            specialists(&[risk], &asks, 2),
+            (
+                vec![Specialist::Contracts, Specialist::Security],
+                vec![Specialist::Database]
+            )
+        );
+    }
+
+    #[test]
+    fn nobody_overrules_a_blocking_problem() {
+        let q = question("a", Harm::Leak, Specialist::Security);
+        let checker = report(vec![finding("b")], vec![q.clone()], vec![]);
+        let outcome = decide(&checker, &[answered(&q, Verdict::NoProblem)]);
+        assert_eq!(outcome.mark, Mark::ChangesNeeded);
+        assert!(outcome.open_questions.is_empty());
+    }
+
+    #[test]
+    fn a_question_is_settled_only_by_its_answer() {
+        let q = question("a", Harm::Leak, Specialist::Security);
+        let checker = report(vec![], vec![q.clone()], vec![]);
+        let settled = decide(&checker, &[answered(&q, Verdict::NoProblem)]);
+        assert_eq!(
+            (settled.mark, settled.open_questions.len()),
+            (Mark::Passed, 0)
+        );
+        let unsure = decide(&checker, &[answered(&q, Verdict::CannotTell)]);
+        assert_eq!(
+            (unsure.mark, unsure.open_questions.len()),
+            (Mark::Passed, 1)
+        );
+        let left_out = decide(&checker, &[]);
+        assert_eq!(left_out.open_questions.len(), 1);
+        let confirmed = decide(&checker, &[answered(&q, Verdict::Problem)]);
+        assert_eq!(confirmed.mark, Mark::ChangesNeeded);
+        assert_eq!(confirmed.blocking[0].0, "REV SEC");
+        // Another problem close by does not swallow the confirmed one.
+        let mut both = answered(&q, Verdict::Problem);
+        both.report.as_mut().unwrap().blocking = vec![finding("a")];
+        assert_eq!(decide(&checker, &[both]).blocking.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_specialist_never_passes() {
+        let lost = Consultation {
+            specialist: Specialist::Database,
+            questions: vec![],
+            report: Err("no answer".to_owned()),
+        };
+        let outcome = decide(&report(vec![finding("a")], vec![], vec![]), &[lost]);
+        assert_eq!(
+            outcome.mark,
+            Mark::NotReviewed("specialist missing: REV DB".to_owned())
+        );
+        assert_eq!(outcome.blocking.len(), 1);
+    }
+
+    #[test]
+    fn a_file_nobody_can_read_never_passes() {
+        let outcome = super::decide(&report(vec![], vec![], vec![]), &[], vec![], &["a.bin"]);
+        assert_eq!(
+            outcome.mark,
+            Mark::NotReviewed("nobody can read: a.bin".to_owned())
+        );
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "kontor-review-desk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pull request review desk: fixed risk rules, one checker, specialists on demand."
+
+[lints]
+workspace = true
+
+[dependencies]
+# The one Paseo transport and session vocabulary; the desk frames nothing itself.
+kontor-runtime-paseo = { path = "../kontor-runtime-paseo", version = "=0.3.0" }
+clap = { workspace = true }
+futures = { workspace = true }
+# Risk rules are the project's own patterns, read from its settings file.
+regex = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+async-trait = { workspace = true }
+kontor-runtime = { path = "../kontor-runtime", version = "=0.3.0" }
+tokio = { workspace = true, features = ["test-util"] }

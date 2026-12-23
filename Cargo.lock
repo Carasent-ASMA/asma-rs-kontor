@@ -2917,6 +2917,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kontor-review-desk"
+version = "0.3.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "futures",
+ "kontor-runtime",
+ "kontor-runtime-paseo",
+ "regex",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "kontor-runtime"
 version = "0.3.0"
 dependencies = [

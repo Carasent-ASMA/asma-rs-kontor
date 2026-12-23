@@ -526,8 +526,20 @@ pub struct PaseoServerInfo {
     /// An object of booleans, so "advertised" means *present and
     /// true*: a daemon that reports `projectList: false` has answered the
     /// question, and reading mere presence as support would drive it anyway.
-    #[serde(default)]
+    /// A newer daemon also lists features that are not booleans, such as its
+    /// frame codecs. Kontor asks for none of those, so they are left out.
+    #[serde(default, deserialize_with = "boolean_features")]
     pub features: BTreeMap<String, bool>,
+}
+
+fn boolean_features<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, bool>, D::Error> {
+    let all = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(all
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value.as_bool()?)))
+        .collect())
 }
 
 impl PaseoServerInfo {
@@ -831,6 +843,17 @@ pub struct PaseoWorkspace {
     /// one the run was admitted for.
     #[serde(default, rename = "gitRuntime")]
     pub git_runtime: Option<PaseoGitRuntime>,
+}
+
+/// The answer to `workspace.create.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaseoWorkspaceCreated {
+    /// The new workspace, present exactly when the create succeeded.
+    #[serde(default)]
+    pub workspace: Option<PaseoWorkspace>,
+    /// The daemon's refusal text, when it refused.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 impl PaseoWorkspace {
@@ -2583,6 +2606,19 @@ mod tests {
             !unversioned.is_supported_baseline(),
             "a daemon that will not say which build it is has not agreed with the pin"
         );
+    }
+
+    #[test]
+    fn a_feature_that_is_not_a_boolean_does_not_hide_the_ones_that_are() {
+        let info: PaseoServerInfo = serde_json::from_value(serde_json::json!({
+            "serverId": "srv_1",
+            "version": "0.22.3",
+            "features": { "projectList": true, "projectAdd": false, "frameCodecs": ["deflate-raw"] },
+        }))
+        .unwrap();
+        assert!(info.supports(PaseoFeature::ProjectList));
+        assert!(!info.supports(PaseoFeature::ProjectAdd));
+        assert!(!info.features.contains_key("frameCodecs"));
     }
 
     #[test]

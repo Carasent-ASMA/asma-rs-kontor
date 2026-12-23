@@ -258,6 +258,74 @@ pub(crate) use kontor_fleet::provider_family as built_in_provider;
 // CLI commands
 // ---------------------------------------------------------------------------
 
+/// Everything one read-only review session is created from.
+#[derive(Debug)]
+pub struct ReviewCreate<'a> {
+    /// The correlation id of this request.
+    pub request_id: String,
+    /// The workspace that shows the session.
+    pub workspace_id: &'a str,
+    /// The folder the session starts in and may read.
+    pub room: &'a str,
+    /// The Paseo provider id.
+    pub provider: &'a str,
+    /// The model id inside that provider.
+    pub model: &'a str,
+    /// The reasoning effort, when the model takes one.
+    pub effort: Option<&'a str>,
+    /// The visible title.
+    pub title: &'a str,
+    /// Plain labels. A review session carries no credential and no Kontor scope.
+    pub labels: &'a BTreeMap<String, String>,
+    /// The whole assignment.
+    pub prompt: &'a str,
+}
+
+/// The mode and provider options that leave a review session nothing but
+/// reading files in its own folder.
+///
+/// The session gets no command line, no writing tool, no network tool and no
+/// MCP server, so there is no login it could use. What the harness would ask a
+/// person about, such as a file outside the folder, is refused by the
+/// `toolPolicy` the caller sends with these options. A provider that is not
+/// listed has not been proved and is refused: Codex, for one, keeps a shell
+/// that can read the whole disk.
+fn review_containment(provider: &str) -> RuntimeResult<(&'static str, serde_json::Value)> {
+    match built_in_provider(provider) {
+        "claude" => Ok((
+            "default",
+            serde_json::json!({
+                "extraArgs": {
+                    "tools": "Read,Glob,Grep",
+                    "strict-mcp-config": null,
+                    // Personal hooks and a silent change of model stay out.
+                    "settings": "{\"disableAllHooks\":true,\"switchModelsOnFlag\":false}",
+                },
+                "disallowedTools": [
+                    "Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch",
+                    "Agent", "Task", "Skill", "AskUserQuestion", "mcp__paseo"
+                ],
+            }),
+        )),
+        // The last matching rule wins and keys are written in alphabetical
+        // order, so `*` is read first and the four reading tools after it.
+        "opencode" => Ok((
+            "build",
+            serde_json::json!({ "permission": {
+                "*": "deny",
+                "external_directory": "deny",
+                "glob": "allow",
+                "grep": "allow",
+                "list": "allow",
+                "read": "allow",
+            }}),
+        )),
+        _ => Err(RuntimeError::PermissionModeUnsupported {
+            provider: provider.to_owned(),
+        }),
+    }
+}
+
 /// Everything one delivery `create_agent_request` is built from.
 ///
 /// A struct rather than fourteen positional arguments, because the digest below
@@ -1214,6 +1282,59 @@ impl PaseoRpc {
             client_message_id,
             idempotency_key,
         })
+    }
+
+    /// `workspace.create.request` for the room of one review.
+    ///
+    /// Paseo starts every session in its workspace's folder and ignores another
+    /// folder in the create request, so a room needs a workspace of its own.
+    #[must_use]
+    pub fn review_room_create(
+        request_id: String,
+        project_id: &str,
+        folder: &str,
+        title: &str,
+    ) -> Self {
+        Self::mutate(
+            "workspace.create.request",
+            "workspace.create.response",
+            request_id,
+            serde_json::json!({
+                "title": title,
+                "source": { "kind": "directory", "path": folder, "projectId": project_id },
+            }),
+        )
+    }
+
+    /// `create_agent_request` for one read-only review session.
+    ///
+    /// # Errors
+    /// Refuses a provider whose containment has not been proved.
+    pub fn review_agent_create(parts: ReviewCreate<'_>) -> RuntimeResult<Self> {
+        let (mode, options) = review_containment(parts.provider)?;
+        let mut config = serde_json::json!({
+            "provider": parts.provider,
+            "cwd": parts.room,
+            "model": parts.model,
+            "title": parts.title,
+            "modeId": mode,
+            "providerOptions": options,
+            "toolPolicy": { "preapproved": [], "unmatched": "deny" },
+        });
+        if let Some(effort) = parts.effort {
+            config["thinkingOptionId"] = serde_json::json!(effort);
+        }
+        Ok(Self::mutate(
+            "create_agent_request",
+            "status",
+            parts.request_id,
+            serde_json::json!({
+                "config": config,
+                "workspaceId": parts.workspace_id,
+                "initialPrompt": parts.prompt,
+                "labels": parts.labels,
+            }),
+        ))
     }
 
     /// `creation.subscribe.request` — the durable snapshot for one launch key.
@@ -2440,6 +2561,54 @@ mod tests {
             provider: ProviderRef(provider.to_owned()),
             model: ModelRef(model.to_owned()),
             effort,
+        }
+    }
+
+    #[test]
+    fn a_review_session_can_only_read_and_an_unproved_provider_gets_none() {
+        let labels = BTreeMap::new();
+        let create = |provider: &'static str| {
+            PaseoRpc::review_agent_create(ReviewCreate {
+                request_id: "request-1".to_owned(),
+                workspace_id: "wks_1",
+                room: "/room",
+                provider,
+                model: "model",
+                effort: Some("max"),
+                title: "REV A",
+                labels: &labels,
+                prompt: "Review.",
+            })
+        };
+        for provider in ["claude", "opencode"] {
+            let frame = create(provider).unwrap();
+            let config = &frame.message["config"];
+            assert_eq!(config["cwd"], "/room");
+            assert_eq!(
+                config["toolPolicy"],
+                serde_json::json!({ "preapproved": [], "unmatched": "deny" })
+            );
+        }
+        let claude = create("claude").unwrap().message["config"]["providerOptions"].clone();
+        assert_eq!(claude["extraArgs"]["tools"], "Read,Glob,Grep");
+        assert!(claude["extraArgs"].get("strict-mcp-config").is_some());
+        assert_eq!(
+            claude["extraArgs"]["settings"],
+            r#"{"disableAllHooks":true,"switchModelsOnFlag":false}"#
+        );
+        let open =
+            create("opencode").unwrap().message["config"]["providerOptions"]["permission"].clone();
+        let allowed: Vec<_> = open
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, rule)| *rule == "allow")
+            .map(|(tool, _)| tool.as_str())
+            .collect();
+        assert_eq!(allowed, ["glob", "grep", "list", "read"]);
+        assert_eq!(open["*"], "deny");
+        for provider in ["codex", "cursor", "pi"] {
+            assert!(create(provider).is_err(), "{provider}");
         }
     }
 
