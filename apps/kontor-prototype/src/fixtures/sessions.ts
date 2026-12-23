@@ -64,6 +64,8 @@ function ws(id: string, name: string, project: { projectKey: string; projectName
 
 type Seed = {
   id: string; title: string; ws: string | null; status?: FixtureAgent["status"]; minutes: number;
+  /** Minutes since the last prompt, when it should differ from the metadata change; the default here is 120. */
+  promptMinutes?: number;
   labels?: Record<string, string>; needsInput?: boolean; attention?: FixtureAgent["attentionReason"];
   archived?: boolean; project?: { projectKey: string; projectName: string } | null; model?: string;
 };
@@ -189,21 +191,23 @@ export function roleSessions(): FixtureSession[] {
 export function timeSessions(): FixtureSession[] {
   const now = Date.now();
   const time = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+  // Each seat was last asked at its own age, beside origins of different lengths, so the Last activity list shows
+  // the asked ages as one aligned column and the origin shortens before it.
   const seeds: Seed[] = [
-    { id: "agt_time_recent", title: "SWE • Time recent edit, earlier prompt", ws: "wks_tsw_99103", minutes: 3 },
-    { id: "agt_time_old", title: "QA • Time old session", ws: "wks_tsw_99103", minutes: 40 * 24 * 60 },
+    { id: "agt_time_recent", title: "SWE • Time recent edit, earlier prompt", ws: "wks_tsw_99103", minutes: 3, promptMinutes: 2 },
+    { id: "agt_time_old", title: "QA • Time old session", ws: "wks_esw_99101", minutes: 40 * 24 * 60, promptMinutes: 45 * 24 * 60 },
     { id: "agt_time_missing", title: "AUD • Time missing timestamps", ws: "wks_tsw_99103", minutes: 5 },
     { id: "agt_time_invalid", title: "SWE • Time invalid timestamps", ws: "wks_tsw_99103", minutes: 5 },
-    { id: "agt_time_ahead", title: "TPM • Time clock ahead", ws: "wks_tsw_99103", minutes: -5 },
-    { id: "agt_time_running", title: "SWE • Time current turn started earlier", ws: "wks_tsw_99103", status: "running", minutes: 1 },
-    { id: "agt_time_attention", title: "QA • Time attention raised earlier", ws: "wks_tsw_99103", attention: "finished", minutes: 5 },
-    { id: "agt_time_closed", title: "AUD • Time closed, earlier error notice", ws: "wks_tsw_99103", status: "closed", attention: "error", minutes: 20 },
+    { id: "agt_time_ahead", title: "TPM • Time clock ahead", ws: "wks_desk_adam", minutes: -5, promptMinutes: 6 },
+    { id: "agt_time_running", title: "SWE • Time current turn started earlier", ws: "wks_tsw_99103", status: "running", minutes: 1, promptMinutes: 120 },
+    { id: "agt_time_attention", title: "QA • Time attention raised earlier", ws: "wks_desk_adam", attention: "finished", minutes: 5, promptMinutes: 34 },
+    { id: "agt_time_closed", title: "AUD • Time closed, earlier error notice", ws: "wks_rsw_99104", status: "closed", attention: "error", minutes: 20, promptMinutes: 24 * 60 },
   ];
   return seeds.map((seed) => {
     const value = session({ ...seed, labels: kontor("ASMA-99101", {}) });
     value.agent.updatedAt = time(seed.minutes);
     value.agent.createdAt = time(seed.minutes + 240);
-    value.agent.lastUserMessageAt = time(120);
+    value.agent.lastUserMessageAt = time(seed.promptMinutes ?? 120);
     if (seed.id === "agt_time_running") value.agent.activeTurn = { startedAt: time(120) };
     if (seed.id === "agt_time_attention" || seed.id === "agt_time_closed") value.agent.attentionTimestamp = time(24 * 60);
     if (seed.id === "agt_time_missing") Object.assign(value.agent, { updatedAt: "", createdAt: "", lastUserMessageAt: null });
