@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import sys
@@ -23,6 +24,7 @@ sys.path.insert(
     str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts"),
 )
 import test_fleet_dispatch as fixture
+import test_fleet_native_handoff as native_handoff
 from kontor_fleet import dispatch as d, follow, guidance
 
 
@@ -532,11 +534,22 @@ class DispatchFollow(unittest.TestCase):
                 raise RuntimeError("socket unavailable")
             return behavior
 
+        config = case.root / "orchestration/tooling.yml"
+        if "watch_bindings:" not in config.read_text():
+            config.write_text(
+                config.read_text() + "  watch_bindings: [team/example/make]\n"
+            )
         with (
             patch.dict(os.environ, PASEO_AGENT_ID=self.parent),
             patch.object(follow, "subscribe", side_effect=subscribe),
+            patch.object(d.supervision, "parent_identity", return_value=fixture.DIGEST),
+            patch.object(d.continuation, "snapshot", lambda *_: ("checkout", d._sha(""))),
+            patch.object(
+                d.continuation, "session", lambda *args: (d._sha("session"), 2)
+            ),
+            patch.object(d.reply, "wait", lambda *args, **kwargs: None),
         ):
-            receipt = case.deliver()
+            receipt = case.deliver(supervise=True, watch_grant=lambda *_: fixture.DIGEST)
         return receipt, calls, observed
 
     def test_subscription_happens_after_readiness_and_before_send(self):
@@ -709,7 +722,7 @@ def ledger_writable(project):
         return False
 
 
-def add_second_job(case, goal="second"):
+def add_second_job(case, goal="second", *, expiry=None):
     with guidance._history(case.project) as db:
         raw = db.execute(
             "SELECT request FROM supervised WHERE goal=?", (fixture.GOAL,)
@@ -723,6 +736,8 @@ def add_second_job(case, goal="second"):
     request2 = dict(request, goal_id=goal)
     state2 = deepcopy(state)
     state2["recovery"]["watch"] = guidance._hash(request2)
+    if expiry is not None:
+        state2["attempts"][-1]["send_expiry"] = expiry
     with guidance._history(case.project) as db:
         db.execute("INSERT INTO supervised VALUES (?,?)", (goal, json.dumps(request2)))
         db.execute(
@@ -1252,8 +1267,8 @@ class SweepFollow(unittest.TestCase):
                 watch_grant=lambda *args: fixture.DIGEST,
             )
         self.assertEqual(result, [{"goal_id": fixture.GOAL, "status": "accepted"}])
-        self.assertEqual(seen["until"], 1010.0)
-        self.assertEqual(current.call_count, 2)
+        self.assertEqual(seen["until"], 1004.0)
+        self.assertEqual(current.call_count, 1)
         self.assertGreaterEqual(seen["left"], 45.0)
         subscribe.assert_not_called()
         status.assert_not_called()
@@ -1378,8 +1393,99 @@ class SweepFollow(unittest.TestCase):
         )
         self.assertEqual(dispatch.call_count, 3)
         self.assertEqual(current.call_count, 5)
-        self.assertEqual(case.subscribe_calls, [(self.parent, case.worker)] * 2)
+        self.assertEqual(case.subscribe_calls, [])
         self.assertEqual(clock.value, 1010.0)
+
+    def test_full_four_second_slice_does_not_starve_next_job(self):
+        case = watched_case(self, self.parent)
+        add_second_job(case)
+        case.status_result["value"] = status_snapshot(
+            case.worker, status="running", minutes=1
+        )
+        clock = SimpleNamespace(value=1000.0)
+        calls = []
+
+        def slow_current(value, until=None):
+            calls.append(value)
+            clock.value += 2 if len(calls) <= 2 else 1
+            return value
+
+        with (
+            patch.object(
+                d.supervision, "time", SimpleNamespace(monotonic=lambda: clock.value)
+            ),
+            patch.object(follow, "current", side_effect=slow_current) as current,
+            patch.object(d, "_dispatch", return_value={"status": "accepted"}) as dispatch,
+        ):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(
+            result,
+            [
+                {"goal_id": fixture.GOAL, "status": "accepted"},
+                {"goal_id": "second", "status": "accepted"},
+            ],
+        )
+        self.assertEqual(dispatch.call_count, 2)
+        self.assertEqual(current.call_count, 4)
+        self.assertEqual(case.subscribe_calls, [(self.parent, case.worker)])
+        with guidance._history(case.project, wait=False) as db:
+            rows = db.execute("SELECT goal FROM lead_follow").fetchall()
+        self.assertEqual(rows, [("second",)])
+
+    def test_late_24h_withdrawal_survives_exhausted_follow_budget(self):
+        case = watched_case(self, self.parent)
+        now = datetime.now(timezone.utc)
+        stale = (now - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        goals = []
+        for index in range(2, 16):
+            goal = f"job-{index}"
+            add_second_job(case, goal, expiry=stale if index == 15 else None)
+            goals.append(goal)
+        clock = SimpleNamespace(value=1000.0)
+
+        def slow_current(value, until=None):
+            clock.value += 6
+            return value
+
+        with (
+            patch.object(
+                d.supervision, "time", SimpleNamespace(monotonic=lambda: clock.value)
+            ),
+            patch.object(follow, "current", side_effect=slow_current) as current,
+            patch.object(follow, "subscribe") as subscribe,
+            patch.object(follow, "worker_status") as status,
+            patch.object(follow, "notify") as notify,
+            patch.object(d, "_dispatch", return_value={"status": "accepted"}) as dispatch,
+        ):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *args: fixture.DIGEST,
+            )
+        self.assertEqual(len(result), 15)
+        self.assertEqual(
+            result[:-1],
+            [{"goal_id": goal, "status": "accepted"} for goal in [fixture.GOAL, *goals[:-1]]],
+        )
+        self.assertEqual(result[-1], {"goal_id": "job-15", "status": "expired"})
+        self.assertEqual(dispatch.call_count, 14)
+        self.assertEqual(current.call_count, 2)
+        subscribe.assert_not_called()
+        status.assert_not_called()
+        notify.assert_not_called()
+        with guidance._history(case.project, wait=False) as db:
+            remaining = [
+                row[0] for row in db.execute("SELECT goal FROM supervised ORDER BY goal").fetchall()
+            ]
+            self.assertEqual(len(remaining), 14)
+            self.assertNotIn("job-15", remaining)
+            self.assertEqual(db.execute("SELECT count(*) FROM dispatch").fetchone()[0], 15)
 
     def test_send_expiry_more_than_24_hours_old_withdraws_without_status(self):
         case = watched_case(self, self.parent)
@@ -1561,6 +1667,89 @@ class SweepNoParent(unittest.TestCase):
         self.assertEqual(case.current_calls, [])
         self.assertEqual(case.status_calls, [])
         self.assertEqual(case.notify_calls, [])
+
+
+@unittest.skipUnless(shutil.which("node"), "needs Node for the qualified client bridge")
+class EndToEndParent(unittest.TestCase):
+    parent = identity(40)
+
+    def test_new_lead_missing_runtime_session_and_waiting_subscribe_observes(self):
+        case = fixture.Dispatch()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.reject = False
+        config = case.root / "orchestration/tooling.yml"
+        config.write_text(config.read_text() + "  watch_bindings: [team/example/make]\n")
+        cli = native_handoff.fake_cli(self)
+        page = cli / "page.json"
+        agent = {
+            "id": self.parent,
+            "status": "idle",
+            "archivedAt": None,
+            "pendingPermissions": [],
+            "waitingOn": 0,
+            "workspaceId": "w",
+            "cwd": "/work",
+            "provider": "local",
+            "model": "a/b",
+        }
+        page.write_text(json.dumps({"agent": agent}))
+        clock = SimpleNamespace(value=1000.0)
+        waited = {"seconds": 0.0}
+        subscribed = []
+
+        def sleep(seconds):
+            waited["seconds"] += seconds
+            clock.value += seconds
+            current = json.loads(page.read_text())
+            if waited["seconds"] >= 2 and "persistence" not in current["agent"]:
+                current["agent"]["persistence"] = {"sessionId": "parent-session"}
+                page.write_text(json.dumps(current))
+
+        def subscribe(lead, worker, until=None):
+            subscribed.append((lead, worker))
+            current = json.loads(page.read_text())
+            current["agent"]["waitingOn"] = 1
+            page.write_text(json.dumps(current))
+            return True
+
+        with (
+            patch.dict(os.environ, PASEO_AGENT_ID=self.parent),
+            patch.object(follow, "subscribe", side_effect=subscribe),
+            patch.object(d.time, "monotonic", side_effect=lambda: clock.value),
+            patch.object(d.time, "sleep", side_effect=sleep),
+            patch.object(d.continuation, "snapshot", lambda *_: ("checkout", d._sha(""))),
+            patch.object(
+                d.continuation, "session", lambda *args: (d._sha("session"), 2)
+            ),
+            patch.object(d.reply, "wait", lambda *args, **kwargs: None),
+        ):
+            receipt = case.deliver(
+                supervise=True,
+                require_watch=True,
+                watch_grant=lambda *_: fixture.DIGEST,
+            )
+        self.assertEqual(receipt["status"], "accepted")
+        self.assertIs(receipt["lead_subscribed"], True)
+        self.assertEqual(case.sends, [fixture.PROMPT])
+        self.assertEqual(len(case.agents), 1)
+        worker = case.agents[-1]["info"]["Id"]
+        self.assertEqual(subscribed, [(self.parent, worker)])
+        self.assertEqual(json.loads(page.read_text())["agent"]["waitingOn"], 1)
+        self.assertGreaterEqual(waited["seconds"], 2)
+        project = d.guidance._config(case.root)[0]
+        with patch.object(follow, "current", return_value=None):
+            result = d.supervision.sweep(
+                case.root,
+                lambda *args: None,
+                lambda: None,
+                watch_grant=lambda *_: fixture.DIGEST,
+            )
+        self.assertEqual(result[0]["goal_id"], fixture.GOAL)
+        self.assertNotEqual(result[0]["status"], "held")
+        self.assertEqual(case.sends, [fixture.PROMPT])
+        self.assertEqual(len(case.agents), 1)
+        self.assertEqual(d._read_state(project, fixture.GOAL)["phase"], "accepted")
 
 
 if __name__ == "__main__":

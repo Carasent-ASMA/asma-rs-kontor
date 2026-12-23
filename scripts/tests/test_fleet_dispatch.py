@@ -827,6 +827,91 @@ class Dispatch(unittest.TestCase):
         self.assertNotIn("watch_intent", receipt)
         self.assertEqual((len(self.agents), self.sends), (1, [PROMPT]))
 
+    def test_paseo_agent_new_work_requires_supervised_verified_parent(self):
+        project = d.guidance._config(self.root)[0]
+        tooling = self.root / "orchestration/tooling.yml"
+        base = tooling.read_text()
+        watched = base + "  watch_bindings: [team/example/make]\n"
+        self.addCleanup(tooling.write_text, base)
+        cases = [
+            (
+                "no-supervise",
+                watched,
+                dict(supervise=False, watch_grant=lambda *_: DIGEST),
+                None,
+                "--no-supervise",
+            ),
+            (
+                "binding",
+                base,
+                dict(supervise=True, watch_grant=lambda *_: DIGEST),
+                None,
+                "not enabled for watcher enrollment",
+            ),
+            (
+                "grant",
+                watched,
+                dict(supervise=True, watch_grant=lambda *_: None),
+                None,
+                "Missing watcher grant",
+            ),
+            (
+                "parent",
+                watched,
+                dict(supervise=True, watch_grant=lambda *_: DIGEST),
+                ValueError("parent session not ready"),
+                "parent Paseo agent",
+            ),
+        ]
+        for name, config, kwargs, failure, pattern in cases:
+            with self.subTest(reason=name):
+                tooling.write_text(config)
+                self.agents.clear()
+                self.sends.clear()
+                self.reject = False
+                state_root = self.root / ("refusal-" + name)
+                if failure is None:
+                    parent = patch.object(
+                        d.supervision,
+                        "parent_identity",
+                        side_effect=AssertionError("parent must not be checked"),
+                    )
+                else:
+                    parent = patch.object(
+                        d.supervision, "parent_identity", side_effect=failure
+                    )
+                now = [1000.0]
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "PASEO_AGENT_ID": "parent",
+                            "XDG_STATE_HOME": str(state_root),
+                        },
+                    ),
+                    parent,
+                ):
+                    if name == "parent":
+                        with (
+                            patch.object(d.time, "monotonic", lambda: now[0]),
+                            patch.object(
+                                d.time,
+                                "sleep",
+                                lambda seconds: now.__setitem__(0, now[0] + seconds),
+                            ),
+                            self.assertRaises(d.DispatchError) as caught,
+                        ):
+                            self.deliver(**kwargs)
+                        self.assertEqual(now[0], 1010.0)
+                    else:
+                        with self.assertRaises(d.DispatchError) as caught:
+                            self.deliver(**kwargs)
+                    self.assertIn(pattern, str(caught.exception))
+                    self.assertIn("nothing was started", str(caught.exception))
+                    self.assertEqual(self.agents, [])
+                    self.assertEqual(self.sends, [])
+                    self.assertFalse(d._has_reservation(project, GOAL))
+
     def test_supervision_without_a_grant_keeps_foreground_delivery(self):
         self.reject = False
         tooling = self.root / "orchestration/tooling.yml"
@@ -1963,14 +2048,23 @@ with supervision.owner(sys.argv[2],sys.argv[3]) as held:
         self.assertNotIn("PASEO_AGENT_ID", os.environ)
         self.assertEqual(self.calls.count("switch"), 1)
 
-    def test_unproven_parent_keeps_foreground_but_no_delegation(self):
+    def test_unproven_parent_refuses_new_agent_dispatch(self):
+        now = [1000.0]
         with (
             patch.dict(os.environ, PASEO_AGENT_ID="parent"),
             patch.object(d.supervision, "parent_identity", side_effect=ValueError("unavailable")),
+            patch.object(d.time, "monotonic", lambda: now[0]),
+            patch.object(
+                d.time,
+                "sleep",
+                lambda seconds: now.__setitem__(0, now[0] + seconds),
+            ),
+            self.assertRaisesRegex(d.DispatchError, "nothing was started"),
         ):
             self.start()
-        self.assertEqual(self.scan(), [])
-        self.assertNotIn("watch", d._read_state(self.project, GOAL)["recovery"])
+        self.assertEqual(now[0], 1010.0)
+        self.assertEqual(self.agents, [])
+        self.assertEqual(self.sends, [])
 
     def test_delayed_destination_proof_is_observed_by_live_owner(self):
         self.start()

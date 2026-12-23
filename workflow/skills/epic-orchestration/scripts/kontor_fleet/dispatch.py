@@ -27,6 +27,8 @@ from . import continuation, direct, follow, guidance, notice, reply, supervision
 _POOL_PROVIDERS = frozenset({"codex", "claude"})
 _SWITCH_REASONS = {"capacity", "handoff", "pool_exhausted"}
 _SWITCH_READBACK_SECONDS = 15
+_PARENT_IDENTITY_SECONDS = 10.0
+_PARENT_IDENTITY_INTERVAL = 0.5
 
 
 class DispatchError(ValueError):
@@ -36,6 +38,18 @@ class DispatchError(ValueError):
 def require(ok: object, reason: str) -> None:
     if not ok:
         raise DispatchError(reason)
+
+
+def _parent_proof(parent: str) -> str:
+    deadline = time.monotonic() + _PARENT_IDENTITY_SECONDS
+    while True:
+        try:
+            return supervision.parent_identity(parent)
+        except (ValueError, OSError):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(_PARENT_IDENTITY_INTERVAL, remaining))
 
 
 def _paseo(*args: str) -> object:
@@ -143,6 +157,19 @@ def _deadline(place: dict) -> None:
         tzinfo=timezone.utc
     )
     require(datetime.now(timezone.utc) < expiry, "Placement window expired.")
+
+
+def _has_reservation(project: str, goal: str) -> bool:
+    try:
+        path = guidance._state_file(project, create=False)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as db:
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch'"
+            ).fetchone():
+                return False
+            return db.execute("SELECT 1 FROM dispatch WHERE goal=?", (goal,)).fetchone() is not None
+    except (OSError, sqlite3.Error):
+        return False
 
 
 def _read_state(project: str, goal: str, observe: bool = False) -> dict:
@@ -1571,16 +1598,33 @@ def dispatch(
     args = (path, host, binding, assignment, placement, unavailable, excluded, check_handoff)
     if observe:
         return _dispatch(*args, lease=None)
-    require(not require_watch or supervise, "Watcher enrollment requires supervision.")
+    require(
+        not require_watch or supervise,
+        "Watcher enrollment requires supervision; nothing was started.",
+    )
     fields = guidance._fields(assignment, guidance._ASSIGNMENT)
     project = guidance._config(path)[0]
     goal = fields["goal_id"]
     lease = (project, goal)
     with supervision.owner(project, goal) as acquired:
         require(acquired, "This assignment already has a supervisor.")
+        parent = os.environ.get("PASEO_AGENT_ID")
+        agent_new = bool(
+            parent and bind_review is None and not _has_reservation(project, goal)
+        )
         if not supervise or binding not in _policy(path, binding, fields["role"]).get(
             "watch_bindings", []
         ):
+            if agent_new:
+                if not supervise:
+                    raise DispatchError(
+                        "A Paseo agent must dispatch with supervision "
+                        "(--no-supervise is not allowed); nothing was started."
+                    )
+                raise DispatchError(
+                    "Binding is not enabled for watcher enrollment; a Paseo agent "
+                    "cannot dispatch unsupervised and nothing was started."
+                )
             require(not require_watch, "Binding is not enabled for watcher enrollment.")
             return _dispatch(*args, lease=lease, supervise=supervise)
 
@@ -1595,11 +1639,20 @@ def dispatch(
             unavailable=list(unavailable),
             excluded=list(excluded),
         )
-        # A foreground owner can work without delegating its authority. A parent
-        # that cannot be positively identified never enrolls a child.
-        parent = os.environ.get("PASEO_AGENT_ID")
         grant = registration(path, binding)
-        if grant:
+        if agent_new:
+            if not grant:
+                raise DispatchError(
+                    "Missing watcher grant for supervised dispatch; nothing was started."
+                )
+            try:
+                parent_proof = _parent_proof(parent)
+            except (ValueError, OSError):
+                raise DispatchError(
+                    "Cannot verify the parent Paseo agent; nothing was started."
+                ) from None
+            request.update(grant=grant, parent=parent, parent_proof=parent_proof)
+        elif grant:
             request["grant"] = grant
             if parent:
                 try:

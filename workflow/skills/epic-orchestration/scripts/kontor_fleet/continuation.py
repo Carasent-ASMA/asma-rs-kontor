@@ -709,12 +709,14 @@ try {
   if (operation?.step==="parent") {
     // Validate the parent without entering its session or reading its messages.
     const parent = (await client.fetchAgent({agentId:id,timeout:5000}))?.agent;
-    const sid = parent?.runtimeInfo?.sessionId;
+    const sid = parent?.persistence?.sessionId;
+    const runtimeSid = parent?.runtimeInfo?.sessionId;
     const now = await readDaemonInstance(home);
     if (!now || !isSameDaemonInstance(instance,now) || parent?.id!==id ||
         parent.archivedAt || !["idle","running"].includes(parent.status) ||
-        parent.pendingPermissions?.length!==0 || parent.waitingOn!==0 ||
-        !sid || sid!==parent.persistence?.sessionId ||
+        parent.pendingPermissions?.length!==0 ||
+        typeof sid!=="string" || !sid.trim() ||
+        (runtimeSid!=null && runtimeSid!==sid) ||
         !parent.workspaceId || !parent.cwd || !parent.provider || !parent.model) throw Error();
     console.log(JSON.stringify({parent:hash(JSON.stringify(
       [instance.serverId,id,sid,parent.workspaceId,parent.cwd,parent.provider,parent.model]
