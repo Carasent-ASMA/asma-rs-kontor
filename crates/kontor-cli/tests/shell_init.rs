@@ -501,8 +501,14 @@ fn write_init(shell: &str, folder: &Path, root: &Path) -> PathBuf {
     path
 }
 
+fn shell_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env("TERM", "dumb");
+    cmd
+}
+
 fn run_shell(shell: &Path, script: &str, interactive: bool) -> Output {
-    let mut command = Command::new(shell);
+    let mut command = shell_command(shell);
     let is_zsh = shell.file_name().and_then(|name| name.to_str()) == Some("zsh");
     match (is_zsh, interactive) {
         (true, false) => command.args(["-f", "-c", script]),
@@ -522,7 +528,7 @@ fn run_interactive(shell: &Path, script: &str) -> Output {
 }
 
 fn run_zsh_with_home(zsh: &Path, script: &str, home: &Path) -> Output {
-    Command::new(zsh)
+    shell_command(zsh)
         .args(["-f", "-c", script])
         .env("HOME", home)
         .env_remove("ZDOTDIR")
@@ -873,7 +879,7 @@ fn real_shells_keep_real_program_named_like_alias_in_scripts_and_c() {
         let script_path = temp.path().join("probe.zsh");
         fs::write(&script_path, "demo --version\n").unwrap();
         let zsh_command = |interactive: bool| {
-            let mut cmd = Command::new(&zsh);
+            let mut cmd = shell_command(&zsh);
             cmd.arg("-d");
             if interactive {
                 cmd.arg("-i");
@@ -948,7 +954,7 @@ fn real_shells_keep_real_program_named_like_alias_in_scripts_and_c() {
         let script_path = temp.path().join("probe.fish");
         fs::write(&script_path, "demo --version\n").unwrap();
         let fish_command = || {
-            let mut cmd = Command::new(&fish);
+            let mut cmd = shell_command(&fish);
             cmd.env("HOME", &home)
                 .env("XDG_CONFIG_HOME", &xdg)
                 .env("PATH", &path)
@@ -1032,7 +1038,7 @@ fn real_shells_complete_temporary_folders_through_kontor_and_alias() {
             dump.display(),
             init.display()
         );
-        let output = Command::new(&zsh)
+        let output = shell_command(&zsh)
             .args(["-f", "-i", "-c", &script])
             .current_dir(&work)
             .env("HOME", &home)
@@ -1074,7 +1080,7 @@ fn real_shells_complete_temporary_folders_through_kontor_and_alias() {
             "source '{}'; echo ===KONTOR===; complete -C 'kontor shell-init --config-dir some'; echo ===ALIAS===; complete -C 'demo shell-init --config-dir some'; echo ===STATE===; complete -C 'kontor --state-root some'; echo ===ALIAS_STATE===; complete -C 'demo --state-root some'",
             init.display()
         );
-        let output = Command::new(&fish)
+        let output = shell_command(&fish)
             .args(["--no-config", "-i", "-c", &script])
             .current_dir(&work)
             .env("HOME", &home)
@@ -1141,7 +1147,7 @@ fn alias_forwards_arguments_and_returns_program_exit_code_in_real_shells() {
                 init.display()
             )
         };
-        let mut cmd = Command::new(&executable);
+        let mut cmd = shell_command(&executable);
         if shell == "zsh" {
             cmd.args(["-f", "-i", "-c", &script]);
         } else {
