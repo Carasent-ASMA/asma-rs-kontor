@@ -586,6 +586,68 @@ describe("SessionDirectory", () => {
     expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "live"]);
     await directory.dispose();
   });
+
+  it("restores a complete archived cache without walking again after narrowing", async () => {
+    const archivedAt = "2026-10-18T11:00:00.000Z";
+    const fake = fakeDirectory([[entry("live"), entry("archived", { archivedAt }), entry("removed-archived", { archivedAt })]]);
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: true, onChange: (state) => { latest = state; } });
+    await directory.start();
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "live", "removed-archived"]);
+    const calls = fake.listCalls.length;
+
+    await directory.setIncludeArchived(false);
+    expect(latest).toMatchObject({ includeArchived: false, status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(latest.entries.map((row) => row.id)).toEqual(["live"]);
+    expect(fake.listCalls).toHaveLength(calls);
+
+    // Live updates keep the hidden archive rows current without re-walking or leaking them into the ordinary scope.
+    fake.emitUpdate({ kind: "upsert", agent: { ...entry("archived", { title: "Renamed archive", archivedAt }).agent } });
+    fake.emitUpdate({ kind: "upsert", agent: { ...entry("late-archived", { archivedAt }).agent } });
+    fake.emitUpdate({ kind: "remove", agentId: "removed-archived" });
+    expect(latest.entries.map((row) => row.id)).toEqual(["live"]);
+    expect(fake.listCalls).toHaveLength(calls);
+
+    await directory.setIncludeArchived(true);
+    expect(latest).toMatchObject({ includeArchived: true, status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "late-archived", "live"]);
+    expect(latest.entries.find((row) => row.id === "archived")?.title).toBe("Renamed archive");
+    expect(fake.listCalls).toHaveLength(calls);
+    await directory.dispose();
+  });
+
+  it("widens calmly while a first walk is still loading instead of reporting stale", async () => {
+    const archivedAt = "2026-10-18T11:00:00.000Z";
+    const fake = fakeDirectory([[entry("first")], [entry("archived", { archivedAt })]]);
+    const originalList = fake.client.agents.list as (options?: PaseoAgentListOptions) => Promise<PaseoAgentListResult>;
+    let walkPages = 0;
+    let markSecondStarted!: () => void;
+    const secondStarted = new Promise<void>((resolve) => { markSecondStarted = resolve; });
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
+    fake.client.agents.list = (async (options: PaseoAgentListOptions = {}) => {
+      if (!options.subscribe && ++walkPages === 3) {
+        markSecondStarted();
+        await secondGate;
+      }
+      return originalList(options);
+    }) as typeof fake.client.agents.list;
+    const states: DirectoryState[] = [];
+    let latest = emptyDirectoryState();
+    const directory = new SessionDirectory({ client: () => fake.client, includeArchived: false, onChange: (state) => { latest = state; states.push(state); } });
+    const starting = directory.start();
+    await secondStarted;
+    expect(latest).toMatchObject({ status: "loading", entries: [{ id: "first" }] });
+    const from = states.length;
+    const widening = directory.setIncludeArchived(true);
+    expect(states.slice(from).some((state) => state.status === "stale")).toBe(false);
+    expect(states.slice(from).some((state) => state.status === "loading" && state.staleReason === null)).toBe(true);
+    releaseSecond();
+    await Promise.all([starting, widening]);
+    expect(latest).toMatchObject({ includeArchived: true, status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(latest.entries.map((row) => row.id).sort()).toEqual(["archived", "first"]);
+    await directory.dispose();
+  });
   it("keeps prompt and current-turn times separate from metadata updates, and keeps a turn without a start time", () => {
     const seed = entry("times", { status: "running" });
     const prompt = "2026-10-18T08:00:00.000Z";

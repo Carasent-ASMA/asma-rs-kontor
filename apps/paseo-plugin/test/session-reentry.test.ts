@@ -456,6 +456,23 @@ describe("returning to Kontor reuses the host's live session directory", () => {
     expect(host.released).toBe(0);
   });
 
+  it("re-widens from the retained archived rows without another walk or subscription", async () => {
+    const host = fakeHost("host-a", [agent("live"), agent("archived", "2026-10-21T00:00:00.000Z")]);
+    kontor("host-a", "online", true); await settle();
+    expect(kontor("host-a", "online", true).state.entries.map((entry) => entry.id).sort()).toEqual(["archived", "live"]);
+    const calls = host.calls.length;
+    kontor("host-a", "online", false); await settle();
+    expect(kontor("host-a", "online", false).state).toMatchObject({ includeArchived: false, status: "ready", live: true, inventoryComplete: true });
+    expect(host.calls).toHaveLength(calls);
+    host.observers.at(-1)!.update({ type: "agent_update", payload: { kind: "upsert", ...agent("archived", "2026-10-21T00:00:00.000Z", "Renamed archive") } as PaseoAgentUpdate });
+    kontor("host-a", "online", true); await settle();
+    const widened = kontor("host-a", "online", true);
+    expect(widened.state).toMatchObject({ includeArchived: true, status: "ready", live: true, inventoryComplete: true, staleReason: null });
+    expect(widened.state.entries.map((entry) => entry.id).sort()).toEqual(["archived", "live"]);
+    expect(widened.state.entries.find((entry) => entry.id === "archived")?.title).toBe("Renamed archive");
+    expect(host.calls).toHaveLength(calls);
+  });
+
   it("lets the composer popover read the shared directory without changing the screen's Archived rows", async () => {
     const host = fakeHost("host-a", [agent("live"), agent("archived", "2026-10-21T00:00:00.000Z")]);
     kontor("host-a", "online", true); await settle();
