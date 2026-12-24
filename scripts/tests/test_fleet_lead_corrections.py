@@ -14,9 +14,11 @@ import unittest
 import uuid
 from contextlib import closing
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+
+import yaml
 
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts")
@@ -26,6 +28,7 @@ from kontor_fleet import dispatch as d, watcher  # noqa: E402
 
 BINDING_BUILD = "team/example/make"
 BINDING_CHECK = "team/example/check"
+BINDING_CHAIN = "team/example/chain"
 LEAD = "11111111-1111-4111-8111-111111111111"
 LEAD_OTHER = "22222222-2222-4222-8222-222222222222"
 GRANT = "synthetic-watch-grant"
@@ -39,22 +42,27 @@ PROBE_SUFFIX = (
     "\nPlacement check only. No tools or task effects. Reply READY and end this turn."
 )
 
-POLICY = """schema_version: 2
+POLICY = f"""schema_version: 2
 domains:
-  red_domain: {provider: codex, accounts: [acct-red, acct-red2]}
-  green_domain: {provider: opencode, accounts: [acct-green]}
+  red_domain: {{provider: codex, accounts: [acct-red, acct-red2]}}
+  green_domain: {{provider: opencode, accounts: [acct-green]}}
+  blue_domain: {{provider: claude, accounts: [acct-blue]}}
 models:
-  build-model: {domain: red_domain, id: model-r, vendor: red, efforts: [high]}
-  check-model: {domain: green_domain, id: model-g, vendor: green, efforts: [high]}
+  build-model: {{domain: red_domain, id: model-r, vendor: red, efforts: [high]}}
+  check-model: {{domain: green_domain, id: deepseek/deepseek-flash, vendor: green, efforts: [high]}}
+  claude-model: {{domain: blue_domain, id: model-c, vendor: claude, efforts: [high]}}
 chains:
   build: [[build-model@high]]
   check: [[check-model@high], [build-model@high]]
+  chain-claude: [[claude-model@high], [check-model@high], [build-model@high]]
+  chain-opencode: [[check-model@high], [claude-model@high], [build-model@high]]
 bindings:
-  team/example/make: build
-  team/example/check: check
+  {BINDING_BUILD}: build
+  {BINDING_CHECK}: check
+  {BINDING_CHAIN}: chain-claude
 rules:
   independent_of:
-    team/example/check: team/example/make
+    {BINDING_CHECK}: {BINDING_BUILD}
 """
 HOST = """schema_version: 1
 provider_accounts:
@@ -71,17 +79,26 @@ provider_accounts:
   acct-green:
     provider: opencode
     native_alias: opencode
-    serves: {check-model: model-g}
+    serves: {check-model: deepseek/deepseek-flash}
+    efforts: [high]
+  acct-blue:
+    provider: claude
+    native_alias: claude
+    serves: {claude-model: model-c}
     efforts: [high]
 routes:
   red_domain: [acct-red, acct-red2]
   green_domain: [acct-green]
+  blue_domain: [acct-blue]
 """
-TOOLING = f"""direct_delivery:
-  roles: {{{BINDING_BUILD}: DEV, {BINDING_CHECK}: QA}}
-  modes: {{claude: auto-review, codex: auto-review, opencode: build}}
-  watch_bindings: [{BINDING_BUILD}, {BINDING_CHECK}]
+TOOLING = """direct_delivery:
+  recovery_scope: fleet
+  slot_roles: {make: DEV, check: QA, chain: DEV}
+  modes: {claude: auto-review, codex: auto-review, opencode: build}
 """
+LIMIT_TEXT = "You've hit your usage limit"
+LIMIT_ROW = "[System Error] " + LIMIT_TEXT + "\n\ncode: rate_limit"
+LIMIT_EXPIRY = "2099-12-31T23:59:59.000Z"
 SELECTOR = """schema_version: 1
 fleet: orchestration/fleet.yml
 project: {key: SYN, fleet: orchestration/fleet.yml, resource_roots: {a: example/a}}
@@ -108,8 +125,12 @@ export function createHostClient(){
     return {agent:(doc.agents && id && doc.agents[id]) || doc.agent};
   },
   listAgentQueue:async()=>({held:false,items:[]}),
-  listPlugins:async()=>[],
-  invokePluginRpc:async()=>{ throw Error("Unexpected plugin read"); },
+  listPlugins:async()=>load().plugins??[],
+  invokePluginRpc:async(id,method,input)=>{
+    const doc=load();
+    if(id!=="zerosub" || method!=="zerosub.state" || JSON.stringify(input)!=="{}") throw Error();
+    return doc.pool;
+  },
   sendAgentMessage:async(id,text,options)=>{
     fs.appendFileSync("requests",JSON.stringify({id,text,options})+"\n");
     const doc=load();
@@ -118,10 +139,54 @@ export function createHostClient(){
          !text.startsWith("Continue unfinished work on the original task")))
       throw Error("lost acknowledgement");
     return {deliveryStatus:"queued",messageId:options.messageId,activeTurnBehavior:"queue"};
+  },
+  switchAgentProvider:async(id,options)=>{
+    const raw=fs.existsSync("handoff-calls.json") ?
+      JSON.parse(fs.readFileSync("handoff-calls.json","utf8")).result : null;
+    const blocks=raw?.attachment ? [raw.attachment.text,options.text] : [options.text];
+    fs.appendFileSync("switch-requests",JSON.stringify({
+      id,options,summary:raw?.summary??null,blocks
+    })+"\n");
+    return {ok:true};
   }
  };
 }
 """
+CLAUDE_SDK = r"""
+import fs from "node:fs";
+const data=()=>JSON.parse(fs.readFileSync("observed.json","utf8"));
+export const getSessionInfo=async()=>({sessionId:data().sid,cwd:data().cwd});
+export const getSessionMessages=async()=>[
+  {type:"user",session_id:data().sid,uuid:"native-message",
+   message:{role:"user",content:data().blocks.map(text=>({type:"text",text}))}},
+  {type:"assistant",session_id:data().sid,
+   message:{role:"assistant",model:data().model,content:[{type:"text",text:"Moved."}]}}
+];
+"""
+OPENCODE_TOOL = r"""
+import json, sys
+from pathlib import Path
+if sys.argv[1:] == ["api", "server.info"]:
+    print(json.dumps({"version": "2.0.0"}))
+else:
+    data = json.loads(Path("observed.json").read_text())
+    sid = data["sid"]
+    if sys.argv[1:] == ["api", "session.get", "--param", "sessionID=" + sid]:
+        print(json.dumps(data["info"]))
+    elif sys.argv[1:] == ["api", "GET", "/api/session/" + sid + "/message?limit=16&order=asc"]:
+        print(json.dumps(data["page"]))
+    else:
+        sys.exit(1)
+"""
+FORMATTER_PATH = (
+    os.environ.get("PASEO_HANDOFF_FORMATTER")
+    or str(
+        Path.home()
+        / ".local/share/paseo/qualified-runtime/current/source/packages/server"
+        / "dist/server/server/agent/provider-switch/handoff-context.js"
+    )
+)
+HAS_FORMATTER = Path(FORMATTER_PATH).is_file()
 
 
 def sha(text: str) -> str:
@@ -143,6 +208,10 @@ class World:
             LEAD_OTHER: self.parent(LEAD_OTHER, "other-lead-session"),
         }
         self.processed = 0
+        self.switch_processed = 0
+        self.switch_calls: list[dict] = []
+        self.plugins: list[dict] = []
+        self.pool: dict | None = None
         self.account_override = None
         self.route_force = None
         self.answer_ready = True
@@ -151,6 +220,7 @@ class World:
         self.lose_ack = False
         self.lose_ready_ack = False
         self.lose_order_ack = False
+        self.overflow_after_ready = 0
         self.real_run = subprocess.run
         self.write()
 
@@ -214,13 +284,22 @@ class World:
             messages=[],
             current_turn=None,
             pending_ready_turn=None,
+            active_segment_start=0,
         )
         if parent:
             agent["labels"]["paseo.parent-agent-id"] = parent
         self.agents[identity] = agent
         return agent
 
-    def add_entry(self, agent: dict, item: dict, turn: str | None, *, metrics=False) -> None:
+    def add_entry(
+        self,
+        agent: dict,
+        item: dict,
+        turn: str | None,
+        *,
+        metrics=False,
+        timestamp: str | None = None,
+    ) -> None:
         entries = agent["entries"]
         seq = entries[-1]["seqEnd"] + 1 if entries else 1
         entry = dict(
@@ -228,7 +307,7 @@ class World:
             seqStart=seq,
             seqEnd=seq,
             provider=agent["provider"],
-            timestamp=f"2026-01-01T00:00:{seq % 60:02d}.000Z",
+            timestamp=timestamp or f"2026-01-01T00:00:{seq % 60:02d}.000Z",
             turnId=turn,
             sourceSeqRanges=[dict(startSeq=seq, endSeq=seq)],
         )
@@ -275,8 +354,8 @@ class World:
             updatedAt=agent["updatedAt"],
         )
 
-    def page(self, agent: dict) -> dict:
-        entries = deepcopy(agent["entries"])
+    def page(self, agent: dict, limit: int = 1000) -> dict:
+        entries = deepcopy(agent["entries"][-limit:])
         window = dict(
             minSeq=entries[0]["seqStart"] if entries else 0,
             maxSeq=entries[-1]["seqEnd"] if entries else 0,
@@ -286,7 +365,7 @@ class World:
             agentId=agent["id"],
             agent=deepcopy(self.agent_obj(agent)),
             epoch="epoch",
-            activeSegmentStartSeq=0,
+            activeSegmentStartSeq=agent.get("active_segment_start", 0),
             entries=entries,
             projection="projected",
             direction="tail",
@@ -295,7 +374,7 @@ class World:
             reset=False,
             gap=False,
             staleCursor=False,
-            hasOlder=False,
+            hasOlder=len(agent["entries"]) > limit,
             hasNewer=False,
             window=window,
         )
@@ -314,6 +393,8 @@ class World:
             "agents": agents,
             "pages": pages,
             "queue": [],
+            "plugins": deepcopy(self.plugins),
+            "pool": deepcopy(self.pool),
             "loseAck": self.lose_ack,
             "loseReadyAck": self.lose_ready_ack,
             "loseOrderAck": self.lose_order_ack,
@@ -392,13 +473,18 @@ class World:
                 return done([
                     dict(provider="codex", status="available", enabled="Enabled"),
                     dict(provider="opencode", status="available", enabled="Enabled"),
+                    dict(provider="claude", status="available", enabled="Enabled"),
                 ])
             if args[1] == "models":
                 alias = args[2]
                 if alias == "codex":
                     return done([dict(id="model-r", thinkingOptionIds=["high"])])
                 if alias == "opencode":
-                    return done([dict(id="model-g", thinkingOptionIds=["high"])])
+                    return done([
+                        dict(id="deepseek/deepseek-flash", thinkingOptionIds=["high"])
+                    ])
+                if alias == "claude":
+                    return done([dict(id="model-c", thinkingOptionIds=["high"])])
                 return done([])
         if args[0] == "ls":
             self.process_requests()
@@ -424,10 +510,15 @@ class World:
             agent = self.agents.get(args[1])
             if agent is None:
                 return done({"status": 404}, 1)
+            tail = 1000
+            if "--tail" in args:
+                tail = int(args[args.index("--tail") + 1])
             return done(
                 dict(
                     agentId=agent["id"],
-                    items=[deepcopy(entry["item"]) for entry in agent["entries"]],
+                    items=[
+                        deepcopy(entry["item"]) for entry in agent["entries"][-tail:]
+                    ],
                 )
             )
         if args[0] == "wait":
@@ -536,22 +627,44 @@ class World:
         if self.route_force is not None:
             rung = dict(self.route_force)
         else:
-            choices = (
-                [self.account_override] if self.account_override else
-                ["acct-red", "acct-red2"]
-                if binding == BINDING_BUILD
-                else ["acct-green", "acct-red"]
-            )
-            pick = None
-            for account in choices:
-                pick = next((o for o in observations if o["account"] == account), None)
-                if pick is not None:
+            policy = yaml.safe_load(payload["policy_yaml"])
+            unavailable = set(json.loads(options["--unavailable-accounts"]))
+            excluded = set(json.loads(options["--excluded-vendors"]))
+            by_key = {
+                (o["account"], o["model"], o.get("effort")): o for o in observations
+            }
+            rung = None
+            chain = policy["bindings"][binding]
+            for step in policy["chains"][chain]:
+                for entry in step:
+                    model_name, _, effort = entry.partition("@")
+                    model = policy["models"][model_name]
+                    if model["vendor"] in excluded:
+                        continue
+                    domain = policy["domains"][model["domain"]]
+                    if domain.get("provider") in policy.get("unavailable", {}).get(
+                        "domains", []
+                    ):
+                        continue
+                    for account in domain["accounts"]:
+                        if account in unavailable:
+                            continue
+                        if self.account_override and account != self.account_override:
+                            continue
+                        pick = by_key.get(
+                            (account, model["id"], effort or None)
+                        )
+                        if pick is not None:
+                            rung = {"provider": pick["account"], "model": pick["model"]}
+                            if pick.get("effort") is not None:
+                                rung["effort"] = pick["effort"]
+                            break
+                    if rung is not None:
+                        break
+                if rung is not None:
                     break
-            if pick is None:
+            if rung is None:
                 return done({"status": 409})
-            rung = {"provider": pick["account"], "model": pick["model"]}
-            if pick.get("effort") is not None:
-                rung["effort"] = pick["effort"]
         observed = observations[0]["observed_at"] if observations else health["as_of"]
         end = datetime.strptime(observed, "%Y-%m-%dT%H:%M:%SZ") + timedelta(
             seconds=health["max_age_seconds"]
@@ -574,13 +687,19 @@ class World:
 
     def process_requests(self) -> None:
         path = self.cli / "requests"
-        if not path.exists():
-            return
-        lines = path.read_text().splitlines()
-        while self.processed < len(lines):
-            request = json.loads(lines[self.processed])
-            self.processed += 1
-            self.react(request)
+        if path.exists():
+            lines = path.read_text().splitlines()
+            while self.processed < len(lines):
+                request = json.loads(lines[self.processed])
+                self.processed += 1
+                self.react(request)
+        switches = self.cli / "switch-requests"
+        if switches.exists():
+            lines = switches.read_text().splitlines()
+            while self.switch_processed < len(lines):
+                request = json.loads(lines[self.switch_processed])
+                self.switch_processed += 1
+                self.react_switch(request)
         self.write()
 
     def react(self, request: dict) -> None:
@@ -607,6 +726,13 @@ class World:
                 agent["pending_ready_turn"] = turn
                 return
             self.add_entry(agent, dict(type="assistant_message", text="READY"), turn)
+            if self.overflow_after_ready:
+                for _ in range(self.overflow_after_ready):
+                    self.add_entry(
+                        agent,
+                        dict(type="assistant_message", text="Filler row"),
+                        None,
+                    )
             agent["status"] = "idle"
             agent["attentionReason"] = None
             agent["archivedAt"] = None
@@ -632,6 +758,237 @@ class World:
                 agent["lastError"] = None
             else:
                 agent["status"] = "running"
+
+    def react_switch(self, request: dict) -> None:
+        agent = self.agents.get(request["id"])
+        if agent is None:
+            return
+        options = request["options"]
+        old_provider, old_model = agent["provider"], agent["model"]
+        old_session = agent["runtimeInfo"]["sessionId"]
+        provider = options["provider"]
+        model = options["model"]
+        sid = (
+            "ses_" + uuid.uuid4().hex[:24]
+            if provider == "opencode"
+            else str(uuid.uuid4())
+        )
+        blocks = request["blocks"]
+        if provider == "opencode":
+            provider_id, _, model_id = model.partition("/")
+            ref = {
+                "providerID": provider_id,
+                "id": model_id,
+                "variant": options.get("thinkingOptionId"),
+            }
+            self.write_observed(
+                dict(
+                    sid=sid,
+                    info=dict(
+                        id=sid,
+                        location=dict(directory=str(self.cwd)),
+                        time=dict(created=1),
+                        model=ref,
+                    ),
+                    page=dict(
+                        data=[
+                            dict(type="user", id="first", text="\n".join(blocks)),
+                            dict(
+                                type="assistant",
+                                id="second",
+                                model=ref,
+                                content=[dict(type="text", text="Moved.")],
+                            ),
+                        ],
+                        cursor=dict(previous=None),
+                    ),
+                )
+            )
+        elif provider == "claude":
+            self.write_observed(
+                dict(
+                    sid=sid,
+                    cwd=str(self.cwd),
+                    model=model,
+                    blocks=blocks,
+                )
+            )
+        else:
+            raise AssertionError(f"Unsupported synthetic switch target: {provider}")
+        agent.update(
+            provider=provider,
+            model=model,
+            mode=options["modeId"],
+            effort=options.get("thinkingOptionId"),
+            status="idle",
+            lastError=None,
+            activeTurn=None,
+            nextTurnPending=False,
+        )
+        agent["runtimeInfo"].update(
+            provider=provider, model=model, sessionId=sid
+        )
+        agent["persistence"].update(provider=provider, sessionId=sid)
+        timestamp = f"2026-01-01T00:00:{len(agent['entries']) % 60:02d}.000Z"
+        self.add_entry(
+            agent,
+            dict(
+                type="provider_switch",
+                fromProvider=old_provider,
+                fromModel=old_model,
+                toProvider=provider,
+                toModel=model,
+                fromSessionId=old_session,
+                toSessionId=sid,
+                context=request["summary"],
+            ),
+            None,
+            timestamp=timestamp,
+        )
+        agent["active_segment_start"] = agent["entries"][-1]["seqStart"]
+        turn = "switch-turn-" + uuid.uuid4().hex[:8]
+        self.add_entry(
+            agent,
+            dict(
+                type="user_message",
+                messageId=options["messageId"],
+                text=options["text"],
+            ),
+            turn,
+            timestamp=timestamp,
+        )
+        self.add_entry(
+            agent,
+            dict(
+                type="assistant_message",
+                messageId=str(uuid.uuid4()),
+                text="Correction moved.",
+            ),
+            turn,
+            metrics=True,
+            timestamp=timestamp,
+        )
+        agent["current_turn"] = None
+        self.switch_calls.append(request)
+        agent.setdefault("switches", []).append(
+            dict(provider=provider, model=model, account=options.get("account"))
+        )
+
+    def write_observed(self, data: dict) -> None:
+        (self.cli / "observed.json").write_text(json.dumps(data))
+
+    def usage_limit(self, identity: str, *, kind: str | None = None) -> None:
+        agent = self.agents[identity]
+        provider = agent["provider"]
+        kind = kind or ("claude" if provider == "claude" else "opencode")
+        if kind == "claude":
+            seq = agent["entries"][-1]["seqEnd"] + 1
+            at = f"2026-01-01T00:00:{seq % 60:02d}.000Z"
+            self.add_entry(
+                agent,
+                dict(type="assistant_message", text=LIMIT_ROW),
+                None,
+                timestamp=at,
+            )
+            millis = int(
+                datetime.strptime(at, "%Y-%m-%dT%H:%M:%S.%fZ")
+                .replace(tzinfo=timezone.utc)
+                .timestamp()
+                * 1000
+            )
+            plugin_item = dict(
+                type="plugin",
+                pluginId="zerosub",
+                kind="zerosub-switch",
+                version=1,
+                id=f"switch-{millis}",
+                data=dict(
+                    family="claude",
+                    reason="exhausted",
+                    outcome="stayed",
+                    continued=False,
+                    continuedIn=None,
+                    toProvider=None,
+                    toFamily=None,
+                    resetsAt=LIMIT_EXPIRY,
+                    detail=None,
+                    at=at,
+                    **{"from": "Primary", "to": "Primary"},
+                ),
+            )
+            self.add_entry(agent, plugin_item, None, timestamp=at)
+            agent["status"] = "error"
+            agent["lastError"] = d.continuation.error_text(LIMIT_ROW)
+            self.plugins = [
+                dict(
+                    id="zerosub",
+                    enabled=True,
+                    status="running",
+                    installation=dict(
+                        identity=dict(
+                            kind="npm", packageName="@kapybara/zerosub"
+                        ),
+                        currentRevision="1.46.0",
+                    ),
+                )
+            ]
+            self.pool = dict(
+                version=1,
+                autoSwitch=True,
+                providers={"claude": "claude", "codex": "codex"},
+                agents=[
+                    dict(
+                        agentId=identity,
+                        family="claude",
+                        accountId="claude-a",
+                        pendingAccountId=None,
+                        waiting=None,
+                        allowLimited=False,
+                    )
+                ],
+                accounts=[
+                    dict(
+                        id="claude-a",
+                        label="Primary",
+                        family="claude",
+                        auth="subscription",
+                        status="limited",
+                        disabled=False,
+                        limitedUntil=LIMIT_EXPIRY,
+                        ceilingHit=False,
+                    ),
+                    dict(
+                        id="claude-b",
+                        label="Backup",
+                        family="claude",
+                        auth="subscription",
+                        status="limited",
+                        disabled=False,
+                        limitedUntil="2100-01-01T00:00:00.000Z",
+                        ceilingHit=False,
+                    ),
+                ],
+            )
+        else:
+            row = "[System Error] Quota exceeded\n\ncode: quota"
+            self.add_entry(
+                agent,
+                dict(type="assistant_message", text=row),
+                None,
+            )
+            agent["status"] = "error"
+            agent["lastError"] = d.continuation.error_text(row)
+        self.write()
+
+    def fill_entries(self, identity: str, count: int) -> None:
+        agent = self.agents[identity]
+        for index in range(count):
+            self.add_entry(
+                agent,
+                dict(type="assistant_message", text=f"Earlier progress {index}"),
+                None,
+            )
+        self.write()
 
     def say_ready(self, identity: str) -> None:
         agent = self.agents[identity]
@@ -768,6 +1125,41 @@ class LeadCorrections(unittest.TestCase):
         self.world = World(self, self.root, self.cli, self.cwd)
         self.enterContext(patch.object(d.direct.subprocess, "run", self.world.run_cli))
         self.goals: dict[str, tuple[Path, Path, str, str, str]] = {}
+        if Path(FORMATTER_PATH).is_file() and shutil.which("node"):
+            native = Path(FORMATTER_PATH).resolve(strict=True)
+            wrapper = (
+                'import fs from "node:fs";\n'
+                f'const native = await import({json.dumps(native.as_uri())});\n'
+                "export function buildProviderSwitchHandoff(input){\n"
+                "  const result = native.buildProviderSwitchHandoff(input);\n"
+                '  fs.writeFileSync("handoff-calls.json", JSON.stringify({result}));\n'
+                "  return result;\n"
+                "}\n"
+                "export const prependHandoffAttachment = native.prependHandoffAttachment;\n"
+                "export const renderProviderPromptText = native.renderProviderPromptText;\n"
+            )
+            (self.cli / "formatter.js").write_text(wrapper)
+            formatter = (
+                self.cli.parent
+                / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+            )
+            formatter.parent.mkdir(parents=True, exist_ok=True)
+            formatter.write_text(wrapper)
+            sdk = self.cli / "node_modules/@anthropic-ai/claude-agent-sdk"
+            sdk.mkdir(parents=True)
+            (sdk / "package.json").write_text(
+                json.dumps({"type": "module", "exports": "./fixture.js"})
+            )
+            (sdk / "fixture.js").write_text(CLAUDE_SDK)
+            tool = self.cli / "opencode"
+            tool.write_text("#!" + sys.executable + "\n" + OPENCODE_TOOL)
+            tool.chmod(0o700)
+            self.enterContext(
+                patch.dict(
+                    os.environ,
+                    PATH=str(self.cli) + os.pathsep + os.environ.get("PATH", ""),
+                )
+            )
 
     def git_at(self, cwd: Path, *args: str) -> str:
         return subprocess.check_output(
@@ -982,6 +1374,130 @@ class LeadCorrections(unittest.TestCase):
             ["ready", "order", "ready", "order"],
         )
         self.assertEqual(len(self.world.requests()), 3)
+
+    def chain_correction(
+        self, chain: str, source: str, target: str
+    ) -> tuple[str, dict]:
+        policy = self.root / "orchestration/fleet.yml"
+        policy.write_text(
+            POLICY.replace(
+                f"{BINDING_CHAIN}: chain-claude", f"{BINDING_CHAIN}: {chain}"
+            )
+        )
+        build, fix = "build-chain", "fix-chain"
+        self.define_goal(build, "DEV", BINDING_CHAIN, BUILD_BRIEF)
+        self.assertEqual(self.deliver(build)["status"], "accepted")
+        worker = next(iter(self.world.agents))
+        self.assertEqual(self.world.agents[worker]["provider"], source)
+        self.world.commit_file(f"{build}.txt", "built\n")
+        self.world.finish_turn(worker, "Built one change.")
+        self.assertTrue(self.record(build)["recorded"])
+        before_title = self.world.agents[worker]["title"]
+        before_labels = deepcopy(self.world.agents[worker]["labels"])
+        self.assertEqual(before_title, BUILD_BRIEF.splitlines()[0])
+        self.assertEqual(before_labels["operation"], build)
+        self.assertEqual(before_labels["role"], "DEV")
+
+        self.define_goal(fix, "DEV", BINDING_CHAIN, FIX_BRIEF)
+        self.assertEqual(self.deliver(fix)["status"], "accepted")
+        self.assertEqual(self.state(fix)["attempts"][-1]["agent_id"], worker)
+        self.world.usage_limit(worker)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            results = d.supervision.sweep(
+                self.root,
+                lambda *_: None,
+                lambda *_: GRANT,
+                watch_grant=lambda *_: GRANT,
+            )
+        result = {"status": results[0]["status"] if results else "missing"}
+        state = self.state(fix)
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(
+            self.world.agents[worker]["title"], before_title
+        )
+        self.assertEqual(self.world.agents[worker]["labels"], before_labels)
+        self.assertEqual(len(self.world.switch_calls), 1)
+        self.assertEqual(self.world.agents[worker]["provider"], target)
+        self.assertEqual(len(state["recovery"]["attempts"]), 1)
+        step = state["recovery"]["attempts"][0]
+        self.assertEqual(step["switch"]["target"]["provider"], target)
+        self.assertEqual(step["switch"]["source"]["provider"], source)
+        self.assertEqual(step["accepted_id"], step["switch"]["id"])
+        self.assertEqual(
+            [entry["item"]["type"] for entry in self.world.agents[worker]["entries"]].count(
+                "provider_switch"
+            ),
+            1,
+        )
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertIn(result["status"], ("history_unconfirmed", "accepted"))
+        self.assertTrue(self.record(fix)["recorded"])
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PASEO_AGENT_ID", None)
+            self.assertEqual(
+                d.supervision.sweep(
+                    self.root,
+                    lambda *_: None,
+                    lambda *_: GRANT,
+                    watch_grant=lambda *_: GRANT,
+                ),
+                [],
+            )
+        self.assertFalse(watcher.pending(self.project))
+        self.assertEqual(len(self.world.switch_calls), 1)
+        return worker, state
+
+    def test_correction_after_1500_rows_still_reaches_the_same_worker(self):
+        worker = self.prepare_build("build-long")
+        self.world.fill_entries(worker, 1500 - len(self.world.agents[worker]["entries"]))
+        self.assertEqual(len(self.world.agents[worker]["entries"]), 1500)
+        self.assertTrue(self.world.page(self.world.agents[worker])["hasOlder"])
+        self.define_goal("fix-long", "DEV", BINDING_BUILD, FIX_BRIEF)
+        self.assertEqual(self.deliver("fix-long")["status"], "accepted")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(
+            self.state("fix-long")["attempts"][-1]["agent_id"], worker
+        )
+        messages = self.world.agents[worker]["messages"]
+        self.assertEqual(
+            [message["kind"] for message in messages],
+            ["ready", "order", "ready", "order"],
+        )
+        self.assertEqual(len(self.world.requests()), 3)
+        self.world.finish_turn(worker, "Corrected after a long history.")
+        self.assertTrue(self.record("fix-long")["recorded"])
+
+    def test_correction_refuses_when_readiness_leaves_the_page_read_afterwards(self):
+        worker = self.prepare_build("build-over")
+        self.world.overflow_after_ready = 1000
+        self.define_goal("fix-over", "DEV", BINDING_BUILD, FIX_BRIEF)
+        before = len(self.world.requests())
+        with self.assertRaisesRegex(ValueError, "Readiness message missing"):
+            self.deliver("fix-over")
+        self.assertEqual(len(self.world.agents), 1)
+        self.assertEqual(
+            [message["kind"] for message in self.world.agents[worker]["messages"]],
+            ["ready", "order", "ready"],
+        )
+        self.assertEqual(len(self.world.requests()), before + 1)
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_correction_claude_usage_limit_moves_worker_once_in_same_chat(self):
+        self.chain_correction("chain-claude", "claude", "opencode")
+
+    @unittest.skipUnless(
+        HAS_FORMATTER and shutil.which("node"),
+        "needs the qualified Paseo formatter and Node",
+    )
+    def test_correction_opencode_usage_limit_moves_worker_once_in_same_chat(self):
+        self.chain_correction("chain-opencode", "opencode", "claude")
 
     def refused(self, goal: str) -> ValueError:
         before_requests = len(self.world.requests())

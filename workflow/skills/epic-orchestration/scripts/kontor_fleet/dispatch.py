@@ -1283,9 +1283,10 @@ def _listenable(state, status, events, *, issuing=False):
     )
 
 
-def _turn_status(state, current, events, place, title, *, issuing=False):
+def _turn_status(state, current, events, place, title, *, issuing=False, check_title=None):
     # An idle read can prove admission. Commit it only on final readback.
-    seen = _observe(deepcopy(state), current, events, _probe_text(title), place, title, lambda: None)
+    check = _probe_text(title if check_title is None else check_title)
+    seen = _observe(deepcopy(state), current, events, check, place, title, lambda: None)
     if current.get("Status") == "running" and _listenable(
         state, seen["status"], events, issuing=issuing
     ):
@@ -1344,7 +1345,15 @@ def _supervise(
         nonlocal stopped
         authorize(observing=True)
         current, events = _inspect(place, attempt, labels, title, owner)
-        status = _turn_status(state, current, events, place, brief_title, issuing=single)
+        status = _turn_status(
+            state,
+            current,
+            events,
+            place,
+            title,
+            issuing=single,
+            check_title=brief_title if "correction" in attempt else None,
+        )
         authorize(observing=True)
         if status in ("running", "idle"):
             return status

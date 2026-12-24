@@ -896,7 +896,7 @@ try {
       const now=await readDaemonInstance(home);
       if (!now || !isSameDaemonInstance(instance,now) || page.agentId!==id ||
           page.projection!=="projected" || page.direction!=="tail" || page.error!==null ||
-          [page.gap,page.reset,page.staleCursor,page.hasOlder,page.hasNewer].some(v=>v!==false) ||
+          [page.gap,page.reset,page.staleCursor,page.hasNewer].some(v=>v!==false) ||
           !Array.isArray(page.retirements) || page.retirements.length ||
           !Array.isArray(page.entries) || !matches(seat) || !matches(page.agent) ||
           hash(seat?.title??"")!==titleHash || hash(page.agent?.title??"")!==titleHash ||
