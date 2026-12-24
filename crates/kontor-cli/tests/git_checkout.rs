@@ -412,6 +412,11 @@ fn unpushed_commits_block_without_any_change() {
     let output = fixture.checkout(&module, &["develop"]);
     assert_eq!(output.status.code(), Some(1), "{}", combined(&output));
     assert!(combined(&output).contains("Unpushed commits detected in: shared/one (+1 ahead)"));
+    assert!(
+        combined(&output).contains("Push current branch in all listed repos before checkout"),
+        "{}",
+        combined(&output)
+    );
     assert_eq!(
         (
             branch(&module),
@@ -1926,6 +1931,10 @@ fn detached_head_with_own_commit_is_unpushed_work() {
         text.contains(&format!("git branch <name> {detached_oid}")),
         "{text}"
     );
+    assert!(
+        !text.contains("Push current branch in all listed repos before checkout"),
+        "{text}"
+    );
     assert_eq!(branch(&one), "HEAD");
     assert_eq!(head(&one), detached_oid);
     assert_eq!(status(&one), status_before);
@@ -3094,4 +3103,145 @@ fn sigterm_and_sighup_finish_local_switch_and_restore() {
         assert_eq!(index_state(&module), before_index);
         assert_eq!(stash_entries(&module).len(), 1);
     }
+}
+
+#[test]
+fn real_rebase_quit_leaves_rebase_head_without_blocking_checkout() {
+    // Clean working tree after a real `git rebase --quit` still has REBASE_HEAD.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    git(&module, &["checkout", "-q", "-b", "feature"]);
+    fs::write(module.join("tracked.txt"), "feature\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    git(&module, &["commit", "-qm", "feature"]);
+    let feature_tip = head(&module);
+    git(&module, &["checkout", "-q", "master"]);
+    fs::write(module.join("tracked.txt"), "master\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    git(&module, &["commit", "-qm", "master"]);
+    let master_tip = head(&module);
+    git(&module, &["push", "-q", "origin", "master"]);
+    git(&module, &["branch", "develop", &master_tip]);
+    git(&module, &["checkout", "-q", "feature"]);
+    assert!(!git_try(&module, &["rebase", "master"]).status.success());
+    git(&module, &["rebase", "--quit"]);
+    assert!(!module.join(".git/rebase-merge").exists());
+    assert!(!module.join(".git/rebase-apply").exists());
+    assert!(module.join(".git/REBASE_HEAD").exists());
+    assert_eq!(
+        git(&module, &["rev-parse", "--verify", "REBASE_HEAD"]),
+        feature_tip
+    );
+    git(&module, &["reset", "--hard", "HEAD"]);
+    assert_eq!(status(&module), "");
+    assert_eq!(branch(&module), "HEAD");
+
+    let output = fixture.checkout(&module, &["develop"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(!text.contains("rebase in progress"), "{text}");
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(head(&module), master_tip);
+    assert_eq!(status(&module), "");
+
+    // Dirty leftovers from `rebase --quit` are handled by --force-drop without
+    // attempting a rebase --abort when no rebase folder exists.
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    git(&module, &["checkout", "-q", "-b", "feature"]);
+    fs::write(module.join("tracked.txt"), "feature\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    git(&module, &["commit", "-qm", "feature"]);
+    git(&module, &["checkout", "-q", "master"]);
+    fs::write(module.join("tracked.txt"), "master\n").unwrap();
+    git(&module, &["add", "tracked.txt"]);
+    git(&module, &["commit", "-qm", "master"]);
+    let master_tip = head(&module);
+    git(&module, &["push", "-q", "origin", "master"]);
+    git(&module, &["branch", "develop", &master_tip]);
+    git(&module, &["checkout", "-q", "feature"]);
+    assert!(!git_try(&module, &["rebase", "master"]).status.success());
+    git(&module, &["rebase", "--quit"]);
+    assert!(!module.join(".git/rebase-merge").exists());
+    assert!(!module.join(".git/rebase-apply").exists());
+    assert!(module.join(".git/REBASE_HEAD").exists());
+    assert!(!status(&module).is_empty());
+
+    let output = fixture.checkout(&module, &["develop", "--force-drop"]);
+    assert_eq!(output.status.code(), Some(0), "{}", combined(&output));
+    let text = combined(&output);
+    assert!(!text.contains("drops rebase"), "{text}");
+    assert!(!text.contains("rebase --abort"), "{text}");
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(head(&module), master_tip);
+    assert_eq!(status(&module), "");
+}
+
+fn install_failing_slow_post_checkout_hook(module: &Path, sleep_seconds: &str) {
+    let hook = module.join(".git/hooks/post-checkout");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch \"$KONTOR_TEST_HOOK_MARKER\"\nsleep {sleep_seconds}\nexit 1\n"),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&hook, permissions).unwrap();
+}
+
+#[test]
+fn pty_ctrl_c_during_failing_hook_still_reports_switched_and_exits_130() {
+    let fixture = Fixture::new(&["shared/one"]);
+    let module = fixture.module("shared/one");
+    add_branch(&module, "develop");
+    install_failing_slow_post_checkout_hook(&module, "1.0");
+    let marker = fixture.temp.path().join("failing-hook-started");
+    fs::write(module.join("tracked.txt"), "dirty failing hook\n").unwrap();
+    fs::write(module.join("untracked.txt"), "untracked failing hook\n").unwrap();
+    let before_status = status(&module);
+    let before_index = index_state(&module);
+    let envs = [(
+        "KONTOR_TEST_HOOK_MARKER",
+        marker.to_string_lossy().into_owned(),
+    )];
+    let outcome = run_pty_checkout(
+        &fixture,
+        &module,
+        &["develop", "--safe-carry"],
+        &envs,
+        vec![
+            serde_json::json!({"kind": "wait_file", "path": marker.to_string_lossy()}),
+            serde_json::json!({"kind": "ctrl_c"}),
+        ],
+        Duration::from_secs(15),
+    );
+    assert_eq!(outcome.code, Some(130), "pty output:\n{}", outcome.output);
+    assert_eq!(branch(&module), "develop");
+    assert_eq!(status(&module), before_status);
+    assert_eq!(index_state(&module), before_index);
+    assert_eq!(
+        fs::read_to_string(module.join("tracked.txt")).unwrap(),
+        "dirty failing hook\n"
+    );
+    assert_eq!(
+        fs::read_to_string(module.join("untracked.txt")).unwrap(),
+        "untracked failing hook\n"
+    );
+    assert_eq!(stash_entries(&module).len(), 1);
+    assert!(
+        outcome.output.contains("shared/one: switched"),
+        "{}",
+        outcome.output
+    );
+    assert!(
+        !outcome.output.contains("shared/one: not switched"),
+        "{}",
+        outcome.output
+    );
+    assert!(outcome.output.contains("interrupted"), "{}", outcome.output);
+    assert!(
+        outcome.output.contains("restored; recovery copy retained"),
+        "{}",
+        outcome.output
+    );
 }

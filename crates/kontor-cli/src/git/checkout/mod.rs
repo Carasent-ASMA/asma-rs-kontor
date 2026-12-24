@@ -169,6 +169,7 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
     let mut detached_skipped = Vec::new();
     let mut dirty_blocked = Vec::new();
     let mut ahead_blocked = Vec::new();
+    let mut ahead_blocked_needs_push = false;
     let mut operation_blocked = Vec::new();
     let mut detached_blocked = Vec::new();
     for (index, repo) in repos.iter().enumerate() {
@@ -212,6 +213,9 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             if let Some(reason) = ahead_reason {
                 ahead_blocked.push(reason);
             }
+            if inspection.ahead > 0 && ahead_blocks {
+                ahead_blocked_needs_push = true;
+            }
             if let Some(oid) = &inspection.detached_unpushed
                 && ahead_blocks
             {
@@ -241,7 +245,9 @@ pub(super) fn run(git_matches: &ArgMatches, matches: &ArgMatches) -> ExitClass {
             for (label, oid) in &detached_blocked {
                 say(detached_guidance(label, oid));
             }
-            say("Push current branch in all listed repos before checkout");
+            if ahead_blocked_needs_push {
+                say("Push current branch in all listed repos before checkout");
+            }
         }
         if !operation_blocked.is_empty() {
             say(format!(
@@ -832,7 +838,7 @@ fn inspect_repo(repo: &ChosenRepo, verbose: bool) -> Result<Inspection, String> 
     let rebase_head = optional_ref(path, "REBASE_HEAD", verbose);
     let rebase_folder = git_path_is_dir(path, "rebase-merge", verbose)
         || git_path_is_dir(path, "rebase-apply", verbose);
-    let rebase_oid = if rebase_folder || rebase_head.is_some() {
+    let rebase_oid = if rebase_folder {
         Some(rebase_head.unwrap_or_default())
     } else {
         None
@@ -1062,7 +1068,7 @@ fn interrupted_result(plan: &PlanItem) -> RepoResult {
 }
 
 fn current_branch(path: &Path, verbose: bool) -> Option<String> {
-    let result = process::read_git(
+    let result = process::cleanup_read_git(
         path,
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
         verbose,
