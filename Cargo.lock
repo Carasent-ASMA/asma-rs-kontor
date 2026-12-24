@@ -2765,6 +2765,7 @@ dependencies = [
  "kontor-memory-cognee",
  "kontor-policy",
  "kontor-profiles",
+ "kontor-review-desk",
  "kontor-runtime",
  "kontor-runtime-paseo",
  "kontor-scheduler",

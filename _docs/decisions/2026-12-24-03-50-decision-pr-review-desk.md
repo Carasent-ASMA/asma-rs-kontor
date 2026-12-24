@@ -1,0 +1,54 @@
+# One checker and specialists on demand for pull requests
+
+> **Status:** Proposed
+> **Date:** 2026-12-24 03:50 CET
+> **Authority:** Configured platform owner
+> **Scope:** How the pull request review desk of a team checks a pull request. Task QA and AUD, completion committees and closeout are unchanged.
+> **Supersedes:** [2026-11-05-20-34-decision-proportional-pr-review#DEC-01](2026-11-05-20-34-decision-proportional-pr-review.md#DEC-01), for a repository the new desk reviews, once this record is accepted
+> **Publication class:** P
+
+## Context
+
+The earlier decision gives a complex pull request two reviewers and a JUDGE from
+three vendors, and the reviewing side bounds and tracks every correction. In use
+this took longer than most pull requests stay open, and its bookkeeping stopped
+more reviews than its findings did.
+
+<a id="DEC-01"></a>
+
+## Decision
+
+- One independent checker reads every whole change. Fixed rules on paths and
+  changed lines call a specialist from another company for login, permissions,
+  personal data, stored data and shared contracts. The checker can add a
+  specialist and never cancel one. At most two are called for one commit.
+- There is no JUDGE. Ordinary code decides: a leak or lost data that the change
+  brings in always asks for changes, and any other problem only when it happens
+  in normal use. The only question a specialist can settle is one the checker
+  asked, and only with proof.
+- The desk gives advice: one mark on the commit and one comment review. An
+  incomplete review is marked as not reviewed and never as passed.
+- A team has one active desk. The new one does nothing while the one it replaces
+  can still start.
+- Fixing and merging by the desk are not part of this decision. Until they are
+  decided, the earlier decision's conditions for both stay in force.
+
+## Consequences
+
+Reviewers are sessions that can only read a throwaway copy, so a pull request
+cannot steer them to act. A wrong finding is not overruled by another model; the
+author answers it and asks for a new check. The pull request skill, the glossary
+and the naming rules still describe the earlier desk and must follow when this
+record is accepted.
+
+## Alternatives considered
+
+- Keep the judge for complex changes: it needs a third vendor at the same moment
+  and delays every such result.
+- Let the checker say how sure it is: in stored reviews its own confidence did
+  not predict what it had missed.
+
+## Evidence
+
+- The rules and their tests: `crates/kontor-review-desk`.
+- The qualification runs belong to the delivery change and its ticket.

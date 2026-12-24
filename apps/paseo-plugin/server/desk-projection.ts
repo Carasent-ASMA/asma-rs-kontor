@@ -28,6 +28,8 @@ const source = z.object({
 });
 type Source = z.infer<typeof source>;
 function setupReason(error?: string | null) {
+  // The desk's own words, shown on GitHub too.
+  if (error?.startsWith("Not reviewed: ")) return error.slice(14, 110);
   if (/no pnpm lockfile/i.test(error ?? "")) return "Missing pnpm lockfile";
   if (/cursor compatibility/i.test(error ?? "")) return "Cursor compatibility check";
   if (/collision/i.test(error ?? "")) return "Workspace file conflict";
