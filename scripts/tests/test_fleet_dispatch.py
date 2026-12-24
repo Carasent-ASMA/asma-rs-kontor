@@ -2044,7 +2044,7 @@ class NativeRecovery(unittest.TestCase):
         route = Dispatch.resolve(self, *args, **kwargs)
         route.update(
             policy_hash=d._sha((self.root / "orchestration/fleet.yml").read_text()),
-            host_hash=d._sha(self.host.read_text()),
+            host_hash=d._sha(args[1].read_text()),
             receipt={"body": {"selected_validity": {"valid_until": self.placement["expires_at"]}}},
         )
         if kwargs["unavailable_accounts"]:

@@ -675,6 +675,12 @@ location and revision; they do not hardcode model choices or incident-specific
 blacklists. Record resolved model values as observed evidence, not copied
 policy. A model change requires the owning fleet selection procedure.
 
+For a private local fleet, edit the selected config folder and run
+`{{ project.cli.command }} fleet apply`. It checks the edit, shows the roles
+that change, asks the operator, activates the fleet and restores the previous
+one on failure. The operator's yes covers only the shown files. An activation
+keeps the watch permission of roles whose approved scope did not grow.
+
 The evidence is the fleet location/hash and selection reference, role binding,
 considered routes and rejection reasons, resolved route and actual runtime
 readback. These are mandatory workflow checks; skill prose alone does not

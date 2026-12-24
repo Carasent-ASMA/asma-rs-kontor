@@ -1,0 +1,468 @@
+"""Apply one edited private fleet: check it, show it, activate it, or put it back.
+
+The person edits the project's own configuration folder. This module compares it
+with the fleet that the local Kontor service runs, asks for one decision, and
+moves the service to exactly the shown files. A failure restores the previous
+service and folder, and keeps the edits aside. It never changes a watch permission.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import direct, guidance, replica, tracking, watcher
+from .project import Project, _digest, _read_local, _regular, _yaml
+
+_FLEET = Path("orchestration/fleet.yml")
+_HOST = Path("host.yml")
+# The service folder keeps its own copy of these files. Every other source is
+# pinned by the active bundle, so an edit there needs its own release.
+_FILES = (_FLEET, Path("orchestration/fleet-metadata.yml"), _HOST)
+_WAIT = 60.0
+
+
+class ApplyError(ValueError):
+    """A reason that is safe to show, with nothing left half changed."""
+
+
+def _require(valid: object, reason: str) -> None:
+    if not valid:
+        raise ApplyError(reason)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class Service:
+    """The running local Kontor job, read from launchd and never from a guess."""
+
+    target: str
+    kontor: Path
+    state: Path
+    folder: Path
+    url: str
+
+    @classmethod
+    def read(cls, label: str) -> Service:
+        _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", label), "Invalid service label.")
+        target = f"gui/{os.getuid()}/{label}"
+        found = re.findall(
+            r"^\targuments = \{\n(.*?)^\t\}$", watcher._job_report(target), re.M | re.S
+        )
+        _require(len(found) == 1, "Cannot read the running Kontor service.")
+        args = [line[2:] for line in found[0].splitlines()]
+
+        def option(name: str) -> str:
+            _require(args.count(name) == 1 and args[-1] != name, f"The service has no {name}.")
+            return args[args.index(name) + 1]
+
+        daemon = [Path(arg) for arg in args if Path(arg).name == "kontor-daemon"]
+        _require(len(daemon) == 1, "This job does not run the Kontor service.")
+        return cls(
+            target,
+            daemon[0].with_name("kontor"),
+            Path(option("--state-root")).resolve(strict=True),
+            Path(option("--config-dir")).resolve(strict=True),
+            f"http://127.0.0.1:{int(option('--port'))}",
+        )
+
+    def process(self) -> str | None:
+        found = re.findall(r"^\tpid = (\d+)$", watcher._job_report(self.target), re.M)
+        return found[0] if found else None
+
+    def realm(self) -> str:
+        """The reply names the realm. Every later call must name the same one."""
+        try:
+            reply = subprocess.run(
+                [str(self.kontor), "--state-root", str(self.state), "--base-url", self.url,
+                 "realm-get"],
+                capture_output=True, timeout=15, check=False,
+                env={"HOME": str(Path.home()), "PATH": os.defpath},
+            )
+            return guidance._text(direct._mapping(json.loads(reply.stdout)["body"])["realm_id"])
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            raise ApplyError("The Kontor service does not answer.") from None
+
+    def loaded(self, host: Path) -> bool:
+        """The service reads its accounts only when it starts.
+
+        A copy can keep an old modification time, but never an old change time.
+        """
+        return host.stat().st_ctime <= (self.state / "endpoint.json").stat().st_mtime
+
+    def restart(self, realm: str) -> None:
+        """Stop gracefully, start again and wait for the same realm."""
+        old = self.process()
+        if old:
+            _launchctl("kill", "SIGINT", self.target)
+            _until(lambda: self.process() != old, "The Kontor service did not stop.")
+        if not self.process():
+            _launchctl("kickstart", self.target)
+
+        def ready() -> bool:
+            try:
+                return self.realm() == realm
+            except ApplyError:
+                return False
+
+        _until(ready, "The Kontor service did not start with these accounts.")
+
+
+def _launchctl(*args: str) -> None:
+    try:
+        subprocess.run(["/bin/launchctl", *args], capture_output=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise ApplyError(f"launchctl {args[0]} failed.") from None
+
+
+def _until(done: Callable[[], bool], reason: str) -> None:
+    end = time.monotonic() + _WAIT
+    while not done():
+        _require(time.monotonic() < end, reason)
+        time.sleep(0.5)
+
+
+def _put(path: Path, data: bytes) -> None:
+    """Replace one file completely, so a reader never sees a part of it."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        draft = Path(staging) / path.name
+        draft.write_bytes(data)
+        draft.chmod(path.stat().st_mode & 0o777 if path.exists() else 0o600)
+        os.replace(draft, path)
+
+
+def _chains(policy: dict) -> dict[str, tuple[list[str], dict[str, list]]]:
+    """Give each role its steps and their settings, so a changed account also counts."""
+    models, domains = direct._mapping(policy["models"]), direct._mapping(policy["domains"])
+    chains, result = direct._mapping(policy["chains"]), {}
+    for binding, chain in direct._mapping(policy["bindings"]).items():
+        steps, settings = [], {}
+        for group in chains[chain]:
+            names = [group] if isinstance(group, str) else list(group)
+            steps.append(" or ".join(names))
+            for name in names:
+                model = direct._mapping(models[name.split("@")[0]])
+                settings[name] = [model, domains[model["domain"]]]
+        result[binding] = (steps, settings)
+    return result
+
+
+def _settings(old: dict[str, list], new: dict[str, list]) -> list[str]:
+    """Name the steps that keep their name but not their model or account."""
+    return [
+        f"{name}: {old[name][0].get('id')} becomes {new[name][0].get('id')}"
+        if old[name][0].get("id") != new[name][0].get("id") else f"{name}: other settings"
+        for name in sorted(old.keys() & new.keys()) if old[name] != new[name]
+    ]
+
+
+def _open_jobs(project: str) -> list[dict]:
+    if not watcher.pending(project):
+        return []
+    ledger = guidance._state_file(project, create=False)
+    with closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        return [json.loads(row[0]) for row in db.execute("SELECT request FROM supervised")]
+
+
+@dataclass(frozen=True)
+class Plan:
+    """The exact files that were checked and what they change."""
+
+    project: Project
+    service: Service
+    realm: str
+    files: dict[Path, bytes]
+    copies: dict[Path, bytes]
+    active: bytes
+    bundle: str
+    folder: dict[Path, bytes]
+    roles: dict[str, dict]
+    restart: bool
+    activate: bool
+
+    @property
+    def snapshot(self) -> str:
+        """The selection that this folder becomes, with every other setting in it."""
+        return _digest(self.folder)
+
+    @property
+    def approval(self) -> str:
+        """One digest names every shown file, the fleet it replaces and the effects."""
+        return guidance._hash([
+            self.bundle, self.snapshot, self.activate, self.restart,
+            *({str(k): _sha(v) for k, v in files.items()} for files in (self.files, self.copies)),
+        ])
+
+    def current(self) -> bool:
+        """Is the edited folder, with every other setting, still the checked one?"""
+        return (_load(self.project.config) == self.files
+                and _read_local(self.project.config, None) == self.folder)
+
+    @property
+    def nothing(self) -> bool:
+        return not self.activate and not self.restart and self.files == self.copies
+
+    def lines(self) -> list[str]:
+        """Plain text for the person who decides."""
+        if self.nothing:
+            return ["Kontor already runs this fleet. There is nothing to apply."]
+        text = []
+        for role, change in sorted(self.roles.items()):
+            text += [role, f"  before: {change['before']}", f"  after:  {change['after']}"]
+            text += [f"  changed: {line}" for line in change["settings"]]
+            if change["now"]:
+                text.append(f"  first usable now: {change['now']}")
+        if not self.roles:
+            text.append("No role gets another model.")
+        if self.restart:
+            text.append("The accounts changed, so the Kontor service restarts once.")
+        return text
+
+
+def _load(root: Path) -> dict[Path, bytes]:
+    return {name: _regular(root / name) for name in _FILES if (root / name).exists()}
+
+
+def _target(service: Service, realm: str) -> replica._Target:
+    target = replica._Target(service.kontor.resolve(strict=True), service.state, realm, service.url)
+    target.validate()
+    return target
+
+
+def _route(config: Path, binding: str) -> str:
+    try:
+        route = direct.resolve_direct(config, config / _HOST, binding)
+    except direct.DirectRouteError as reason:
+        raise ApplyError(f"{binding}: no usable model now. {reason}") from None
+    return f"{route['model']} ({route['effort'] or 'default effort'})"
+
+
+def prepare(config: Path) -> Plan:
+    """Check the edited folder against the running service, without any change."""
+    project = Project(config, create_state=False)
+    profile = project._profile()
+    _require(
+        profile["source"] == "local" and "shared_fleet" not in profile,
+        "This project follows another fleet source. Change the fleet there.",
+    )
+    files, folder = _load(project.config), _read_local(project.config, None)
+    _require(_FLEET in files and _HOST in files, "The folder needs fleet.yml and host.yml.")
+    host = _yaml(files[_HOST])
+    labels = direct._mapping(direct._mapping(host.get("launchd")).get("labels"))
+    service = Service.read(guidance._text(labels.get("daemon")))
+    _require(service.folder != project.config, "The service must keep its own copy of the fleet.")
+    copies = _load(service.folder)
+    _require(set(copies) == set(files), "The service folder has another set of files.")
+    realm = service.realm()
+    try:
+        target = _target(service, realm)
+        _, active = target.current()
+        sources = replica._sources(project.config)
+        # An interrupted update can leave an old copy. Kontor's own history cannot.
+        policy = replica._hash(active["policy_hash"])
+        running = _regular(service.state / "fleet-history" / f"{policy}.yml")
+        _require(_sha(running) == policy, "Kontor's record of the active fleet changed.")
+        replica._check_sources(active, sources, include_fleet=False)
+        activate = _sha(files[_FLEET]) != policy
+        moved = files[_HOST] != copies[_HOST]
+        restart = moved or not service.loaded(service.folder / _HOST)
+        if activate or restart:
+            target.require_idle()
+        if activate:
+            replica._preview(target, active, sources, [
+                part for name, flag in replica._INPUTS.items()
+                for part in (flag, sources[name].decode("utf-8"))
+            ])
+    except replica._Hold as reason:
+        raise ApplyError(f"Kontor did not accept this change: {reason}.") from None
+    if moved:
+        # Work from an earlier version reads the service's file by its path.
+        blocked = [job["goal_id"] for job in _open_jobs(project.identity)
+                   if Path(job["host"]).resolve() in (service.folder / _HOST, project.config / _HOST)]
+        _require(not blocked, "Wait for these older jobs, they still read the accounts file: "
+                 + ", ".join(sorted(blocked)))
+    before, after = _chains(_yaml(running)), _chains(_yaml(files[_FLEET]))
+    roles, checked = {}, {}
+    for role in sorted(before.keys() | after.keys()):
+        old, new = before.get(role, ([], {})), after.get(role, ([], {}))
+        if old == new:
+            continue
+        now = None
+        # A leadership or committee seat resolves only from an active fleet.
+        if new[0] and direct._single(role) and not role.startswith("leadership/"):
+            key = tuple(new[0])
+            now = checked[key] = checked.get(key) or _route(project.config, role)
+        roles[role] = dict(before=" > ".join(old[0]) or "none", after=" > ".join(new[0]) or "none",
+                           settings=_settings(old[1], new[1]), now=now)
+    plan = Plan(project, service, realm, files, copies, running,
+                guidance._text(active["source_bundle_hash"]), folder, roles, restart, activate)
+    _require(plan.current(), "The files changed during the check. Run it again.")
+    return plan
+
+
+def _activate(plan: Plan, root: Path, policy: str) -> None:
+    result = replica.replicate(
+        root, plan.service.state, plan.realm, policy, authorized=True,
+        kontor=plan.service.kontor.resolve(strict=True),
+        receipt_dir=plan.project.state / "receipts", base_url=plan.service.url,
+    )
+    _require(result["status"] in ("activated", "unchanged"),
+             f"Kontor did not activate the fleet: {result.get('reason')}.")
+
+
+def _copy(plan: Plan, files: dict[Path, bytes]) -> None:
+    for name, data in files.items():
+        if _regular(plan.service.folder / name) != data:
+            _put(plan.service.folder / name, data)
+
+
+def _undo(plan: Plan, *, restarted: bool) -> str:
+    """Return the service, the folder and the selection to what they were before.
+
+    New work follows the folder, so a failed edit must not stay there. Keep it
+    aside for the person, and never replace a file that they changed again.
+    """
+    before = {**plan.copies, _FLEET: plan.active}
+    _copy(plan, before)
+    if restarted:
+        plan.service.restart(plan.realm)
+    _activate(plan, plan.service.folder, _sha(plan.active))
+    aside = plan.project.state / "failed-edits" / plan.approval[:12]
+    for name, data in plan.files.items():
+        (aside / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (aside / name).write_bytes(data)
+        (aside / name).chmod(0o600)
+    later = []
+    for name, data in before.items():
+        path = plan.project.config / name
+        now = _regular(path) if path.exists() else None
+        if now in (None, plan.files[name]):
+            if now != data:
+                _put(path, data)
+        elif now != data:
+            later.append(str(name))
+    broken = False
+    try:
+        plan.project.current(force=True)
+        now = _read_local(plan.project.config, None)
+        later += [str(name) for name in sorted(now.keys() | plan.folder.keys())
+                  if name not in before and now.get(name) != plan.folder.get(name)]
+    except Exception:  # Kontor is back, so a later mistake in the folder is only reported.
+        broken = True
+    text = ["The previous fleet is back in Kontor."]
+    if later:
+        text.append("These files changed again during the update and stay as they are now: "
+                    f"{', '.join(later)}. New work follows them.")
+    if broken:
+        text.append("The configuration folder has another mistake and cannot be selected. "
+                    "Correct it and run again.")
+    if not later and not broken:
+        text.append("The configuration folder is back too.")
+    return " ".join([*text, f"Your edits are in {aside}"])
+
+
+def execute(plan: Plan, approval: str) -> dict:
+    """Move the service to exactly the approved files, or back to the previous ones."""
+    _require(approval == plan.approval, "The approval belongs to another change.")
+    lock = plan.project.state / "enrollment"
+    lock.mkdir(mode=0o700, exist_ok=True)
+    with tracking.selection_lock(lock / "lock"):
+        _require(
+            plan.current() and _load(plan.service.folder) == plan.copies,
+            "The files changed after the check. Run it again.",
+        )
+        try:
+            _, active = _target(plan.service, plan.realm).current()
+        except replica._Hold as reason:
+            raise ApplyError(f"Kontor did not accept this change: {reason}.") from None
+        _require(active["source_bundle_hash"] == plan.bundle,
+                 "Another fleet became active after the check. Run it again.")
+        restarted = False
+        try:
+            _activate(plan, plan.project.config, _sha(plan.files[_FLEET]))
+            _copy(plan, plan.files)
+            if plan.restart:
+                restarted = True
+                plan.service.restart(plan.realm)
+            for role, change in plan.roles.items():
+                if role.startswith("leadership/") and change["after"] != "none":
+                    _route(plan.project.config, role)
+            _require(plan.current(), "The files changed during the update.")
+            pin = plan.project.current(force=True)
+            _require(pin.name == plan.snapshot, "The files changed during the update.")
+        except BaseException as reason:
+            try:
+                outcome = _undo(plan, restarted=restarted)
+            except BaseException as failure:
+                raise ApplyError(
+                    f"{_reason(reason)} The previous fleet could NOT be restored: "
+                    f"{_reason(failure)} Run the same command again to see what is active."
+                ) from None
+            raise ApplyError(f"{_reason(reason)} {outcome}") from None
+    return dict(status="applied", snapshot=pin.name, policy_hash=_sha(plan.files[_FLEET]),
+                roles=len(plan.roles), restarted=plan.restart)
+
+
+def _reason(error: BaseException) -> str:
+    """Only this package's own messages are known to hold no private text."""
+    if isinstance(error, (ApplyError, direct.DirectRouteError)):
+        return str(error)
+    if isinstance(error, KeyboardInterrupt):
+        return "Stopped."
+    return f"Unexpected {type(error).__name__}."
+
+
+def watched(owner: watcher.Watcher, pin: Path) -> tuple[int, int]:
+    """Count the approved roles that the existing watch permission still covers."""
+    grant, token = owner.read_grant()
+    roles = grant["bindings"]
+    return sum(owner.registration(pin, role) == token for role in roles), len(roles)
+
+
+def command(
+    config: Path,
+    *,
+    approval: str | None = None,
+    owner: watcher.Watcher | None = None,
+    show: Callable[[str], None],
+    ask: Callable[[str], bool] | None = None,
+) -> dict:
+    """Show the change, get one decision for exactly that change, then apply it."""
+    plan = prepare(config)
+    for line in plan.lines():
+        show(line)
+    result = dict(status="unchanged")
+    if plan.nothing:
+        # An interrupted run or another edited setting can leave an old selection.
+        plan.project.current(force=True)
+    else:
+        if approval is None:
+            if ask is None:
+                return dict(status="approval_required", approval=plan.approval)
+            if not ask("Apply this change?"):
+                return dict(status="cancelled")
+            approval = plan.approval
+        result = execute(plan, approval)
+        show("Done. Kontor runs this fleet now.")
+    if owner is not None:
+        try:
+            count, total = watched(owner, plan.project.selected())
+            result.update(watched=count, approved=total)
+            show(f"{count} of {total} approved roles are watched.")
+        except (OSError, ValueError):
+            result.update(watched=None)
+            show("The watch permission could not be read.")
+    return result
