@@ -16,6 +16,11 @@ Read `about.md` and all of `change.diff` first. Then follow your subject through
 - `harm`: `leak` (someone sees or does what they must not), `data` (data is lost, silently not saved, stored wrongly or shown for the wrong patient), `user_error` (a user meets an error or a wrong result), `broken_service` (another service stops working) or `none`. If several fit, take the first.
 - `normal_use`: `true` when it happens to someone who does ordinary things with ordinary data. `false` when it takes bad luck or unusual steps, such as a second failure at the same moment, exact timing or an extreme size. A normal release is normal use, also while old and new versions run side by side.
 
+Before you put a problem in `blocking`, try to prove yourself wrong. Open the lines again and check three things:
+- Does something else in the same path undo it, such as a value that is set again later? Then leave it out.
+- Did the code already behave this way before the change? The removed lines in `change.diff` show it. Then it is not blocking.
+- Does it depend on code that is not in these files, such as the inside of a package? Then ask it as a question.
+
 A leak or lost data stops the merge even when it is rare. Everything else stops it only in normal use. So state both as they are, and never make a problem look worse or smaller than it is.
 
 `questions`: you see how real harm could follow from your subject, but these files do not settle it. Do not turn it into a suggestion because you are unsure. Give the `harm` in the same words, and in `ask` who can settle it: `security`, `database` or `contracts`.
