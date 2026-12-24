@@ -1133,6 +1133,7 @@ class Dispatch(unittest.TestCase):
         cases = (
             ("detached", "no branch", "detach", None),
             ("wrong-commit", "wrong commit", "branch", "wrong"),
+            ("descendant-commit", "wrong commit", "branch", "descendant"),
             ("untracked", "not clean", "branch", "untracked"),
             ("active", "active Git operation", "branch", "active"),
         )
@@ -1150,6 +1151,8 @@ class Dispatch(unittest.TestCase):
                 commit = "0" * 40 if change == "wrong" else head
                 if branch_mode == "detach":
                     git(repo, "checkout", "--detach", "-q")
+                elif change == "descendant":
+                    git(repo, "commit", "--allow-empty", "-qm", "later")
                 elif change == "untracked":
                     (repo / "untracked.txt").write_text("local\n")
                 elif change == "active":
@@ -1982,7 +1985,11 @@ class ContinuationEvidence(unittest.TestCase):
             commit("Worker change")
             worker_head = git("rev-parse", "HEAD")
             self.assertNotEqual(worker_head, place["commit"])
-            accepted_anchor, accepted_work = d.continuation.snapshot(place)
+            with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+                d.continuation.snapshot(place)
+            accepted_anchor, accepted_work = d.continuation.snapshot(
+                place, allow_descendant=True
+            )
             self.assertEqual(accepted_anchor, anchor)
             self.assertEqual(accepted_work, d._sha(""))
             git("checkout", "-q", "-b", "other")
@@ -2007,6 +2014,8 @@ class ContinuationEvidence(unittest.TestCase):
             git("update-ref", "refs/heads/test", rewritten)
             with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
                 d.continuation.snapshot(place)
+            with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+                d.continuation.snapshot(place, allow_descendant=True)
 
     def test_snapshot_uses_short_default_and_explicit_timeout(self):
         with tempfile.TemporaryDirectory() as folder:

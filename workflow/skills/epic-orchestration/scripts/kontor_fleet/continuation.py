@@ -19,6 +19,11 @@ from . import direct, guidance
 # Only the issuing watcher can observe a fresh provider for this long.
 SWITCH_WAIT = 30
 FOREGROUND_RECHECK = 10
+
+
+class DestinationUnavailable(ValueError):
+    """The target provider has no ready ZeroSub account for this switch."""
+
 _inspection_until = ContextVar("inspection_until", default=None)
 _caller_listener = ContextVar("caller_listener", default=None)
 
@@ -219,7 +224,9 @@ def work_changes(place: dict, data: bytes) -> bytes:
     )
 
 
-def snapshot(place: dict, timeout: float = 15) -> tuple[str, str]:
+def snapshot(
+    place: dict, timeout: float = 15, *, allow_descendant: bool = False
+) -> tuple[str, str]:
     """Read a linked checkout without stashing, resetting or staging anything."""
     root = Path(place["cwd"])
     if any(
@@ -252,6 +259,8 @@ def snapshot(place: dict, timeout: float = 15) -> tuple[str, str]:
         raise ValueError("Checkout or branch changed.")
     head = git("rev-parse", "HEAD").strip().decode()
     if head != place["commit"]:
+        if not allow_descendant:
+            raise ValueError("Checkout or branch changed.")
         try:
             ancestor = git("merge-base", place["commit"], head).strip().decode()
         except ValueError as error:
@@ -1357,11 +1366,16 @@ try {
     // handoff. A one-time pick belongs to its owner, even if it is not ready.
     const members=pool.accounts.filter(a=>a.family===destination);
     const ready=members.filter(a=>a.status==="ready");
-    if (pool.providers?.[destination]!==destination || !ready.length ||
-        members.some(a=>a.nextAgentUntil!=null) ||
-        ready.some(a=>a.auth!=="subscription" || a.disabled!==false || a.limitedUntil!==null ||
-                    a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null ||
-                    (a.family==="codex" && a.plan==="API key"))) throw Error();
+    const otherDoubt=pool.providers?.[destination]!==destination ||
+      members.some(a=>a.nextAgentUntil!=null) ||
+      ready.some(a=>a.auth!=="subscription" || a.disabled!==false || a.limitedUntil!==null ||
+                  a.ceilingHit!==false || a.api!=null || a.azure!=null || a.bedrock!=null ||
+                  (a.family==="codex" && a.plan==="API key"));
+    if (otherDoubt) throw Error();
+    if (!ready.length) {
+      if (operation.step === "plan") return {destination_unavailable: destination};
+      throw Error();
+    }
     evidence.pool=hash(JSON.stringify([evidence.pool??null,destination,ready.map(a=>a.id).sort()]));
   }
   if (["resume","resume-proof","review"].includes(operation?.step)) {
@@ -1484,7 +1498,9 @@ try {
   console.log(JSON.stringify(evidence));
   }
   let invoke = await inspect();
-  if (invoke) {
+  if (invoke?.destination_unavailable !== undefined) {
+    console.log(JSON.stringify(invoke));
+  } else if (invoke) {
     if (operation.gate!==undefined) {
       gate("?");
       // Revalidate the same switch intent including queue, permissions, session,
@@ -1741,7 +1757,7 @@ _CLAUDE_LIMITS = tuple(
         r"(?=\s*(?:·|\.|$))",
         r"^You['’]ve reached your (?:Fable|Opus|Sonnet|Haiku)(?: [\w.]{1,10})? limit"
         r"(?=\s*(?:·|\.|$))",
-        r"Claude AI usage limit reached\|\d{9,}",
+        r"^Claude AI usage limit reached\|\d{9,}(?=\s*(?:·|\.|$))",
         r"^You['’]ve hit your (?:usage limit|usage credit limit|team['’]s shared budget|"
         r"(?:monthly|individual) spend limit|individual usage limit|"
         r"(?:org|channel)['’]s monthly (?:usage|spend) limit)(?=\s*(?:·|\.|$))",
@@ -1760,11 +1776,21 @@ _CODEX_LIMITS = tuple(
     for pattern in (
         r"^You['’]ve hit your usage limit\b",
         r"^The usage limit has been reached\b",
-        r'"type"\s*:\s*"usage_limit_reached"',
         r"^Your workspace is out of credits\b",
         r"^You hit your spend cap\b",
     )
 )
+
+
+def _codex_usage_limit(text: str) -> bool:
+    stripped = text.strip()
+    if re.fullmatch(r'"type"\s*:\s*"usage_limit_reached"', stripped):
+        return True
+    try:
+        value = json.loads(stripped)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(value, dict) and value.get("type") == "usage_limit_reached"
 
 
 def quota_notice(provider, status, row):
@@ -1786,7 +1812,9 @@ def quota_notice(provider, status, row):
         # terminal ZeroSub decision can authorize a provider change.
         text = text.rsplit("\n\n---\n\n", 1)[-1]
         return any(pattern.search(text) for pattern in _CLAUDE_LIMITS)
-    return provider == "codex" and any(pattern.search(text) for pattern in _CODEX_LIMITS)
+    return provider == "codex" and (
+        any(pattern.search(text) for pattern in _CODEX_LIMITS) or _codex_usage_limit(text)
+    )
 
 
 def pool_hash(row):
@@ -2123,6 +2151,16 @@ def native_switch(attempt, place, title, record, step, *, reserve=None):
             raise ValueError("Only a switch may request release.")
         return _native(attempt, operation, reserve=reserve)
     evidence = _native(attempt, operation)
+    if "destination_unavailable" in evidence:
+        provider = evidence.get("destination_unavailable")
+        if (
+            set(evidence) != {"destination_unavailable"}
+            or step != "plan"
+            or provider != switch["target"]["provider"]
+            or provider not in ("claude", "codex")
+        ):
+            raise ValueError("Invalid destination response.")
+        raise DestinationUnavailable(provider)
     if step == "proof":
         proof = direct._mapping(evidence.get("admission"))
         if (

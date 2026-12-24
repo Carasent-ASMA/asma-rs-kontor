@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[2] / "workflow/skills/epic-orchestration/scripts")
 )
+import test_fleet_dispatch as fixture  # noqa: E402
 from kontor_fleet import dispatch as d  # noqa: E402
 
 # No connection to a running host or real provider. The SDK client and daemon
@@ -285,6 +286,51 @@ class QuotaNotices(unittest.TestCase):
                 self.assertFalse(
                     d.continuation.quota_notice(
                         "claude", "idle", dict(type="assistant_message", text=text)
+                    )
+                )
+        for text in (
+            "The reply quotes it: Claude AI usage limit reached|1893400000",
+            "Claude AI usage limit reached|1893400000 is quoted here",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(
+                    d.continuation.quota_notice(
+                        "claude", "idle", dict(type="assistant_message", text=text)
+                    )
+                )
+        self.assertTrue(
+            d.continuation.quota_notice(
+                "claude",
+                "idle",
+                dict(type="assistant_message", text="Claude AI usage limit reached|1893400000"),
+            )
+        )
+        for text in (
+            '"type":"usage_limit_reached"',
+            '{"type":"usage_limit_reached"}',
+            '{"type":"usage_limit_reached","code":"usage_limit_reached",'
+            '"message":"You\'ve hit your usage limit. Try again at 9:00 PM.",'
+            '"plan_type":"pro","resets_at":1900000000,"limit_window_minutes":300}',
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(
+                    d.continuation.quota_notice(
+                        "codex",
+                        "error",
+                        dict(type="assistant_message", text="[System Error] " + text),
+                    )
+                )
+        for text in (
+            'The reply quotes "type":"usage_limit_reached".',
+            '{"type":"usage_limit_reached"} is quoted here.',
+            'The reply quotes {"type":"usage_limit_reached","code":"usage_limit_reached"}.',
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(
+                    d.continuation.quota_notice(
+                        "codex",
+                        "error",
+                        dict(type="assistant_message", text="[System Error] " + text),
                     )
                 )
 
@@ -731,7 +777,11 @@ class TransportReplay(unittest.TestCase):
         git("add", "--", "work.py")
         worker_head = commit("Worker change")
         self.assertNotEqual(worker_head, base_commit)
-        committed_anchor, committed_work = d.continuation.snapshot(place_entry)
+        with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+            d.continuation.snapshot(place_entry)
+        committed_anchor, committed_work = d.continuation.snapshot(
+            place_entry, allow_descendant=True
+        )
         self.assertEqual(committed_anchor, anchor)
         self.assertEqual(committed_work, d._sha(""))
         git("checkout", "-q", "-b", "other")
@@ -835,6 +885,344 @@ class TransportReplay(unittest.TestCase):
         git("update-ref", "refs/heads/test", rewritten)
         with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
             d.continuation.snapshot(place_entry)
+        with self.assertRaisesRegex(ValueError, "Checkout or branch changed"):
+            d.continuation.snapshot(place_entry, allow_descendant=True)
+
+
+@unittest.skipUnless(
+    os.environ.get("PASEO_HANDOFF_FORMATTER") and shutil.which("node"),
+    "needs the qualified Paseo formatter and Node",
+)
+class ChainedProviderSwitch(unittest.TestCase):
+    def run_chain(self, excluded=(), codex=None):
+        owner = fixture.Dispatch()
+        owner.setUp()
+        self.addCleanup(owner.doCleanups)
+        cli = fake_cli(self)
+        config = owner.root / "orchestration/tooling.yml"
+        config.write_text(
+            "direct_delivery:\n  recovery_scope: fleet\n  slot_roles: {make: DEV}\n"
+            "  modes: {claude: auto-review, codex: auto-review, opencode: build}\n"
+        )
+        (owner.root / "orchestration/fleet.yml").write_text(
+            "schema_version: 2\nbindings: {team/example/make: configured}\n"
+        )
+        owner.host.write_text(
+            "provider_accounts:\n"
+            "  one: {provider: claude, native_alias: claude}\n"
+            "  two: {provider: codex, native_alias: codex}\n"
+            "  three: {provider: opencode, native_alias: opencode}\n"
+        )
+        owner.reject = False
+        work = d._sha("")
+        session_hash = d.guidance._hash(
+            ["host", "12345678-0000-0000-0000-000000000000", "claude-session", "generation", 0]
+        )
+        calls = []
+
+        def resolve(path, host, binding, *, unavailable_accounts, excluded_vendors):
+            calls.append(
+                dict(
+                    unavailable=tuple(unavailable_accounts),
+                    excluded=tuple(excluded_vendors),
+                )
+            )
+            chain = (
+                ("claude", "one", "a/b", "high"),
+                ("codex", "two", "a/b", "high"),
+                ("opencode", "three", "deepseek/deepseek-flash", "max"),
+            )
+            for provider, account, model, effort in chain:
+                if account in unavailable_accounts:
+                    continue
+                if provider == "opencode" and "deepseek" in excluded_vendors:
+                    continue
+                return dict(
+                    provider=provider,
+                    account=account,
+                    model=model,
+                    effort=effort,
+                    policy_hash=d._sha((owner.root / "orchestration/fleet.yml").read_text()),
+                    host_hash=d._sha(owner.host.read_text()),
+                    receipt={
+                        "body": {
+                            "selected_validity": {"valid_until": owner.placement["expires_at"]}
+                        }
+                    },
+                )
+            raise d.direct.DirectRouteError("No eligible route.")
+
+        for module, attr, value in (
+            (d.direct, "resolve_direct", resolve),
+            (d.continuation, "snapshot", lambda *a, **kw: ("anchor", work)),
+            (
+                d.continuation,
+                "session",
+                lambda place, attempt, status, last, input_id, pool=None: (session_hash, 5),
+            ),
+            (
+                d.continuation,
+                "enroll",
+                lambda place, attempt, last: dict(
+                    session=session_hash, seq=2, attempts=[], checkout="anchor", initial=work
+                ),
+            ),
+            (
+                d.reply,
+                "proof",
+                lambda *args, **kwargs: dict(result_sha256=d._sha(args[-1][-1]["text"])),
+            ),
+            (d.reply, "wait", lambda *args, **kwargs: None),
+            (d, "_SWITCH_READBACK_SECONDS", 0),
+        ):
+            mock = patch.object(module, attr, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+        def deliver():
+            return d.dispatch(
+                owner.root,
+                owner.host,
+                fixture.BINDING,
+                owner.assignment,
+                owner.place,
+                (),
+                tuple(excluded),
+                lambda *_: None,
+                supervise=True,
+            )
+
+        self.assertEqual(deliver()["status"], "accepted")
+        a = owner.agents[0]
+        agent_id = a["info"]["Id"]
+        limit_text = CLAUDE_LIMIT_TEXTS[0]
+        limit_row = "[System Error] " + limit_text + "\n\ncode: rate_limit"
+        expiry = "2099-12-31T23:59:59.000Z"
+        plugin_item = dict(
+            type="plugin",
+            pluginId="zerosub",
+            kind="zerosub-switch",
+            version=1,
+            id="switch-1735017300000",
+            data=dict(
+                family="claude",
+                reason="exhausted",
+                outcome="stayed",
+                continued=False,
+                continuedIn=None,
+                toProvider=None,
+                toFamily=None,
+                resetsAt=expiry,
+                detail=SAVED_MODEL_GONE,
+                at="2024-12-24T05:15:00.000Z",
+                **{"from": "Primary", "to": "Primary"},
+            ),
+        )
+        a["rows"].extend(
+            [
+                dict(type="assistant_message", text=limit_row),
+                plugin_item,
+            ]
+        )
+        a["info"].update(
+            Status="error", Provider="claude", Model="a/b", Mode="auto-review", Thinking="high"
+        )
+        a["seat"]["status"] = "error"
+        agent = dict(
+            id=agent_id,
+            title=fixture.TITLE,
+            labels=a["seat"]["labels"],
+            cwd=str(owner.cwd),
+            provider="claude",
+            model="a/b",
+            currentModeId="auto-review",
+            effectiveThinkingOptionId="high",
+            workspaceId="w",
+            status="error",
+            lastError=limit_text,
+            waitingOn=0,
+            pendingPermissions=[],
+            runtimeInfo={"sessionId": "claude-session", "provider": "claude", "model": "a/b"},
+            persistence={"sessionId": "claude-session", "provider": "claude"},
+        )
+        entries = [
+            dict(
+                seqStart=1,
+                seqEnd=1,
+                turnId="probe-turn",
+                provider="claude",
+                timestamp="2024-12-24T05:00:00.000Z",
+                item=deepcopy(a["rows"][0]),
+            ),
+            dict(
+                seqStart=2,
+                seqEnd=2,
+                turnId="probe-turn",
+                provider="claude",
+                timestamp="2024-12-24T05:00:01.000Z",
+                item=deepcopy(a["rows"][1]),
+            ),
+            dict(
+                seqStart=3,
+                seqEnd=3,
+                turnId="work-turn",
+                provider="claude",
+                timestamp="2024-12-24T05:00:02.000Z",
+                item=deepcopy(a["rows"][2]),
+            ),
+            dict(
+                seqStart=4,
+                seqEnd=4,
+                turnId=None,
+                provider="claude",
+                timestamp="2024-12-24T05:15:00.000Z",
+                item=deepcopy(a["rows"][3]),
+            ),
+            dict(
+                seqStart=5,
+                seqEnd=5,
+                turnId=None,
+                provider="claude",
+                timestamp="2024-12-24T05:15:00.000Z",
+                item=deepcopy(a["rows"][4]),
+            ),
+        ]
+        page = dict(
+            agentId=agent_id, epoch="generation", activeSegmentStartSeq=0, entries=entries
+        )
+        page["agent"] = agent
+        install = dict(
+            identity=dict(kind="npm", packageName="@kapybara/zerosub"),
+            currentRevision="1.46.0",
+        )
+        plugin = dict(id="zerosub", enabled=True, status="running", installation=install)
+        pool = dict(
+            version=1,
+            autoSwitch=True,
+            providers={"claude": "claude", "codex": "codex"},
+            agents=[
+                dict(
+                    agentId=agent_id,
+                    family="claude",
+                    accountId="claude-a",
+                    pendingAccountId=None,
+                    waiting=None,
+                    allowLimited=False,
+                )
+            ],
+            accounts=[
+                dict(
+                    id="claude-a",
+                    label="Primary",
+                    family="claude",
+                    auth="subscription",
+                    status="limited",
+                    disabled=False,
+                    limitedUntil=expiry,
+                    ceilingHit=False,
+                ),
+                dict(
+                    id="codex-a",
+                    label="Codex",
+                    family="codex",
+                    auth="subscription",
+                    status="limited",
+                    disabled=False,
+                    limitedUntil=expiry,
+                    ceilingHit=False,
+                ),
+            ],
+        )
+        if codex is not None:
+            pool["accounts"][1].update(codex)
+        (cli / "page.json").write_text(
+            json.dumps(
+                dict(
+                    page=page,
+                    agent=agent,
+                    agents={agent_id: agent},
+                    queue=[],
+                    plugin=plugin,
+                    pool=pool,
+                )
+            )
+        )
+        native = Path(os.environ["PASEO_HANDOFF_FORMATTER"]).resolve(strict=True)
+        formatter = (
+            cli.parent / "server/dist/server/server/agent/provider-switch/handoff-context.js"
+        )
+        formatter.parent.mkdir(parents=True)
+        formatter.symlink_to(native)
+        (cli / "formatter.js").symlink_to(native)
+        tool = cli / "opencode"
+        tool.write_text(
+            "#!" + sys.executable + "\n" + r"""
+import json, sys
+if sys.argv[1:] == ["api", "server.info"]:
+    print(json.dumps({"version": "2.0.0"}))
+else:
+    sys.exit(1)
+"""
+        )
+        tool.chmod(0o700)
+        env = patch.dict(
+            os.environ, PATH=str(cli) + os.pathsep + os.environ.get("PATH", "")
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        result = deliver()
+        state = d._read_state(d.guidance._config(owner.root)[0], fixture.GOAL)
+        return result, cli, calls, state
+
+    def test_limited_next_provider_skips_to_deepseek_in_one_switch(self):
+        result, cli, calls, state = self.run_chain()
+        self.assertEqual(result["status"], "switch_unconfirmed")
+        self.assertEqual((cli / "switch-calls").read_text(), ".")
+        sent = json.loads((cli / "sent.json").read_text())
+        self.assertEqual(
+            (
+                sent["options"]["provider"],
+                sent["options"]["model"],
+                sent["options"]["modeId"],
+                sent["options"]["thinkingOptionId"],
+            ),
+            ("opencode", "deepseek/deepseek-flash", "build", "max"),
+        )
+        switch = state["recovery"]["attempts"][-1]["switch"]
+        self.assertEqual(
+            (switch["target"]["provider"], switch["target"]["account"]),
+            ("opencode", "three"),
+        )
+        self.assertEqual(state["phase"], "resuming")
+        self.assertEqual(calls[-1]["excluded"], ())
+        self.assertTrue({"one", "two"} <= set(calls[-1]["unavailable"]))
+
+    def test_checker_that_cannot_use_deepseek_stays_held(self):
+        result, cli, calls, state = self.run_chain(excluded=("deepseek",))
+        self.assertEqual(
+            (result["status"], result["reason"]), ("held", "continuation_preflight")
+        )
+        self.assertFalse((cli / "switch-calls").exists())
+        self.assertFalse((cli / "sent.json").exists())
+        self.assertEqual(state["recovery"]["attempts"], [])
+        self.assertTrue(
+            any(
+                call["excluded"] == ("deepseek",)
+                and {"one", "two"} <= set(call["unavailable"])
+                for call in calls
+            )
+        )
+
+    def test_other_destination_doubt_stays_held(self):
+        result, cli, calls, state = self.run_chain(
+            codex=dict(status="ready", auth="api")
+        )
+        self.assertEqual(
+            (result["status"], result["reason"]), ("held", "native_switch_preflight")
+        )
+        self.assertFalse((cli / "switch-calls").exists())
+        self.assertFalse((cli / "sent.json").exists())
+        self.assertEqual(state["recovery"]["attempts"], [])
 
 
 @unittest.skipUnless(
