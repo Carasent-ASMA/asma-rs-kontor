@@ -122,6 +122,15 @@ const measure = (view: { tree: Element[]; render(): unknown }, width: number) =>
 /** The drawn subtree under a testID, such as one session row. */
 const within = (tree: Element[], id: string) => elements(byTestId(tree, id));
 const rowIds = (tree: Element[]) => tree.filter((node) => node.type === DenseSessionRow).map((node) => (node.props.entry as DirectoryEntry).id);
+const topGroups = (tree: Element[]) => tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group"
+  && (node.props.row as { readonly group: OrganizationGroup }).group.depth === 0)
+  .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
+const groupHeader = (tree: Element[], label: string) => {
+  const node = tree.find((candidate) => candidate.type === OrganizationRowView && (candidate.props.row as { kind: string }).kind === "group"
+    && (candidate.props.row as { readonly group: OrganizationGroup }).group.depth === 0
+    && (candidate.props.row as { readonly group: OrganizationGroup }).group.label === label)!;
+  return elements(node).find((child) => child.props["aria-expanded"] !== undefined)!;
+};
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const NOW = Date.parse("2026-10-22T12:00:00.000Z");
@@ -1218,9 +1227,9 @@ describe("Start or switch sheet", () => {
     expect(model.settings.save).toHaveBeenLastCalledWith(expect.objectContaining({ layout: "flat" }), "rev-1");
   });
 
-  it("opens every group of a grouped state until it is collapsed here, with no favorite stars", () => {
+  it("opens every group of a short grouped state until it is collapsed here, with no favorite stars", () => {
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
-    const s = sheet({ directory: complete(RUNNING) });
+    const s = sheet({ directory: complete(RUNNING.slice(0, 10)) });
     choose(s, "kontor-switch-state-running");
     const headers = () => s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group")
       .map((node) => elements(node).find((child) => child.props["aria-expanded"] !== undefined)!);
@@ -1232,25 +1241,83 @@ describe("Start or switch sheet", () => {
     expect(rowIds(s.tree)).toEqual([]);
   });
 
-  it("counts every matching session in the grouped tree, shows every top-level desk and caps other rows until Show more", () => {
+  it("closes top-level desks on a long grouped list, caps each opened desk separately, and keeps the chosen state", () => {
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
-    const adam = Array.from({ length: 20 }, (_, index) => sessionEntry(`adam-${index}`, { status: "idle", projectKey: "prj_adam", projectName: "DESK • ADAM", workspaceId: "wks_adam", title: `Adam review ${index}` }));
-    const review = Array.from({ length: 5 }, (_, index) => sessionEntry(`review-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: `wks_review_${index}`, title: `Review ${index}` }));
+    const adam = Array.from({ length: 25 }, (_, index) => sessionEntry(`adam-${index}`, { status: "idle", projectKey: "prj_adam", projectName: "DESK • ADAM", workspaceId: "wks_adam", title: `Adam review ${index}` }));
+    const review = Array.from({ length: 25 }, (_, index) => sessionEntry(`review-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: "wks_review", title: `Review ${index}` }));
     const s = sheet({ sidebar: true, directory: complete([...adam, ...review]) });
     measure(s, 600);
     choose(s, "kontor-switch-state-all");
-    const groups = () => s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group")
-      .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
-    const top = () => groups().filter((group) => group.depth === 0);
-    expect(top().map((group) => group.label)).toEqual(expect.arrayContaining(["DESK • ADAM", "DESK • PR REVIEW"]));
-    expect(top().find((group) => group.label === "DESK • PR REVIEW")!.aggregate.total).toBe(5);
-    expect(top().reduce((total, group) => total + group.aggregate.total, 0)).toBe(25);
-    expect(rowIds(s.tree).length).toBeLessThan(25);
-    const showMore = s.tree.find((node) => node.type === Action && /^Show \d+ more$/.test(String(node.props.label)));
-    expect(showMore).toBeDefined();
-    press(showMore); s.render();
-    expect(rowIds(s.tree)).toHaveLength(25);
-    expect(s.tree.find((node) => node.type === Action && /^Show \d+ more$/.test(String(node.props.label)))).toBeUndefined();
+    expect(topGroups(s.tree).map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW"]);
+    for (const group of topGroups(s.tree)) expect(group.aggregate.total).toBe(25);
+    expect(rowIds(s.tree)).toEqual([]);
+    expect(groupHeader(s.tree, "DESK • ADAM").props["aria-expanded"]).toBe(false);
+    expect(groupHeader(s.tree, "DESK • PR REVIEW").props["aria-expanded"]).toBe(false);
+    choose(s, "kontor-switch-state-recent"); choose(s, "kontor-switch-state-all");
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(groupHeader(s.tree, "DESK • PR REVIEW").props["aria-expanded"]).toBe(true);
+    expect(groupHeader(s.tree, "DESK • ADAM").props["aria-expanded"]).toBe(false);
+    const reviewShown = rowIds(s.tree);
+    expect(reviewShown.length).toBeGreaterThan(0);
+    expect(reviewShown.length).toBeLessThan(25);
+    expect(reviewShown.every((id) => id.startsWith("review-"))).toBe(true);
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(rowIds(s.tree)).toEqual([]);
+    press(groupHeader(s.tree, "DESK • ADAM")); s.render();
+    const adamShown = rowIds(s.tree);
+    expect(adamShown.length).toBeGreaterThan(0);
+    expect(adamShown.length).toBeLessThan(25);
+    expect(adamShown.every((id) => id.startsWith("adam-"))).toBe(true);
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(rowIds(s.tree).filter((id) => id.startsWith("review-"))).toEqual(reviewShown);
+    expect(rowIds(s.tree).filter((id) => id.startsWith("adam-"))).toEqual(adamShown);
+    press(groupHeader(s.tree, "DESK • ADAM")); s.render();
+    expect(groupHeader(s.tree, "DESK • ADAM").props["aria-expanded"]).toBe(false);
+    expect(rowIds(s.tree).filter((id) => id.startsWith("review-"))).toEqual(reviewShown);
+  });
+
+  it("starts a short grouped list open with every matching row shown", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const entries = [
+      ...Array.from({ length: 3 }, (_, index) => sessionEntry(`adam-${index}`, { status: "idle", projectKey: "prj_adam", projectName: "DESK • ADAM", workspaceId: "wks_adam" })),
+      ...Array.from({ length: 3 }, (_, index) => sessionEntry(`review-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: "wks_review" })),
+    ];
+    const s = sheet({ sidebar: true, directory: complete(entries) });
+    measure(s, 600);
+    choose(s, "kontor-switch-state-all");
+    expect(rowIds(s.tree)).toHaveLength(6);
+    expect(groupHeader(s.tree, "DESK • ADAM").props["aria-expanded"]).toBe(true);
+    expect(groupHeader(s.tree, "DESK • PR REVIEW").props["aria-expanded"]).toBe(true);
+    const headers = s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group")
+      .map((node) => elements(node).find((child) => child.props["aria-expanded"] !== undefined)!);
+    expect(headers.every((header) => header.props["aria-expanded"] === true)).toBe(true);
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("6 sessions");
+    expect(action(s.tree, "Show more")).toBeUndefined();
+  });
+
+  it("shows matching sessions and an unnumbered Show more under a grouped list", () => {
+    model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
+    const entries = [
+      ...Array.from({ length: 25 }, (_, index) => sessionEntry(`adam-${index}`, { status: "idle", projectKey: "prj_adam", projectName: "DESK • ADAM", workspaceId: "wks_adam" })),
+      ...Array.from({ length: 25 }, (_, index) => sessionEntry(`review-${index}`, { status: "idle", projectKey: "prj_review", projectName: "DESK • PR REVIEW", workspaceId: "wks_review" })),
+    ];
+    const s = sheet({ sidebar: true, directory: complete(entries) });
+    measure(s, 600);
+    choose(s, "kontor-switch-state-all");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("50 sessions");
+    expect(action(s.tree, "Show more")).toBeUndefined();
+    press(groupHeader(s.tree, "DESK • ADAM")); s.render();
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
+    expect(rowIds(s.tree).length).toBeLessThan(50);
+    const more = action(s.tree, "Show more");
+    expect(more).toBeDefined();
+    expect(more!.props.label).toBe("Show more");
+    expect(more!.props.accessibilityLabel).toBe("Show all hidden rows in the open groups");
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("50 sessions");
+    press(more); s.render();
+    expect(rowIds(s.tree)).toHaveLength(50);
+    expect(action(s.tree, "Show more")).toBeUndefined();
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("50 sessions");
   });
 
   it("caps a long grouped sidebar to its top-level desks and a short row window", () => {
@@ -1262,13 +1329,14 @@ describe("Start or switch sheet", () => {
     measure(s, 600);
     choose(s, "kontor-switch-state-all");
     expect(byTestId(s.tree, "kontor-switch-list")?.type).toBe("ScrollView");
+    expect(rowIds(s.tree)).toEqual([]);
+    expect(topGroups(s.tree).map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW", "DESK • TICKETS"]);
+    for (const group of topGroups(s.tree)) expect(group.aggregate.total).toBe(400);
+    expect(byTestId(s.tree, "kontor-switch-count")?.props.children).toBe("1200 sessions");
+    press(groupHeader(s.tree, "DESK • PR REVIEW")); s.render();
     expect(rowIds(s.tree).length).toBeLessThan(50);
-    const top = s.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group"
-      && (node.props.row as { readonly group: OrganizationGroup }).group.depth === 0)
-      .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
-    expect(top.map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW", "DESK • TICKETS"]);
-    for (const group of top) expect(group.aggregate.total).toBe(400);
-    expect(s.tree.find((node) => node.type === Action && /^Show \d+ more$/.test(String(node.props.label)))).toBeDefined();
+    expect(rowIds(s.tree).length).toBeGreaterThan(0);
+    expect(action(s.tree, "Show more")).toBeDefined();
   });
 
   it("offers Clear recent only on Last visited", () => {
@@ -2226,7 +2294,7 @@ describe("Start or switch popover from the composer pill", () => {
     expect(byTestId(pop({ compact: true }).tree, "kontor-switch-search")?.props.autoFocus).toBe(false);
   });
 
-  it("keeps every top-level desk but caps the grouped popover's rows until Show more with more than 1000 sessions", () => {
+  it("keeps every top-level desk closed and draws few rows when a grouped popover opens with more than 1000 sessions", () => {
     model.settings.values = { ...DEFAULT_ORGANIZATION_SETTINGS, layout: "grouped" };
     const desks = [["prj_review", "DESK • PR REVIEW", "wks_review", "review"], ["prj_adam", "DESK • ADAM", "wks_adam", "adam"], ["prj_tickets", "DESK • TICKETS", "wks_tickets", "tickets"]] as const;
     const entries = desks.flatMap(([projectKey, projectName, workspaceId, prefix]) =>
@@ -2234,13 +2302,15 @@ describe("Start or switch popover from the composer pill", () => {
     const p = pop({ entries });
     measure(p, 600);
     press(byTestId(p.tree, "kontor-switch-state-all")); p.render();
+    expect(rowIds(p.tree)).toEqual([]);
+    expect(topGroups(p.tree).map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW", "DESK • TICKETS"]);
+    for (const group of topGroups(p.tree)) expect(group.aggregate.total).toBe(400);
+    expect(byTestId(p.tree, "kontor-switch-count")?.props.children).toBe("1200 sessions");
+    expect(action(p.tree, "Show more")).toBeUndefined();
+    press(groupHeader(p.tree, "DESK • PR REVIEW")); p.render();
     expect(rowIds(p.tree).length).toBeLessThan(50);
-    const top = p.tree.filter((node) => node.type === OrganizationRowView && (node.props.row as { kind: string }).kind === "group"
-      && (node.props.row as { readonly group: OrganizationGroup }).group.depth === 0)
-      .map((node) => (node.props.row as { readonly group: OrganizationGroup }).group);
-    expect(top.map((group) => group.label).sort()).toEqual(["DESK • ADAM", "DESK • PR REVIEW", "DESK • TICKETS"]);
-    for (const group of top) expect(group.aggregate.total).toBe(400);
-    expect(p.tree.find((node) => node.type === Action && /^Show \d+ more$/.test(String(node.props.label)))).toBeDefined();
+    expect(rowIds(p.tree).length).toBeGreaterThan(0);
+    expect(action(p.tree, "Show more")?.props.label).toBe("Show more");
   });
 
   it("follows the composer agent when Paseo passes agentId without the button context", () => {

@@ -617,26 +617,34 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
   else if (!rows.length && recent.record.clearedAt !== null) empty = `Cleared on this device at ${new Date(recent.record.clearedAt).toLocaleTimeString()}. Sessions you open from Kontor after that appear here.`;
   else if (!rows.length) empty = "Sessions you open from Kontor appear here, most recent first.";
   const persistence = persistenceNote(recent.persistence);
+  const closeTopLevel = matchedEntries.length > MATCHES_SHOWN;
   const tree = useMemo(() => layout === "grouped"
     ? flattenOrganizationTree(buildOrganizationTree({ entries: matchedEntries, favorites: preferences.favorites, siblingOrder: preferences.siblingOrder, displayMappings: preferences.displayMappings, grouping: presentation.grouping }),
-      // Every match shows: groups open until collapsed here, and Kontor's saved disclosure is left alone.
-      expanded, false, () => true)
-    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded]);
-  // Top-level groups always show with their complete numbers; their descendants cap like the flat list until Show more.
+      // Long lists start with top-level groups closed so every desk fits; choices made here win.
+      expanded, false, (group) => !(closeTopLevel && group.depth === 0))
+    : null, [layout, matchedEntries, preferences.favorites, preferences.siblingOrder, preferences.displayMappings, presentation.grouping, expanded, closeTopLevel]);
+  // Top-level groups always show with their complete numbers; each open group caps its own descendants until Show more.
   const grouped = useMemo(() => {
     if (!tree) return null;
     const all: Exclude<OrganizationRow, { readonly kind: "empty" }>[] = tree.filter((item): item is Exclude<OrganizationRow, { readonly kind: "empty" }> => item.kind !== "empty");
     if (revealed) return { rows: all, hidden: 0 };
     const rows: typeof all = [];
-    let others = 0;
+    const counts = new Map<string, number>();
+    let parent = "";
     for (const item of all) {
-      if (item.kind === "group" && item.depth === 0) rows.push(item);
-      else if (others < MATCHES_SHOWN) { others += 1; rows.push(item); }
+      if (item.kind === "group" && item.depth === 0) {
+        parent = item.group.key;
+        rows.push(item);
+      } else if ((counts.get(parent) ?? 0) < MATCHES_SHOWN) {
+        rows.push(item);
+        counts.set(parent, (counts.get(parent) ?? 0) + 1);
+      }
     }
     return { rows, hidden: all.length - rows.length };
   }, [tree, revealed]);
   const shownCount = tree ? matchedEntries.length : rows.length;
   const hiddenCount = grouped ? grouped.hidden : total - rows.length;
+  const groupedCount = `${matchedEntries.length} ${matchedEntries.length === 1 ? "session" : "sessions"}`;
   const items = <>
     {freshness === "Live" ? null : <Text testID="kontor-switch-freshness" style={muted}>Last known · {freshness}</Text>}
     {canOpen ? null : <Text style={muted}>This Paseo app does not let plugins open sessions; rows are listed only.</Text>}
@@ -656,8 +664,9 @@ export function useStartSwitch({ compact, colors, hostId, hostStatus, directory,
     {empty ? <Text testID="kontor-switch-empty" style={{ ...muted, fontSize: 12, lineHeight: 16, paddingVertical: 10 }}>{empty}</Text> : null}
     <View style={{ borderTopWidth: 1, borderColor: colors.border, marginTop: 6, paddingTop: 4, gap: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
-        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${shownCount} shown · total unavailable` : `${shownCount} of ${total}`}</Text>
-        {hiddenCount > 0 ? <Action small label={`Show ${hiddenCount} more`} accessibilityLabel={`Show the other ${hiddenCount} of ${grouped ? grouped.rows.length + hiddenCount : total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
+        <Text testID="kontor-switch-count" style={{ ...muted, flex: 1 }}>{unread ? "Total unavailable" : backgroundGap ? `${shownCount} shown · total unavailable` : tree ? groupedCount : `${shownCount} of ${total}`}</Text>
+        {hiddenCount > 0 ? <Action small label={tree ? "Show more" : `Show ${hiddenCount} more`}
+          accessibilityLabel={tree ? "Show all hidden rows in the open groups" : `Show the other ${hiddenCount} of ${total}`} colors={colors} onPress={() => setRevealed(true)} /> : null}
         {status === "recent" ? <Action small label="Clear recent" accessibilityLabel="Clear recent on this device" colors={colors} onPress={() => clearRecent(hostId)} /> : null}
       </View>
       {saved.ids.length ? <Text style={muted}>{`Saved entries from an earlier version (${saved.ids.length}), visit time and host unknown, are listed under Last visited in Sessions.`}</Text> : null}
