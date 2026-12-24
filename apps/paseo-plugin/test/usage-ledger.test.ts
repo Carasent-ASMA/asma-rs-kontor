@@ -93,6 +93,7 @@ describe("Tokenomics usage overview", () => {
     const v = view({ rows: 1 }); expect(v.rows).toHaveLength(1); expect(v.rowCount).toBe(3); expect(v.rest).toBe(500);
     const csv = usageCsv(usageLedgerFixture(), tokenomicsQuerySchema.parse({ usage: { rows: 1 } }), "rev");
     expect(csv).toContain('"build","Build","1500"'); expect(csv).toContain('"","No workstream","250"'); expect(csv).toContain("Checks missed");
+    const compared = usageCsv(usageLedgerFixture(), tokenomicsQuerySchema.parse({ usage: { period: "14" } }), "rev"); expect(compared).toContain('"Checks missed in the previous period","10 Nov to 12 Nov; the comparison is approximate"');
   });
   it("reads only a valid ledger inside the configured root", async () => {
     const root = await mkdtemp(join(tmpdir(), "usage-ledger-")), outside = await mkdtemp(join(tmpdir(), "usage-outside-")), query = tokenomicsQuerySchema.parse({ page: "ledger" });

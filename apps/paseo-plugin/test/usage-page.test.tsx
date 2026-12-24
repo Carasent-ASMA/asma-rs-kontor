@@ -26,9 +26,13 @@ const runtime = await vi.hoisted(async () => {
 vi.mock("react", () => ({ ...runtime.React, default: runtime.React }));
 vi.mock("react-native", () => ({ View: runtime.View, Text: runtime.Text, Pressable: runtime.Pressable, ScrollView: runtime.View, Linking: { openURL: async () => {} }, Platform: { OS: "web" }, Share: {}, useWindowDimensions: () => ({ width: 1280, height: 800, fontScale: 1 }), AccessibilityInfo: {}, BackHandler: { addEventListener: () => ({ remove() {} }) }, findNodeHandle: () => null }));
 vi.mock("@getpaseo/plugin/client", () => ({ useRpc: () => (query: TokenomicsQuery) => runtime.rpc.read(query) }));
-vi.mock("@getpaseo/plugin/client/ui", () => ({ Icon: () => null, Modal: Object.assign(() => null, { Content: () => null }), TextInput: () => null, ScrollView: runtime.View, FlatList: () => null }));
+vi.mock("@getpaseo/plugin/client/ui", () => ({ Icon: () => null, Modal: Object.assign(({ open, children }: Props & { open?: boolean }) => open ? children : null, { Content: runtime.View }), TextInput: () => null, ScrollView: runtime.View, FlatList: () => null }));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null, ScrollView: runtime.View }));
 vi.mock("@tanstack/react-query", () => ({ useQuery: runtime.useQuery, useInfiniteQuery: () => ({}) }));
+
+// The real selector places its menu by native measurements, so here every option is a button.
+vi.mock("../client/tokenomics-choice", async (original) => ({ ...await original<object>(), TokenomicsChoice: ({ label, options, value, onChange }: { label: string; options: { value: string; label: string }[]; value: string[]; onChange(value: string[]): void }) =>
+  runtime.React.createElement(runtime.View, null, runtime.React.createElement(runtime.Pressable, { accessibilityLabel: `${label}: ${options.find((o) => value.includes(o.value))?.label ?? "None"}` }), options.map((o) => runtime.React.createElement(runtime.Pressable, { key: o.value, accessibilityLabel: `Choose ${label} ${o.label}`, onPress: () => onChange([o.value]) }))) }));
 
 import { TokenomicsPage } from "../client/tokenomics-page";
 import { emptyUsage, usageView } from "../shared/usage-ledger";
@@ -62,6 +66,22 @@ describe("Tokenomics Overview page", () => {
     show(false); await until(() => text().includes("Host offline")); tap("Cost"); await until(() => latest.usage.measure === "cost");
     expect(text()).toContain("SWE1.0K"); expect(text()).not.toContain("SWE$1,000");
     show(true); await until(() => text().includes("SWE$4.00"));
+  });
+  it("names the period of the numbers on screen until the new ones arrive", async () => {
+    open(); await until(() => text().includes("Review desk")); const label = () => button("Period: ")!.getAttribute("aria-label"), total = () => document.querySelector('[data-testid="usage-total-Tokens"]')!.textContent;
+    runtime.held.fail = true; tap("Choose Period Today"); await until(() => text().includes("Usage read failed"));
+    expect(latest).toMatchObject({ period: "all", usage: { period: "1" } }); expect(label()).toBe("Period: 30 days"); expect(total()).toContain("2.0K");
+    runtime.held.fail = false; tap("Refresh report"); await until(() => label() === "Period: Today"); expect(total()).toContain("250");
+  });
+  it("names the exported period, not that of the other pages", async () => {
+    open(); await until(() => text().includes("Review desk")); tap("Export CSV…"); await until(() => text().includes("complete matching rows")); expect(text()).toContain("Overview · 30 days · complete matching rows");
+  });
+  it("opens level after level and stops at a session", async () => {
+    open(); await until(() => text().includes("Review desk"));
+    const row = () => document.querySelector('[data-testid="usage-row"]')!, shows = (by: string, depth: number) => until(() => latest.usage.by === by && latest.usage.path.length === depth && row().getAttribute("aria-label") && runtime.settled.has(JSON.stringify(["tokenomics-usage", "host", latest.usage])));
+    const press = () => row().dispatchEvent(new runtime.dom.window.MouseEvent("click", { bubbles: true }));
+    tap("Models"); await shows("model", 0); press(); await shows("role", 1); tap("Sessions"); await shows("session", 1); press(); await until(() => latest.usage.path.length === 2);
+    expect(latest.usage.path.map((p) => p.by)).toEqual(["model", "session"]); await shows("session", 2); expect(row().getAttribute("data-disabled")).toBe("yes");
   });
   it.each([false, true])("keeps the last answer and a way to continue after a failed read (phone: %s)", async (compact) => {
     open({ compact }); await until(() => text().includes("Review desk"));
